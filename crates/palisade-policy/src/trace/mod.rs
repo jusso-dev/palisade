@@ -2006,6 +2006,15 @@ fn observe(field: Field, sel: Selector, subject: &Subject<'_>) -> Option<Vec<Str
             };
             Some(std::iter::once(&p.path).chain(&p.alias).map(pick).collect())
         }
+        Field::PathRequested => {
+            let requested = facts
+                .path
+                .as_ref()?
+                .requested
+                .as_deref()
+                .filter(|s| !s.is_empty())?;
+            Some(vec![requested.to_owned()])
+        }
         field if field.is_path_location() => match facts.path.as_ref()?.location(field) {
             crate::facts::PathLocation::Text(t) => t.map(|t| vec![t.to_owned()]),
             crate::facts::PathLocation::Bool(b) => b.map(|b| vec![b.to_string()]),

@@ -41,15 +41,33 @@ use crate::health::Health;
 use crate::token::{MemoryTokenStore, TokenStore};
 
 pub mod api;
+pub mod approvals;
 pub mod audit;
 pub mod auth;
 pub mod deploy;
 pub mod groups;
+pub mod m2_controls;
+pub mod osquery;
 pub mod policy_lifecycle;
 pub mod pql;
 pub mod rbac;
 pub mod routes;
 pub mod tenants;
+
+/// Bounded tenant-scoped live update event broadcast over `/api/v1/stream` (#136).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LiveEvent {
+    /// Unique event identifier (UUIDv7).
+    pub id: String,
+    /// Owning tenant ID (SSE subscribers only receive events matching their acting tenant).
+    pub tenant_id: String,
+    /// Dotted event type (`approval.created`, `approval.updated`, `deploy.started`, etc.).
+    pub event_type: String,
+    /// Structured JSON payload.
+    pub payload: serde_json::Value,
+    /// RFC 3339 UTC timestamp.
+    pub timestamp: String,
+}
 
 /// Shared state backing all M3 management core routes and CLI operations.
 #[derive(Clone)]
@@ -68,6 +86,14 @@ pub struct MgmtState {
     pub policies: Arc<policy_lifecycle::PolicyStore>,
     /// Staged deployments, rings, and emergency lockdowns.
     pub deploy: Arc<deploy::DeployStore>,
+    /// Approval queue, Challenge/Response log, and armed install sessions (#121, #123, #139-#142).
+    pub approvals: Arc<approvals::ApprovalStore>,
+    /// M2 server controls: override codes, maintenance windows, exceptions, updaters, branding, messages.
+    pub m2_controls: Arc<m2_controls::M2ControlsStore>,
+    /// Optional osquery companion store (server-side only, #370).
+    pub osquery: Arc<osquery::OsqueryStore>,
+    /// Bounded broadcast channel for `/api/v1/stream` Server-Sent Events (#136).
+    pub events_tx: tokio::sync::broadcast::Sender<LiveEvent>,
     /// Async background job queue.
     pub jobs: Arc<api::JobStore>,
     /// 24h `Idempotency-Key` store.
@@ -142,6 +168,10 @@ impl MgmtState {
             let _ = health_cell.set(h);
         }
 
+        let m2_controls = Arc::new(m2_controls::M2ControlsStore::default());
+        m2_controls.seed_defaults_for_tenant(&root.id, (now_ms / 1000).cast_signed());
+        let (events_tx, _) = tokio::sync::broadcast::channel(256);
+
         Self {
             auth: Arc::new(auth::AuthStore::with_params(argon2_params)),
             rbac: Arc::new(rbac::RbacStore::default()),
@@ -150,6 +180,10 @@ impl MgmtState {
             groups,
             policies: Arc::new(policy_lifecycle::PolicyStore::default()),
             deploy: Arc::new(deploy::DeployStore::default()),
+            approvals: Arc::new(approvals::ApprovalStore::default()),
+            m2_controls,
+            osquery: Arc::new(osquery::OsqueryStore::default()),
+            events_tx,
             jobs: Arc::new(api::JobStore::default()),
             idempotency: Arc::new(api::IdempotencyStore::default()),
             legal_holds: Arc::new(api::LegalHoldStore::default()),
@@ -234,6 +268,31 @@ impl MgmtState {
     #[must_use]
     pub fn next_id(&self) -> Uuid7 {
         api::new_uuid7(clock_millis(self.clock.as_ref()))
+    }
+
+    /// Publishes a tenant-scoped live update event to active `/api/v1/stream`
+    /// SSE subscribers. Non-blocking; if no subscriber is attached, the event
+    /// is dropped silently.
+    pub fn publish_live_event(
+        &self,
+        tenant_id: &str,
+        event_type: impl Into<String>,
+        payload: serde_json::Value,
+    ) {
+        let ev = LiveEvent {
+            id: self.next_id().to_string(),
+            tenant_id: tenant_id.to_owned(),
+            event_type: event_type.into(),
+            payload,
+            timestamp: self.now_rfc3339(),
+        };
+        let _ = self.events_tx.send(ev);
+    }
+
+    /// Subscribes to live update events broadcast by this server instance.
+    #[must_use]
+    pub fn subscribe_live_events(&self) -> tokio::sync::broadcast::Receiver<LiveEvent> {
+        self.events_tx.subscribe()
     }
 
     /// Appends an entry to the authoritative audit log. When Postgres is

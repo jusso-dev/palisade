@@ -131,7 +131,9 @@ pub(crate) fn leaf_anchor(c: &Criterion) -> Option<LeafAnchor> {
                     .collect(),
             ))
         }
-        (FieldClass::Path, Operator::Equals | Operator::StartsWith | Operator::Wildcard) => {
+        (FieldClass::Path, Operator::Equals | Operator::StartsWith | Operator::Wildcard)
+            if matches!(field, Field::PathFull | Field::PathDirectory) =>
+        {
             let wildcard = c.operator == Operator::Wildcard;
             let (mut prefixes, mut variables) = (Vec::new(), Vec::new());
             for v in &c.values {

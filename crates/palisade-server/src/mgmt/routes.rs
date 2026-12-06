@@ -638,6 +638,274 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Mute a server health indicator with reason",
         access: perm("instance.settings_manage"),
     },
+    // Approvals, Challenge/Response & Armed Installs (#121, #123, #139-#142)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals",
+        summary: "List tenant approval requests with SLA status",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals",
+        summary: "Submit an approval request to the tenant queue",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/{id}",
+        summary: "Get one approval request and its immutable event history",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/{id}/approve",
+        summary: "Approve an approval request with separation-of-duties enforcement",
+        access: perm("approval.approve_computer"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/{id}/deny",
+        summary: "Deny an approval request",
+        access: perm("approval.reject"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/{id}/escalate",
+        summary: "Escalate an approval request with mandatory reason",
+        access: perm("approval.escalation_optional"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/{id}/expire",
+        summary: "Expire an approval request",
+        access: perm("approval.reject"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/{id}/preview-rule",
+        summary: "Preview a workbench policy rule draft for an approval request",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/challenge-response/respond",
+        summary: "Compute an offline 8-digit Challenge/Response answer",
+        access: perm("override.generate"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/challenge-response/log",
+        summary: "List offline Challenge/Response issuance log",
+        access: perm("override.view_usage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/armed-installs",
+        summary: "List armed install sessions",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/armed-installs",
+        summary: "Arm a single-endpoint installer session with mandatory reason and TTL cap",
+        access: perm("approval.approve_computer"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/armed-installs/{id}/revoke",
+        summary: "Revoke an armed install session",
+        access: perm("approval.reject"),
+    },
+    // M2 Controls: Override Codes, Windows, Exceptions, Updaters, Branding & Messages
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/override-codes",
+        summary: "List offline override code grants",
+        access: perm("override.view_usage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/override-codes",
+        summary: "Derive a 10-digit HKDF+HOTP offline override code",
+        access: perm("override.generate"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/override-codes/{id}/revoke",
+        summary: "Revoke an offline override code",
+        access: perm("override.revoke"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/windows",
+        summary: "List maintenance, update and learning windows with active evaluation",
+        access: perm("maintenance.start_end"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/windows",
+        summary: "Create a time-boxed or RRULE recurring maintenance window",
+        access: perm("maintenance.start_end"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/windows/{id}",
+        summary: "Get one maintenance window",
+        access: perm("maintenance.start_end"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/windows/{id}",
+        summary: "Update a maintenance window",
+        access: perm("maintenance.start_end"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/windows/{id}/end",
+        summary: "End a maintenance window early",
+        access: perm("maintenance.start_end"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/windows/{id}/active",
+        summary: "Evaluate whether a maintenance window is active at a timestamp",
+        access: perm("maintenance.start_end"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/exceptions",
+        summary: "List governed exception register entries",
+        access: perm("exception.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/exceptions",
+        summary: "Create a policy exception (enforcing blocklist-always-wins)",
+        access: perm("exception.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/exceptions/{id}",
+        summary: "Get one policy exception",
+        access: perm("exception.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/exceptions/{id}",
+        summary: "Update a policy exception",
+        access: perm("exception.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/exceptions/{id}",
+        summary: "Revoke a policy exception",
+        access: perm("exception.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/updaters",
+        summary: "List approved updater catalogue definitions",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/updaters",
+        summary: "Create a signer-anchored updater catalogue entry",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/updaters/{id}",
+        summary: "Get one updater catalogue entry",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/updaters/{id}",
+        summary: "Update an updater catalogue entry",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/updaters/{id}",
+        summary: "Delete an updater catalogue entry",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/branding",
+        summary: "Get effective tenant branding configuration",
+        access: perm("tenant.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/branding",
+        summary: "Update tenant branding configuration with WCAG AA contrast validation",
+        access: perm("branding.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/messages",
+        summary: "List tenant custom dialog and block message templates",
+        access: perm("message.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/messages",
+        summary: "Create a custom dialog or block message template",
+        access: perm("message.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/messages/{id}",
+        summary: "Get one message template",
+        access: perm("message.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/messages/{id}",
+        summary: "Update a message template",
+        access: perm("message.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/messages/{id}",
+        summary: "Delete a message template",
+        access: perm("message.manage"),
+    },
+    // Osquery companion admin routes (#370)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/osquery/nodes",
+        summary: "List enrolled osquery companion nodes",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/osquery/enroll-secrets",
+        summary: "Register a tenant osquery enrolment secret",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/osquery/queries",
+        summary: "List osquery distributed live queries and results",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/osquery/queries",
+        summary: "Queue a live osquery SQL distributed query",
+        access: perm("integration.manage"),
+    },
+    // Live SSE event stream (#136)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/stream",
+        summary: "Tenant-scoped Server-Sent Events live update stream",
+        access: perm("tenant.view"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -778,6 +1046,10 @@ pub fn router(state: MgmtState) -> Router {
         )
         .route("/api/v1/health/server", get(server_health))
         .route("/api/v1/health/server/{id}/mute", post(server_health_mute))
+        .route("/api/v1/stream", get(crate::console::sse_stream))
+        .merge(super::approvals::routes())
+        .merge(super::m2_controls::routes())
+        .merge(super::osquery::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             resolve_client_ip_middleware,
@@ -800,7 +1072,7 @@ const RESOLVED_CLIENT_IP_HEADER: HeaderName =
 /// whose support-access dial requires a support PIN (#128).
 const SUPPORT_PIN_HEADER: HeaderName = HeaderName::from_static("x-palisade-support-pin");
 
-async fn resolve_client_ip_middleware(
+pub(crate) async fn resolve_client_ip_middleware(
     State(state): State<MgmtState>,
     mut req: AxumRequest,
     next: Next,
@@ -852,7 +1124,7 @@ async fn resolve_client_ip_middleware(
     next.run(req).await
 }
 
-fn client_ip_from_headers(headers: &HeaderMap) -> String {
+pub(crate) fn client_ip_from_headers(headers: &HeaderMap) -> String {
     headers
         .get(&RESOLVED_CLIENT_IP_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -862,7 +1134,7 @@ fn client_ip_from_headers(headers: &HeaderMap) -> String {
         .to_owned()
 }
 
-fn next_id_or_500(state: &MgmtState) -> Result<Uuid7, Box<Response>> {
+pub(crate) fn next_id_or_500(state: &MgmtState) -> Result<Uuid7, Box<Response>> {
     state.try_next_id().map_err(|msg| {
         Box::new(problem_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -873,7 +1145,7 @@ fn next_id_or_500(state: &MgmtState) -> Result<Uuid7, Box<Response>> {
     })
 }
 
-fn request_id_from_headers(headers: &HeaderMap) -> String {
+pub(crate) fn request_id_from_headers(headers: &HeaderMap) -> String {
     headers
         .get(&crate::http::REQUEST_ID)
         .and_then(|v| v.to_str().ok())
@@ -881,7 +1153,7 @@ fn request_id_from_headers(headers: &HeaderMap) -> String {
         .to_owned()
 }
 
-fn user_agent_from_headers(headers: &HeaderMap) -> String {
+pub(crate) fn user_agent_from_headers(headers: &HeaderMap) -> String {
     headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -889,7 +1161,7 @@ fn user_agent_from_headers(headers: &HeaderMap) -> String {
         .to_owned()
 }
 
-fn problem_resp(
+pub(crate) fn problem_resp(
     status: StatusCode,
     slug: &'static str,
     title: &'static str,
@@ -905,7 +1177,7 @@ fn problem_resp(
     .into_response()
 }
 
-fn forbidden_missing_perm(perm: &'static str) -> Response {
+pub(crate) fn forbidden_missing_perm(perm: &'static str) -> Response {
     Problem {
         status: StatusCode::FORBIDDEN,
         slug: "forbidden",
@@ -917,7 +1189,7 @@ fn forbidden_missing_perm(perm: &'static str) -> Response {
     .into_response()
 }
 
-fn parse_query_map(raw: Option<&str>) -> BTreeMap<String, String> {
+pub(crate) fn parse_query_map(raw: Option<&str>) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     if let Some(q) = raw {
         for (k, v) in form_urlencoded::parse(q.as_bytes()) {
@@ -927,7 +1199,9 @@ fn parse_query_map(raw: Option<&str>) -> BTreeMap<String, String> {
     map
 }
 
-fn decode_json_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Box<Response>> {
+pub(crate) fn decode_json_body<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, Box<Response>> {
     serde_json::from_slice(bytes).map_err(|e| {
         Box::new(problem_resp(
             StatusCode::BAD_REQUEST,
@@ -938,12 +1212,12 @@ fn decode_json_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, B
     })
 }
 
-struct AuthContext {
-    principal: Principal,
+pub(crate) struct AuthContext {
+    pub(crate) principal: Principal,
     header_pinned: bool,
-    client_ip: String,
-    now_secs: i64,
-    is_write: bool,
+    pub(crate) client_ip: String,
+    pub(crate) now_secs: i64,
+    pub(crate) is_write: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1015,7 +1289,7 @@ fn enforce_tenant_policies(
     Ok(())
 }
 
-fn authenticate_request_context(
+pub(crate) fn authenticate_request_context(
     state: &MgmtState,
     headers: &HeaderMap,
     method: &Method,
@@ -1503,7 +1777,7 @@ async fn authorize_request_inner(
     }
 }
 
-async fn authorize_request(
+pub(crate) async fn authorize_request(
     state: &MgmtState,
     headers: &HeaderMap,
     method: &Method,
@@ -1540,7 +1814,7 @@ async fn authorize_object_request(
     authorize_request_inner(state, headers, method, access, Some(&res_ref), false).await
 }
 
-fn resolve_principal(
+pub(crate) fn resolve_principal(
     state: &MgmtState,
     headers: &HeaderMap,
     client_ip: &str,
@@ -1681,7 +1955,7 @@ fn resolve_principal(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn audit_action_required(
+pub(crate) async fn audit_action_required(
     state: &MgmtState,
     principal: &Principal,
     headers: &HeaderMap,
@@ -5210,6 +5484,15 @@ async fn policies_publish(
                 req.ticket_ref,
             )
             .await;
+            state.publish_live_event(
+                &principal.acting_tenant,
+                "policy.published",
+                json!({
+                    "policy_id": rev.policy_id,
+                    "revision_no": rev.revision_no,
+                    "content_sha256": rev.content_sha256,
+                }),
+            );
             (StatusCode::CREATED, axum::Json(rev)).into_response()
         }
         Err(e) => policy_err_response(e),
@@ -5372,6 +5655,15 @@ async fn policies_rollback(
                 req.ticket_ref,
             )
             .await;
+            state.publish_live_event(
+                &principal.acting_tenant,
+                "policy.rolled_back",
+                json!({
+                    "policy_id": rev.policy_id,
+                    "revision_no": rev.revision_no,
+                    "content_sha256": rev.content_sha256,
+                }),
+            );
             (StatusCode::CREATED, axum::Json(rev)).into_response()
         }
         Err(e) => policy_err_response(e),
@@ -5763,6 +6055,14 @@ async fn deploy_start(State(state): State<MgmtState>, headers: HeaderMap, body: 
                 req.ticket_ref,
             )
             .await;
+            state.publish_live_event(
+                &principal.acting_tenant,
+                "deployment.started",
+                json!({
+                    "deployment_id": dep.id,
+                    "items": dep.items.len(),
+                }),
+            );
             (StatusCode::CREATED, axum::Json(dep)).into_response()
         }
         Err(e) => deploy_err_response(e),

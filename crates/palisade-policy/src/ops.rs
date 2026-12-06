@@ -981,6 +981,22 @@ impl CompiledCriterion {
                 }
                 raw
             }
+            Field::PathRequested => {
+                let Some(path) = &facts.path else {
+                    notes.insert(Note::FactMissing);
+                    return Tri::Unknown;
+                };
+                let Some(requested) = path.requested.as_deref().filter(|s| !s.is_empty()) else {
+                    notes.insert(Note::FactMissing);
+                    return Tri::Unknown;
+                };
+                let raw = self.eval_requested_path(path, requested, ctx, notes);
+                if raw == Tri::Match && ctx.action.needs_identity() && !path.acl_proven() {
+                    notes.insert(Note::PathAclUnsafe);
+                    return Tri::Unknown;
+                }
+                raw
+            }
             field if field.is_path_location() => {
                 let Some(path) = &facts.path else {
                     notes.insert(Note::FactMissing);
@@ -1539,6 +1555,34 @@ impl CompiledCriterion {
         result
     }
 
+    /// Evaluates `path.requested` (#559) against the caller's pre-resolution
+    /// requested path without ever falling back to `path.path`.
+    fn eval_requested_path(
+        &self,
+        path: &PathFact,
+        requested: &str,
+        ctx: &EvalContext<'_>,
+        notes: &mut Notes,
+    ) -> Tri {
+        if path.short_name_unresolved {
+            notes.insert(Note::ShortNameUnresolved);
+            return Tri::Unknown;
+        }
+        let norm =
+            palisade_core::path::normalize_with(requested, &palisade_core::path::VolumeMap::new());
+        if !norm.is_resolved() {
+            notes.insert(Note::PathUnresolved);
+            return Tri::Unknown;
+        }
+        let exact = self.case_sensitive || path.case_sensitive_dir;
+        let bases = PathBases {
+            configured: ctx.variables,
+            media: path.media_mount.as_ref(),
+        };
+        let fact_stream = norm.stream().is_some();
+        self.eval_path_text(norm.as_str(), fact_stream, exact, bases, notes)
+    }
+
     /// One spelling of the object's path.
     fn eval_path_form(
         &self,
@@ -1662,7 +1706,9 @@ impl CompiledCriterion {
             // Text tests on `path.full` only count values that name a
             // stream when the fact is one, and only values that do not when
             // it is not.
-            Values::Text(values) if self.field == Field::PathFull => {
+            Values::Text(values)
+                if matches!(self.field, Field::PathFull | Field::PathRequested) =>
+            {
                 with_path_folded(raw, exact, |fact| {
                     Tri::from_bool(
                         values

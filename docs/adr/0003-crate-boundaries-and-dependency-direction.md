@@ -62,7 +62,9 @@ Option 3. The workspace has exactly these members:
 - A crate may depend on any crate to its left, never on one to its right. The four crates in
   braces are siblings and never depend on each other (in particular, `agent` never depends on
   `server`). They talk over IPC or the network using `proto` types.
-- `console` may depend only on `proto` (generated types).
+- `console` may depend only on `proto` (generated types). `server` may depend on `console` to mount
+  the server-rendered web console and embedded hashed static assets on the admin listener (#136);
+  the edge is strictly acyclic because `console` never depends on `server`.
 - Among workspace crates, `driver` may depend only on `core`, built `no_std`.
 - `agent` never depends on `server`, `axum`, `sqlx` or any HTTP server stack.
 - `policy` never depends on `tokio`, `reqwest`, `windows` or `windows-sys`.

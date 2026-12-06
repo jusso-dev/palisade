@@ -283,6 +283,7 @@ matcher.
 | `signer.issuer` | The common name of the leaf certificate's issuer. |
 | `signer.leaf_thumbprint` | The SHA-256 thumbprint of the leaf certificate. |
 | `path.full` | The normalised full path. |
+| `path.requested` | The caller's pre-resolution requested path prior to symlink, junction or reparse resolution (#559). Fails closed (unknown) when absent and never falls back to `path.full`. |
 | `path.directory` | The parent directory. |
 | `path.file_name` | The on-disk file name. |
 | `path.extension` | The file extension, without its leading dot. |

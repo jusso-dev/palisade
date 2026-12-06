@@ -365,3 +365,53 @@ name = "an unreported removable mount list stays unknown"
 criterion = { field = "path.full", operator = "starts_with", values = ["%REMOVABLE%"] }
 path = 'E:\Tools\Tool.exe'
 expect = "unknown"
+
+[[case]]
+name = "path.requested fails closed when absent and never falls back to path.full"
+criterion = { field = "path.requested", operator = "equals", values = ['C:\Tools\Tool.exe'] }
+path = 'C:\Tools\Tool.exe'
+volume = "fixed"
+user_writable = false
+action = "allow"
+expect = "unknown"
+
+[[case]]
+name = "path.requested negation also fails closed when absent"
+criterion = { field = "path.requested", operator = "not_equals", values = ['C:\Other\Tool.exe'] }
+path = 'C:\Tools\Tool.exe'
+expect = "unknown"
+
+[[case]]
+name = "path.requested matches the pre-resolution junction path rather than the resolved target"
+criterion = { field = "path.requested", operator = "equals", values = ['C:\Links\App\Tool.exe'] }
+path = 'C:\RealTarget\Tool.exe'
+requested = 'C:\Links\App\Tool.exe'
+volume = "fixed"
+user_writable = false
+action = "allow"
+expect = "match"
+
+[[case]]
+name = "path.requested does not match the resolved target when requested differs"
+criterion = { field = "path.requested", operator = "equals", values = ['C:\RealTarget\Tool.exe'] }
+path = 'C:\RealTarget\Tool.exe'
+requested = 'C:\Links\App\Tool.exe'
+expect = "no_match"
+
+[[case]]
+name = "path.requested refuses to match allow rules when final path ACL is unsafe"
+criterion = { field = "path.requested", operator = "equals", values = ['C:\Links\App\Tool.exe'] }
+path = 'C:\Users\Alice\Tool.exe'
+requested = 'C:\Links\App\Tool.exe'
+volume = "fixed"
+user_writable = true
+action = "allow"
+expect = "unknown"
+
+[[case]]
+name = "path.requested supports wildcards and variable expansion"
+criterion = { field = "path.requested", operator = "wildcard", values = ['%WINDIR%\Links\*.exe'] }
+path = 'C:\Program Files\Vendor\Tool.exe'
+requested = 'C:\Windows\Links\Tool.exe'
+variables = { WINDIR = ['C:\Windows'] }
+expect = "match"

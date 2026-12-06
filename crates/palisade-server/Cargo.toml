@@ -41,6 +41,9 @@ palisade-fileid = { workspace = true }
 # recommendations (#74), and the evaluator that replays recorded events for
 # the lookback and readiness report (#71).
 palisade-policy = { workspace = true }
+# Server-rendered web console UI, branding, message designer and embedded
+# hashed static assets mounted on the admin listener (#136, #137, #147, #148).
+palisade-console = { workspace = true }
 miniz_oxide = { workspace = true }
 pdf-writer = { workspace = true }
 regex-automata = { workspace = true }

@@ -195,6 +195,11 @@ pub struct PathFact {
     /// File-bound media evidence. Without a provider, callers may supply
     /// their own mounted roots through [`PathVariables`].
     pub media_mount: Option<MediaMount>,
+    /// The caller's pre-resolution requested path before symlink, junction or
+    /// reparse resolution (#559). `None` when no kernel minifilter observed it;
+    /// `path.requested` criteria fail closed (`Unknown`) when absent and never
+    /// fall back to [`Self::path`].
+    pub requested: Option<String>,
 }
 
 impl PathFact {
@@ -214,7 +219,15 @@ impl PathFact {
             bus: None,
             user_can_change_acl: None,
             media_mount: None,
+            requested: None,
         }
+    }
+
+    /// The same path fact, with the pre-resolution requested path set (#559).
+    #[must_use]
+    pub fn with_requested(mut self, requested: impl Into<String>) -> Self {
+        self.requested = Some(requested.into());
+        self
     }
 
     /// The same path fact, with the volume kind set.

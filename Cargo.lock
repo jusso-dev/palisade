@@ -1636,6 +1636,7 @@ dependencies = [
  "if-addrs",
  "jiff",
  "miniz_oxide",
+ "palisade-console",
  "palisade-core",
  "palisade-fileid",
  "palisade-policy",

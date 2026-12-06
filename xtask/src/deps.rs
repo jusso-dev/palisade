@@ -24,7 +24,16 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &["palisade-core", "palisade-fileid", "palisade-policy"],
     ),
     ("palisade-agent", PROTO_USERS),
-    ("palisade-server", PROTO_USERS),
+    (
+        "palisade-server",
+        &[
+            "palisade-core",
+            "palisade-fileid",
+            "palisade-policy",
+            "palisade-proto",
+            "palisade-console",
+        ],
+    ),
     ("palisade-cli", PROTO_USERS),
     ("palisade-tray", PROTO_USERS),
     ("palisade-console", &["palisade-proto"]),
