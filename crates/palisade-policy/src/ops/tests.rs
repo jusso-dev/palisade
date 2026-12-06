@@ -1405,6 +1405,100 @@ fn path_location_facts() {
 }
 
 #[test]
+fn path_requested_fails_closed_and_evaluates_pre_resolution_path() {
+    use crate::demand::FactSet;
+    use crate::engine::cache::{KeySeed, object_key};
+    use crate::unknown::VolumeKind;
+
+    assert_eq!(PathRequested.strength(), Some(Strength::Weak));
+    assert_eq!(FactSet::of_field(PathRequested), FactSet::PATH);
+    assert!(!ObjectFacts::new().set(PathRequested, r"C:\Links\a.exe"));
+
+    let eq = compile(PathRequested, Equals, &[r"C:\Links\a.exe"]);
+    let ne = compile(PathRequested, NotEquals, &[r"C:\Other\a.exe"]);
+    let contains = compile(PathRequested, Contains, &[r"C:\Links"]);
+    let vars = PathVariables::new();
+    let allow_ctx = EvalContext {
+        action: ActionKind::Allow,
+        variables: &vars,
+        context: &EvaluationContext::new(),
+    };
+    let deny_ctx = EvalContext {
+        action: ActionKind::Deny,
+        variables: &vars,
+        context: &EvaluationContext::new(),
+    };
+
+    // Absent PathFact -> Unknown (FactMissing).
+    let ev_none = eq.eval(&ObjectFacts::new(), &allow_ctx);
+    assert_eq!(ev_none.result, Unknown);
+    assert!(ev_none.notes.contains(Note::FactMissing));
+
+    // Present PathFact with requested = None -> Unknown even if path.full matches!
+    let base_fact = PathFact::new(r"C:\Links\a.exe", &VolumeMap::new())
+        .with_volume(VolumeKind::Fixed)
+        .with_user_writable(false);
+    let without_req = ObjectFacts::new().with_path(base_fact.clone());
+    assert_eq!(eq.eval(&without_req, &allow_ctx).result, Unknown);
+    assert_eq!(eq.eval(&without_req, &deny_ctx).result, Unknown);
+    assert_eq!(ne.eval(&without_req, &allow_ctx).result, Unknown);
+
+    // Empty requested string -> Unknown (FactMissing).
+    let empty_req = ObjectFacts::new().with_path(base_fact.clone().with_requested(""));
+    assert_eq!(eq.eval(&empty_req, &deny_ctx).result, Unknown);
+
+    // Unresolved requested path (e.g. unmapped NT device path) -> Unknown (PathUnresolved).
+    let unresolved = ObjectFacts::new().with_path(
+        base_fact
+            .clone()
+            .with_requested(r"\Device\HarddiskVolume9\Links\a.exe"),
+    );
+    let ev_unres = eq.eval(&unresolved, &deny_ctx);
+    assert_eq!(ev_unres.result, Unknown);
+    assert!(ev_unres.notes.contains(Note::PathUnresolved));
+
+    // Present requested path differing from canonical path.full.
+    let linked_safe = ObjectFacts::new().with_path(
+        PathFact::new(r"C:\RealTarget\a.exe", &VolumeMap::new())
+            .with_volume(VolumeKind::Fixed)
+            .with_user_writable(false)
+            .with_requested(r"C:\Links\a.exe"),
+    );
+    assert_eq!(eq.eval(&linked_safe, &allow_ctx).result, Match);
+    assert_eq!(eq.eval(&linked_safe, &deny_ctx).result, Match);
+    assert_eq!(contains.eval(&linked_safe, &deny_ctx).result, Match);
+    assert_eq!(ne.eval(&linked_safe, &deny_ctx).result, Match);
+    let eq_target = compile(PathRequested, Equals, &[r"C:\RealTarget\a.exe"]);
+    assert_eq!(eq_target.eval(&linked_safe, &deny_ctx).result, NoMatch);
+
+    // Allow rule fails closed when final path ACL is not proven safe.
+    let linked_writable = ObjectFacts::new().with_path(
+        PathFact::new(r"C:\Users\Alice\a.exe", &VolumeMap::new())
+            .with_volume(VolumeKind::Fixed)
+            .with_user_writable(true)
+            .with_requested(r"C:\Links\a.exe"),
+    );
+    let ev_acl = eq.eval(&linked_writable, &allow_ctx);
+    assert_eq!(ev_acl.result, Unknown);
+    assert!(ev_acl.notes.contains(Note::PathAclUnsafe));
+    assert_eq!(eq.eval(&linked_writable, &deny_ctx).result, Match);
+
+    // Cache key distinguishes requested path values.
+    let seed = KeySeed::new();
+    let k1 = object_key(&without_req, &vars, &seed);
+    let k2 = object_key(&linked_safe, &vars, &seed);
+    let linked_other = ObjectFacts::new().with_path(
+        PathFact::new(r"C:\RealTarget\a.exe", &VolumeMap::new())
+            .with_volume(VolumeKind::Fixed)
+            .with_user_writable(false)
+            .with_requested(r"C:\Links\b.exe"),
+    );
+    let k3 = object_key(&linked_other, &vars, &seed);
+    assert_ne!(k1, k2);
+    assert_ne!(k2, k3);
+}
+
+#[test]
 fn signer_criteria_only_trust_good_signatures() {
     let c = compile(SignerPublisher, Equals, &["Example Software Ltd"]);
     for (status, name) in [
@@ -1591,6 +1685,84 @@ fn pathological_patterns_match_in_linear_time() {
             Ok(()) | Err(CompileErrorKind::PatternTooLarge)
         ));
     });
+}
+
+#[test]
+fn path_requested_operators_and_fail_closed_edges() {
+    let mut f = ObjectFacts::new();
+    let mut pf = PathFact::new(r"C:\Real\bin\app.exe", &VolumeMap::new())
+        .with_requested(r"C:\Alias\tools\app.exe");
+    pf.user_writable = Some(false);
+    f.path = Some(pf);
+
+    for (op, pat, want) in [
+        (Equals, r"C:\Alias\tools\app.exe", Match),
+        (NotEquals, r"C:\Real\bin\app.exe", Match),
+        (StartsWith, r"C:\Alias\tools", Match),
+        (EndsWith, r"tools\app.exe", Match),
+        (Contains, r"\Alias\", Match),
+        (Wildcard, r"C:\Alias\**\*.exe", Match),
+        (Regex, r"^C:\\Alias\\tools\\app\.exe$", Match),
+        (Equals, r"C:\Real\bin\app.exe", NoMatch),
+    ] {
+        assert_eq!(
+            eval(&compile(PathRequested, op, &[pat]), &f),
+            want,
+            "{op:?}"
+        );
+    }
+
+    // Empty requested string fails closed to Unknown.
+    let mut empty_req = f.clone();
+    empty_req.path.as_mut().unwrap().requested = Some(String::new());
+    assert_eq!(
+        eval(
+            &compile(PathRequested, Equals, &[r"C:\Alias\tools\app.exe"]),
+            &empty_req
+        ),
+        Unknown
+    );
+
+    // Unresolved canonical path fails closed on PathRequested.
+    let mut unresolved = f.clone();
+    unresolved.path.as_mut().unwrap().short_name_unresolved = true;
+    assert_eq!(
+        eval(
+            &compile(PathRequested, Equals, &[r"C:\Alias\tools\app.exe"]),
+            &unresolved
+        ),
+        Unknown
+    );
+
+    // Non-ACL-proven path fails closed for Allow actions, still evaluates for Deny actions.
+    let mut unverified_acl = f.clone();
+    unverified_acl.path.as_mut().unwrap().user_writable = None;
+    let c = compile(PathRequested, Equals, &[r"C:\Alias\tools\app.exe"]);
+    let vars = PathVariables::new();
+    assert_eq!(
+        c.eval(
+            &unverified_acl,
+            &EvalContext {
+                action: ActionKind::Allow,
+                variables: &vars,
+                context: &NO_CONTEXT,
+            }
+        )
+        .result,
+        Unknown
+    );
+    assert_eq!(
+        c.eval(
+            &unverified_acl,
+            &EvalContext {
+                action: ActionKind::Deny,
+                variables: &vars,
+                context: &NO_CONTEXT,
+            }
+        )
+        .result,
+        Match
+    );
 }
 
 // --- Properties ----------------------------------------------------------

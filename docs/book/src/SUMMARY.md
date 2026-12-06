@@ -20,6 +20,7 @@
     - [Lab install](getting-started/lab-install.md)
     - [Enterprise deployment](../../deployment.md)
         - [Deployment examples](../../examples/deploy/README.md)
+    - [Osquery companion integration](../../integrations/osquery.md)
     - [Your first policy](getting-started/first-policy.md)
 
 # Reference
@@ -198,8 +199,10 @@
     - [Tamper protection and service privileges](../../security/tamper-protection.md)
     - [Key compromise runbook](../../security/key-compromise-runbook.md)
     - [Secret rotation runbook](../../security/secret-rotation.md)
+    - [Native code integrity recovery runbook](../../runbooks/native-ci-recovery.md)
     - [AV and EDR coexistence](../../security/av-edr-coexistence.md)
     - [AMSI provider scope](../../security/amsi-provider-scope.md)
+    - [Red-team and E8 assessor checklist](../../security/red-team-checklist.md)
     - [Hardening guide](security/hardening.md)
     - [Reporting a vulnerability](../../../SECURITY.md)
     - [Responsible use](../../responsible-use.md)

@@ -1484,6 +1484,7 @@ dependencies = [
  "windows-service",
  "windows-sys 0.61.2",
  "windows-version",
+ "yaml-rust2",
  "zeroize",
 ]
 
@@ -1577,6 +1578,7 @@ dependencies = [
  "jiff",
  "palisade-core",
  "proptest",
+ "quick-xml",
  "regex-automata",
  "regex-syntax",
  "schemars",
@@ -1625,19 +1627,24 @@ dependencies = [
 name = "palisade-server"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "axum",
  "base64 0.23.1",
  "clap",
  "form_urlencoded",
+ "hmac",
  "hyper",
  "hyper-util",
  "if-addrs",
+ "jiff",
  "miniz_oxide",
+ "palisade-console",
  "palisade-core",
  "palisade-fileid",
  "palisade-policy",
  "palisade-proto",
  "pdf-writer",
+ "regex-automata",
  "ring",
  "rusqlite",
  "rustls",
@@ -1645,6 +1652,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "socket2",
  "sqlx",

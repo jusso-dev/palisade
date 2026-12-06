@@ -1,0 +1,1084 @@
+//! Legacy rule-collection policy Intermediate Representation, hardened OS
+//! baseline, Palisade translator and GPO/local merge simulator (#86).
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use palisade_core::{Guid, Mode, ObjectType, RuleId};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Action, Criterion, Field, Match, PolicyDocument, Rule, RuleSet};
+use crate::native::ci::ir::deterministic_guid;
+use crate::native::os_ids::OS_WRITABLE_MACHINE_KEYS_PATH;
+
+/// Everyone SID (`S-1-1-0`), default rule target.
+pub const SID_EVERYONE: &str = "S-1-1-0";
+/// Built-in Administrators SID (`S-1-5-32-544`).
+pub const SID_ADMINISTRATORS: &str = "S-1-5-32-544";
+
+/// Path variables supported by legacy rule-collection policies (#86).
+pub const RULECOLL_PATH_VARS: &[&str] = &[
+    "%WINDIR%",
+    "%SYSTEM32%",
+    "%OSDRIVE%",
+    "%PROGRAMFILES%",
+    "%REMOVABLE%",
+    "%HOT%",
+];
+
+/// User-writable OS subfolders excluded from Exe, Dll, and Script baseline
+/// `%WINDIR%\*` / `%SYSTEM32%\*` rules (#86, ISM-1870).
+pub const HARDENED_COMMON_WRITABLE_PATHS: &[&str] = &[
+    OS_WRITABLE_MACHINE_KEYS_PATH,
+    "%SYSTEM32%\\spool\\drivers\\color\\*",
+    "%SYSTEM32%\\Tasks\\*",
+    "%WINDIR%\\Tasks\\*",
+    "%WINDIR%\\Temp\\*",
+];
+
+/// Additional user-writable OS subfolders excluded from Script baseline rules (#86).
+pub const HARDENED_SCRIPT_EXTRA_WRITABLE_PATHS: &[&str] = &[
+    "%SYSTEM32%\\Com\\dmp\\*",
+    "%SYSTEM32%\\FxsTmp\\*",
+    "%SYSTEM32%\\spool\\PRINTERS\\*",
+    "%SYSTEM32%\\spool\\SERVERS\\*",
+    "%WINDIR%\\Registration\\CRMLog\\*",
+    "%WINDIR%\\tracing\\*",
+];
+
+/// Rule collection type (`@Type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CollectionType {
+    /// Executables (`Exe`).
+    Exe,
+    /// Dynamic libraries (`Dll`).
+    Dll,
+    /// Scripts (`Script`).
+    Script,
+    /// Windows Installer packages (`Msi`).
+    Msi,
+    /// Packaged apps (`Appx`, publisher rules only).
+    Appx,
+    /// Hidden managed-installer collection (`ManagedInstaller`).
+    ManagedInstaller,
+}
+
+impl CollectionType {
+    /// Exact XML `@Type` attribute string.
+    #[must_use]
+    pub const fn as_xml(self) -> &'static str {
+        match self {
+            Self::Exe => "Exe",
+            Self::Dll => "Dll",
+            Self::Script => "Script",
+            Self::Msi => "Msi",
+            Self::Appx => "Appx",
+            Self::ManagedInstaller => "ManagedInstaller",
+        }
+    }
+
+    /// Parses an XML `@Type` string.
+    #[must_use]
+    pub fn from_xml(s: &str) -> Option<Self> {
+        match s {
+            "Exe" => Some(Self::Exe),
+            "Dll" => Some(Self::Dll),
+            "Script" => Some(Self::Script),
+            "Msi" => Some(Self::Msi),
+            "Appx" => Some(Self::Appx),
+            "ManagedInstaller" => Some(Self::ManagedInstaller),
+            _ => None,
+        }
+    }
+
+    /// Whether `RuleCollectionExtensions` is permitted on this collection.
+    #[must_use]
+    pub const fn supports_extensions(self) -> bool {
+        matches!(self, Self::Exe | Self::Dll)
+    }
+}
+
+/// Collection enforcement mode (`@EnforcementMode`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum EnforcementMode {
+    /// Not configured (note: OS still enforces if rules are present!).
+    #[default]
+    NotConfigured,
+    /// Enforcing allowlist.
+    Enabled,
+    /// Audit only.
+    AuditOnly,
+}
+
+impl EnforcementMode {
+    /// Exact XML attribute value.
+    #[must_use]
+    pub const fn as_xml(self) -> &'static str {
+        match self {
+            Self::NotConfigured => "NotConfigured",
+            Self::Enabled => "Enabled",
+            Self::AuditOnly => "AuditOnly",
+        }
+    }
+
+    /// Parses an XML attribute value.
+    #[must_use]
+    pub fn from_xml(s: &str) -> Option<Self> {
+        match s {
+            "NotConfigured" => Some(Self::NotConfigured),
+            "Enabled" => Some(Self::Enabled),
+            "AuditOnly" => Some(Self::AuditOnly),
+            _ => None,
+        }
+    }
+
+    /// Restrictiveness rank used in local merge semantics (`Enabled > AuditOnly > NotConfigured`).
+    #[must_use]
+    pub const fn restrictiveness(self) -> u8 {
+        match self {
+            Self::NotConfigured => 0,
+            Self::AuditOnly => 1,
+            Self::Enabled => 2,
+        }
+    }
+}
+
+/// Rule action (`@Action`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RuleAction {
+    /// Permit execution.
+    Allow,
+    /// Block execution.
+    Deny,
+}
+
+impl RuleAction {
+    /// Exact XML attribute value.
+    #[must_use]
+    pub const fn as_xml(self) -> &'static str {
+        match self {
+            Self::Allow => "Allow",
+            Self::Deny => "Deny",
+        }
+    }
+
+    /// Parses an XML attribute value.
+    #[must_use]
+    pub fn from_xml(s: &str) -> Option<Self> {
+        match s {
+            "Allow" => Some(Self::Allow),
+            "Deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// Hash type in `<FileHash Type="...">`.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum HashAlgorithm {
+    /// SHA-256 Authenticode (default).
+    #[default]
+    Sha256,
+    /// Flat-file SHA-256.
+    Sha256Flat,
+    /// SHA-1 (legacy compatibility).
+    Sha1,
+}
+
+impl HashAlgorithm {
+    /// Exact XML `@Type` attribute value.
+    #[must_use]
+    pub const fn as_xml(self) -> &'static str {
+        match self {
+            Self::Sha256 => "SHA256",
+            Self::Sha256Flat => "SHA256Flat",
+            Self::Sha1 => "SHA1",
+        }
+    }
+
+    /// Parses an XML `@Type` value.
+    #[must_use]
+    pub fn from_xml(s: &str) -> Option<Self> {
+        match s {
+            "SHA256" => Some(Self::Sha256),
+            "SHA256Flat" => Some(Self::Sha256Flat),
+            "SHA1" => Some(Self::Sha1),
+            _ => None,
+        }
+    }
+}
+
+/// One `<FileHash>` entry inside `<FileHashCondition>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHashEntry {
+    /// Hash algorithm (`SHA256`, `SHA256Flat`, `SHA1`).
+    pub algorithm: HashAlgorithm,
+    /// `0x`-prefixed uppercase hexadecimal digest.
+    pub data: String,
+    /// Optional `@SourceFileName`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file_name: Option<String>,
+    /// Optional `@SourceFileLength`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file_length: Option<u64>,
+}
+
+/// Condition of a rule or exception entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleCondition {
+    /// `<FilePublisherCondition>`.
+    Publisher {
+        /// Subject DN (`*` alone or literal subject DN).
+        publisher_name: String,
+        /// Product name (`*` alone or literal).
+        product_name: String,
+        /// Binary name (`*` or `?` alone or substring).
+        binary_name: String,
+        /// `BinaryVersionRange/@LowSection` (four dotted parts or `*`).
+        low_section: String,
+        /// `BinaryVersionRange/@HighSection` (four dotted parts or `*`).
+        high_section: String,
+    },
+    /// `<FilePathCondition>`.
+    Path {
+        /// Path pattern (1..=32767 chars).
+        path: String,
+    },
+    /// `<FileHashCondition>`.
+    Hash {
+        /// One or more `<FileHash>` entries.
+        hashes: Vec<FileHashEntry>,
+    },
+}
+
+/// One `FilePublisherRule`, `FilePathRule`, or `FileHashRule`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleCollectionRule {
+    /// Stable GUID (`@Id`).
+    pub id: Guid,
+    /// Rule name (1..=1024 chars).
+    pub name: String,
+    /// Rule description (0..=1024 chars).
+    #[serde(default)]
+    pub description: String,
+    /// Target user or group SID (`@UserOrGroupSid`).
+    pub user_or_group_sid: String,
+    /// `Allow` or `Deny`.
+    pub action: RuleAction,
+    /// Primary condition.
+    pub condition: RuleCondition,
+    /// Optional `<Exceptions>` (allowed on Publisher and Path rules; forbidden on Hash rules).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exceptions: Vec<RuleCondition>,
+    /// Optional Palisade back-reference for event attribution (#90).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backref: Option<RuleId>,
+}
+
+/// `ThresholdExtensions/Services/@EnforcementMode` (#86).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServicesEnforcementMode {
+    /// Not configured.
+    #[default]
+    NotConfigured,
+    /// Enforce on both user and non-user (SYSTEM/service) processes.
+    Enabled,
+    /// Enforce on services only.
+    ServicesOnly,
+}
+
+impl ServicesEnforcementMode {
+    /// Exact XML attribute value.
+    #[must_use]
+    pub const fn as_xml(self) -> &'static str {
+        match self {
+            Self::NotConfigured => "NotConfigured",
+            Self::Enabled => "Enabled",
+            Self::ServicesOnly => "ServicesOnly",
+        }
+    }
+
+    /// Parses an XML attribute value.
+    #[must_use]
+    pub fn from_xml(s: &str) -> Option<Self> {
+        match s {
+            "NotConfigured" => Some(Self::NotConfigured),
+            "Enabled" => Some(Self::Enabled),
+            "ServicesOnly" => Some(Self::ServicesOnly),
+            _ => None,
+        }
+    }
+}
+
+/// `RedstoneExtensions/SystemApps/@Allow` (#86).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SystemAppsAllow {
+    /// Automatically allow OS system apps (`Enabled`).
+    #[default]
+    Enabled,
+    /// Do not automatically allow OS system apps (`NotEnabled`).
+    NotEnabled,
+}
+
+impl SystemAppsAllow {
+    /// Exact XML attribute value.
+    #[must_use]
+    pub const fn as_xml(self) -> &'static str {
+        match self {
+            Self::Enabled => "Enabled",
+            Self::NotEnabled => "NotEnabled",
+        }
+    }
+
+    /// Parses an XML attribute value.
+    #[must_use]
+    pub fn from_xml(s: &str) -> Option<Self> {
+        match s {
+            "Enabled" => Some(Self::Enabled),
+            "NotEnabled" => Some(Self::NotEnabled),
+            _ => None,
+        }
+    }
+}
+
+/// `<RuleCollectionExtensions>` block (valid on `Exe` and `Dll` only; both
+/// `ThresholdExtensions` and `RedstoneExtensions` are always emitted together).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleCollectionExtensions {
+    /// `ThresholdExtensions/Services/@EnforcementMode`.
+    pub services: ServicesEnforcementMode,
+    /// `RedstoneExtensions/SystemApps/@Allow`.
+    pub system_apps: SystemAppsAllow,
+}
+
+/// One `<RuleCollection>` inside a [`RuleCollectionPolicy`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleCollection {
+    /// Collection type (`Exe`, `Dll`, `Script`, `Msi`, `Appx`, `ManagedInstaller`).
+    pub collection_type: CollectionType,
+    /// Enforcement mode.
+    pub enforcement_mode: EnforcementMode,
+    /// Ordered rules.
+    #[serde(default)]
+    pub rules: Vec<RuleCollectionRule>,
+    /// Optional `RuleCollectionExtensions` (`Exe` and `Dll` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<RuleCollectionExtensions>,
+}
+
+/// Root legacy rule-collection policy document (`Version="1"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleCollectionPolicy {
+    /// Schema version (always `1`).
+    pub version: u32,
+    /// Rule collections (unique by `collection_type`).
+    #[serde(default)]
+    pub collections: Vec<RuleCollection>,
+    /// Preserved raw `<PolicyExtensions>` elements from imported XML (never generated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_extensions: Vec<String>,
+}
+
+impl Default for RuleCollectionPolicy {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            collections: Vec::new(),
+            policy_extensions: Vec::new(),
+        }
+    }
+}
+
+/// Options controlling [`hardened_os_baseline`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaselineOptions {
+    /// Enforcement mode for all baseline collections (default `AuditOnly`).
+    pub mode: EnforcementMode,
+    /// Include the default Administrators `*` allow rule. Disabled by default
+    /// for Essential Eight compliance (ISM-0846).
+    pub include_administrators_wildcard: bool,
+    /// Include the `Dll` collection (recommended for ISM-1657).
+    pub include_dll: bool,
+    /// Additional user-writable folder paths discovered by a scanner (E05/E17).
+    pub extra_writable_paths: Vec<String>,
+    /// Optional `RuleCollectionExtensions` applied to `Exe` (and `Dll`).
+    pub extensions: Option<RuleCollectionExtensions>,
+}
+
+impl Default for BaselineOptions {
+    fn default() -> Self {
+        Self {
+            mode: EnforcementMode::AuditOnly,
+            include_administrators_wildcard: false,
+            include_dll: true,
+            extra_writable_paths: Vec::new(),
+            extensions: Some(RuleCollectionExtensions {
+                services: ServicesEnforcementMode::NotConfigured,
+                system_apps: SystemAppsAllow::Enabled,
+            }),
+        }
+    }
+}
+
+/// Builds the hardened OS baseline rule-collection policy with automatic
+/// user-writable subfolder exceptions (#86, ISM-1870).
+#[must_use]
+pub fn hardened_os_baseline(opts: &BaselineOptions) -> RuleCollectionPolicy {
+    let mode = if opts.mode == EnforcementMode::NotConfigured {
+        EnforcementMode::AuditOnly
+    } else {
+        opts.mode
+    };
+
+    let common_exceptions =
+        |extra_script: bool| -> Vec<RuleCondition> {
+            let mut ex: Vec<RuleCondition> = HARDENED_COMMON_WRITABLE_PATHS
+                .iter()
+                .map(|p| RuleCondition::Path {
+                    path: (*p).to_owned(),
+                })
+                .collect();
+            if extra_script {
+                ex.extend(HARDENED_SCRIPT_EXTRA_WRITABLE_PATHS.iter().map(|p| {
+                    RuleCondition::Path {
+                        path: (*p).to_owned(),
+                    }
+                }));
+            }
+            ex.extend(
+                opts.extra_writable_paths
+                    .iter()
+                    .map(|p| RuleCondition::Path { path: p.clone() }),
+            );
+            ex
+        };
+
+    let make_path_collection = |ct: CollectionType, script_extra: bool| -> RuleCollection {
+        let mut rules = Vec::new();
+        if opts.include_administrators_wildcard {
+            rules.push(RuleCollectionRule {
+                id: deterministic_guid(&format!("baseline:{}:admin", ct.as_xml())),
+                name: "(Baseline) Allow Administrators all files".into(),
+                description: "Allows members of local Administrators to run any file.".into(),
+                user_or_group_sid: SID_ADMINISTRATORS.into(),
+                action: RuleAction::Allow,
+                condition: RuleCondition::Path { path: "*".into() },
+                exceptions: Vec::new(),
+                backref: None,
+            });
+        }
+        rules.push(RuleCollectionRule {
+            id: deterministic_guid(&format!("baseline:{}:programfiles", ct.as_xml())),
+            name: "(Baseline) Allow Program Files".into(),
+            description: "Allows Everyone to run files from Program Files.".into(),
+            user_or_group_sid: SID_EVERYONE.into(),
+            action: RuleAction::Allow,
+            condition: RuleCondition::Path {
+                path: "%PROGRAMFILES%\\*".into(),
+            },
+            exceptions: Vec::new(),
+            backref: None,
+        });
+        rules.push(RuleCollectionRule {
+            id: deterministic_guid(&format!("baseline:{}:windir", ct.as_xml())),
+            name: "(Baseline) Allow Windows directory (hardened)".into(),
+            description:
+                "Allows Everyone to run OS files from %WINDIR% excluding user-writable subfolders."
+                    .into(),
+            user_or_group_sid: SID_EVERYONE.into(),
+            action: RuleAction::Allow,
+            condition: RuleCondition::Path {
+                path: "%WINDIR%\\*".into(),
+            },
+            exceptions: common_exceptions(script_extra),
+            backref: None,
+        });
+        RuleCollection {
+            collection_type: ct,
+            enforcement_mode: mode,
+            rules,
+            extensions: if ct.supports_extensions() {
+                opts.extensions
+            } else {
+                None
+            },
+        }
+    };
+
+    let mut collections = vec![make_path_collection(CollectionType::Exe, false)];
+    if opts.include_dll {
+        collections.push(make_path_collection(CollectionType::Dll, false));
+    }
+    collections.push(make_path_collection(CollectionType::Script, true));
+
+    // MSI collection
+    let mut msi_rules = Vec::new();
+    if opts.include_administrators_wildcard {
+        msi_rules.push(RuleCollectionRule {
+            id: deterministic_guid("baseline:Msi:admin"),
+            name: "(Baseline) Allow Administrators all installers".into(),
+            description: "Allows local Administrators to run all installer packages.".into(),
+            user_or_group_sid: SID_ADMINISTRATORS.into(),
+            action: RuleAction::Allow,
+            condition: RuleCondition::Path { path: "*".into() },
+            exceptions: Vec::new(),
+            backref: None,
+        });
+    }
+    msi_rules.push(RuleCollectionRule {
+        id: deterministic_guid("baseline:Msi:signed"),
+        name: "(Baseline) Allow digitally signed installers".into(),
+        description: "Allows Everyone to run digitally signed Windows Installer files.".into(),
+        user_or_group_sid: SID_EVERYONE.into(),
+        action: RuleAction::Allow,
+        condition: RuleCondition::Publisher {
+            publisher_name: "*".into(),
+            product_name: "*".into(),
+            binary_name: "*".into(),
+            low_section: "*".into(),
+            high_section: "*".into(),
+        },
+        exceptions: Vec::new(),
+        backref: None,
+    });
+    msi_rules.push(RuleCollectionRule {
+        id: deterministic_guid("baseline:Msi:windir_installer"),
+        name: "(Baseline) Allow %WINDIR%\\Installer".into(),
+        description: "Allows Everyone to run installer packages from %WINDIR%\\Installer.".into(),
+        user_or_group_sid: SID_EVERYONE.into(),
+        action: RuleAction::Allow,
+        condition: RuleCondition::Path {
+            path: "%WINDIR%\\Installer\\*".into(),
+        },
+        exceptions: Vec::new(),
+        backref: None,
+    });
+    collections.push(RuleCollection {
+        collection_type: CollectionType::Msi,
+        enforcement_mode: mode,
+        rules: msi_rules,
+        extensions: None,
+    });
+
+    // Appx collection (required whenever Exe is enforced so packaged apps aren't blocked)
+    collections.push(RuleCollection {
+        collection_type: CollectionType::Appx,
+        enforcement_mode: mode,
+        rules: vec![RuleCollectionRule {
+            id: deterministic_guid("baseline:Appx:all_signed"),
+            name: "(Baseline) Allow all signed packaged apps".into(),
+            description: "Allows Everyone to run all signed packaged apps.".into(),
+            user_or_group_sid: SID_EVERYONE.into(),
+            action: RuleAction::Allow,
+            condition: RuleCondition::Publisher {
+                publisher_name: "*".into(),
+                product_name: "*".into(),
+                binary_name: "*".into(),
+                low_section: "*".into(),
+                high_section: "*".into(),
+            },
+            exceptions: Vec::new(),
+            backref: None,
+        }],
+        extensions: None,
+    });
+
+    RuleCollectionPolicy {
+        version: 1,
+        collections,
+        policy_extensions: Vec::new(),
+    }
+}
+
+/// Simulates additive GPO merge over an ordered list of GPO policies (from
+/// farthest/highest precedence to closest to the device, where the closest GPO
+/// sets each collection's enforcement mode and GPO beats local policy; #86).
+#[must_use]
+pub fn simulate_merge(
+    gpos_farthest_to_closest: &[RuleCollectionPolicy],
+    local: Option<&RuleCollectionPolicy>,
+) -> RuleCollectionPolicy {
+    let mut by_type: BTreeMap<CollectionType, RuleCollection> = BTreeMap::new();
+
+    // Start from local policy if provided; GPOs override its mode and union rules.
+    if let Some(loc) = local {
+        for col in &loc.collections {
+            by_type.insert(col.collection_type, col.clone());
+        }
+    }
+
+    for gpo in gpos_farthest_to_closest {
+        for col in &gpo.collections {
+            by_type
+                .entry(col.collection_type)
+                .and_modify(|existing| {
+                    // Closest GPO determines enforcement mode when configured.
+                    if col.enforcement_mode != EnforcementMode::NotConfigured {
+                        existing.enforcement_mode = col.enforcement_mode;
+                    }
+                    let mut seen_ids: BTreeSet<Guid> =
+                        existing.rules.iter().map(|r| r.id).collect();
+                    for rule in &col.rules {
+                        if seen_ids.insert(rule.id) {
+                            existing.rules.push(rule.clone());
+                        }
+                    }
+                    if col.extensions.is_some() {
+                        existing.extensions = col.extensions;
+                    }
+                })
+                .or_insert_with(|| col.clone());
+        }
+    }
+
+    RuleCollectionPolicy {
+        version: 1,
+        collections: by_type.into_values().collect(),
+        policy_extensions: Vec::new(),
+    }
+}
+
+/// Simulates local policy merge semantics (`-Merge`): the more restrictive
+/// enforcement mode wins (`Enabled > AuditOnly > NotConfigured`) and duplicate
+/// rule IDs are deduplicated (#86).
+#[must_use]
+pub fn simulate_local_merge(policies: &[RuleCollectionPolicy]) -> RuleCollectionPolicy {
+    let mut by_type: BTreeMap<CollectionType, RuleCollection> = BTreeMap::new();
+    for pol in policies {
+        for col in &pol.collections {
+            by_type
+                .entry(col.collection_type)
+                .and_modify(|existing| {
+                    if col.enforcement_mode.restrictiveness()
+                        > existing.enforcement_mode.restrictiveness()
+                    {
+                        existing.enforcement_mode = col.enforcement_mode;
+                    }
+                    let mut seen_ids: BTreeSet<Guid> =
+                        existing.rules.iter().map(|r| r.id).collect();
+                    for rule in &col.rules {
+                        if seen_ids.insert(rule.id) {
+                            existing.rules.push(rule.clone());
+                        }
+                    }
+                })
+                .or_insert_with(|| col.clone());
+        }
+    }
+    RuleCollectionPolicy {
+        version: 1,
+        collections: by_type.into_values().collect(),
+        policy_extensions: Vec::new(),
+    }
+}
+
+/// Returns the 4-step clearing runbook required to safely remove a legacy
+/// rule-collection policy (#86).
+#[must_use]
+pub fn clearing_runbook() -> Vec<&'static str> {
+    vec![
+        "1. Apply an empty root policy document (Version=\"1\", no RuleCollection elements).",
+        "2. Stop telemetry / managed-installer origin tagging.",
+        "3. Set the Application Identity service (AppIDSvc) and associated drivers to demand start and stop them.",
+        "4. Delete cached legacy rule-collection policy files under OS_RULECOLL_CACHE_DIR if the service was stopped while enforcing.",
+    ]
+}
+
+/// Options for [`translate_to_rulecoll`].
+#[derive(Clone, Debug)]
+pub struct RuleCollTranslateOptions {
+    /// Enforcement mode applied to generated collections.
+    pub mode: EnforcementMode,
+    /// Whether to seed the policy with [`hardened_os_baseline`] first.
+    pub include_hardened_baseline: bool,
+    /// Baseline options when `include_hardened_baseline` is true.
+    pub baseline: BaselineOptions,
+    /// Optional directory-resolved map from account/group names to SIDs.
+    pub resolved_sids: BTreeMap<String, String>,
+}
+
+impl Default for RuleCollTranslateOptions {
+    fn default() -> Self {
+        Self {
+            mode: EnforcementMode::AuditOnly,
+            include_hardened_baseline: true,
+            baseline: BaselineOptions::default(),
+            resolved_sids: BTreeMap::new(),
+        }
+    }
+}
+
+/// Report emitted by [`translate_to_rulecoll`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleCollCompileReport {
+    /// Number of Palisade rules translated.
+    pub translated_rules: usize,
+    /// Rules that could not be translated, with reasons.
+    pub untranslatable: Vec<(RuleId, String)>,
+    /// Warnings produced during translation.
+    pub warnings: Vec<String>,
+}
+
+/// Error returned by rule-collection emission, parsing, or translation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleCollError {
+    /// XML syntax or limit error.
+    Xml(String),
+    /// Invalid field value or structure.
+    InvalidValue(String),
+    /// Unresolvable user/group name when SID resolution is required (#86).
+    UnresolvedSid(String),
+    /// Hash rule cannot carry exceptions (#86).
+    HashRuleWithExceptions(RuleId),
+}
+
+impl fmt::Display for RuleCollError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Xml(msg) => write!(f, "rule-collection XML error: {msg}"),
+            Self::InvalidValue(msg) => write!(f, "invalid rule-collection value: {msg}"),
+            Self::UnresolvedSid(name) => write!(f, "cannot resolve principal `{name}` to a SID"),
+            Self::HashRuleWithExceptions(id) => {
+                write!(f, "rule {id}: FileHashRule cannot carry exceptions")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RuleCollError {}
+
+/// Translates a Palisade [`PolicyDocument`] into a [`RuleCollectionPolicy`] (#86).
+pub fn translate_to_rulecoll(
+    doc: &PolicyDocument,
+    opts: &RuleCollTranslateOptions,
+) -> Result<(RuleCollectionPolicy, RuleCollCompileReport), RuleCollError> {
+    let eff_mode = match opts.mode {
+        EnforcementMode::NotConfigured => match doc.policy.mode {
+            Mode::Enforce => EnforcementMode::Enabled,
+            _ => EnforcementMode::AuditOnly,
+        },
+        other => other,
+    };
+
+    let mut policy = if opts.include_hardened_baseline {
+        let mut bopts = opts.baseline.clone();
+        bopts.mode = eff_mode;
+        hardened_os_baseline(&bopts)
+    } else {
+        RuleCollectionPolicy::default()
+    };
+
+    let mut report = RuleCollCompileReport::default();
+    let rule_sets_by_id: BTreeMap<_, &RuleSet> =
+        doc.rule_sets.iter().map(|rs| (rs.id, rs)).collect();
+
+    for rs_id in &doc.policy.rule_sets {
+        let Some(rs) = rule_sets_by_id.get(rs_id) else {
+            continue;
+        };
+        for rule in &rs.rules {
+            if !rule.enabled {
+                continue;
+            }
+            translate_rule_into_collections(&mut policy, rule, eff_mode, opts, &mut report)?;
+        }
+    }
+
+    Ok((policy, report))
+}
+
+fn translate_rule_into_collections(
+    policy: &mut RuleCollectionPolicy,
+    rule: &Rule,
+    mode: EnforcementMode,
+    opts: &RuleCollTranslateOptions,
+    report: &mut RuleCollCompileReport,
+) -> Result<(), RuleCollError> {
+    let action = match &rule.action {
+        Action::Allow {} => RuleAction::Allow,
+        Action::Deny(_) => RuleAction::Deny,
+        other => {
+            report.untranslatable.push((
+                rule.id,
+                format!(
+                    "action `{:?}` has no legacy rule-collection equivalent",
+                    other.kind()
+                ),
+            ));
+            return Ok(());
+        }
+    };
+
+    let mut pos: Vec<&Criterion> = Vec::new();
+    let mut neg: Vec<&Criterion> = Vec::new();
+    flatten_match(&rule.match_, false, &mut pos, &mut neg);
+
+    // Resolve user/group SID (default S-1-1-0).
+    let sid = resolve_rule_sid(&pos, opts)?;
+
+    // Determine target collection types.
+    let collections = target_collections(&rule.object_types);
+
+    // Build condition (Hash > Publisher > Path).
+    let (condition, is_hash) = if let Some(hc) = pos.iter().find(|c| {
+        matches!(
+            c.field,
+            Field::HashAuthenticodeSha256 | Field::HashSha256 | Field::HashSha1
+        )
+    }) {
+        let alg = match hc.field {
+            Field::HashAuthenticodeSha256 => HashAlgorithm::Sha256,
+            Field::HashSha256 => HashAlgorithm::Sha256Flat,
+            _ => HashAlgorithm::Sha1,
+        };
+        let hashes = hc
+            .values
+            .iter()
+            .map(|h| FileHashEntry {
+                algorithm: alg,
+                data: format!("0x{}", h.to_ascii_uppercase()),
+                source_file_name: None,
+                source_file_length: None,
+            })
+            .collect();
+        (RuleCondition::Hash { hashes }, true)
+    } else if let Some(pub_c) = pos.iter().find(|c| c.field == Field::SignerPublisher) {
+        let publisher = pub_c
+            .values
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "*".to_owned());
+        let product = pos
+            .iter()
+            .find(|c| c.field == Field::MetaProductName)
+            .and_then(|c| c.values.first().cloned())
+            .unwrap_or_else(|| "*".to_owned());
+        let binary = pos
+            .iter()
+            .find(|c| c.field == Field::MetaOriginalFilename)
+            .and_then(|c| c.values.first().cloned())
+            .unwrap_or_else(|| "*".to_owned());
+        (
+            RuleCondition::Publisher {
+                publisher_name: publisher,
+                product_name: product,
+                binary_name: binary,
+                low_section: "*".to_owned(),
+                high_section: "*".to_owned(),
+            },
+            false,
+        )
+    } else if let Some(path_c) = pos
+        .iter()
+        .find(|c| matches!(c.field, Field::PathFull | Field::PathDirectory))
+    {
+        let raw = path_c.values.first().cloned().unwrap_or_default();
+        if let Err(reason) = check_rulecoll_path_vars(&raw) {
+            report.untranslatable.push((rule.id, reason));
+            return Ok(());
+        }
+        let p = if path_c.field == Field::PathDirectory && !raw.ends_with('*') {
+            if raw.ends_with('\\') {
+                format!("{raw}*")
+            } else {
+                format!("{raw}\\*")
+            }
+        } else {
+            raw
+        };
+        (RuleCondition::Path { path: p }, false)
+    } else {
+        report.untranslatable.push((
+            rule.id,
+            "rule has no hash, publisher, or path condition translatable to legacy rule-collection"
+                .into(),
+        ));
+        return Ok(());
+    };
+
+    // Build exceptions from negated criteria.
+    let mut exceptions = Vec::new();
+    for nc in &neg {
+        if matches!(nc.field, Field::PathFull | Field::PathDirectory)
+            && let Some(p) = nc.values.first()
+        {
+            exceptions.push(RuleCondition::Path { path: p.clone() });
+        } else if matches!(nc.field, Field::HashAuthenticodeSha256 | Field::HashSha256)
+            && let Some(h) = nc.values.first()
+        {
+            exceptions.push(RuleCondition::Hash {
+                hashes: vec![FileHashEntry {
+                    algorithm: if nc.field == Field::HashAuthenticodeSha256 {
+                        HashAlgorithm::Sha256
+                    } else {
+                        HashAlgorithm::Sha256Flat
+                    },
+                    data: format!("0x{}", h.to_ascii_uppercase()),
+                    source_file_name: None,
+                    source_file_length: None,
+                }],
+            });
+        }
+    }
+
+    if is_hash && !exceptions.is_empty() {
+        return Err(RuleCollError::HashRuleWithExceptions(rule.id));
+    }
+
+    for ct in collections {
+        if ct == CollectionType::Appx && !matches!(condition, RuleCondition::Publisher { .. }) {
+            report.untranslatable.push((
+                rule.id,
+                "Appx collection supports Publisher rules only".into(),
+            ));
+            continue;
+        }
+        let rule_guid = deterministic_guid(&format!("rulecoll:{}:{}", ct.as_xml(), rule.id));
+        let col = ensure_collection(policy, ct, mode);
+        col.rules.push(RuleCollectionRule {
+            id: rule_guid,
+            name: rule.name.clone(),
+            description: rule.description.clone().unwrap_or_default(),
+            user_or_group_sid: sid.clone(),
+            action,
+            condition: condition.clone(),
+            exceptions: exceptions.clone(),
+            backref: Some(rule.id),
+        });
+    }
+    report.translated_rules += 1;
+    Ok(())
+}
+
+fn ensure_collection(
+    policy: &mut RuleCollectionPolicy,
+    ct: CollectionType,
+    mode: EnforcementMode,
+) -> &mut RuleCollection {
+    if let Some(pos) = policy
+        .collections
+        .iter()
+        .position(|c| c.collection_type == ct)
+    {
+        return &mut policy.collections[pos];
+    }
+    policy.collections.push(RuleCollection {
+        collection_type: ct,
+        enforcement_mode: mode,
+        rules: Vec::new(),
+        extensions: None,
+    });
+    let last = policy.collections.len() - 1;
+    &mut policy.collections[last]
+}
+
+fn target_collections(types: &[ObjectType]) -> Vec<CollectionType> {
+    if types.is_empty() {
+        return vec![CollectionType::Exe];
+    }
+    let mut out = BTreeSet::new();
+    for t in types {
+        match t {
+            ObjectType::Executable | ObjectType::Driver => {
+                out.insert(CollectionType::Exe);
+            }
+            ObjectType::Library => {
+                out.insert(CollectionType::Dll);
+            }
+            ObjectType::Script(_) => {
+                out.insert(CollectionType::Script);
+            }
+            ObjectType::Installer => {
+                out.insert(CollectionType::Msi);
+            }
+            ObjectType::PackagedApp => {
+                out.insert(CollectionType::Appx);
+            }
+            _ => {
+                out.insert(CollectionType::Exe);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn flatten_match<'a>(
+    node: &'a Match,
+    negated: bool,
+    pos: &mut Vec<&'a Criterion>,
+    neg: &mut Vec<&'a Criterion>,
+) {
+    match node {
+        Match::All(children) | Match::Any(children) => {
+            for ch in children {
+                flatten_match(ch, negated, pos, neg);
+            }
+        }
+        Match::Not(inner) => flatten_match(inner, !negated, pos, neg),
+        Match::Criterion(c) => {
+            if negated || !c.operator.is_positive() {
+                neg.push(c);
+            } else {
+                pos.push(c);
+            }
+        }
+        Match::Ref(_) => {}
+    }
+}
+
+fn resolve_rule_sid(
+    criteria: &[&Criterion],
+    opts: &RuleCollTranslateOptions,
+) -> Result<String, RuleCollError> {
+    if let Some(c) = criteria
+        .iter()
+        .find(|c| matches!(c.field, Field::UserSid | Field::UserGroups))
+        && let Some(val) = c.values.first()
+    {
+        if val.starts_with("S-1-") {
+            return Ok(val.clone());
+        }
+        if let Some(resolved) = opts.resolved_sids.get(val) {
+            return Ok(resolved.clone());
+        }
+        return Err(RuleCollError::UnresolvedSid(val.clone()));
+    }
+    if let Some(c) = criteria.iter().find(|c| c.field == Field::UserName)
+        && let Some(val) = c.values.first()
+    {
+        if let Some(resolved) = opts.resolved_sids.get(val) {
+            return Ok(resolved.clone());
+        }
+        return Err(RuleCollError::UnresolvedSid(val.clone()));
+    }
+    Ok(SID_EVERYONE.to_owned())
+}
+
+fn check_rulecoll_path_vars(path: &str) -> Result<(), String> {
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(end_rel) = path[i + 1..].find('%')
+        {
+            let var = &path[i..=i + 1 + end_rel];
+            let upper = var.to_ascii_uppercase();
+            if !RULECOLL_PATH_VARS.contains(&upper.as_str()) {
+                return Err(format!(
+                    "path variable `{var}` has no legacy rule-collection equivalent"
+                ));
+            }
+            i += end_rel + 2;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}

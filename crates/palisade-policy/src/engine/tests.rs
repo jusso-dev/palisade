@@ -1113,7 +1113,7 @@ mod properties {
     enum Change {
         None,
         Context(Box<crate::context::EvaluationContext>),
-        Path(Option<PathFact>),
+        Path(Option<Box<PathFact>>),
         State(DeviceState),
         Variables,
         Content(FactSet),
@@ -1123,7 +1123,7 @@ mod properties {
         prop_oneof![
             1 => Just(Change::None),
             3 => pool_facts().prop_map(|p| Change::Context(Box::new(p.context))),
-            3 => pool_facts().prop_map(|p| Change::Path(p.facts.path)),
+            3 => pool_facts().prop_map(|p| Change::Path(p.facts.path.map(Box::new))),
             2 => state().prop_map(Change::State),
             1 => Just(Change::Variables),
             3 => proptest::sample::subsequence(FactSet::ALL.classes().collect::<Vec<_>>(), 0..8)
@@ -1170,7 +1170,7 @@ mod properties {
                         match &change {
                             Change::None => {}
                             Change::Context(c) => second.context = (**c).clone(),
-                            Change::Path(p) => second.facts.path.clone_from(p),
+                            Change::Path(p) => second.facts.path = p.as_deref().cloned(),
                             Change::State(s) => s2 = *s,
                             Change::Variables => v = &v2,
                             Change::Content(kept) => first = restrict(&first, *kept),
@@ -1207,4 +1207,69 @@ mod properties {
             .join()
             .unwrap();
     }
+}
+
+#[test]
+fn path_requested_separates_cache_entries_and_fails_closed() {
+    let pol = policy(
+        vec![rule(
+            1,
+            crit("path.requested", "equals", r"C:\Alias\tools\app.exe"),
+            act("allow"),
+        )],
+        300,
+        1,
+    );
+    let state = DeviceState::of(&pol.document().policy);
+    let engine = Engine::new(pol, EngineConfig::default()).unwrap();
+    let clock = TestClock::at(10);
+    let vars = PathVariables::new();
+    let ctx = EvaluationContext::default();
+
+    let make_facts = |requested: Option<&str>| {
+        let mut pf = PathFact::new(r"C:\Real\bin\app.exe", &VolumeMap::new());
+        pf.user_writable = Some(false);
+        pf.volume = Some(VolumeKind::Fixed);
+        if let Some(req) = requested {
+            pf = pf.with_requested(req);
+        }
+        let mut f = ObjectFacts::new();
+        f.path = Some(pf);
+        f
+    };
+
+    let f_match = make_facts(Some(r"C:\Alias\tools\app.exe"));
+    let f_other = make_facts(Some(r"C:\Other\app.exe"));
+    let f_none = make_facts(None);
+
+    let eval_with = |facts: &ObjectFacts| {
+        let request = Request {
+            subject: Subject {
+                object_type: ObjectType::Executable,
+                facts,
+                variables: &vars,
+                context: &ctx,
+            },
+            computed: FactSet::ALL,
+            state: &state,
+            trace_id: TRACE,
+            file: Some(FILE),
+            session: None,
+            expires_before: None,
+        };
+        match engine.evaluate(&request, &clock) {
+            Outcome::Decided(Some(d)) => d.outcome(),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    };
+
+    assert_eq!(eval_with(&f_match), Verdict::Allowed);
+    // Same FileIdentity & canonical path, different requested path -> cache miss -> Blocked.
+    assert_eq!(eval_with(&f_other), Verdict::Blocked);
+    // Missing requested path (minifilter absent) -> fails closed -> Blocked (never falls back to canonical).
+    assert_eq!(eval_with(&f_none), Verdict::Blocked);
+    // Repeated matching request hits cache cleanly.
+    let hits_before = engine.cache_stats().hits;
+    assert_eq!(eval_with(&f_match), Verdict::Allowed);
+    assert_eq!(engine.cache_stats().hits, hits_before + 1);
 }

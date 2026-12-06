@@ -361,3 +361,19 @@ fn origin_reputation_flags_preserve_false_and_missing_values() {
         (Some(false), Some(true))
     );
 }
+
+#[test]
+fn rule_collection_8029_maps_host_enforced_action_to_context_info() {
+    let f: Fixture =
+        serde_json::from_slice(include_bytes!("fixtures/mappings/rc_8029_script.json")).unwrap();
+    let mut rec = f.record.into_record();
+    rec.fields
+        .insert("HostEnforcedAction".into(), "ConstrainedLanguage".into());
+    let set = MappingSet::builtin().unwrap();
+    let mapped = set.map(f.source, &rec, &[], &envelope()).unwrap();
+    let diag = mapped.event.native.unwrap().diagnostics.unwrap();
+    assert_eq!(
+        diag.context_info.as_ref().map(|t| t.as_str()),
+        Some("ConstrainedLanguage")
+    );
+}

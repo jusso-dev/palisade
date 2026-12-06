@@ -416,7 +416,8 @@ fn check_field(
         Field::PathFileName | Field::PathExtension if snapshot.facts.path.is_none() => {
             Some("missing_runtime_fact")
         }
-        Field::PathDriveType
+        Field::PathRequested
+        | Field::PathDriveType
         | Field::PathBus
         | Field::PathUserCanChangeAcl
         | Field::EnvVar

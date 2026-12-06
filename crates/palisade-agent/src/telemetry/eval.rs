@@ -524,6 +524,12 @@ struct TrackedProcess {
     image_path: Arc<str>,
     /// Opened image's final path for scoped process-tree matching.
     learning_path: Option<Arc<str>>,
+    /// Whole-file SHA-256 observed at process start, for host-scoped DLL rules (#104).
+    sha256: Option<[u8; 32]>,
+    /// Verified leaf publisher observed at process start, for DLL inheritance (#104).
+    publisher: Option<String>,
+    /// Whether the host image was allowed with strong identity (hash or trusted signer).
+    approved_by_strong_identity: bool,
     /// PE header checksum observed at process start, for `ImageMismatch` (#59).
     image_checksum: Option<u32>,
     /// PE header timestamp observed at process start, for `ImageMismatch` (#59).
@@ -538,6 +544,19 @@ struct TrackedProcess {
     /// True when this process or a tracked ancestor had a masquerade score at
     /// or above [`MASQUERADE_THRESHOLD`] (#55, #69).
     masquerading: bool,
+}
+
+/// Probes a running process's current working directory at image-load time (#104).
+///
+/// Windows ETW `Kernel-Process` `ImageLoad` records do not carry the process working
+/// directory, and a process's start-time CWD can become stale after `SetCurrentDirectory`.
+/// When no live probe (or kernel driver `ImageLoadMsg`) supplies a load-time CWD,
+/// [`ExecutionEvaluator`] leaves the load-time CWD unknown rather than reusing the
+/// start-time directory while preserving application-directory shadow detection.
+pub trait ProcessCwdProbe: Send + Sync + fmt::Debug {
+    /// Returns the process's current working directory observed at image-load time,
+    /// or `None` when unavailable.
+    fn current_dir(&self, process: ProcessKey) -> Option<String>;
 }
 
 /// Receives live execution, file-writer, and policy-evaluation updates from
@@ -586,6 +605,8 @@ pub struct EvalOutput {
     pub events: Vec<Event>,
     /// Policy decision made, if any.
     pub decision: Option<Decision>,
+    /// User-mode host-scoped DLL / hijack evaluation outcome for library loads (#104).
+    pub dll_decision: Option<crate::enforce::dll::DllDecision>,
     /// Learning outcome, if a [`LearningRecorder`] was attached and invoked.
     pub learning: Option<Observed>,
 }
@@ -699,6 +720,12 @@ pub struct ExecutionEvaluator {
     variables: PathVariables,
     user_folders: Option<Arc<dyn UserFolderResolver>>,
     decision_feed: Option<Arc<crate::eventlog::ingest::EngineDecisionFeed>>,
+    dll_evaluator: Arc<crate::enforce::dll::DllEvaluator>,
+    com_audit: Option<(
+        Arc<crate::enforce::com::ComIndex>,
+        Arc<Vec<crate::enforce::com::ComRule>>,
+    )>,
+    cwd_probe: Option<Arc<dyn ProcessCwdProbe>>,
     cache: Mutex<IdentityCache>,
     processes: Mutex<BTreeMap<ProcessKey, TrackedProcess>>,
     file_writers: Mutex<WriterTracker>,
@@ -738,6 +765,9 @@ impl ExecutionEvaluator {
             variables,
             user_folders: None,
             decision_feed: None,
+            dll_evaluator: Arc::new(crate::enforce::dll::DllEvaluator::default()),
+            com_audit: None,
+            cwd_probe: None,
             cache: Mutex::new(IdentityCache::new(DEFAULT_IDENTITY_CACHE_CAPACITY)),
             processes: Mutex::new(BTreeMap::new()),
             file_writers: Mutex::new(WriterTracker::default()),
@@ -805,6 +835,15 @@ impl ExecutionEvaluator {
         self
     }
 
+    /// Attaches a live [`ProcessCwdProbe`] so DLL search-order hijack checks (#104)
+    /// compare against the working directory observed at image-load time rather than
+    /// a potentially stale process start-time directory.
+    #[must_use]
+    pub fn with_cwd_probe(mut self, probe: Arc<dyn ProcessCwdProbe>) -> Self {
+        self.cwd_probe = Some(probe);
+        self
+    }
+
     /// Forwards Palisade execution/library/driver decisions `(pid, sha256, ts)`
     /// into the OS event-log ingestor's duplicate-suppression window (#207).
     #[must_use]
@@ -813,6 +852,25 @@ impl ExecutionEvaluator {
         feed: Arc<crate::eventlog::ingest::EngineDecisionFeed>,
     ) -> Self {
         self.decision_feed = Some(feed);
+        self
+    }
+
+    /// Configures host-scoped DLL and hijack audit evaluation for the driver-absent
+    /// user-mode image-load path (#104).
+    #[must_use]
+    pub fn with_dll_policy(mut self, config: crate::enforce::dll::DllPolicyConfig) -> Self {
+        self.dll_evaluator = Arc::new(crate::enforce::dll::DllEvaluator::new(config));
+        self
+    }
+
+    /// Configures user-mode COM `InprocServer32` audit attribution using `index` and `rules` (#107).
+    #[must_use]
+    pub fn with_com_audit(
+        mut self,
+        index: Arc<crate::enforce::com::ComIndex>,
+        rules: Arc<Vec<crate::enforce::com::ComRule>>,
+    ) -> Self {
+        self.com_audit = Some((index, rules));
         self
     }
 
@@ -1084,11 +1142,13 @@ impl ExecutionEvaluator {
             &user_vars,
             &context,
             &view,
+            Tiers::EMPTY,
         );
 
         let mut out = EvalOutput {
             events: Vec::new(),
             decision: decision.clone(),
+            dll_decision: None,
             learning: None,
         };
 
@@ -1163,11 +1223,26 @@ impl ExecutionEvaluator {
             out.learning = Some(status);
         }
 
+        let host_sha256 = bridged
+            .facts
+            .get(PolicyField::HashSha256)
+            .and_then(parse_sha256_hex);
+        let host_publisher = identity.as_ref().and_then(|id| {
+            id.trusted_signer()
+                .and_then(|s| s.publisher_dn.clone().or_else(|| s.publisher_name.clone()))
+        });
+        let approved_by_strong_identity = decision
+            .as_ref()
+            .is_some_and(|d| rule_authorizes_by_strong_identity(snap.policy().document(), d));
+
         self.track_process(
             process.key,
             TrackedProcess {
                 image_path: Arc::from(path),
                 learning_path,
+                sha256: host_sha256,
+                publisher: host_publisher,
+                approved_by_strong_identity,
                 image_checksum: process.image_checksum,
                 time_date_stamp: process.time_date_stamp,
                 process_context: context.process,
@@ -1428,6 +1503,22 @@ impl ExecutionEvaluator {
         };
 
         let user_vars = self.variables_for_user(user_sid.as_deref());
+        let extra_tiers = if load.kind == ImageKind::Library {
+            let host_is_elevated_or_system = tracked.as_ref().is_some_and(|p| {
+                p.token.elevated == Some(true) || p.token.is_system() == Some(true)
+            });
+            let host_approved_by_strong_identity = tracked
+                .as_ref()
+                .is_some_and(|p| p.approved_by_strong_identity);
+            self.dll_evaluator
+                .required_library_tiers(
+                    host_is_elevated_or_system,
+                    host_approved_by_strong_identity,
+                )
+                .union(com_audit_required_tiers(self.com_audit.as_ref(), path))
+        } else {
+            Tiers::EMPTY
+        };
         let (identity, bridged, decision) = self.resolve_and_evaluate(
             &active,
             path,
@@ -1436,6 +1527,7 @@ impl ExecutionEvaluator {
             &user_vars,
             &context,
             &view,
+            extra_tiers,
         );
 
         if let Some(learning) = &self.learning {
@@ -1521,6 +1613,126 @@ impl ExecutionEvaluator {
             ev.user = load.user.as_deref().cloned();
             out.events.push(ev);
         }
+
+        // Driver-absent user-mode DLL audit path (#104): evaluate host-scoped DLL
+        // rules, elevated-process writable-library hijacks, and search-order hijacks
+        // directly in user mode without deferring to the kernel driver. Always emits
+        // audit-only findings (`EventOutcome::Audited`, `EventMode::Audit`).
+        if load.kind == ImageKind::Library {
+            let host_info = build_dll_host_info(load.process, tracked.as_ref());
+            // Use the working directory observed at image-load time (when a live
+            // `ProcessCwdProbe` is attached), never the start-time `ProcInfo::cwd`
+            // which may be stale after `SetCurrentDirectory`.
+            let load_time_cwd = load
+                .process
+                .and_then(|key| self.cwd_probe.as_ref()?.current_dir(key));
+            let lib_req = build_dll_load_request(
+                path,
+                &host_info.image_path,
+                load_time_cwd.as_deref(),
+                identity.as_ref(),
+                &bridged.facts,
+            );
+            let dll_dec = self.dll_evaluator.evaluate(&host_info, &lib_req);
+            let has_actionable_audit = !dll_dec.audit_findings.is_empty()
+                || matches!(
+                    dll_dec.reason,
+                    crate::enforce::dll::DllDecisionReason::BlocklistDeny
+                        | crate::enforce::dll::DllDecisionReason::ExplicitDeny
+                        | crate::enforce::dll::DllDecisionReason::ElevatedHijackBlocked
+                        | crate::enforce::dll::DllDecisionReason::SearchOrderHijackBlocked
+                );
+            if has_actionable_audit {
+                let msg = format_dll_audit_message(path, &host_info.image_path, &dll_dec);
+                if let Some(mut ev) = new_event(
+                    EventType::LibraryDecision,
+                    EventOutcome::Audited,
+                    "dll_audit_finding",
+                    &msg,
+                    at,
+                ) {
+                    ev.mode = Some(EventMode::Audit);
+                    ev.file = Some(File {
+                        path_normalised: LongText::new(path).ok(),
+                        object_type: Some(ObjectType::Library),
+                        ..File::default()
+                    });
+                    ev.process = load.process.map(|key| palisade_proto::events::Process {
+                        pid: Some(key.pid),
+                        process_key: Name::new(super::tree::key_text(key)).ok(),
+                        image_path_normalised: LongText::new(host_info.image_path.as_str()).ok(),
+                        ..Default::default()
+                    });
+                    ev.user = load
+                        .user
+                        .as_deref()
+                        .cloned()
+                        .or_else(|| tracked.as_ref().and_then(|p| p.user.clone()));
+                    out.events.push(ev);
+                }
+            }
+
+            // Optional COM InprocServer32 candidate-registration audit attribution (#107).
+            // Because an ETW `ImageLoad` cannot identify which COM registration triggered
+            // the DLL load, emit candidate-registration audits tagged with hive and AppID
+            // rather than asserting a specific activation denial.
+            if let Some((ref com_index, ref com_rules)) = self.com_audit {
+                let provider = crate::enforce::com::infer_com_provider(&host_info.image_path);
+                for reg in com_index.registrations_for_server_path(path) {
+                    let com_req = crate::enforce::com::ComActivationRequest {
+                        clsid: reg.clsid.clone(),
+                        appid: reg.appid.clone(),
+                        display_name: reg.display_name.clone(),
+                        server_binary_path: Some(path.to_owned()),
+                        server_binary_sha256: lib_req.sha256,
+                        server_binary_publisher: lib_req.publisher.clone(),
+                        host_process: host_info.image_path.clone(),
+                        provider,
+                    };
+                    let (verdict, rule_id) =
+                        crate::enforce::com::evaluate_com_activation(com_rules, &com_req);
+                    if verdict == palisade_core::driver_abi::VerdictAction::Deny {
+                        let hive_label = match reg.hive {
+                            crate::enforce::com::RegistryHive::Hklm => "HKLM",
+                            crate::enforce::com::RegistryHive::Hkcu => "HKCU",
+                        };
+                        let appid_label = reg.appid.as_deref().unwrap_or("none");
+                        let msg = format!(
+                            "COM InprocServer32 candidate registration audit: CLSID {} (hive={hive_label}, appid={appid_label}, server={path}) loaded by `{}` matches denying COM policy (rule={:?}); image load cannot prove the governing registration.",
+                            reg.clsid, host_info.image_path, rule_id
+                        );
+                        if let Some(mut ev) = new_event(
+                            EventType::ComDecision,
+                            EventOutcome::Audited,
+                            "com_candidate_audit",
+                            &msg,
+                            at,
+                        ) {
+                            ev.mode = Some(EventMode::Audit);
+                            ev.file = Some(File {
+                                path_normalised: LongText::new(path).ok(),
+                                object_type: Some(ObjectType::Library),
+                                ..File::default()
+                            });
+                            ev.process = load.process.map(|key| palisade_proto::events::Process {
+                                pid: Some(key.pid),
+                                process_key: Name::new(super::tree::key_text(key)).ok(),
+                                ..Default::default()
+                            });
+                            ev.user = load
+                                .user
+                                .as_deref()
+                                .cloned()
+                                .or_else(|| tracked.as_ref().and_then(|p| p.user.clone()));
+                            out.events.push(ev);
+                        }
+                    }
+                }
+            }
+
+            out.dll_decision = Some(dll_dec);
+        }
+
         out.decision = decision;
         out
     }
@@ -1610,8 +1822,16 @@ impl ExecutionEvaluator {
         context.process = proc_rec.process_context.clone();
         context.user.is_service_account = proc_rec.is_service_account;
         context.session = session_context(proc_rec.user.as_ref());
-        let (identity, bridged, decision) =
-            self.resolve_and_evaluate(&active, path, None, known_type, &user_vars, &context, &view);
+        let (identity, bridged, decision) = self.resolve_and_evaluate(
+            &active,
+            path,
+            None,
+            known_type,
+            &user_vars,
+            &context,
+            &view,
+            Tiers::EMPTY,
+        );
         let object_type = known_type.or_else(|| written_object_type(identity.as_ref()?));
         tracing::trace!(
             pid = writer.pid, at_us = at.unix_micros(), identified = identity.is_some(),
@@ -1672,6 +1892,7 @@ impl ExecutionEvaluator {
         EvalOutput {
             events: Vec::new(),
             decision,
+            dll_decision: None,
             learning: Some(status),
         }
     }
@@ -1686,6 +1907,7 @@ impl ExecutionEvaluator {
         variables: &PathVariables,
         context: &EvaluationContext,
         view: &PolicyView<'_>,
+        extra_tiers: Tiers,
     ) -> (
         Option<FileIdentity>,
         crate::facts::Bridged,
@@ -1841,6 +2063,48 @@ impl ExecutionEvaluator {
             let req = bridged.request(object_type, variables, context, state, trace_id);
             extract_decision(active.evaluate(&req, &adapter).outcome)
         };
+        // Acquire any additional identity tiers required by host-scoped DLL
+        // rules or COM audit rules independently of the main policy's lazy
+        // tier decision (#104, #107).
+        let mut post_tiers = extra_tiers;
+        if known_type == Some(ObjectType::Executable) {
+            let host_strong = decision
+                .as_ref()
+                .is_some_and(|d| rule_authorizes_by_strong_identity(snap.policy().document(), d));
+            post_tiers = post_tiers.union(self.dll_evaluator.required_host_tiers(host_strong));
+        }
+        let missing_extra = missing_tiers(have_tiers, post_tiers);
+        let mut decision = decision;
+        if identity.is_some() && missing_extra != Tiers::EMPTY {
+            let next_tiers = have_tiers.union(missing_extra);
+            if let Some(sup_id) =
+                self.identifier
+                    .identify_version(path, next_tiers, &admin_sids, version.as_ref())
+            {
+                let mut sup_bridged = from_identity(&sup_id, &self.volumes);
+                sup_bridged.computed |= bridged.computed;
+                // Re-evaluate against the final identity snapshot so `decision`,
+                // `build_decision_event`, and process tracking always reflect the
+                // same file facts (preserving Allow when the file is unchanged).
+                if let Some(object_type) = known_type.or_else(|| written_object_type(&sup_id)) {
+                    let req = sup_bridged.request(object_type, variables, context, state, trace_id);
+                    if let Some(updated_dec) =
+                        extract_decision(active.evaluate(&req, &adapter).outcome)
+                    {
+                        decision = Some(updated_dec);
+                    }
+                }
+                identity = Some(sup_id);
+                have_tiers = next_tiers;
+                bridged = sup_bridged;
+                dirty = true;
+            }
+            // If the supplemental read returns `None` (e.g. file vanished or version
+            // changed after policy evaluation), preserve the policy-established
+            // `identity`, `bridged` (including its authorization hash), and `decision`,
+            // leaving unavailable supplemental facts absent/unknown rather than clearing
+            // established policy identity.
+        }
         if dirty && let (Some(key), Some(id)) = (cache_key, &identity) {
             self.cache
                 .lock()
@@ -2247,6 +2511,200 @@ impl TelemetrySink for EvaluatingSink {
     }
 }
 
+fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let (chunks, remainder) = trimmed.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    for (slot, chunk) in out.iter_mut().zip(chunks) {
+        let s = std::str::from_utf8(chunk).ok()?;
+        *slot = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn build_dll_host_info(
+    process_key: Option<ProcessKey>,
+    tracked: Option<&TrackedProcess>,
+) -> crate::enforce::dll::HostProcessInfo {
+    match tracked {
+        Some(proc_rec) => crate::enforce::dll::HostProcessInfo {
+            pid: process_key.map_or(0, |k| k.pid),
+            image_path: proc_rec.image_path.to_string(),
+            sha256: proc_rec.sha256,
+            publisher: proc_rec.publisher.clone(),
+            is_elevated: proc_rec.token.elevated == Some(true),
+            is_system: proc_rec.token.is_system() == Some(true),
+            approved_by_strong_identity: proc_rec.approved_by_strong_identity,
+            origin_installer_id: None,
+            approved_session_id: None,
+        },
+        None => crate::enforce::dll::HostProcessInfo {
+            pid: process_key.map_or(0, |k| k.pid),
+            image_path: String::new(),
+            sha256: None,
+            publisher: None,
+            is_elevated: false,
+            is_system: false,
+            approved_by_strong_identity: false,
+            origin_installer_id: None,
+            approved_session_id: None,
+        },
+    }
+}
+
+fn rule_authorizes_by_strong_identity(
+    doc: &palisade_policy::model::PolicyDocument,
+    decision: &Decision,
+) -> bool {
+    use palisade_policy::decision::ReasonCode;
+    if decision.outcome() != PolicyOutcome::Allowed {
+        return false;
+    }
+    match decision.reason_code() {
+        ReasonCode::SelfAllow => true,
+        ReasonCode::ExplicitAllow => {
+            let Some(matched) = decision.matched_rule() else {
+                return false;
+            };
+            doc.rule_sets
+                .iter()
+                .flat_map(|rs| &rs.rules)
+                .find(|r| r.id == matched.rule_id)
+                .is_some_and(|rule| match_requires_strong_identity(&rule.match_))
+        }
+        _ => false,
+    }
+}
+
+fn match_requires_strong_identity(node: &palisade_policy::model::Match) -> bool {
+    use palisade_policy::model::{Match, Strength};
+    match node {
+        Match::Criterion(c) => {
+            c.operator.is_positive()
+                && !c.field.is_weak_hash()
+                && (c.field.strength() == Some(Strength::Strong)
+                    || (c.field.is_signer() && c.field.strength() == Some(Strength::Medium)))
+        }
+        Match::All(children) => children.iter().any(match_requires_strong_identity),
+        Match::Any(children) => {
+            !children.is_empty() && children.iter().all(match_requires_strong_identity)
+        }
+        Match::Not(_) | Match::Ref(_) => false,
+    }
+}
+
+fn com_audit_required_tiers(
+    com_audit: Option<&(
+        Arc<crate::enforce::com::ComIndex>,
+        Arc<Vec<crate::enforce::com::ComRule>>,
+    )>,
+    path: &str,
+) -> Tiers {
+    let Some((index, rules)) = com_audit else {
+        return Tiers::EMPTY;
+    };
+    if index.registrations_for_server_path(path).is_empty() {
+        return Tiers::EMPTY;
+    }
+    let mut tiers = Tiers::EMPTY;
+    for rule in rules.iter() {
+        if rule.server_binary_sha256.is_some() {
+            tiers.insert(Tier::Hash);
+        }
+        if rule.server_binary_publisher.is_some() {
+            tiers.insert(Tier::Classify);
+            tiers.insert(Tier::Hash);
+            tiers.insert(Tier::Trust);
+        }
+    }
+    tiers
+}
+
+fn normalize_dir_for_compare(dir: &str) -> String {
+    let mut s = dir.trim().replace('/', "\\").to_ascii_lowercase();
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    if s.len() == 2 && s.as_bytes()[1] == b':' {
+        s.push('\\');
+    }
+    s
+}
+
+fn build_dll_load_request(
+    path: &str,
+    host_image_path: &str,
+    host_cwd: Option<&str>,
+    identity: Option<&FileIdentity>,
+    facts: &palisade_policy::facts::ObjectFacts,
+) -> crate::enforce::dll::LibraryLoadRequest {
+    let sha256 = facts
+        .get(PolicyField::HashSha256)
+        .and_then(parse_sha256_hex);
+    let publisher = identity.and_then(|id| {
+        id.trusted_signer()
+            .and_then(|s| s.publisher_dn.clone().or_else(|| s.publisher_name.clone()))
+    });
+    let product_name = facts
+        .get(PolicyField::MetaProductName)
+        .map(ToOwned::to_owned);
+    let non_admin_writable = facts.path.as_ref().and_then(|p| p.user_writable);
+    let lib_dir = path
+        .replace('/', "\\")
+        .rsplit_once('\\')
+        .map(|(d, _)| normalize_dir_for_compare(d))
+        .unwrap_or_default();
+    let host_dir = host_image_path
+        .replace('/', "\\")
+        .rsplit_once('\\')
+        .map(|(d, _)| normalize_dir_for_compare(d))
+        .unwrap_or_default();
+    let cwd_dir = host_cwd
+        .map(normalize_dir_for_compare)
+        .filter(|d| !d.is_empty());
+    let loaded_from_cwd_or_app_dir = !lib_dir.is_empty()
+        && ((!host_dir.is_empty() && lib_dir == host_dir)
+            || cwd_dir.as_deref().is_some_and(|cwd| lib_dir == cwd));
+
+    crate::enforce::dll::LibraryLoadRequest {
+        path: path.to_owned(),
+        sha256,
+        publisher,
+        product_name,
+        is_resource_only: false,
+        non_admin_writable,
+        origin_installer_id: None,
+        loaded_from_cwd_or_app_dir,
+    }
+}
+
+fn format_dll_audit_message(
+    path: &str,
+    host_path: &str,
+    decision: &crate::enforce::dll::DllDecision,
+) -> String {
+    let findings: Vec<&'static str> = decision
+        .audit_findings
+        .iter()
+        .map(|f| match f {
+            crate::enforce::dll::DllAuditFinding::SearchOrderHijack { .. } => "search_order_hijack",
+            crate::enforce::dll::DllAuditFinding::ElevatedWritableLibrary { .. } => {
+                "elevated_writable_library"
+            }
+        })
+        .collect();
+    format!(
+        "User-mode DLL audit ({:?}) for `{path}` loaded by `{host_path}` (rule={:?}, findings={findings:?}).",
+        decision.reason, decision.rule_id
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2508,6 +2966,586 @@ mod tests {
                 .unwrap()
                 .contains_key(&worker_key),
             "excluded parent must remain tracked in evaluator state"
+        );
+    }
+
+    #[test]
+    fn dll_evaluator_and_com_audit_emit_findings_in_driver_absent_image_load_path() {
+        use crate::enforce::com::{ComIndex, ComProvider, ComRegistration, ComRule, RegistryHive};
+        use crate::enforce::dll::{
+            DllAuditFinding, DllDecisionReason, DllPolicyConfig, HostMatcher, HostScopedDllRule,
+            LibraryMatcher,
+        };
+        use crate::telemetry::tree::{ProcInfo, TokenFacts};
+        use palisade_core::driver_abi::VerdictAction;
+        use palisade_core::platform::MonotonicTime;
+        use palisade_policy::engine::EngineConfig;
+
+        struct TestClock(i64);
+        impl Clock for TestClock {
+            fn now_utc(&self) -> UtcTime {
+                UtcTime(self.0)
+            }
+            fn monotonic(&self) -> MonotonicTime {
+                MonotonicTime(0)
+            }
+        }
+
+        #[derive(Debug)]
+        struct StubId;
+        impl FileIdentifier for StubId {
+            fn identify(
+                &self,
+                _path: &str,
+                _tiers: Tiers,
+                _admin_sids: &AdminSids,
+            ) -> Option<FileIdentity> {
+                Some(empty_id())
+            }
+        }
+
+        let policy_cache = Arc::new(PolicyCache::unenrolled(
+            EngineConfig::default(),
+            Arc::new(crate::policy_cache::BoundedSink::new(16)),
+        ));
+
+        #[derive(Debug, Default)]
+        struct MutableCwdProbe(Mutex<BTreeMap<ProcessKey, String>>);
+        impl ProcessCwdProbe for MutableCwdProbe {
+            fn current_dir(&self, process: ProcessKey) -> Option<String> {
+                self.0.lock().unwrap().get(&process).cloned()
+            }
+        }
+
+        let mut com_index = ComIndex::new();
+        com_index.upsert(ComRegistration {
+            clsid: "{72C24DD5-D70A-438B-8A42-98424B88AFB8}".into(),
+            appid: Some("{11111111-1111-1111-1111-111111111111}".into()),
+            display_name: Some("BlockedComUser".into()),
+            inproc_server32: Some(r"C:\Users\alice\Downloads\version.dll".into()),
+            local_server32: None,
+            hive: RegistryHive::Hkcu,
+        });
+        com_index.upsert(ComRegistration {
+            clsid: "{72C24DD5-D70A-438B-8A42-98424B88AFB8}".into(),
+            appid: Some("{22222222-2222-2222-2222-222222222222}".into()),
+            display_name: Some("BlockedComMachine".into()),
+            inproc_server32: Some(r"C:\Users\alice\Downloads\version.dll".into()),
+            local_server32: None,
+            hive: RegistryHive::Hklm,
+        });
+        let com_rules = vec![ComRule {
+            id: "deny-com-clsid".into(),
+            action: VerdictAction::Deny,
+            is_blocklist: true,
+            clsid: "{72C24DD5-D70A-438B-8A42-98424B88AFB8}".into(),
+            appid: None,
+            display_name_glob: None,
+            server_binary_sha256: None,
+            server_binary_publisher: None,
+            host_glob: None,
+            provider: ComProvider::AllHosts,
+        }];
+
+        let cwd_probe = Arc::new(MutableCwdProbe::default());
+        let evaluator = ExecutionEvaluator::new(
+            policy_cache,
+            Arc::new(StubId),
+            Arc::new(TestClock(1_800_000_000_000_000)),
+            VolumeMap::default(),
+            PathVariables::default(),
+        )
+        .with_dll_policy(DllPolicyConfig {
+            rules: vec![HostScopedDllRule {
+                rule_id: "deny-host-dll".into(),
+                action: VerdictAction::Deny,
+                is_blocklist: false,
+                exempt_from_elevated_hijack_check: false,
+                host: HostMatcher::PathGlob {
+                    pattern: r"*\admin_tool.exe".into(),
+                },
+                library: LibraryMatcher::FileName {
+                    name: "plugin.dll".into(),
+                },
+            }],
+            ..Default::default()
+        })
+        .with_com_audit(Arc::new(com_index), Arc::new(com_rules))
+        .with_cwd_probe(cwd_probe.clone());
+
+        // Start elevated host process in `C:\StartDir`, then simulate a directory
+        // change (`SetCurrentDirectory`) to `C:\Users\alice\Downloads` before image load.
+        let host_key = ProcessKey {
+            pid: 7001,
+            created: UtcTime(1_800_000_000_000_000),
+        };
+        let mut proc = ProcInfo::new(host_key, 4, r"C:\Apps\admin_tool.exe".into());
+        proc.image_path_normalised = Some(r"C:\Apps\admin_tool.exe".into());
+        proc.cwd = Some(r"C:\StartDir".into());
+        proc.token = TokenFacts {
+            user_sid: Some("S-1-5-21-1-1001".into()),
+            elevated: Some(true),
+            ..Default::default()
+        };
+        let _ = evaluator.evaluate_event(&TelemetryEvent::ProcessStart {
+            process: Box::new(proc),
+            ancestry: Vec::new(),
+        });
+        cwd_probe
+            .0
+            .lock()
+            .unwrap()
+            .insert(host_key, r"C:\Users\alice\Downloads".into());
+
+        // 1. Host-scoped DLL deny emits audit-only LibraryDecision finding.
+        let out_scoped = evaluator.evaluate_event(&TelemetryEvent::ImageLoad(ImageLoad {
+            process: Some(host_key),
+            user: None,
+            kind: ImageKind::Library,
+            image_path: r"C:\Apps\plugin.dll".into(),
+            image_path_normalised: Some(r"C:\Apps\plugin.dll".into()),
+            base: 0x1000,
+            size: 4096,
+            checksum: 0,
+            time_date_stamp: 0,
+            time: UtcTime(1_800_000_000_100_000),
+        }));
+        assert_eq!(
+            out_scoped.dll_decision.as_ref().map(|d| d.reason),
+            Some(DllDecisionReason::ExplicitDeny)
+        );
+        assert!(out_scoped.events.iter().any(|e| {
+            e.event_type == EventType::LibraryDecision
+                && e.outcome == EventOutcome::Audited
+                && e.action.as_str() == "dll_audit_finding"
+        }));
+
+        // 1b. Loading `version.dll` from the stale start-time CWD (`C:\StartDir`)
+        //     must NOT trigger SearchOrderHijack after the process changed directories.
+        let out_stale_cwd = evaluator.evaluate_event(&TelemetryEvent::ImageLoad(ImageLoad {
+            process: Some(host_key),
+            user: None,
+            kind: ImageKind::Library,
+            image_path: r"C:\StartDir\version.dll".into(),
+            image_path_normalised: Some(r"C:\StartDir\version.dll".into()),
+            base: 0x1800,
+            size: 4096,
+            checksum: 0,
+            time_date_stamp: 0,
+            time: UtcTime(1_800_000_000_150_000),
+        }));
+        assert!(
+            !out_stale_cwd
+                .dll_decision
+                .as_ref()
+                .unwrap()
+                .audit_findings
+                .iter()
+                .any(|f| matches!(f, DllAuditFinding::SearchOrderHijack { .. })),
+            "stale start-time CWD must not trigger SearchOrderHijack after chdir"
+        );
+
+        // 1c. Loading `version.dll` from the application directory (`C:\Apps`) still
+        //     triggers SearchOrderHijack even when the process CWD is elsewhere.
+        let out_app_dir = evaluator.evaluate_event(&TelemetryEvent::ImageLoad(ImageLoad {
+            process: Some(host_key),
+            user: None,
+            kind: ImageKind::Library,
+            image_path: r"C:\Apps\version.dll".into(),
+            image_path_normalised: Some(r"C:\Apps\version.dll".into()),
+            base: 0x1900,
+            size: 4096,
+            checksum: 0,
+            time_date_stamp: 0,
+            time: UtcTime(1_800_000_000_175_000),
+        }));
+        assert!(
+            out_app_dir
+                .dll_decision
+                .as_ref()
+                .unwrap()
+                .audit_findings
+                .iter()
+                .any(|f| matches!(f, DllAuditFinding::SearchOrderHijack { .. })),
+            "application-directory SearchOrderHijack detection must remain active"
+        );
+
+        // 2. Elevated host loading shadowing `version.dll` from its load-time CWD with
+        //    unknown ACL emits SearchOrderHijack, ElevatedWritableLibrary, and candidate
+        //    COM audits distinguishing HKCU and HKLM registrations + AppIDs!
+        let out_hijack = evaluator.evaluate_event(&TelemetryEvent::ImageLoad(ImageLoad {
+            process: Some(host_key),
+            user: None,
+            kind: ImageKind::Library,
+            image_path: r"C:\Users\alice\Downloads\version.dll".into(),
+            image_path_normalised: Some(r"C:\Users\alice\Downloads\version.dll".into()),
+            base: 0x2000,
+            size: 4096,
+            checksum: 0,
+            time_date_stamp: 0,
+            time: UtcTime(1_800_000_000_200_000),
+        }));
+        let dec = out_hijack.dll_decision.as_ref().unwrap();
+        assert_eq!(dec.reason, DllDecisionReason::ElevatedHijackBlocked);
+        assert!(
+            dec.audit_findings
+                .iter()
+                .any(|f| matches!(f, DllAuditFinding::SearchOrderHijack { .. }))
+        );
+        assert!(
+            dec.audit_findings
+                .iter()
+                .any(|f| matches!(f, DllAuditFinding::ElevatedWritableLibrary { .. }))
+        );
+        let com_events: Vec<&Event> = out_hijack
+            .events
+            .iter()
+            .filter(|e| {
+                e.event_type == EventType::ComDecision
+                    && e.outcome == EventOutcome::Audited
+                    && e.action.as_str() == "com_candidate_audit"
+            })
+            .collect();
+        assert_eq!(com_events.len(), 2);
+        assert!(com_events.iter().any(|e| {
+            let d = e.description.as_str();
+            d.contains("candidate registration audit")
+                && d.contains("hive=HKCU")
+                && d.contains("{11111111-1111-1111-1111-111111111111}")
+        }));
+        assert!(com_events.iter().any(|e| {
+            let d = e.description.as_str();
+            d.contains("candidate registration audit")
+                && d.contains("hive=HKLM")
+                && d.contains("{22222222-2222-2222-2222-222222222222}")
+        }));
+    }
+
+    #[test]
+    fn dll_and_com_tier_acquisition_metadata_and_cwd_guards() {
+        use crate::enforce::com::{ComIndex, ComProvider, ComRegistration, ComRule, RegistryHive};
+        use crate::enforce::dll::{
+            DllAuditFinding, DllPolicyConfig, HostMatcher, HostScopedDllRule, LibraryMatcher,
+        };
+        use crate::telemetry::tree::{ProcInfo, TokenFacts};
+        use palisade_core::driver_abi::VerdictAction;
+        use palisade_core::platform::MonotonicTime;
+        use palisade_policy::engine::EngineConfig;
+        use palisade_policy::model::{Criterion, Match, Operator};
+
+        struct TestClock(i64);
+        impl Clock for TestClock {
+            fn now_utc(&self) -> UtcTime {
+                UtcTime(self.0)
+            }
+            fn monotonic(&self) -> MonotonicTime {
+                MonotonicTime(0)
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct RecordingId {
+            seen: Mutex<Vec<(String, Tiers)>>,
+        }
+        impl FileIdentifier for RecordingId {
+            fn identify(
+                &self,
+                path: &str,
+                tiers: Tiers,
+                _admin_sids: &AdminSids,
+            ) -> Option<FileIdentity> {
+                self.seen.lock().unwrap().push((path.to_owned(), tiers));
+                Some(empty_id())
+            }
+        }
+
+        // Thread 10: match_requires_strong_identity rejects path-only / negated rules
+        // and accepts positive hash or verified publisher criteria.
+        let path_only = Match::Criterion(Criterion {
+            field: PolicyField::PathFull,
+            operator: Operator::Equals,
+            values: vec![r"C:\Apps\tool.exe".into()],
+            case_sensitive: None,
+            anchored: None,
+            match_ads: None,
+            include_sub_ous: None,
+            safety_critical: false,
+            signer: None,
+            target: None,
+            value_name: None,
+            arg_index: None,
+            evaluate: None,
+            set: None,
+        });
+        let hash_crit = Match::Criterion(Criterion {
+            field: PolicyField::HashSha256,
+            operator: Operator::Equals,
+            values: vec!["a".repeat(64)],
+            case_sensitive: None,
+            anchored: None,
+            match_ads: None,
+            include_sub_ous: None,
+            safety_critical: false,
+            signer: None,
+            target: None,
+            value_name: None,
+            arg_index: None,
+            evaluate: None,
+            set: None,
+        });
+        let publisher_crit = Match::Criterion(Criterion {
+            field: PolicyField::SignerPublisher,
+            operator: Operator::Equals,
+            values: vec!["CN=Acme Corp".into()],
+            case_sensitive: None,
+            anchored: None,
+            match_ads: None,
+            include_sub_ous: None,
+            safety_critical: false,
+            signer: None,
+            target: None,
+            value_name: None,
+            arg_index: None,
+            evaluate: None,
+            set: None,
+        });
+        assert!(!match_requires_strong_identity(&path_only));
+        assert!(match_requires_strong_identity(&hash_crit));
+        assert!(match_requires_strong_identity(&publisher_crit));
+        assert!(match_requires_strong_identity(&Match::All(vec![
+            path_only.clone(),
+            hash_crit.clone()
+        ])));
+        assert!(!match_requires_strong_identity(&Match::Any(vec![
+            path_only, hash_crit
+        ])));
+
+        // Thread 11 + 12 + 13: DLL/COM extra tiers are acquired independently of main
+        // policy, COM audit populates appid/display_name/provider, and missing CWD
+        // does not falsely assert `loaded_from_cwd_or_app_dir`.
+        let policy_cache = Arc::new(PolicyCache::unenrolled(
+            EngineConfig::default(),
+            Arc::new(crate::policy_cache::BoundedSink::new(16)),
+        ));
+        let recording = Arc::new(RecordingId::default());
+
+        let mut com_index = ComIndex::new();
+        com_index.upsert(ComRegistration {
+            clsid: "{11111111-2222-3333-4444-555555555555}".into(),
+            appid: Some("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}".into()),
+            display_name: Some("Acme.ScriptHelper".into()),
+            inproc_server32: Some(r"D:\Plugins\version.dll".into()),
+            local_server32: None,
+            hive: RegistryHive::Hklm,
+        });
+        // Scoped Allow requires appid + display_name + ScriptHost provider;
+        // if any of those were omitted, evaluate_com_activation would Deny and emit ComDecision!
+        let com_rules = vec![ComRule {
+            id: "allow-acme-scripthost".into(),
+            action: VerdictAction::Allow,
+            is_blocklist: false,
+            clsid: "{11111111-2222-3333-4444-555555555555}".into(),
+            appid: Some("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}".into()),
+            display_name_glob: Some("Acme.*".into()),
+            server_binary_sha256: None,
+            server_binary_publisher: None,
+            host_glob: None,
+            provider: ComProvider::ScriptHost,
+        }];
+
+        let evaluator = ExecutionEvaluator::new(
+            policy_cache,
+            recording.clone(),
+            Arc::new(TestClock(1_800_000_000_000_000)),
+            VolumeMap::default(),
+            PathVariables::default(),
+        )
+        .with_dll_policy(DllPolicyConfig {
+            rules: vec![HostScopedDllRule {
+                rule_id: "host-sha-lib-pub-prod".into(),
+                action: VerdictAction::Allow,
+                is_blocklist: false,
+                exempt_from_elevated_hijack_check: false,
+                host: HostMatcher::Sha256 { digest: [0x11; 32] },
+                library: LibraryMatcher::Publisher {
+                    subject: "CN=Acme".into(),
+                    product: Some("Acme Suite".into()),
+                },
+            }],
+            ..Default::default()
+        })
+        .with_com_audit(Arc::new(com_index), Arc::new(com_rules));
+
+        // Start elevated `wscript.exe` with NO known CWD (`cwd: None`).
+        let host_key = ProcessKey {
+            pid: 8001,
+            created: UtcTime(1_800_000_000_000_000),
+        };
+        let mut proc = ProcInfo::new(host_key, 4, r"C:\Windows\System32\wscript.exe".into());
+        proc.image_path_normalised = Some(r"C:\Windows\System32\wscript.exe".into());
+        proc.cwd = None;
+        proc.token = TokenFacts {
+            user_sid: Some("S-1-5-21-1-1001".into()),
+            elevated: Some(true),
+            ..Default::default()
+        };
+        let _ = evaluator.evaluate_event(&TelemetryEvent::ProcessStart {
+            process: Box::new(proc),
+            ancestry: Vec::new(),
+        });
+
+        // Load `D:\Plugins\version.dll` (neither host_dir nor known CWD).
+        let out = evaluator.evaluate_event(&TelemetryEvent::ImageLoad(ImageLoad {
+            process: Some(host_key),
+            user: None,
+            kind: ImageKind::Library,
+            image_path: r"D:\Plugins\version.dll".into(),
+            image_path_normalised: Some(r"D:\Plugins\version.dll".into()),
+            base: 0x3000,
+            size: 4096,
+            checksum: 0,
+            time_date_stamp: 0,
+            time: UtcTime(1_800_000_000_100_000),
+        }));
+
+        // Thread 11: verify host acquired Tier::Hash and library acquired Hash|Trust|Deep|Context.
+        let seen = recording.seen.lock().unwrap();
+        assert!(seen.iter().any(|(p, t)| {
+            p.eq_ignore_ascii_case(r"C:\Windows\System32\wscript.exe") && t.contains(Tier::Hash)
+        }));
+        assert!(seen.iter().any(|(p, t)| {
+            p.eq_ignore_ascii_case(r"D:\Plugins\version.dll")
+                && t.contains(Tier::Hash)
+                && t.contains(Tier::Trust)
+                && t.contains(Tier::Deep)
+                && t.contains(Tier::Context)
+        }));
+
+        // Thread 12: scoped COM Allow matched via appid + display_name + ScriptHost -> NO ComDecision deny!
+        assert!(
+            !out.events
+                .iter()
+                .any(|e| e.event_type == EventType::ComDecision),
+            "scoped COM allow rule must match using registration appid/display_name and inferred ScriptHost provider"
+        );
+
+        // Thread 13: with cwd=None and lib_dir != host_dir, SearchOrderHijack must NOT fire.
+        let dec = out.dll_decision.as_ref().unwrap();
+        assert!(
+            !dec.audit_findings
+                .iter()
+                .any(|f| matches!(f, DllAuditFinding::SearchOrderHijack { .. })),
+            "missing CWD must not falsely claim SearchOrderHijack for unrelated directory"
+        );
+    }
+
+    #[test]
+    fn supplemental_read_failure_preserves_established_policy_identity_and_hash() {
+        use crate::enforce::dll::{
+            DllPolicyConfig, HostMatcher, HostScopedDllRule, LibraryMatcher,
+        };
+        use crate::telemetry::tree::ProcInfo;
+        use palisade_core::driver_abi::VerdictAction;
+        use palisade_core::platform::MonotonicTime;
+        use palisade_policy::engine::EngineConfig;
+
+        struct TestClock(i64);
+        impl Clock for TestClock {
+            fn now_utc(&self) -> UtcTime {
+                UtcTime(self.0)
+            }
+            fn monotonic(&self) -> MonotonicTime {
+                MonotonicTime(0)
+            }
+        }
+
+        #[derive(Debug)]
+        struct FailOnTrustId;
+        impl FileIdentifier for FailOnTrustId {
+            fn identify(
+                &self,
+                _path: &str,
+                tiers: Tiers,
+                _admin_sids: &AdminSids,
+            ) -> Option<FileIdentity> {
+                if tiers.contains(Tier::Trust) {
+                    return None;
+                }
+                let ctx = IdentityContext::untrusted(0);
+                Some(identify_bytes(
+                    b"established-host-bytes",
+                    None,
+                    Tiers::only(Tier::Hash),
+                    &ctx,
+                ))
+            }
+        }
+
+        let policy_cache = Arc::new(PolicyCache::unenrolled(
+            EngineConfig::default(),
+            Arc::new(crate::policy_cache::BoundedSink::new(16)),
+        ));
+        let evaluator = ExecutionEvaluator::new(
+            policy_cache,
+            Arc::new(FailOnTrustId),
+            Arc::new(TestClock(1_800_000_000_000_000)),
+            VolumeMap::default(),
+            PathVariables::default(),
+        )
+        .with_dll_policy(DllPolicyConfig {
+            rules: vec![HostScopedDllRule {
+                rule_id: "host-pub-rule".into(),
+                action: VerdictAction::Allow,
+                is_blocklist: false,
+                exempt_from_elevated_hijack_check: false,
+                host: HostMatcher::Publisher {
+                    subject: "CN=Acme".into(),
+                },
+                library: LibraryMatcher::FileName {
+                    name: "helper.dll".into(),
+                },
+            }],
+            ..Default::default()
+        });
+
+        let host_key = ProcessKey {
+            pid: 9001,
+            created: UtcTime(1_800_000_000_000_000),
+        };
+        let mut proc = ProcInfo::new(host_key, 4, r"C:\Apps\host.exe".into());
+        proc.image_path_normalised = Some(r"C:\Apps\host.exe".into());
+        let out = evaluator.evaluate_event(&TelemetryEvent::ProcessStart {
+            process: Box::new(proc),
+            ancestry: Vec::new(),
+        });
+
+        let exec_ev = out
+            .events
+            .iter()
+            .find(|e| e.event_type == EventType::ExecDecision)
+            .expect("ExecDecision must be emitted");
+        assert!(
+            exec_ev
+                .file
+                .as_ref()
+                .and_then(|f| f.hashes.sha256)
+                .is_some(),
+            "supplemental Trust read failure must preserve established SHA-256 on decision event"
+        );
+        let tracked = evaluator
+            .processes
+            .lock()
+            .unwrap()
+            .get(&host_key)
+            .cloned()
+            .expect("host process must remain tracked");
+        assert!(
+            tracked.sha256.is_some(),
+            "supplemental Trust read failure must preserve tracked host SHA-256"
+        );
+        assert!(
+            tracked.publisher.is_none(),
+            "unavailable supplemental Trust fact must remain unknown"
         );
     }
 }

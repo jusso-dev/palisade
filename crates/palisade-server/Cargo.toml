@@ -17,14 +17,17 @@ name = "palisade-server"
 path = "src/main.rs"
 
 [dependencies]
+argon2 = { workspace = true }
 axum = { workspace = true, features = ["json", "matched-path", "tracing"] }
 # PEM files for the development PKI (#223).
 base64 = { workspace = true }
 clap = { workspace = true }
 form_urlencoded = { workspace = true }
+hmac = { workspace = true }
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true }
 if-addrs = { workspace = true }
+jiff = { workspace = true }
 # Path normalisation for path rule drafts (#74).
 palisade-core = { workspace = true, features = ["std"] }
 # The SNTP codec for the clock health check (#224), the agent-server
@@ -38,14 +41,20 @@ palisade-fileid = { workspace = true }
 # recommendations (#74), and the evaluator that replays recorded events for
 # the lookback and readiness report (#71).
 palisade-policy = { workspace = true }
+# Server-rendered web console UI, branding, message designer and embedded
+# hashed static assets mounted on the admin listener (#136, #137, #147, #148).
+palisade-console = { workspace = true }
 miniz_oxide = { workspace = true }
 pdf-writer = { workspace = true }
+regex-automata = { workspace = true }
+ring = { workspace = true }
 rusqlite = { workspace = true, features = ["cache", "fallible_uint"] }
 rustls = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha1 = { workspace = true }
 sha2 = { workspace = true }
 socket2 = { workspace = true }
 sqlx = { workspace = true }
@@ -64,7 +73,6 @@ palisade-fileid = { workspace = true, features = ["file-security"] }
 
 [dev-dependencies]
 tonic = { workspace = true, features = ["channel"] }
-ring = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 
 [lints]

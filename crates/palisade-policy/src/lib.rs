@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod migrate;
 pub mod mode;
 pub mod model;
+pub mod native;
 pub mod ops;
 pub mod precedence;
 #[doc(hidden)]
@@ -31,6 +32,7 @@ pub mod scripts;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod trace;
+pub mod trust;
 pub mod unknown;
 pub mod validate;
 

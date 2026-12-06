@@ -463,6 +463,7 @@ pub fn object_key(facts: &ObjectFacts, variables: &PathVariables, seed: &KeySeed
                 p.volume,
                 p.drive_type.as_deref(),
                 p.bus.as_deref(),
+                p.requested.as_deref(),
                 &p.media_mount,
             )
                 .hash(&mut h);

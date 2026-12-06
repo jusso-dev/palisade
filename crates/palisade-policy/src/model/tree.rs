@@ -437,7 +437,7 @@ macro_rules! define_fields {
 
         impl Field {
             /// Every field, in declaration order.
-            pub const ALL: [Self; 127] = [$(Self::$var,)*];
+            pub const ALL: [Self; 128] = [$(Self::$var,)*];
             /// The field family for [`super::PolicySettings::case_sensitivity_defaults`] (#328).
             #[must_use]
             pub const fn case_family(self) -> Option<super::CaseSensitivityFamily> {
@@ -569,6 +569,14 @@ define_fields!(
         M,
         Path,
         "The normalised full path."
+    ),
+    (
+        PathRequested,
+        "path.requested",
+        Path,
+        W,
+        Path,
+        "The caller's pre-resolution requested path prior to symlink, junction\nor reparse resolution (#559). Fails closed (unknown) when absent and\nnever falls back to `path.full`."
     ),
     (
         PathDirectory,

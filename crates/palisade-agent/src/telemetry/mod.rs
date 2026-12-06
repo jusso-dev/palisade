@@ -95,7 +95,12 @@ pub(crate) fn evaluating_monitor(
         .with_learning(learning)
         .with_inventory_observer(Arc::clone(&inventory) as Arc<dyn eval::InventoryObserver>)
         .with_user_folders(Arc::new(crate::platform::windows::user_folder_resolver()))
-        .with_decision_feed(decision_feed),
+        .with_decision_feed(decision_feed)
+        // Enable built-in elevated-hijack & search-order DLL audit defaults on the
+        // live ETW image-load path (#104). Operator-configured host-scoped DLL rules
+        // and COM audit rules from policy bundles are deferred to a follow-up once
+        // the policy bundle schema carries those sections (#104, #107).
+        .with_dll_policy(crate::enforce::dll::DllPolicyConfig::default()),
     );
     inventory.attach_catalog_sink(
         Arc::clone(&evaluator) as Arc<dyn crate::inventory::engine::CatalogChangeSink>

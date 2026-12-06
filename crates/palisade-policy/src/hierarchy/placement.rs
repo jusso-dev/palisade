@@ -493,4 +493,232 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn placement_validation_and_matching_covers_error_and_edge_paths() {
+        use super::super::Node;
+
+        let make_node =
+            |id: &str, name: &str, kind: &str, builtin: Option<&str>, allow: Option<bool>| {
+                let mut v = serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "kind": kind,
+                });
+                if let Some(b) = builtin {
+                    v["builtin"] = serde_json::json!(b);
+                }
+                if let Some(a) = allow {
+                    v["allow_auto_assignment"] = serde_json::json!(a);
+                }
+                serde_json::from_value::<Node>(v).unwrap()
+            };
+
+        let nid = |s: &str| NodeId(s.parse().unwrap());
+        let tenant_id = nid("01900000-0000-7000-8000-000000000001");
+        let other_tenant = nid("01900000-0000-7000-8000-000000000002");
+        let grp_ok = nid("01900000-0000-7000-8000-000000000010");
+        let grp_builtin = nid("01900000-0000-7000-8000-000000000011");
+        let grp_optout = nid("01900000-0000-7000-8000-000000000012");
+        let grp_other = nid("01900000-0000-7000-8000-000000000013");
+        let missing = nid("01900000-0000-7000-8000-000000000099");
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            tenant_id,
+            NodeInfo {
+                node: make_node(&tenant_id.to_string(), "T1", "tenant", None, None),
+                index: 0,
+                tenant: Some(tenant_id),
+            },
+        );
+        nodes.insert(
+            grp_ok,
+            NodeInfo {
+                node: make_node(&grp_ok.to_string(), "Workstations", "group", None, None),
+                index: 1,
+                tenant: Some(tenant_id),
+            },
+        );
+        nodes.insert(
+            grp_builtin,
+            NodeInfo {
+                node: make_node(
+                    &grp_builtin.to_string(),
+                    "Staging",
+                    "group",
+                    Some("staging"),
+                    None,
+                ),
+                index: 2,
+                tenant: Some(tenant_id),
+            },
+        );
+        nodes.insert(
+            grp_optout,
+            NodeInfo {
+                node: make_node(
+                    &grp_optout.to_string(),
+                    "Locked",
+                    "group",
+                    None,
+                    Some(false),
+                ),
+                index: 3,
+                tenant: Some(tenant_id),
+            },
+        );
+        nodes.insert(
+            grp_other,
+            NodeInfo {
+                node: make_node(&grp_other.to_string(), "OtherGrp", "group", None, None),
+                index: 4,
+                tenant: Some(other_tenant),
+            },
+        );
+
+        let r1: Uuid7 = "01900000-0000-7000-8000-000000000101".parse().unwrap();
+        let r2: Uuid7 = "01900000-0000-7000-8000-000000000102".parse().unwrap();
+        let r3: Uuid7 = "01900000-0000-7000-8000-000000000103".parse().unwrap();
+        let r4: Uuid7 = "01900000-0000-7000-8000-000000000104".parse().unwrap();
+        let r5: Uuid7 = "01900000-0000-7000-8000-000000000105".parse().unwrap();
+        let r6: Uuid7 = "01900000-0000-7000-8000-000000000106".parse().unwrap();
+
+        let rules = vec![
+            PlacementRule {
+                id: r1,
+                tenant: tenant_id,
+                order: 1,
+                target: grp_ok,
+                conditions: PlacementConditions {
+                    hostname: vec!["ws-*".to_owned()],
+                    ..Default::default()
+                },
+            },
+            // Duplicate id + duplicate order + non-existent target + empty conditions.
+            PlacementRule {
+                id: r1,
+                tenant: tenant_id,
+                order: 1,
+                target: missing,
+                conditions: PlacementConditions::default(),
+            },
+            // Non-tenant node + wrong-tenant target.
+            PlacementRule {
+                id: r2,
+                tenant: grp_ok,
+                order: 2,
+                target: grp_other,
+                conditions: PlacementConditions {
+                    directory_groups: vec!["not-a-sid".to_owned()],
+                    networks: vec!["not-a-cidr".to_owned()],
+                    tags: vec!["bad\u{0007}ctrl".to_owned()],
+                    ..Default::default()
+                },
+            },
+            // Built-in target.
+            PlacementRule {
+                id: r3,
+                tenant: tenant_id,
+                order: 3,
+                target: grp_builtin,
+                conditions: PlacementConditions {
+                    os: vec!["Windows 11".to_owned()],
+                    ..Default::default()
+                },
+            },
+            // Opt-out target.
+            PlacementRule {
+                id: r4,
+                tenant: tenant_id,
+                order: 4,
+                target: grp_optout,
+                conditions: PlacementConditions {
+                    tags: (0..=MAX_CONDITION_VALUES)
+                        .map(|i| format!("t{i}"))
+                        .collect(),
+                    ..Default::default()
+                },
+            },
+            // Valid rule with all condition fields.
+            PlacementRule {
+                id: r5,
+                tenant: tenant_id,
+                order: 0,
+                target: grp_ok,
+                conditions: PlacementConditions {
+                    directory_ou: vec!["OU=Corp,DC=example,DC=com".to_owned()],
+                    directory_groups: vec!["S-1-5-21-100-200-300-512".to_owned()],
+                    hostname: vec!["ws-*".to_owned()],
+                    networks: vec!["10.0.0.0/8".to_owned()],
+                    tags: vec!["prod".to_owned()],
+                    os: vec!["Windows 11".to_owned()],
+                },
+            },
+            PlacementRule {
+                id: r6,
+                tenant: tenant_id,
+                order: 5,
+                target: grp_ok,
+                conditions: PlacementConditions {
+                    hostname: vec!["   ".to_owned()],
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let mut errors = Vec::new();
+        let checked = check(&rules, &nodes, &mut errors);
+        assert!(errors.iter().any(|e| e.code == HierarchyCode::DuplicateId));
+        assert!(errors.iter().any(|e| e.message.contains("not a tenant")));
+        assert!(errors.iter().any(|e| e.message.contains("already used")));
+        assert!(errors.iter().any(|e| e.message.contains("does not exist")));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("not a group of this tenant"))
+        );
+        assert!(errors.iter().any(|e| e.message.contains("built in")));
+        assert!(errors.iter().any(|e| e.message.contains("opted out")));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("at least one condition"))
+        );
+        assert!(errors.iter().any(|e| e.message.contains("at most")));
+        assert!(errors.iter().any(|e| e.message.contains("not a SID")));
+        assert!(errors.iter().any(|e| e.message.contains("not a CIDR")));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("control or bidirectional"))
+        );
+        // Rules sorted by (order, id).
+        assert_eq!(checked[&tenant_id][0].order, 0);
+
+        // Exercise matches across groups, networks, tags, and OS prefix.
+        let full_cond = &rules[5].conditions;
+        let matching_facts = PlacementFacts {
+            directory_ou: Some("OU=Eng,OU=Corp,DC=example,DC=com".to_owned()),
+            directory_groups: vec!["S-1-5-21-100-200-300-512".to_owned()],
+            hostname: Some("WS-42".to_owned()),
+            ip: Some("10.1.2.3".parse().unwrap()),
+            tags: vec!["PROD".to_owned(), "extra".to_owned()],
+            os: Some("windows 11 enterprise".to_owned()),
+        };
+        assert!(matches(full_cond, &matching_facts));
+
+        // Each dimension failing independently returns false.
+        let mut bad_grp = matching_facts.clone();
+        bad_grp.directory_groups = vec!["S-1-5-21-1-2-3-999".to_owned()];
+        assert!(!matches(full_cond, &bad_grp));
+
+        let mut bad_ip = matching_facts.clone();
+        bad_ip.ip = Some("192.168.1.1".parse().unwrap());
+        assert!(!matches(full_cond, &bad_ip));
+
+        let mut bad_os = matching_facts.clone();
+        bad_os.os = Some("Windows 10".to_owned());
+        assert!(!matches(full_cond, &bad_os));
+    }
 }
