@@ -1,0 +1,586 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/palisade-console/src/html.rs`."><title>html.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="palisade_console" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../../static.files/src-script-813739b1.js"></script><script defer src="../../src-files.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">palisade_console/</div>html.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Type-safe HTML builder, strict escaping, URL sanitisation, and restricted
+<a href=#2 id=2 data-nosnippet>2</a>//! Markdown-subset rendering (#136, #147, #229).
+<a href=#3 id=3 data-nosnippet>3</a>//!
+<a href=#4 id=4 data-nosnippet>4</a>//! All untrusted text and attribute values are escaped automatically so stored
+<a href=#5 id=5 data-nosnippet>5</a>//! XSS (`&lt;script&gt;`, `on*=` attributes, `javascript:` URLs) is structurally
+<a href=#6 id=6 data-nosnippet>6</a>//! prevented (mitigates T-console-04).
+<a href=#7 id=7 data-nosnippet>7</a>
+<a href=#8 id=8 data-nosnippet>8</a></span><span class="kw">use </span>std::fmt::{<span class="self">self</span>, Write <span class="kw">as _</span>};
+<a href=#9 id=9 data-nosnippet>9</a>
+<a href=#10 id=10 data-nosnippet>10</a><span class="doccomment">/// Maximum length accepted by [`render_restricted_markdown`] (4,000 chars per #147).
+<a href=#11 id=11 data-nosnippet>11</a></span><span class="kw">pub const </span>MAX_MARKDOWN_CHARS: usize = <span class="number">4_000</span>;
+<a href=#12 id=12 data-nosnippet>12</a>
+<a href=#13 id=13 data-nosnippet>13</a><span class="doccomment">/// An already-escaped HTML fragment.
+<a href=#14 id=14 data-nosnippet>14</a>///
+<a href=#15 id=15 data-nosnippet>15</a>/// The inner `String` is private so arbitrary unescaped text cannot be wrapped
+<a href=#16 id=16 data-nosnippet>16</a>/// accidentally outside this module.
+<a href=#17 id=17 data-nosnippet>17</a></span><span class="attr">#[derive(Clone, Debug, Default, PartialEq, Eq)]
+<a href=#18 id=18 data-nosnippet>18</a></span><span class="kw">pub struct </span>Html(String);
+<a href=#19 id=19 data-nosnippet>19</a>
+<a href=#20 id=20 data-nosnippet>20</a><span class="kw">impl </span>Html {
+<a href=#21 id=21 data-nosnippet>21</a>    <span class="doccomment">/// Creates an empty [`Html`] fragment.
+<a href=#22 id=22 data-nosnippet>22</a>    </span><span class="attr">#[must_use]
+<a href=#23 id=23 data-nosnippet>23</a>    </span><span class="kw">pub const fn </span>empty() -&gt; <span class="self">Self </span>{
+<a href=#24 id=24 data-nosnippet>24</a>        <span class="self">Self</span>(String::new())
+<a href=#25 id=25 data-nosnippet>25</a>    }
+<a href=#26 id=26 data-nosnippet>26</a>
+<a href=#27 id=27 data-nosnippet>27</a>    <span class="doccomment">/// Creates an [`Html`] fragment from plain text, HTML-escaping every
+<a href=#28 id=28 data-nosnippet>28</a>    /// special character (`&amp;`, `&lt;`, `&gt;`, `"`, `'`).
+<a href=#29 id=29 data-nosnippet>29</a>    </span><span class="attr">#[must_use]
+<a href=#30 id=30 data-nosnippet>30</a>    </span><span class="kw">pub fn </span>text(input: <span class="kw-2">&amp;</span>str) -&gt; <span class="self">Self </span>{
+<a href=#31 id=31 data-nosnippet>31</a>        <span class="self">Self</span>(escape_html(input))
+<a href=#32 id=32 data-nosnippet>32</a>    }
+<a href=#33 id=33 data-nosnippet>33</a>
+<a href=#34 id=34 data-nosnippet>34</a>    <span class="doccomment">/// Concatenates a slice of [`Html`] fragments in order.
+<a href=#35 id=35 data-nosnippet>35</a>    </span><span class="attr">#[must_use]
+<a href=#36 id=36 data-nosnippet>36</a>    </span><span class="kw">pub fn </span>join(parts: <span class="kw-2">&amp;</span>[<span class="self">Self</span>]) -&gt; <span class="self">Self </span>{
+<a href=#37 id=37 data-nosnippet>37</a>        <span class="kw">let </span>cap: usize = parts.iter().map(|p| p.<span class="number">0</span>.len()).sum();
+<a href=#38 id=38 data-nosnippet>38</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = String::with_capacity(cap);
+<a href=#39 id=39 data-nosnippet>39</a>        <span class="kw">for </span>part <span class="kw">in </span>parts {
+<a href=#40 id=40 data-nosnippet>40</a>            out.push_str(<span class="kw-2">&amp;</span>part.<span class="number">0</span>);
+<a href=#41 id=41 data-nosnippet>41</a>        }
+<a href=#42 id=42 data-nosnippet>42</a>        <span class="self">Self</span>(out)
+<a href=#43 id=43 data-nosnippet>43</a>    }
+<a href=#44 id=44 data-nosnippet>44</a>
+<a href=#45 id=45 data-nosnippet>45</a>    <span class="doccomment">/// Appends another [`Html`] fragment in place.
+<a href=#46 id=46 data-nosnippet>46</a>    </span><span class="kw">pub fn </span>push(<span class="kw-2">&amp;mut </span><span class="self">self</span>, other: <span class="kw-2">&amp;</span><span class="self">Self</span>) {
+<a href=#47 id=47 data-nosnippet>47</a>        <span class="self">self</span>.<span class="number">0</span>.push_str(<span class="kw-2">&amp;</span>other.<span class="number">0</span>);
+<a href=#48 id=48 data-nosnippet>48</a>    }
+<a href=#49 id=49 data-nosnippet>49</a>
+<a href=#50 id=50 data-nosnippet>50</a>    <span class="doccomment">/// Appends plain text, automatically HTML-escaped.
+<a href=#51 id=51 data-nosnippet>51</a>    </span><span class="kw">pub fn </span>push_text(<span class="kw-2">&amp;mut </span><span class="self">self</span>, text: <span class="kw-2">&amp;</span>str) {
+<a href=#52 id=52 data-nosnippet>52</a>        escape_html_into(<span class="kw-2">&amp;mut </span><span class="self">self</span>.<span class="number">0</span>, text);
+<a href=#53 id=53 data-nosnippet>53</a>    }
+<a href=#54 id=54 data-nosnippet>54</a>
+<a href=#55 id=55 data-nosnippet>55</a>    <span class="doccomment">/// Returns the rendered HTML as a string slice.
+<a href=#56 id=56 data-nosnippet>56</a>    </span><span class="attr">#[must_use]
+<a href=#57 id=57 data-nosnippet>57</a>    </span><span class="kw">pub fn </span>as_str(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>str {
+<a href=#58 id=58 data-nosnippet>58</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.<span class="number">0
+<a href=#59 id=59 data-nosnippet>59</a>    </span>}
+<a href=#60 id=60 data-nosnippet>60</a>
+<a href=#61 id=61 data-nosnippet>61</a>    <span class="doccomment">/// Consumes `self` and returns the underlying HTML `String`.
+<a href=#62 id=62 data-nosnippet>62</a>    </span><span class="attr">#[must_use]
+<a href=#63 id=63 data-nosnippet>63</a>    </span><span class="kw">pub fn </span>into_string(<span class="self">self</span>) -&gt; String {
+<a href=#64 id=64 data-nosnippet>64</a>        <span class="self">self</span>.<span class="number">0
+<a href=#65 id=65 data-nosnippet>65</a>    </span>}
+<a href=#66 id=66 data-nosnippet>66</a>
+<a href=#67 id=67 data-nosnippet>67</a>    <span class="doccomment">/// Returns `true` if the fragment has zero bytes.
+<a href=#68 id=68 data-nosnippet>68</a>    </span><span class="attr">#[must_use]
+<a href=#69 id=69 data-nosnippet>69</a>    </span><span class="kw">pub fn </span>is_empty(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; bool {
+<a href=#70 id=70 data-nosnippet>70</a>        <span class="self">self</span>.<span class="number">0</span>.is_empty()
+<a href=#71 id=71 data-nosnippet>71</a>    }
+<a href=#72 id=72 data-nosnippet>72</a>
+<a href=#73 id=73 data-nosnippet>73</a>    <span class="doccomment">/// Wraps a complete HTML5 document (`&lt;!DOCTYPE html&gt;...`).
+<a href=#74 id=74 data-nosnippet>74</a>    </span><span class="attr">#[must_use]
+<a href=#75 id=75 data-nosnippet>75</a>    </span><span class="kw">pub fn </span>document(root: <span class="kw-2">&amp;</span><span class="self">Self</span>) -&gt; <span class="self">Self </span>{
+<a href=#76 id=76 data-nosnippet>76</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = String::with_capacity(<span class="number">16 </span>+ root.<span class="number">0</span>.len());
+<a href=#77 id=77 data-nosnippet>77</a>        out.push_str(<span class="string">"&lt;!DOCTYPE html&gt;"</span>);
+<a href=#78 id=78 data-nosnippet>78</a>        out.push_str(<span class="kw-2">&amp;</span>root.<span class="number">0</span>);
+<a href=#79 id=79 data-nosnippet>79</a>        <span class="self">Self</span>(out)
+<a href=#80 id=80 data-nosnippet>80</a>    }
+<a href=#81 id=81 data-nosnippet>81</a>
+<a href=#82 id=82 data-nosnippet>82</a>    <span class="doccomment">/// Internal constructor for verified structural HTML emitted by this module.
+<a href=#83 id=83 data-nosnippet>83</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">const fn </span>from_trusted_internal(raw: String) -&gt; <span class="self">Self </span>{
+<a href=#84 id=84 data-nosnippet>84</a>        <span class="self">Self</span>(raw)
+<a href=#85 id=85 data-nosnippet>85</a>    }
+<a href=#86 id=86 data-nosnippet>86</a>}
+<a href=#87 id=87 data-nosnippet>87</a>
+<a href=#88 id=88 data-nosnippet>88</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>Html {
+<a href=#89 id=89 data-nosnippet>89</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
+<a href=#90 id=90 data-nosnippet>90</a>        f.write_str(<span class="kw-2">&amp;</span><span class="self">self</span>.<span class="number">0</span>)
+<a href=#91 id=91 data-nosnippet>91</a>    }
+<a href=#92 id=92 data-nosnippet>92</a>}
+<a href=#93 id=93 data-nosnippet>93</a>
+<a href=#94 id=94 data-nosnippet>94</a><span class="doccomment">/// Escapes HTML text and double-quoted attribute values.
+<a href=#95 id=95 data-nosnippet>95</a></span><span class="attr">#[must_use]
+<a href=#96 id=96 data-nosnippet>96</a></span><span class="kw">pub fn </span>escape_html(input: <span class="kw-2">&amp;</span>str) -&gt; String {
+<a href=#97 id=97 data-nosnippet>97</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = String::with_capacity(input.len());
+<a href=#98 id=98 data-nosnippet>98</a>    escape_html_into(<span class="kw-2">&amp;mut </span>out, input);
+<a href=#99 id=99 data-nosnippet>99</a>    out
+<a href=#100 id=100 data-nosnippet>100</a>}
+<a href=#101 id=101 data-nosnippet>101</a>
+<a href=#102 id=102 data-nosnippet>102</a><span class="doccomment">/// Escapes `input` into `out` using HTML character references.
+<a href=#103 id=103 data-nosnippet>103</a></span><span class="kw">pub fn </span>escape_html_into(out: <span class="kw-2">&amp;mut </span>String, input: <span class="kw-2">&amp;</span>str) {
+<a href=#104 id=104 data-nosnippet>104</a>    <span class="kw">for </span>ch <span class="kw">in </span>input.chars() {
+<a href=#105 id=105 data-nosnippet>105</a>        <span class="kw">match </span>ch {
+<a href=#106 id=106 data-nosnippet>106</a>            <span class="string">'&amp;' </span>=&gt; out.push_str(<span class="string">"&amp;amp;"</span>),
+<a href=#107 id=107 data-nosnippet>107</a>            <span class="string">'&lt;' </span>=&gt; out.push_str(<span class="string">"&amp;lt;"</span>),
+<a href=#108 id=108 data-nosnippet>108</a>            <span class="string">'&gt;' </span>=&gt; out.push_str(<span class="string">"&amp;gt;"</span>),
+<a href=#109 id=109 data-nosnippet>109</a>            <span class="string">'"' </span>=&gt; out.push_str(<span class="string">"&amp;quot;"</span>),
+<a href=#110 id=110 data-nosnippet>110</a>            <span class="string">'\'' </span>=&gt; out.push_str(<span class="string">"&amp;#39;"</span>),
+<a href=#111 id=111 data-nosnippet>111</a>            <span class="kw">_ </span>=&gt; out.push(ch),
+<a href=#112 id=112 data-nosnippet>112</a>        }
+<a href=#113 id=113 data-nosnippet>113</a>    }
+<a href=#114 id=114 data-nosnippet>114</a>}
+<a href=#115 id=115 data-nosnippet>115</a>
+<a href=#116 id=116 data-nosnippet>116</a><span class="doccomment">/// Percent-encodes a string for safe inclusion in query parameters or `mailto:`
+<a href=#117 id=117 data-nosnippet>117</a>/// URI fields (RFC 3986 unreserved characters are preserved).
+<a href=#118 id=118 data-nosnippet>118</a></span><span class="attr">#[must_use]
+<a href=#119 id=119 data-nosnippet>119</a></span><span class="kw">pub fn </span>url_encode(input: <span class="kw-2">&amp;</span>str) -&gt; String {
+<a href=#120 id=120 data-nosnippet>120</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = String::with_capacity(input.len());
+<a href=#121 id=121 data-nosnippet>121</a>    <span class="kw">for </span>byte <span class="kw">in </span>input.bytes() {
+<a href=#122 id=122 data-nosnippet>122</a>        <span class="kw">match </span>byte {
+<a href=#123 id=123 data-nosnippet>123</a>            <span class="string">b'A'</span>..=<span class="string">b'Z' </span>| <span class="string">b'a'</span>..=<span class="string">b'z' </span>| <span class="string">b'0'</span>..=<span class="string">b'9' </span>| <span class="string">b'-' </span>| <span class="string">b'_' </span>| <span class="string">b'.' </span>| <span class="string">b'~' </span>=&gt; {
+<a href=#124 id=124 data-nosnippet>124</a>                out.push(char::from(byte));
+<a href=#125 id=125 data-nosnippet>125</a>            }
+<a href=#126 id=126 data-nosnippet>126</a>            <span class="kw">_ </span>=&gt; {
+<a href=#127 id=127 data-nosnippet>127</a>                <span class="kw">let _ </span>= <span class="macro">write!</span>(out, <span class="string">"%{byte:02X}"</span>);
+<a href=#128 id=128 data-nosnippet>128</a>            }
+<a href=#129 id=129 data-nosnippet>129</a>        }
+<a href=#130 id=130 data-nosnippet>130</a>    }
+<a href=#131 id=131 data-nosnippet>131</a>    out
+<a href=#132 id=132 data-nosnippet>132</a>}
+<a href=#133 id=133 data-nosnippet>133</a>
+<a href=#134 id=134 data-nosnippet>134</a><span class="doccomment">/// Returns `true` if `name` is a valid, non-event-handler HTML attribute name.
+<a href=#135 id=135 data-nosnippet>135</a>///
+<a href=#136 id=136 data-nosnippet>136</a>/// Any attribute starting with `on` (e.g. `onclick`, `onerror`) or containing
+<a href=#137 id=137 data-nosnippet>137</a>/// whitespace/quotes/angle brackets is rejected to prevent inline script injection.
+<a href=#138 id=138 data-nosnippet>138</a></span><span class="attr">#[must_use]
+<a href=#139 id=139 data-nosnippet>139</a></span><span class="kw">pub fn </span>is_safe_attr_name(name: <span class="kw-2">&amp;</span>str) -&gt; bool {
+<a href=#140 id=140 data-nosnippet>140</a>    <span class="kw">if </span>name.is_empty() {
+<a href=#141 id=141 data-nosnippet>141</a>        <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#142 id=142 data-nosnippet>142</a>    }
+<a href=#143 id=143 data-nosnippet>143</a>    <span class="kw">let </span>lower = name.to_ascii_lowercase();
+<a href=#144 id=144 data-nosnippet>144</a>    <span class="kw">if </span>lower.starts_with(<span class="string">"on"</span>) || lower == <span class="string">"srcdoc" </span>{
+<a href=#145 id=145 data-nosnippet>145</a>        <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#146 id=146 data-nosnippet>146</a>    }
+<a href=#147 id=147 data-nosnippet>147</a>    name.bytes()
+<a href=#148 id=148 data-nosnippet>148</a>        .all(|b| b.is_ascii_alphanumeric() || b == <span class="string">b'-' </span>|| b == <span class="string">b'_' </span>|| b == <span class="string">b':'</span>)
+<a href=#149 id=149 data-nosnippet>149</a>}
+<a href=#150 id=150 data-nosnippet>150</a>
+<a href=#151 id=151 data-nosnippet>151</a><span class="doccomment">/// Validates a URL for console navigation links (`href`) or form `action`.
+<a href=#152 id=152 data-nosnippet>152</a>///
+<a href=#153 id=153 data-nosnippet>153</a>/// Permits relative paths (`/path`, `?query`, `#anchor`), `https://`, and
+<a href=#154 id=154 data-nosnippet>154</a>/// `mailto:`. Rejects `javascript:`, `data:`, `vbscript:`, `file:`, and
+<a href=#155 id=155 data-nosnippet>155</a>/// protocol-relative `//` URLs.
+<a href=#156 id=156 data-nosnippet>156</a></span><span class="attr">#[must_use]
+<a href=#157 id=157 data-nosnippet>157</a></span><span class="kw">pub fn </span>sanitize_href(url: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt; {
+<a href=#158 id=158 data-nosnippet>158</a>    <span class="kw">let </span>trimmed = url.trim();
+<a href=#159 id=159 data-nosnippet>159</a>    <span class="kw">if </span>trimmed.is_empty() {
+<a href=#160 id=160 data-nosnippet>160</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#161 id=161 data-nosnippet>161</a>    }
+<a href=#162 id=162 data-nosnippet>162</a>    <span class="kw">if </span>trimmed.bytes().any(|b| b &lt; <span class="number">0x20 </span>|| b == <span class="number">0x7f</span>) {
+<a href=#163 id=163 data-nosnippet>163</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#164 id=164 data-nosnippet>164</a>    }
+<a href=#165 id=165 data-nosnippet>165</a>    <span class="kw">if </span>trimmed.starts_with(<span class="string">"//"</span>) {
+<a href=#166 id=166 data-nosnippet>166</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#167 id=167 data-nosnippet>167</a>    }
+<a href=#168 id=168 data-nosnippet>168</a>    <span class="kw">if </span>trimmed.starts_with(<span class="string">'/'</span>) || trimmed.starts_with(<span class="string">'?'</span>) || trimmed.starts_with(<span class="string">'#'</span>) {
+<a href=#169 id=169 data-nosnippet>169</a>        <span class="kw">return </span><span class="prelude-val">Some</span>(trimmed);
+<a href=#170 id=170 data-nosnippet>170</a>    }
+<a href=#171 id=171 data-nosnippet>171</a>    <span class="kw">let </span>lower = trimmed.to_ascii_lowercase();
+<a href=#172 id=172 data-nosnippet>172</a>    <span class="kw">if </span>lower.starts_with(<span class="string">"https://"</span>) || lower.starts_with(<span class="string">"mailto:"</span>) {
+<a href=#173 id=173 data-nosnippet>173</a>        <span class="kw">return </span><span class="prelude-val">Some</span>(trimmed);
+<a href=#174 id=174 data-nosnippet>174</a>    }
+<a href=#175 id=175 data-nosnippet>175</a>    <span class="prelude-val">None
+<a href=#176 id=176 data-nosnippet>176</a></span>}
+<a href=#177 id=177 data-nosnippet>177</a>
+<a href=#178 id=178 data-nosnippet>178</a><span class="doccomment">/// Validates a URL for restricted Markdown links (`https:` and `mailto:` ONLY per #147).
+<a href=#179 id=179 data-nosnippet>179</a></span><span class="attr">#[must_use]
+<a href=#180 id=180 data-nosnippet>180</a></span><span class="kw">pub fn </span>sanitize_markdown_url(url: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt; {
+<a href=#181 id=181 data-nosnippet>181</a>    <span class="kw">let </span>trimmed = url.trim();
+<a href=#182 id=182 data-nosnippet>182</a>    <span class="kw">if </span>trimmed.is_empty() || trimmed.bytes().any(|b| b &lt; <span class="number">0x20 </span>|| b == <span class="number">0x7f</span>) {
+<a href=#183 id=183 data-nosnippet>183</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#184 id=184 data-nosnippet>184</a>    }
+<a href=#185 id=185 data-nosnippet>185</a>    <span class="kw">let </span>lower = trimmed.to_ascii_lowercase();
+<a href=#186 id=186 data-nosnippet>186</a>    <span class="kw">if </span>lower.starts_with(<span class="string">"https://"</span>) || lower.starts_with(<span class="string">"mailto:"</span>) {
+<a href=#187 id=187 data-nosnippet>187</a>        <span class="kw">return </span><span class="prelude-val">Some</span>(trimmed);
+<a href=#188 id=188 data-nosnippet>188</a>    }
+<a href=#189 id=189 data-nosnippet>189</a>    <span class="prelude-val">None
+<a href=#190 id=190 data-nosnippet>190</a></span>}
+<a href=#191 id=191 data-nosnippet>191</a>
+<a href=#192 id=192 data-nosnippet>192</a><span class="doccomment">/// Validates a static asset source (`src` for stylesheets, scripts, or images).
+<a href=#193 id=193 data-nosnippet>193</a>///
+<a href=#194 id=194 data-nosnippet>194</a>/// Permits relative `/assets/...` paths and `https://` URLs. Rejects `javascript:`,
+<a href=#195 id=195 data-nosnippet>195</a>/// `file:`, and `data:text/html`.
+<a href=#196 id=196 data-nosnippet>196</a></span><span class="attr">#[must_use]
+<a href=#197 id=197 data-nosnippet>197</a></span><span class="kw">pub fn </span>sanitize_asset_src(url: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt; {
+<a href=#198 id=198 data-nosnippet>198</a>    <span class="kw">let </span>trimmed = url.trim();
+<a href=#199 id=199 data-nosnippet>199</a>    <span class="kw">if </span>trimmed.is_empty() || trimmed.bytes().any(|b| b &lt; <span class="number">0x20 </span>|| b == <span class="number">0x7f</span>) {
+<a href=#200 id=200 data-nosnippet>200</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#201 id=201 data-nosnippet>201</a>    }
+<a href=#202 id=202 data-nosnippet>202</a>    <span class="kw">if </span>trimmed.starts_with(<span class="string">"//"</span>) {
+<a href=#203 id=203 data-nosnippet>203</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#204 id=204 data-nosnippet>204</a>    }
+<a href=#205 id=205 data-nosnippet>205</a>    <span class="kw">if </span>trimmed.starts_with(<span class="string">'/'</span>) {
+<a href=#206 id=206 data-nosnippet>206</a>        <span class="kw">return </span><span class="prelude-val">Some</span>(trimmed);
+<a href=#207 id=207 data-nosnippet>207</a>    }
+<a href=#208 id=208 data-nosnippet>208</a>    <span class="kw">let </span>lower = trimmed.to_ascii_lowercase();
+<a href=#209 id=209 data-nosnippet>209</a>    <span class="kw">if </span>lower.starts_with(<span class="string">"https://"</span>) {
+<a href=#210 id=210 data-nosnippet>210</a>        <span class="kw">return </span><span class="prelude-val">Some</span>(trimmed);
+<a href=#211 id=211 data-nosnippet>211</a>    }
+<a href=#212 id=212 data-nosnippet>212</a>    <span class="prelude-val">None
+<a href=#213 id=213 data-nosnippet>213</a></span>}
+<a href=#214 id=214 data-nosnippet>214</a>
+<a href=#215 id=215 data-nosnippet>215</a><span class="doccomment">/// HTML5 void elements that never have a closing tag.
+<a href=#216 id=216 data-nosnippet>216</a></span><span class="kw">fn </span>is_void_tag(tag: <span class="kw-2">&amp;</span>str) -&gt; bool {
+<a href=#217 id=217 data-nosnippet>217</a>    <span class="macro">matches!</span>(
+<a href=#218 id=218 data-nosnippet>218</a>        tag,
+<a href=#219 id=219 data-nosnippet>219</a>        <span class="string">"area"
+<a href=#220 id=220 data-nosnippet>220</a>            </span>| <span class="string">"base"
+<a href=#221 id=221 data-nosnippet>221</a>            </span>| <span class="string">"br"
+<a href=#222 id=222 data-nosnippet>222</a>            </span>| <span class="string">"col"
+<a href=#223 id=223 data-nosnippet>223</a>            </span>| <span class="string">"embed"
+<a href=#224 id=224 data-nosnippet>224</a>            </span>| <span class="string">"hr"
+<a href=#225 id=225 data-nosnippet>225</a>            </span>| <span class="string">"img"
+<a href=#226 id=226 data-nosnippet>226</a>            </span>| <span class="string">"input"
+<a href=#227 id=227 data-nosnippet>227</a>            </span>| <span class="string">"link"
+<a href=#228 id=228 data-nosnippet>228</a>            </span>| <span class="string">"meta"
+<a href=#229 id=229 data-nosnippet>229</a>            </span>| <span class="string">"source"
+<a href=#230 id=230 data-nosnippet>230</a>            </span>| <span class="string">"track"
+<a href=#231 id=231 data-nosnippet>231</a>            </span>| <span class="string">"wbr"
+<a href=#232 id=232 data-nosnippet>232</a>    </span>)
+<a href=#233 id=233 data-nosnippet>233</a>}
+<a href=#234 id=234 data-nosnippet>234</a>
+<a href=#235 id=235 data-nosnippet>235</a><span class="doccomment">/// Type-safe fluent builder for an HTML element.
+<a href=#236 id=236 data-nosnippet>236</a>///
+<a href=#237 id=237 data-nosnippet>237</a>/// Rejects unsafe attribute names (such as `onclick`) and automatically
+<a href=#238 id=238 data-nosnippet>238</a>/// escapes all attribute values and text children.
+<a href=#239 id=239 data-nosnippet>239</a></span><span class="attr">#[derive(Clone, Debug)]
+<a href=#240 id=240 data-nosnippet>240</a></span><span class="kw">pub struct </span>Element {
+<a href=#241 id=241 data-nosnippet>241</a>    tag: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str,
+<a href=#242 id=242 data-nosnippet>242</a>    attrs: Vec&lt;(String, <span class="prelude-ty">Option</span>&lt;String&gt;)&gt;,
+<a href=#243 id=243 data-nosnippet>243</a>    children: Vec&lt;Html&gt;,
+<a href=#244 id=244 data-nosnippet>244</a>}
+<a href=#245 id=245 data-nosnippet>245</a>
+<a href=#246 id=246 data-nosnippet>246</a><span class="kw">impl </span>Element {
+<a href=#247 id=247 data-nosnippet>247</a>    <span class="doccomment">/// Creates a new HTML element with a static tag name.
+<a href=#248 id=248 data-nosnippet>248</a>    </span><span class="attr">#[must_use]
+<a href=#249 id=249 data-nosnippet>249</a>    </span><span class="kw">pub const fn </span>new(tag: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str) -&gt; <span class="self">Self </span>{
+<a href=#250 id=250 data-nosnippet>250</a>        <span class="self">Self </span>{
+<a href=#251 id=251 data-nosnippet>251</a>            tag,
+<a href=#252 id=252 data-nosnippet>252</a>            attrs: Vec::new(),
+<a href=#253 id=253 data-nosnippet>253</a>            children: Vec::new(),
+<a href=#254 id=254 data-nosnippet>254</a>        }
+<a href=#255 id=255 data-nosnippet>255</a>    }
+<a href=#256 id=256 data-nosnippet>256</a>
+<a href=#257 id=257 data-nosnippet>257</a>    <span class="doccomment">/// Adds a key-value attribute if `name` is safe (`is_safe_attr_name`).
+<a href=#258 id=258 data-nosnippet>258</a>    ///
+<a href=#259 id=259 data-nosnippet>259</a>    /// Unsafe attribute names (like `onclick`) are silently dropped.
+<a href=#260 id=260 data-nosnippet>260</a>    /// `href` and `action` values are sanitised with [`sanitize_href`];
+<a href=#261 id=261 data-nosnippet>261</a>    /// `src` values are sanitised with [`sanitize_asset_src`].
+<a href=#262 id=262 data-nosnippet>262</a>    </span><span class="attr">#[must_use]
+<a href=#263 id=263 data-nosnippet>263</a>    </span><span class="kw">pub fn </span>attr(<span class="kw-2">mut </span><span class="self">self</span>, name: <span class="kw-2">&amp;</span>str, value: <span class="kw-2">&amp;</span>str) -&gt; <span class="self">Self </span>{
+<a href=#264 id=264 data-nosnippet>264</a>        <span class="kw">if </span>!is_safe_attr_name(name) {
+<a href=#265 id=265 data-nosnippet>265</a>            <span class="kw">return </span><span class="self">self</span>;
+<a href=#266 id=266 data-nosnippet>266</a>        }
+<a href=#267 id=267 data-nosnippet>267</a>        <span class="kw">let </span>lower = name.to_ascii_lowercase();
+<a href=#268 id=268 data-nosnippet>268</a>        <span class="kw">let </span>checked = <span class="kw">match </span>lower.as_str() {
+<a href=#269 id=269 data-nosnippet>269</a>            <span class="string">"href" </span>| <span class="string">"action" </span>=&gt; sanitize_href(value),
+<a href=#270 id=270 data-nosnippet>270</a>            <span class="string">"src" </span>=&gt; sanitize_asset_src(value),
+<a href=#271 id=271 data-nosnippet>271</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">Some</span>(value),
+<a href=#272 id=272 data-nosnippet>272</a>        };
+<a href=#273 id=273 data-nosnippet>273</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = checked {
+<a href=#274 id=274 data-nosnippet>274</a>            <span class="self">self</span>.attrs.push((name.to_owned(), <span class="prelude-val">Some</span>(v.to_owned())));
+<a href=#275 id=275 data-nosnippet>275</a>        }
+<a href=#276 id=276 data-nosnippet>276</a>        <span class="self">self
+<a href=#277 id=277 data-nosnippet>277</a>    </span>}
+<a href=#278 id=278 data-nosnippet>278</a>
+<a href=#279 id=279 data-nosnippet>279</a>    <span class="doccomment">/// Adds a boolean attribute (e.g. `disabled`, `checked`, `hidden`, `required`)
+<a href=#280 id=280 data-nosnippet>280</a>    /// when `present` is `true`.
+<a href=#281 id=281 data-nosnippet>281</a>    </span><span class="attr">#[must_use]
+<a href=#282 id=282 data-nosnippet>282</a>    </span><span class="kw">pub fn </span>bool_attr(<span class="kw-2">mut </span><span class="self">self</span>, name: <span class="kw-2">&amp;</span>str, present: bool) -&gt; <span class="self">Self </span>{
+<a href=#283 id=283 data-nosnippet>283</a>        <span class="kw">if </span>present &amp;&amp; is_safe_attr_name(name) {
+<a href=#284 id=284 data-nosnippet>284</a>            <span class="self">self</span>.attrs.push((name.to_owned(), <span class="prelude-val">None</span>));
+<a href=#285 id=285 data-nosnippet>285</a>        }
+<a href=#286 id=286 data-nosnippet>286</a>        <span class="self">self
+<a href=#287 id=287 data-nosnippet>287</a>    </span>}
+<a href=#288 id=288 data-nosnippet>288</a>
+<a href=#289 id=289 data-nosnippet>289</a>    <span class="doccomment">/// Shorthand for `.attr("class", classes)`.
+<a href=#290 id=290 data-nosnippet>290</a>    </span><span class="attr">#[must_use]
+<a href=#291 id=291 data-nosnippet>291</a>    </span><span class="kw">pub fn </span>class(<span class="self">self</span>, classes: <span class="kw-2">&amp;</span>str) -&gt; <span class="self">Self </span>{
+<a href=#292 id=292 data-nosnippet>292</a>        <span class="self">self</span>.attr(<span class="string">"class"</span>, classes)
+<a href=#293 id=293 data-nosnippet>293</a>    }
+<a href=#294 id=294 data-nosnippet>294</a>
+<a href=#295 id=295 data-nosnippet>295</a>    <span class="doccomment">/// Shorthand for `.attr("id", id)`.
+<a href=#296 id=296 data-nosnippet>296</a>    </span><span class="attr">#[must_use]
+<a href=#297 id=297 data-nosnippet>297</a>    </span><span class="kw">pub fn </span>id(<span class="self">self</span>, id: <span class="kw-2">&amp;</span>str) -&gt; <span class="self">Self </span>{
+<a href=#298 id=298 data-nosnippet>298</a>        <span class="self">self</span>.attr(<span class="string">"id"</span>, id)
+<a href=#299 id=299 data-nosnippet>299</a>    }
+<a href=#300 id=300 data-nosnippet>300</a>
+<a href=#301 id=301 data-nosnippet>301</a>    <span class="doccomment">/// Appends an HTML-escaped text child.
+<a href=#302 id=302 data-nosnippet>302</a>    </span><span class="attr">#[must_use]
+<a href=#303 id=303 data-nosnippet>303</a>    </span><span class="kw">pub fn </span>text(<span class="kw-2">mut </span><span class="self">self</span>, text: <span class="kw-2">&amp;</span>str) -&gt; <span class="self">Self </span>{
+<a href=#304 id=304 data-nosnippet>304</a>        <span class="self">self</span>.children.push(Html::text(text));
+<a href=#305 id=305 data-nosnippet>305</a>        <span class="self">self
+<a href=#306 id=306 data-nosnippet>306</a>    </span>}
+<a href=#307 id=307 data-nosnippet>307</a>
+<a href=#308 id=308 data-nosnippet>308</a>    <span class="doccomment">/// Appends an [`Html`] child fragment.
+<a href=#309 id=309 data-nosnippet>309</a>    </span><span class="attr">#[must_use]
+<a href=#310 id=310 data-nosnippet>310</a>    </span><span class="kw">pub fn </span>child(<span class="kw-2">mut </span><span class="self">self</span>, child: Html) -&gt; <span class="self">Self </span>{
+<a href=#311 id=311 data-nosnippet>311</a>        <span class="self">self</span>.children.push(child);
+<a href=#312 id=312 data-nosnippet>312</a>        <span class="self">self
+<a href=#313 id=313 data-nosnippet>313</a>    </span>}
+<a href=#314 id=314 data-nosnippet>314</a>
+<a href=#315 id=315 data-nosnippet>315</a>    <span class="doccomment">/// Appends a child element after building it.
+<a href=#316 id=316 data-nosnippet>316</a>    </span><span class="attr">#[must_use]
+<a href=#317 id=317 data-nosnippet>317</a>    </span><span class="kw">pub fn </span>elem(<span class="kw-2">mut </span><span class="self">self</span>, child: <span class="self">Self</span>) -&gt; <span class="self">Self </span>{
+<a href=#318 id=318 data-nosnippet>318</a>        <span class="self">self</span>.children.push(child.build());
+<a href=#319 id=319 data-nosnippet>319</a>        <span class="self">self
+<a href=#320 id=320 data-nosnippet>320</a>    </span>}
+<a href=#321 id=321 data-nosnippet>321</a>
+<a href=#322 id=322 data-nosnippet>322</a>    <span class="doccomment">/// Appends multiple [`Html`] children.
+<a href=#323 id=323 data-nosnippet>323</a>    </span><span class="attr">#[must_use]
+<a href=#324 id=324 data-nosnippet>324</a>    </span><span class="kw">pub fn </span>children&lt;I&gt;(<span class="kw-2">mut </span><span class="self">self</span>, iter: I) -&gt; <span class="self">Self
+<a href=#325 id=325 data-nosnippet>325</a>    </span><span class="kw">where
+<a href=#326 id=326 data-nosnippet>326</a>        </span>I: IntoIterator&lt;Item = Html&gt;,
+<a href=#327 id=327 data-nosnippet>327</a>    {
+<a href=#328 id=328 data-nosnippet>328</a>        <span class="self">self</span>.children.extend(iter);
+<a href=#329 id=329 data-nosnippet>329</a>        <span class="self">self
+<a href=#330 id=330 data-nosnippet>330</a>    </span>}
+<a href=#331 id=331 data-nosnippet>331</a>
+<a href=#332 id=332 data-nosnippet>332</a>    <span class="doccomment">/// Conditionally appends an optional [`Html`] child.
+<a href=#333 id=333 data-nosnippet>333</a>    </span><span class="attr">#[must_use]
+<a href=#334 id=334 data-nosnippet>334</a>    </span><span class="kw">pub fn </span>opt_child(<span class="kw-2">mut </span><span class="self">self</span>, child: <span class="prelude-ty">Option</span>&lt;Html&gt;) -&gt; <span class="self">Self </span>{
+<a href=#335 id=335 data-nosnippet>335</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(c) = child {
+<a href=#336 id=336 data-nosnippet>336</a>            <span class="self">self</span>.children.push(c);
+<a href=#337 id=337 data-nosnippet>337</a>        }
+<a href=#338 id=338 data-nosnippet>338</a>        <span class="self">self
+<a href=#339 id=339 data-nosnippet>339</a>    </span>}
+<a href=#340 id=340 data-nosnippet>340</a>
+<a href=#341 id=341 data-nosnippet>341</a>    <span class="doccomment">/// Renders this element into a finished [`Html`] fragment.
+<a href=#342 id=342 data-nosnippet>342</a>    </span><span class="attr">#[must_use]
+<a href=#343 id=343 data-nosnippet>343</a>    </span><span class="kw">pub fn </span>build(<span class="self">self</span>) -&gt; Html {
+<a href=#344 id=344 data-nosnippet>344</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = String::new();
+<a href=#345 id=345 data-nosnippet>345</a>        out.push(<span class="string">'&lt;'</span>);
+<a href=#346 id=346 data-nosnippet>346</a>        out.push_str(<span class="self">self</span>.tag);
+<a href=#347 id=347 data-nosnippet>347</a>        <span class="kw">for </span>(k, v) <span class="kw">in </span><span class="kw-2">&amp;</span><span class="self">self</span>.attrs {
+<a href=#348 id=348 data-nosnippet>348</a>            out.push(<span class="string">' '</span>);
+<a href=#349 id=349 data-nosnippet>349</a>            out.push_str(k);
+<a href=#350 id=350 data-nosnippet>350</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(val) = v {
+<a href=#351 id=351 data-nosnippet>351</a>                out.push_str(<span class="string">"=\""</span>);
+<a href=#352 id=352 data-nosnippet>352</a>                escape_html_into(<span class="kw-2">&amp;mut </span>out, val);
+<a href=#353 id=353 data-nosnippet>353</a>                out.push(<span class="string">'"'</span>);
+<a href=#354 id=354 data-nosnippet>354</a>            }
+<a href=#355 id=355 data-nosnippet>355</a>        }
+<a href=#356 id=356 data-nosnippet>356</a>        out.push(<span class="string">'&gt;'</span>);
+<a href=#357 id=357 data-nosnippet>357</a>        <span class="kw">if </span>!is_void_tag(<span class="self">self</span>.tag) {
+<a href=#358 id=358 data-nosnippet>358</a>            <span class="kw">for </span>child <span class="kw">in </span><span class="kw-2">&amp;</span><span class="self">self</span>.children {
+<a href=#359 id=359 data-nosnippet>359</a>                out.push_str(child.as_str());
+<a href=#360 id=360 data-nosnippet>360</a>            }
+<a href=#361 id=361 data-nosnippet>361</a>            out.push_str(<span class="string">"&lt;/"</span>);
+<a href=#362 id=362 data-nosnippet>362</a>            out.push_str(<span class="self">self</span>.tag);
+<a href=#363 id=363 data-nosnippet>363</a>            out.push(<span class="string">'&gt;'</span>);
+<a href=#364 id=364 data-nosnippet>364</a>        }
+<a href=#365 id=365 data-nosnippet>365</a>        Html::from_trusted_internal(out)
+<a href=#366 id=366 data-nosnippet>366</a>    }
+<a href=#367 id=367 data-nosnippet>367</a>}
+<a href=#368 id=368 data-nosnippet>368</a>
+<a href=#369 id=369 data-nosnippet>369</a><span class="doccomment">/// Convenience constructor for [`Element::new`].
+<a href=#370 id=370 data-nosnippet>370</a></span><span class="attr">#[must_use]
+<a href=#371 id=371 data-nosnippet>371</a></span><span class="kw">pub const fn </span>el(tag: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str) -&gt; Element {
+<a href=#372 id=372 data-nosnippet>372</a>    Element::new(tag)
+<a href=#373 id=373 data-nosnippet>373</a>}
+<a href=#374 id=374 data-nosnippet>374</a>
+<a href=#375 id=375 data-nosnippet>375</a><span class="doccomment">/// Renders a technical string (hash, file path, command line) inside a
+<a href=#376 id=376 data-nosnippet>376</a>/// Unicode bidi-isolated LTR `&lt;code&gt;` span so RTL layouts never mirror hashes
+<a href=#377 id=377 data-nosnippet>377</a>/// or file paths (#148).
+<a href=#378 id=378 data-nosnippet>378</a></span><span class="attr">#[must_use]
+<a href=#379 id=379 data-nosnippet>379</a></span><span class="kw">pub fn </span>bidi_ltr_code(value: <span class="kw-2">&amp;</span>str) -&gt; Html {
+<a href=#380 id=380 data-nosnippet>380</a>    el(<span class="string">"code"</span>)
+<a href=#381 id=381 data-nosnippet>381</a>        .class(<span class="string">"mono bidi-ltr"</span>)
+<a href=#382 id=382 data-nosnippet>382</a>        .attr(<span class="string">"dir"</span>, <span class="string">"ltr"</span>)
+<a href=#383 id=383 data-nosnippet>383</a>        .text(value)
+<a href=#384 id=384 data-nosnippet>384</a>        .build()
+<a href=#385 id=385 data-nosnippet>385</a>}
+<a href=#386 id=386 data-nosnippet>386</a>
+<a href=#387 id=387 data-nosnippet>387</a><span class="doccomment">/// Renders a trusted inline SVG fragment generated strictly from deterministic
+<a href=#388 id=388 data-nosnippet>388</a>/// geometry (e.g., QR modules from `palisade_proto::pki::qr::QrCode`).
+<a href=#389 id=389 data-nosnippet>389</a>///
+<a href=#390 id=390 data-nosnippet>390</a>/// Only `&lt;rect&gt;` modules with integer coordinates are emitted; no user strings
+<a href=#391 id=391 data-nosnippet>391</a>/// are interpolated unescaped.
+<a href=#392 id=392 data-nosnippet>392</a></span><span class="attr">#[must_use]
+<a href=#393 id=393 data-nosnippet>393</a></span><span class="kw">pub fn </span>render_svg_matrix(
+<a href=#394 id=394 data-nosnippet>394</a>    size: usize,
+<a href=#395 id=395 data-nosnippet>395</a>    quiet_zone: usize,
+<a href=#396 id=396 data-nosnippet>396</a>    aria_label: <span class="kw-2">&amp;</span>str,
+<a href=#397 id=397 data-nosnippet>397</a>    <span class="kw-2">mut </span>is_dark: <span class="kw">impl </span>FnMut(usize, usize) -&gt; bool,
+<a href=#398 id=398 data-nosnippet>398</a>) -&gt; Html {
+<a href=#399 id=399 data-nosnippet>399</a>    <span class="kw">let </span>total = size.saturating_add(quiet_zone.saturating_mul(<span class="number">2</span>));
+<a href=#400 id=400 data-nosnippet>400</a>    <span class="kw">let </span><span class="kw-2">mut </span>svg = el(<span class="string">"svg"</span>)
+<a href=#401 id=401 data-nosnippet>401</a>        .attr(<span class="string">"xmlns"</span>, <span class="string">"http://www.w3.org/2000/svg"</span>)
+<a href=#402 id=402 data-nosnippet>402</a>        .attr(<span class="string">"viewBox"</span>, <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"0 0 {total} {total}"</span>))
+<a href=#403 id=403 data-nosnippet>403</a>        .attr(<span class="string">"width"</span>, <span class="string">"192"</span>)
+<a href=#404 id=404 data-nosnippet>404</a>        .attr(<span class="string">"height"</span>, <span class="string">"192"</span>)
+<a href=#405 id=405 data-nosnippet>405</a>        .attr(<span class="string">"role"</span>, <span class="string">"img"</span>)
+<a href=#406 id=406 data-nosnippet>406</a>        .attr(<span class="string">"aria-label"</span>, aria_label)
+<a href=#407 id=407 data-nosnippet>407</a>        .attr(<span class="string">"shape-rendering"</span>, <span class="string">"crispEdges"</span>)
+<a href=#408 id=408 data-nosnippet>408</a>        .elem(
+<a href=#409 id=409 data-nosnippet>409</a>            el(<span class="string">"rect"</span>)
+<a href=#410 id=410 data-nosnippet>410</a>                .attr(<span class="string">"width"</span>, <span class="kw-2">&amp;</span>total.to_string())
+<a href=#411 id=411 data-nosnippet>411</a>                .attr(<span class="string">"height"</span>, <span class="kw-2">&amp;</span>total.to_string())
+<a href=#412 id=412 data-nosnippet>412</a>                .attr(<span class="string">"fill"</span>, <span class="string">"#ffffff"</span>),
+<a href=#413 id=413 data-nosnippet>413</a>        );
+<a href=#414 id=414 data-nosnippet>414</a>
+<a href=#415 id=415 data-nosnippet>415</a>    <span class="kw">for </span>y <span class="kw">in </span><span class="number">0</span>..size {
+<a href=#416 id=416 data-nosnippet>416</a>        <span class="kw">for </span>x <span class="kw">in </span><span class="number">0</span>..size {
+<a href=#417 id=417 data-nosnippet>417</a>            <span class="kw">if </span>is_dark(x, y) {
+<a href=#418 id=418 data-nosnippet>418</a>                <span class="kw">let </span>px = x + quiet_zone;
+<a href=#419 id=419 data-nosnippet>419</a>                <span class="kw">let </span>py = y + quiet_zone;
+<a href=#420 id=420 data-nosnippet>420</a>                svg = svg.elem(
+<a href=#421 id=421 data-nosnippet>421</a>                    el(<span class="string">"rect"</span>)
+<a href=#422 id=422 data-nosnippet>422</a>                        .attr(<span class="string">"x"</span>, <span class="kw-2">&amp;</span>px.to_string())
+<a href=#423 id=423 data-nosnippet>423</a>                        .attr(<span class="string">"y"</span>, <span class="kw-2">&amp;</span>py.to_string())
+<a href=#424 id=424 data-nosnippet>424</a>                        .attr(<span class="string">"width"</span>, <span class="string">"1"</span>)
+<a href=#425 id=425 data-nosnippet>425</a>                        .attr(<span class="string">"height"</span>, <span class="string">"1"</span>)
+<a href=#426 id=426 data-nosnippet>426</a>                        .attr(<span class="string">"fill"</span>, <span class="string">"#000000"</span>),
+<a href=#427 id=427 data-nosnippet>427</a>                );
+<a href=#428 id=428 data-nosnippet>428</a>            }
+<a href=#429 id=429 data-nosnippet>429</a>        }
+<a href=#430 id=430 data-nosnippet>430</a>    }
+<a href=#431 id=431 data-nosnippet>431</a>    svg.build()
+<a href=#432 id=432 data-nosnippet>432</a>}
+<a href=#433 id=433 data-nosnippet>433</a>
+<a href=#434 id=434 data-nosnippet>434</a><span class="doccomment">/// Renders the Palisade restricted Markdown subset into safe [`Html`] (#147, #229).
+<a href=#435 id=435 data-nosnippet>435</a>///
+<a href=#436 id=436 data-nosnippet>436</a>/// Supported syntax:
+<a href=#437 id=437 data-nosnippet>437</a>/// - Paragraphs and line breaks
+<a href=#438 id=438 data-nosnippet>438</a>/// - Bullet lists (`- item` or `* item`)
+<a href=#439 id=439 data-nosnippet>439</a>/// - **Bold** (`**text**`), *italic* (`*text*`), and `inline code` (`` `code` ``)
+<a href=#440 id=440 data-nosnippet>440</a>/// - Links (`[label](url)`) restricted strictly to `https:` and `mailto:` URLs
+<a href=#441 id=441 data-nosnippet>441</a>///
+<a href=#442 id=442 data-nosnippet>442</a>/// Security guarantees:
+<a href=#443 id=443 data-nosnippet>443</a>/// - Raw HTML tags (`&lt;script&gt;`, `&lt;img onerror=...&gt;`, etc.) are always HTML-escaped.
+<a href=#444 id=444 data-nosnippet>444</a>/// - Disallowed link schemes (`javascript:`, `data:`, `file:`, `vbscript:`) are
+<a href=#445 id=445 data-nosnippet>445</a>///   rendered as plain text, never as clickable anchors.
+<a href=#446 id=446 data-nosnippet>446</a>/// - Input is bounded to [`MAX_MARKDOWN_CHARS`] Unicode scalar values.
+<a href=#447 id=447 data-nosnippet>447</a></span><span class="attr">#[must_use]
+<a href=#448 id=448 data-nosnippet>448</a></span><span class="kw">pub fn </span>render_restricted_markdown(input: <span class="kw-2">&amp;</span>str) -&gt; Html {
+<a href=#449 id=449 data-nosnippet>449</a>    <span class="kw">let </span>bounded: String = input.chars().take(MAX_MARKDOWN_CHARS).collect();
+<a href=#450 id=450 data-nosnippet>450</a>    <span class="kw">let </span><span class="kw-2">mut </span>blocks: Vec&lt;Html&gt; = Vec::new();
+<a href=#451 id=451 data-nosnippet>451</a>    <span class="kw">let </span><span class="kw-2">mut </span>para_lines: Vec&lt;String&gt; = Vec::new();
+<a href=#452 id=452 data-nosnippet>452</a>    <span class="kw">let </span><span class="kw-2">mut </span>list_items: Vec&lt;Html&gt; = Vec::new();
+<a href=#453 id=453 data-nosnippet>453</a>
+<a href=#454 id=454 data-nosnippet>454</a>    <span class="kw">let </span>flush_para = |lines: <span class="kw-2">&amp;mut </span>Vec&lt;String&gt;, out: <span class="kw-2">&amp;mut </span>Vec&lt;Html&gt;| {
+<a href=#455 id=455 data-nosnippet>455</a>        <span class="kw">if </span>lines.is_empty() {
+<a href=#456 id=456 data-nosnippet>456</a>            <span class="kw">return</span>;
+<a href=#457 id=457 data-nosnippet>457</a>        }
+<a href=#458 id=458 data-nosnippet>458</a>        <span class="kw">let </span><span class="kw-2">mut </span>p = el(<span class="string">"p"</span>);
+<a href=#459 id=459 data-nosnippet>459</a>        <span class="kw">for </span>(idx, line) <span class="kw">in </span>lines.iter().enumerate() {
+<a href=#460 id=460 data-nosnippet>460</a>            <span class="kw">if </span>idx &gt; <span class="number">0 </span>{
+<a href=#461 id=461 data-nosnippet>461</a>                p = p.elem(el(<span class="string">"br"</span>));
+<a href=#462 id=462 data-nosnippet>462</a>            }
+<a href=#463 id=463 data-nosnippet>463</a>            p = p.child(render_inline_markdown(line));
+<a href=#464 id=464 data-nosnippet>464</a>        }
+<a href=#465 id=465 data-nosnippet>465</a>        out.push(p.build());
+<a href=#466 id=466 data-nosnippet>466</a>        lines.clear();
+<a href=#467 id=467 data-nosnippet>467</a>    };
+<a href=#468 id=468 data-nosnippet>468</a>
+<a href=#469 id=469 data-nosnippet>469</a>    <span class="kw">let </span>flush_list = |items: <span class="kw-2">&amp;mut </span>Vec&lt;Html&gt;, out: <span class="kw-2">&amp;mut </span>Vec&lt;Html&gt;| {
+<a href=#470 id=470 data-nosnippet>470</a>        <span class="kw">if </span>items.is_empty() {
+<a href=#471 id=471 data-nosnippet>471</a>            <span class="kw">return</span>;
+<a href=#472 id=472 data-nosnippet>472</a>        }
+<a href=#473 id=473 data-nosnippet>473</a>        <span class="kw">let </span>ul = el(<span class="string">"ul"</span>).children(std::mem::take(items)).build();
+<a href=#474 id=474 data-nosnippet>474</a>        out.push(ul);
+<a href=#475 id=475 data-nosnippet>475</a>    };
+<a href=#476 id=476 data-nosnippet>476</a>
+<a href=#477 id=477 data-nosnippet>477</a>    <span class="kw">for </span>raw_line <span class="kw">in </span>bounded.lines() {
+<a href=#478 id=478 data-nosnippet>478</a>        <span class="kw">let </span>trimmed = raw_line.trim();
+<a href=#479 id=479 data-nosnippet>479</a>        <span class="kw">if </span>trimmed.is_empty() {
+<a href=#480 id=480 data-nosnippet>480</a>            flush_para(<span class="kw-2">&amp;mut </span>para_lines, <span class="kw-2">&amp;mut </span>blocks);
+<a href=#481 id=481 data-nosnippet>481</a>            flush_list(<span class="kw-2">&amp;mut </span>list_items, <span class="kw-2">&amp;mut </span>blocks);
+<a href=#482 id=482 data-nosnippet>482</a>            <span class="kw">continue</span>;
+<a href=#483 id=483 data-nosnippet>483</a>        }
+<a href=#484 id=484 data-nosnippet>484</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(item_text) = trimmed
+<a href=#485 id=485 data-nosnippet>485</a>            .strip_prefix(<span class="string">"- "</span>)
+<a href=#486 id=486 data-nosnippet>486</a>            .or_else(|| trimmed.strip_prefix(<span class="string">"* "</span>))
+<a href=#487 id=487 data-nosnippet>487</a>        {
+<a href=#488 id=488 data-nosnippet>488</a>            flush_para(<span class="kw-2">&amp;mut </span>para_lines, <span class="kw-2">&amp;mut </span>blocks);
+<a href=#489 id=489 data-nosnippet>489</a>            list_items.push(el(<span class="string">"li"</span>).child(render_inline_markdown(item_text)).build());
+<a href=#490 id=490 data-nosnippet>490</a>        } <span class="kw">else </span>{
+<a href=#491 id=491 data-nosnippet>491</a>            flush_list(<span class="kw-2">&amp;mut </span>list_items, <span class="kw-2">&amp;mut </span>blocks);
+<a href=#492 id=492 data-nosnippet>492</a>            para_lines.push(trimmed.to_owned());
+<a href=#493 id=493 data-nosnippet>493</a>        }
+<a href=#494 id=494 data-nosnippet>494</a>    }
+<a href=#495 id=495 data-nosnippet>495</a>
+<a href=#496 id=496 data-nosnippet>496</a>    flush_para(<span class="kw-2">&amp;mut </span>para_lines, <span class="kw-2">&amp;mut </span>blocks);
+<a href=#497 id=497 data-nosnippet>497</a>    flush_list(<span class="kw-2">&amp;mut </span>list_items, <span class="kw-2">&amp;mut </span>blocks);
+<a href=#498 id=498 data-nosnippet>498</a>
+<a href=#499 id=499 data-nosnippet>499</a>    Html::join(<span class="kw-2">&amp;</span>blocks)
+<a href=#500 id=500 data-nosnippet>500</a>}
+<a href=#501 id=501 data-nosnippet>501</a>
+<a href=#502 id=502 data-nosnippet>502</a><span class="kw">fn </span>render_inline_markdown(line: <span class="kw-2">&amp;</span>str) -&gt; Html {
+<a href=#503 id=503 data-nosnippet>503</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Html::empty();
+<a href=#504 id=504 data-nosnippet>504</a>    <span class="kw">let </span>bytes = line.as_bytes();
+<a href=#505 id=505 data-nosnippet>505</a>    <span class="kw">let </span><span class="kw-2">mut </span>i = <span class="number">0usize</span>;
+<a href=#506 id=506 data-nosnippet>506</a>
+<a href=#507 id=507 data-nosnippet>507</a>    <span class="kw">while </span>i &lt; bytes.len() {
+<a href=#508 id=508 data-nosnippet>508</a>        <span class="kw">let </span>rest = <span class="kw-2">&amp;</span>line[i..];
+<a href=#509 id=509 data-nosnippet>509</a>
+<a href=#510 id=510 data-nosnippet>510</a>        <span class="comment">// Inline code: `code`
+<a href=#511 id=511 data-nosnippet>511</a>        </span><span class="kw">if let </span><span class="prelude-val">Some</span>(after) = rest.strip_prefix(<span class="string">'`'</span>)
+<a href=#512 id=512 data-nosnippet>512</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(end) = after.find(<span class="string">'`'</span>)
+<a href=#513 id=513 data-nosnippet>513</a>        {
+<a href=#514 id=514 data-nosnippet>514</a>            <span class="kw">let </span>code_text = <span class="kw-2">&amp;</span>after[..end];
+<a href=#515 id=515 data-nosnippet>515</a>            out.push(<span class="kw-2">&amp;</span>el(<span class="string">"code"</span>).class(<span class="string">"mono bidi-ltr"</span>).text(code_text).build());
+<a href=#516 id=516 data-nosnippet>516</a>            i += <span class="number">1 </span>+ end + <span class="number">1</span>;
+<a href=#517 id=517 data-nosnippet>517</a>            <span class="kw">continue</span>;
+<a href=#518 id=518 data-nosnippet>518</a>        }
+<a href=#519 id=519 data-nosnippet>519</a>
+<a href=#520 id=520 data-nosnippet>520</a>        <span class="comment">// Bold: **text**
+<a href=#521 id=521 data-nosnippet>521</a>        </span><span class="kw">if let </span><span class="prelude-val">Some</span>(after) = rest.strip_prefix(<span class="string">"**"</span>)
+<a href=#522 id=522 data-nosnippet>522</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(end) = after.find(<span class="string">"**"</span>)
+<a href=#523 id=523 data-nosnippet>523</a>            &amp;&amp; end &gt; <span class="number">0
+<a href=#524 id=524 data-nosnippet>524</a>        </span>{
+<a href=#525 id=525 data-nosnippet>525</a>            <span class="kw">let </span>inner = <span class="kw-2">&amp;</span>after[..end];
+<a href=#526 id=526 data-nosnippet>526</a>            out.push(<span class="kw-2">&amp;</span>el(<span class="string">"strong"</span>).child(render_inline_markdown(inner)).build());
+<a href=#527 id=527 data-nosnippet>527</a>            i += <span class="number">2 </span>+ end + <span class="number">2</span>;
+<a href=#528 id=528 data-nosnippet>528</a>            <span class="kw">continue</span>;
+<a href=#529 id=529 data-nosnippet>529</a>        }
+<a href=#530 id=530 data-nosnippet>530</a>
+<a href=#531 id=531 data-nosnippet>531</a>        <span class="comment">// Italic: *text*
+<a href=#532 id=532 data-nosnippet>532</a>        </span><span class="kw">if let </span><span class="prelude-val">Some</span>(after) = rest.strip_prefix(<span class="string">'*'</span>)
+<a href=#533 id=533 data-nosnippet>533</a>            &amp;&amp; !after.starts_with(<span class="string">'*'</span>)
+<a href=#534 id=534 data-nosnippet>534</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(end) = after.find(<span class="string">'*'</span>)
+<a href=#535 id=535 data-nosnippet>535</a>            &amp;&amp; end &gt; <span class="number">0
+<a href=#536 id=536 data-nosnippet>536</a>        </span>{
+<a href=#537 id=537 data-nosnippet>537</a>            <span class="kw">let </span>inner = <span class="kw-2">&amp;</span>after[..end];
+<a href=#538 id=538 data-nosnippet>538</a>            out.push(<span class="kw-2">&amp;</span>el(<span class="string">"em"</span>).text(inner).build());
+<a href=#539 id=539 data-nosnippet>539</a>            i += <span class="number">1 </span>+ end + <span class="number">1</span>;
+<a href=#540 id=540 data-nosnippet>540</a>            <span class="kw">continue</span>;
+<a href=#541 id=541 data-nosnippet>541</a>        }
+<a href=#542 id=542 data-nosnippet>542</a>
+<a href=#543 id=543 data-nosnippet>543</a>        <span class="comment">// Link: [label](url) — strictly https: or mailto:
+<a href=#544 id=544 data-nosnippet>544</a>        </span><span class="kw">if </span>rest.starts_with(<span class="string">'['</span>)
+<a href=#545 id=545 data-nosnippet>545</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>((label, url, consumed)) = parse_markdown_link(rest)
+<a href=#546 id=546 data-nosnippet>546</a>        {
+<a href=#547 id=547 data-nosnippet>547</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(safe_url) = sanitize_markdown_url(url) {
+<a href=#548 id=548 data-nosnippet>548</a>                <span class="kw">let </span><span class="kw-2">mut </span>anchor = el(<span class="string">"a"</span>).attr(<span class="string">"href"</span>, safe_url).text(label);
+<a href=#549 id=549 data-nosnippet>549</a>                <span class="kw">if </span>safe_url.to_ascii_lowercase().starts_with(<span class="string">"https://"</span>) {
+<a href=#550 id=550 data-nosnippet>550</a>                    anchor = anchor.attr(<span class="string">"rel"</span>, <span class="string">"noopener noreferrer"</span>);
+<a href=#551 id=551 data-nosnippet>551</a>                }
+<a href=#552 id=552 data-nosnippet>552</a>                out.push(<span class="kw-2">&amp;</span>anchor.build());
+<a href=#553 id=553 data-nosnippet>553</a>            } <span class="kw">else </span>{
+<a href=#554 id=554 data-nosnippet>554</a>                <span class="comment">// Disallowed scheme: render label as plain text, drop URL.
+<a href=#555 id=555 data-nosnippet>555</a>                </span>out.push_text(label);
+<a href=#556 id=556 data-nosnippet>556</a>            }
+<a href=#557 id=557 data-nosnippet>557</a>            i += consumed;
+<a href=#558 id=558 data-nosnippet>558</a>            <span class="kw">continue</span>;
+<a href=#559 id=559 data-nosnippet>559</a>        }
+<a href=#560 id=560 data-nosnippet>560</a>
+<a href=#561 id=561 data-nosnippet>561</a>        <span class="comment">// Emit next UTF-8 character safely escaped.
+<a href=#562 id=562 data-nosnippet>562</a>        </span><span class="kw">if let </span><span class="prelude-val">Some</span>(ch) = rest.chars().next() {
+<a href=#563 id=563 data-nosnippet>563</a>            <span class="kw">let </span><span class="kw-2">mut </span>buf = [<span class="number">0u8</span>; <span class="number">4</span>];
+<a href=#564 id=564 data-nosnippet>564</a>            <span class="kw">let </span>s = ch.encode_utf8(<span class="kw-2">&amp;mut </span>buf);
+<a href=#565 id=565 data-nosnippet>565</a>            out.push_text(s);
+<a href=#566 id=566 data-nosnippet>566</a>            i += ch.len_utf8();
+<a href=#567 id=567 data-nosnippet>567</a>        } <span class="kw">else </span>{
+<a href=#568 id=568 data-nosnippet>568</a>            <span class="kw">break</span>;
+<a href=#569 id=569 data-nosnippet>569</a>        }
+<a href=#570 id=570 data-nosnippet>570</a>    }
+<a href=#571 id=571 data-nosnippet>571</a>
+<a href=#572 id=572 data-nosnippet>572</a>    out
+<a href=#573 id=573 data-nosnippet>573</a>}
+<a href=#574 id=574 data-nosnippet>574</a>
+<a href=#575 id=575 data-nosnippet>575</a><span class="kw">fn </span>parse_markdown_link(rest: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;(<span class="kw-2">&amp;</span>str, <span class="kw-2">&amp;</span>str, usize)&gt; {
+<a href=#576 id=576 data-nosnippet>576</a>    <span class="kw">let </span>after_open = rest.strip_prefix(<span class="string">'['</span>)<span class="question-mark">?</span>;
+<a href=#577 id=577 data-nosnippet>577</a>    <span class="kw">let </span>close_bracket = after_open.find(<span class="string">']'</span>)<span class="question-mark">?</span>;
+<a href=#578 id=578 data-nosnippet>578</a>    <span class="kw">let </span>label = <span class="kw-2">&amp;</span>after_open[..close_bracket];
+<a href=#579 id=579 data-nosnippet>579</a>    <span class="kw">let </span>after_bracket = <span class="kw-2">&amp;</span>after_open[close_bracket + <span class="number">1</span>..];
+<a href=#580 id=580 data-nosnippet>580</a>    <span class="kw">let </span>after_paren = after_bracket.strip_prefix(<span class="string">'('</span>)<span class="question-mark">?</span>;
+<a href=#581 id=581 data-nosnippet>581</a>    <span class="kw">let </span>close_paren = after_paren.find(<span class="string">')'</span>)<span class="question-mark">?</span>;
+<a href=#582 id=582 data-nosnippet>582</a>    <span class="kw">let </span>url = <span class="kw-2">&amp;</span>after_paren[..close_paren];
+<a href=#583 id=583 data-nosnippet>583</a>    <span class="kw">let </span>consumed = <span class="number">1 </span>+ close_bracket + <span class="number">1 </span>+ <span class="number">1 </span>+ close_paren + <span class="number">1</span>;
+<a href=#584 id=584 data-nosnippet>584</a>    <span class="prelude-val">Some</span>((label, url, consumed))
+<a href=#585 id=585 data-nosnippet>585</a>}
+</code></pre></div></section></main></body></html>

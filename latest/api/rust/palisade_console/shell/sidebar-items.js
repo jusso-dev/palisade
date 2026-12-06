@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ConsoleTheme","RolePreset"],"fn":["render_app_shell","render_auth_shell","render_badge","render_can_button","render_confirm_modal","render_pql_bar","render_qr_svg","render_redacted_lock","render_step_up_modal","visible_nav_groups"],"struct":["Breadcrumb","ConsoleContext","NavGroup","NavItem","TenantNode"]};

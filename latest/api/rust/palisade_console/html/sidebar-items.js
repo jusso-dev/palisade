@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_MARKDOWN_CHARS"],"fn":["bidi_ltr_code","el","escape_html","escape_html_into","is_safe_attr_name","render_restricted_markdown","render_svg_matrix","sanitize_asset_src","sanitize_href","sanitize_markdown_url","url_encode"],"struct":["Element","Html"]};

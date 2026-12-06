@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ComputerDetailTab"],"fn":["render_computer_detail_page","render_computers_list_page","render_groups_and_assignment_page"],"struct":["AssignmentRuleRow","ComputerDetailView","ComputerRow","ComputersListView","EffectiveRuleEntry","GroupTreeNode"]};

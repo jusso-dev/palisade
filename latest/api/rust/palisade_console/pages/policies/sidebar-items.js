@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["render_deployments_and_feeds_page","render_message_designer_page","render_policies_list_page","render_policy_editor_page"],"struct":["BlocklistFeedRow","DeploymentRow","MessageDesignerView","PolicyDiffItem","PolicyEditorView","PolicyRevisionEntry","PolicyRuleRow","PolicySummaryRow","PolicyTesterResult","RuleGroupRow"]};
