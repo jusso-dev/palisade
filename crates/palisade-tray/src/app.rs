@@ -1,0 +1,407 @@
+//! End-to-end cross-platform tray application controller wiring IPC, coalescing,
+//! UI state, dialogs, QR generation, and browser URL safety guards (#146).
+
+#![forbid(unsafe_code)]
+
+use palisade_proto::approvals::model::{SubmitRequest, WithdrawRequest};
+use palisade_proto::tray::{AgentToTray, NotificationStyle, PromptChoice, RememberScope};
+
+use crate::coalesce::{TrayCoalesceDecision, TrayCoalescer};
+use crate::ipc_client::{IpcClientError, TrayIpcClient, TrayTransport};
+use crate::qr::{RenderedQr, TrayQrError, encode_challenge_long_request_qr, encode_device_qr};
+use crate::ui_state::{ActiveDialog, TrayToast, TrayUiState, validate_browser_url};
+
+/// Full tray application state machine (#146).
+///
+/// Decoupled from Win32 message-pump FFI so every notification, coalescing,
+/// dialog, countdown, QR, and IPC flow is 100% unit-testable on any OS.
+#[derive(Debug)]
+pub struct TrayApp<T: TrayTransport> {
+    ipc: TrayIpcClient<T>,
+    coalescer: TrayCoalescer,
+    ui: TrayUiState,
+}
+
+impl<T: TrayTransport> TrayApp<T> {
+    /// Creates a new tray application controller for `session_id`.
+    #[must_use]
+    pub fn new(session_id: u32, transport: T) -> Self {
+        Self {
+            ipc: TrayIpcClient::new(session_id, transport),
+            coalescer: TrayCoalescer::new(true),
+            ui: TrayUiState::default(),
+        }
+    }
+
+    /// Returns an immutable reference to the UI state.
+    #[must_use]
+    pub const fn ui(&self) -> &TrayUiState {
+        &self.ui
+    }
+
+    /// Returns a mutable reference to the UI state.
+    pub fn ui_mut(&mut self) -> &mut TrayUiState {
+        &mut self.ui
+    }
+
+    /// Returns an immutable reference to the IPC client.
+    #[must_use]
+    pub const fn ipc(&self) -> &TrayIpcClient<T> {
+        &self.ipc
+    }
+
+    /// Returns a mutable reference to the IPC client.
+    pub fn ipc_mut(&mut self) -> &mut TrayIpcClient<T> {
+        &mut self.ipc
+    }
+
+    /// Initiates the versioned IPC handshake and requests an initial snapshot.
+    pub fn start_session(&mut self) -> Result<(), IpcClientError> {
+        self.ipc.send_hello()?;
+        let _ver = self.ipc.complete_handshake()?;
+        self.ipc.request_status_snapshot()
+    }
+
+    /// Drains all currently queued inbound IPC frames from the service and
+    /// updates UI state, coalescer, dialogs, and toast queue.
+    pub fn poll_and_process(&mut self, now_unix_secs: i64) -> Result<usize, IpcClientError> {
+        let mut processed = 0usize;
+        while let Some(msg) = self.ipc.poll_message()? {
+            self.handle_agent_message(msg, now_unix_secs);
+            processed += 1;
+        }
+        self.ui.tick_windows(now_unix_secs);
+        Ok(processed)
+    }
+
+    /// Processes one decoded [`AgentToTray`] message.
+    pub fn handle_agent_message(&mut self, msg: AgentToTray, now_unix_secs: i64) {
+        match msg {
+            AgentToTray::HelloAck { .. } | AgentToTray::Unknown => {}
+            AgentToTray::BlockNotification(mut block) => {
+                self.ui.push_recent_activity(block.clone(), now_unix_secs);
+                if block.style == NotificationStyle::None {
+                    return;
+                }
+                match self
+                    .coalescer
+                    .ingest_block(&block.file_sha256, &block.rule_id, now_unix_secs)
+                {
+                    TrayCoalesceDecision::ShowNow { count } => {
+                        block.repeat_count = block.repeat_count.max(count);
+                        let rule_name = self
+                            .ui
+                            .menu_config
+                            .show_rule_names
+                            .then(|| block.rule_name.clone())
+                            .flatten();
+                        match block.style {
+                            NotificationStyle::Toast => {
+                                self.ui.pending_toasts.push_back(TrayToast::Block {
+                                    file_name: block.file_name,
+                                    rule_name,
+                                    repeat_count: block.repeat_count,
+                                    file_sha256: block.file_sha256,
+                                });
+                            }
+                            NotificationStyle::Modal => {
+                                self.ui.active_dialog = Some(ActiveDialog::Block(block));
+                            }
+                            NotificationStyle::None => {}
+                        }
+                    }
+                    TrayCoalesceDecision::UpdateExistingCounter { count } => {
+                        if let Some(ActiveDialog::Block(ref mut dlg)) = self.ui.active_dialog
+                            && dlg.file_sha256.eq_ignore_ascii_case(&block.file_sha256)
+                            && dlg.rule_id == block.rule_id
+                        {
+                            dlg.repeat_count = count;
+                        }
+                    }
+                    TrayCoalesceDecision::SuppressedByUserPreference => {}
+                    TrayCoalesceDecision::RateLimited { .. } => {
+                        let suppressed = self.coalescer.drain_summary_count();
+                        if suppressed > 0 {
+                            self.ui.pending_toasts.push_back(TrayToast::BlockSummary {
+                                suppressed_count: suppressed,
+                            });
+                        }
+                    }
+                }
+            }
+            AgentToTray::PromptDialog(prompt) => {
+                self.ui.active_dialog = Some(ActiveDialog::Prompt(prompt));
+            }
+            AgentToTray::RequestStatusUpdate(update) => {
+                self.ui.apply_request_update(&update);
+            }
+            AgentToTray::ActiveWindowUpdate(window) => {
+                self.ui.apply_window_update(window);
+            }
+            AgentToTray::BrandingUpdate(branding) => {
+                self.ui.branding = branding;
+            }
+            AgentToTray::MenuConfigUpdate(menu_cfg) => {
+                self.coalescer
+                    .set_allow_dont_show_again(menu_cfg.allow_dont_show_again);
+                self.ui.menu_config = menu_cfg;
+            }
+            AgentToTray::StatusSnapshot(snapshot) => {
+                self.ui.apply_snapshot(snapshot, now_unix_secs);
+            }
+        }
+    }
+
+    /// Submits a user justification form to the service over IPC (#140).
+    pub fn submit_justification(&mut self, req: SubmitRequest) -> Result<(), IpcClientError> {
+        self.ui.active_dialog = None;
+        self.ipc.submit_justification(req)
+    }
+
+    /// Submits a local self-approval intent to the service (#143).
+    pub fn submit_self_approve(
+        &mut self,
+        block_event_id: String,
+        file_sha256: String,
+        justification: String,
+        duration_secs: u64,
+        verification_proof: String,
+        treat_as_installer: bool,
+    ) -> Result<(), IpcClientError> {
+        self.ui.active_dialog = None;
+        self.ipc.submit_self_approve(
+            block_event_id,
+            file_sha256,
+            justification,
+            duration_secs,
+            verification_proof,
+            treat_as_installer,
+        )
+    }
+
+    /// Submits a prompt-mode Allow / Block / Treat-as-installer decision (#143).
+    pub fn submit_prompt_decision(
+        &mut self,
+        prompt_id: String,
+        decision: PromptChoice,
+        remember: RememberScope,
+        justification: Option<String>,
+    ) -> Result<(), IpcClientError> {
+        self.ui.active_dialog = None;
+        self.ipc
+            .submit_prompt_decision(prompt_id, decision, remember, justification)
+    }
+
+    /// Submits a challenge/response 8-digit response code (#121).
+    pub fn submit_challenge_response(
+        &mut self,
+        request_id: u64,
+        response_code: String,
+    ) -> Result<(), IpcClientError> {
+        self.ui.active_dialog = None;
+        self.ipc
+            .submit_challenge_response(request_id, response_code)
+    }
+
+    /// Triggers "Run Now" using the one-time token stored on a request (#141, #146).
+    pub fn trigger_run_now(&mut self, request_id: &str) -> Result<bool, IpcClientError> {
+        let token = self
+            .ui
+            .requests
+            .get_mut(request_id)
+            .and_then(|r| r.run_now_token.take());
+        let Some(token) = token else {
+            return Ok(false);
+        };
+        self.ipc.trigger_run_now(request_id.to_owned(), token)?;
+        Ok(true)
+    }
+
+    /// Withdraws an open request (#140, #146).
+    pub fn withdraw_request(&mut self, req: WithdrawRequest) -> Result<(), IpcClientError> {
+        self.ipc.withdraw_request(req)
+    }
+
+    /// Ends an active timed window/session early (#146).
+    pub fn end_active_window(&mut self, window_id: &str) -> Result<(), IpcClientError> {
+        self.ipc.end_active_window(window_id.to_owned())
+    }
+
+    /// Marks "Don't show again" for a file hash if permitted by policy and
+    /// notifies the service.
+    pub fn set_dont_show_again(
+        &mut self,
+        file_sha256: &str,
+        suppressed: bool,
+    ) -> Result<bool, IpcClientError> {
+        if !self.coalescer.set_dont_show_again(file_sha256, suppressed) {
+            return Ok(false);
+        }
+        self.ipc
+            .set_dont_show_again(file_sha256.to_owned(), suppressed)?;
+        Ok(true)
+    }
+
+    /// Resets all local "Don't show again" suppressions (#146).
+    pub fn reset_dont_show_again(&mut self) {
+        self.coalescer.reset_dont_show_again();
+    }
+
+    /// Generates the device QR code (`https://<console>/m/device/<device_id>`) (#146).
+    pub fn device_qr(&self) -> Result<RenderedQr, TrayQrError> {
+        let base = self
+            .ui
+            .menu_config
+            .console_base_url
+            .as_deref()
+            .unwrap_or("");
+        encode_device_qr(base, &self.ui.snapshot.device_id)
+    }
+
+    /// Generates the QR code for a sealed challenge/response long request (#121).
+    pub fn challenge_qr(&self, sealed_long_request: &str) -> Result<RenderedQr, TrayQrError> {
+        encode_challenge_long_request_qr(sealed_long_request)
+    }
+
+    /// Validates a post-request or help-desk URL before opening it in the
+    /// user's default browser (blocks `javascript:`, `file:`, `data:`, #140/#146).
+    pub fn validate_external_url(&self, url: &str) -> Result<(), &'static str> {
+        validate_browser_url(url, true)
+    }
+
+    /// Pops the next queued toast notification.
+    pub fn pop_toast(&mut self) -> Option<TrayToast> {
+        self.ui.pending_toasts.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc_client::InMemoryTransport;
+    use palisade_proto::approvals::model::{
+        GrantInfo, GrantKind, RequestStatus, RequestStatusUpdate, RequestType, RunNowToken,
+    };
+    use palisade_proto::tray::{
+        BlockNotificationPayload, TrayMenuConfig, TrayStatusSnapshot, TrayToAgent,
+    };
+
+    #[test]
+    fn full_tray_lifecycle_block_storm_approval_run_now_and_device_qr() {
+        let mut transport = InMemoryTransport::default();
+        transport
+            .push_from_agent(&AgentToTray::HelloAck {
+                server_version: 1,
+                session_id: 2,
+                agent_version: "0.1.0".to_owned(),
+            })
+            .unwrap();
+        let mut app = TrayApp::new(2, transport);
+        app.start_session().unwrap();
+        assert_eq!(
+            app.ipc_mut().transport_mut().pop_sent_to_agent().unwrap(),
+            Some(TrayToAgent::Hello {
+                client_version: 1,
+                session_id: 2,
+            })
+        );
+        assert_eq!(
+            app.ipc_mut().transport_mut().pop_sent_to_agent().unwrap(),
+            Some(TrayToAgent::RequestStatusSnapshot)
+        );
+
+        // Configure menu with console URL and snapshot with device ID.
+        app.handle_agent_message(
+            AgentToTray::MenuConfigUpdate(TrayMenuConfig {
+                console_base_url: Some("https://console.corp.example".to_owned()),
+                ..Default::default()
+            }),
+            1_000,
+        );
+        app.handle_agent_message(
+            AgentToTray::StatusSnapshot(TrayStatusSnapshot {
+                protection_state: "Protected".to_owned(),
+                device_id: "dev-99".to_owned(),
+                hostname: "WS-99".to_owned(),
+                ..Default::default()
+            }),
+            1_000,
+        );
+        let qr = app.device_qr().unwrap();
+        assert_eq!(qr.payload, "https://console.corp.example/m/device/dev-99");
+
+        // 20 identical blocks within 5s -> 1 toast + recent activity recorded.
+        let block = BlockNotificationPayload {
+            block_event_id: "blk-1".to_owned(),
+            file_name: "tool.exe".to_owned(),
+            file_path: r"C:\Tools\tool.exe".to_owned(),
+            file_sha256: "aa".repeat(32),
+            rule_id: "rule-default-deny".to_owned(),
+            rule_name: Some("Default deny".to_owned()),
+            request_type: RequestType::Execute,
+            style: NotificationStyle::Toast,
+            allow_request_access: true,
+            allow_self_approve: false,
+            allow_dont_show_again: true,
+            challenge: None,
+            repeat_count: 1,
+            occurred_at_unix_secs: 1_010,
+        };
+        for i in 0..20 {
+            let mut b = block.clone();
+            b.occurred_at_unix_secs = 1_010 + (i % 5);
+            app.handle_agent_message(AgentToTray::BlockNotification(b), 1_010 + (i % 5));
+        }
+        assert!(matches!(app.pop_toast(), Some(TrayToast::Block { .. })));
+        assert!(app.pop_toast().is_none());
+
+        // Approval with Run Now token arrives -> toast + trigger_run_now sends IPC once.
+        app.handle_agent_message(
+            AgentToTray::RequestStatusUpdate(RequestStatusUpdate {
+                request_id: "req-1".to_owned(),
+                number: "REQ-000001".to_owned(),
+                status: RequestStatus::Approved,
+                message: Some("Approved — click Run Now".to_owned()),
+                grant: Some(GrantInfo {
+                    kind: GrantKind::PolicyRule,
+                    expires_at_unix_secs: None,
+                    run_now_token: Some(RunNowToken {
+                        token: "rn-token-xyz".to_owned(),
+                        file_path: r"C:\Tools\tool.exe".to_owned(),
+                        expected_sha256: "aa".repeat(32),
+                        user_sid: "S-1-5-21-1-1001".to_owned(),
+                        expires_at_unix_secs: 2_000,
+                    }),
+                }),
+                updated_at_unix_secs: 1_020,
+            }),
+            1_020,
+        );
+        assert!(matches!(
+            app.pop_toast(),
+            Some(TrayToast::RequestStatusChanged {
+                can_run_now: true,
+                ..
+            })
+        ));
+        assert!(app.trigger_run_now("req-1").unwrap());
+        // One-time token consumed on first trigger.
+        assert!(!app.trigger_run_now("req-1").unwrap());
+        assert_eq!(
+            app.ipc_mut().transport_mut().pop_sent_to_agent().unwrap(),
+            Some(TrayToAgent::TriggerRunNow {
+                request_id: "req-1".to_owned(),
+                run_now_token: "rn-token-xyz".to_owned(),
+            })
+        );
+
+        // Post-request URL guard blocks dangerous schemes.
+        assert!(app.validate_external_url("javascript:alert(1)").is_err());
+        assert!(app.validate_external_url("file:///C:/cmd.exe").is_err());
+        assert!(app.validate_external_url("data:text/html,x").is_err());
+        assert!(
+            app.validate_external_url("https://help.corp.example/t/1")
+                .is_ok()
+        );
+    }
+}

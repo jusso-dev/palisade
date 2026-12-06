@@ -1,4 +1,5 @@
-//! Per-session Windows notification area icon for policy signature warnings.
+//! Per-session Windows notification area icon, single-instance mutex
+//! (`Local\PalisadeTray`), and balloon/tooltip hooks (#146, #326).
 
 #![allow(unsafe_code)]
 
@@ -9,23 +10,57 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::HWND,
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
+    System::Threading::CreateMutexW,
     UI::{
         Shell::{
-            NIF_ICON, NIF_INFO, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
             NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-            IDI_WARNING, KillTimer, LoadIconW, MSG, SetTimer, WM_TIMER,
+            IDI_INFORMATION, IDI_WARNING, KillTimer, LoadIconW, MSG, SetTimer, WM_TIMER,
         },
     },
 };
 use windows_sys::core::w;
 
+/// Per-session single-instance mutex guard (`Local\PalisadeTray`, #146).
+pub(super) struct SingleInstanceMutex {
+    handle: HANDLE,
+}
+
+impl SingleInstanceMutex {
+    /// Acquires `Local\PalisadeTray`. Returns `Ok(None)` if another instance
+    /// already owns the mutex in this interactive session.
+    pub(super) fn acquire() -> io::Result<Option<Self>> {
+        // SAFETY: `Local\PalisadeTray` is a valid NUL-terminated UTF-16 string
+        // and null security attributes apply the session user's default DACL.
+        let handle = unsafe { CreateMutexW(null(), 0, w!("Local\\PalisadeTray")) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `GetLastError` reads thread-local error status set by `CreateMutexW`.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: `handle` is a valid owned mutex handle returned by `CreateMutexW`.
+            unsafe { CloseHandle(handle) };
+            return Ok(None);
+        }
+        Ok(Some(Self { handle }))
+    }
+}
+
+impl Drop for SingleInstanceMutex {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` is a valid owned mutex handle from `CreateMutexW`.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
 /// Owned window and icon on the interactive session's message-pump thread.
 pub(super) struct WarningIcon {
     window: HWND,
+    added: bool,
 }
 
 impl WarningIcon {
@@ -51,7 +86,10 @@ impl WarningIcon {
         if window.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let icon = Self { window };
+        let icon = Self {
+            window,
+            added: false,
+        };
         // SAFETY: the window is live on this thread, with no timer callback.
         if unsafe { SetTimer(window, 1, 2_000, None) } == 0 {
             return Err(io::Error::last_os_error());
@@ -83,29 +121,53 @@ impl WarningIcon {
     }
 
     pub(super) fn show(&mut self, version: u64) -> bool {
-        let mut data = self.data();
-        // SAFETY: IDI_WARNING is a shared system icon and needs no release.
-        data.hIcon = unsafe { LoadIconW(null_mut(), IDI_WARNING) };
-        data.uFlags = NIF_ICON | NIF_TIP;
-        copy_text(&mut data.szTip, "Palisade policy warning");
-        // SAFETY: data describes a live window and the shared icon.
-        unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
-        data.uFlags = NIF_INFO;
-        data.dwInfoFlags = NIIF_WARNING;
-        copy_text(&mut data.szInfoTitle, "Palisade policy signature warning");
-        copy_text(
-            &mut data.szInfo,
-            &format!(
-                "Policy version {version} is running in warn mode. Its signature could not be verified."
-            ),
+        let body = format!(
+            "Policy version {version} is running in warn mode. Its signature could not be verified."
         );
-        // SAFETY: both fixed-size strings are NUL-terminated.
+        self.show_balloon(
+            "Palisade policy warning",
+            "Palisade policy signature warning",
+            &body,
+            true,
+        )
+    }
+
+    pub(super) fn show_balloon(
+        &mut self,
+        tooltip: &str,
+        title: &str,
+        body: &str,
+        warning: bool,
+    ) -> bool {
+        let mut data = self.data();
+        let icon_id = if warning {
+            IDI_WARNING
+        } else {
+            IDI_INFORMATION
+        };
+        // SAFETY: IDI_WARNING / IDI_INFORMATION are shared system icons and need no release.
+        data.hIcon = unsafe { LoadIconW(null_mut(), icon_id) };
+        data.uFlags = NIF_ICON | NIF_TIP;
+        copy_text(&mut data.szTip, tooltip);
+        let op = if self.added { NIM_MODIFY } else { NIM_ADD };
+        // SAFETY: data describes a live window, valid NUL-terminated tooltip, and shared icon.
+        if unsafe { Shell_NotifyIconW(op, &data) } != 0 {
+            self.added = true;
+        }
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO };
+        copy_text(&mut data.szInfoTitle, title);
+        copy_text(&mut data.szInfo, body);
+        // SAFETY: both fixed-size UTF-16 buffers are NUL-terminated.
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
     }
 
-    pub(super) fn clear(&self) {
-        // SAFETY: the window and ID identify only our icon.
-        unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data()) };
+    pub(super) fn clear(&mut self) {
+        if self.added {
+            // SAFETY: the window and ID identify only our icon.
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data()) };
+            self.added = false;
+        }
     }
 }
 
