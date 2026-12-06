@@ -2928,13 +2928,13 @@ mod tests {
                 Some(&sa),
             )
             .unwrap();
-        let anc_a = BTreeSet::from(["tenant-a".to_owned()]);
-        let anc_root = BTreeSet::from(["root".to_owned()]);
-        let anc_empty = BTreeSet::new();
+        let ancestors_a = BTreeSet::from(["tenant-a".to_owned()]);
+        let ancestors_root = BTreeSet::from(["root".to_owned()]);
+        let ancestors_empty = BTreeSet::new();
 
-        let visible_a1 = store.list_roles_in_scope("tenant-a1", &anc_a);
+        let visible_a1 = store.list_roles_in_scope("tenant-a1", &ancestors_a);
         assert!(visible_a1.iter().any(|r| r.id == shared_a.id));
-        let visible_b = store.list_roles_in_scope("tenant-b", &anc_root);
+        let visible_b = store.list_roles_in_scope("tenant-b", &ancestors_root);
         assert!(!visible_b.iter().any(|r| r.id == shared_a.id));
 
         // Cross-tenant role update/delete is rejected.
@@ -2965,7 +2965,7 @@ mod tests {
                 source: BindingSource::Manual,
                 granted_by: Some("admin-b".to_owned()),
             },
-            &anc_root,
+            &ancestors_root,
             Some(&sa),
             None,
             100,
@@ -2994,7 +2994,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        let caller_perms = store.effective_permissions("caller-a", "tenant-a", &anc_empty, 100);
+        let caller_perms =
+            store.effective_permissions("caller-a", "tenant-a", &ancestors_empty, 100);
         let wider = store.grant_binding_in_scope(
             RoleBinding {
                 id: test_uuid(13).to_string(),
@@ -3012,7 +3013,7 @@ mod tests {
                 source: BindingSource::Manual,
                 granted_by: Some("caller-a".to_owned()),
             },
-            &anc_empty,
+            &ancestors_empty,
             Some(&caller_perms),
             Some("caller-a"),
             100,
@@ -3049,7 +3050,13 @@ mod tests {
             ..ResourceRef::default()
         };
         assert!(matches!(
-            store.authorize("scoped-u", "group.view", &tenant_wide, &anc_empty, 100),
+            store.authorize(
+                "scoped-u",
+                "group.view",
+                &tenant_wide,
+                &ancestors_empty,
+                100
+            ),
             AuthzDecision::DeniedMissingPermission { .. } | AuthzDecision::DeniedOutOfScope
         ));
 

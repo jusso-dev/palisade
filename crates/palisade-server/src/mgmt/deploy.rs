@@ -710,7 +710,10 @@ impl DeployStore {
             .ok_or_else(|| DeployError::NotFound(format!("deployment '{dep_id}' not found")))?;
         if matches!(
             dep.state,
-            DeploymentState::Completed | DeploymentState::Aborted | DeploymentState::RolledBack
+            DeploymentState::Completed
+                | DeploymentState::CompletedWithErrors
+                | DeploymentState::Aborted
+                | DeploymentState::RolledBack
         ) {
             return Err(DeployError::Conflict(
                 "deployment already finalized".to_owned(),
@@ -1267,5 +1270,55 @@ mod tests {
             .unwrap();
         assert!(eval1.passed);
         assert_eq!(dep_final.state, DeploymentState::CompletedWithErrors);
+
+        // 6. CompletedWithErrors is terminal and cannot be overwritten by abort().
+        let abort_final = store.abort("t1", &staged.id, 2800);
+        assert!(matches!(abort_final, Err(DeployError::Conflict(_))));
+        assert_eq!(
+            store.get_deployment("t1", &staged.id).unwrap().state,
+            DeploymentState::CompletedWithErrors
+        );
+
+        // In-progress and paused deployments remain abortable.
+        let active_dep = store
+            .start_deployment(
+                test_uuid(13),
+                "t1".to_owned(),
+                vec![DeployItem {
+                    policy_id: "p1".to_owned(),
+                    revision_no: 5,
+                    previous_revision_no: None,
+                }],
+                RolloutStrategy::Immediate,
+                "alice".to_owned(),
+                "abort active".to_owned(),
+                None,
+                "c4".to_owned(),
+                3000,
+            )
+            .unwrap();
+        let aborted_active = store.abort("t1", &active_dep.id, 3005).unwrap();
+        assert_eq!(aborted_active.state, DeploymentState::Aborted);
+
+        let paused_dep = store
+            .start_deployment(
+                test_uuid(14),
+                "t1".to_owned(),
+                vec![DeployItem {
+                    policy_id: "p1".to_owned(),
+                    revision_no: 5,
+                    previous_revision_no: None,
+                }],
+                RolloutStrategy::Immediate,
+                "alice".to_owned(),
+                "abort paused".to_owned(),
+                None,
+                "c5".to_owned(),
+                3100,
+            )
+            .unwrap();
+        store.pause("t1", &paused_dep.id).unwrap();
+        let aborted_paused = store.abort("t1", &paused_dep.id, 3105).unwrap();
+        assert_eq!(aborted_paused.state, DeploymentState::Aborted);
     }
 }

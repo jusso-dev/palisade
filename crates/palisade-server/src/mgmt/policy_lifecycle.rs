@@ -390,10 +390,48 @@ pub struct RuleReorder {
     pub new_index: usize,
 }
 
+/// Kind of change to a snapshotted rule group between two policy revisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleGroupDiffKind {
+    /// Snapshotted rule group was added in the target revision.
+    Added,
+    /// Snapshotted rule group was removed in the target revision.
+    Removed,
+    /// Snapshotted rule group content or metadata changed between revisions.
+    Modified,
+}
+
+/// Diff of one snapshotted [`RuleGroupSnapshot`] between two revisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuleGroupDiff {
+    /// Rule group ID.
+    pub rule_group_id: String,
+    /// Rule group display name at the time of the snapshot.
+    pub name: String,
+    /// Change kind (`added`, `removed`, `modified`).
+    pub kind: RuleGroupDiffKind,
+    /// Previous rule group revision number (when present in the old revision).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_group_revision_no: Option<i64>,
+    /// New rule group revision number (when present in the new revision).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_group_revision_no: Option<i64>,
+    /// Previous content digest (when present in the old revision).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_content_sha256: Option<String>,
+    /// New content digest (when present in the new revision).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_content_sha256: Option<String>,
+    /// Field-level diffs for modified rule group snapshots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<FieldDiff>,
+}
+
 /// Semantic rule-ID diff between two policy documents (#133).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PolicyDiff {
-    /// Human-readable one-line summary (e.g. `+2 rules, -1 rules, ~1 modified`).
+    /// Human-readable one-line summary (e.g. `+2 added, -1 removed, ~1 modified`).
     pub summary: String,
     /// Added rules.
     pub added_rules: Vec<PolicyRule>,
@@ -405,6 +443,9 @@ pub struct PolicyDiff {
     pub reordered_rules: Vec<RuleReorder>,
     /// Top-level setting changes (`mode`, `self_approval_enabled`, etc.).
     pub setting_changes: Vec<FieldDiff>,
+    /// Changes to snapshotted referenced rule groups between two revisions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_group_changes: Vec<RuleGroupDiff>,
     /// Risk-weighted highlights (wildcards, mode -> audit, self-approval enabled).
     pub risk_highlights: Vec<String>,
 }
@@ -577,8 +618,119 @@ pub fn diff_policies(old: &PolicyDocument, new: &PolicyDocument) -> PolicyDiff {
         modified_rules,
         reordered_rules,
         setting_changes,
+        rule_group_changes: Vec::new(),
         risk_highlights,
     }
+}
+
+/// Computes a semantic diff between two revisions' immutable [`PolicyDocument`]
+/// and stored [`RuleGroupSnapshot`] maps (without consulting live rule groups).
+#[must_use]
+pub fn diff_policies_with_rule_groups(
+    old: &PolicyDocument,
+    old_rule_groups: &BTreeMap<String, RuleGroupSnapshot>,
+    new: &PolicyDocument,
+    new_rule_groups: &BTreeMap<String, RuleGroupSnapshot>,
+) -> PolicyDiff {
+    let mut diff = diff_policies(old, new);
+    let mut all_ids: BTreeSet<&String> = BTreeSet::new();
+    all_ids.extend(old_rule_groups.keys());
+    all_ids.extend(new_rule_groups.keys());
+
+    for id in all_ids {
+        match (old_rule_groups.get(id), new_rule_groups.get(id)) {
+            (None, Some(ng)) => {
+                diff.rule_group_changes.push(RuleGroupDiff {
+                    rule_group_id: id.clone(),
+                    name: ng.name.clone(),
+                    kind: RuleGroupDiffKind::Added,
+                    old_group_revision_no: None,
+                    new_group_revision_no: Some(ng.group_revision_no),
+                    old_content_sha256: None,
+                    new_content_sha256: Some(ng.content_sha256.clone()),
+                    changes: Vec::new(),
+                });
+            }
+            (Some(og), None) => {
+                diff.rule_group_changes.push(RuleGroupDiff {
+                    rule_group_id: id.clone(),
+                    name: og.name.clone(),
+                    kind: RuleGroupDiffKind::Removed,
+                    old_group_revision_no: Some(og.group_revision_no),
+                    new_group_revision_no: None,
+                    old_content_sha256: Some(og.content_sha256.clone()),
+                    new_content_sha256: None,
+                    changes: Vec::new(),
+                });
+            }
+            (Some(og), Some(ng)) if og != ng => {
+                let mut changes = Vec::new();
+                if og.name != ng.name {
+                    changes.push(FieldDiff {
+                        field: "name".to_owned(),
+                        old_value: json!(og.name),
+                        new_value: json!(ng.name),
+                    });
+                }
+                if og.action != ng.action {
+                    changes.push(FieldDiff {
+                        field: "action".to_owned(),
+                        old_value: json!(og.action),
+                        new_value: json!(ng.action),
+                    });
+                }
+                if og.group_revision_no != ng.group_revision_no {
+                    changes.push(FieldDiff {
+                        field: "group_revision_no".to_owned(),
+                        old_value: json!(og.group_revision_no),
+                        new_value: json!(ng.group_revision_no),
+                    });
+                }
+                if og.content_sha256 != ng.content_sha256 {
+                    changes.push(FieldDiff {
+                        field: "content_sha256".to_owned(),
+                        old_value: json!(og.content_sha256),
+                        new_value: json!(ng.content_sha256),
+                    });
+                }
+                if og.child_group_ids != ng.child_group_ids {
+                    changes.push(FieldDiff {
+                        field: "child_group_ids".to_owned(),
+                        old_value: json!(og.child_group_ids),
+                        new_value: json!(ng.child_group_ids),
+                    });
+                }
+                if og.entries != ng.entries {
+                    changes.push(FieldDiff {
+                        field: "entries".to_owned(),
+                        old_value: json!(og.entries),
+                        new_value: json!(ng.entries),
+                    });
+                }
+                diff.rule_group_changes.push(RuleGroupDiff {
+                    rule_group_id: id.clone(),
+                    name: ng.name.clone(),
+                    kind: RuleGroupDiffKind::Modified,
+                    old_group_revision_no: Some(og.group_revision_no),
+                    new_group_revision_no: Some(ng.group_revision_no),
+                    old_content_sha256: Some(og.content_sha256.clone()),
+                    new_content_sha256: Some(ng.content_sha256.clone()),
+                    changes,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if !diff.rule_group_changes.is_empty() {
+        diff.summary = format!(
+            "{}, {} rule_groups",
+            diff.summary,
+            diff.rule_group_changes.len()
+        );
+    }
+
+    diff
 }
 
 /// Renders a [`PolicyDiff`] as clean Markdown for PR comments and CLI output.
@@ -644,6 +796,27 @@ pub fn render_diff_markdown(diff: &PolicyDiff) -> String {
                 "- `{}`: `{}` -> `{}`\n",
                 s.field, s.old_value, s.new_value
             ));
+        }
+        out.push('\n');
+    }
+    if !diff.rule_group_changes.is_empty() {
+        out.push_str("### Rule Group Changes\n");
+        for rg in &diff.rule_group_changes {
+            let marker = match rg.kind {
+                RuleGroupDiffKind::Added => "+",
+                RuleGroupDiffKind::Removed => "-",
+                RuleGroupDiffKind::Modified => "~",
+            };
+            out.push_str(&format!(
+                "- `{marker}` `{}` **{}** (rev {:?} -> {:?})\n",
+                rg.rule_group_id, rg.name, rg.old_group_revision_no, rg.new_group_revision_no
+            ));
+            for c in &rg.changes {
+                out.push_str(&format!(
+                    "  - `{}`: `{}` -> `{}`\n",
+                    c.field, c.old_value, c.new_value
+                ));
+            }
         }
     }
     out
@@ -1435,7 +1608,12 @@ impl PolicyStore {
             .iter()
             .find(|r| r.revision_no == to_rev)
             .ok_or_else(|| PolicyError::NotFound(format!("revision {to_rev} not found")))?;
-        Ok(diff_policies(&old.document, &new.document))
+        Ok(diff_policies_with_rule_groups(
+            &old.document,
+            &old.resolved_rule_groups,
+            &new.document,
+            &new.resolved_rule_groups,
+        ))
     }
 
     /// Soft-deletes a policy to the recycle bin.
@@ -2191,5 +2369,202 @@ mod tests {
                 assert!(matches!(res, Err(PolicyError::Validation(_))));
             }
         }
+    }
+
+    #[test]
+    fn diff_revisions_compares_stored_rule_group_snapshots_for_json_and_markdown() {
+        let store = PolicyStore::default();
+        let pol = store
+            .create_policy(
+                test_uuid(60),
+                "t1".to_owned(),
+                "SnapshotDiff".to_owned(),
+                String::new(),
+                Platform::Windows,
+                PolicyScopeLevel::Group,
+                None,
+                OverridePermission::Full,
+                false,
+                1,
+            )
+            .unwrap();
+        let rg_child = store
+            .create_rule_group(
+                test_uuid(61),
+                "t1".to_owned(),
+                "ChildTools".to_owned(),
+                String::new(),
+                RuleGroupAction::Allow,
+                Platform::Windows,
+                "alice".to_owned(),
+                false,
+                vec![rule("child-r1", "allow", r"C:\Child\tool.exe")],
+                vec![],
+            )
+            .unwrap();
+        let rg_parent = store
+            .create_rule_group(
+                test_uuid(62),
+                "t1".to_owned(),
+                "ParentTools".to_owned(),
+                String::new(),
+                RuleGroupAction::Allow,
+                Platform::Windows,
+                "alice".to_owned(),
+                false,
+                vec![rule("parent-r1", "allow", r"C:\Parent\v1.exe")],
+                vec![],
+            )
+            .unwrap();
+
+        let doc = PolicyDocument {
+            mode: EnforcementMode::Audit,
+            self_approval_enabled: false,
+            rules: vec![],
+            rule_group_ids: vec![rg_parent.id.clone()],
+            settings: BTreeMap::new(),
+        };
+
+        // Publish revision 1 referencing rg_parent (v1, no children).
+        store
+            .upsert_draft(
+                test_uuid(63),
+                "t1",
+                &pol.id,
+                "alice",
+                doc.clone(),
+                false,
+                1000,
+            )
+            .unwrap();
+        store
+            .publish_draft(
+                test_uuid(64),
+                "t1",
+                &pol.id,
+                "alice",
+                "rev1".to_owned(),
+                None,
+                "api".to_owned(),
+                1010,
+            )
+            .unwrap();
+
+        // Update rg_parent live (modify its entry AND attach rg_child) while keeping
+        // the PolicyDocument itself completely unchanged, then publish revision 2.
+        store
+            .update_rule_group(
+                "t1",
+                &rg_parent.id,
+                "alice",
+                false,
+                vec![rule("parent-r1", "allow", r"C:\Parent\v2.exe")],
+                vec![rg_child.id.clone()],
+            )
+            .unwrap();
+        store
+            .upsert_draft(
+                test_uuid(65),
+                "t1",
+                &pol.id,
+                "alice",
+                doc.clone(),
+                false,
+                1020,
+            )
+            .unwrap();
+        store
+            .publish_draft(
+                test_uuid(66),
+                "t1",
+                &pol.id,
+                "alice",
+                "rev2".to_owned(),
+                None,
+                "api".to_owned(),
+                1030,
+            )
+            .unwrap();
+
+        // Mutate rg_parent AGAIN live (v3, detach child) and publish rev 3, plus mutate live to v4
+        // WITHOUT publishing to prove diff_revisions never consults live rule groups.
+        store
+            .update_rule_group(
+                "t1",
+                &rg_parent.id,
+                "alice",
+                false,
+                vec![rule("parent-r1", "allow", r"C:\Parent\v3.exe")],
+                vec![],
+            )
+            .unwrap();
+        store
+            .upsert_draft(test_uuid(67), "t1", &pol.id, "alice", doc, false, 1040)
+            .unwrap();
+        store
+            .publish_draft(
+                test_uuid(68),
+                "t1",
+                &pol.id,
+                "alice",
+                "rev3".to_owned(),
+                None,
+                "api".to_owned(),
+                1050,
+            )
+            .unwrap();
+        store
+            .update_rule_group(
+                "t1",
+                &rg_parent.id,
+                "alice",
+                false,
+                vec![rule("parent-r1", "allow", r"C:\Parent\v4-unpublished.exe")],
+                vec![],
+            )
+            .unwrap();
+
+        // Diff 1 -> 2 must show rg_parent Modified (v1 -> v2) and rg_child Added,
+        // and MUST NOT mention v3 or v4-unpublished!
+        let d12 = store.diff_revisions("t1", &pol.id, 1, 2).unwrap();
+        assert_eq!(d12.rule_group_changes.len(), 2);
+        let parent_diff = d12
+            .rule_group_changes
+            .iter()
+            .find(|c| c.rule_group_id == rg_parent.id)
+            .expect("rg_parent diff missing");
+        assert_eq!(parent_diff.kind, RuleGroupDiffKind::Modified);
+        assert!(parent_diff.changes.iter().any(|c| c.field == "entries"));
+        assert!(
+            parent_diff
+                .changes
+                .iter()
+                .any(|c| c.field == "child_group_ids")
+        );
+        let child_added = d12
+            .rule_group_changes
+            .iter()
+            .find(|c| c.rule_group_id == rg_child.id)
+            .expect("rg_child added diff missing");
+        assert_eq!(child_added.kind, RuleGroupDiffKind::Added);
+
+        let md12 = render_diff_markdown(&d12);
+        assert!(md12.contains("### Rule Group Changes"), "{md12}");
+        assert!(md12.contains("ParentTools"), "{md12}");
+        assert!(md12.contains("ChildTools"), "{md12}");
+        assert!(md12.contains("v2.exe"), "{md12}");
+        assert!(!md12.contains("v4-unpublished.exe"), "{md12}");
+
+        // Diff 2 -> 3 must show rg_child Removed and rg_parent Modified (v2 -> v3).
+        let d23 = store.diff_revisions("t1", &pol.id, 2, 3).unwrap();
+        let child_removed = d23
+            .rule_group_changes
+            .iter()
+            .find(|c| c.rule_group_id == rg_child.id)
+            .expect("rg_child removed diff missing");
+        assert_eq!(child_removed.kind, RuleGroupDiffKind::Removed);
+        let md23 = render_diff_markdown(&d23);
+        assert!(md23.contains("- `-`"), "{md23}");
+        assert!(!md23.contains("v4-unpublished.exe"), "{md23}");
     }
 }
