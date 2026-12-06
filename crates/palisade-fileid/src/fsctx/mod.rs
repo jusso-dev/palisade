@@ -7,6 +7,7 @@ pub mod dfs;
 pub mod meta;
 pub mod motw;
 pub mod ntfs;
+pub mod origin_ea;
 pub mod path;
 pub mod reparse;
 pub mod sid;
@@ -22,6 +23,14 @@ pub use acl::{
     SecurityDescriptor, Writability, WriteRights, assess_path, evaluate, sanitized_self_relative,
 };
 pub use motw::{Motw, MotwWarning, Zone, parse_zone_identifier};
+pub use origin_ea::{
+    HostUrlSource, MAX_ORIGIN_EA_BYTES, NATIVE_ORIGIN_CLAIM_EA_NAME, NativeOriginClaim,
+    NativeOriginFlags, NativeOriginSource, OriginEaError, OriginMacKey, OriginPersistence,
+    OriginRecord, OriginSourceKind, OriginWriter, PALISADE_ORIGIN_EA_NAME,
+    PALISADE_PURGE_ORIGIN_EA_NAME, RawEaEntry, decode_and_verify_origin_ea, encode_origin_ea,
+    parse_full_ea_information, parse_native_origin_claim, redact_url_query,
+    verify_origin_for_content,
+};
 pub use path::{
     CaseSensitivityResolver, NormalizedPath, PathError, PathNotes, Prefix, Root, ShortNameResolver,
     Stream, fold_case, normalize_nt, normalize_win32,

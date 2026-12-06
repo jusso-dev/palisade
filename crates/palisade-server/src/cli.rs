@@ -79,6 +79,29 @@ enum Command {
         #[command(subcommand)]
         action: MigrateAction,
     },
+    /// Create a break-glass local Super Admin user in the configured database (#130).
+    CreateAdmin {
+        /// Tenant ID (UUIDv7) that owns the admin account.
+        #[arg(long)]
+        tenant: palisade_proto::events::Uuid7,
+        /// Username (case-insensitive, unique per tenant).
+        #[arg(long)]
+        username: String,
+        /// Email address.
+        #[arg(long)]
+        email: String,
+        /// Display name (defaults to username).
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Path to a restricted file containing the >=14-character password.
+        #[arg(long, value_name = "PATH")]
+        password_file: PathBuf,
+    },
+    /// Verify tamper-evident admin audit hash chains (#132, #229).
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
     /// Development only: generate a throwaway CA and TLS files in DIR, then
     /// serve enrolment (admin listener), check-in and event upload (agent
     /// listener) on loopback with an in-memory store. Prints the
@@ -206,6 +229,16 @@ enum MigrateAction {
     Verify,
 }
 
+#[derive(Debug, Subcommand)]
+enum AuditAction {
+    /// Recompute and verify the tenant's admin_audit SHA-256 hash chain.
+    Verify {
+        /// Tenant ID (UUIDv7) whose audit chain to verify.
+        #[arg(long)]
+        tenant: palisade_proto::events::Uuid7,
+    },
+}
+
 /// Parses the command line and runs the chosen command.
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
@@ -274,6 +307,66 @@ pub fn run() -> ExitCode {
         Command::Serve => serve(cli.config.as_deref()),
         Command::Migrate { action } => database_command(cli.config.as_deref(), async |settings| {
             migrate_async(settings, action).await
+        }),
+        Command::CreateAdmin {
+            tenant,
+            username,
+            email,
+            display_name,
+            password_file,
+        } => database_command(cli.config.as_deref(), async |settings| {
+            use palisade_proto::pki::Clock as _;
+            let raw = crate::secret::read_secret_file(&password_file, 4096).map_err(DbError)?;
+            let password = std::str::from_utf8(raw.expose())
+                .map_err(|_| DbError("password file is not valid UTF-8".to_owned()))?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+            let mut settings = settings.clone();
+            settings.auto_migrate = false;
+            let db = db::start(&settings).await?;
+            let now_secs = palisade_proto::pki::SystemClock.now().unix_micros() / 1_000_000;
+            let display = display_name.as_deref().unwrap_or(&username);
+            let res = crate::mgmt::pg_create_break_glass_admin(
+                &db, tenant, &username, &email, display, &password, now_secs,
+            )
+            .await;
+            db.close().await;
+            let (user_id, audit) = res?;
+            print_json(&serde_json::json!({
+                "user_id": user_id.to_string(),
+                "tenant_id": tenant.to_string(),
+                "username": username,
+                "audit_seq": audit.seq,
+                "audit_hash": audit.entry_hash,
+            }));
+            Ok(ExitCode::SUCCESS)
+        }),
+        Command::Audit {
+            action: AuditAction::Verify { tenant },
+        } => database_command(cli.config.as_deref(), async |settings| {
+            let mut settings = settings.clone();
+            settings.auto_migrate = false;
+            let db = db::start(&settings).await?;
+            let verdict = crate::mgmt::audit::pg_verify_tenant_chain(&db, tenant).await;
+            db.close().await;
+            let verdict = verdict?;
+            if let Ok(val) = serde_json::to_value(&verdict) {
+                print_json(&val);
+            }
+            if verdict.valid {
+                eprintln!(
+                    "audit chain OK: {} record(s) verified (latest seq {})",
+                    verdict.checked_count, verdict.latest_seq
+                );
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!(
+                    "audit chain BROKEN at seq {:?}: {}",
+                    verdict.first_broken_seq,
+                    verdict.error.as_deref().unwrap_or("verification failed")
+                );
+                Ok(ExitCode::FAILURE)
+            }
         }),
         Command::Baseline { tenant, action } => {
             database_command(cli.config.as_deref(), async |settings| {
@@ -730,6 +823,16 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
             .with_routes(ListenerKind::Admin, dev.update_routes())
             .with_routes(ListenerKind::Admin, dev.unlock_routes())
             .with_routes(ListenerKind::Admin, dev.learning_routes())
+            .with_routes(
+                ListenerKind::Admin,
+                crate::mgmt::routes::router(crate::mgmt::MgmtState::new(
+                    crate::mgmt::auth::Argon2Params::default(),
+                    dev.unlock_tokens.clone(),
+                    None,
+                    None,
+                    dev.clock.clone(),
+                )),
+            )
             .with_routes(ListenerKind::Agent, dev.service.agent_routes())
             .start();
         signals.next().await;
@@ -853,6 +956,15 @@ async fn serve_async(config: Config) -> ExitCode {
     if let Some(stack) = &enrol_stack {
         server = stack.mount(server);
     }
+    let mgmt_tokens: std::sync::Arc<dyn crate::token::TokenStore> = enrol_stack
+        .as_ref()
+        .map(|s| std::sync::Arc::clone(&s.tokens) as std::sync::Arc<dyn crate::token::TokenStore>)
+        .unwrap_or_else(|| std::sync::Arc::new(crate::token::MemoryTokenStore::default()));
+    let mgmt_state = crate::mgmt::MgmtState::production(mgmt_tokens, database.clone(), None);
+    server = server.with_routes(
+        ListenerKind::Admin,
+        crate::mgmt::routes::router(mgmt_state.clone()),
+    );
     let syslog_runtime = match &syslog_settings {
         Some(syslog_cfg) => {
             let store: std::sync::Arc<dyn crate::enrol::EventStore> =
@@ -896,6 +1008,7 @@ async fn serve_async(config: Config) -> ExitCode {
         None => None,
     };
     let running = server.start();
+    mgmt_state.attach_process_health(running.health().clone());
     let watcher = database
         .clone()
         .map(|db| tokio::spawn(db::watch(db, running.health().clone(), DB_CHECK_INTERVAL)));

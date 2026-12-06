@@ -393,6 +393,7 @@ dependencies = [
  "hmac",
  "jiff",
  "palisade-core",
+ "quick-xml",
  "regex-automata",
  "regex-syntax",
  "schemars",
