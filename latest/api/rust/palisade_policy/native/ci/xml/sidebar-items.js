@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_XML_BYTES","MAX_XML_DEPTH"],"enum":["LineEnding","ValidationSeverity","XmlEncoding","XmlError"],"fn":["emit_xml","merge_policies","parse_xml","validate_xml_ir"],"struct":["XmlEmitOptions","XmlValidationIssue"]};

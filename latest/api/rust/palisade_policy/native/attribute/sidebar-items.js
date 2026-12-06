@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AttributionReason","MatchConfidence"],"fn":["attribute_native_event"],"struct":["CompiledRuleIndex","NativeEventContext","RuleAttribution"]};

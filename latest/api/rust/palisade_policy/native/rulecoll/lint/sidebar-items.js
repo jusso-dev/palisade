@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["RuleCollSeverity"],"fn":["lint_rulecoll"],"struct":["RuleCollFinding"]};
