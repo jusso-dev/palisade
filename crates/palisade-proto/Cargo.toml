@@ -15,6 +15,10 @@ cryptoki = { workspace = true, optional = true }
 argon2 = { workspace = true }
 # Binary fields in the agent-server JSON messages (#223, #62).
 base64 = { workspace = true }
+# URL query encoding for approval post-request ticket portal templates (#140).
+form_urlencoded = { workspace = true }
+# DST-safe business-hours calendar and SLA timer arithmetic (#142).
+jiff = { workspace = true }
 palisade-core = { workspace = true, features = ["std", "schema"] }
 # The security identifier parser, so SIDs read the same way in both crates.
 palisade-fileid = { workspace = true }
@@ -32,6 +36,8 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 # Certificate times for `rcgen`, only with the `issuance` feature.
 time = { workspace = true, optional = true }
+# NFC normalization for end-user request justification text (#140).
+unicode-normalization = { workspace = true }
 # Wipes the device key's PKCS#8 document (#223) when it is dropped.
 zeroize = { workspace = true }
 

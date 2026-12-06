@@ -5,6 +5,7 @@
 // module forbids it at its own root.
 
 pub mod admin;
+pub mod approvals;
 pub mod boot;
 pub mod bootstrap;
 pub mod cli;
