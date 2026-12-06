@@ -326,13 +326,13 @@ impl LineageTracker {
         self.nodes.is_empty()
     }
 
-    /// Builds a [`ProcessContext`] and [`ResolvedLineage`] for `child_key` and `command_line`.
-    #[must_use]
-    pub fn resolve_process_context(
+    /// Builds a [`ProcessContext`], [`ResolvedLineage`], and any overflow broker logical
+    /// parents that did not fit into the 16-slot physical `pctx.ancestors` vector.
+    fn resolve_process_context_with_logical(
         &self,
         child_key: ProcessLineageKey,
         command_line: &str,
-    ) -> (ProcessContext, ResolvedLineage) {
+    ) -> (ProcessContext, ResolvedLineage, Vec<ProcessAncestor>) {
         let child = self.nodes.get(&child_key);
         let image_hint = child.and_then(|c| {
             c.original_filename
@@ -344,7 +344,7 @@ impl LineageTracker {
 
         let Some(node) = child else {
             lineage.untracked = true;
-            return (pctx, lineage);
+            return (pctx, lineage, Vec::new());
         };
 
         let declared_node = node.declared_parent.and_then(|k| self.nodes.get(&k));
@@ -421,17 +421,34 @@ impl LineageTracker {
         }
 
         // Append broker logical parents not already emitted as physical ancestors so
-        // `AllDescendants` sees both all 16 physical ancestors and broker logical parents.
+        // `AllDescendants` sees both all 16 physical ancestors and broker logical parents,
+        // and return any broker logical parents that did not fit into the 16-slot physical
+        // `pctx.ancestors` separately so child-process `AnyAncestor*` rules still see them.
         let mut emitted = physical_visited;
+        let mut overflow_logical_ancestors = Vec::new();
         for (lp_key, lp_ancestor, lp_name) in logical_extras {
             if emitted.insert(lp_key) {
                 lineage.ancestor_chain.push(lp_name);
                 if pctx.ancestors.len() < MAX_ANCESTOR_DEPTH {
                     pctx.ancestors.push(lp_ancestor);
+                } else {
+                    overflow_logical_ancestors.push(lp_ancestor);
                 }
             }
         }
 
+        (pctx, lineage, overflow_logical_ancestors)
+    }
+
+    /// Resolves full spoof-aware [`ProcessContext`] and human-readable [`ResolvedLineage`]
+    /// for `child_key`.
+    #[must_use]
+    pub fn resolve_process_context(
+        &self,
+        child_key: ProcessLineageKey,
+        command_line: &str,
+    ) -> (ProcessContext, ResolvedLineage) {
+        let (pctx, lineage, _) = self.resolve_process_context_with_logical(child_key, command_line);
         (pctx, lineage)
     }
 }
@@ -504,7 +521,14 @@ impl LolbinPackExemption {
             path_prefix: None,
         });
         let approved_secs = self.approved_at_ms.div_euclid(1_000);
-        let expires_secs = self.expires_at_ms.div_euclid(1_000);
+        let raw_expires_secs = self.expires_at_ms.div_euclid(1_000);
+        let expires_secs = if raw_expires_secs > approved_secs {
+            raw_expires_secs
+        } else if self.expires_at_ms > self.approved_at_ms {
+            approved_secs.saturating_add(1)
+        } else {
+            raw_expires_secs
+        };
         BlocklistExemption {
             id: self.id.clone(),
             entry_ref: BlocklistEntryRef {
@@ -551,6 +575,52 @@ impl LolbinPackExemption {
         }
         if let Some(ref want_sha) = self.sha256
             && sha256.is_none_or(|s| !s.eq_ignore_ascii_case(want_sha))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Returns `true` if this exemption is active at `now_ms` (exact millisecond bounds)
+    /// and matches the event's device scope (when configured), user SID (when configured),
+    /// and optional SHA-256 narrowing.
+    ///
+    /// When both a device scope (`endpoints` / `device_groups`) AND `user_sid` are configured,
+    /// **both** must match (conjunction).
+    #[must_use]
+    pub fn matches_event(&self, event: &ProcessCreationEvent) -> bool {
+        if event.now_ms < self.approved_at_ms || event.now_ms >= self.expires_at_ms {
+            return false;
+        }
+        let has_device_scope = !self.endpoints.is_empty() || !self.device_groups.is_empty();
+        if has_device_scope {
+            let endpoint_hit = event
+                .device_hostname
+                .as_deref()
+                .is_some_and(|host| self.endpoints.iter().any(|e| e.eq_ignore_ascii_case(host)));
+            let group_hit = event.device_groups.iter().any(|grp| {
+                self.device_groups
+                    .iter()
+                    .any(|dg| dg.eq_ignore_ascii_case(grp))
+            });
+            if !endpoint_hit && !group_hit {
+                return false;
+            }
+        }
+        if let Some(ref want_user) = self.user_sid
+            && event
+                .user_sid
+                .as_deref()
+                .is_none_or(|u| !u.eq_ignore_ascii_case(want_user))
+        {
+            return false;
+        }
+        if let Some(ref want_sha) = self.sha256
+            && event
+                .process
+                .sha256
+                .as_deref()
+                .is_none_or(|s| !s.eq_ignore_ascii_case(want_sha))
         {
             return false;
         }
@@ -634,7 +704,8 @@ pub struct LolbinRuntimeGuard {
     child_process_engine: Engine,
     child_process_mode: ControlLevel,
     protected_descendants: Vec<ProtectedDescendantConfig>,
-    validated_exemptions: Vec<BlocklistExemption>,
+    pack_exemptions: Vec<(LolbinPackExemption, BlocklistExemption)>,
+    direct_exemptions: Vec<BlocklistExemption>,
     variables: PathVariables,
     volumes: VolumeMap,
 }
@@ -695,7 +766,8 @@ impl LolbinRuntimeGuard {
             child_process_engine,
             child_process_mode,
             protected_descendants,
-            validated_exemptions: Vec::new(),
+            pack_exemptions: Vec::new(),
+            direct_exemptions: Vec::new(),
             variables: PathVariables::new(),
             volumes: VolumeMap::default(),
         })
@@ -740,7 +812,7 @@ impl LolbinRuntimeGuard {
         blocklist_ex
             .validate()
             .map_err(LolbinExemptionError::Invalid)?;
-        self.validated_exemptions.push(blocklist_ex);
+        self.pack_exemptions.push((exemption, blocklist_ex));
         Ok(())
     }
 
@@ -753,7 +825,7 @@ impl LolbinRuntimeGuard {
         exemption: BlocklistExemption,
     ) -> Result<(), BlocklistExemptionError> {
         exemption.validate()?;
-        self.validated_exemptions.push(exemption);
+        self.direct_exemptions.push(exemption);
         Ok(())
     }
 
@@ -778,8 +850,8 @@ impl LolbinRuntimeGuard {
         trace_id: TraceId,
     ) -> LolbinGuardVerdict {
         let pack_ver_label = format!("{LOLBIN_PACK_ID}@{LOLBIN_PACK_VERSION}");
-        let (pctx, lineage) =
-            tracker.resolve_process_context(event.process.key, &event.command_line);
+        let (pctx, lineage, overflow_logical_ancestors) =
+            tracker.resolve_process_context_with_logical(event.process.key, &event.command_line);
 
         let mut facts = ObjectFacts::new();
         facts = facts.with_path(PathFact::new(&event.process.image_path, &self.volumes));
@@ -824,6 +896,26 @@ impl LolbinRuntimeGuard {
         };
         let now_ts = Timestamp(event.now_ms.div_euclid(1_000));
 
+        // Build per-event effective exemptions:
+        // - `direct_exemptions` keep their exact second-based BlocklistExemption contract.
+        // - `pack_exemptions` enforce exact millisecond approval/expiry bounds AND require
+        //   conjunction (AND) when both device scope (`endpoints`/`device_groups`) and
+        //   `user_sid` are configured.
+        let mut effective_exemptions: Vec<BlocklistExemption> =
+            Vec::with_capacity(self.direct_exemptions.len() + self.pack_exemptions.len());
+        effective_exemptions.extend(self.direct_exemptions.iter().cloned());
+        for (pack_ex, bl_ex) in &self.pack_exemptions {
+            if pack_ex.matches_event(event) {
+                let mut active = bl_ex.clone();
+                // Millisecond bounds were already verified above; widen second window
+                // around `now_ts` so sub-second flooring never rejects an active exemption.
+                active.approval.approved_at = Timestamp(now_ts.0.saturating_sub(1));
+                active.created_at = active.approval.approved_at;
+                active.expires_at = Timestamp(now_ts.0.saturating_add(1));
+                effective_exemptions.push(active);
+            }
+        }
+
         // Candidate non-blocking verdict (`AuditWouldBlock` outranks `Exempted`).
         let mut audit_candidate: Option<LolbinGuardVerdict> = None;
         let mut exempted_candidate: Option<LolbinGuardVerdict> = None;
@@ -836,7 +928,7 @@ impl LolbinRuntimeGuard {
             &subject,
             &enforce_state,
             trace_id,
-            &self.validated_exemptions,
+            &effective_exemptions,
             Some(now_ts),
         ) {
             if screened.decision().outcome().stops()
@@ -873,7 +965,7 @@ impl LolbinRuntimeGuard {
             &subject,
             &enforce_state,
             trace_id,
-            &self.validated_exemptions,
+            &effective_exemptions,
             Some(now_ts),
         ) {
             if (screened.decision().outcome().stops()
@@ -906,48 +998,73 @@ impl LolbinRuntimeGuard {
             }
         }
 
-        // Stage 2: Child-process rules (creator / logical_parent / ancestor lineage)
+        // Stage 2: Child-process rules (creator / logical_parent / ancestor lineage).
+        // Evaluate physical ancestors first; if no stopping rule matched and overflow
+        // broker logical parents exist beyond the 16 physical slots, also evaluate
+        // them against `AnyAncestor*` criteria so broker logical parents are never hidden.
         let cp_snap = self.child_process_engine.snapshot();
-        if self.child_process_mode != ControlLevel::Off
-            && let Some(dec) = cp_snap
+        if self.child_process_mode != ControlLevel::Off {
+            let mut cp_match = cp_snap
                 .evaluator()
                 .evaluate_in(&subject, &enforce_state, trace_id)
-            && dec.outcome().stops()
-            && let Some(matched) = dec.matched_rule()
-        {
-            let tpl = self
-                .child_process_templates
-                .iter()
-                .find(|t| t.rule_id == matched.rule_id);
-            let rule_slug = tpl.map_or_else(|| matched.rule_id.to_string(), |t| t.id.clone());
-            let rule_name = tpl.map_or_else(|| rule_slug.clone(), |t| t.name.clone());
-            let ism_refs = tpl.map_or_else(
-                || vec!["ISM-1667".to_owned(), "ISM-1670".to_owned()],
-                |t| t.ism_refs.clone(),
-            );
-            let cp_verdict = LolbinGuardVerdict {
-                outcome: match self.child_process_mode {
-                    ControlLevel::Enforce => LolbinGuardOutcome::Block,
-                    ControlLevel::Audit => LolbinGuardOutcome::AuditWouldBlock,
-                    ControlLevel::Off => LolbinGuardOutcome::Allow,
-                },
-                blocked_by: Some(format!("child_process_rule/{rule_slug}")),
-                reason: format!("Child-process rule matched: {rule_name}"),
-                pack_version: pack_ver_label.clone(),
-                sub_pack: None,
-                mitre_tags: Vec::new(),
-                ism_refs,
-                lineage: lineage.clone(),
-                suppressed_relaxations: Vec::new(),
-                applied_exemption_id: None,
-            };
-            if cp_verdict.outcome == LolbinGuardOutcome::Block {
-                return cp_verdict;
+                .filter(|dec| dec.outcome().stops() && dec.matched_rule().is_some());
+            if cp_match.is_none() && !overflow_logical_ancestors.is_empty() {
+                for chunk in overflow_logical_ancestors.chunks(MAX_ANCESTOR_DEPTH) {
+                    let mut logical_ctx = eval_ctx.clone();
+                    logical_ctx.process.ancestors = chunk.to_vec();
+                    let logical_subject = Subject {
+                        object_type: ObjectType::Executable,
+                        facts: &facts,
+                        variables: &self.variables,
+                        context: &logical_ctx,
+                    };
+                    if let Some(dec) = cp_snap
+                        .evaluator()
+                        .evaluate_in(&logical_subject, &enforce_state, trace_id)
+                        .filter(|dec| dec.outcome().stops() && dec.matched_rule().is_some())
+                    {
+                        cp_match = Some(dec);
+                        break;
+                    }
+                }
             }
-            if cp_verdict.outcome == LolbinGuardOutcome::AuditWouldBlock
-                && audit_candidate.is_none()
+            if let Some(dec) = cp_match
+                && let Some(matched) = dec.matched_rule()
             {
-                audit_candidate = Some(cp_verdict);
+                let tpl = self
+                    .child_process_templates
+                    .iter()
+                    .find(|t| t.rule_id == matched.rule_id);
+                let rule_slug = tpl.map_or_else(|| matched.rule_id.to_string(), |t| t.id.clone());
+                let rule_name = tpl.map_or_else(|| rule_slug.clone(), |t| t.name.clone());
+                let ism_refs = tpl.map_or_else(
+                    || vec!["ISM-1667".to_owned(), "ISM-1670".to_owned()],
+                    |t| t.ism_refs.clone(),
+                );
+                let cp_verdict = LolbinGuardVerdict {
+                    outcome: match self.child_process_mode {
+                        ControlLevel::Enforce => LolbinGuardOutcome::Block,
+                        ControlLevel::Audit => LolbinGuardOutcome::AuditWouldBlock,
+                        ControlLevel::Off => LolbinGuardOutcome::Allow,
+                    },
+                    blocked_by: Some(format!("child_process_rule/{rule_slug}")),
+                    reason: format!("Child-process rule matched: {rule_name}"),
+                    pack_version: pack_ver_label.clone(),
+                    sub_pack: None,
+                    mitre_tags: Vec::new(),
+                    ism_refs,
+                    lineage: lineage.clone(),
+                    suppressed_relaxations: Vec::new(),
+                    applied_exemption_id: None,
+                };
+                if cp_verdict.outcome == LolbinGuardOutcome::Block {
+                    return cp_verdict;
+                }
+                if cp_verdict.outcome == LolbinGuardOutcome::AuditWouldBlock
+                    && audit_candidate.is_none()
+                {
+                    audit_candidate = Some(cp_verdict);
+                }
             }
         }
 
@@ -1050,8 +1167,10 @@ impl LolbinRuntimeGuard {
         lineage: &ResolvedLineage,
     ) -> LolbinGuardVerdict {
         let ex_entry = self
-            .validated_exemptions
+            .pack_exemptions
             .iter()
+            .map(|(_, bl)| bl)
+            .chain(self.direct_exemptions.iter())
             .find(|e| e.id == ex_id)
             .and_then(|e| self.find_lolbin_entry(e.entry_ref.rule_id));
         let entry_slug = ex_entry.map_or_else(|| "unknown".to_owned(), |e| e.id.clone());
@@ -1660,5 +1779,186 @@ mod tests {
         assert_eq!(tracker.prune_exited(8_000), 1);
         assert!(tracker.get(old_parent.key).is_none());
         assert!(tracker.get(new_parent.key).is_some());
+    }
+
+    #[test]
+    fn regression_broker_logical_parent_overflow_ms_exemption_bounds_and_device_sid_conjunction() {
+        // 1. In a 16-hop physical chain where only the broker's logical parent is `winlogon.exe`,
+        //    BOTH Stage 2 child-process policy (`winlogon_to_shell`) AND Stage 3 protected-descendant
+        //    enforcement must block `cmd.exe`.
+        let mut tracker = LineageTracker::new(64, 10_000);
+        let winlogon = proc_node(
+            9000,
+            100,
+            r"C:\Windows\System32\winlogon.exe",
+            None,
+            None,
+            None,
+        );
+        tracker.record_start(winlogon.clone());
+        let mut prev_key = None;
+        for i in 0..16u32 {
+            let pid = 9010 + i;
+            let is_broker = i == 15;
+            let path = if is_broker {
+                r"C:\Windows\System32\wbem\wmiprvse.exe"
+            } else {
+                r"C:\Windows\System32\svchost.exe"
+            };
+            let lp = is_broker.then_some(winlogon.key);
+            let mut n = proc_node(pid, 200 + i64::from(i) * 10, path, None, prev_key, prev_key);
+            n.logical_parent = lp;
+            prev_key = Some(n.key);
+            tracker.record_start(n);
+        }
+        let shell = proc_node(
+            9100,
+            500,
+            r"C:\Windows\System32\cmd.exe",
+            None,
+            prev_key,
+            prev_key,
+        );
+        tracker.record_start(shell.clone());
+
+        let cp_only_guard =
+            LolbinRuntimeGuard::new(BTreeMap::new(), ControlLevel::Enforce, Vec::new()).unwrap();
+        let cp_verdict = cp_only_guard.evaluate(
+            &tracker,
+            &ProcessCreationEvent {
+                process: shell.clone(),
+                command_line: "cmd.exe /c whoami".to_owned(),
+                user_sid: Some("S-1-5-21-1-2-3-1001".to_owned()),
+                is_admin: false,
+                device_hostname: None,
+                device_groups: Vec::new(),
+                now_ms: 600,
+                active_relaxations: Vec::new(),
+            },
+            TraceId([22; 16]),
+        );
+        assert_eq!(cp_verdict.outcome, LolbinGuardOutcome::Block);
+        assert!(
+            cp_verdict
+                .blocked_by
+                .as_deref()
+                .is_some_and(|b| b.contains("winlogon_to_shell")),
+            "16-hop physical chain must still match broker logical parent winlogon_to_shell: {cp_verdict:?}"
+        );
+
+        let prot_guard = LolbinRuntimeGuard::new(
+            BTreeMap::new(),
+            ControlLevel::Off,
+            vec![ProtectedDescendantConfig {
+                enabled: true,
+                flexibility: DescendantFlexibility::AllDescendants,
+                protected_apps: vec!["winlogon.exe".to_owned()],
+                block_untrusted_dll_loads: false,
+            }],
+        )
+        .unwrap();
+        let prot_verdict = prot_guard.evaluate(
+            &tracker,
+            &ProcessCreationEvent {
+                process: shell,
+                command_line: "cmd.exe /c whoami".to_owned(),
+                user_sid: Some("S-1-5-21-1-2-3-1001".to_owned()),
+                is_admin: false,
+                device_hostname: None,
+                device_groups: Vec::new(),
+                now_ms: 600,
+                active_relaxations: Vec::new(),
+            },
+            TraceId([23; 16]),
+        );
+        assert_eq!(prot_verdict.outcome, LolbinGuardOutcome::Block);
+        assert_eq!(
+            prot_verdict.blocked_by.as_deref(),
+            Some("protected_descendant/winlogon.exe")
+        );
+
+        // 2. Millisecond approval/expiry bounds AND device+SID conjunction on LolbinPackExemption.
+        let mut ex_guard =
+            LolbinRuntimeGuard::new(BTreeMap::new(), ControlLevel::Off, Vec::new()).unwrap();
+        ex_guard
+            .add_exemption(LolbinPackExemption {
+                id: "ex-combo-ms".to_owned(),
+                register_id: "REG-999".to_owned(),
+                entry_id: "rec.msbuild".to_owned(),
+                endpoints: vec!["BUILD-01".to_owned()],
+                device_groups: Vec::new(),
+                user_sid: Some("S-1-5-21-1-2-3-1001".to_owned()),
+                sha256: None,
+                approved_at_ms: 1_999,
+                expires_at_ms: 10_500,
+                approved_by: "alice".to_owned(),
+                second_approver: "bob".to_owned(),
+                justification: "Build agent exemption".to_owned(),
+            })
+            .unwrap();
+
+        let mut msbuild_tracker = LineageTracker::new(16, 10_000);
+        let msbuild = TrackedProcess {
+            key: ProcessLineageKey {
+                pid: 9200,
+                start_time_ms: 1_000,
+            },
+            image_path: r"C:\Windows\DotNet\Framework64\v4.0.30319\MSBuild.exe".to_owned(),
+            file_name: "MSBuild.exe".to_owned(),
+            original_filename: Some("MSBuild.exe".to_owned()),
+            product_name: None,
+            file_version: None,
+            sha256: None,
+            publisher: None,
+            is_trusted: false,
+            declared_parent: None,
+            creator: None,
+            logical_parent: None,
+            exited_at_ms: None,
+        };
+        msbuild_tracker.record_start(msbuild.clone());
+
+        let eval_msbuild = |host: Option<&str>, sid: Option<&str>, now_ms: i64| {
+            ex_guard.evaluate(
+                &msbuild_tracker,
+                &ProcessCreationEvent {
+                    process: msbuild.clone(),
+                    command_line: "MSBuild.exe app.csproj".to_owned(),
+                    user_sid: sid.map(str::to_owned),
+                    is_admin: false,
+                    device_hostname: host.map(str::to_owned),
+                    device_groups: Vec::new(),
+                    now_ms,
+                    active_relaxations: Vec::new(),
+                },
+                TraceId([24; 16]),
+            )
+        };
+
+        // Pre-approval within same second (1_000 < 1_999): MUST BLOCK.
+        assert_eq!(
+            eval_msbuild(Some("BUILD-01"), Some("S-1-5-21-1-2-3-1001"), 1_000).outcome,
+            LolbinGuardOutcome::Block
+        );
+        // Active within millisecond tail (10_200 < 10_500): MUST EXEMPT (no early flooring).
+        assert_eq!(
+            eval_msbuild(Some("BUILD-01"), Some("S-1-5-21-1-2-3-1001"), 10_200).outcome,
+            LolbinGuardOutcome::Exempted
+        );
+        // At exact millisecond expiry (10_500): MUST BLOCK.
+        assert_eq!(
+            eval_msbuild(Some("BUILD-01"), Some("S-1-5-21-1-2-3-1001"), 10_500).outcome,
+            LolbinGuardOutcome::Block
+        );
+        // Right device, WRONG user: MUST BLOCK (device target must NOT exempt other users).
+        assert_eq!(
+            eval_msbuild(Some("BUILD-01"), Some("S-1-5-21-1-2-3-2002"), 5_000).outcome,
+            LolbinGuardOutcome::Block
+        );
+        // WRONG device, right user: MUST BLOCK (user SID must NOT apply across devices).
+        assert_eq!(
+            eval_msbuild(Some("OTHER-02"), Some("S-1-5-21-1-2-3-1001"), 5_000).outcome,
+            LolbinGuardOutcome::Block
+        );
     }
 }

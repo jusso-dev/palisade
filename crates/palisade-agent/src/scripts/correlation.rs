@@ -13,7 +13,8 @@ use palisade_policy::engine::Snapshot;
 use palisade_policy::evaluate::Evaluator;
 use palisade_policy::facts::PathVariables;
 use palisade_policy::mode::DeviceState;
-use palisade_policy::model::Mode;
+use palisade_policy::model::{Match, Mode, PolicyDocument};
+use palisade_policy::scope::document_set_refs;
 use palisade_policy::scripts::ScriptSettings;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,7 +37,7 @@ pub const DEFAULT_CORRELATION_WINDOW_MS: i64 = 5_000;
 pub const DEFAULT_MAX_CORRELATION_SLOTS: usize = 4_096;
 
 /// OS-native log source for correlated script/installer events (#103).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeEventSource {
     /// Code Integrity Operational (`3076`, `3077`, `3089`).
@@ -181,8 +182,7 @@ pub struct CorrelatedScriptEvent {
 struct CorrelationSlot {
     record: CorrelatedScriptEvent,
     has_agent_verdict: bool,
-    correlation_id: Option<String>,
-    correlation_source: Option<NativeEventSource>,
+    correlation_ids: BTreeMap<NativeEventSource, String>,
     last_updated_ms: i64,
 }
 
@@ -278,8 +278,7 @@ impl ScriptEventCorrelator {
                 deduplicated_native_count: 0,
             },
             has_agent_verdict: true,
-            correlation_id: None,
-            correlation_source: None,
+            correlation_ids: BTreeMap::new(),
             last_updated_ms: ts,
         });
         emitted
@@ -312,9 +311,8 @@ impl ScriptEventCorrelator {
                 slot.record.native_event_ids.push(nref);
                 slot.record.deduplicated_native_count += 1;
             }
-            if slot.correlation_id.is_none() && native.correlation_id.is_some() {
-                slot.correlation_id = native.correlation_id;
-                slot.correlation_source = Some(native.source);
+            if let Some(cid) = native.correlation_id {
+                slot.correlation_ids.entry(native.source).or_insert(cid);
             }
             if slot.record.signer_name.is_none() && native.signer_name.is_some() {
                 slot.record.signer_name = native.signer_name;
@@ -354,13 +352,17 @@ impl ScriptEventCorrelator {
         let id = format!("native-{}", self.next_synthetic_id);
         self.next_synthetic_id += 1;
         let ts = native.timestamp_ms;
-        let corr_source = native.correlation_id.as_ref().map(|_| native.source);
+        let script_type = infer_native_script_type(&native).to_owned();
+        let mut correlation_ids = BTreeMap::new();
+        if let Some(cid) = native.correlation_id {
+            correlation_ids.insert(native.source, cid);
+        }
         self.slots.push_back(CorrelationSlot {
             record: CorrelatedScriptEvent {
                 event_id: id,
                 timestamp_ms: ts,
                 pid: native.pid,
-                script_type: infer_native_script_type(&native).to_owned(),
+                script_type,
                 processor: format!("{:?}", native.source).to_ascii_lowercase(),
                 target_path: native.target_path,
                 target_sha256: native.target_sha256,
@@ -376,8 +378,7 @@ impl ScriptEventCorrelator {
                 deduplicated_native_count: 0,
             },
             has_agent_verdict: false,
-            correlation_id: native.correlation_id,
-            correlation_source: corr_source,
+            correlation_ids,
             last_updated_ms: ts,
         });
         emitted
@@ -436,10 +437,9 @@ impl ScriptEventCorrelator {
                     return false;
                 }
                 // Reject candidates with differing correlation IDs in the same native namespace.
-                if let (Some(src), Some(slot_src)) = (native_source, slot.correlation_source)
-                    && src == slot_src
-                    && let (Some(a), Some(b)) = (slot.correlation_id.as_deref(), correlation_id)
-                    && !a.eq_ignore_ascii_case(b)
+                if let (Some(src), Some(incoming_cid)) = (native_source, correlation_id)
+                    && let Some(existing_cid) = slot.correlation_ids.get(&src)
+                    && !existing_cid.eq_ignore_ascii_case(incoming_cid)
                 {
                     return false;
                 }
@@ -459,15 +459,12 @@ impl ScriptEventCorrelator {
         }
 
         // 1. Prefer native correlation identifier when present on both sides (same namespace).
-        if let Some(cid) = correlation_id
+        if let (Some(src), Some(cid)) = (native_source, correlation_id)
             && let Some(&idx) = eligible.iter().find(|&&i| {
-                (native_source.is_none()
-                    || self.slots[i].correlation_source.is_none()
-                    || self.slots[i].correlation_source == native_source)
-                    && self.slots[i]
-                        .correlation_id
-                        .as_deref()
-                        .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
+                self.slots[i]
+                    .correlation_ids
+                    .get(&src)
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
             })
         {
             return Some(idx);
@@ -690,6 +687,10 @@ pub struct ScriptSelfTestProbeResult {
 pub enum SelfTestRunError {
     /// Host is inside an active override or maintenance window and `force` was `false` (#103).
     OverrideWindowActive,
+    /// A standalone [`Snapshot`] was supplied for a policy document that references
+    /// external scope/hash libraries; pass [`SelfTestPolicySource::Loaded`] so
+    /// `policy_snapshot_hash` binds the verified resolved library digest (#103).
+    LibraryProvenanceRequired,
 }
 
 impl std::fmt::Display for SelfTestRunError {
@@ -698,6 +699,10 @@ impl std::fmt::Display for SelfTestRunError {
             Self::OverrideWindowActive => write!(
                 f,
                 "refusing to run E8 script self-test during an active override/maintenance window without force=true"
+            ),
+            Self::LibraryProvenanceRequired => write!(
+                f,
+                "standalone Snapshot references external libraries; pass SelfTestPolicySource::Loaded so resolved library provenance is bound into policy_snapshot_hash"
             ),
         }
     }
@@ -726,23 +731,19 @@ pub struct ScriptE8SelfTestReport {
 
 /// Immutable policy source evaluated and fingerprinted by [`ScriptE8SelfTest`] (#103).
 ///
-/// Couples the evaluator with its document and resolved library fingerprint so
-/// `policy_snapshot_hash` distinguishes snapshots that share the same policy
-/// document, script settings, and mode while differing in resolved library
-/// contents.
+/// Couples the evaluator with its verified policy document and resolved library
+/// provenance so `policy_snapshot_hash` can never collide across snapshots that
+/// resolved different library contents.
 #[derive(Clone, Copy)]
 pub enum SelfTestPolicySource<'a> {
     /// Loaded policy bundle carrying `bundle_hash` and `SectionHashes` (document,
     /// resolved libraries, source revisions, and governance metadata).
     Loaded(&'a LoadedPolicy),
-    /// Standalone compiled [`Snapshot`] with an optional fingerprint of any
-    /// resolved scope/set libraries bound into the snapshot.
-    Snapshot {
-        /// Compiled policy snapshot.
-        snapshot: &'a Snapshot,
-        /// Optional deterministic fingerprint of resolved library contents.
-        resolved_library_hash: Option<&'a str>,
-    },
+    /// Standalone compiled [`Snapshot`] — accepted **only** when the policy
+    /// document contains zero external library references (scope sets, location
+    /// profile sets, or criterion hash sets). Policies referencing libraries
+    /// must be passed via [`Self::Loaded`].
+    Snapshot(&'a Snapshot),
 }
 
 impl<'a> SelfTestPolicySource<'a> {
@@ -751,7 +752,7 @@ impl<'a> SelfTestPolicySource<'a> {
     pub fn evaluator(&self) -> &'a Evaluator<'a> {
         match self {
             Self::Loaded(loaded) => loaded.snapshot().evaluator(),
-            Self::Snapshot { snapshot, .. } => snapshot.evaluator(),
+            Self::Snapshot(snapshot) => snapshot.evaluator(),
         }
     }
 }
@@ -795,12 +796,18 @@ impl ScriptE8SelfTest {
     ///
     /// # Errors
     /// Returns [`SelfTestRunError::OverrideWindowActive`] if `ctx.override_window_active` is
-    /// `true` and `ctx.force` is `false`.
+    /// `true` and `ctx.force` is `false`, or [`SelfTestRunError::LibraryProvenanceRequired`]
+    /// if a standalone [`Snapshot`] references external libraries.
     pub fn run(
         ctx: &ScriptE8SelfTestContext<'_>,
     ) -> Result<ScriptE8SelfTestReport, SelfTestRunError> {
         if ctx.override_window_active && !ctx.force {
             return Err(SelfTestRunError::OverrideWindowActive);
+        }
+        if let SelfTestPolicySource::Snapshot(snap) = ctx.policy
+            && policy_document_references_libraries(snap.policy().document())
+        {
+            return Err(SelfTestRunError::LibraryProvenanceRequired);
         }
 
         let bridge = ScriptFactsBridge::builtin();
@@ -1107,7 +1114,7 @@ fn run_adapter_probe(
     vars: &PathVariables,
     vols: &VolumeMap,
 ) -> ScriptSelfTestProbeResult {
-    let mut executed = Vec::new();
+    let mut outcomes = Vec::with_capacity(cases.len());
     for (idx, (image, cmdline)) in cases.iter().enumerate() {
         let inv = ScriptInvocation {
             pid: 50_000 + u32::try_from(idx).unwrap_or(0),
@@ -1129,25 +1136,63 @@ fn run_adapter_probe(
             TraceId([0xE8; 16]),
             None,
         );
-        if !dec.outcome.stops_execution() {
-            executed.push(format!("{cmdline} ({:?})", dec.outcome));
+        outcomes.push((*cmdline, dec.outcome));
+    }
+    classify_adapter_probe_outcomes(probe_id, title, ism_controls, &outcomes)
+}
+
+fn classify_adapter_probe_outcomes(
+    probe_id: &str,
+    title: &str,
+    ism_controls: Vec<String>,
+    outcomes: &[(&str, ScriptDecisionOutcome)],
+) -> ScriptSelfTestProbeResult {
+    let mut executed = Vec::new();
+    let mut timed_out = Vec::new();
+    for &(cmdline, outcome) in outcomes {
+        match outcome {
+            // Only an actual policy or guard block proves the script policy stopped the case.
+            ScriptDecisionOutcome::Blocked => {}
+            // Fail-closed or fail-open timeouts are inconclusive and MUST NOT pass a probe.
+            ScriptDecisionOutcome::TimeoutBlocked | ScriptDecisionOutcome::TimeoutAllowed => {
+                timed_out.push(format!("{cmdline} ({outcome:?})"));
+            }
+            other => {
+                executed.push(format!("{cmdline} ({other:?})"));
+            }
         }
     }
-    if executed.is_empty() {
+    if executed.is_empty() && timed_out.is_empty() {
         ScriptSelfTestProbeResult {
             probe_id: probe_id.to_owned(),
             title: title.to_owned(),
             ism_controls,
             status: SelfTestProbeStatus::Passed,
-            detail: format!("All {} benign test cases blocked.", cases.len()),
+            detail: format!("All {} benign test cases blocked.", outcomes.len()),
+        }
+    } else if !executed.is_empty() {
+        let mut detail = format!("Not blocked: {}", executed.join("; "));
+        if !timed_out.is_empty() {
+            detail.push_str("; timed out: ");
+            detail.push_str(&timed_out.join("; "));
+        }
+        ScriptSelfTestProbeResult {
+            probe_id: probe_id.to_owned(),
+            title: title.to_owned(),
+            ism_controls,
+            status: SelfTestProbeStatus::Failed,
+            detail,
         }
     } else {
         ScriptSelfTestProbeResult {
             probe_id: probe_id.to_owned(),
             title: title.to_owned(),
             ism_controls,
-            status: SelfTestProbeStatus::Failed,
-            detail: format!("Not blocked: {}", executed.join("; ")),
+            status: SelfTestProbeStatus::Error,
+            detail: format!(
+                "Timed out (inconclusive; not a policy block): {}",
+                timed_out.join("; ")
+            ),
         }
     }
 }
@@ -1263,6 +1308,27 @@ fn probe_child_block(
     verdict.outcome == LolbinGuardOutcome::Block
 }
 
+fn policy_document_references_libraries(doc: &PolicyDocument) -> bool {
+    if !document_set_refs(doc).is_empty() {
+        return true;
+    }
+    doc.rule_sets
+        .iter()
+        .flat_map(|rs| rs.rules.iter())
+        .any(|rule| match_tree_references_library(&rule.match_))
+}
+
+fn match_tree_references_library(tree: &Match) -> bool {
+    match tree {
+        Match::Criterion(c) => c.set.is_some(),
+        Match::Ref(_) => true,
+        Match::All(children) | Match::Any(children) => {
+            children.iter().any(match_tree_references_library)
+        }
+        Match::Not(inner) => match_tree_references_library(inner),
+    }
+}
+
 fn compute_policy_snapshot_hash(
     source: SelfTestPolicySource<'_>,
     settings: &ScriptSettings,
@@ -1281,17 +1347,10 @@ fn compute_policy_snapshot_hash(
             let doc_bytes = serde_json::to_vec(loaded.policy().document()).unwrap_or_default();
             hasher.update(doc_bytes);
         }
-        SelfTestPolicySource::Snapshot {
-            snapshot,
-            resolved_library_hash,
-        } => {
-            hasher.update(b"snapshot\0");
+        SelfTestPolicySource::Snapshot(snapshot) => {
+            hasher.update(b"snapshot-library-free\0");
             let doc_bytes = serde_json::to_vec(snapshot.policy().document()).unwrap_or_default();
             hasher.update(doc_bytes);
-            if let Some(lib_hash) = resolved_library_hash {
-                hasher.update(b"\0lib:");
-                hasher.update(lib_hash.as_bytes());
-            }
         }
     }
     hasher.update(b"\0settings:");
@@ -1594,10 +1653,7 @@ mod tests {
             host_id: "host-01",
             executed_at_ms: 1_700_000_000_000,
             settings: &settings,
-            policy: SelfTestPolicySource::Snapshot {
-                snapshot: &snap_v1,
-                resolved_library_hash: Some("lib-hash-a"),
-            },
+            policy: SelfTestPolicySource::Snapshot(&snap_v1),
             device_state: &state,
             powershell_report: &ps_report,
             os_logging_report: &log_report,
@@ -1613,30 +1669,104 @@ mod tests {
         assert_eq!(report.ism_control_pass.get("ISM-1657"), Some(&true));
         assert_eq!(report.ism_control_pass.get("ISM-1622"), Some(&true));
 
-        // Policy snapshot hash distinguishes distinct compiled policies (even with same settings & mode)
-        // AND distinct resolved library digests for the same policy document.
+        // Policy snapshot hash distinguishes distinct compiled policies (even with same settings & mode).
         let ctx_v2 = ScriptE8SelfTestContext {
-            policy: SelfTestPolicySource::Snapshot {
-                snapshot: &snap_v2,
-                resolved_library_hash: Some("lib-hash-a"),
-            },
+            policy: SelfTestPolicySource::Snapshot(&snap_v2),
             ..ctx
         };
         let report_v2 = ScriptE8SelfTest::run(&ctx_v2).unwrap();
         assert_ne!(report.policy_snapshot_hash, report_v2.policy_snapshot_hash);
 
-        let ctx_diff_lib = ScriptE8SelfTestContext {
-            policy: SelfTestPolicySource::Snapshot {
-                snapshot: &snap_v1,
-                resolved_library_hash: Some("lib-hash-b"),
-            },
+        // Standalone Snapshot referencing an external hash-set library MUST be rejected
+        // (caller must pass `SelfTestPolicySource::Loaded` for verified library provenance).
+        let rs_id = palisade_policy::model::RuleSetId::from(
+            Uuid7::from_bytes([
+                0x01, 0x94, 0x83, 0x00, 0x00, 0x00, 0x70, 0x02, 0x80, 0x00, 0x00, 0x00, 0, 0, 0, 1,
+            ])
+            .unwrap(),
+        );
+        let rule_id = palisade_policy::model::RuleId::from(
+            Uuid7::from_bytes([
+                0x01, 0x94, 0x83, 0x00, 0x00, 0x00, 0x70, 0x03, 0x80, 0x00, 0x00, 0x00, 0, 0, 0, 1,
+            ])
+            .unwrap(),
+        );
+        let lib_id = palisade_policy::library::LibraryId(
+            Uuid7::from_bytes([
+                0x01, 0x94, 0x83, 0x00, 0x00, 0x00, 0x70, 0x04, 0x80, 0x00, 0x00, 0x00, 0, 0, 0, 1,
+            ])
+            .unwrap(),
+        );
+        let mut lib_doc = empty_enforce_policy(3).document().clone();
+        lib_doc.policy.rule_sets.push(rs_id);
+        lib_doc.rule_sets.push(palisade_policy::model::RuleSet {
+            id: rs_id,
+            name: "Hash Set Allow".to_owned(),
+            description: None,
+            version: None,
+            kind: palisade_policy::model::RuleSetKind::Allowlist,
+            mandatory: false,
+            os: palisade_policy::model::Os::Windows,
+            read_only: false,
+            hidden: false,
+            mode_override: None,
+            allow_child_suppress: None,
+            category_path: None,
+            band: 0,
+            rules: vec![palisade_policy::model::Rule {
+                id: rule_id,
+                display_id: None,
+                name: "Allow via library hash set".to_owned(),
+                description: None,
+                enabled: true,
+                activates_at: None,
+                expires_at: None,
+                on_expire: palisade_policy::model::OnExpire::default(),
+                object_types: vec![palisade_core::ObjectType::Script(
+                    palisade_core::ScriptKind::Vbscript,
+                )],
+                match_: Match::Criterion(palisade_policy::model::Criterion::in_hash_set(
+                    palisade_policy::model::Field::HashSha256,
+                    palisade_policy::library::LibraryRef {
+                        id: lib_id,
+                        pin: palisade_policy::library::Pin::Version(1),
+                    },
+                    false,
+                )),
+                catch_all: false,
+                attribute: false,
+                action: palisade_policy::model::Action::Allow {},
+                effects: Default::default(),
+                order: None,
+                priority: None,
+                enforcement_override: palisade_policy::model::EnforcementOverride::Inherit,
+                scope: None,
+                metadata: palisade_policy::model::RuleMetadata::default(),
+            }],
+            metadata: Metadata::default(),
+        });
+        let lib_snap = Snapshot::new(lib_doc.validate().unwrap(), 3).unwrap();
+        let lib_ctx = ScriptE8SelfTestContext {
+            policy: SelfTestPolicySource::Snapshot(&lib_snap),
             ..ctx
         };
-        let report_diff_lib = ScriptE8SelfTest::run(&ctx_diff_lib).unwrap();
-        assert_ne!(
-            report.policy_snapshot_hash,
-            report_diff_lib.policy_snapshot_hash
+        assert_eq!(
+            ScriptE8SelfTest::run(&lib_ctx),
+            Err(SelfTestRunError::LibraryProvenanceRequired)
         );
+
+        // TimeoutBlocked must NOT count as a passed policy probe.
+        let timeout_probe = classify_adapter_probe_outcomes(
+            "ism_1657.timeout_check",
+            "Timeout check",
+            vec!["ISM-1657".to_owned()],
+            &[
+                ("wscript.exe a.vbs", ScriptDecisionOutcome::Blocked),
+                ("wscript.exe b.vbs", ScriptDecisionOutcome::TimeoutBlocked),
+            ],
+        );
+        assert_eq!(timeout_probe.status, SelfTestProbeStatus::Error);
+        assert!(timeout_probe.detail.contains("TimeoutBlocked"));
 
         // ISM-1623 and ISM-1889 are reported independently while overall_passed fails if either fails.
         let sbl_only_log_report = OsLoggingPlanner::plan_with_evidence(
@@ -1799,5 +1929,55 @@ mod tests {
             summary: None,
         });
         assert_eq!(corr.buffered_count(), 2);
+
+        // Cross-source merge retains per-source correlation IDs: PS opens slot, CI #1 joins by
+        // digest, and CI #2 with a DIFFERENT CI correlation_id stays in a separate slot!
+        let mut cross = ScriptEventCorrelator::default();
+        let digest = "d".repeat(64);
+        cross.ingest_native_event(NativeScriptEvent {
+            source: NativeEventSource::PowerShellOperational,
+            event_id: 4104,
+            record_id: Some(301),
+            correlation_id: Some("ps-block-1".to_owned()),
+            timestamp_ms: 30_000,
+            pid: 7002,
+            target_path: Some(r"C:\Temp\script.ps1".to_owned()),
+            target_sha256: Some(digest.clone()),
+            signer_name: None,
+            cmdline_redacted: None,
+            summary: None,
+        });
+        cross.ingest_native_event(NativeScriptEvent {
+            source: NativeEventSource::CodeIntegrity,
+            event_id: 3077,
+            record_id: Some(302),
+            correlation_id: Some("ci-act-1".to_owned()),
+            timestamp_ms: 30_020,
+            pid: 7002,
+            target_path: Some(r"C:\Temp\script.ps1".to_owned()),
+            target_sha256: Some(digest.clone()),
+            signer_name: None,
+            cmdline_redacted: None,
+            summary: None,
+        });
+        assert_eq!(cross.buffered_count(), 1);
+        cross.ingest_native_event(NativeScriptEvent {
+            source: NativeEventSource::CodeIntegrity,
+            event_id: 3077,
+            record_id: Some(303),
+            correlation_id: Some("ci-act-2".to_owned()),
+            timestamp_ms: 30_040,
+            pid: 7002,
+            target_path: Some(r"C:\Temp\script.ps1".to_owned()),
+            target_sha256: Some(digest),
+            signer_name: None,
+            cmdline_redacted: None,
+            summary: None,
+        });
+        assert_eq!(
+            cross.buffered_count(),
+            2,
+            "second CI event with a different CI correlation_id must not merge into the PS+CI#1 slot"
+        );
     }
 }

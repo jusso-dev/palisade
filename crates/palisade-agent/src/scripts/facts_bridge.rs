@@ -476,8 +476,12 @@ impl ScriptFactsBridge {
             |t| t.script_type.clone(),
         );
         let effective_mode = resolve_mode(settings, &primary_type);
-        let timeout_effective_mode =
-            strictest_affected_mode(settings, &primary_type, &extraction.targets);
+        let timeout_effective_mode = strictest_affected_mode(
+            settings,
+            &primary_type,
+            &extraction.targets,
+            &base_guard_findings,
+        );
 
         let context = build_script_evaluation_context(invocation);
 
@@ -487,6 +491,8 @@ impl ScriptFactsBridge {
         apply_java_signed_only_hash_exemption(
             &mut guard_findings,
             &extraction,
+            target_identities,
+            volumes,
             settings,
             active_evaluator,
             variables,
@@ -541,13 +547,25 @@ impl ScriptFactsBridge {
         // Mandatory stopping guards deny immediately; non-mandatory stopping guards
         // (such as policy-dependent `java.unsigned_or_invalid_jar`) get a second-look
         // policy refresh first so newly approved hashes can take effect.
-        if let Some((is_mandatory, _, _, _)) = strongest_stopping_guard
+        if let Some((is_mandatory, guard_idx, guard_mode, _)) = strongest_stopping_guard
             && !is_mandatory
             && let Some(refresh_fn) = second_look
         {
+            let guard_script_type = guard_findings[guard_idx].script_type.clone();
             let refreshed_eval = refresh_fn();
             if started.elapsed() >= deadline {
-                return self.decide_timeout(invocation, &primary_type, timeout_effective_mode);
+                let effective_timeout_mode = stricter_mode(timeout_effective_mode, guard_mode);
+                let timeout_script_type =
+                    if mode_rank(guard_mode) >= mode_rank(timeout_effective_mode) {
+                        guard_script_type.as_str()
+                    } else {
+                        primary_type.as_str()
+                    };
+                return self.decide_timeout(
+                    invocation,
+                    timeout_script_type,
+                    effective_timeout_mode,
+                );
             }
             if let Some(fresh_eval) = refreshed_eval {
                 second_look_performed = true;
@@ -556,6 +574,8 @@ impl ScriptFactsBridge {
                 apply_java_signed_only_hash_exemption(
                     &mut guard_findings,
                     &extraction,
+                    target_identities,
+                    volumes,
                     settings,
                     active_evaluator,
                     variables,
@@ -595,7 +615,7 @@ impl ScriptFactsBridge {
             return self.decide_timeout(invocation, &primary_type, timeout_effective_mode);
         }
 
-        let Ok(mut target_verdicts) = evaluate_targets(
+        let initial_eval = evaluate_targets(
             &extraction.targets,
             target_identities,
             settings,
@@ -607,9 +627,23 @@ impl ScriptFactsBridge {
             trace_id,
             started,
             deadline,
-        ) else {
+        );
+        if initial_eval.timed_out {
+            if let Some(blocking_dec) = completed_block_on_timeout(
+                adapter.as_ref(),
+                self.surface,
+                self.timeout.on_timeout,
+                &initial_eval.verdicts,
+                guard_findings,
+                obfuscation_flags,
+                attribution,
+                second_look_performed,
+            ) {
+                return blocking_dec;
+            }
             return self.decide_timeout(invocation, &primary_type, timeout_effective_mode);
-        };
+        }
+        let mut target_verdicts = initial_eval.verdicts;
 
         // Only a mandatory verdict that actually STOPS execution suppresses second-look
         // refresh; an Audit-mode mandatory hit (`WouldBlock`) must not suppress refresh
@@ -630,6 +664,18 @@ impl ScriptFactsBridge {
         {
             let refreshed_eval = refresh_fn();
             if started.elapsed() >= deadline {
+                if let Some(blocking_dec) = completed_block_on_timeout(
+                    adapter.as_ref(),
+                    self.surface,
+                    self.timeout.on_timeout,
+                    &target_verdicts,
+                    guard_findings,
+                    obfuscation_flags,
+                    attribution,
+                    second_look_performed,
+                ) {
+                    return blocking_dec;
+                }
                 return self.decide_timeout(invocation, &primary_type, timeout_effective_mode);
             }
             if let Some(fresh_eval) = refreshed_eval {
@@ -640,6 +686,8 @@ impl ScriptFactsBridge {
                 apply_java_signed_only_hash_exemption(
                     &mut guard_findings,
                     &extraction,
+                    target_identities,
+                    volumes,
                     settings,
                     fresh_eval,
                     variables,
@@ -671,7 +719,7 @@ impl ScriptFactsBridge {
                     };
                 }
 
-                let Ok(refreshed) = evaluate_targets(
+                let refreshed = evaluate_targets(
                     &extraction.targets,
                     target_identities,
                     settings,
@@ -683,10 +731,23 @@ impl ScriptFactsBridge {
                     trace_id,
                     started,
                     deadline,
-                ) else {
+                );
+                if refreshed.timed_out {
+                    if let Some(blocking_dec) = completed_block_on_timeout(
+                        adapter.as_ref(),
+                        self.surface,
+                        self.timeout.on_timeout,
+                        &refreshed.verdicts,
+                        guard_findings,
+                        obfuscation_flags,
+                        attribution,
+                        second_look_performed,
+                    ) {
+                        return blocking_dec;
+                    }
                     return self.decide_timeout(invocation, &primary_type, timeout_effective_mode);
-                };
-                target_verdicts = refreshed;
+                }
+                target_verdicts = refreshed.verdicts;
             }
         }
 
@@ -838,6 +899,8 @@ fn classify_guards(
 fn apply_java_signed_only_hash_exemption(
     guard_findings: &mut Vec<AdapterGuardFinding>,
     extraction: &AdapterExtraction,
+    target_identities: &BTreeMap<String, TargetIdentityOverride>,
+    volumes: &VolumeMap,
     settings: &ScriptSettings,
     evaluator: &Evaluator<'_>,
     variables: &PathVariables,
@@ -878,10 +941,20 @@ fn apply_java_signed_only_hash_exemption(
                 .is_some_and(|r| r.signing_state == JarSigningState::Valid)
         })
         .all(|t| {
-            let Some(sha) = t.content_hash.as_deref() else {
+            // Use the EXACT authoritative digest precedence as `build_script_object_facts`:
+            // inspected `FileIdentity` SHA-256 first, then explicit identity override, then fallback bytes hash.
+            let identity = lookup_identity(target_identities, t);
+            let Some(sha) = authoritative_target_sha256(t, identity, volumes) else {
                 return false;
             };
-            is_explicit_hash_allow(evaluator, sha, variables, context, &enforce_state, trace_id)
+            is_explicit_hash_allow(
+                evaluator,
+                &sha,
+                variables,
+                context,
+                &enforce_state,
+                trace_id,
+            )
         });
 
     if all_unsigned_jars_explicitly_hash_allowed {
@@ -889,9 +962,27 @@ fn apply_java_signed_only_hash_exemption(
     }
 }
 
+fn authoritative_target_sha256(
+    target: &ScriptTarget,
+    identity: Option<&TargetIdentityOverride>,
+    volumes: &VolumeMap,
+) -> Option<String> {
+    if let Some(fi) = identity.and_then(|i| i.file_identity.as_ref())
+        && let Some(sha) = from_identity(fi, volumes).facts.get(Field::HashSha256)
+    {
+        return Some(sha.to_owned());
+    }
+    identity
+        .and_then(|i| i.sha256.as_deref())
+        .or(target.content_hash.as_deref())
+        .map(str::to_owned)
+}
+
 /// Verifies that `evaluator` returns an enforced `Outcome::Allowed` via
-/// `ReasonCode::ExplicitAllow` specifically for `sha`, and that the same rule does
-/// NOT match a distinct digest (blocking catch-all `Allow` bypasses).
+/// `ReasonCode::ExplicitAllow` specifically through an affirmative SHA-256
+/// membership match for `sha` (supporting single-digest, multi-digest, and
+/// library hash-set allow rules while rejecting catch-all/context-only allows
+/// and negated hash exclusions).
 fn is_explicit_hash_allow(
     evaluator: &Evaluator<'_>,
     sha: &str,
@@ -917,28 +1008,50 @@ fn is_explicit_hash_allow(
         return false;
     };
 
-    // Differential check: flip the first hex nibble of `sha` and verify the same
-    // rule does NOT match an unrelated digest (rejects catch-all or context-only allows).
-    let mut alt_sha = String::with_capacity(sha.len());
-    let mut chars = sha.chars();
-    if let Some(first) = chars.next() {
-        alt_sha.push(if first == '0' { '1' } else { '0' });
-        alt_sha.push_str(chars.as_str());
-    } else {
-        return false;
-    }
-    let alt_facts = ObjectFacts::new().with(Field::HashSha256, &alt_sha);
-    let alt_subj = Subject {
+    // 1. Reject catch-all or context-only allows that match without any HashSha256 fact.
+    let empty_facts = ObjectFacts::new();
+    let empty_subj = Subject {
         object_type: ObjectType::Script(ScriptKind::Java),
-        facts: &alt_facts,
+        facts: &empty_facts,
         variables,
         context,
     };
-    if let Some(alt_dec) = evaluator.evaluate_in(&alt_subj, enforce_state, trace_id)
-        && alt_dec.outcome() == Outcome::Allowed
-        && alt_dec.matched_rule() == Some(matched_rule)
+    if let Some(empty_dec) = evaluator.evaluate_in(&empty_subj, enforce_state, trace_id)
+        && empty_dec.outcome() == Outcome::Allowed
+        && empty_dec.matched_rule() == Some(matched_rule)
     {
         return false;
+    }
+
+    // 2. Reject negated/universal hash rules (`HashSha256 != X` / `Not(in_hash_set)`) using
+    //    domain-separated cryptographic non-member probes so multi-digest positive rules
+    //    (even those listing adjacent digests) still pass cleanly.
+    for domain in [
+        b"palisade.signed_only.non_member_probe.v1\0".as_slice(),
+        b"palisade.signed_only.non_member_probe.v2\0".as_slice(),
+    ] {
+        let mut hasher = Sha256::new();
+        hasher.update(domain);
+        hasher.update(sha.as_bytes());
+        let digest = hasher.finalize();
+        let mut probe_sha = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut probe_sha, "{b:02x}");
+        }
+        let probe_facts = ObjectFacts::new().with(Field::HashSha256, &probe_sha);
+        let probe_subj = Subject {
+            object_type: ObjectType::Script(ScriptKind::Java),
+            facts: &probe_facts,
+            variables,
+            context,
+        };
+        if let Some(probe_dec) = evaluator.evaluate_in(&probe_subj, enforce_state, trace_id)
+            && probe_dec.outcome() == Outcome::Allowed
+            && probe_dec.matched_rule() == Some(matched_rule)
+        {
+            return false;
+        }
     }
     true
 }
@@ -947,15 +1060,20 @@ fn strictest_affected_mode(
     settings: &ScriptSettings,
     primary_type: &str,
     targets: &[ScriptTarget],
+    guards: &[AdapterGuardFinding],
 ) -> EffectiveScriptMode {
     let mut strictest = resolve_mode(settings, primary_type);
     for t in targets {
-        let m = resolve_mode(settings, &t.script_type);
-        if mode_rank(m) > mode_rank(strictest) {
-            strictest = m;
-        }
+        strictest = stricter_mode(strictest, resolve_mode(settings, &t.script_type));
+    }
+    for g in guards {
+        strictest = stricter_mode(strictest, resolve_mode(settings, &g.script_type));
     }
     strictest
+}
+
+const fn stricter_mode(a: EffectiveScriptMode, b: EffectiveScriptMode) -> EffectiveScriptMode {
+    if mode_rank(b) > mode_rank(a) { b } else { a }
 }
 
 const fn mode_rank(m: EffectiveScriptMode) -> u8 {
@@ -989,6 +1107,63 @@ fn sanitize_guard_reasons(guards: &mut [AdapterGuardFinding], targets: &[ScriptT
     }
 }
 
+struct TargetEvalOutcome {
+    verdicts: Vec<TargetEvaluationVerdict>,
+    timed_out: bool,
+}
+
+/// Preserves a completed stopping verdict when evaluation times out:
+/// - A completed mandatory `Blocked` verdict ALWAYS stops execution regardless of `on_timeout`.
+/// - Under `FailOpen`, any completed `Blocked` verdict stops execution so fail-open applies
+///   only to unfinished targets.
+#[allow(clippy::too_many_arguments)]
+fn completed_block_on_timeout(
+    adapter: &dyn ScriptAdapter,
+    surface: EnforcementSurface,
+    on_timeout: TimeoutAction,
+    verdicts: &[TargetEvaluationVerdict],
+    guard_findings: Vec<AdapterGuardFinding>,
+    obfuscation_flags: Vec<ObfuscationFlag>,
+    attribution: ScriptAttribution,
+    second_look_performed: bool,
+) -> Option<ScriptAdapterDecision> {
+    let blocking = verdicts
+        .iter()
+        .find(|v| v.is_mandatory_deny && v.outcome == ScriptDecisionOutcome::Blocked)
+        .or_else(|| {
+            (on_timeout == TimeoutAction::FailOpen)
+                .then(|| {
+                    verdicts
+                        .iter()
+                        .find(|v| v.outcome == ScriptDecisionOutcome::Blocked)
+                })
+                .flatten()
+        })?;
+    let action = adapter.enforce(
+        AdapterVerdictInput::Deny {
+            rule_id: blocking.matched_rule_id.clone(),
+            reason: blocking.reason.clone(),
+            custom_message: None,
+        },
+        blocking.effective_mode,
+        surface,
+    );
+    let outcome = outcome_from_action(&action);
+    Some(ScriptAdapterDecision {
+        outcome,
+        action,
+        script_type: blocking.script_type.clone(),
+        effective_mode: blocking.effective_mode,
+        matched_rule_id: blocking.matched_rule_id.clone(),
+        matched_rule_name: blocking.matched_rule_name.clone(),
+        guard_findings,
+        obfuscation_flags,
+        attribution,
+        target_verdicts: verdicts.to_vec(),
+        second_look_performed,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_targets(
     targets: &[ScriptTarget],
@@ -1002,11 +1177,14 @@ fn evaluate_targets(
     trace_id: TraceId,
     started: Instant,
     deadline: Duration,
-) -> Result<Vec<TargetEvaluationVerdict>, ()> {
+) -> TargetEvalOutcome {
     let mut verdicts = Vec::with_capacity(targets.len());
     for target in targets {
         if started.elapsed() >= deadline {
-            return Err(());
+            return TargetEvalOutcome {
+                verdicts,
+                timed_out: true,
+            };
         }
         let label = telemetry_target_label(target);
         let eff = resolve_mode(settings, &target.script_type);
@@ -1022,6 +1200,12 @@ fn evaluate_targets(
                 matched_rule_name: None,
                 reason: "Script type enforcement mode is disabled.".to_owned(),
             });
+            if started.elapsed() >= deadline {
+                return TargetEvalOutcome {
+                    verdicts,
+                    timed_out: true,
+                };
+            }
             continue;
         }
 
@@ -1046,6 +1230,12 @@ fn evaluate_targets(
                 matched_rule_name: None,
                 reason: "Policy engine returned no decision (disabled mode).".to_owned(),
             });
+            if started.elapsed() >= deadline {
+                return TargetEvalOutcome {
+                    verdicts,
+                    timed_out: true,
+                };
+            }
             continue;
         };
 
@@ -1103,8 +1293,17 @@ fn evaluate_targets(
             matched_rule_name,
             reason,
         });
+        if started.elapsed() >= deadline {
+            return TargetEvalOutcome {
+                verdicts,
+                timed_out: true,
+            };
+        }
     }
-    Ok(verdicts)
+    TargetEvalOutcome {
+        verdicts,
+        timed_out: false,
+    }
 }
 
 fn telemetry_target_label(target: &ScriptTarget) -> String {
@@ -1758,5 +1957,278 @@ mod tests {
             Some(&slow_refresh),
         );
         assert_eq!(timed_out.outcome, ScriptDecisionOutcome::TimeoutBlocked);
+    }
+
+    #[test]
+    fn regression_guard_refresh_mode_partial_mandatory_block_authoritative_jar_and_multihash() {
+        let enforce_state = DeviceState {
+            mode: Mode::Enforce,
+            connectivity: Connectivity::Connected,
+            session: None,
+            lockdown: false,
+        };
+        let empty_pol = policy_allowing_sha(&"0".repeat(64));
+        let empty_eval = Evaluator::new(&empty_pol).unwrap();
+
+        // 1. Bare `cmd.exe` has primary type Batch (Audit) while interactive guard uses
+        //    Command (Enforce): slow refresh on the stopping guard must fail closed.
+        let mut mixed_cmd = ScriptSettings {
+            mode: ScriptMasterMode::Enforce,
+            ..Default::default()
+        };
+        mixed_cmd.cmd.block_interactive_for_non_admins = true;
+        mixed_cmd.types.insert(
+            ScriptTypeId::parse(ScriptTypeId::BATCH).unwrap(),
+            palisade_policy::scripts::ScriptTypePolicy {
+                mode: palisade_policy::scripts::ScriptTypeMode::Audit,
+                ..Default::default()
+            },
+        );
+        mixed_cmd.types.insert(
+            ScriptTypeId::parse(ScriptTypeId::COMMAND).unwrap(),
+            palisade_policy::scripts::ScriptTypePolicy {
+                mode: palisade_policy::scripts::ScriptTypeMode::Enforce,
+                ..Default::default()
+            },
+        );
+        let slow_bridge = ScriptFactsBridge::builtin()
+            .with_timeout(TimeoutPolicy::new(250, TimeoutAction::FailClosed));
+        let slow_refresh = || {
+            std::thread::sleep(std::time::Duration::from_millis(270));
+            None
+        };
+        let bare_cmd = ScriptInvocation {
+            pid: 730,
+            image_path: r"C:\Windows\System32\cmd.exe".to_owned(),
+            command_line: "cmd.exe".to_owned(),
+            is_admin: false,
+            ..Default::default()
+        };
+        let cmd_timeout = slow_bridge.evaluate(
+            &bare_cmd,
+            &BTreeMap::new(),
+            &mixed_cmd,
+            &empty_eval,
+            &PathVariables::new(),
+            &VolumeMap::default(),
+            &enforce_state,
+            TraceId([12; 16]),
+            Some(&slow_refresh),
+        );
+        assert_eq!(cmd_timeout.outcome, ScriptDecisionOutcome::TimeoutBlocked);
+
+        // 2. Partial mandatory Blocked verdict survives FailOpen timeout on later targets.
+        let partial_verdicts = vec![TargetEvaluationVerdict {
+            target: r"C:\Temp\bad.vbs".to_owned(),
+            script_type: ScriptTypeId::VBSCRIPT.to_owned(),
+            kind: TargetKind::File,
+            effective_mode: EffectiveScriptMode::Enforce,
+            outcome: ScriptDecisionOutcome::Blocked,
+            is_mandatory_deny: true,
+            matched_rule_id: Some("mandatory-rule-1".to_owned()),
+            matched_rule_name: None,
+            reason: "Mandatory deny".to_owned(),
+        }];
+        let preserved = completed_block_on_timeout(
+            &super::super::adapters::WshAdapter,
+            EnforcementSurface::KernelPreCreate,
+            TimeoutAction::FailOpen,
+            &partial_verdicts,
+            Vec::new(),
+            Vec::new(),
+            ScriptAttribution {
+                adapter_id: "wsh".to_owned(),
+                processor_id: None,
+                processor_image_path: r"C:\Windows\System32\wscript.exe".to_owned(),
+                processor_file_name: "wscript.exe".to_owned(),
+                processor_is_renamed: false,
+                processor_is_relocated: false,
+                pid: 731,
+                start_time_ms: 0,
+                user_sid: None,
+                is_admin: false,
+                parent_file_name: None,
+                creator_file_name: None,
+                logical_parent_file_name: None,
+                target_summaries: Vec::new(),
+                target_hashes: Vec::new(),
+            },
+            false,
+        )
+        .expect("completed mandatory deny must survive FailOpen timeout");
+        assert_eq!(preserved.outcome, ScriptDecisionOutcome::Blocked);
+
+        // 3. Final-target deadline check: evaluate_targets returns `timed_out == true` when
+        //    deadline has already elapsed after evaluating the final target.
+        let zero_targets = vec![ScriptTarget {
+            kind: TargetKind::File,
+            raw: r"C:\Temp\a.vbs".to_owned(),
+            path: Some(r"C:\Temp\a.vbs".to_owned()),
+            resolved_path: Some(r"C:\Temp\a.vbs".to_owned()),
+            script_type: ScriptTypeId::VBSCRIPT.to_owned(),
+            is_remote: false,
+            is_ads: false,
+            engine_override: None,
+            action_hint: None,
+            content_hash: None,
+            normalised_hash: None,
+            jar_report: None,
+            python_stub_report: None,
+            wsf_external_refs: Vec::new(),
+        }];
+        let res_post_deadline = evaluate_targets(
+            &zero_targets,
+            &BTreeMap::new(),
+            &ScriptSettings {
+                mode: ScriptMasterMode::Enforce,
+                ..Default::default()
+            },
+            &empty_eval,
+            &PathVariables::new(),
+            &VolumeMap::default(),
+            &EvaluationContext::new(),
+            &enforce_state,
+            TraceId([13; 16]),
+            Instant::now(),
+            Duration::from_nanos(1),
+        );
+        assert!(res_post_deadline.timed_out);
+
+        // 4. SignedOnly uses authoritative inspected JAR digest (identity.sha256) rather than
+        //    fallback target_bytes hash, so approving fallback hash A does not clear guard for B.
+        let fallback_bytes = b"PK\x03\x04fallback-A".to_vec();
+        let sha_a = {
+            let d = Sha256::digest(&fallback_bytes);
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let sha_b = "b".repeat(64);
+        let pol_a = policy_allowing_sha(&sha_a);
+        let eval_a = Evaluator::new(&pol_a).unwrap();
+        let mut java_settings = ScriptSettings {
+            mode: ScriptMasterMode::Enforce,
+            ..Default::default()
+        };
+        java_settings.java.mode = JavaMode::SignedOnly;
+        let mut jar_inv = ScriptInvocation {
+            pid: 732,
+            image_path: r"C:\Java\bin\java.exe".to_owned(),
+            command_line: r"java.exe -jar C:\Apps\mismatch.jar".to_owned(),
+            ..Default::default()
+        };
+        jar_inv
+            .target_bytes
+            .insert(r"C:\Apps\mismatch.jar".to_owned(), fallback_bytes);
+        let mut ids = BTreeMap::new();
+        ids.insert(
+            r"C:\Apps\mismatch.jar".to_owned(),
+            TargetIdentityOverride {
+                sha256: Some(sha_b.clone()),
+                ..Default::default()
+            },
+        );
+        let bridge = ScriptFactsBridge::builtin();
+        let mismatch_dec = bridge.evaluate(
+            &jar_inv,
+            &ids,
+            &java_settings,
+            &eval_a,
+            &PathVariables::new(),
+            &VolumeMap::default(),
+            &enforce_state,
+            TraceId([14; 16]),
+            None,
+        );
+        assert_eq!(mismatch_dec.outcome, ScriptDecisionOutcome::Blocked);
+        assert!(
+            mismatch_dec
+                .guard_findings
+                .iter()
+                .any(|g| g.guard_id == "java.unsigned_or_invalid_jar"),
+            "approving fallback hash A must not clear SignedOnly guard for inspected hash B"
+        );
+
+        // 5. Multi-digest exact SHA-256 rule listing BOTH jar digest AND its flipped-first-nibble
+        //    digest still satisfies SignedOnly, while a negated hash rule is rejected.
+        let mut flipped_b = String::with_capacity(64);
+        flipped_b.push('0');
+        flipped_b.push_str(&sha_b[1..]);
+        let mut multi_doc = pol_a.document().clone();
+        multi_doc.rule_sets[0].rules[0].match_ = Match::Criterion(Criterion::new(
+            Field::HashSha256,
+            Operator::Equals,
+            [sha_b.clone(), flipped_b],
+        ));
+        let multi_pol = multi_doc.validate().unwrap();
+        let multi_eval = Evaluator::new(&multi_pol).unwrap();
+        let multi_dec = bridge.evaluate(
+            &jar_inv,
+            &ids,
+            &java_settings,
+            &multi_eval,
+            &PathVariables::new(),
+            &VolumeMap::default(),
+            &enforce_state,
+            TraceId([15; 16]),
+            None,
+        );
+        assert_eq!(
+            multi_dec.outcome,
+            ScriptDecisionOutcome::Allowed,
+            "multi-digest positive SHA-256 allow rule must satisfy SignedOnly"
+        );
+
+        // A path-only allow rule must NOT satisfy SignedOnly (no explicit SHA-256 approval).
+        let mut path_doc = pol_a.document().clone();
+        path_doc.rule_sets[0].rules[0].match_ = Match::Criterion(Criterion::new(
+            Field::PathFull,
+            Operator::Equals,
+            [r"C:\Apps\mismatch.jar".to_owned()],
+        ));
+        let path_pol = path_doc.validate().unwrap();
+        let path_eval = Evaluator::new(&path_pol).unwrap();
+        let path_dec = bridge.evaluate(
+            &jar_inv,
+            &ids,
+            &java_settings,
+            &path_eval,
+            &PathVariables::new(),
+            &VolumeMap::default(),
+            &enforce_state,
+            TraceId([16; 16]),
+            None,
+        );
+        assert_eq!(
+            path_dec.outcome,
+            ScriptDecisionOutcome::Blocked,
+            "path-only allow rule must NOT satisfy SignedOnly explicit hash approval"
+        );
+
+        // A catch-all allow rule (matches empty facts) must NOT satisfy SignedOnly either.
+        let mut catchall_doc = pol_a.document().clone();
+        catchall_doc.policy.precedence_model = PrecedenceModel::FirstMatch;
+        catchall_doc.rule_sets[0].rules[0].name = "Default allow catch-all".to_owned();
+        catchall_doc.rule_sets[0].rules[0].order = Some(999_990);
+        catchall_doc.rule_sets[0].rules[0].match_ = Match::All(Vec::new());
+        catchall_doc.rule_sets[0].rules[0].catch_all = true;
+        catchall_doc.policy.confirm_permit_all =
+            Some(palisade_policy::model::CONFIRM_PERMIT_ALL.to_owned());
+        let catchall_pol = catchall_doc.validate().unwrap();
+        let catchall_eval = Evaluator::new(&catchall_pol).unwrap();
+        let catchall_dec = bridge.evaluate(
+            &jar_inv,
+            &ids,
+            &java_settings,
+            &catchall_eval,
+            &PathVariables::new(),
+            &VolumeMap::default(),
+            &enforce_state,
+            TraceId([17; 16]),
+            None,
+        );
+        assert_eq!(
+            catchall_dec.outcome,
+            ScriptDecisionOutcome::Blocked,
+            "catch-all allow rule must NOT satisfy SignedOnly explicit hash approval"
+        );
     }
 }

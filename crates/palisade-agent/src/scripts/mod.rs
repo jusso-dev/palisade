@@ -43,11 +43,11 @@ pub use lolbin_guard::{
     ResolvedLineage, TrackedProcess,
 };
 pub use os_logging::{
-    EnhancedScriptRedactor, InMemoryOsLoggingBackend, OsLoggingBackend, OsLoggingComplianceReport,
-    OsLoggingEvidenceContext, OsLoggingOwnership, OsLoggingPlanner, PsEngineLifecycleEvent,
-    ReassembledScriptBlock, RedactionResult, RegSettingValue, RegistryChange,
-    ScriptBlockCaptureMode, ScriptBlockFragment, ScriptBlockIngestOutput, ScriptBlockReassembler,
-    TranscriptionOptions, parse_ps_lifecycle_event, preg_contains_setting,
+    EnhancedScriptRedactor, GpoOwnershipCheck, InMemoryOsLoggingBackend, OsLoggingBackend,
+    OsLoggingComplianceReport, OsLoggingEvidenceContext, OsLoggingOwnership, OsLoggingPlanner,
+    PsEngineLifecycleEvent, ReassembledScriptBlock, RedactionResult, RegSettingValue,
+    RegistryChange, ScriptBlockCaptureMode, ScriptBlockFragment, ScriptBlockIngestOutput,
+    ScriptBlockReassembler, TranscriptionOptions, parse_ps_lifecycle_event, preg_contains_setting,
 };
 pub use powershell::{
     CustomSmaFinding, DowngradeSurface, EffectiveLanguageMode, InMemorySystemProbe,

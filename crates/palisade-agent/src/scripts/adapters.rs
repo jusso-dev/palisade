@@ -2054,6 +2054,15 @@ fn collect_wsf_script_refs(
             break;
         };
         let pos = cursor + rel_lt;
+        if lower[pos..].starts_with("<![cdata[") {
+            // Skip entire CDATA section as literal text so `<!--` inside inline script
+            // strings is never mistaken for an unclosed XML comment that hides later includes.
+            if let Some(end_cd) = lower[pos + 9..].find("]]>") {
+                cursor = pos + 9 + end_cd + 3;
+                continue;
+            }
+            break;
+        }
         if lower[pos..].starts_with("<!--") {
             // Skip entire XML comment so commented-out `<script src="...">` never triggers guards.
             if let Some(end_c) = lower[pos + 4..].find("-->") {
@@ -2571,6 +2580,26 @@ mod tests {
                 .any(|t| t.raw.contains("evil.example")),
             "XML-commented WSF include must be ignored: {:?}",
             wsf_ex.targets
+        );
+
+        // 1b. Comment markers (`<!--`) inside CDATA sections must be treated as text so
+        //     subsequent real `<script src="...">` includes still reach policy evaluation.
+        let mut wsf_cdata = inv(
+            r"C:\Windows\System32\cscript.exe",
+            r"cscript.exe C:\Scripts\cdata.wsf",
+        );
+        wsf_cdata.target_bytes.insert(
+            r"C:\Scripts\cdata.wsf".to_owned(),
+            br#"<job><script language="VBScript"><![CDATA[ s = "<!-- not a comment" ]]></script><script language="VBScript" src="after_cdata.vbs" /></job>"#.to_vec(),
+        );
+        let wsf_cdata_ex = WshAdapter.extract(&wsf_cdata, None);
+        assert!(
+            wsf_cdata_ex
+                .targets
+                .iter()
+                .any(|t| t.resolved_path.as_deref() == Some(r"C:\Scripts\after_cdata.vbs")),
+            "script include after CDATA containing `<!--` must still be extracted: {:?}",
+            wsf_cdata_ex.targets
         );
 
         // 2. Space-separated `rundll32 mshtml.dll RunHTMLApplication <payload>` emits a protocol

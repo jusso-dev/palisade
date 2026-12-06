@@ -38,6 +38,18 @@ pub enum RegSettingValue {
     MultiString(Vec<String>),
 }
 
+/// Result of probing Group Policy ownership for a specific `(subkey, value_name)` setting (#97).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GpoOwnershipCheck {
+    /// Confirmed managed by an applicable Group Policy setting (`managed_elsewhere`).
+    Managed,
+    /// Confirmed not managed by any applicable Group Policy setting.
+    Unmanaged,
+    /// Ownership could not be determined (for example an unreadable, oversized, or
+    /// malformed `Registry.pol`); enforcement writes must be deferred.
+    Indeterminate(String),
+}
+
 /// Abstract registry backend for planning and applying OS script-logging keys (#97).
 pub trait OsLoggingBackend: Send + Sync {
     /// Reads `HKLM\<subkey>\<name>`.
@@ -52,9 +64,10 @@ pub trait OsLoggingBackend: Send + Sync {
     /// Returns an I/O error if registry writing fails.
     fn write_value(&mut self, subkey: &str, name: &str, value: &RegSettingValue) -> io::Result<()>;
 
-    /// Returns `true` if the specific setting `(subkey, value_name)` is currently
-    /// managed by an applicable Group Policy (`managed_elsewhere`, #97).
-    fn is_gpo_managed(&self, subkey: &str, value_name: &str) -> bool;
+    /// Checks whether the specific setting `(subkey, value_name)` is managed by an
+    /// applicable Group Policy (`managed_elsewhere`, #97), distinguishing confirmed
+    /// unmanaged settings from unreadable/failed policy-file ownership checks.
+    fn check_gpo_ownership(&self, subkey: &str, value_name: &str) -> GpoOwnershipCheck;
 }
 
 /// Deterministic in-memory [`OsLoggingBackend`] for cross-platform tests.
@@ -66,6 +79,8 @@ pub struct InMemoryOsLoggingBackend {
     pub gpo_managed_keys: std::collections::BTreeSet<String>,
     /// Specific `(lowercase_subkey, lowercase_value_name)` settings managed by Group Policy.
     pub gpo_managed_values: std::collections::BTreeSet<(String, String)>,
+    /// Specific `(lowercase_subkey, lowercase_value_name)` settings whose GPO ownership check failed.
+    pub gpo_indeterminate_values: BTreeMap<(String, String), String>,
     /// Audit log of `(subkey, name, value)` writes performed.
     pub write_log: Vec<(String, String, RegSettingValue)>,
 }
@@ -86,6 +101,19 @@ impl InMemoryOsLoggingBackend {
     pub fn mark_gpo_managed_value(&mut self, subkey: &str, value_name: &str) {
         self.gpo_managed_values
             .insert((subkey.to_ascii_lowercase(), value_name.to_ascii_lowercase()));
+    }
+
+    /// Marks a specific `(subkey, value_name)` GPO ownership check as indeterminate/failed.
+    pub fn mark_gpo_check_indeterminate(
+        &mut self,
+        subkey: &str,
+        value_name: &str,
+        reason: impl Into<String>,
+    ) {
+        self.gpo_indeterminate_values.insert(
+            (subkey.to_ascii_lowercase(), value_name.to_ascii_lowercase()),
+            reason.into(),
+        );
     }
 
     /// Pre-populates a registry value.
@@ -112,10 +140,18 @@ impl OsLoggingBackend for InMemoryOsLoggingBackend {
         Ok(())
     }
 
-    fn is_gpo_managed(&self, subkey: &str, value_name: &str) -> bool {
+    fn check_gpo_ownership(&self, subkey: &str, value_name: &str) -> GpoOwnershipCheck {
         let sk = subkey.to_ascii_lowercase();
         let vn = value_name.to_ascii_lowercase();
-        self.gpo_managed_keys.contains(&sk) || self.gpo_managed_values.contains(&(sk, vn))
+        if self.gpo_managed_keys.contains(&sk)
+            || self.gpo_managed_values.contains(&(sk.clone(), vn.clone()))
+        {
+            GpoOwnershipCheck::Managed
+        } else if let Some(reason) = self.gpo_indeterminate_values.get(&(sk, vn)) {
+            GpoOwnershipCheck::Indeterminate(reason.clone())
+        } else {
+            GpoOwnershipCheck::Unmanaged
+        }
     }
 }
 
@@ -127,71 +163,78 @@ impl OsLoggingBackend for InMemoryOsLoggingBackend {
 /// `[<utf16le key>\0;<utf16le value>\0;<u32 type>;<u32 size>;<data>]`.
 #[must_use]
 pub fn preg_contains_setting(bytes: &[u8], subkey: &str, value_name: &str) -> bool {
+    preg_check_setting(bytes, subkey, value_name).unwrap_or(false)
+}
+
+fn preg_check_setting(bytes: &[u8], subkey: &str, value_name: &str) -> Result<bool, &'static str> {
     const PREG_HEADER: &[u8; 8] = b"PReg\x01\x00\x00\x00";
     if bytes.len() < PREG_HEADER.len() || &bytes[..8] != PREG_HEADER {
-        return false;
+        return Err("invalid or truncated PReg Registry.pol header");
     }
     let want_key = subkey.trim_matches('\\').to_ascii_lowercase();
     let want_val = value_name.to_ascii_lowercase();
 
     let mut pos = 8usize;
-    while pos + 2 <= bytes.len() {
+    while pos < bytes.len() {
+        if pos + 2 > bytes.len() {
+            return Err("truncated PReg entry opener");
+        }
         // Expect UTF-16LE '[' (0x005B)
         if u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) != u16::from(b'[') {
-            break;
+            return Err("malformed PReg entry opener");
         }
         pos += 2;
 
         let Some((entry_key, next)) = read_preg_utf16_nul(bytes, pos) else {
-            break;
+            return Err("unterminated PReg key string");
         };
         pos = next;
         // Expect UTF-16LE ';'
         if !consume_preg_u16(bytes, &mut pos, u16::from(b';')) {
-            break;
+            return Err("missing PReg delimiter after key");
         }
 
         let Some((entry_val, next)) = read_preg_utf16_nul(bytes, pos) else {
-            break;
+            return Err("unterminated PReg value string");
         };
         pos = next;
         if !consume_preg_u16(bytes, &mut pos, u16::from(b';')) {
-            break;
+            return Err("missing PReg delimiter after value");
         }
 
         // u32 reg type + ';' + u32 data size + ';'
         if pos + 4 > bytes.len() {
-            break;
+            return Err("truncated PReg value type");
         }
         pos += 4;
         if !consume_preg_u16(bytes, &mut pos, u16::from(b';')) {
-            break;
+            return Err("missing PReg delimiter after type");
         }
         if pos + 4 > bytes.len() {
-            break;
+            return Err("truncated PReg data size");
         }
         let data_len =
             u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
                 as usize;
         pos += 4;
         if !consume_preg_u16(bytes, &mut pos, u16::from(b';')) {
-            break;
+            return Err("missing PReg delimiter after size");
         }
         if pos.saturating_add(data_len) > bytes.len() {
-            break;
+            return Err("truncated PReg entry payload");
         }
         pos += data_len;
         if !consume_preg_u16(bytes, &mut pos, u16::from(b']')) {
-            break;
+            return Err("missing PReg entry terminator");
         }
 
         let norm_key = entry_key.trim_matches('\\').to_ascii_lowercase();
         let norm_val = entry_val.to_ascii_lowercase();
         if !norm_val.starts_with("**") && norm_key == want_key && norm_val == want_val {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 fn read_preg_utf16_nul(bytes: &[u8], start: usize) -> Option<(String, usize)> {
@@ -330,62 +373,124 @@ impl OsLoggingBackend for WindowsOsLoggingBackend {
         Ok(())
     }
 
-    fn is_gpo_managed(&self, subkey: &str, value_name: &str) -> bool {
+    fn check_gpo_ownership(&self, subkey: &str, value_name: &str) -> GpoOwnershipCheck {
         // Check whether any currently applied machine Group Policy `Registry.pol`
-        // explicitly owns `(subkey, value_name)` directly (a past Palisade write
-        // in OWNED_TRACKER_KEY never overrides a newly applied GPO, and unrelated
-        // GPOs never mark this setting managed).
-        win_gpo_owns_setting(subkey, value_name)
+        // explicitly owns `(subkey, value_name)` directly, distinguishing confirmed
+        // unmanaged state from unreadable/failed policy-file ownership checks.
+        win_gpo_check_setting(subkey, value_name)
     }
 }
 
 #[cfg(windows)]
-fn win_gpo_owns_setting(subkey: &str, value_name: &str) -> bool {
+fn win_gpo_check_setting(subkey: &str, value_name: &str) -> GpoOwnershipCheck {
     const MAX_POL_BYTES: u64 = 4 * 1024 * 1024;
-    let check_pol_file = |path: &std::path::Path| -> bool {
-        let Ok(meta) = std::fs::metadata(path) else {
-            return false;
-        };
-        if meta.len() > MAX_POL_BYTES {
-            return false;
+    let check_pol_file = |path: &std::path::Path| -> GpoOwnershipCheck {
+        match std::fs::metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return GpoOwnershipCheck::Unmanaged,
+            Err(e) => {
+                return GpoOwnershipCheck::Indeterminate(format!(
+                    "cannot inspect {}: {e}",
+                    path.display()
+                ));
+            }
+            Ok(meta) if meta.len() > MAX_POL_BYTES => {
+                return GpoOwnershipCheck::Indeterminate(format!(
+                    "{} exceeds {MAX_POL_BYTES}-byte limit",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
         }
-        std::fs::read(path)
-            .ok()
-            .is_some_and(|bytes| preg_contains_setting(&bytes, subkey, value_name))
+        match std::fs::read(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => GpoOwnershipCheck::Unmanaged,
+            Err(e) => {
+                GpoOwnershipCheck::Indeterminate(format!("cannot read {}: {e}", path.display()))
+            }
+            Ok(bytes) => match preg_check_setting(&bytes, subkey, value_name) {
+                Ok(true) => GpoOwnershipCheck::Managed,
+                Ok(false) => GpoOwnershipCheck::Unmanaged,
+                Err(msg) => GpoOwnershipCheck::Indeterminate(format!("{}: {msg}", path.display())),
+            },
+        }
     };
 
+    let mut first_error: Option<String> = None;
+
     // Check Local Group Policy machine Registry.pol.
-    if let Ok(sys_root) = std::env::var("SystemRoot") {
-        let local_pol = std::path::PathBuf::from(sys_root)
-            .join("System32")
-            .join("GroupPolicy")
-            .join("Machine")
-            .join("Registry.pol");
-        if check_pol_file(&local_pol) {
-            return true;
+    match std::env::var("SystemRoot") {
+        Ok(sys_root) => {
+            let local_pol = std::path::PathBuf::from(sys_root)
+                .join("System32")
+                .join("GroupPolicy")
+                .join("Machine")
+                .join("Registry.pol");
+            match check_pol_file(&local_pol) {
+                GpoOwnershipCheck::Managed => return GpoOwnershipCheck::Managed,
+                GpoOwnershipCheck::Unmanaged => {}
+                GpoOwnershipCheck::Indeterminate(err) => {
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        Err(_) => {
+            first_error.get_or_insert_with(|| "SystemRoot environment variable missing".to_owned());
         }
     }
 
     // Check applied Registry CSE GPOs recorded in machine Group Policy History.
-    if let Ok(hist) =
-        windows_registry::LOCAL_MACHINE.open(os_ids::GROUP_POLICY_REGISTRY_CSE_HISTORY)
-        && let Ok(entries) = hist.keys()
-    {
-        for entry in entries {
-            let entry_path = format!("{}\\{entry}", os_ids::GROUP_POLICY_REGISTRY_CSE_HISTORY);
-            if let Ok(gpo_key) = windows_registry::LOCAL_MACHINE.open(&entry_path)
-                && let Ok(fs_path) = gpo_key.get_string("FileSysPath")
-            {
-                let pol_path = std::path::PathBuf::from(fs_path)
-                    .join("Machine")
-                    .join("Registry.pol");
-                if check_pol_file(&pol_path) {
-                    return true;
+    match windows_registry::LOCAL_MACHINE.open(os_ids::GROUP_POLICY_REGISTRY_CSE_HISTORY) {
+        Err(e) if win_os_log_reg::is_not_found(e.code().0) => {}
+        Err(e) => {
+            first_error.get_or_insert_with(|| format!("cannot open Registry CSE history: {e}"));
+        }
+        Ok(hist) => match hist.keys() {
+            Err(e) => {
+                first_error
+                    .get_or_insert_with(|| format!("cannot enumerate Registry CSE history: {e}"));
+            }
+            Ok(entries) => {
+                for entry in entries {
+                    let entry_path =
+                        format!("{}\\{entry}", os_ids::GROUP_POLICY_REGISTRY_CSE_HISTORY);
+                    match windows_registry::LOCAL_MACHINE.open(&entry_path) {
+                        Err(e) if win_os_log_reg::is_not_found(e.code().0) => {}
+                        Err(e) => {
+                            first_error.get_or_insert_with(|| {
+                                format!("cannot open GPO history `{entry}`: {e}")
+                            });
+                        }
+                        Ok(gpo_key) => match gpo_key.get_string("FileSysPath") {
+                            Err(e) if win_os_log_reg::is_not_found(e.code().0) => {}
+                            Err(e) => {
+                                first_error.get_or_insert_with(|| {
+                                    format!("cannot read FileSysPath for GPO `{entry}`: {e}")
+                                });
+                            }
+                            Ok(fs_path) => {
+                                let pol_path = std::path::PathBuf::from(fs_path)
+                                    .join("Machine")
+                                    .join("Registry.pol");
+                                match check_pol_file(&pol_path) {
+                                    GpoOwnershipCheck::Managed => {
+                                        return GpoOwnershipCheck::Managed;
+                                    }
+                                    GpoOwnershipCheck::Unmanaged => {}
+                                    GpoOwnershipCheck::Indeterminate(err) => {
+                                        first_error.get_or_insert(err);
+                                    }
+                                }
+                            }
+                        },
+                    }
                 }
             }
-        }
+        },
     }
-    false
+
+    match first_error {
+        Some(err) => GpoOwnershipCheck::Indeterminate(err),
+        None => GpoOwnershipCheck::Unmanaged,
+    }
 }
 
 /// Effective compliance attribution for an OS logging setting (#97).
@@ -400,6 +505,8 @@ pub enum OsLoggingOwnership {
     EnabledByGpo,
     /// Managed by Group Policy with a conflicting/disabled value (`managed_elsewhere`).
     ConflictManagedElsewhere,
+    /// Group Policy ownership check failed (for example unreadable `Registry.pol`); write deferred.
+    OwnershipCheckFailed,
     /// Disabled / drifted relative to desired state.
     DisabledOrDrifted,
 }
@@ -817,31 +924,53 @@ fn check_value_key(
     warnings: &mut Vec<String>,
 ) -> io::Result<OsLoggingOwnership> {
     let observed = backend.read_value(subkey, name)?;
-    let gpo = backend.is_gpo_managed(subkey, name);
-    if observed.as_ref() == Some(&desired) {
-        return Ok(if gpo {
-            OsLoggingOwnership::EnabledByGpo
-        } else {
-            OsLoggingOwnership::EnabledByPalisade
-        });
+    let gpo = backend.check_gpo_ownership(subkey, name);
+    match gpo {
+        GpoOwnershipCheck::Indeterminate(reason) => {
+            warnings.push(format!(
+                "Group Policy ownership check failed for `{subkey}\\{name}` ({reason}); deferring enforcement write."
+            ));
+            if observed.as_ref() != Some(&desired) {
+                pending.push(RegistryChange {
+                    subkey: subkey.to_owned(),
+                    name: name.to_owned(),
+                    desired,
+                    observed,
+                    blocked_by_gpo: true,
+                });
+            }
+            Ok(OsLoggingOwnership::OwnershipCheckFailed)
+        }
+        GpoOwnershipCheck::Managed => {
+            if observed.as_ref() == Some(&desired) {
+                return Ok(OsLoggingOwnership::EnabledByGpo);
+            }
+            warnings.push(format!(
+                "Registry setting `{subkey}\\{name}` is managed_elsewhere by Group Policy; skipping override."
+            ));
+            pending.push(RegistryChange {
+                subkey: subkey.to_owned(),
+                name: name.to_owned(),
+                desired,
+                observed,
+                blocked_by_gpo: true,
+            });
+            Ok(OsLoggingOwnership::ConflictManagedElsewhere)
+        }
+        GpoOwnershipCheck::Unmanaged => {
+            if observed.as_ref() == Some(&desired) {
+                return Ok(OsLoggingOwnership::EnabledByPalisade);
+            }
+            pending.push(RegistryChange {
+                subkey: subkey.to_owned(),
+                name: name.to_owned(),
+                desired,
+                observed,
+                blocked_by_gpo: false,
+            });
+            Ok(OsLoggingOwnership::DisabledOrDrifted)
+        }
     }
-    if gpo {
-        warnings.push(format!(
-            "Registry setting `{subkey}\\{name}` is managed_elsewhere by Group Policy; skipping override."
-        ));
-    }
-    pending.push(RegistryChange {
-        subkey: subkey.to_owned(),
-        name: name.to_owned(),
-        desired,
-        observed,
-        blocked_by_gpo: gpo,
-    });
-    Ok(if gpo {
-        OsLoggingOwnership::ConflictManagedElsewhere
-    } else {
-        OsLoggingOwnership::DisabledOrDrifted
-    })
 }
 
 const fn is_enabled_ownership(o: OsLoggingOwnership) -> bool {
@@ -856,6 +985,10 @@ const fn combine_ownership(a: OsLoggingOwnership, b: OsLoggingOwnership) -> OsLo
         || matches!(b, OsLoggingOwnership::ConflictManagedElsewhere)
     {
         OsLoggingOwnership::ConflictManagedElsewhere
+    } else if matches!(a, OsLoggingOwnership::OwnershipCheckFailed)
+        || matches!(b, OsLoggingOwnership::OwnershipCheckFailed)
+    {
+        OsLoggingOwnership::OwnershipCheckFailed
     } else if matches!(a, OsLoggingOwnership::DisabledOrDrifted)
         || matches!(b, OsLoggingOwnership::DisabledOrDrifted)
     {
@@ -1029,6 +1162,15 @@ fn collect_pem_private_key_spans(input: &str, spans: &mut Vec<(usize, usize, &'s
     }
 }
 
+/// Returns `true` when `#` at byte index `i` begins a PowerShell line comment
+/// (at a token boundary, NOT embedded inside an unquoted argument such as `demo#only`).
+fn is_ps_line_comment_start(bytes: &[u8], i: usize) -> bool {
+    bytes.get(i) == Some(&b'#')
+        && (i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || matches!(bytes[i - 1], b';' | b'|' | b'{' | b'}' | b'(' | b')'))
+}
+
 fn find_ps_command_end(s: &str) -> usize {
     let bytes = s.as_bytes();
     let mut in_single = false;
@@ -1062,10 +1204,9 @@ fn find_ps_command_end(s: &str) -> usize {
                 }
                 return bytes.len();
             }
-            // PowerShell line comment `# ...` runs to end of line; do not parse apostrophes inside it.
-            if b == b'#' {
-                let nl = s[i..].find(['\n', '\r']).map_or(bytes.len(), |x| i + x);
-                return nl;
+            // PowerShell line comment `# ...` only starts at a token boundary.
+            if is_ps_line_comment_start(bytes, i) {
+                return s[i..].find(['\n', '\r']).map_or(bytes.len(), |x| i + x);
             }
             match b {
                 b'\'' => in_single = true,
@@ -1079,12 +1220,12 @@ fn find_ps_command_end(s: &str) -> usize {
     bytes.len()
 }
 
-/// Returns `true` when byte offset `target_pos` lies inside a PowerShell `#`
-/// line comment on its line (outside quotes).
-fn offset_is_in_ps_line_comment(input: &str, target_pos: usize) -> bool {
-    let line_start = input[..target_pos].rfind(['\n', '\r']).map_or(0, |x| x + 1);
-    let prefix = &input[line_start..target_pos];
-    let bytes = prefix.as_bytes();
+/// Collects sorted, disjoint byte spans `(start, end)` of PowerShell `# ...` line
+/// comments and `<# ... #>` block comments across `input`, respecting single/double
+/// quotes and PowerShell's token-boundary rule for `#`.
+fn collect_ps_comment_spans(input: &str) -> Vec<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut i = 0usize;
@@ -1107,47 +1248,149 @@ fn offset_is_in_ps_line_comment(input: &str, target_pos: usize) -> bool {
                 in_double = false;
             }
         } else if b == b'<' && bytes.get(i + 1) == Some(&b'#') {
-            if let Some(rel_end) = prefix[i + 2..].find("#>") {
-                i = i + 2 + rel_end + 2;
-                continue;
-            }
-            return true;
+            let end = input[i + 2..]
+                .find("#>")
+                .map_or(bytes.len(), |rel| i + 2 + rel + 2);
+            out.push((i, end));
+            i = end;
+            continue;
+        } else if is_ps_line_comment_start(bytes, i) {
+            let end = input[i..]
+                .find(['\n', '\r'])
+                .map_or(bytes.len(), |rel| i + rel);
+            out.push((i, end));
+            i = end;
+            continue;
         } else {
             match b {
                 b'\'' => in_single = true,
                 b'"' => in_double = true,
-                b'#' => return true,
                 _ => {}
             }
         }
         i += 1;
     }
-    false
+    out
+}
+
+/// Tokenizes a PowerShell command argument segment into `(start, end)` byte spans
+/// strictly OUTSIDE PowerShell `<# ... #>` block comments and `#` line comments,
+/// preserving exact source offsets into `segment`.
+fn tokenize_ps_args_outside_comments(segment: &str) -> Vec<(usize, usize)> {
+    let bytes = segment.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        // Skip block comments `<# ... #>`
+        if bytes[i] == b'<' && bytes.get(i + 1) == Some(&b'#') {
+            if let Some(rel_end) = segment[i + 2..].find("#>") {
+                i = i + 2 + rel_end + 2;
+                continue;
+            }
+            break;
+        }
+        // Stop at trailing line comment `# ...`
+        if is_ps_line_comment_start(bytes, i) {
+            break;
+        }
+        let start = i;
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push((start, i));
+        } else if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'`' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push((start, i));
+        } else {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                if bytes[i] == b'<' && bytes.get(i + 1) == Some(&b'#') {
+                    break;
+                }
+                if matches!(bytes[i], b';' | b'|') {
+                    break;
+                }
+                i += 1;
+            }
+            if i > start {
+                tokens.push((start, i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    tokens
 }
 
 fn collect_ps_secure_string_spans(input: &str, spans: &mut Vec<(usize, usize, &'static str)>) {
     let lower = input.to_ascii_lowercase();
     let needle = "convertto-securestring";
+    let comment_spans = collect_ps_comment_spans(input);
     let mut pos = 0usize;
     while pos < lower.len() {
         let Some(rel) = lower[pos..].find(needle) else {
             break;
         };
         let cmd_start = pos + rel;
-        if offset_is_in_ps_line_comment(input, cmd_start) {
-            pos = input[cmd_start..]
-                .find(['\n', '\r'])
-                .map_or(input.len(), |x| cmd_start + x + 1);
+        // If `cmd_start` falls inside a block or line comment, resume right after that
+        // comment's end (immediately after `#>` for block comments on the same line, or
+        // at the newline for line comments).
+        if let Some(&(_, comment_end)) = comment_spans
+            .iter()
+            .find(|&&(cs, ce)| cs <= cmd_start && cmd_start < ce)
+        {
+            pos = comment_end.max(cmd_start + 1);
             continue;
         }
         let after_cmd = cmd_start + needle.len();
         let line_end = after_cmd + find_ps_command_end(&input[after_cmd..]);
         let segment = &input[after_cmd..line_end];
-        let seg_lower = &lower[after_cmd..line_end];
-        if seg_lower.contains("-asplaintext") {
-            // Find the quoted or unquoted plaintext token (after `-string` or first value token).
-            let scan_offset = seg_lower.find("-string").map_or(0, |p| p + "-string".len());
-            if let Some((vs, ve)) = next_value_span(segment, scan_offset) {
+        let tokens = tokenize_ps_args_outside_comments(segment);
+        let has_as_plain_text = tokens.iter().any(|&(ts, te)| {
+            let tok = segment[ts..te].to_ascii_lowercase();
+            tok == "-asplaintext" || tok.starts_with("-asplaintext:")
+        });
+        if has_as_plain_text {
+            // Prefer the argument immediately following an outside-comment `-String`
+            // parameter; otherwise select the first positional (non-switch) argument
+            // outside comments.
+            let target_span = tokens
+                .iter()
+                .position(|&(ts, te)| segment[ts..te].eq_ignore_ascii_case("-string"))
+                .and_then(|idx| tokens.get(idx + 1).copied())
+                .or_else(|| {
+                    tokens
+                        .iter()
+                        .copied()
+                        .find(|&(ts, te)| !segment[ts..te].starts_with('-'))
+                });
+            if let Some((vs, ve)) = target_span {
                 spans.push((after_cmd + vs, after_cmd + ve, "ps_secure_string"));
             }
         }
@@ -1970,7 +2213,9 @@ impl ScriptBlockReassembler {
                     parts_received,
                     entry.expected_total,
                     true,
-                    false,
+                    // Omit raw text on timed-out incomplete blocked blocks just like
+                    // capacity eviction so missing fragments cannot hide redaction context.
+                    entry.is_blocked,
                     entry.is_blocked,
                     now_ms,
                 ));
@@ -2566,5 +2811,126 @@ PreviousEngineState=None";
             os_ids::PS_CORE_SCRIPT_BLOCK_LOGGING_POLICY,
             "EnableScriptBlockLogging"
         ));
+    }
+
+    #[test]
+    fn regression_indeterminate_gpo_ps_comments_and_timed_out_blocked_text() {
+        // 1. Indeterminate GPO ownership check defers Enforce write without overwriting `0`,
+        //    while confirmed Unmanaged keys still enforce normally.
+        let mut backend = InMemoryOsLoggingBackend::new();
+        backend.set(
+            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+            "EnableScriptBlockLogging",
+            RegSettingValue::Dword(0),
+        );
+        backend.mark_gpo_check_indeterminate(
+            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+            "EnableScriptBlockLogging",
+            "SYSVOL Registry.pol unreadable",
+        );
+        let settings = OsLoggingSettings {
+            mode: OsLoggingMode::Enforce,
+            ps_script_block_logging: PsScriptBlockLoggingMode::Standard,
+            ps_module_logging: false,
+            ps_transcription: false,
+            process_creation_cmdline_audit: true,
+            ..Default::default()
+        };
+        let report =
+            OsLoggingPlanner::apply(&mut backend, &settings, &TranscriptionOptions::default())
+                .unwrap();
+        assert_eq!(
+            report.ps5_script_block_logging,
+            OsLoggingOwnership::OwnershipCheckFailed
+        );
+        // Existing value `0` MUST NOT be overwritten when GPO ownership check failed!
+        assert_eq!(
+            backend
+                .read_value(
+                    os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+                    "EnableScriptBlockLogging"
+                )
+                .unwrap(),
+            Some(RegSettingValue::Dword(0))
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("ownership check failed"))
+        );
+        // Confirmed Unmanaged keys (PS7 SBL, Process Creation cmdline) still enforce normally!
+        assert_eq!(
+            report.ps7_script_block_logging,
+            OsLoggingOwnership::EnabledByPalisade
+        );
+        assert_eq!(
+            report.process_creation_cmdline_audit,
+            OsLoggingOwnership::EnabledByPalisade
+        );
+
+        let redactor = EnhancedScriptRedactor::default();
+
+        // 2. Block comment containing `-String decoy` must NOT divert redaction from real literal.
+        let block_decoy = "ConvertTo-SecureString 'DemoSecret!' -AsPlainText <# ; -String decoy #>";
+        let res_decoy = redactor.redact(block_decoy);
+        assert!(
+            !res_decoy.text.contains("DemoSecret!"),
+            "real literal must be redacted: {}",
+            res_decoy.text
+        );
+        assert!(
+            res_decoy.text.contains("decoy"),
+            "block comment content must be untouched: {}",
+            res_decoy.text
+        );
+
+        // 3. Embedded `#` inside unquoted argument (`demo#only`) is NOT a PowerShell line comment.
+        let embedded_hash =
+            "Write-Output demo#only; ConvertTo-SecureString 'DemoOnly' -AsPlainText";
+        let res_hash = redactor.redact(embedded_hash);
+        assert!(
+            !res_hash.text.contains("DemoOnly"),
+            "embedded # must not hide later ConvertTo-SecureString: {}",
+            res_hash.text
+        );
+
+        // 4. Closed block comment on same line resumes immediately after `#>`.
+        let same_line_block =
+            "<# ConvertTo-SecureString #>; ConvertTo-SecureString 'AfterBlockSec!' -AsPlainText";
+        let res_block = redactor.redact(same_line_block);
+        assert!(
+            !res_block.text.contains("AfterBlockSec!"),
+            "command after closed block comment on same line must be redacted: {}",
+            res_block.text
+        );
+
+        // 5. Timed-out incomplete blocked script block omits raw text in Full mode.
+        let mut timeout_full = ScriptBlockReassembler::new(
+            16,
+            5_000,
+            0,
+            ScriptBlockCaptureMode::Full,
+            EnhancedScriptRedactor::default(),
+        );
+        let _ = timeout_full.ingest(ScriptBlockFragment {
+            pid: 91,
+            script_block_id: "blocked-timeout-full".to_owned(),
+            message_number: 1,
+            message_total: 2,
+            text: "ConvertTo-SecureString 'PartialHalfOnly".to_owned(),
+            path: None,
+            user: Some("u1".to_owned()),
+            timestamp_ms: 1_000,
+            is_blocked: true,
+        });
+        let flushed = timeout_full.flush_expired(7_000);
+        assert_eq!(flushed.len(), 1);
+        assert!(flushed[0].incomplete);
+        assert!(flushed[0].sha256.is_some());
+        assert!(
+            flushed[0].text.is_none(),
+            "timed-out incomplete blocked block must omit text"
+        );
     }
 }
