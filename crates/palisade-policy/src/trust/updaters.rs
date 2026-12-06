@@ -635,4 +635,152 @@ mod tests {
         assert!(!cloned.auto_updated);
         assert_eq!(cloned.cloned_from_id, "os-update-agent");
     }
+
+    #[test]
+    fn covers_updater_validation_and_catalogue_diff_branches() {
+        use crate::trust::ProcessIdentityAnchor;
+        use crate::trust::location::{
+            DEFAULT_ACL_RECHECK_INTERVAL_SECS, DeepCrawlConfig, LocationGrant, UnsafeLocationAction,
+        };
+
+        // Invalid catalogue: version 0, duplicate entry ID, empty fields, duplicate component ID,
+        // invalid AllowRule, invalid CreatedBy, invalid InstallerDesignation, invalid TrustedLocation.
+        let bad_loc = TrustedLocation {
+            id: "dup".to_owned(),
+            name: "Bad Loc".to_owned(),
+            path: "relative/bad".to_owned(),
+            include_subfolders: true,
+            exclude_paths: Vec::new(),
+            grants: vec![LocationGrant::Execute],
+            process_qualifier: None,
+            require_signature: false,
+            hash_snapshot: false,
+            deep_crawl: DeepCrawlConfig::default(),
+            on_unsafe_acl: UnsafeLocationAction::SuspendTrust,
+            warn_only_reason: None,
+            acl_recheck_interval_secs: DEFAULT_ACL_RECHECK_INTERVAL_SECS,
+            is_removable: false,
+            removable_device_id: None,
+            expires_at_unix_secs: None,
+            register: None,
+        };
+        let bad_def = UpdaterDefinition {
+            id: String::new(),
+            display_name: String::new(),
+            vendor_display: "Vendor".to_owned(),
+            platforms: Vec::new(),
+            category: UpdaterCategory::Other,
+            version: "1.0.0".to_owned(),
+            default_enabled: false,
+            non_removable: false,
+            risk_note: None,
+            components: vec![
+                UpdaterComponent::AllowRule {
+                    id: String::new(),
+                    path_pattern: String::new(),
+                    signer: Some(SignerAnchor {
+                        publisher: String::new(),
+                        product: None,
+                        leaf_thumbprint_sha256: None,
+                        min_version: None,
+                    }),
+                    sha256: Some("bad".to_owned()),
+                },
+                UpdaterComponent::TrustedLocation(bad_loc),
+                UpdaterComponent::CreatedBy(CreatedByRule {
+                    id: "dup".to_owned(),
+                    name: "Bad CB".to_owned(),
+                    writer: ProcessIdentityAnchor::default(),
+                    writer_parent: None,
+                    writer_user_sid: None,
+                    within_secs: None,
+                    file_path_pattern: None,
+                    file_signer: None,
+                    file_sha256: Some("a".repeat(64)),
+                }),
+            ],
+            parameters: Vec::new(),
+            changelog: String::new(),
+        };
+        let empty_comp_def = UpdaterDefinition {
+            id: "empty-comp".to_owned(),
+            display_name: "Empty".to_owned(),
+            platforms: vec!["windows".to_owned()],
+            components: Vec::new(),
+            ..bad_def.clone()
+        };
+        let bad_cat = UpdaterCatalogue {
+            catalogue_version: 0,
+            signed_manifest_sha256: None,
+            entries: vec![bad_def.clone(), bad_def, empty_comp_def],
+        };
+        let issues = validate_updater_catalogue(&bad_cat);
+        for code in [
+            "catalogue_version_zero",
+            "catalogue_duplicate_entry_id",
+            "updater_id_empty",
+            "updater_display_name_empty",
+            "updater_platforms_empty",
+            "updater_components_empty",
+            "updater_duplicate_component_id",
+            "updater_path_only_component_rejected",
+            "updater_allow_id_empty",
+            "updater_allow_path_empty",
+            "updater_allow_invalid_signer",
+            "updater_allow_invalid_sha256",
+            "location_path_invalid",
+            "created_by_writer_empty",
+        ] {
+            assert!(issues.iter().any(|i| i.code == code), "missing {code}");
+        }
+
+        // Diff: Added entry, Removed entry (immediate withdrawal vs Frozen), Modified component
+        // in-place + component removed.
+        let mut old = builtin_updater_catalogue().unwrap();
+        old.entries.truncate(2);
+        let mut new = old.clone();
+        new.catalogue_version = 2;
+        // Modify entry 0's existing component and remove its second component
+        new.entries[0].version = "2.0.0".to_owned();
+        if let UpdaterComponent::InstallerDesignation(ref mut inst) = new.entries[0].components[0] {
+            inst.comment = "Updated comment".to_owned();
+        }
+        new.entries[0].components.truncate(1);
+        // Remove entry 1 and add a brand-new entry
+        let removed_id = new.entries.remove(1).id;
+        let mut added = old.entries[0].clone();
+        added.id = "brand-new-updater".to_owned();
+        new.entries.push(added);
+
+        let enabled: BTreeSet<String> = [old.entries[0].id.clone(), removed_id.clone()]
+            .into_iter()
+            .collect();
+        let diff = diff_updater_catalogues(&old, &new, &enabled, UpdaterUpdateMode::ReviewRequired);
+        assert!(diff.review_required);
+        assert!(
+            diff.entries
+                .iter()
+                .any(|e| e.id == "brand-new-updater" && e.kind == UpdaterChangeKind::Added)
+        );
+        assert!(diff.entries.iter().any(|e| {
+            e.id == removed_id && e.kind == UpdaterChangeKind::Removed && e.immediate_withdrawal
+        }));
+        let modified = diff
+            .entries
+            .iter()
+            .find(|e| e.id == old.entries[0].id)
+            .unwrap();
+        assert!(!modified.components_changed.is_empty());
+        assert!(!modified.components_removed.is_empty());
+
+        // Frozen mode holds removal for review instead of immediate withdrawal
+        let frozen = diff_updater_catalogues(&old, &new, &enabled, UpdaterUpdateMode::Frozen);
+        assert!(frozen.review_required);
+        assert!(
+            frozen
+                .entries
+                .iter()
+                .any(|e| { e.id == removed_id && !e.immediate_withdrawal && e.review_required })
+        );
+    }
 }

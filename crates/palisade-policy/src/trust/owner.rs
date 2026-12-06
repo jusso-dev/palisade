@@ -388,4 +388,58 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn covers_default_disabled_warnings_and_sid_edge_cases() {
+        let def = OwnerTrustPolicy::default();
+        assert!(!def.enabled && def.take_ownership_on_modify && def.extended_overwrite_checks);
+        assert_eq!(
+            def.evaluate_owner(SID_SYSTEM, None, true, false),
+            OwnerTrustVerdict::Disabled
+        );
+
+        // Serde defaults populate take_ownership_on_modify = true
+        let parsed: OwnerTrustPolicy = serde_json::from_str("{}").unwrap();
+        assert!(parsed.take_ownership_on_modify && parsed.extended_overwrite_checks);
+
+        // Enabled with empty owners and take_ownership_on_modify = false emits both warnings
+        let warn_policy = OwnerTrustPolicy {
+            enabled: true,
+            trusted_owners: Vec::new(),
+            take_ownership_on_modify: false,
+            ..OwnerTrustPolicy::default()
+        };
+        let warnings = validate_owner_trust(&warn_policy);
+        assert!(!has_errors(&warnings));
+        assert!(
+            warnings
+                .iter()
+                .any(|i| i.code == "owner_trust_empty_owners")
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|i| i.code == "owner_trust_no_overwrite_reown")
+        );
+
+        // Malformed file owner SID and unresolved %MACHINE% template fail closed
+        let baseline = OwnerTrustPolicy::default_baseline();
+        assert_eq!(
+            baseline.evaluate_owner("not-a-sid", None, true, false),
+            OwnerTrustVerdict::Untrusted
+        );
+        assert_eq!(
+            baseline.evaluate_owner("S-1-5-21-1-2-3-500", None, true, false),
+            OwnerTrustVerdict::Untrusted
+        );
+
+        // SID syntax edge cases
+        assert!(is_valid_exact_sid("%MACHINE%-500", true));
+        assert!(!is_valid_exact_sid("%MACHINE%-500", false));
+        assert!(!is_valid_exact_sid("S-2-5-18", false));
+        assert!(!is_valid_exact_sid("S-1", false));
+        assert!(!is_valid_exact_sid("S-1-abc-18", false));
+        assert!(!is_valid_exact_sid("S-1-5", false));
+        assert!(!is_valid_exact_sid("S-1-5-notnum", false));
+    }
 }

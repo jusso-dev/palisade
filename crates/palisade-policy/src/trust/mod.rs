@@ -468,3 +468,155 @@ fn wildcard_segment_matches(pattern: &str, text: &str) -> bool {
     }
     pi == p.len()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decision::TraceId;
+
+    #[test]
+    fn register_metadata_validation_covers_all_bounds() {
+        let now = 1_760_000_000;
+        let mut issues = Vec::new();
+        validate_register_metadata(
+            &RegisterMetadata {
+                owner: "   ".to_owned(),
+                justification: String::new(),
+                review_by_unix_secs: now - 10,
+                ticket_ref: None,
+            },
+            now,
+            "register",
+            &mut issues,
+        );
+        assert!(issues.iter().any(|i| i.code == "register_owner_missing"));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "register_justification_missing")
+        );
+        assert!(issues.iter().any(|i| i.code == "register_review_in_past"));
+
+        let mut too_far = Vec::new();
+        validate_register_metadata(
+            &RegisterMetadata {
+                owner: "secops".to_owned(),
+                justification: "Temporary rollout".to_owned(),
+                review_by_unix_secs: now + MAX_REVIEW_WINDOW_SECS + 1,
+                ticket_ref: Some("CHG-1".to_owned()),
+            },
+            now,
+            "register",
+            &mut too_far,
+        );
+        assert!(too_far.iter().any(|i| i.code == "register_review_too_far"));
+
+        let mut ok = Vec::new();
+        validate_register_metadata(
+            &RegisterMetadata {
+                owner: "secops".to_owned(),
+                justification: "Annual approved exception".to_owned(),
+                review_by_unix_secs: now + 30 * 86_400,
+                ticket_ref: None,
+            },
+            now,
+            "register",
+            &mut ok,
+        );
+        assert!(!has_errors(&ok));
+    }
+
+    #[test]
+    fn identity_anchor_blocklist_screen_and_path_helpers() {
+        let empty = ProcessIdentityAnchor::default();
+        assert!(empty.is_empty());
+        assert!(!empty.has_strong_anchor());
+        assert_eq!(empty.executable_basename(), None);
+        assert!(!empty.matches_observed(r"C:\app.exe", None, None));
+
+        let full = ProcessIdentityAnchor {
+            path: Some(r"C:\Program Files\App?\bin\*.exe".to_owned()),
+            signer: Some(SignerAnchor {
+                publisher: "Example Org".to_owned(),
+                product: None,
+                leaf_thumbprint_sha256: Some("a".repeat(64)),
+                min_version: None,
+            }),
+            sha256: Some("b".repeat(64)),
+            original_filename: Some("tool.exe".to_owned()),
+        };
+        assert!(full.has_strong_anchor());
+        assert_eq!(full.executable_basename().as_deref(), Some("tool.exe"));
+        assert!(full.matches_observed(
+            r"C:\Program Files\App1\bin\tool.exe",
+            Some(&"B".repeat(64)),
+            Some("Example Org")
+        ));
+        // Missing/mismatched sha256, signer, path, original_filename
+        assert!(!full.matches_observed(
+            r"C:\Program Files\App1\bin\tool.exe",
+            None,
+            Some("Example Org")
+        ));
+        assert!(!full.matches_observed(
+            r"C:\Program Files\App1\bin\tool.exe",
+            Some(&"c".repeat(64)),
+            Some("Example Org")
+        ));
+        assert!(!full.matches_observed(
+            r"C:\Program Files\App1\bin\tool.exe",
+            Some(&"b".repeat(64)),
+            Some("Other")
+        ));
+        assert!(!full.matches_observed(
+            r"C:\Other\tool.exe",
+            Some(&"b".repeat(64)),
+            Some("Example Org")
+        ));
+        assert!(!full.matches_observed(
+            r"C:\Program Files\App1\bin\other.exe",
+            Some(&"b".repeat(64)),
+            Some("Example Org")
+        ));
+
+        // Blank original_filename falls back to path basename
+        let blank_orig = ProcessIdentityAnchor {
+            path: Some(r"C:\Tools\helper.exe".to_owned()),
+            original_filename: Some("   ".to_owned()),
+            ..ProcessIdentityAnchor::default()
+        };
+        assert_eq!(
+            blank_orig.executable_basename().as_deref(),
+            Some("helper.exe")
+        );
+
+        // Non-mandatory decision -> Clear; empty trust candidates -> Untrusted
+        let implicit = Decision::implicit_deny(TraceId([0; 16]));
+        let screen = BlocklistScreen::from_decision(&implicit);
+        assert_eq!(screen, BlocklistScreen::Clear);
+        assert_eq!(
+            resolve_trust_after_blocklist(&screen, Vec::new()),
+            TrustResolution::Untrusted
+        );
+
+        // Path helpers: segment mismatch, wildcard backtracking, include_subfolders=false
+        assert!(!wildcard_path_matches(r"C:\a\b.exe", r"C:\a\b\c.exe"));
+        assert!(wildcard_path_matches(
+            r"C:\a\*foo*bar\t?.exe",
+            r"C:\a\xxfooyybar\t1.exe"
+        ));
+        assert!(!wildcard_path_matches(
+            r"C:\a\*foo\t.exe",
+            r"C:\a\bar\t.exe"
+        ));
+        assert!(path_under_scope(r"C:\Apps", r"C:\Apps\tool.exe", false));
+        assert!(!path_under_scope(
+            r"C:\Apps",
+            r"C:\Apps\sub\tool.exe",
+            false
+        ));
+        assert!(!path_under_scope("", r"C:\Apps\tool.exe", true));
+        assert!(is_valid_sha256_hex(&"0123456789abcdef".repeat(4)));
+        assert!(!is_valid_sha256_hex("short"));
+    }
+}

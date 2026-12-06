@@ -412,15 +412,15 @@ pub fn evaluate_trusted_parent(
         ParentTrustLevel::AnyAncestor { max_depth } => usize::from(max_depth),
     };
 
-    for anc in ancestors.iter().take(limit) {
+    for ancestor in ancestors.iter().take(limit) {
         // Spoof-aware creator check (#100, #118): never trust a spoofed or unverified parent.
-        if anc.spoofed_parent || !anc.creator_verified {
+        if ancestor.spoofed_parent || !ancestor.creator_verified {
             continue;
         }
         if rule.parent.matches_observed(
-            &anc.image_path,
-            anc.sha256.as_deref(),
-            anc.signer.as_deref(),
+            &ancestor.image_path,
+            ancestor.sha256.as_deref(),
+            ancestor.signer.as_deref(),
         ) {
             return true;
         }
@@ -495,12 +495,12 @@ impl RequireParentIn {
                 .unwrap_or(&[])
                 .iter()
                 .filter(|a| a.creator_verified && !a.spoofed_parent)
-                .any(|anc| {
+                .any(|ancestor| {
                     self.allowed_parents.iter().any(|allowed| {
                         if allowed.contains('\\') {
-                            wildcard_path_matches(allowed, &anc.image_path)
+                            wildcard_path_matches(allowed, &ancestor.image_path)
                         } else {
-                            basename(&anc.image_path).eq_ignore_ascii_case(allowed)
+                            basename(&ancestor.image_path).eq_ignore_ascii_case(allowed)
                         }
                     })
                 })
@@ -779,7 +779,7 @@ mod tests {
             None
         )));
 
-        let verified_anc = vec![AncestorObservation {
+        let verified_ancestors = vec![AncestorObservation {
             process_key: "100-1".to_owned(),
             image_path: r"C:\Program Files\DevIDE\ide.exe".to_owned(),
             sha256: None,
@@ -789,7 +789,7 @@ mod tests {
         }];
         assert!(evaluate_trusted_parent(
             &ide_rule,
-            &verified_anc,
+            &verified_ancestors,
             r"C:\Users\dev\source\app\target\demo.exe",
             "exe",
             None,
@@ -797,13 +797,13 @@ mod tests {
         ));
 
         // Spoofed parent MUST NOT satisfy trusted parent rule!
-        let spoofed_anc = vec![AncestorObservation {
+        let spoofed_ancestors = vec![AncestorObservation {
             spoofed_parent: true,
-            ..verified_anc[0].clone()
+            ..verified_ancestors[0].clone()
         }];
         assert!(!evaluate_trusted_parent(
             &ide_rule,
-            &spoofed_anc,
+            &spoofed_ancestors,
             r"C:\Users\dev\source\app\target\demo.exe",
             "exe",
             None,
@@ -887,5 +887,338 @@ mod tests {
         let mut bad_exp = ok;
         bad_exp.expires_at_unix_secs = Some(now + 60 * 86_400);
         assert!(has_errors(&validate_trusted_principal(&bad_exp, true, now)));
+    }
+
+    #[test]
+    fn covers_created_by_parent_restriction_and_principal_edge_cases() {
+        let now = 1_760_000_000;
+        let full_cb = CreatedByRule {
+            id: "cb-full".to_owned(),
+            name: "Full CreatedBy".to_owned(),
+            writer: ProcessIdentityAnchor {
+                path: Some(r"C:\Tools\upd.exe".to_owned()),
+                signer: Some(SignerAnchor {
+                    publisher: "Vendor A".to_owned(),
+                    product: None,
+                    leaf_thumbprint_sha256: None,
+                    min_version: None,
+                }),
+                sha256: None,
+                original_filename: None,
+            },
+            writer_parent: Some(ProcessIdentityAnchor {
+                path: Some(r"C:\Windows\System32\services.exe".to_owned()),
+                ..ProcessIdentityAnchor::default()
+            }),
+            writer_user_sid: Some("S-1-5-18".to_owned()),
+            within_secs: Some(600),
+            file_path_pattern: Some(r"C:\Temp\*.exe".to_owned()),
+            file_signer: Some(SignerAnchor {
+                publisher: "Vendor A".to_owned(),
+                product: None,
+                leaf_thumbprint_sha256: None,
+                min_version: None,
+            }),
+            file_sha256: Some("a".repeat(64)),
+        };
+        let orig = ObservedOriginForRule {
+            writer_path: r"C:\Tools\upd.exe",
+            writer_sha256: None,
+            writer_signer: Some("Vendor A"),
+            writer_parent_path: Some(r"C:\Windows\System32\services.exe"),
+            writer_parent_sha256: None,
+            writer_parent_signer: None,
+            user_sid: Some("S-1-5-18"),
+            tagged_at_unix_secs: 1000,
+            modified_by_other_writer: false,
+        };
+        assert!(full_cb.matches(
+            Some(&orig),
+            r"C:\Temp\x.exe",
+            Some(&"a".repeat(64)),
+            Some("Vendor A"),
+            1200
+        ));
+        // Negative age, writer mismatch, missing/wrong writer_parent, wrong user, wrong path/signer/hash
+        assert!(!full_cb.matches(
+            Some(&orig),
+            r"C:\Temp\x.exe",
+            Some(&"a".repeat(64)),
+            Some("Vendor A"),
+            500
+        ));
+        assert!(!full_cb.matches(
+            Some(&ObservedOriginForRule {
+                writer_path: r"C:\Other\x.exe",
+                ..orig
+            }),
+            r"C:\Temp\x.exe",
+            Some(&"a".repeat(64)),
+            Some("Vendor A"),
+            1200
+        ));
+        assert!(!full_cb.matches(
+            Some(&ObservedOriginForRule {
+                writer_parent_path: None,
+                ..orig
+            }),
+            r"C:\Temp\x.exe",
+            Some(&"a".repeat(64)),
+            Some("Vendor A"),
+            1200
+        ));
+        assert!(!full_cb.matches(
+            Some(&ObservedOriginForRule {
+                writer_parent_path: Some(r"C:\Other\p.exe"),
+                ..orig
+            }),
+            r"C:\Temp\x.exe",
+            Some(&"a".repeat(64)),
+            Some("Vendor A"),
+            1200
+        ));
+        assert!(!full_cb.matches(
+            Some(&ObservedOriginForRule {
+                user_sid: Some("S-1-5-19"),
+                ..orig
+            }),
+            r"C:\Temp\x.exe",
+            Some(&"a".repeat(64)),
+            Some("Vendor A"),
+            1200
+        ));
+        assert!(!full_cb.matches(
+            Some(&orig),
+            r"C:\Other\x.exe",
+            Some(&"a".repeat(64)),
+            Some("Vendor A"),
+            1200
+        ));
+        assert!(!full_cb.matches(
+            Some(&orig),
+            r"C:\Temp\x.exe",
+            Some(&"a".repeat(64)),
+            Some("Other"),
+            1200
+        ));
+        assert!(!full_cb.matches(
+            Some(&orig),
+            r"C:\Temp\x.exe",
+            Some(&"b".repeat(64)),
+            Some("Vendor A"),
+            1200
+        ));
+
+        // Validation errors & weak_trust_basis warning on CreatedByRule
+        let bad_cb = CreatedByRule {
+            id: String::new(),
+            name: String::new(),
+            writer: ProcessIdentityAnchor::default(),
+            writer_parent: None,
+            writer_user_sid: Some("not-a-sid".to_owned()),
+            within_secs: None,
+            file_path_pattern: Some(r"C:\Temp\*.exe".to_owned()),
+            file_signer: None,
+            file_sha256: Some("bad".to_owned()),
+        };
+        let cb_issues = validate_created_by_rule(&bad_cb);
+        for code in [
+            "created_by_id_empty",
+            "created_by_writer_empty",
+            "created_by_invalid_file_sha256",
+            "created_by_invalid_user_sid",
+        ] {
+            assert!(cb_issues.iter().any(|i| i.code == code), "missing {code}");
+        }
+        let weak_cb = CreatedByRule {
+            id: "cb-weak".to_owned(),
+            name: "Weak CB".to_owned(),
+            writer: ProcessIdentityAnchor {
+                path: Some(r"C:\Tools\upd.exe".to_owned()),
+                ..ProcessIdentityAnchor::default()
+            },
+            writer_parent: None,
+            writer_user_sid: None,
+            within_secs: None,
+            file_path_pattern: Some(r"C:\Temp\*.exe".to_owned()),
+            file_signer: None,
+            file_sha256: None,
+        };
+        assert!(
+            validate_created_by_rule(&weak_cb)
+                .iter()
+                .any(|i| i.code == "weak_trust_basis")
+        );
+
+        // TrustedParent validation & evaluation edge cases
+        let mut tp = TrustedParent {
+            id: String::new(),
+            name: "Bad Parent".to_owned(),
+            parent: ProcessIdentityAnchor::default(),
+            level: ParentTrustLevel::AnyAncestor { max_depth: 0 },
+            child_constraint: Some(ChildConstraint {
+                path_prefixes: vec![r"C:\Src".to_owned()],
+                allowed_types: vec!["exe".to_owned()],
+                user_sids: vec!["S-1-5-21-1-2-3-1001".to_owned()],
+            }),
+            override_reason: Some("Lab test".to_owned()),
+            expires_at_unix_secs: Some(500),
+            register: Some(RegisterMetadata {
+                owner: String::new(),
+                justification: String::new(),
+                review_by_unix_secs: 100,
+                ticket_ref: None,
+            }),
+        };
+        let tp_issues = validate_trusted_parent(&tp, false, &[], Some(now));
+        for code in [
+            "trusted_parent_id_empty",
+            "trusted_parent_identity_empty",
+            "trusted_parent_invalid_depth",
+            "weak_trust_basis",
+            "register_owner_missing",
+        ] {
+            assert!(tp_issues.iter().any(|i| i.code == code), "missing {code}");
+        }
+        // Non-strict override for never-designate emits warning
+        tp.id = "tp-ov".to_owned();
+        tp.parent.path = Some(r"C:\Windows\explorer.exe".to_owned());
+        tp.level = ParentTrustLevel::AnyAncestor { max_depth: 3 };
+        let ov_issues = validate_trusted_parent(&tp, false, &[], None);
+        assert!(
+            ov_issues
+                .iter()
+                .any(|i| i.code == "trusted_parent_never_designate_override")
+        );
+
+        let good_ancestors = vec![AncestorObservation {
+            process_key: "1-1".to_owned(),
+            image_path: r"C:\Windows\explorer.exe".to_owned(),
+            sha256: None,
+            signer: None,
+            creator_verified: true,
+            spoofed_parent: false,
+        }];
+        // Expired -> false
+        assert!(!evaluate_trusted_parent(
+            &tp,
+            &good_ancestors,
+            r"C:\Src\a.exe",
+            "exe",
+            Some("S-1-5-21-1-2-3-1001"),
+            600
+        ));
+        // Wrong path prefix, wrong type, wrong user, valid match, non-matching ancestor
+        assert!(!evaluate_trusted_parent(
+            &tp,
+            &good_ancestors,
+            r"C:\Other\a.exe",
+            "exe",
+            Some("S-1-5-21-1-2-3-1001"),
+            100
+        ));
+        assert!(!evaluate_trusted_parent(
+            &tp,
+            &good_ancestors,
+            r"C:\Src\a.exe",
+            "dll",
+            Some("S-1-5-21-1-2-3-1001"),
+            100
+        ));
+        assert!(!evaluate_trusted_parent(
+            &tp,
+            &good_ancestors,
+            r"C:\Src\a.exe",
+            "exe",
+            Some("S-1-5-18"),
+            100
+        ));
+        assert!(evaluate_trusted_parent(
+            &tp,
+            &good_ancestors,
+            r"C:\Src\a.exe",
+            "exe",
+            Some("S-1-5-21-1-2-3-1001"),
+            100
+        ));
+        let other_ancestors = vec![AncestorObservation {
+            image_path: r"C:\Other\other.exe".to_owned(),
+            ..good_ancestors[0].clone()
+        }];
+        assert!(!evaluate_trusted_parent(
+            &tp,
+            &other_ancestors,
+            r"C:\Src\a.exe",
+            "exe",
+            Some("S-1-5-21-1-2-3-1001"),
+            100
+        ));
+
+        // RequireParentIn: empty allowed_parents + AnyAncestor + full path pattern
+        let no_parent_req = RequireParentIn::default();
+        assert_eq!(
+            no_parent_req.evaluate(&[]),
+            ParentRestrictionOutcome::Matched
+        );
+        let full_path_req = RequireParentIn {
+            allowed_parents: vec![r"C:\Windows\*\services.exe".to_owned()],
+            scope: ParentScope::AnyAncestor,
+            on_mismatch: ParentMismatchBehavior::FallThrough,
+        };
+        let deep_ancestors = vec![
+            other_ancestors[0].clone(),
+            AncestorObservation {
+                image_path: r"C:\Windows\System32\services.exe".to_owned(),
+                ..good_ancestors[0].clone()
+            },
+        ];
+        assert_eq!(
+            full_path_req.evaluate(&deep_ancestors),
+            ParentRestrictionOutcome::Matched
+        );
+
+        // TrustedPrincipal serde default + LOCALGROUP + missing/expired strict + register
+        let tp_parsed: TrustedPrincipal = serde_json::from_value(serde_json::json!({
+            "id": "",
+            "principal": "LOCALGROUP\\*",
+            "display_name": "Wild",
+            "grants": []
+        }))
+        .unwrap();
+        assert!(tp_parsed.require_elevated);
+        let p_issues = validate_trusted_principal(&tp_parsed, true, now);
+        for code in [
+            "principal_id_empty",
+            "principal_grants_empty",
+            "principal_invalid_localgroup",
+            "principal_strict_requires_expiry",
+        ] {
+            assert!(p_issues.iter().any(|i| i.code == code), "missing {code}");
+        }
+        let mut p_bad = tp_parsed;
+        p_bad.id = "p2".to_owned();
+        p_bad.principal = "not-a-sid".to_owned();
+        p_bad.grants = vec![PrincipalGrant::InstallTrust];
+        p_bad.expires_at_unix_secs = Some(now - 1);
+        p_bad.register = Some(RegisterMetadata {
+            owner: String::new(),
+            justification: String::new(),
+            review_by_unix_secs: now - 1,
+            ticket_ref: None,
+        });
+        let p2_issues = validate_trusted_principal(&p_bad, true, now);
+        for code in [
+            "principal_invalid_sid",
+            "principal_expired",
+            "register_owner_missing",
+        ] {
+            assert!(p2_issues.iter().any(|i| i.code == code), "missing {code}");
+        }
+        // Valid LOCALGROUP\DeployAdmins
+        let mut p_lg = p_bad;
+        p_lg.principal = r"LOCALGROUP\DeployAdmins".to_owned();
+        p_lg.expires_at_unix_secs = Some(now + 86_400);
+        p_lg.register = None;
+        assert!(!has_errors(&validate_trusted_principal(&p_lg, true, now)));
     }
 }

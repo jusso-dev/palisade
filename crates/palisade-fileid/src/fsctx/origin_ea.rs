@@ -59,9 +59,11 @@ const PALISADE_ORIGIN_HEADER_LEN: usize = 4 + 2 + 2 + ORIGIN_MAC_LEN;
 const PALISADE_ORIGIN_MAC_DOMAIN: &[u8] = b"palisade.origin.ea.v1\0";
 const FLAG_TRUNCATED: u16 = 0x0001;
 
-const MAX_CBOR_DEPTH: usize = 8;
+/// Maximum CBOR nesting depth accepted when decoding `PALISADE.ORIGIN`.
+pub const MAX_CBOR_DEPTH: usize = 8;
 const MAX_CBOR_ITEMS: usize = 64;
-const MAX_EA_STREAM_ENTRIES: usize = 256;
+/// Maximum number of entries decoded from a single `FILE_FULL_EA_INFORMATION` buffer.
+pub const MAX_EA_STREAM_ENTRIES: usize = 256;
 
 /// Error returned when parsing, decoding, encoding, or verifying origin EAs.
 #[derive(Debug, Clone, PartialEq, Eq)]

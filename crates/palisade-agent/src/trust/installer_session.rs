@@ -317,7 +317,7 @@ impl SessionTracker {
                 || ancestry
                     .iter()
                     .take(usize::from(session.max_depth))
-                    .any(|&anc| anc == session.root_key);
+                    .any(|&ancestor| ancestor == session.root_key);
             if in_session {
                 if !session.msi_server_keys.contains(&msi_server_key) {
                     session.msi_server_keys.push(msi_server_key);
@@ -367,12 +367,12 @@ impl SessionTracker {
                         && ancestry
                             .iter()
                             .take(usize::from(session.max_depth))
-                            .any(|&anc| anc == session.root_key);
+                            .any(|&ancestor| ancestor == session.root_key);
                     let is_msi = session.msi_server_keys.contains(&writer_key)
                         || ancestry
                             .iter()
                             .take(usize::from(session.max_depth))
-                            .any(|anc| session.msi_server_keys.contains(anc));
+                            .any(|ancestor| session.msi_server_keys.contains(ancestor));
                     is_root || is_descendant || is_msi
                 }
             };

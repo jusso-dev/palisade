@@ -759,4 +759,193 @@ mod tests {
             true
         )));
     }
+
+    #[test]
+    fn covers_mode_conversions_qualifiers_script_opt_in_and_limit_errors() {
+        assert_eq!(
+            InstallerMode::from(TrustMode::Direct),
+            InstallerMode::Direct
+        );
+        assert_eq!(
+            InstallerMode::from(TrustMode::Chained),
+            InstallerMode::Chained
+        );
+        assert_eq!(TrustMode::from(InstallerMode::Direct), TrustMode::Direct);
+        assert_eq!(TrustMode::from(InstallerMode::Chained), TrustMode::Chained);
+
+        assert!(is_never_designate(
+            "custom_bad.exe",
+            &["custom_bad.exe".to_owned()]
+        ));
+
+        // Serde defaults populate grants, max_depth, ttl_secs
+        let parsed: TrustedInstaller = serde_json::from_value(serde_json::json!({
+            "id": "i1",
+            "name": "Inst",
+            "identity": {
+                "path": "C:\\Program Files\\Inst\\setup.exe",
+                "sha256": "a".repeat(64)
+            }
+        }))
+        .unwrap();
+        assert_eq!(parsed.grants, vec![InstallerGrant::Update]);
+        assert_eq!(parsed.max_depth, DEFAULT_CHAINED_MAX_DEPTH);
+        assert_eq!(parsed.ttl_secs, DEFAULT_SESSION_TTL_SECS);
+
+        // Writable path with explicit reason -> warning only
+        let mut justified_writable = valid_installer();
+        justified_writable.allow_user_writable_path = true;
+        justified_writable.allow_user_writable_reason = Some("Vendor sandbox".to_owned());
+        let w_issues = validate_trusted_installer(
+            &justified_writable,
+            &InstallerValidationConfig::default(),
+            true,
+        );
+        assert!(!has_errors(&w_issues));
+        assert!(
+            w_issues
+                .iter()
+                .any(|i| i.code == "installer_user_writable_path_override")
+        );
+
+        // Script host opt-in allowed when not permanently disabled, rejected when permanently disabled
+        let mut script_inst = valid_installer();
+        script_inst.identity.path =
+            Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_owned());
+        script_inst.identity.original_filename = Some("powershell.exe".to_owned());
+        script_inst.allow_script_updater = true;
+        let opted =
+            validate_trusted_installer(&script_inst, &InstallerValidationConfig::default(), false);
+        assert!(!has_errors(&opted));
+        assert!(
+            opted
+                .iter()
+                .any(|i| i.code == "installer_script_host_opted_in")
+        );
+        let perm_disabled = validate_trusted_installer(
+            &script_inst,
+            &InstallerValidationConfig {
+                disable_script_updaters_permanently: true,
+                ..InstallerValidationConfig::default()
+            },
+            false,
+        );
+        assert!(
+            perm_disabled
+                .iter()
+                .any(|i| i.code == "installer_never_designate_script_host")
+        );
+
+        // Empty fields, comment too long, empty grants, empty identity
+        let mut broken = valid_installer();
+        broken.id.clear();
+        broken.name.clear();
+        broken.comment = "x".repeat(MAX_COMMENT_BYTES + 1);
+        broken.grants.clear();
+        broken.identity = ProcessIdentityAnchor::default();
+        let b_issues =
+            validate_trusted_installer(&broken, &InstallerValidationConfig::default(), false);
+        for code in [
+            "installer_id_empty",
+            "installer_name_empty",
+            "installer_comment_too_long",
+            "installer_grants_empty",
+            "installer_identity_empty",
+        ] {
+            assert!(b_issues.iter().any(|i| i.code == code), "missing {code}");
+        }
+
+        // Invalid sha256, invalid signer, original_filename without signer, bad path syntax
+        let mut bad_id = valid_installer();
+        bad_id.identity.sha256 = Some("not-hex".to_owned());
+        bad_id.identity.signer = Some(SignerAnchor {
+            publisher: "  ".to_owned(),
+            product: None,
+            leaf_thumbprint_sha256: None,
+            min_version: None,
+        });
+        bad_id.identity.path = Some("relative/setup.dll".to_owned());
+        let id_issues =
+            validate_trusted_installer(&bad_id, &InstallerValidationConfig::default(), false);
+        for code in [
+            "installer_invalid_sha256",
+            "installer_invalid_signer",
+            "installer_path_forward_slash",
+            "installer_path_not_absolute",
+            "installer_path_not_exe",
+        ] {
+            assert!(id_issues.iter().any(|i| i.code == code), "missing {code}");
+        }
+
+        // Empty path & original_filename without signer
+        let mut empty_path = valid_installer();
+        empty_path.identity.signer = None;
+        empty_path.identity.path = Some(String::new());
+        let ep_issues =
+            validate_trusted_installer(&empty_path, &InstallerValidationConfig::default(), false);
+        assert!(
+            ep_issues
+                .iter()
+                .any(|i| i.code == "installer_original_filename_requires_signer")
+        );
+        assert!(ep_issues.iter().any(|i| i.code == "installer_path_length"));
+
+        // Bad library qualifier, too many/invalid scope paths, depth/ttl/expiry/register
+        let mut bad_limits = valid_installer();
+        bad_limits.library_qualifier = Some(LibraryQualifier {
+            module_name: String::new(),
+            signer: Some(SignerAnchor {
+                publisher: String::new(),
+                product: None,
+                leaf_thumbprint_sha256: None,
+                min_version: None,
+            }),
+            sha256: Some("bad".to_owned()),
+        });
+        bad_limits.scope_paths = (0..=MAX_INSTALLER_SCOPE_PATHS)
+            .map(|_| "relative/bad".to_owned())
+            .collect();
+        bad_limits.max_depth = 0;
+        bad_limits.ttl_secs = 0;
+        bad_limits.expires_at_unix_secs = Some(100);
+        bad_limits.register = Some(RegisterMetadata {
+            owner: String::new(),
+            justification: String::new(),
+            review_by_unix_secs: 50,
+            ticket_ref: None,
+        });
+        let lim_issues = validate_trusted_installer(
+            &bad_limits,
+            &InstallerValidationConfig {
+                now_unix_secs: Some(200),
+                ..InstallerValidationConfig::default()
+            },
+            false,
+        );
+        for code in [
+            "installer_library_qualifier_empty",
+            "installer_library_invalid_sha256",
+            "installer_library_invalid_signer",
+            "installer_too_many_scope_paths",
+            "installer_invalid_scope_path",
+            "installer_chained_invalid_depth",
+            "installer_unlimited_ttl",
+            "installer_expired",
+            "register_owner_missing",
+        ] {
+            assert!(lim_issues.iter().any(|i| i.code == code), "missing {code}");
+        }
+
+        // Direct mode with nonzero max_depth emits warning
+        let mut direct_depth = valid_installer();
+        direct_depth.mode = InstallerMode::Direct;
+        direct_depth.max_depth = 3;
+        let dd_issues =
+            validate_trusted_installer(&direct_depth, &InstallerValidationConfig::default(), false);
+        assert!(
+            dd_issues
+                .iter()
+                .any(|i| i.code == "installer_direct_nonzero_depth")
+        );
+    }
 }

@@ -991,4 +991,188 @@ mod tests {
         deep.deep_crawl.max_depth = 5;
         assert!(has_errors(&validate_trusted_location(&deep, true, None)));
     }
+
+    #[test]
+    fn covers_distribution_location_and_url_validation_edge_cases() {
+        // Serde defaults for DistributionToolSource, DeepCrawlConfig, TrustedLocation, TrustedUrlSource
+        let dist_parsed: DistributionToolSource = serde_json::from_value(serde_json::json!({
+            "id": "",
+            "name": "Bad Dist",
+            "installer_designations": [],
+            "include_content_cache_paths": ["relative/bad"],
+            "allowed_sources": ["http://insecure.example/repo"]
+        }))
+        .unwrap();
+        assert_eq!(dist_parsed.version, "1.0.0");
+        let d_issues = validate_distribution_tool(&dist_parsed, true);
+        for code in [
+            "dist_id_empty",
+            "dist_no_installers",
+            "dist_invalid_cache_path",
+            "dist_allowed_source_not_https",
+        ] {
+            assert!(d_issues.iter().any(|i| i.code == code), "missing {code}");
+        }
+
+        // Distribution tool propagates inner installer errors
+        let mut bad_preset =
+            distribution_tool_preset_template(DistributionToolPreset::ConfigManagementAgent);
+        bad_preset.installer_designations[0].identity.path =
+            Some(r"C:\Windows\explorer.exe".to_owned());
+        bad_preset.installer_designations[0]
+            .identity
+            .original_filename = None;
+        assert!(has_errors(&validate_distribution_tool(&bad_preset, true)));
+
+        // TrustedLocation serde defaults & validation error paths
+        let loc_min: TrustedLocation = serde_json::from_value(serde_json::json!({
+            "id": "loc-1",
+            "name": "Share",
+            "path": "\\\\srv\\share\\apps"
+        }))
+        .unwrap();
+        assert!(loc_min.is_unc() && loc_min.include_subfolders);
+        let unc_warn = validate_trusted_location(&loc_min, false, None);
+        assert!(unc_warn.iter().any(|i| i.code == "location_unc_unpinned"));
+
+        let mut bad_loc = loc_min;
+        bad_loc.id.clear();
+        bad_loc.grants.clear();
+        bad_loc.path = "relative/bad".to_owned();
+        bad_loc.on_unsafe_acl = UnsafeLocationAction::WarnOnly;
+        bad_loc.acl_recheck_interval_secs = 0;
+        bad_loc.is_removable = true;
+        bad_loc.deep_crawl.enabled = true;
+        bad_loc.register = Some(RegisterMetadata {
+            owner: String::new(),
+            justification: String::new(),
+            review_by_unix_secs: 50,
+            ticket_ref: None,
+        });
+        let l_strict = validate_trusted_location(&bad_loc, true, Some(100));
+        for code in [
+            "location_id_empty",
+            "location_grants_empty",
+            "location_path_invalid",
+            "location_warn_only_forbidden_strict",
+            "location_acl_recheck_zero",
+            "location_removable_requires_device_id",
+            "location_removable_no_auto_crawl",
+            "register_owner_missing",
+        ] {
+            assert!(l_strict.iter().any(|i| i.code == code), "missing {code}");
+        }
+        // Double wildcard & non-strict WarnOnly without reason
+        bad_loc.path = r"C:\Apps\**\bin".to_owned();
+        let l_nonstrict = validate_trusted_location(&bad_loc, false, None);
+        assert!(
+            l_nonstrict
+                .iter()
+                .any(|i| i.code == "location_double_wildcard")
+        );
+        assert!(
+            l_nonstrict
+                .iter()
+                .any(|i| i.code == "location_warn_only_requires_reason")
+        );
+
+        // TrustedUrlSource parsing, matching, and validation edge cases
+        let url_exact = TrustedUrlSource {
+            id: "u-exact".to_owned(),
+            name: "Exact Host".to_owned(),
+            pattern: "HTTPS://dl.example.internal:443".to_owned(),
+            require_signature: true,
+            required_signers: vec![SignerAnchor {
+                publisher: "Example Org".to_owned(),
+                product: None,
+                leaf_thumbprint_sha256: None,
+                min_version: None,
+            }],
+            browsers: Vec::new(),
+            strict_redirects: false,
+            expires_at_unix_secs: None,
+            register: None,
+        };
+        assert!(!has_errors(&validate_trusted_url_source(&url_exact, None)));
+        assert!(url_exact.matches_download(
+            "https://dl.example.internal:443/any/path.msi",
+            &["http://ignored-when-non-strict.example/x".to_owned()],
+            Some("Example Org")
+        ));
+        assert!(!url_exact.matches_download(
+            "https://dl.example.internal:badport/a.msi",
+            &[],
+            Some("Example Org")
+        ));
+        assert!(!url_exact.matches_download(
+            "https://dl.example.internal/a b.msi",
+            &[],
+            Some("Example Org")
+        ));
+        assert!(!url_exact.matches_download(
+            "https://.leadingdot.example/a.msi",
+            &[],
+            Some("Example Org")
+        ));
+        assert!(!url_exact.matches_download(
+            "https://other.example.internal/a.msi",
+            &[],
+            Some("Example Org")
+        ));
+
+        let mut url_exact_path = url_exact.clone();
+        url_exact_path.pattern = "https://dl.example.internal/releases".to_owned();
+        assert!(url_exact_path.matches_download(
+            "https://dl.example.internal/releases",
+            &[],
+            Some("Example Org")
+        ));
+
+        // Matches download returns false when require_signature is false or pattern invalid
+        let mut bad_url = url_exact;
+        bad_url.require_signature = false;
+        assert!(!bad_url.matches_download(
+            "https://dl.example.internal/x",
+            &[],
+            Some("Example Org")
+        ));
+        bad_url.require_signature = true;
+        bad_url.pattern = "not-a-url".to_owned();
+        assert!(!bad_url.matches_download(
+            "https://dl.example.internal/x",
+            &[],
+            Some("Example Org")
+        ));
+
+        // Broad wildcard root warning + invalid wildcard errors + empty id + bad signer + register
+        let mut wild_warn = sample_url_source();
+        wild_warn.pattern = "https://*.example.internal/".to_owned();
+        let ww = validate_trusted_url_source(&wild_warn, None);
+        assert!(ww.iter().any(|i| i.code == "url_broad_wildcard_origin"));
+
+        let mut bad_u = sample_url_source();
+        bad_u.id.clear();
+        bad_u.pattern = "https://*/releases".to_owned();
+        bad_u.required_signers = vec![SignerAnchor {
+            publisher: String::new(),
+            product: None,
+            leaf_thumbprint_sha256: None,
+            min_version: None,
+        }];
+        bad_u.register = Some(RegisterMetadata {
+            owner: String::new(),
+            justification: String::new(),
+            review_by_unix_secs: 10,
+            ticket_ref: None,
+        });
+        let bu = validate_trusted_url_source(&bad_u, Some(100));
+        for code in [
+            "url_id_empty",
+            "url_host_wildcard_invalid",
+            "url_invalid_signer",
+            "register_owner_missing",
+        ] {
+            assert!(bu.iter().any(|i| i.code == code), "missing {code}");
+        }
+    }
 }
