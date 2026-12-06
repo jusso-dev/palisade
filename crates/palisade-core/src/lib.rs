@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod bytes;
 pub mod codeintegrity;
 pub mod crc32;
+pub mod guid;
 mod id;
 mod mode;
 mod object;
@@ -21,6 +22,7 @@ mod version;
 
 use core::fmt;
 
+pub use guid::Guid;
 pub use id::{PolicyId, RuleId, RuleSetId, Uuid7};
 pub use mode::Mode;
 pub use object::{ObjectType, ScriptKind};

@@ -13,6 +13,7 @@ mod enrol;
 mod fileid;
 mod inbox;
 mod local_file;
+mod native;
 #[cfg(windows)]
 mod os_ids;
 mod output;
@@ -68,6 +69,11 @@ enum Command {
     Policy {
         #[command(subcommand)]
         command: PolicyCommand,
+    },
+    /// Compile, validate, merge, and inspect OS-native code integrity and legacy rule-collection policies.
+    Native {
+        #[command(subcommand)]
+        command: native::Command,
     },
     /// List, inspect and triage applications on the admin listener.
     Inbox(inbox::Inbox),
@@ -873,6 +879,7 @@ fn main() -> ExitCode {
         Command::Policy {
             command: PolicyCommand::Test(args),
         } => policy::run(*args),
+        Command::Native { command } => native::run(command),
         Command::Explain(args) => agent_command(
             "--explain",
             Some(args.file),
