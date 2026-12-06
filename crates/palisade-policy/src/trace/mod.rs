@@ -67,6 +67,7 @@ pub mod policy_test;
 pub mod privacy;
 pub mod readiness;
 mod record;
+pub mod script_readiness;
 pub mod simulate;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1954,6 +1955,25 @@ fn observe(field: Field, sel: Selector, subject: &Subject<'_>) -> Option<Vec<Str
             ContextFact::Minute(m) => vec![format!("{:02}:{:02}", m / 60, m % 60)],
             ContextFact::Date(d) => vec![d.to_string()],
             ContextFact::Args(a) => a.to_vec(),
+            ContextFact::TextList(items) => items.to_vec(),
+            ContextFact::Ancestors(proc_ctx, attr) => {
+                let mut out = Vec::new();
+                for a in proc_ctx
+                    .ancestors
+                    .iter()
+                    .take(crate::context::MAX_ANCESTOR_DEPTH)
+                {
+                    if let Some(v) = a.attr(attr) {
+                        out.push(v.to_owned());
+                    }
+                }
+                for a in [&proc_ctx.parent, &proc_ctx.grandparent, &proc_ctx.creator] {
+                    if let Some(v) = a.attr(attr) {
+                        out.push(v.to_owned());
+                    }
+                }
+                out
+            }
         });
     }
     match field {

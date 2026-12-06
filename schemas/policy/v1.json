@@ -257,6 +257,80 @@
         }
       ]
     },
+    "AmsiAppScope": {
+      "description": "AMSI `appName` scope targeted by a [`ContentRule`] (#96).",
+      "oneOf": [
+        {
+          "const": "any",
+          "description": "Any AMSI-enlightened host.",
+          "type": "string"
+        },
+        {
+          "const": "power_shell",
+          "description": "PowerShell (`PowerShell_*`).",
+          "type": "string"
+        },
+        {
+          "const": "wsh",
+          "description": "Windows Script Host (`VBScript`, `JScript`).",
+          "type": "string"
+        },
+        {
+          "const": "vba",
+          "description": "Office VBA / Excel 4.0 XLM (`Office_VBA`, `Excel4`).",
+          "type": "string"
+        },
+        {
+          "const": "dot_net",
+          "description": "`.NET` Common Language Runtime (`DotNet`).",
+          "type": "string"
+        },
+        {
+          "const": "wmi",
+          "description": "Windows Management Instrumentation (`WMI`).",
+          "type": "string"
+        }
+      ]
+    },
+    "AmsiSettings": {
+      "additionalProperties": false,
+      "description": "AMSI provider & dynamic-code inspection settings (`scripts.amsi`, #96).",
+      "properties": {
+        "builtin_dynamic_code_pack": {
+          "default": true,
+          "description": "Enable the built-in dynamic-code & AMSI tamper-indicator content pack.",
+          "type": "boolean"
+        },
+        "content_rules": {
+          "description": "Additional policy-defined AMSI content rules.",
+          "items": {
+            "$ref": "#/$defs/ContentRule"
+          },
+          "type": "array"
+        },
+        "dotnet_reflection": {
+          "$ref": "#/$defs/DotNetReflectionSettings",
+          "default": {
+            "block_in_memory_assembly_load": false
+          },
+          "description": "`.NET` in-memory reflection assembly loading controls."
+        },
+        "max_buffer_kib": {
+          "default": 256,
+          "description": "Maximum buffer size scanned by the AMSI provider, in KiB (default 256, max 4096).",
+          "format": "uint32",
+          "maximum": 4096,
+          "minimum": 16,
+          "type": "integer"
+        },
+        "mode": {
+          "$ref": "#/$defs/ControlLevel",
+          "default": "audit",
+          "description": "Control level for Palisade's AMSI content inspection (`off`, `audit`, `enforce`)."
+        }
+      },
+      "type": "object"
+    },
     "ApprovalScope": {
       "description": "Who a device-local approval applies to.",
       "oneOf": [
@@ -434,6 +508,48 @@
       ],
       "type": "object"
     },
+    "CmdMode": {
+      "description": "`cmd.exe` batch-script adapter mode (`scripts.cmd.mode`, #98).",
+      "oneOf": [
+        {
+          "const": "audit",
+          "description": "Audit batch invocations without blocking.",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Enforce allow/deny policy on `.bat`/`.cmd` files and `cmd.exe /c` payloads (default).",
+          "type": "string"
+        },
+        {
+          "const": "strict",
+          "description": "Restrict `cmd.exe` to allowlisted scripts/administrators only.",
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "Disabled.",
+          "type": "string"
+        }
+      ]
+    },
+    "CmdSettings": {
+      "additionalProperties": false,
+      "description": "`cmd.exe` adapter settings (`scripts.cmd`, #98).",
+      "properties": {
+        "block_interactive_for_non_admins": {
+          "default": false,
+          "description": "Block interactive `cmd.exe` for non-administrators.",
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/CmdMode",
+          "default": "enforce",
+          "description": "Enforcement posture for `cmd.exe` and `.bat`/`.cmd` scripts."
+        }
+      },
+      "type": "object"
+    },
     "Combine": {
       "description": "How a scope's dimensions combine.",
       "oneOf": [
@@ -606,6 +722,158 @@
     "ContainmentProfileRef": {
       "$ref": "#/$defs/Uuid7",
       "description": "The ID of a containment profile (#14, #173)."
+    },
+    "ContentRule": {
+      "additionalProperties": false,
+      "description": "Declarative AMSI content rule (#96).",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/ContentRuleAction",
+          "default": "block",
+          "description": "Action taken on match."
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether this rule is active.",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "Stable rule slug.",
+          "type": "string"
+        },
+        "matcher": {
+          "$ref": "#/$defs/ContentRuleMatch",
+          "description": "Matcher applied to normalised content."
+        },
+        "mitre_tags": {
+          "description": "MITRE ATT&CK technique tags (e.g. `T1059.001`, `T1562.001`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "Human-readable title.",
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/AmsiAppScope",
+          "default": "any",
+          "description": "AMSI host scope."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "matcher"
+      ],
+      "type": "object"
+    },
+    "ContentRuleAction": {
+      "description": "Action taken when a [`ContentRule`] matches (#96).",
+      "oneOf": [
+        {
+          "const": "block",
+          "description": "Return `AMSI_RESULT_DETECTED` to abort execution.",
+          "type": "string"
+        },
+        {
+          "const": "audit",
+          "description": "Emit an audit event and return `AMSI_RESULT_NOT_DETECTED`.",
+          "type": "string"
+        },
+        {
+          "const": "allow",
+          "description": "Explicitly allow matching content (never overrides a `Block` rule).",
+          "type": "string"
+        }
+      ]
+    },
+    "ContentRuleMatch": {
+      "description": "Matching mode for a [`ContentRule`] (#96).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Exact SHA-256 hex digest of the normalised content buffer.",
+          "properties": {
+            "digest": {
+              "description": "Lowercase 64-character SHA-256 hex digest.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "sha256",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "digest"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Case-insensitive substring match against the normalised content buffer.",
+          "properties": {
+            "kind": {
+              "const": "literal",
+              "type": "string"
+            },
+            "needle": {
+              "description": "Substring to look for.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "needle"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Bounded linear-time regular expression against the normalised content buffer.",
+          "properties": {
+            "kind": {
+              "const": "regex",
+              "type": "string"
+            },
+            "pattern": {
+              "description": "Rust regex pattern (no look-around or backreferences).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Ordered sequence of case-insensitive tokens that must all appear in order.",
+          "properties": {
+            "kind": {
+              "const": "token_sequence",
+              "type": "string"
+            },
+            "tokens": {
+              "description": "Ordered tokens that must appear in sequence.",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16,
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "tokens"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ControlLevel": {
       "description": "Whether a class of object is controlled.",
@@ -804,6 +1072,21 @@
       ],
       "type": "object"
     },
+    "CustomPsHostAction": {
+      "description": "Action taken when a non-standard host loads `System.Management.Automation.dll` (#94).",
+      "oneOf": [
+        {
+          "const": "audit",
+          "description": "Log a `custom_ps_host` audit event (default).",
+          "type": "string"
+        },
+        {
+          "const": "block",
+          "description": "Block custom PowerShell hosts.",
+          "type": "string"
+        }
+      ]
+    },
     "Date": {
       "description": "A calendar date, `YYYY-MM-DD`.",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
@@ -833,6 +1116,36 @@
         "from"
       ],
       "type": "object"
+    },
+    "DefinitionKind": {
+      "description": "How a script type is bound to processors (#92).",
+      "oneOf": [
+        {
+          "const": "file_association",
+          "description": "Bound via OS default file association plus known hosts.",
+          "type": "string"
+        },
+        {
+          "const": "explicit_processor",
+          "description": "Bound explicitly to named processors (required on Unix-like systems and for shared extensions such as `.js`).",
+          "type": "string"
+        }
+      ]
+    },
+    "DescendantFlexibility": {
+      "description": "Protected-descendant (\"trusted application protection\") flexibility mode (#100).",
+      "oneOf": [
+        {
+          "const": "direct_children",
+          "description": "Enforce trust requirements on direct children only.",
+          "type": "string"
+        },
+        {
+          "const": "all_descendants",
+          "description": "Enforce trust requirements on every descendant process in the tree (default).",
+          "type": "string"
+        }
+      ]
     },
     "DeviceRef": {
       "description": "A device or group of devices (#38).",
@@ -986,6 +1299,25 @@
       "required": [
         "sid"
       ],
+      "type": "object"
+    },
+    "DotNetReflectionSettings": {
+      "additionalProperties": false,
+      "description": "`.NET` in-memory reflection loading controls (`scripts.amsi.dotnet_reflection`, #96).",
+      "properties": {
+        "block_in_memory_assembly_load": {
+          "default": false,
+          "description": "Block unsigned in-memory `Assembly.Load(byte[])` / `Assembly.LoadFrom` via AMSI.",
+          "type": "boolean"
+        },
+        "host_exceptions": {
+          "description": "Host process names exempted from in-memory `.NET` assembly blocking (e.g. build tools).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "DriverBootPolicy": {
@@ -1953,6 +2285,101 @@
           "const": "grandparent.publisher",
           "description": "Context (#74, #75): the grandparent process image's trusted signer publisher.",
           "type": "string"
+        },
+        {
+          "const": "hash.script_normalised_sha256",
+          "description": "SHA-256 of script text after stripping a UTF-8/UTF-16 BOM and normalising CRLF/CR to LF (#92, #95).",
+          "type": "string"
+        },
+        {
+          "const": "script.type",
+          "description": "The script type slug from the Palisade script registry, such as `powershell`, `vbscript`, `python` or `java_archive` (#92).",
+          "type": "string"
+        },
+        {
+          "const": "script.processor",
+          "description": "The resolved script processor/interpreter identifier, such as `powershell`, `cscript`, `mshta`, `python` or `java` (#92).",
+          "type": "string"
+        },
+        {
+          "const": "python.module",
+          "description": "The Python module name invoked via `python -m <module>` (#98). Combine with an interpreter path or signer.",
+          "type": "string"
+        },
+        {
+          "const": "process.param",
+          "description": "Context (#99): canonicalised named parameters parsed from the process command line (PowerShell abbreviations and Unicode dashes resolved, formatted as `Name` and `Name=Value`). Attacker-controlled.",
+          "type": "string"
+        },
+        {
+          "const": "process.decoded_cmdline",
+          "description": "Context (#99): Base64-decoded payload text extracted from `-EncodedCommand` or `-EncodedArguments` (UTF-16LE or UTF-8). Attacker-controlled.",
+          "type": "string"
+        },
+        {
+          "const": "process.arg_count",
+          "description": "Context (#99): number of command-line arguments after the program name. Attacker-controlled.",
+          "type": "string"
+        },
+        {
+          "const": "creator.path",
+          "description": "Context (#100): spoof-aware creating process's normalised image path (recorded separately from declared parent when `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` is used).",
+          "type": "string"
+        },
+        {
+          "const": "creator.file_name",
+          "description": "Context (#100): spoof-aware creating process's image file name.",
+          "type": "string"
+        },
+        {
+          "const": "creator.hash_sha256",
+          "description": "Context (#100): spoof-aware creating process image's SHA-256 hash.",
+          "type": "string"
+        },
+        {
+          "const": "creator.publisher",
+          "description": "Context (#100): spoof-aware creating process image's trusted signer publisher.",
+          "type": "string"
+        },
+        {
+          "const": "logical_parent.path",
+          "description": "Context (#100): out-of-tree logical parent process's normalised image path (correlated across COM, WMI or Task Scheduler launches).",
+          "type": "string"
+        },
+        {
+          "const": "logical_parent.file_name",
+          "description": "Context (#100): out-of-tree logical parent process's image file name.",
+          "type": "string"
+        },
+        {
+          "const": "logical_parent.hash_sha256",
+          "description": "Context (#100): out-of-tree logical parent process image's SHA-256 hash.",
+          "type": "string"
+        },
+        {
+          "const": "logical_parent.publisher",
+          "description": "Context (#100): out-of-tree logical parent process image's trusted signer publisher.",
+          "type": "string"
+        },
+        {
+          "const": "any_ancestor.path",
+          "description": "Context (#100): normalised image path of any ancestor process up to depth 16.",
+          "type": "string"
+        },
+        {
+          "const": "any_ancestor.file_name",
+          "description": "Context (#100): image file name of any ancestor process up to depth 16.",
+          "type": "string"
+        },
+        {
+          "const": "any_ancestor.hash_sha256",
+          "description": "Context (#100): SHA-256 hash of any ancestor process image up to depth 16.",
+          "type": "string"
+        },
+        {
+          "const": "any_ancestor.publisher",
+          "description": "Context (#100): trusted signer publisher of any ancestor process image up to depth 16.",
+          "type": "string"
         }
       ]
     },
@@ -2171,6 +2598,26 @@
         }
       ]
     },
+    "InteractivePowerShellPolicy": {
+      "description": "Policy for interactive PowerShell sessions (`powershell.interactive`, #94).",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "Permit interactive sessions.",
+          "type": "string"
+        },
+        {
+          "const": "constrained",
+          "description": "Permit interactive sessions in Constrained Language Mode (default).",
+          "type": "string"
+        },
+        {
+          "const": "deny_for_non_admins",
+          "description": "Deny interactive PowerShell for non-administrators (stricter ISM-1491 posture).",
+          "type": "string"
+        }
+      ]
+    },
     "InventorySettings": {
       "additionalProperties": false,
       "description": "Policy-delivered inventory scanning settings (#60, #68).",
@@ -2250,6 +2697,88 @@
           "$ref": "#/$defs/VolumeScope",
           "default": "all_fixed",
           "description": "Which volumes the file inventory scans (#60)."
+        }
+      },
+      "type": "object"
+    },
+    "IsmCategory": {
+      "description": "ISM / Essential Eight content category (#92, ISM-1657).",
+      "oneOf": [
+        {
+          "const": "script",
+          "description": "Scripts (PowerShell, WSH, batch, Python, Node, etc.).",
+          "type": "string"
+        },
+        {
+          "const": "installer",
+          "description": "Installers (`.msi`, `.msp`, `.mst`, `.msu`, `.inf`).",
+          "type": "string"
+        },
+        {
+          "const": "compiled_html",
+          "description": "Compiled HTML Help (`.chm`).",
+          "type": "string"
+        },
+        {
+          "const": "html_application",
+          "description": "HTML Application (`.hta`).",
+          "type": "string"
+        },
+        {
+          "const": "control_panel_applet",
+          "description": "Control Panel applet (`.cpl`).",
+          "type": "string"
+        },
+        {
+          "const": "library",
+          "description": "Native library / extension module (`.pyd`, `.dll`).",
+          "type": "string"
+        },
+        {
+          "const": "macro",
+          "description": "Office-suite document macro (#101).",
+          "type": "string"
+        }
+      ]
+    },
+    "JavaMode": {
+      "description": "Java adapter mode (`scripts.java.mode`, #98).",
+      "oneOf": [
+        {
+          "const": "audit",
+          "description": "Audit JAR/class launches.",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Require allowlist match on JAR/JNLP targets (default).",
+          "type": "string"
+        },
+        {
+          "const": "signed_only",
+          "description": "Require signed JARs (`META-INF/*.SF` + PKCS#7) or explicit hash allowlist.",
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "Disabled.",
+          "type": "string"
+        }
+      ]
+    },
+    "JavaSettings": {
+      "additionalProperties": false,
+      "description": "Java adapter settings (`scripts.java`, #98).",
+      "properties": {
+        "block_unpacked_classpath": {
+          "default": false,
+          "description": "Block `-cp` / `-classpath` directory launches without an allowlisted `.jar`.",
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/JavaMode",
+          "default": "enforce",
+          "description": "Enforcement posture for `java`/`javaw`/`javaws` and `.jar`/`.jnlp`."
         }
       },
       "type": "object"
@@ -3018,6 +3547,28 @@
       ],
       "type": "object"
     },
+    "MsiSettings": {
+      "additionalProperties": false,
+      "description": "MSI / MSP / MSU installer adapter settings (`scripts.msi`, #98).",
+      "properties": {
+        "inspect_custom_actions": {
+          "default": true,
+          "description": "Inspect embedded custom actions and script streams inside MSI packages.",
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/ControlLevel",
+          "default": "enforce",
+          "description": "Control level for Windows Installer packages (`.msi`, `.msp`, `.mst`, `.msu`)."
+        },
+        "require_signed_installers": {
+          "default": false,
+          "description": "Require Authenticode signatures on `.msi`/`.msp` packages unless explicitly allowed by hash.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "NetworkRef": {
       "description": "A network location test (#38). Address tests match when any local\ninterface address does.",
       "oneOf": [
@@ -3431,6 +3982,63 @@
           "type": "string"
         }
       ]
+    },
+    "OsLoggingMode": {
+      "description": "OS script-logging posture (`scripts.os_logging.mode`, #97).",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Leave OS script logging untouched.",
+          "type": "string"
+        },
+        {
+          "const": "audit_only",
+          "description": "Audit current OS script-logging compliance without modifying registry keys.",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Actively configure and verify OS script-logging registry keys (ISM-1623, default).",
+          "type": "string"
+        }
+      ]
+    },
+    "OsLoggingSettings": {
+      "additionalProperties": false,
+      "description": "OS script logging & visibility settings (`scripts.os_logging`, #97, ISM-1623).",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/OsLoggingMode",
+          "default": "enforce",
+          "description": "Whether the agent manages OS script-logging settings (`off`, `audit_only`, `enforce`)."
+        },
+        "process_creation_cmdline_audit": {
+          "default": true,
+          "description": "Enable Process Creation Command-Line auditing (`4688` + `ProcessCreationIncludeCmdLine_Enabled`).",
+          "type": "boolean"
+        },
+        "ps_module_logging": {
+          "default": true,
+          "description": "Enable PowerShell Module Logging (`4103`).",
+          "type": "boolean"
+        },
+        "ps_script_block_logging": {
+          "$ref": "#/$defs/PsScriptBlockLoggingMode",
+          "default": "standard",
+          "description": "PowerShell Script Block Logging level (`4104`)."
+        },
+        "ps_transcription": {
+          "default": false,
+          "description": "Enable PowerShell Transcription to a protected local directory.",
+          "type": "boolean"
+        },
+        "wsh_logging": {
+          "default": true,
+          "description": "Enable WSH / AMSI script telemetry forwarding.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
     },
     "OuRef": {
       "additionalProperties": false,
@@ -4167,6 +4775,17 @@
           },
           "type": "object"
         },
+        "scripts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100)."
+        },
         "tamper": {
           "anyOf": [
             {
@@ -4226,6 +4845,87 @@
             }
           ],
           "description": "Optional non-persistent VDI settings (#68)."
+        }
+      },
+      "type": "object"
+    },
+    "PowerShellLanguageMode": {
+      "description": "PowerShell language mode policy (`powershell.language_mode`, #94).",
+      "oneOf": [
+        {
+          "const": "default",
+          "description": "Do not influence PowerShell language mode.",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "Explicitly ensure `FullLanguage` (warning-level; requires explicit risk acknowledgement).",
+          "type": "string"
+        },
+        {
+          "const": "constrained_for_untrusted",
+          "description": "Untrusted scripts and interactive sessions run in Constrained Language Mode (recommended).",
+          "type": "string"
+        },
+        {
+          "const": "constrained_always",
+          "description": "Every session enters CLM; only signed or allowlisted scripts receive `FullLanguage`.",
+          "type": "string"
+        }
+      ]
+    },
+    "PowerShellSettings": {
+      "additionalProperties": false,
+      "description": "Typed PowerShell lockdown and downgrade-protection settings (#94).",
+      "properties": {
+        "block_v2_downgrade": {
+          "default": true,
+          "description": "Block `powershell.exe -Version 2` downgrade attempts (ISM-1621).",
+          "type": "boolean"
+        },
+        "collect_clm_analytic_events": {
+          "default": false,
+          "description": "Enable `PowerShellCore/Analytic` event 16387 audit collection in audit mode (PS 7.4+).",
+          "type": "boolean"
+        },
+        "custom_host": {
+          "$ref": "#/$defs/CustomPsHostAction",
+          "default": "audit",
+          "description": "Policy for non-standard hosts loading `System.Management.Automation.dll`."
+        },
+        "file_only_entry": {
+          "default": false,
+          "description": "Restrict PowerShell entry to `-File` only (requires PS >= 7.6.6 natively; uses #99 argument rules on older versions).",
+          "type": "boolean"
+        },
+        "full_language_risk_acknowledged": {
+          "description": "Explicit acknowledgement required when `language_mode == full`.",
+          "type": "boolean"
+        },
+        "interactive": {
+          "$ref": "#/$defs/InteractivePowerShellPolicy",
+          "default": "constrained",
+          "description": "Interactive PowerShell session control."
+        },
+        "language_mode": {
+          "$ref": "#/$defs/PowerShellLanguageMode",
+          "default": "constrained_for_untrusted",
+          "description": "Desired language mode posture."
+        },
+        "legacy_env_lockdown_fallback": {
+          "default": false,
+          "description": "Legacy fallback setting `__PSLockdownPolicy=4` (weak/admin-reversible; off by default).",
+          "type": "boolean"
+        },
+        "on_untrusted_script": {
+          "$ref": "#/$defs/UntrustedScriptAction",
+          "default": "run_constrained",
+          "description": "Action on untrusted script files (`run_constrained` or `block`)."
+        },
+        "signal_lockdown_via_probe": {
+          "default": true,
+          "description": "Deny `__PSScriptPolicyTest_*` probe temp files when enforcing without native policy so PS enters CLM.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -4516,6 +5216,104 @@
           "maximum": 600,
           "minimum": 10,
           "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ProtectedDescendantConfig": {
+      "additionalProperties": false,
+      "description": "Protected-descendant mode configuration for content handlers (#100).",
+      "properties": {
+        "block_untrusted_dll_loads": {
+          "default": false,
+          "description": "Deny untrusted DLL loads into protected applications when the image-load hook is active.",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Whether protected-descendant enforcement is enabled.",
+          "type": "boolean"
+        },
+        "flexibility": {
+          "$ref": "#/$defs/DescendantFlexibility",
+          "default": "all_descendants",
+          "description": "Direct children vs all descendants."
+        },
+        "protected_apps": {
+          "description": "Protected content-handler image names (office suite, browsers, PDF readers).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "PsScriptBlockLoggingMode": {
+      "description": "PowerShell Script Block Logging granularity (`scripts.os_logging.ps_script_block_logging`, #97).",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Off.",
+          "type": "string"
+        },
+        {
+          "const": "standard",
+          "description": "Standard Script Block Logging (Event ID 4104).",
+          "type": "string"
+        },
+        {
+          "const": "invocation",
+          "description": "Script Block Logging plus invocation start/stop (Event IDs 4104, 4105, 4106).",
+          "type": "string"
+        }
+      ]
+    },
+    "PythonMode": {
+      "description": "Python interpreter adapter mode (`scripts.python.mode`, #98).",
+      "oneOf": [
+        {
+          "const": "audit",
+          "description": "Audit Python script invocations.",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Enforce allow/deny policy on `.py`/`.pyw`/`.pyc` targets (default).",
+          "type": "string"
+        },
+        {
+          "const": "file_only",
+          "description": "Block inline `-c`, stdin `-`, and interactive REPL for non-administrators.",
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "Disabled.",
+          "type": "string"
+        }
+      ]
+    },
+    "PythonSettings": {
+      "additionalProperties": false,
+      "description": "Python adapter settings (`scripts.python`, #98).",
+      "properties": {
+        "allowed_modules": {
+          "description": "Allowlisted `-m <module>` names (evaluated alongside interpreter trust).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "inspect_launcher_stubs": {
+          "default": true,
+          "description": "Inspect distlib/pip console-script launcher stubs and evaluate the embedded entry script.",
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/PythonMode",
+          "default": "enforce",
+          "description": "Enforcement posture for Python interpreters."
         }
       },
       "type": "object"
@@ -5251,6 +6049,339 @@
         }
       ]
     },
+    "ScriptMasterMode": {
+      "description": "Master script-control switch (`script_control.mode`, #92).",
+      "oneOf": [
+        {
+          "const": "disabled",
+          "description": "Script control is completely disabled for every type.",
+          "type": "string"
+        },
+        {
+          "const": "audit",
+          "description": "Evaluate script rules and log `would_block` without blocking (default for new policies).",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Enforce script rules according to each type's configured mode.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScriptPlatform": {
+      "description": "Target operating system platform for a script type.",
+      "oneOf": [
+        {
+          "const": "windows",
+          "description": "Windows.",
+          "type": "string"
+        },
+        {
+          "const": "linux",
+          "description": "Linux.",
+          "type": "string"
+        },
+        {
+          "const": "mac_os",
+          "description": "macOS.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScriptSettings": {
+      "additionalProperties": false,
+      "description": "Top-level typed script-control settings under `PolicySettings::scripts` (#92–#100).",
+      "properties": {
+        "amsi": {
+          "$ref": "#/$defs/AmsiSettings",
+          "default": {
+            "builtin_dynamic_code_pack": true,
+            "dotnet_reflection": {
+              "block_in_memory_assembly_load": false
+            },
+            "max_buffer_kib": 256,
+            "mode": "audit"
+          },
+          "description": "AMSI content inspection & `.NET` reflection settings (#96)."
+        },
+        "block_relocated_interpreters": {
+          "default": true,
+          "description": "Deny known script processors executed from non-canonical directories (#92).",
+          "type": "boolean"
+        },
+        "block_renamed_interpreters": {
+          "default": true,
+          "description": "Deny known script processors renamed to a different filename (#92).",
+          "type": "boolean"
+        },
+        "block_scripts_on_network_paths": {
+          "default": false,
+          "description": "Deny script files loaded from UNC / SMB / WebDAV network shares.",
+          "type": "boolean"
+        },
+        "cmd": {
+          "$ref": "#/$defs/CmdSettings",
+          "default": {
+            "block_interactive_for_non_admins": false,
+            "mode": "enforce"
+          },
+          "description": "`cmd.exe` batch-script settings (#98)."
+        },
+        "custom_types": {
+          "description": "Organisation-defined custom script types (up to 64, #92).",
+          "items": {
+            "$ref": "#/$defs/ScriptType"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "java": {
+          "$ref": "#/$defs/JavaSettings",
+          "default": {
+            "block_unpacked_classpath": false,
+            "mode": "enforce"
+          },
+          "description": "Java (`.jar`/`.jnlp`) settings (#98)."
+        },
+        "lolbin_packs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ControlLevel"
+          },
+          "description": "Per-sub-pack control levels for `palisade.builtin.lolbin` (#100).",
+          "type": "object"
+        },
+        "mode": {
+          "$ref": "#/$defs/ScriptMasterMode",
+          "default": "audit",
+          "description": "Master script enforcement mode (`off`, `audit`, `enforce`, #92)."
+        },
+        "msi": {
+          "$ref": "#/$defs/MsiSettings",
+          "default": {
+            "inspect_custom_actions": true,
+            "mode": "enforce",
+            "require_signed_installers": false
+          },
+          "description": "Windows Installer (`.msi`/`.msp`/`.mst`/`.msu`) settings (#98)."
+        },
+        "open_as_executable_processes": {
+          "description": "Additional processor image names subject to `read_as_execute` interception.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "os_logging": {
+          "$ref": "#/$defs/OsLoggingSettings",
+          "default": {
+            "mode": "enforce",
+            "process_creation_cmdline_audit": true,
+            "ps_module_logging": true,
+            "ps_script_block_logging": "standard",
+            "ps_transcription": false,
+            "wsh_logging": true
+          },
+          "description": "OS script-logging compliance & telemetry settings (#97, ISM-1623)."
+        },
+        "powershell": {
+          "$ref": "#/$defs/PowerShellSettings",
+          "default": {
+            "block_v2_downgrade": true,
+            "collect_clm_analytic_events": false,
+            "custom_host": "audit",
+            "file_only_entry": false,
+            "interactive": "constrained",
+            "language_mode": "constrained_for_untrusted",
+            "legacy_env_lockdown_fallback": false,
+            "on_untrusted_script": "run_constrained",
+            "signal_lockdown_via_probe": true
+          },
+          "description": "PowerShell language-mode and downgrade-protection settings (#94)."
+        },
+        "protected_descendants": {
+          "description": "Protected-descendant (\"never spawn\") enforcement configs (#100).",
+          "items": {
+            "$ref": "#/$defs/ProtectedDescendantConfig"
+          },
+          "type": "array"
+        },
+        "python": {
+          "$ref": "#/$defs/PythonSettings",
+          "default": {
+            "inspect_launcher_stubs": false,
+            "mode": "enforce"
+          },
+          "description": "Python (`.py`/`.pyw`/`.pyc`) settings (#98)."
+        },
+        "read_as_execute": {
+          "default": false,
+          "description": "Treat `FILE_READ_DATA` opens of controlled script extensions by registered processors\nas execution attempts (closes read-then-eval gaps, #92).",
+          "type": "boolean"
+        },
+        "strict_script_signers": {
+          "default": true,
+          "description": "Enforce ISM-1471 strict signer pinning on script rules (publisher + product/root).",
+          "type": "boolean"
+        },
+        "types": {
+          "additionalProperties": false,
+          "description": "Per-script-type mode overrides and extra extensions/processors (`scripts.types.<id>`).",
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{0,63}$": {
+              "$ref": "#/$defs/ScriptTypePolicy"
+            }
+          },
+          "type": "object"
+        },
+        "verify_script_signatures": {
+          "default": true,
+          "description": "Verify embedded script signatures (Authenticode SIP / JAR PKCS#7) before allowing (#95).",
+          "type": "boolean"
+        },
+        "wsh": {
+          "$ref": "#/$defs/WshSettings",
+          "default": {
+            "block_network_scripts": true,
+            "deny_mshta": true,
+            "require_signed_wsh": false
+          },
+          "description": "Windows Script Host & HTA settings (#98)."
+        }
+      },
+      "type": "object"
+    },
+    "ScriptType": {
+      "additionalProperties": false,
+      "description": "One script or content type definition in the registry (#92).",
+      "properties": {
+        "builtin": {
+          "description": "Whether shipped in the built-in registry (`false` for admin-defined custom types).",
+          "type": "boolean"
+        },
+        "default_mode": {
+          "$ref": "#/$defs/ScriptTypeMode",
+          "description": "Default per-type mode for new policies."
+        },
+        "definition_kind": {
+          "$ref": "#/$defs/DefinitionKind",
+          "description": "File-association vs explicit-processor binding."
+        },
+        "display_name": {
+          "description": "Human-readable display name.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "enlightened": {
+          "description": "Whether the primary host is enlightened for OS lockdown policy.",
+          "type": "boolean"
+        },
+        "extensions": {
+          "default": [],
+          "description": "Lowercase file extensions without leading dot (may be empty for pseudo-types such as `office_macro`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "$ref": "#/$defs/ScriptTypeId",
+          "description": "Stable slug identifier."
+        },
+        "ism_category": {
+          "$ref": "#/$defs/IsmCategory",
+          "description": "Essential Eight / ISM-1657 category."
+        },
+        "notes": {
+          "default": "",
+          "description": "Guidance and caveat notes.",
+          "type": "string"
+        },
+        "platforms": {
+          "description": "Platforms on which this type applies.",
+          "items": {
+            "$ref": "#/$defs/ScriptPlatform"
+          },
+          "type": "array"
+        },
+        "processors": {
+          "default": [],
+          "description": "Processor IDs that execute this type.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "display_name",
+        "definition_kind",
+        "enlightened",
+        "platforms",
+        "ism_category",
+        "default_mode",
+        "builtin"
+      ],
+      "type": "object"
+    },
+    "ScriptTypeId": {
+      "description": "Stable typed slug identifying a [`ScriptType`] (for example `powershell`,\n`vbscript`, `windows_installer`, `java_archive`, `python`, `office_macro`).",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "type": "string"
+    },
+    "ScriptTypeMode": {
+      "description": "Per-script-type mode override (`script_control.types[<id>].mode`, #92).",
+      "oneOf": [
+        {
+          "const": "inherit",
+          "description": "Follow the master switch.",
+          "type": "string"
+        },
+        {
+          "const": "disabled",
+          "description": "Disable control for this script type.",
+          "type": "string"
+        },
+        {
+          "const": "audit",
+          "description": "Audit this script type (never stricter than the master mode).",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Enforce this script type when the master switch is also `enforce`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScriptTypePolicy": {
+      "additionalProperties": false,
+      "description": "Per-script-type policy entry (`scripts.types.<id>`, #92).",
+      "properties": {
+        "extra_extensions": {
+          "description": "Additional file extensions mapped onto this script type (e.g. `[\".myscript\"]`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "extra_processors": {
+          "description": "Additional processor image names mapped onto this script type.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "$ref": "#/$defs/ScriptTypeMode",
+          "default": "inherit",
+          "description": "Mode override for this script type (`inherit`, `enforce`, `audit`, `off`)."
+        }
+      },
+      "type": "object"
+    },
     "SessionFilter": {
       "additionalProperties": false,
       "description": "Session criteria (#38).",
@@ -5887,6 +7018,21 @@
       },
       "type": "object"
     },
+    "UntrustedScriptAction": {
+      "description": "What happens when an untrusted PowerShell script is run (`powershell.on_untrusted_script`, #94).",
+      "oneOf": [
+        {
+          "const": "run_constrained",
+          "description": "Execute in Constrained Language Mode (default).",
+          "type": "string"
+        },
+        {
+          "const": "block",
+          "description": "Block execution outright (maps to `BlockScriptOnPolicyFailure` in OS-native policy).",
+          "type": "string"
+        }
+      ]
+    },
     "UpdateMode": {
       "description": "How the agent applies software updates (`update.mode`, #66).",
       "oneOf": [
@@ -6360,6 +7506,28 @@
         "days",
         "start"
       ],
+      "type": "object"
+    },
+    "WshSettings": {
+      "additionalProperties": false,
+      "description": "Windows Script Host & HTA adapter settings (`scripts.wsh`, #98).",
+      "properties": {
+        "block_network_scripts": {
+          "default": true,
+          "description": "Block WSH execution from UNC/WebDAV network paths.",
+          "type": "boolean"
+        },
+        "deny_mshta": {
+          "default": true,
+          "description": "Whether `mshta.exe` is denied for standard users (default `true`).",
+          "type": "boolean"
+        },
+        "require_signed_wsh": {
+          "default": false,
+          "description": "Whether WSH (`wscript.exe` / `cscript.exe`) runs in SAFER/enlightened mode.",
+          "type": "boolean"
+        }
+      },
       "type": "object"
     }
   },

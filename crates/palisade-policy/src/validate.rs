@@ -22,6 +22,7 @@ mod mode;
 mod perf;
 mod precedence;
 mod scope;
+mod scripts;
 mod unknown;
 
 pub use precedence::order_ranges;
@@ -245,6 +246,18 @@ error_codes! {
     ExclusionWeakensVisibility => "exclusion_weakens_visibility" [warn],
     /// `logon_grace.enabled` is `true`.
     LogonGraceEnabled => "logon_grace_enabled" [warn],
+    /// Script control settings are malformed or missing a required risk acknowledgement.
+    InvalidScriptSettings => "invalid_script_settings",
+    /// A custom script type overlaps an extension owned by a built-in script type.
+    CustomScriptTypeExtensionOverlap => "custom_script_type_extension_overlap" [warn],
+    /// A script allow rule pins a publisher/issuer/root without product, leaf thumbprint, or hash (ISM-1471).
+    ScriptSignerMissingProduct => "script_signer_missing_product" [warn],
+    /// An unenlightened script type is enforced without interpreter restriction or argument rules.
+    UnenlightenedHostImplicitBypass => "unenlightened_host_implicit_bypass" [warn],
+    /// A rule matches PowerShell parameters via raw `contains`/wildcard instead of `process.param`.
+    RawPowerShellParamMatch => "raw_powershell_param_match" [warn],
+    /// A permitting rule discriminates a script host solely via command line or module name.
+    CmdlineOnlyAllow => "cmdline_only_allow" [warn],
 }
 
 impl fmt::Display for ErrorCode {
@@ -467,6 +480,7 @@ impl Validator {
         self.unknown(doc);
         self.lifecycle(doc);
         self.perf_and_exclusions(doc);
+        self.scripts(doc);
         if policy.precedence_model == PrecedenceModel::AllowWins {
             self.push(
                 ErrorCode::AllowWinsNotRecommended,

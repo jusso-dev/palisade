@@ -437,7 +437,7 @@ macro_rules! define_fields {
 
         impl Field {
             /// Every field, in declaration order.
-            pub const ALL: [Self; 108] = [$(Self::$var,)*];
+            pub const ALL: [Self; 127] = [$(Self::$var,)*];
             /// The field family for [`super::PolicySettings::case_sensitivity_defaults`] (#328).
             #[must_use]
             pub const fn case_family(self) -> Option<super::CaseSensitivityFamily> {
@@ -1322,6 +1322,158 @@ define_fields!(
         Signer,
         "Context (#74, #75): the grandparent process image's trusted signer publisher."
     ),
+    (
+        HashScriptNormalisedSha256,
+        "hash.script_normalised_sha256",
+        Hash(64),
+        S,
+        _,
+        "SHA-256 of script text after stripping a UTF-8/UTF-16 BOM and normalising CRLF/CR to LF (#92, #95)."
+    ),
+    (
+        ScriptType,
+        "script.type",
+        Text,
+        W,
+        Meta,
+        "The script type slug from the Palisade script registry, such as `powershell`, `vbscript`, `python` or `java_archive` (#92)."
+    ),
+    (
+        ScriptProcessor,
+        "script.processor",
+        Text,
+        W,
+        Meta,
+        "The resolved script processor/interpreter identifier, such as `powershell`, `cscript`, `mshta`, `python` or `java` (#92)."
+    ),
+    (
+        PythonModule,
+        "python.module",
+        Text,
+        W,
+        Meta,
+        "The Python module name invoked via `python -m <module>` (#98). Combine with an interpreter path or signer."
+    ),
+    (
+        ProcessParam,
+        "process.param",
+        Text,
+        _,
+        Process,
+        "Context (#99): canonicalised named parameters parsed from the process command line (PowerShell abbreviations and Unicode dashes resolved, formatted as `Name` and `Name=Value`). Attacker-controlled."
+    ),
+    (
+        ProcessDecodedCmdline,
+        "process.decoded_cmdline",
+        Text,
+        _,
+        Process,
+        "Context (#99): Base64-decoded payload text extracted from `-EncodedCommand` or `-EncodedArguments` (UTF-16LE or UTF-8). Attacker-controlled."
+    ),
+    (
+        ProcessArgCount,
+        "process.arg_count",
+        Number,
+        _,
+        _,
+        "Context (#99): number of command-line arguments after the program name. Attacker-controlled."
+    ),
+    (
+        CreatorPath,
+        "creator.path",
+        Text,
+        _,
+        Process,
+        "Context (#100): spoof-aware creating process's normalised image path (recorded separately from declared parent when `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` is used)."
+    ),
+    (
+        CreatorFileName,
+        "creator.file_name",
+        Text,
+        _,
+        Process,
+        "Context (#100): spoof-aware creating process's image file name."
+    ),
+    (
+        CreatorHashSha256,
+        "creator.hash_sha256",
+        Text,
+        _,
+        Process,
+        "Context (#100): spoof-aware creating process image's SHA-256 hash."
+    ),
+    (
+        CreatorPublisher,
+        "creator.publisher",
+        Text,
+        _,
+        Signer,
+        "Context (#100): spoof-aware creating process image's trusted signer publisher."
+    ),
+    (
+        LogicalParentPath,
+        "logical_parent.path",
+        Text,
+        _,
+        Process,
+        "Context (#100): out-of-tree logical parent process's normalised image path (correlated across COM, WMI or Task Scheduler launches)."
+    ),
+    (
+        LogicalParentFileName,
+        "logical_parent.file_name",
+        Text,
+        _,
+        Process,
+        "Context (#100): out-of-tree logical parent process's image file name."
+    ),
+    (
+        LogicalParentHashSha256,
+        "logical_parent.hash_sha256",
+        Text,
+        _,
+        Process,
+        "Context (#100): out-of-tree logical parent process image's SHA-256 hash."
+    ),
+    (
+        LogicalParentPublisher,
+        "logical_parent.publisher",
+        Text,
+        _,
+        Signer,
+        "Context (#100): out-of-tree logical parent process image's trusted signer publisher."
+    ),
+    (
+        AnyAncestorPath,
+        "any_ancestor.path",
+        Text,
+        _,
+        Process,
+        "Context (#100): normalised image path of any ancestor process up to depth 16."
+    ),
+    (
+        AnyAncestorFileName,
+        "any_ancestor.file_name",
+        Text,
+        _,
+        Process,
+        "Context (#100): image file name of any ancestor process up to depth 16."
+    ),
+    (
+        AnyAncestorHashSha256,
+        "any_ancestor.hash_sha256",
+        Text,
+        _,
+        Process,
+        "Context (#100): SHA-256 hash of any ancestor process image up to depth 16."
+    ),
+    (
+        AnyAncestorPublisher,
+        "any_ancestor.publisher",
+        Text,
+        _,
+        Signer,
+        "Context (#100): trusted signer publisher of any ancestor process image up to depth 16."
+    ),
 );
 
 impl Field {
@@ -1346,6 +1498,42 @@ impl Field {
                 | Self::GrandparentFileName
                 | Self::GrandparentHashSha256
                 | Self::GrandparentPublisher
+        )
+    }
+
+    /// Whether the field tests the spoof-aware creating process context (#100).
+    #[must_use]
+    pub const fn is_creator_context(self) -> bool {
+        matches!(
+            self,
+            Self::CreatorPath
+                | Self::CreatorFileName
+                | Self::CreatorHashSha256
+                | Self::CreatorPublisher
+        )
+    }
+
+    /// Whether the field tests the out-of-tree logical parent process context (#100).
+    #[must_use]
+    pub const fn is_logical_parent_context(self) -> bool {
+        matches!(
+            self,
+            Self::LogicalParentPath
+                | Self::LogicalParentFileName
+                | Self::LogicalParentHashSha256
+                | Self::LogicalParentPublisher
+        )
+    }
+
+    /// Whether the field tests any ancestor process up to depth 16 (#100).
+    #[must_use]
+    pub const fn is_any_ancestor_context(self) -> bool {
+        matches!(
+            self,
+            Self::AnyAncestorPath
+                | Self::AnyAncestorFileName
+                | Self::AnyAncestorHashSha256
+                | Self::AnyAncestorPublisher
         )
     }
 

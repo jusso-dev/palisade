@@ -300,6 +300,147 @@ impl<'a> Archive<'a> {
         })
     }
 
+    /// Parses a standard ZIP archive (such as a JAR or appended Python launcher
+    /// archive), tolerating standard extra fields (timestamps, JAR `0xCAFE`
+    /// markers) and EOCD comments while enforcing entry count, path-traversal,
+    /// compression method, and bounds checks.
+    pub(crate) fn parse_standard(data: &'a [u8]) -> Result<Self> {
+        let len = data.len();
+        if len < 22 {
+            return Err(ZipError::EndRecord);
+        }
+        // Scan backwards up to 65,557 bytes (22 + max 65,535 comment) for EOCD.
+        let min_pos = len.saturating_sub(22 + 65_535);
+        let mut eocd = None;
+        for pos in (min_pos..=len - 22).rev() {
+            if u32_le(data, pos) == Some(EOCD_SIG) {
+                let comment_len = usize::from(u16_le(data, pos + 20).unwrap_or(u16::MAX));
+                if pos + 22 + comment_len == len {
+                    eocd = Some(pos);
+                    break;
+                }
+            }
+        }
+        let eocd = eocd.ok_or(ZipError::EndRecord)?;
+        let field16 = |o| u16_le(data, eocd + o).ok_or(ZipError::EndRecord);
+        let field32 = |o| u32_le(data, eocd + o).ok_or(ZipError::EndRecord);
+        let (disk, cd_disk) = (field16(4)?, field16(6)?);
+        let (n_disk, n_total) = (field16(8)?, field16(10)?);
+        let (cd_size32, cd_off32) = (field32(12)?, field32(16)?);
+        if disk != 0 || cd_disk != 0 || n_disk != n_total {
+            return Err(ZipError::MultiDisk);
+        }
+        let count = usize::from(n_total);
+        if count > MAX_ENTRIES {
+            return Err(ZipError::TooManyEntries);
+        }
+        let cd_off = u64::from(cd_off32);
+        let cd_size = u64::from(cd_size32);
+        let cd_end = cd_off
+            .checked_add(cd_size)
+            .ok_or(ZipError::CentralDirectory)?;
+        if cd_end > eocd as u64 {
+            return Err(ZipError::CentralDirectory);
+        }
+
+        let mut members: Vec<Member> = Vec::with_capacity(count.min(len / 46));
+        let mut at = to_usize(cd_off).ok_or(ZipError::CentralDirectory)?;
+        for _ in 0..count {
+            let m = Self::standard_central_entry(data, at)?;
+            at = m.central_raw.0 + m.central_raw.1;
+            members.push(m);
+        }
+        if at as u64 != cd_end {
+            return Err(ZipError::CentralDirectory);
+        }
+        for m in &mut members {
+            Self::standard_local_entry(data, m)?;
+        }
+        Ok(Self {
+            data,
+            members,
+            central_offset: cd_off,
+            central_end: cd_end,
+            zip64: false,
+        })
+    }
+
+    fn standard_central_entry(data: &[u8], at: usize) -> Result<Member> {
+        let bad = || ZipError::CentralDirectory;
+        if u32_le(data, at) != Some(CENTRAL_SIG) {
+            return Err(bad());
+        }
+        let flags = u16_le(data, at + 8).ok_or_else(bad)?;
+        let method = u16_le(data, at + 10).ok_or_else(bad)?;
+        let crc = u32_le(data, at + 16).ok_or_else(bad)?;
+        let csize32 = u32_le(data, at + 20).ok_or_else(bad)?;
+        let usize32 = u32_le(data, at + 24).ok_or_else(bad)?;
+        let name_len = usize::from(u16_le(data, at + 28).ok_or_else(bad)?);
+        let extra_len = usize::from(u16_le(data, at + 30).ok_or_else(bad)?);
+        let comment_len = usize::from(u16_le(data, at + 32).ok_or_else(bad)?);
+        let disk = u16_le(data, at + 34).ok_or_else(bad)?;
+        let off32 = u32_le(data, at + 42).ok_or_else(bad)?;
+        let name_bytes = data.get(at + 46..at + 46 + name_len).ok_or_else(bad)?;
+        let total = 46 + name_len + extra_len + comment_len;
+        if data.get(at..at + total).is_none() {
+            return Err(bad());
+        }
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| ZipError::BadName(String::from_utf8_lossy(name_bytes).into_owned()))?
+            .to_owned();
+        check_name(&name)?;
+        if disk != 0 {
+            return Err(ZipError::MultiDisk);
+        }
+        if flags & (FLAG_ENCRYPTED | FLAG_PATCH | FLAG_STRONG | FLAG_MASKED) != 0
+            || !matches!(method, 0 | 8)
+        {
+            return Err(ZipError::Unsupported(name));
+        }
+        let size = u64::from(usize32);
+        let compressed_size = u64::from(csize32);
+        let local_offset = u64::from(off32);
+        if method == 0 && size != compressed_size {
+            return Err(ZipError::Corrupt(name));
+        }
+        Ok(Member {
+            part: name.clone(),
+            name,
+            has_zip64_extra: false,
+            method,
+            crc32: crc,
+            compressed_size,
+            size,
+            local_offset,
+            data_offset: 0,
+            end_offset: 0,
+            central_raw: (at, total),
+        })
+    }
+
+    fn standard_local_entry(data: &[u8], m: &mut Member) -> Result<()> {
+        let bad = || ZipError::LocalHeader(m.name.clone());
+        let at = to_usize(m.local_offset).ok_or_else(bad)?;
+        if u32_le(data, at) != Some(LOCAL_SIG) {
+            return Err(bad());
+        }
+        let method = u16_le(data, at + 8).ok_or_else(bad)?;
+        let name_len = usize::from(u16_le(data, at + 26).ok_or_else(bad)?);
+        let extra_len = usize::from(u16_le(data, at + 28).ok_or_else(bad)?);
+        let name = data.get(at + 30..at + 30 + name_len).ok_or_else(bad)?;
+        if name != m.name.as_bytes() || method != m.method {
+            return Err(bad());
+        }
+        let data_offset = (at + 30 + name_len + extra_len) as u64;
+        let data_end = data_offset
+            .checked_add(m.compressed_size)
+            .filter(|&e| e <= data.len() as u64)
+            .ok_or_else(bad)?;
+        m.data_offset = data_offset;
+        m.end_offset = data_end;
+        Ok(())
+    }
+
     fn central_entry(data: &[u8], at: usize) -> Result<Member> {
         let bad = || ZipError::CentralDirectory;
         if u32_le(data, at) != Some(CENTRAL_SIG) {

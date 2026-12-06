@@ -183,6 +183,7 @@ fn criterion_spec(c: &Criterion) -> Option<Spec> {
         | Field::HashPageSha256
         | Field::HashPageSha1
         | Field::HashMsiFuzzySha256
+        | Field::HashScriptNormalisedSha256
         | Field::HashSha1
         | Field::HashMd5 => Tier::Hash,
         _ if is_signer_identity(c) => Tier::Signer,

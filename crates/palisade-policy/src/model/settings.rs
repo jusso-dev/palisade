@@ -1025,6 +1025,9 @@ default_struct!(
         /// Optional agent self-update settings delivered in policy (#66).
         #[serde(skip_serializing_if = "Option::is_none")]
         update: Option<UpdateSettings> = None,
+        /// Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scripts: Option<crate::scripts::ScriptSettings> = None,
         /// Control level for scripts of a kind not listed in `script_control_by_kind`.
         script_control: ControlLevel = ControlLevel::Enforce,
         /// Control level per script kind, overriding `script_control`.

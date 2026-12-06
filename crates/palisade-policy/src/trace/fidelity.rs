@@ -370,7 +370,13 @@ fn check_field(
         Field::UserGroups if c.user_groups.is_none() => Some("missing_group_sids"),
         Field::UserPrimaryGroup if c.user_primary_group.is_none() => Some("missing_group_sids"),
         Field::DeviceGroups if c.device_groups.is_none() => Some("missing_group_sids"),
-        Field::ProcessCommandLine | Field::ProcessArgv if c.process_command_line.is_none() => {
+        Field::ProcessCommandLine
+        | Field::ProcessArgv
+        | Field::ProcessParam
+        | Field::ProcessDecodedCmdline
+        | Field::ProcessArgCount
+            if c.process_command_line.is_none() =>
+        {
             Some("missing_process_context")
         }
         Field::UserIntegrityLevel if c.user_integrity_level.is_none() => {

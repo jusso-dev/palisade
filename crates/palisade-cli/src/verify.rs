@@ -21,10 +21,20 @@ const REPO: &str = "jusso-dev/palisade";
 // The release action's maximum SBOM size.
 const MAX_SBOM: u64 = 16 * 1024 * 1024;
 
+#[derive(Debug, clap::Subcommand)]
+pub enum VerifySubcommand {
+    /// Verify a script's embedded signature, JAR signature, or Python launcher stub offline (#95).
+    Script(crate::scripts::VerifyScriptArgs),
+}
+
 #[derive(Debug, clap::Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub struct Args {
+    #[command(subcommand)]
+    subcommand: Option<VerifySubcommand>,
     /// `Palisade-<version>-<arch>.msi`, beside its release update manifest and .cdx.json.
-    artifact: PathBuf,
+    #[arg(required = true)]
+    artifact: Option<PathBuf>,
     /// Independently trusted update-signing public key (PEM or DER). Repeat for a threshold.
     #[arg(long = "key", required_unless_present = "tuf_repo")]
     keys: Vec<PathBuf>,
@@ -41,17 +51,20 @@ pub struct Args {
     #[arg(long = "publisher-spki")]
     publisher_spki: Vec<String>,
     /// Local JSONL from gh attestation download for this MSI (both predicate types).
-    #[arg(long)]
-    bundle: PathBuf,
+    #[arg(long, required = true)]
+    bundle: Option<PathBuf>,
     /// Independently trusted local Sigstore roots from gh attestation trusted-root.
-    #[arg(long)]
-    trusted_root: PathBuf,
+    #[arg(long, required = true)]
+    trusted_root: Option<PathBuf>,
     /// Print the result as JSON, including verification failures.
     #[arg(long)]
     json: bool,
 }
 
 pub fn run(args: Args) -> ExitCode {
+    if let Some(VerifySubcommand::Script(script_args)) = args.subcommand {
+        return crate::scripts::run_verify_script(script_args);
+    }
     let (code, report) = match verify(&args) {
         Ok(report) => (ExitCode::SUCCESS, report),
         Err(error) => (
@@ -80,8 +93,11 @@ struct VerifiedMetadata {
 }
 
 fn verify(args: &Args) -> Result<Value, String> {
-    let package = args
+    let artifact = args
         .artifact
+        .as_deref()
+        .ok_or("missing required release MSI artifact path")?;
+    let package = artifact
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
@@ -89,10 +105,7 @@ fn verify(args: &Args) -> Result<Value, String> {
         .strip_prefix("Palisade-")
         .and_then(|s| s.strip_suffix(".msi"))
         .ok_or("expected the release filename Palisade-<version>-<arch>.msi")?;
-    let sidecar = |ext| {
-        args.artifact
-            .with_file_name(format!("palisade-{suffix}{ext}"))
-    };
+    let sidecar = |ext| artifact.with_file_name(format!("palisade-{suffix}{ext}"));
 
     let cli_pins = update::tuf::parse_spki_pins(&args.publisher_spki)?;
     let at = update::now()?;
@@ -108,8 +121,8 @@ fn verify(args: &Args) -> Result<Value, String> {
             if package != update::package_name(target.version, target.platform.to_arch()) {
                 return Err("MSI filename does not match TUF target version and platform".into());
             }
-            let bytes = read_bounded(&args.artifact, target.length)
-                .map_err(|e| format!("{}: {e}", args.artifact.display()))?;
+            let bytes = read_bounded(artifact, target.length)
+                .map_err(|e| format!("{}: {e}", artifact.display()))?;
             target
                 .check_package(&PackageDigests::of(&bytes))
                 .map_err(|e| e.to_string())?;
@@ -155,8 +168,8 @@ fn verify(args: &Args) -> Result<Value, String> {
                     "MSI filename does not match the signed version and architecture".into(),
                 );
             }
-            let bytes = read_bounded(&args.artifact, manifest.size)
-                .map_err(|e| format!("{}: {e}", args.artifact.display()))?;
+            let bytes = read_bounded(artifact, manifest.size)
+                .map_err(|e| format!("{}: {e}", artifact.display()))?;
             manifest
                 .check_package(&PackageDigests::of(&bytes))
                 .map_err(|e| e.to_string())?;
@@ -273,9 +286,21 @@ fn verified_statements(args: &Args, tag: &str, predicate: &str) -> Result<Vec<Va
         }
         std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))
     };
-    let artifact = local(&args.artifact)?;
-    let bundle = local(&args.bundle)?;
-    let trusted_root = local(&args.trusted_root)?;
+    let artifact = local(
+        args.artifact
+            .as_deref()
+            .ok_or("missing required release MSI artifact path")?,
+    )?;
+    let bundle = local(
+        args.bundle
+            .as_deref()
+            .ok_or("missing required `--bundle` path")?,
+    )?;
+    let trusted_root = local(
+        args.trusted_root
+            .as_deref()
+            .ok_or("missing required `--trusted-root` path")?,
+    )?;
     let output = Command::new("gh")
         .args([
             "attestation",

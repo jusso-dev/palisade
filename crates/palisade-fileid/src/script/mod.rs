@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod jar;
+pub mod python_stub;
 mod text;
 
 use std::io::Read;

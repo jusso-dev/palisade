@@ -17,15 +17,20 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 ## Object types
 
 - [`Action`](action.md): The action of a rule (#34).
+- [`AmsiSettings`](amsi-settings.md): AMSI provider & dynamic-code inspection settings (`scripts.amsi`, #96).
 - [`BreakGlassSettings`](break-glass-settings.md): Break-glass unlock settings delivered in a signed policy bundle (#222).
 - [`ClientFilter`](client-filter.md): The client connected to a remote desktop session, for per-client scoping on multi-session hosts. Each list that is set must match.
 - [`CloudObject`](cloud-object.md): An object in a cloud directory: a group of users or of devices.
+- [`CmdSettings`](cmd-settings.md): `cmd.exe` adapter settings (`scripts.cmd`, #98).
 - [`CommsEndpoint`](comms-endpoint.md): A direct HTTPS endpoint, or an HTTP CONNECT relay to the enrolled server.
 - [`CommsSettings`](comms-settings.md): Signed per-group communications settings (#62). Absent settings keep using the check-in interval advertised by the server.
+- [`ContentRule`](content-rule.md): Declarative AMSI content rule (#96).
+- [`ContentRuleMatch`](content-rule-match.md): Matching mode for a `ContentRule` (#96).
 - [`Criterion`](criterion.md): A test of one fact about the object or its context: `field operator values`.
 - [`DateRange`](date-range.md): An inclusive range of dates. `to` unset means the single day `from`.
 - [`DeviceRef`](device-ref.md): A device or group of devices (#38).
 - [`DirectoryGroup`](directory-group.md): A directory group.
+- [`DotNetReflectionSettings`](dot-net-reflection-settings.md): `.NET` in-memory reflection loading controls (`scripts.amsi.dotnet_reflection`, #96).
 - [`Effects`](effects.md): The effect flags of one rule. Unset fields take the action's default.
 - [`EventFieldPredicate`](event-field-predicate.md): Single event-field predicate inside an `EventFilterExpr` (#63, #197).
 - [`EventFilterExpr`](event-filter-expr.md): Boolean AND/OR/NOT expression matching event fields for exclusion of summarisable events (#63, #197).
@@ -34,6 +39,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`FileUploadSettings`](file-upload-settings.md): Restrictions on binary retrieval. Only executable content is eligible.
 - [`GovernanceSettings`](governance-settings.md): The tenant's governance settings (#40). Every field is optional.
 - [`InventorySettings`](inventory-settings.md): Policy-delivered inventory scanning settings (#60, #68).
+- [`JavaSettings`](java-settings.md): Java adapter settings (`scripts.java`, #98).
 - [`LearningScope`](learning-scope.md): What a learning window learns from. Every filter is optional, and the filters that are set must all hold. Any one trigger is enough: with any trigger set, learning starts only once one fires, and lasts `post_trigger_secs`.
 - [`LearningTrigger`](learning-trigger.md): What starts learning in a window that has triggers.
 - [`LibraryRef`](library-ref.md): A reference to a library from a match tree or a hierarchy assignment.
@@ -43,8 +49,10 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`Metadata`](metadata.md): Governance metadata (#40), on a policy, a rule set or a rule. Every field is optional. Metadata is not decision-relevant: it never changes what a rule decides (`PolicyDocument::decision_relevant`).
 - [`ModeOptions`](mode-options.md): Mode settings besides the base `mode`. Each is optional in a document.
 - [`ModeTimeBox`](mode-time-box.md): A time-boxed base mode carried in the policy (#69, `mode_until`).
+- [`MsiSettings`](msi-settings.md): MSI / MSP / MSU installer adapter settings (`scripts.msi`, #98).
 - [`NetworkRef`](network-ref.md): A network location test (#38). Address tests match when any local interface address does.
 - [`OnExpire`](on-expire.md): What happens when a rule expires.
+- [`OsLoggingSettings`](os-logging-settings.md): OS script logging & visibility settings (`scripts.os_logging`, #97, ISM-1623).
 - [`OuRef`](ou-ref.md): A directory organisational unit.
 - [`PerfBudgets`](perf-budgets.md): Optional overrides for the agent's resource budgets (#65, #446). Unset fields keep the device class's built-in defaults.
 - [`PerfExclusion`](perf-exclusion.md): One scoped, accountable performance exclusion (`exclusions.*`) (#65, #446).
@@ -53,10 +61,13 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`Policy`](policy.md): The decision part of a policy: which rule sets apply, and how.
 - [`PolicyApplyWindow`](policy-apply-window.md): When non-emergency policy updates downloaded by the agent are activated (#62).
 - [`PolicySettings`](policy-settings.md): Settings that apply to the whole policy. Every field is optional in a document and has the default shown in the schema.
+- [`PowerShellSettings`](power-shell-settings.md): Typed PowerShell lockdown and downgrade-protection settings (#94).
 - [`PrecedenceOptions`](precedence-options.md): Settings of the precedence models. Each is optional in a document.
 - [`PrincipalRef`](principal-ref.md): A user or group (#38). Each is an object with one key, the kind.
 - [`ProcessScope`](process-scope.md): A process whose tree is learned from.
 - [`PromptSettings`](prompt-settings.md): How the `prompt` level asks the user.
+- [`ProtectedDescendantConfig`](protected-descendant-config.md): Protected-descendant mode configuration for content handlers (#100).
+- [`PythonSettings`](python-settings.md): Python adapter settings (`scripts.python`, #98).
 - [`RefList`](ref-list.md): An `include` and an `exclude` list. An empty `include` means every entry; a match in `exclude` always wins.
 - [`RefList2`](ref-list2.md): An `include` and an `exclude` list. An empty `include` means every entry; a match in `exclude` always wins.
 - [`RefList3`](ref-list3.md): An `include` and an `exclude` list. An empty `include` means every entry; a match in `exclude` always wins.
@@ -66,6 +77,9 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`Schedule`](schedule.md): When a scope is active (#38).
 - [`Scope`](scope.md): Who, where and when a rule applies (#38).
 - [`ScopeLimit`](scope-limit.md): One contributing policy's limit on where its unknown settings apply, in an effective policy (`UnknownPolicy::scope_limits`). It holds when every scope of `all_of` matches and, if `any_of` is not empty, one of its scopes matches.
+- [`ScriptSettings`](script-settings.md): Top-level typed script-control settings under `PolicySettings::scripts` (#92–#100).
+- [`ScriptType`](script-type.md): One script or content type definition in the registry (#92).
+- [`ScriptTypePolicy`](script-type-policy.md): Per-script-type policy entry (`scripts.types.<id>`, #92).
 - [`SessionFilter`](session-filter.md): Session criteria (#38).
 - [`SignerOptions`](signer-options.md): The options of a signer criterion (#31).
 - [`TamperSettings`](tamper-settings.md): Policy-delivered tamper protection settings (#220).
@@ -77,6 +91,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`UpdateWindow`](update-window.md): A local-time maintenance window for updates (`update.window`, #66).
 - [`VdiSettings`](vdi-settings.md): Virtual desktop infrastructure (VDI) and non-persistent image settings (#68).
 - [`Window`](window.md): One weekly window.
+- [`WshSettings`](wsh-settings.md): Windows Script Host & HTA adapter settings (`scripts.wsh`, #98).
 
 Enumerations and string formats: [Value types](types.md).
 
