@@ -1147,9 +1147,15 @@ Compile, validate, merge, and inspect OS-native code integrity and legacy rule-c
 Usage: pal native <COMMAND>
 
 Commands:
-  ci        OS code integrity policy translation, XML, merge, and binary `.cip` tools
-  rulecoll  Legacy rule-collection XML emission and validation tools
-  help      Print this message or the help of the given subcommand(s)
+  ci         OS code integrity policy translation, XML, merge, and binary `.cip` tools
+  rulecoll   Legacy rule-collection XML emission and validation tools
+  plan       Decompose a Palisade policy into a multi-policy base + supplemental deployment plan (#83)
+  lint       Run the pre-deployment native policy linter (`NAT001`–`NAT2xx`, #91)
+  simulate   Simulate OS code integrity policy evaluation against a JSON file inventory (#91)
+  sign       Sign a code integrity policy into a PKCS#7 SignedData `.cip` or verify a signed envelope (#85)
+  blocklist  Ingest, inspect, diff, or merge upstream recommended blocklist XML files (#87)
+  export     Export a multi-policy plan to MDM SyncML, Group Policy, or offline directory bundles (#89)
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help

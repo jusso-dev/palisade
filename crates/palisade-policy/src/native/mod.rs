@@ -1,5 +1,7 @@
-//! OS-native enforcement compilers, legacy rule-collection emitter, and event
-//! attribution (#80, #81, #82, #84, #86, #90).
+//! OS-native enforcement compilers, multi-policy planner, PKCS#7 signing,
+//! blocklist ingestion, managed installer, pre-deployment linter, simulator,
+//! legacy rule-collection emitter, and event attribution
+//! (#80, #81, #82, #83, #84, #85, #86, #87, #88, #90, #91).
 //!
 //! All modules in this tree are pure, deterministic, portable Rust with
 //! `#![forbid(unsafe_code)]` and zero OS/network dependencies.
@@ -8,8 +10,10 @@
 
 pub mod attribute;
 pub mod ci;
+pub mod lint;
 pub mod os_ids;
 pub mod rulecoll;
+pub mod simulate;
 
 /// Encodes `bytes` as uppercase ASCII hexadecimal.
 #[must_use]

@@ -18,6 +18,7 @@ pub mod ingest;
 pub mod learning;
 pub mod lookback;
 pub mod mgmt;
+pub mod native_export;
 pub mod net;
 pub mod problem;
 pub mod recommend;

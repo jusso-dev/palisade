@@ -7,11 +7,27 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use clap::{Args, Subcommand, ValueEnum};
 use palisade_policy::dsl::{self, Limits};
 use palisade_policy::model::Mode;
 use palisade_policy::native::ci::bin::{
     FormatVersion, MAX_CIP_BYTES, compile_cip, compile_cip_with_version, inspect_cip,
+};
+use palisade_policy::native::ci::blocklist::{
+    BlocklistKind, build_standalone_deny_base, diff_blocklists, ingest_blocklist_xml,
+    merge_into_allowlist_base,
+};
+use palisade_policy::native::ci::ir::deterministic_guid;
+use palisade_policy::native::ci::multi::{
+    ActivePolicyBudget, LEGACY_POLICY_FILENAME, MultiPolicyPlan, MultiPolicyPlanner, PlanStrategy,
+    PlannerConfig, PolicyUnit, PolicyUnitKind, PolicyUnitRole, strip_allow_all_rules,
+};
+use palisade_policy::native::ci::signing::{
+    DualApprovalRecord, LabSoftwareSigner, PolicySigner as _, SignRequest, SignerRole,
+    SigningDigestAlgorithm, SigningKeyAlgorithm, SigningPolicyConfig, prepare_policy_for_signing,
+    sign_policy_ir, verify_pkcs7_structure,
 };
 use palisade_policy::native::ci::translate::{
     EmptyFileIdentityStore, OnUntranslatable, TargetProfile, TranslateOptions, TranslationProfile,
@@ -21,11 +37,14 @@ use palisade_policy::native::ci::xml::{
     LineEnding, MAX_XML_BYTES, ValidationSeverity, XmlEmitOptions, XmlEncoding, emit_xml,
     merge_policies, parse_xml, validate_xml_ir,
 };
+use palisade_policy::native::lint::{LintContext, LintSeverity, MDM_MAX_PAYLOAD_BYTES, lint_plan};
+use palisade_policy::native::os_ids::MDM_APPCONTROL_POLICIES_URI;
 use palisade_policy::native::rulecoll::{
     BaselineOptions, CollectionType, EnforcementMode, RuleCollSeverity, RuleCollTranslateOptions,
     emit_fragment, emit_xml as emit_rulecoll_xml, hardened_os_baseline, lint_rulecoll,
     parse_xml as parse_rulecoll_xml, translate_to_rulecoll,
 };
+use palisade_policy::native::simulate::{SimulatedFile, simulate_plan};
 
 use crate::output::{self, Format, escape};
 
@@ -42,6 +61,21 @@ pub enum Command {
         #[command(subcommand)]
         command: RulecollCommand,
     },
+    /// Decompose a Palisade policy into a multi-policy base + supplemental deployment plan (#83).
+    Plan(PlanArgs),
+    /// Run the pre-deployment native policy linter (`NAT001`–`NAT2xx`, #91).
+    Lint(LintArgs),
+    /// Simulate OS code integrity policy evaluation against a JSON file inventory (#91).
+    Simulate(SimulateArgs),
+    /// Sign a code integrity policy into a PKCS#7 SignedData `.cip` or verify a signed envelope (#85).
+    Sign(SignArgs),
+    /// Ingest, inspect, diff, or merge upstream recommended blocklist XML files (#87).
+    Blocklist {
+        #[command(subcommand)]
+        command: BlocklistCommand,
+    },
+    /// Export a multi-policy plan to MDM SyncML, Group Policy, or offline directory bundles (#89).
+    Export(ExportArgs),
 }
 
 /// Subcommands under `pal native ci`.
@@ -276,11 +310,275 @@ pub struct RulecollEmitArgs {
     pub out: Option<PathBuf>,
 }
 
+/// Multi-policy composition strategy for `pal native plan`.
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum CliPlanStrategy {
+    /// Fold all rules into a single base policy.
+    SingleBase,
+    /// One allowlist base plus supplementals per scope/group tag (default).
+    #[default]
+    BasePlusSupplementals,
+    /// Multiple intersecting bases.
+    LayeredBases,
+}
+
+impl From<CliPlanStrategy> for PlanStrategy {
+    fn from(value: CliPlanStrategy) -> Self {
+        match value {
+            CliPlanStrategy::SingleBase => Self::SingleBase,
+            CliPlanStrategy::BasePlusSupplementals => Self::BasePlusSupplementals,
+            CliPlanStrategy::LayeredBases => Self::LayeredBases,
+        }
+    }
+}
+
+/// Digest algorithm selector for `pal native sign`.
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum CliSigningDigest {
+    /// SHA-256 (default).
+    #[default]
+    Sha256,
+    /// SHA-384.
+    Sha384,
+    /// SHA-512.
+    Sha512,
+}
+
+impl From<CliSigningDigest> for SigningDigestAlgorithm {
+    fn from(value: CliSigningDigest) -> Self {
+        match value {
+            CliSigningDigest::Sha256 => Self::Sha256,
+            CliSigningDigest::Sha384 => Self::Sha384,
+            CliSigningDigest::Sha512 => Self::Sha512,
+        }
+    }
+}
+
+/// Blocklist kind selector for `pal native blocklist`.
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum CliBlocklistKind {
+    /// Recommended user-mode application block rules.
+    #[default]
+    UserMode,
+    /// Vulnerable signed kernel driver blocklist.
+    Driver,
+    /// Curated Palisade hardening blocklist.
+    Curated,
+}
+
+impl From<CliBlocklistKind> for BlocklistKind {
+    fn from(value: CliBlocklistKind) -> Self {
+        match value {
+            CliBlocklistKind::UserMode => Self::UserModeRecommended,
+            CliBlocklistKind::Driver => Self::VulnerableDriver,
+            CliBlocklistKind::Curated => Self::CuratedPalisade,
+        }
+    }
+}
+
+/// Export format selector for `pal native export`.
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum CliExportFormat {
+    /// MDM ApplicationControl CSP SyncML XML.
+    Mdm,
+    /// Group Policy single-format (`SiPolicy.p7b`) layout.
+    Gpo,
+    /// Offline air-gapped directory bundle (`.cip`, `.xml`, `manifest.json`).
+    #[default]
+    Offline,
+}
+
+/// Arguments for `pal native plan`.
+#[derive(Debug, Args)]
+pub struct PlanArgs {
+    /// Palisade YAML or JSON policy source file.
+    pub policy: PathBuf,
+    /// Multi-policy decomposition strategy.
+    #[arg(long, default_value = "base-plus-supplementals")]
+    pub strategy: CliPlanStrategy,
+    /// Target OS capability profile (`win11-24h2`, `win10-22h2`, `server-2022`, `server-2025`, `server-2019`).
+    #[arg(long, default_value = "win11-24h2")]
+    pub target: String,
+    /// Enforcement mode (`audit` or `enforce`).
+    #[arg(long)]
+    pub mode: Option<CliMode>,
+    /// Plan units for cryptographic signing (removes Option 6).
+    #[arg(long)]
+    pub signed: bool,
+    /// Count of OS inbox policies on the target endpoint for 32-slot budgeting.
+    #[arg(long, default_value_t = 1)]
+    pub inbox_count: usize,
+    /// Count of foreign non-Palisade policies on the target endpoint.
+    #[arg(long, default_value_t = 0)]
+    pub foreign_count: usize,
+    /// Optional directory to write compiled `.xml`, `.cip`, and `plan.json` files.
+    #[arg(long, value_name = "DIR")]
+    pub out_dir: Option<PathBuf>,
+    /// Emit machine-readable JSON plan summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `pal native lint`.
+#[derive(Debug, Args)]
+pub struct LintArgs {
+    /// Palisade YAML/JSON policy file or compiled code integrity `.xml` file.
+    pub file: PathBuf,
+    /// Target OS capability profile (`win11-24h2`, `win10-22h2`, `server-2022`, `server-2025`, `server-2019`).
+    #[arg(long, default_value = "win11-24h2")]
+    pub target: String,
+    /// Enforcement mode override when linting a Palisade policy file.
+    #[arg(long)]
+    pub mode: Option<CliMode>,
+    /// Enforce MDM 350,000-byte payload limit (`NAT012`).
+    #[arg(long)]
+    pub mdm: bool,
+    /// Count of OS inbox policies on target endpoint (`NAT002`).
+    #[arg(long, default_value_t = 1)]
+    pub inbox_count: usize,
+    /// Count of foreign non-Palisade policies on target endpoint (`NAT002`).
+    #[arg(long, default_value_t = 0)]
+    pub foreign_count: usize,
+    /// Include first-ring rollout safety advice (`NAT203`).
+    #[arg(long)]
+    pub first_ring: bool,
+    /// Emit machine-readable JSON lint report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `pal native simulate`.
+#[derive(Debug, Args)]
+pub struct SimulateArgs {
+    /// Palisade YAML/JSON policy file or compiled code integrity `.xml` file.
+    pub policy: PathBuf,
+    /// JSON file containing an array of file metadata records to evaluate.
+    #[arg(long, value_name = "PATH")]
+    pub inventory: PathBuf,
+    /// Target OS capability profile.
+    #[arg(long, default_value = "win11-24h2")]
+    pub target: String,
+    /// Enforcement mode override when simulating a Palisade policy file.
+    #[arg(long)]
+    pub mode: Option<CliMode>,
+    /// Emit machine-readable JSON simulation results.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `pal native sign`.
+#[derive(Debug, Args)]
+pub struct SignArgs {
+    /// Input code integrity `.xml` file (to sign) or `.cip`/`.p7b` file (with `--verify`).
+    pub file: PathBuf,
+    /// Verify the PKCS#7 SignedData structure of an existing signed `.cip`/`.p7b` file.
+    #[arg(long)]
+    pub verify: bool,
+    /// Output path for the signed PKCS#7 `.cip` artifact (required when signing).
+    #[arg(short = 'o', long = "out", value_name = "PATH")]
+    pub out: Option<PathBuf>,
+    /// Lab software signer key identifier (dev/lab testing only; never for production Secure Boot).
+    #[arg(long, default_value = "lab-update-key")]
+    pub lab_key_id: String,
+    /// Comma-separated dual-control approver identities (minimum two distinct names).
+    #[arg(long, default_value = "approver-1,approver-2")]
+    pub approvers: String,
+    /// Digest algorithm for PKCS#7 SignedData.
+    #[arg(long, default_value = "sha256")]
+    pub digest: CliSigningDigest,
+    /// Target OS profile for digest validation.
+    #[arg(long, default_value = "win11-24h2")]
+    pub target: String,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Subcommands under `pal native blocklist`.
+#[derive(Debug, Subcommand)]
+pub enum BlocklistCommand {
+    /// Parse and inspect an upstream recommended blocklist XML document.
+    Inspect {
+        /// Upstream blocklist XML file.
+        file: PathBuf,
+        /// Blocklist kind (`user-mode`, `driver`, `curated`).
+        #[arg(long, default_value = "user-mode")]
+        kind: CliBlocklistKind,
+        /// Optional upstream version string override.
+        #[arg(long, default_value = "")]
+        version: String,
+        /// Optional upstream release date label.
+        #[arg(long, default_value = "unknown")]
+        date: String,
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diff two versions of an upstream blocklist XML document.
+    Diff {
+        /// Older blocklist XML file.
+        old: PathBuf,
+        /// Newer blocklist XML file.
+        new: PathBuf,
+        /// Blocklist kind (`user-mode`, `driver`, `curated`).
+        #[arg(long, default_value = "user-mode")]
+        kind: CliBlocklistKind,
+        /// Emit machine-readable JSON diff.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Merge an upstream blocklist XML into an allowlist base (stripping allow-all) or emit a standalone deny base.
+    Merge {
+        /// Upstream blocklist XML file.
+        blocklist: PathBuf,
+        /// Optional allowlist base XML file to merge into (omit with `--standalone`).
+        #[arg(long, value_name = "PATH")]
+        base: Option<PathBuf>,
+        /// Emit as a standalone deny base preserving allow-all rules.
+        #[arg(long)]
+        standalone: bool,
+        /// Enforcement mode for standalone deny base (`audit` or `enforce`).
+        #[arg(long, default_value = "enforce")]
+        mode: CliMode,
+        /// Write resulting XML to this path (writes to stdout if omitted).
+        #[arg(short = 'o', long = "out", value_name = "PATH")]
+        out: Option<PathBuf>,
+    },
+}
+
+/// Arguments for `pal native export`.
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Palisade YAML or JSON policy source file.
+    pub policy: PathBuf,
+    /// Export format (`mdm`, `gpo`, or `offline`).
+    #[arg(long, default_value = "offline")]
+    pub format: CliExportFormat,
+    /// Target OS capability profile.
+    #[arg(long, default_value = "win11-24h2")]
+    pub target: String,
+    /// Enforcement mode override (`audit` or `enforce`).
+    #[arg(long)]
+    pub mode: Option<CliMode>,
+    /// Output directory (for `offline`/`gpo`) or file path (for `mdm` SyncML XML).
+    #[arg(short = 'o', long = "out", value_name = "PATH")]
+    pub out: PathBuf,
+    /// Emit machine-readable JSON export summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Executes a `pal native` command.
 pub fn run(command: Command) -> ExitCode {
     match command {
         Command::Ci { command } => run_ci(command),
         Command::Rulecoll { command } => run_rulecoll(command),
+        Command::Plan(args) => run_plan(args),
+        Command::Lint(args) => run_lint(args),
+        Command::Simulate(args) => run_simulate(args),
+        Command::Sign(args) => run_sign(args),
+        Command::Blocklist { command } => run_blocklist(command),
+        Command::Export(args) => run_export(args),
     }
 }
 
@@ -882,5 +1180,915 @@ fn run_rulecoll_validate(path: &Path, json: bool) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(8)
+    }
+}
+
+struct PlanLoadOptions<'a> {
+    target_name: &'a str,
+    mode_override: Option<CliMode>,
+    strategy: PlanStrategy,
+    signed: bool,
+    inbox_count: usize,
+    foreign_count: usize,
+    fail_on_overflow: bool,
+}
+
+fn load_plan_from_path(path: &Path, opts: &PlanLoadOptions<'_>) -> Result<MultiPolicyPlan, String> {
+    let target_name = opts.target_name;
+    let target = TargetProfile::from_name(target_name).ok_or_else(|| {
+        format!("unknown target profile `{target_name}` (expected win11-24h2, win10-22h2, server-2022, server-2025, server-2019)")
+    })?;
+
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+    {
+        let bytes = crate::local_file::read_bounded(path, MAX_XML_BYTES as u64)?;
+        let ci = parse_xml(&bytes).map_err(|e| format!("XML parse error: {e}"))?;
+        let is_supp = ci.policy_type == palisade_policy::native::ci::ir::PolicyType::Supplemental;
+        let is_audit = ci
+            .options
+            .contains(&palisade_policy::native::ci::RuleOption::EnabledAuditMode);
+        let is_signed = !ci
+            .options
+            .contains(&palisade_policy::native::ci::RuleOption::EnabledUnsignedPolicy);
+        let unit = PolicyUnit {
+            kind: if is_supp {
+                PolicyUnitKind::Supplemental
+            } else {
+                PolicyUnitKind::Base
+            },
+            role: if is_supp {
+                PolicyUnitRole::Supplemental
+            } else {
+                PolicyUnitRole::AllowlistBase
+            },
+            name: if ci.friendly_name.is_empty() {
+                path.file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "policy".to_owned())
+            } else {
+                ci.friendly_name.clone()
+            },
+            filename: PolicyUnit::canonical_filename(&ci),
+            policy: ci,
+            mode: if is_audit { Mode::Audit } else { Mode::Enforce },
+            signed: is_signed,
+            requires_reboot: false,
+            target_profile: target.clone(),
+        };
+        let cap = if target.supports_unlimited_policies {
+            None
+        } else {
+            Some(palisade_policy::native::ci::multi::DEFAULT_ACTIVE_POLICY_CAP)
+        };
+        let slot_usage = ActivePolicyBudget::compute(1, opts.inbox_count, opts.foreign_count, cap);
+        return Ok(MultiPolicyPlan {
+            strategy: PlanStrategy::SingleBase,
+            target,
+            units: vec![unit],
+            slot_usage,
+            diagnostics: Vec::new(),
+            requires_reboot: false,
+        });
+    }
+
+    let doc = read_palisade_policy(path)?;
+    let mode = match opts.mode_override {
+        Some(CliMode::Audit) => Mode::Audit,
+        Some(CliMode::Enforce) => Mode::Enforce,
+        None => doc.policy.mode,
+    };
+    let planner = MultiPolicyPlanner::new(PlannerConfig {
+        strategy: opts.strategy,
+        target,
+        mode,
+        signed: opts.signed,
+        inbox_policy_count: opts.inbox_count,
+        foreign_policy_count: opts.foreign_count,
+        fail_on_slot_overflow: opts.fail_on_overflow,
+        ..PlannerConfig::default()
+    });
+    planner
+        .plan_document(&doc, &EmptyFileIdentityStore)
+        .map_err(|e| e.to_string())
+}
+
+fn run_plan(args: PlanArgs) -> ExitCode {
+    let filename = escape(&args.policy.to_string_lossy());
+    let plan = match load_plan_from_path(
+        &args.policy,
+        &PlanLoadOptions {
+            target_name: &args.target,
+            mode_override: args.mode,
+            strategy: args.strategy.into(),
+            signed: args.signed,
+            inbox_count: args.inbox_count,
+            foreign_count: args.foreign_count,
+            fail_on_overflow: true,
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{filename}: planning failed: {}", escape(&e));
+            return ExitCode::from(8);
+        }
+    };
+
+    if let Some(out_dir) = &args.out_dir {
+        if let Err(e) = std::fs::create_dir_all(out_dir) {
+            eprintln!(
+                "cannot create {}: {}",
+                out_dir.display(),
+                escape(&e.to_string())
+            );
+            return ExitCode::FAILURE;
+        }
+        for unit in &plan.units {
+            let xml_bytes = match emit_xml(&unit.policy, &XmlEmitOptions::default()) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("XML emission failed: {}", escape(&e.to_string()));
+                    return ExitCode::from(8);
+                }
+            };
+            let cip_bytes = match compile_cip(&unit.policy) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("binary compilation failed: {}", escape(&e.to_string()));
+                    return ExitCode::from(8);
+                }
+            };
+            let xml_name = format!(
+                "{}.xml",
+                unit.filename
+                    .trim_end_matches(".cip")
+                    .trim_end_matches(".p7b")
+            );
+            if let Err(e) = std::fs::write(out_dir.join(&xml_name), &xml_bytes)
+                .and_then(|()| std::fs::write(out_dir.join(&unit.filename), &cip_bytes))
+            {
+                eprintln!("write failed: {}", escape(&e.to_string()));
+                return ExitCode::FAILURE;
+            }
+        }
+        if let Ok(json_str) = render_json(&plan)
+            && let Err(e) = std::fs::write(out_dir.join("plan.json"), json_str.as_bytes())
+        {
+            eprintln!("write plan.json failed: {}", escape(&e.to_string()));
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if args.json {
+        match render_json(&plan) {
+            Ok(s) => print!("{s}"),
+            Err(e) => {
+                eprintln!("{}", escape(&e));
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!(
+            "planned {} unit(s) for target {} (slots: {}/{}, reboot_required={})",
+            plan.units.len(),
+            escape(&plan.target.name),
+            plan.slot_usage.total_active,
+            plan.slot_usage
+                .slot_limit
+                .map_or_else(|| "unlimited".to_owned(), |c| c.to_string()),
+            plan.requires_reboot,
+        );
+        for unit in &plan.units {
+            println!(
+                "  - {:?} `{}` {} -> {} (version={})",
+                unit.kind,
+                escape(&unit.name),
+                unit.policy.policy_id.to_braced_upper(),
+                escape(&unit.filename),
+                unit.policy.version,
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_lint(args: LintArgs) -> ExitCode {
+    let filename = escape(&args.file.to_string_lossy());
+    let plan = match load_plan_from_path(
+        &args.file,
+        &PlanLoadOptions {
+            target_name: &args.target,
+            mode_override: args.mode,
+            strategy: PlanStrategy::BasePlusSupplementals,
+            signed: false,
+            inbox_count: args.inbox_count,
+            foreign_count: args.foreign_count,
+            fail_on_overflow: false,
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{filename}: {}", escape(&e));
+            return ExitCode::from(8);
+        }
+    };
+
+    let ctx = LintContext {
+        mdm_target: args.mdm,
+        first_rollout_ring: args.first_ring,
+        ..LintContext::default()
+    };
+    let report = lint_plan(&plan, &ctx);
+
+    if args.json {
+        match render_json(&report) {
+            Ok(s) => print!("{s}"),
+            Err(e) => {
+                eprintln!("{}", escape(&e));
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        for f in &report.findings {
+            let sev = match f.severity {
+                LintSeverity::Error => "error",
+                LintSeverity::Warning => "warning",
+                LintSeverity::Info => "info",
+            };
+            println!(
+                "{sev}[{}]{}: {}",
+                f.code,
+                f.unit_name
+                    .as_deref()
+                    .map_or_else(String::new, |u| format!(" ({})", escape(u))),
+                escape(&f.message)
+            );
+        }
+        println!(
+            "lint summary: {} error(s), {} warning(s), {} info",
+            report.error_count(),
+            report.warning_count(),
+            report.info_count()
+        );
+    }
+
+    if report.has_errors() {
+        ExitCode::from(8)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_simulate(args: SimulateArgs) -> ExitCode {
+    let plan = match load_plan_from_path(
+        &args.policy,
+        &PlanLoadOptions {
+            target_name: &args.target,
+            mode_override: args.mode,
+            strategy: PlanStrategy::BasePlusSupplementals,
+            signed: false,
+            inbox_count: 1,
+            foreign_count: 0,
+            fail_on_overflow: false,
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", escape(&e));
+            return ExitCode::from(8);
+        }
+    };
+
+    let inv_bytes = match crate::local_file::read_bounded(&args.inventory, MAX_XML_BYTES as u64) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{}", escape(&e));
+            return ExitCode::FAILURE;
+        }
+    };
+    let files: Vec<SimulatedFile> = match serde_json::from_slice(&inv_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid inventory JSON: {}", escape(&e.to_string()));
+            return ExitCode::from(8);
+        }
+    };
+
+    let results: Vec<_> = files.iter().map(|f| simulate_plan(&plan, f)).collect();
+    if args.json {
+        match render_json(&results) {
+            Ok(s) => print!("{s}"),
+            Err(e) => {
+                eprintln!("{}", escape(&e));
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        for res in &results {
+            println!(
+                "{:?}: {} ({})",
+                res.verdict,
+                escape(&res.path),
+                escape(&res.reason)
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_sign(args: SignArgs) -> ExitCode {
+    let filename = escape(&args.file.to_string_lossy());
+    if args.verify {
+        let bytes = match crate::local_file::read_bounded(&args.file, MAX_CIP_BYTES as u64) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{filename}: {}", escape(&e));
+                return ExitCode::FAILURE;
+            }
+        };
+        let verified = match verify_pkcs7_structure(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "{filename}: verification failed: {}",
+                    escape(&e.to_string())
+                );
+                return ExitCode::from(8);
+            }
+        };
+        if args.json {
+            let summary = serde_json::json!({
+                "verified": verified.message_digest_verified,
+                "content_type_oid": verified.content_type_oid,
+                "digest_algorithm": verified.digest_algorithm,
+                "raw_payload_sha256": verified.raw_payload_sha256,
+                "certificate_count": verified.certificate_count,
+                "signer_info_count": verified.signer_info_count,
+            });
+            match render_json(&summary) {
+                Ok(s) => print!("{s}"),
+                Err(e) => {
+                    eprintln!("{}", escape(&e));
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            println!(
+                "verified PKCS#7 SignedData (oid={}, certs={}, signers={}, raw_sha256={})",
+                verified.content_type_oid,
+                verified.certificate_count,
+                verified.signer_info_count,
+                verified.raw_payload_sha256
+            );
+        }
+        return if verified.message_digest_verified {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(8)
+        };
+    }
+
+    let Some(out_path) = &args.out else {
+        eprintln!("--out <PATH> is required when signing a policy");
+        return ExitCode::FAILURE;
+    };
+    let target = match TargetProfile::from_name(&args.target) {
+        Some(t) => t,
+        None => {
+            eprintln!("unknown target profile `{}`", escape(&args.target));
+            return ExitCode::FAILURE;
+        }
+    };
+    let xml_bytes = match crate::local_file::read_bounded(&args.file, MAX_XML_BYTES as u64) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{filename}: {}", escape(&e));
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut ci = match parse_xml(&xml_bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{filename}: XML parse error: {}", escape(&e.to_string()));
+            return ExitCode::from(8);
+        }
+    };
+
+    let signer = match LabSoftwareSigner::new(
+        &args.lab_key_id,
+        SignerRole::UpdatePolicySigner,
+        SigningKeyAlgorithm::Rsa3072,
+        format!("Palisade Lab Signer ({})", args.lab_key_id),
+        "Palisade Lab CA",
+        args.lab_key_id.as_bytes(),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("signer init failed: {}", escape(&e.to_string()));
+            return ExitCode::from(8);
+        }
+    };
+    let supp_signer = match LabSoftwareSigner::new(
+        format!("{}-supp", args.lab_key_id),
+        SignerRole::SupplementalPolicySigner,
+        SigningKeyAlgorithm::Rsa2048,
+        "Palisade Lab Supplemental Signer",
+        "Palisade Lab CA",
+        format!("{}-supp", args.lab_key_id).as_bytes(),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "supplemental signer init failed: {}",
+                escape(&e.to_string())
+            );
+            return ExitCode::from(8);
+        }
+    };
+
+    let prep_cfg = SigningPolicyConfig {
+        update_signers: vec![signer.metadata().clone()],
+        supplemental_signers: vec![supp_signer.metadata().clone()],
+        ci_signers: Vec::new(),
+        previous_deployed_version: None,
+    };
+    if let Err(e) = prepare_policy_for_signing(&mut ci, &prep_cfg) {
+        eprintln!("signing preparation failed: {}", escape(&e.to_string()));
+        return ExitCode::from(8);
+    }
+
+    let approvers: Vec<String> = args
+        .approvers
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let req = SignRequest {
+        digest: args.digest.into(),
+        target,
+        approval: Some(DualApprovalRecord {
+            approvers,
+            ticket_ref: None,
+            approved_at: "1970-01-01T00:00:00Z".to_owned(),
+        }),
+    };
+    let artifact = match sign_policy_ir(&ci, &signer, &req) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("signing failed: {}", escape(&e.to_string()));
+            return ExitCode::from(8);
+        }
+    };
+
+    if let Err(e) = write_output_bytes(Some(out_path), &artifact.signed_bytes) {
+        eprintln!("{}", escape(&e));
+        return ExitCode::FAILURE;
+    }
+
+    if args.json {
+        let summary = serde_json::json!({
+            "policy_id": artifact.policy_id.to_braced_upper(),
+            "version": artifact.version.to_string(),
+            "filename": artifact.filename,
+            "raw_sha256": artifact.raw_sha256,
+            "signed_sha256": artifact.signed_sha256,
+            "bytes": artifact.signed_bytes.len(),
+            "warnings": artifact.warnings,
+        });
+        match render_json(&summary) {
+            Ok(s) => print!("{s}"),
+            Err(e) => {
+                eprintln!("{}", escape(&e));
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        for w in &artifact.warnings {
+            eprintln!("warning: {}", escape(w));
+        }
+        println!(
+            "signed {} ({} bytes, signed_sha256={})",
+            escape(&out_path.to_string_lossy()),
+            artifact.signed_bytes.len(),
+            artifact.signed_sha256
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_blocklist(command: BlocklistCommand) -> ExitCode {
+    match command {
+        BlocklistCommand::Inspect {
+            file,
+            kind,
+            version,
+            date,
+            json,
+        } => {
+            let bytes = match crate::local_file::read_bounded(&file, MAX_XML_BYTES as u64) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("{}", escape(&e));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rs = match ingest_blocklist_xml(&bytes, kind.into(), version, date) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("blocklist ingest failed: {}", escape(&e.to_string()));
+                    return ExitCode::from(8);
+                }
+            };
+            if json {
+                let summary = serde_json::json!({
+                    "kind": rs.kind,
+                    "upstream_version": rs.upstream_version,
+                    "upstream_date": rs.upstream_date,
+                    "source_sha256": rs.source_sha256,
+                    "entry_count": rs.entry_count(),
+                    "entries": rs.entries,
+                });
+                match render_json(&summary) {
+                    Ok(s) => print!("{s}"),
+                    Err(e) => {
+                        eprintln!("{}", escape(&e));
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "blocklist {:?} v{} ({}): {} entries, sha256={}",
+                    rs.kind,
+                    escape(&rs.upstream_version),
+                    escape(&rs.upstream_date),
+                    rs.entry_count(),
+                    rs.source_sha256
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        BlocklistCommand::Diff {
+            old,
+            new,
+            kind,
+            json,
+        } => {
+            let old_b = match crate::local_file::read_bounded(&old, MAX_XML_BYTES as u64) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("{}", escape(&e));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let new_b = match crate::local_file::read_bounded(&new, MAX_XML_BYTES as u64) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("{}", escape(&e));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let k: BlocklistKind = kind.into();
+            let old_rs = match ingest_blocklist_xml(&old_b, k, "", "old") {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("old blocklist error: {}", escape(&e.to_string()));
+                    return ExitCode::from(8);
+                }
+            };
+            let new_rs = match ingest_blocklist_xml(&new_b, k, "", "new") {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("new blocklist error: {}", escape(&e.to_string()));
+                    return ExitCode::from(8);
+                }
+            };
+            let diff = diff_blocklists(&old_rs, &new_rs);
+            if json {
+                match render_json(&diff) {
+                    Ok(s) => print!("{s}"),
+                    Err(e) => {
+                        eprintln!("{}", escape(&e));
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "diff {} -> {}: +{} added, -{} removed, ~{} changed",
+                    escape(&diff.old_version),
+                    escape(&diff.new_version),
+                    diff.added.len(),
+                    diff.removed.len(),
+                    diff.changed.len()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        BlocklistCommand::Merge {
+            blocklist,
+            base,
+            standalone,
+            mode,
+            out,
+        } => {
+            let bl_bytes = match crate::local_file::read_bounded(&blocklist, MAX_XML_BYTES as u64) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("{}", escape(&e));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rs = match ingest_blocklist_xml(
+                &bl_bytes,
+                BlocklistKind::UserModeRecommended,
+                "",
+                "local",
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("blocklist ingest failed: {}", escape(&e.to_string()));
+                    return ExitCode::from(8);
+                }
+            };
+            let result_pol = if standalone || base.is_none() {
+                let m = match mode {
+                    CliMode::Audit => Mode::Audit,
+                    CliMode::Enforce => Mode::Enforce,
+                };
+                match build_standalone_deny_base(
+                    &rs,
+                    &[],
+                    deterministic_guid("palisade:cli:blocklist"),
+                    m,
+                    0,
+                ) {
+                    Ok((pol, _)) => pol,
+                    Err(e) => {
+                        eprintln!("standalone blocklist failed: {}", escape(&e.to_string()));
+                        return ExitCode::from(8);
+                    }
+                }
+            } else if let Some(base_path) = base {
+                let base_bytes =
+                    match crate::local_file::read_bounded(&base_path, MAX_XML_BYTES as u64) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("{}", escape(&e));
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                let mut base_pol = match parse_xml(&base_bytes) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("base XML parse failed: {}", escape(&e.to_string()));
+                        return ExitCode::from(8);
+                    }
+                };
+                if let Err(e) = merge_into_allowlist_base(&mut base_pol, &rs, &[], 0) {
+                    eprintln!("blocklist merge failed: {}", escape(&e.to_string()));
+                    return ExitCode::from(8);
+                }
+                base_pol
+            } else {
+                unreachable!()
+            };
+
+            let xml = match emit_xml(&result_pol, &XmlEmitOptions::default()) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("XML emit failed: {}", escape(&e.to_string()));
+                    return ExitCode::from(8);
+                }
+            };
+            if let Err(e) = write_output_bytes(out.as_deref(), &xml) {
+                eprintln!("{}", escape(&e));
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_export(args: ExportArgs) -> ExitCode {
+    let plan = match load_plan_from_path(
+        &args.policy,
+        &PlanLoadOptions {
+            target_name: &args.target,
+            mode_override: args.mode,
+            strategy: match args.format {
+                CliExportFormat::Gpo => PlanStrategy::SingleBase,
+                _ => PlanStrategy::BasePlusSupplementals,
+            },
+            signed: false,
+            inbox_count: 1,
+            foreign_count: 0,
+            fail_on_overflow: true,
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("export planning failed: {}", escape(&e));
+            return ExitCode::from(8);
+        }
+    };
+
+    match args.format {
+        CliExportFormat::Mdm => {
+            let mut syncml = String::from("<SyncBody>\n");
+            let mut entries = Vec::new();
+            for (idx, unit) in plan.units.iter().enumerate() {
+                let bytes = match compile_cip(&unit.policy) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("compile failed: {}", escape(&e.to_string()));
+                        return ExitCode::from(8);
+                    }
+                };
+                if bytes.len() > MDM_MAX_PAYLOAD_BYTES {
+                    eprintln!(
+                        "unit `{}` ({} bytes) exceeds MDM 350,000-byte limit",
+                        escape(&unit.name),
+                        bytes.len()
+                    );
+                    return ExitCode::from(8);
+                }
+                let bare = unit
+                    .policy
+                    .policy_id
+                    .to_braced_upper()
+                    .trim_start_matches('{')
+                    .trim_end_matches('}')
+                    .to_owned();
+                let uri = format!("{MDM_APPCONTROL_POLICIES_URI}/{bare}/Policy");
+                let b64 = BASE64_STANDARD.encode(&bytes);
+                let cmd_id = idx + 1;
+                syncml.push_str(&format!(
+                    "  <Replace>\n    <CmdID>{cmd_id}</CmdID>\n    <Item>\n      <Target><LocURI>{uri}</LocURI></Target>\n      <Meta><Format xmlns=\"syncml:metinf\">b64</Format></Meta>\n      <Data>{b64}</Data>\n    </Item>\n  </Replace>\n"
+                ));
+                entries.push(serde_json::json!({
+                    "unit": unit.name,
+                    "oma_uri": uri,
+                    "bytes": bytes.len(),
+                }));
+            }
+            syncml.push_str("</SyncBody>\n");
+            if let Err(e) = write_output_bytes(Some(&args.out), syncml.as_bytes()) {
+                eprintln!("{}", escape(&e));
+                return ExitCode::FAILURE;
+            }
+            if args.json {
+                let out_json = serde_json::json!({
+                    "format": "mdm",
+                    "output": args.out.to_string_lossy(),
+                    "entries": entries,
+                });
+                if let Ok(s) = render_json(&out_json) {
+                    print!("{s}");
+                }
+            } else {
+                println!(
+                    "exported MDM SyncML ({} unit(s)) to {}",
+                    entries.len(),
+                    escape(&args.out.to_string_lossy())
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        CliExportFormat::Gpo => {
+            let mut pols: Vec<_> = plan
+                .units
+                .iter()
+                .map(|u| {
+                    let mut p = u.policy.clone();
+                    if u.role == PolicyUnitRole::BlocklistBase {
+                        strip_allow_all_rules(&mut p);
+                    }
+                    p
+                })
+                .collect();
+            let mut folded = match merge_policies(&pols) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("GPO fold failed: {}", escape(&e.to_string()));
+                    return ExitCode::from(8);
+                }
+            };
+            pols.clear();
+            folded.format = palisade_policy::native::ci::ir::PolicyFormat::SingleLegacy;
+            folded.policy_id = palisade_policy::native::ci::LEGACY_ENTERPRISE_POLICY_TYPE_ID;
+            folded.base_policy_id = palisade_policy::native::ci::LEGACY_ENTERPRISE_POLICY_TYPE_ID;
+            folded.legacy_policy_type_id =
+                Some(palisade_policy::native::ci::LEGACY_ENTERPRISE_POLICY_TYPE_ID);
+            let bytes = match compile_cip(&folded) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("GPO compile failed: {}", escape(&e.to_string()));
+                    return ExitCode::from(8);
+                }
+            };
+            if let Err(e) = std::fs::create_dir_all(&args.out)
+                .and_then(|()| std::fs::write(args.out.join(LEGACY_POLICY_FILENAME), &bytes))
+            {
+                eprintln!("{}", escape(&e.to_string()));
+                return ExitCode::FAILURE;
+            }
+            if args.json {
+                let out_json = serde_json::json!({
+                    "format": "gpo",
+                    "output_dir": args.out.to_string_lossy(),
+                    "file": LEGACY_POLICY_FILENAME,
+                    "bytes": bytes.len(),
+                    "requires_reboot": true,
+                });
+                if let Ok(s) = render_json(&out_json) {
+                    print!("{s}");
+                }
+            } else {
+                println!(
+                    "exported GPO {} ({} bytes, reboot required) to {}",
+                    LEGACY_POLICY_FILENAME,
+                    bytes.len(),
+                    escape(&args.out.to_string_lossy())
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        CliExportFormat::Offline => {
+            if let Err(e) = std::fs::create_dir_all(&args.out) {
+                eprintln!("{}", escape(&e.to_string()));
+                return ExitCode::FAILURE;
+            }
+            let mut manifest_units = Vec::new();
+            for unit in &plan.units {
+                let bin = match compile_cip(&unit.policy) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("compile failed: {}", escape(&e.to_string()));
+                        return ExitCode::from(8);
+                    }
+                };
+                let fp = match inspect_cip(&bin) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("inspect failed: {}", escape(&e.to_string()));
+                        return ExitCode::from(8);
+                    }
+                };
+                let xml = match emit_xml(&unit.policy, &XmlEmitOptions::default()) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        eprintln!("XML emit failed: {}", escape(&e.to_string()));
+                        return ExitCode::from(8);
+                    }
+                };
+                let xml_name = format!(
+                    "{}.xml",
+                    unit.filename
+                        .trim_end_matches(".cip")
+                        .trim_end_matches(".p7b")
+                );
+                if let Err(e) = std::fs::write(args.out.join(&unit.filename), &bin)
+                    .and_then(|()| std::fs::write(args.out.join(&xml_name), &xml))
+                {
+                    eprintln!("{}", escape(&e.to_string()));
+                    return ExitCode::FAILURE;
+                }
+                manifest_units.push(serde_json::json!({
+                    "policy_id": unit.policy.policy_id.to_braced_upper(),
+                    "base_policy_id": unit.policy.base_policy_id.to_braced_upper(),
+                    "name": unit.name,
+                    "version": unit.policy.version.to_string(),
+                    "binary_file": unit.filename,
+                    "xml_file": xml_name,
+                    "raw_sha256": fp.raw_sha256,
+                    "signed": unit.signed,
+                    "requires_reboot": unit.requires_reboot,
+                }));
+            }
+            let manifest = serde_json::json!({
+                "schema_version": 1,
+                "target": plan.target.name,
+                "units": manifest_units,
+                "requires_reboot": plan.requires_reboot,
+            });
+            if let Ok(s) = render_json(&manifest)
+                && let Err(e) = std::fs::write(args.out.join("manifest.json"), s.as_bytes())
+            {
+                eprintln!("{}", escape(&e.to_string()));
+                return ExitCode::FAILURE;
+            }
+            if args.json {
+                if let Ok(s) = render_json(&manifest) {
+                    print!("{s}");
+                }
+            } else {
+                println!(
+                    "exported offline bundle ({} unit(s)) to {}",
+                    plan.units.len(),
+                    escape(&args.out.to_string_lossy())
+                );
+            }
+            ExitCode::SUCCESS
+        }
     }
 }
