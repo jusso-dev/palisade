@@ -40,6 +40,7 @@ pub mod pipeline;
 pub mod platform;
 pub mod policy_cache;
 pub mod profile;
+pub mod scripts;
 #[cfg(windows)]
 pub mod service;
 pub mod session;

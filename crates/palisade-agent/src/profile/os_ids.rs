@@ -72,6 +72,8 @@ pub const NETLOGON_PARAMETERS: &str = r"SYSTEM\CurrentControlSet\Services\Netlog
 /// Machine Group Policy state key (computer identity metadata).
 pub const GROUP_POLICY_MACHINE: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\State\Machine";
+/// Machine Group Policy Registry CSE history key listing applied Administrative Template GPOs (#97).
+pub const GROUP_POLICY_REGISTRY_CSE_HISTORY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History\{35378EAC-683F-11D2-A89A-00C04FBBCFA2}";
 /// Agent settings registry key for VDI persistent ID overrides.
 pub const AGENT_SETTINGS: &str = r"SOFTWARE\Palisade\Agent";
 /// Volatile/non-persistent boot hint (`MiniNT`).
@@ -122,3 +124,45 @@ pub const CBS_REBOOT_PENDING: &str =
 /// Windows Update pending reboot marker key (#66).
 pub const WU_REBOOT_REQUIRED: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired";
+/// Windows PowerShell v2 optional feature name (#94, ISM-1621).
+pub const PS_V2_FEATURE_NAME: &str = "MicrosoftWindowsPowerShellV2";
+/// Windows PowerShell v2 root optional feature name (#94, ISM-1621).
+pub const PS_V2_ROOT_FEATURE_NAME: &str = "MicrosoftWindowsPowerShellV2Root";
+/// `.NET Framework 3.5` optional feature name (#94, ISM-1655).
+pub const NETFX3_FEATURE_NAME: &str = "NetFx3";
+/// Windows PowerShell 1.0/2.0 engine registration key (#94).
+pub const PS_ENGINE_V2_KEY: &str = r"SOFTWARE\Microsoft\PowerShell\1\PowerShellEngine";
+/// Windows PowerShell 3.0+ engine registration key (#94).
+pub const PS_ENGINE_V3_KEY: &str = r"SOFTWARE\Microsoft\PowerShell\3\PowerShellEngine";
+/// `.NET Framework 3.5` setup registration key (#94, ISM-1655).
+pub const NETFX3_SETUP_KEY: &str = r"SOFTWARE\Microsoft\NET Framework Setup\NDP\v3.5";
+/// Machine-wide environment variable registry key (for `__PSLockdownPolicy`, #94).
+pub const ENVIRONMENT_MACHINE_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+/// Code Integrity policy status key inspected for native WLDP alignment (#94).
+pub const CI_POLICY_KEY: &str = r"SYSTEM\CurrentControlSet\Control\CI\Policy";
+/// Component Based Servicing packages root inspected for optional feature state (#94).
+pub const CBS_PACKAGES_KEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages";
+/// 64-bit AMSI provider registrations key (#96).
+pub const AMSI_PROVIDERS_KEY: &str = r"SOFTWARE\Microsoft\AMSI\Providers";
+/// 32-bit (`WOW6432Node`) AMSI provider registrations key (#96).
+pub const AMSI_PROVIDERS_WOW64_KEY: &str = r"SOFTWARE\WOW6432Node\Microsoft\AMSI\Providers";
+/// Windows Script Host AMSI enablement setting key (#96).
+pub const AMSI_WSH_SETTINGS_KEY: &str = r"SOFTWARE\Microsoft\Windows Script\Settings";
+/// Machine-wide COM CLSID registration key (#96).
+pub const CLSID_ROOT_KEY: &str = r"SOFTWARE\Classes\CLSID";
+/// Classic Windows PowerShell event log channel name (#97).
+pub const PS_CLASSIC_CHANNEL: &str = "Windows PowerShell";
+/// Windows PowerShell Operational event log channel name (#97).
+pub const PS_OPERATIONAL_CHANNEL: &str = "Microsoft-Windows-PowerShell/Operational";
+/// PowerShell 7+ Operational event log channel name (#97).
+pub const PS_CORE_OPERATIONAL_CHANNEL: &str = "PowerShellCore/Operational";
+/// Code Integrity Operational event log channel name (#103).
+pub const CI_OPERATIONAL_CHANNEL: &str = "Microsoft-Windows-CodeIntegrity/Operational";
+/// Legacy rule-collection MSI and Script event log channel name (#103).
+pub const LEGACY_MSI_SCRIPT_CHANNEL: &str = "Microsoft-Windows-AppLocker/MSI and Script";
+/// Canonical PowerShell automation runtime DLL name (#94).
+pub const SMA_DLL_NAME: &str = "System.Management.Automation.dll";
+/// Canonical PowerShell native-image automation runtime DLL name (#94).
+pub const SMA_NI_DLL_NAME: &str = "System.Management.Automation.ni.dll";
