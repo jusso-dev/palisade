@@ -616,7 +616,7 @@ impl ScriptAdapter for WshAdapter {
                     guard_id: "wsh.wsf_remote_include".to_owned(),
                     reason: format!(
                         "WSF file references remote external script `{}`.",
-                        target.raw
+                        safe_guard_target_label(target)
                     ),
                     script_type: ScriptTypeId::WSF.to_owned(),
                     mandatory_block: true,
@@ -668,18 +668,55 @@ impl ScriptAdapter for MshtaAdapter {
         invocation: &ScriptInvocation,
         processor_match: Option<ProcessorMatch>,
     ) -> AdapterExtraction {
-        let kind = if matches_any_name(invocation, &["rundll32.exe"]) {
+        let is_rundll = matches_any_name(invocation, &["rundll32.exe"]);
+        let kind = if is_rundll {
             ArgExtractorKind::Rundll32
         } else {
             ArgExtractorKind::Mshta
         };
-        build_extraction(
+        let mut extraction = build_extraction(
             self.id(),
             &kind,
             self.default_script_type(),
             invocation,
             processor_match,
-        )
+        );
+        // Handle space-separated `rundll32.exe mshtml[.dll] RunHTMLApplication <payload>`
+        // identically to the comma-separated form so protocol/URL guards always run.
+        if is_rundll
+            && let Some(payload) = rundll32_space_separated_html_payload(&invocation.command_line)
+            && !extraction
+                .targets
+                .iter()
+                .any(|t| matches!(t.kind, TargetKind::ProtocolScript | TargetKind::Url))
+        {
+            let is_url = is_remote_url(&payload);
+            if is_url {
+                extraction
+                    .obfuscation_flags
+                    .insert(ObfuscationFlag::RemoteUrlTarget);
+            }
+            let raw_target = ExtractedTarget {
+                raw: payload,
+                normalized_path: None,
+                kind: if is_url {
+                    TargetKind::Url
+                } else {
+                    TargetKind::ProtocolScript
+                },
+                script_type_hint: Some(ScriptTypeId::HTML_APPLICATION.to_owned()),
+                is_remote: is_url,
+                is_ads: false,
+                engine_override: None,
+                action_hint: Some("rundll32_html_application".to_owned()),
+            };
+            extraction.targets.push(enrich_target(
+                raw_target,
+                self.default_script_type(),
+                invocation,
+            ));
+        }
+        extraction
     }
 
     fn evaluate_policy_guards(
@@ -708,7 +745,7 @@ impl ScriptAdapter for MshtaAdapter {
                     guard_id: "mshta.inline_protocol_blocked".to_owned(),
                     reason: format!(
                         "mshta inline protocol script `{}` is unconditionally blocked.",
-                        truncate_bytes(&target.raw, 128)
+                        safe_guard_target_label(target)
                     ),
                     script_type: ScriptTypeId::HTML_APPLICATION.to_owned(),
                     mandatory_block: true,
@@ -719,7 +756,7 @@ impl ScriptAdapter for MshtaAdapter {
                     guard_id: "mshta.remote_url_blocked".to_owned(),
                     reason: format!(
                         "mshta remote URL execution `{}` is unconditionally blocked.",
-                        truncate_bytes(&target.raw, 128)
+                        safe_guard_target_label(target)
                     ),
                     script_type: ScriptTypeId::HTML_APPLICATION.to_owned(),
                     mandatory_block: true,
@@ -920,7 +957,7 @@ impl ScriptAdapter for MsiWusaAdapter {
                     guard_id: "msi.remote_url_install_blocked".to_owned(),
                     reason: format!(
                         "Remote HTTP(S) Windows Installer package `{}` is blocked.",
-                        truncate_bytes(&target.raw, 128)
+                        safe_guard_target_label(target)
                     ),
                     script_type: target.script_type.clone(),
                     mandatory_block: true,
@@ -1130,7 +1167,7 @@ impl ScriptAdapter for JavaAdapter {
                     guard_id: "java.remote_jnlp_blocked".to_owned(),
                     reason: format!(
                         "Remote Java JNLP/URL target `{}` is blocked (ISM-1486).",
-                        truncate_bytes(&target.raw, 128)
+                        safe_guard_target_label(target)
                     ),
                     script_type: ScriptTypeId::JAVA_ARCHIVE.to_owned(),
                     mandatory_block: true,
@@ -1880,11 +1917,82 @@ fn rundll32_invokes_html_application(command_line: &str) -> bool {
     false
 }
 
+fn safe_guard_target_label(target: &ScriptTarget) -> String {
+    match target.kind {
+        TargetKind::InlineCode => {
+            format!(
+                "[inline_code:sha256:{}]",
+                &sha256_hex(target.raw.as_bytes())[..8]
+            )
+        }
+        TargetKind::ProtocolScript => format!(
+            "[protocol_script:sha256:{}]",
+            &sha256_hex(target.raw.as_bytes())[..8]
+        ),
+        TargetKind::Url => {
+            let trimmed = target.raw.trim().trim_matches('"');
+            if let Some(scheme_pos) = trimmed.find("://") {
+                let scheme_prefix = &trimmed[..scheme_pos + 3];
+                let rest = &trimmed[scheme_pos + 3..];
+                let no_qf = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+                let (authority, path) = match no_qf.find(['/', '\\']) {
+                    Some(idx) => (&no_qf[..idx], &no_qf[idx..]),
+                    None => (no_qf, ""),
+                };
+                let clean_authority = match authority.rfind('@') {
+                    Some(at) => &authority[at + 1..],
+                    None => authority,
+                };
+                truncate_bytes(&format!("{scheme_prefix}{clean_authority}{path}"), 128).to_owned()
+            } else {
+                let end = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
+                truncate_bytes(&trimmed[..end], 128).to_owned()
+            }
+        }
+        _ => truncate_bytes(&target.raw, 128).to_owned(),
+    }
+}
+
+fn rundll32_space_separated_html_payload(command_line: &str) -> Option<String> {
+    let args = split_args(command_line);
+    let first = args.get(1)?.trim_matches('"').to_ascii_lowercase();
+    if first.contains(',') {
+        return None;
+    }
+    let base = first.rsplit(['\\', '/']).next().unwrap_or(&first);
+    if base != "mshtml" && base != "mshtml.dll" {
+        return None;
+    }
+    let second = args
+        .get(2)?
+        .trim_matches('"')
+        .trim_start_matches(',')
+        .trim()
+        .to_ascii_lowercase();
+    if second != "runhtmlapplication" {
+        return None;
+    }
+    if args.len() <= 3 {
+        return None;
+    }
+    Some(args[3..].join(" "))
+}
+
 fn has_cmd_non_interactive_exec_flag(args: &[String]) -> bool {
-    args.iter().skip(1).any(|a| {
-        let lower = a.to_ascii_lowercase();
-        lower == "/c" || lower == "-c"
-    })
+    for arg in args.iter().skip(1) {
+        let lower = arg.to_ascii_lowercase();
+        if lower == "/c" || lower == "-c" {
+            return true;
+        }
+        if lower == "/k" || lower == "-k" {
+            // Everything after `/k` is command text for an interactive shell.
+            return false;
+        }
+        if !(lower.starts_with('/') || lower.starts_with('-')) {
+            return false;
+        }
+    }
+    false
 }
 
 fn has_silent_installer_flag(args: &[String]) -> bool {
@@ -1921,8 +2029,9 @@ fn infer_wsh_type(path: &str) -> &'static str {
 }
 
 /// Extracts `<script ... src="...">` external references from WSF XML content,
-/// resolving each include relative to the declaring file's directory and
-/// recursively following local `.wsf` includes up to [`MAX_WSF_INCLUDE_DEPTH`].
+/// skipping XML comments (`<!-- ... -->`), resolving each include relative to
+/// the declaring file's directory, and recursively following local `.wsf`
+/// includes up to [`MAX_WSF_INCLUDE_DEPTH`].
 fn collect_wsf_script_refs(
     bytes: &[u8],
     base_dir: Option<&str>,
@@ -1938,43 +2047,80 @@ fn collect_wsf_script_refs(
     };
     let mut out = Vec::new();
     let lower = text.to_ascii_lowercase();
+    let bytes_l = lower.as_bytes();
     let mut cursor = 0usize;
-    while let Some(rel) = lower[cursor..].find("<script") {
-        let tag_start = cursor + rel;
-        let Some(end_rel) = text[tag_start..].find('>') else {
+    while cursor < bytes_l.len() {
+        let Some(rel_lt) = lower[cursor..].find('<') else {
             break;
         };
-        let tag = &text[tag_start..tag_start + end_rel + 1];
-        if let Some(src) = extract_xml_attr(tag, "src")
-            && !src.is_empty()
-        {
-            let resolved = if is_remote_url(&src) {
-                None
-            } else {
-                Some(resolve_relative_path(strip_extended_prefix(&src), base_dir))
-            };
-            out.push((src.clone(), resolved.clone()));
-            if src.to_ascii_lowercase().ends_with(".wsf") {
-                let lookup_key = resolved.as_deref().unwrap_or(&src);
-                if visited.insert(lookup_key.to_ascii_lowercase())
-                    && let Some(nested) = invocation
-                        .lookup_target_bytes(lookup_key)
-                        .or_else(|| invocation.lookup_target_bytes(&src))
+        let pos = cursor + rel_lt;
+        if lower[pos..].starts_with("<!--") {
+            // Skip entire XML comment so commented-out `<script src="...">` never triggers guards.
+            if let Some(end_c) = lower[pos + 4..].find("-->") {
+                cursor = pos + 4 + end_c + 3;
+                continue;
+            }
+            break;
+        }
+        if lower[pos..].starts_with("<script") {
+            let after_name = pos + "<script".len();
+            let valid_tag = bytes_l
+                .get(after_name)
+                .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'));
+            if valid_tag {
+                let Some(end_rel) = find_xml_tag_end(&text[pos..]) else {
+                    break;
+                };
+                let tag = &text[pos..pos + end_rel + 1];
+                if let Some(src) = extract_xml_attr(tag, "src")
+                    && !src.is_empty()
                 {
-                    let nested_dir = resolved.as_deref().and_then(parent_dir).or(base_dir);
-                    out.extend(collect_wsf_script_refs(
-                        nested,
-                        nested_dir,
-                        invocation,
-                        visited,
-                        depth + 1,
-                    ));
+                    let resolved = if is_remote_url(&src) {
+                        None
+                    } else {
+                        Some(resolve_relative_path(strip_extended_prefix(&src), base_dir))
+                    };
+                    out.push((src.clone(), resolved.clone()));
+                    if src.to_ascii_lowercase().ends_with(".wsf") {
+                        let lookup_key = resolved.as_deref().unwrap_or(&src);
+                        if visited.insert(lookup_key.to_ascii_lowercase())
+                            && let Some(nested) = invocation
+                                .lookup_target_bytes(lookup_key)
+                                .or_else(|| invocation.lookup_target_bytes(&src))
+                        {
+                            let nested_dir = resolved.as_deref().and_then(parent_dir).or(base_dir);
+                            out.extend(collect_wsf_script_refs(
+                                nested,
+                                nested_dir,
+                                invocation,
+                                visited,
+                                depth + 1,
+                            ));
+                        }
+                    }
                 }
+                cursor = pos + end_rel + 1;
+                continue;
             }
         }
-        cursor = tag_start + end_rel + 1;
+        cursor = pos + 1;
     }
     out
+}
+
+fn find_xml_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+    }
+    None
 }
 
 fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
@@ -2401,6 +2547,76 @@ mod tests {
             guards
                 .iter()
                 .any(|g| g.guard_id == "java.unsigned_or_invalid_jar")
+        );
+    }
+
+    #[test]
+    fn regression_wsf_xml_comments_rundll32_space_hta_and_cmd_k_trailing_slash_c() {
+        let settings = ScriptSettings::default();
+
+        // 1. Commented-out `<script src="...">` inside WSF XML comments must be ignored.
+        let mut wsf_inv = inv(
+            r"C:\Windows\System32\cscript.exe",
+            r"cscript.exe C:\Scripts\clean.wsf",
+        );
+        wsf_inv.target_bytes.insert(
+            r"C:\Scripts\clean.wsf".to_owned(),
+            br#"<job><!-- <script language="VBScript" src="http://evil.example/x.vbs" /> --><script language="VBScript">WScript.Echo 1</script></job>"#.to_vec(),
+        );
+        let wsf_ex = WshAdapter.extract(&wsf_inv, None);
+        assert!(
+            !wsf_ex
+                .targets
+                .iter()
+                .any(|t| t.raw.contains("evil.example")),
+            "XML-commented WSF include must be ignored: {:?}",
+            wsf_ex.targets
+        );
+
+        // 2. Space-separated `rundll32 mshtml.dll RunHTMLApplication <payload>` emits a protocol
+        //    target and triggers the mshta protocol guard (without leaking payload in reason).
+        let rundll_space = inv(
+            r"C:\Windows\System32\rundll32.exe",
+            r"rundll32.exe mshtml.dll RunHTMLApplication vbscript:Execute('SecretRunHta')",
+        );
+        assert!(MshtaAdapter.matches(&rundll_space));
+        let rundll_ex = MshtaAdapter.extract(&rundll_space, None);
+        assert!(
+            rundll_ex
+                .targets
+                .iter()
+                .any(|t| t.kind == TargetKind::ProtocolScript),
+            "expected ProtocolScript target for space-separated RunHTMLApplication: {:?}",
+            rundll_ex.targets
+        );
+        let rundll_guards =
+            MshtaAdapter.evaluate_policy_guards(&rundll_space, &rundll_ex, &settings);
+        assert!(
+            rundll_guards
+                .iter()
+                .any(|g| g.guard_id == "mshta.inline_protocol_blocked")
+        );
+        assert!(
+            rundll_guards
+                .iter()
+                .all(|g| !g.reason.contains("SecretRunHta")),
+            "guard reason must not leak inline protocol script"
+        );
+
+        // 3. Trailing `/c` text after `/k` must NOT disable the interactive cmd.exe guard.
+        let cmd_k_trailing = inv(r"C:\Windows\System32\cmd.exe", r"cmd.exe /k echo /c");
+        let cmd_ex = CmdAdapter.extract(&cmd_k_trailing, None);
+        assert!(
+            cmd_ex.is_interactive,
+            "cmd /k echo /c must remain interactive"
+        );
+        let mut cmd_settings = settings;
+        cmd_settings.cmd.block_interactive_for_non_admins = true;
+        let cmd_guards = CmdAdapter.evaluate_policy_guards(&cmd_k_trailing, &cmd_ex, &cmd_settings);
+        assert!(
+            cmd_guards
+                .iter()
+                .any(|g| g.guard_id == "cmd.interactive_non_admin_blocked")
         );
     }
 }

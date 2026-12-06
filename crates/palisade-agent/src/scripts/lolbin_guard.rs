@@ -144,6 +144,10 @@ pub struct LineageTracker {
     nodes: HashMap<ProcessLineageKey, TrackedProcess>,
     /// Most recently started live process per PID (for convenience lookups).
     live_by_pid: HashMap<u32, ProcessLineageKey>,
+    /// Newest known generation per PID (including retained exited records) so
+    /// out-of-order late starts for older PID instances never displace newer
+    /// generations or remain perpetually live.
+    newest_by_pid: HashMap<u32, ProcessLineageKey>,
     max_nodes: usize,
     exit_grace_ms: i64,
     rejected_count: u64,
@@ -162,6 +166,7 @@ impl LineageTracker {
         Self {
             nodes: HashMap::new(),
             live_by_pid: HashMap::new(),
+            newest_by_pid: HashMap::new(),
             max_nodes: max_nodes.max(16),
             exit_grace_ms: exit_grace_ms.max(0),
             rejected_count: 0,
@@ -183,24 +188,27 @@ impl LineageTracker {
         }
         let key = proc_node.key;
 
-        // If a strictly newer process instance reuses a live PID, retire the
-        // previous instance while retaining it during the exit grace period.
-        let mut should_update_live = true;
-        if let Some(&prev_key) = self.live_by_pid.get(&key.pid)
-            && prev_key != key
+        // Compare against the newest known generation for this PID (including
+        // retained exited records), separate from `live_by_pid`.
+        let mut is_newest_generation = true;
+        if let Some(&prev_newest) = self.newest_by_pid.get(&key.pid)
+            && prev_newest != key
         {
-            if key.start_time_ms > prev_key.start_time_ms {
-                if let Some(prev_node) = self.nodes.get_mut(&prev_key) {
+            if key.start_time_ms > prev_newest.start_time_ms {
+                if let Some(prev_node) = self.nodes.get_mut(&prev_newest) {
                     prev_node.exited_at_ms = prev_node.exited_at_ms.or(Some(key.start_time_ms));
                 }
             } else {
-                // Out-of-order older start event: keep the newer instance in `live_by_pid`.
-                should_update_live = false;
+                // Out-of-order late start for an older PID generation: mark it retired
+                // using the newer start time (preserving any existing exit time) so it
+                // can be pruned or evicted and never replaces a newer live instance.
+                is_newest_generation = false;
+                proc_node.exited_at_ms = proc_node.exited_at_ms.or(Some(prev_newest.start_time_ms));
             }
         }
 
         // Strictly enforce `max_nodes`: prefer evicting the oldest exited node;
-        // if all records are live, reject insertion and keep both indexes consistent.
+        // if all records are live, reject insertion and keep all indexes consistent.
         if !self.nodes.contains_key(&key) && self.nodes.len() >= self.max_nodes {
             if let Some(evict_key) = self
                 .nodes
@@ -209,21 +217,43 @@ impl LineageTracker {
                 .min_by_key(|(_, n)| n.exited_at_ms.unwrap_or(i64::MAX))
                 .map(|(k, _)| *k)
             {
-                self.nodes.remove(&evict_key);
-                if self.live_by_pid.get(&evict_key.pid) == Some(&evict_key) {
-                    self.live_by_pid.remove(&evict_key.pid);
-                }
+                self.remove_node_and_update_indexes(evict_key);
             } else {
                 self.rejected_count = self.rejected_count.saturating_add(1);
                 return false;
             }
         }
 
-        if should_update_live {
-            self.live_by_pid.insert(key.pid, key);
+        if is_newest_generation {
+            self.newest_by_pid.insert(key.pid, key);
+            if proc_node.exited_at_ms.is_none() {
+                self.live_by_pid.insert(key.pid, key);
+            } else if self.live_by_pid.get(&key.pid) == Some(&key) {
+                self.live_by_pid.remove(&key.pid);
+            }
         }
         self.nodes.insert(key, proc_node);
         true
+    }
+
+    fn remove_node_and_update_indexes(&mut self, key: ProcessLineageKey) {
+        self.nodes.remove(&key);
+        if self.live_by_pid.get(&key.pid) == Some(&key) {
+            self.live_by_pid.remove(&key.pid);
+        }
+        if self.newest_by_pid.get(&key.pid) == Some(&key) {
+            let replacement = self
+                .nodes
+                .keys()
+                .filter(|k| k.pid == key.pid)
+                .max_by_key(|k| k.start_time_ms)
+                .copied();
+            if let Some(next) = replacement {
+                self.newest_by_pid.insert(key.pid, next);
+            } else {
+                self.newest_by_pid.remove(&key.pid);
+            }
+        }
     }
 
     /// Number of `record_start` insertions rejected because all `max_nodes` slots were live.
@@ -267,10 +297,7 @@ impl LineageTracker {
             .collect();
         let count = to_remove.len();
         for k in to_remove {
-            self.nodes.remove(&k);
-            if self.live_by_pid.get(&k.pid) == Some(&k) {
-                self.live_by_pid.remove(&k.pid);
-            }
+            self.remove_node_and_update_indexes(k);
         }
         count
     }
@@ -351,16 +378,15 @@ impl LineageTracker {
         }
 
         // Walk physical creator chain (falling back to declared_parent only when creator is None)
-        // up to MAX_ANCESTOR_DEPTH (16). Separate `physical_visited` from `emitted_ancestors` so
-        // logical-parent annotations never truncate the physical ancestor walk.
+        // up to MAX_ANCESTOR_DEPTH (16). Collect broker logical-parent annotations separately so
+        // they NEVER consume physical-ancestor slots or truncate the physical walk.
         let mut cursor_key = match node.creator {
             Some(cr_key) => self.nodes.contains_key(&cr_key).then_some(cr_key),
             None => node.declared_parent,
         };
         let mut physical_visited = BTreeSet::new();
         physical_visited.insert(child_key);
-        let mut emitted_ancestors = BTreeSet::new();
-        emitted_ancestors.insert(child_key);
+        let mut logical_extras: Vec<(ProcessLineageKey, ProcessAncestor, String)> = Vec::new();
         let mut depth = 0usize;
         while let Some(ak) = cursor_key
             && depth < MAX_ANCESTOR_DEPTH
@@ -372,12 +398,9 @@ impl LineageTracker {
             if depth == 1 {
                 pctx.grandparent = ancestor.to_ancestor();
             }
-            if emitted_ancestors.insert(ak) && pctx.ancestors.len() < MAX_ANCESTOR_DEPTH {
-                pctx.ancestors.push(ancestor.to_ancestor());
-                lineage.ancestor_chain.push(ancestor.file_name.clone());
-            }
-            // If an out-of-tree broker has a logical parent, record it in output without
-            // adding it to `physical_visited` so its own physical ancestors remain reachable.
+            pctx.ancestors.push(ancestor.to_ancestor());
+            lineage.ancestor_chain.push(ancestor.file_name.clone());
+            // Record broker logical parent separately without consuming physical capacity.
             if let Some(lp_key) = ancestor.logical_parent
                 && OUT_OF_TREE_BROKERS
                     .iter()
@@ -388,16 +411,25 @@ impl LineageTracker {
                     pctx.logical_parent = lp_node.to_ancestor();
                     lineage.logical_parent = Some(lp_node.file_name.clone());
                 }
-                if emitted_ancestors.insert(lp_key) && pctx.ancestors.len() < MAX_ANCESTOR_DEPTH {
-                    pctx.ancestors.push(lp_node.to_ancestor());
-                    lineage.ancestor_chain.push(lp_node.file_name.clone());
-                }
+                logical_extras.push((lp_key, lp_node.to_ancestor(), lp_node.file_name.clone()));
             }
             cursor_key = match ancestor.creator {
                 Some(cr_key) => self.nodes.contains_key(&cr_key).then_some(cr_key),
                 None => ancestor.declared_parent,
             };
             depth += 1;
+        }
+
+        // Append broker logical parents not already emitted as physical ancestors so
+        // `AllDescendants` sees both all 16 physical ancestors and broker logical parents.
+        let mut emitted = physical_visited;
+        for (lp_key, lp_ancestor, lp_name) in logical_extras {
+            if emitted.insert(lp_key) {
+                lineage.ancestor_chain.push(lp_name);
+                if pctx.ancestors.len() < MAX_ANCESTOR_DEPTH {
+                    pctx.ancestors.push(lp_ancestor);
+                }
+            }
         }
 
         (pctx, lineage)
@@ -434,6 +466,12 @@ pub struct LolbinPackExemption {
     pub register_id: String,
     /// Specific LOLBin entry slug (e.g. `rec.msbuild`), never a whole pack.
     pub entry_id: String,
+    /// Optional targeted device hostnames / endpoint IDs.
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    /// Optional targeted device group IDs / SIDs.
+    #[serde(default)]
+    pub device_groups: Vec<String>,
     /// Optional user SID narrowing (`None` = requires endpoint/group scope).
     pub user_sid: Option<String>,
     /// Optional SHA-256 identity narrowing (64 hex chars).
@@ -474,8 +512,8 @@ impl LolbinPackExemption {
                 rule_id,
             },
             scope: ExemptionScope::Targeted {
-                endpoints: Vec::new(),
-                device_groups: Vec::new(),
+                endpoints: self.endpoints.clone(),
+                device_groups: self.device_groups.clone(),
                 users,
             },
             identity_narrowing,
@@ -545,6 +583,10 @@ pub struct ProcessCreationEvent {
     pub user_sid: Option<String>,
     /// Whether the launching user is a local administrator.
     pub is_admin: bool,
+    /// Optional device hostname / endpoint ID (for endpoint-scoped [`BlocklistExemption`]s).
+    pub device_hostname: Option<String>,
+    /// Optional device group IDs / SIDs (for group-scoped [`BlocklistExemption`]s).
+    pub device_groups: Vec<String>,
     /// Current wall-clock timestamp in Unix milliseconds (for exemption expiry).
     pub now_ms: i64,
     /// Labels of any active relaxation / override sessions (e.g. `otp_session/abc`,
@@ -763,6 +805,10 @@ impl LolbinRuntimeGuard {
         eval_ctx.process = pctx;
         eval_ctx.user.sid = event.user_sid.clone();
         eval_ctx.user.is_admin = Some(event.is_admin);
+        eval_ctx.device.hostname = event.device_hostname.clone();
+        if !event.device_groups.is_empty() {
+            eval_ctx.device.groups = Some(event.device_groups.clone());
+        }
 
         let subject = Subject {
             object_type: ObjectType::Executable,
@@ -830,7 +876,8 @@ impl LolbinRuntimeGuard {
             &self.validated_exemptions,
             Some(now_ts),
         ) {
-            if screened.decision().outcome().stops()
+            if (screened.decision().outcome().stops()
+                || screened.decision().would_have_been().stops())
                 && let Some(matched) = screened.decision().matched_rule()
             {
                 let matched_entry = self.find_lolbin_entry(matched.rule_id);
@@ -913,16 +960,22 @@ impl LolbinRuntimeGuard {
                     continue;
                 }
                 let matched_protected_parent = match cfg.flexibility {
-                    DescendantFlexibility::DirectChildren => lineage
-                        .creator
-                        .as_deref()
-                        .or(lineage.declared_parent.as_deref())
-                        .filter(|p| {
-                            cfg.protected_apps
-                                .iter()
-                                .any(|app| app.eq_ignore_ascii_case(p))
-                        })
-                        .map(str::to_owned),
+                    DescendantFlexibility::DirectChildren => {
+                        if lineage.unresolved_creator {
+                            None
+                        } else {
+                            lineage
+                                .creator
+                                .as_deref()
+                                .or(lineage.declared_parent.as_deref())
+                                .filter(|p| {
+                                    cfg.protected_apps
+                                        .iter()
+                                        .any(|app| app.eq_ignore_ascii_case(p))
+                                })
+                                .map(str::to_owned)
+                        }
+                    }
                     DescendantFlexibility::AllDescendants => lineage
                         .logical_parent
                         .iter()
@@ -1137,6 +1190,8 @@ mod tests {
                 command_line: r"powershell.exe -NoProfile -Command whoami".to_owned(),
                 user_sid: Some("S-1-5-21-1001".to_owned()),
                 is_admin: false,
+                device_hostname: None,
+                device_groups: Vec::new(),
                 now_ms: 3500,
                 active_relaxations: Vec::new(),
             },
@@ -1181,6 +1236,8 @@ mod tests {
             command_line: r"MSBuild.exe C:\Temp\inline.csproj".to_owned(),
             user_sid: Some("S-1-5-21-1001".to_owned()),
             is_admin: false,
+            device_hostname: Some("BUILD-01".to_owned()),
+            device_groups: vec!["grp-ci".to_owned()],
             now_ms: 5000,
             active_relaxations: vec!["otp_session/sess-42".to_owned()],
         };
@@ -1202,6 +1259,8 @@ mod tests {
                     id: "ex-bad".to_owned(),
                     register_id: "reg-1".to_owned(),
                     entry_id: entry_id.clone(),
+                    endpoints: Vec::new(),
+                    device_groups: Vec::new(),
                     user_sid: Some("S-1-5-21-1001".to_owned()),
                     sha256: None,
                     approved_at_ms: 1_000,
@@ -1213,13 +1272,15 @@ mod tests {
                 .is_err()
         );
 
-        // Adding a validated two-person scoped exemption for rec.msbuild permits it
+        // Endpoint-scoped exemption (no user_sid) works via device_hostname!
         guard
             .add_exemption(LolbinPackExemption {
                 id: "ex-dev-1".to_owned(),
                 register_id: "reg-dev-1".to_owned(),
                 entry_id,
-                user_sid: Some("S-1-5-21-1001".to_owned()),
+                endpoints: vec!["BUILD-01".to_owned()],
+                device_groups: Vec::new(),
+                user_sid: None,
                 sha256: None,
                 approved_at_ms: 1_000,
                 expires_at_ms: 100_000,
@@ -1227,7 +1288,7 @@ mod tests {
                 second_approver: "sec-admin-2".to_owned(),
                 justification: "Build workstation".to_owned(),
             })
-            .expect("valid two-person exemption");
+            .expect("valid endpoint-scoped two-person exemption");
         let exempted = guard.evaluate(&tracker, &event, TraceId([9; 16]));
         assert_eq!(exempted.outcome, LolbinGuardOutcome::Exempted);
         assert_eq!(exempted.applied_exemption_id.as_deref(), Some("ex-dev-1"));
@@ -1263,6 +1324,8 @@ mod tests {
                 id: "ex-ms".to_owned(),
                 register_id: "reg-ms".to_owned(),
                 entry_id: "rec.msbuild".to_owned(),
+                endpoints: Vec::new(),
+                device_groups: Vec::new(),
                 user_sid: Some("S-1-5-21-1001".to_owned()),
                 sha256: None,
                 approved_at_ms: 1_000,
@@ -1280,6 +1343,8 @@ mod tests {
                 command_line: r"MSBuild.exe C:\Temp\evil.csproj".to_owned(),
                 user_sid: Some("S-1-5-21-1001".to_owned()),
                 is_admin: false,
+                device_hostname: None,
+                device_groups: Vec::new(),
                 now_ms: 5_000,
                 active_relaxations: Vec::new(),
             },
@@ -1294,9 +1359,9 @@ mod tests {
 
     #[test]
     fn unresolved_creator_and_direct_logical_parent_and_capacity_are_enforced() {
-        // 1. Unresolved creator must NOT fall back to declared parent.
+        // 1. Unresolved creator must NOT fall back to declared parent in DirectChildren either.
         let mut tracker = LineageTracker::new(16, 5_000);
-        let explorer = proc_node(10, 1_000, r"C:\Windows\explorer.exe", None, None, None);
+        let word_declared = proc_node(10, 1_000, r"C:\Office\winword.exe", None, None, None);
         let evicted_creator = ProcessLineageKey {
             pid: 99,
             start_time_ms: 1_500,
@@ -1306,16 +1371,43 @@ mod tests {
             2_000,
             r"C:\Temp\child.exe",
             None,
-            Some(explorer.key),
+            Some(word_declared.key),
             Some(evicted_creator),
         );
-        assert!(tracker.record_start(explorer));
+        assert!(tracker.record_start(word_declared));
         assert!(tracker.record_start(child.clone()));
         let (_pctx, lineage) = tracker.resolve_process_context(child.key, "child.exe");
         assert!(lineage.parent_spoof_detected);
         assert!(lineage.unresolved_creator);
         assert!(lineage.creator.is_none());
-        assert_eq!(lineage.declared_parent.as_deref(), Some("explorer.exe"));
+        assert_eq!(lineage.declared_parent.as_deref(), Some("winword.exe"));
+
+        let direct_guard = LolbinRuntimeGuard::new(
+            BTreeMap::new(),
+            ControlLevel::Off,
+            vec![ProtectedDescendantConfig {
+                enabled: true,
+                flexibility: DescendantFlexibility::DirectChildren,
+                protected_apps: vec!["winword.exe".to_owned()],
+                block_untrusted_dll_loads: true,
+            }],
+        )
+        .unwrap();
+        let direct_verdict = direct_guard.evaluate(
+            &tracker,
+            &ProcessCreationEvent {
+                process: child,
+                command_line: "child.exe".to_owned(),
+                user_sid: None,
+                is_admin: false,
+                device_hostname: None,
+                device_groups: Vec::new(),
+                now_ms: 3_000,
+                active_relaxations: Vec::new(),
+            },
+            TraceId([13; 16]),
+        );
+        assert_eq!(direct_verdict.outcome, LolbinGuardOutcome::Allow);
 
         // 2. Direct logical_parent on the child is checked by AllDescendants.
         let word = proc_node(30, 1_100, r"C:\Office\winword.exe", None, None, None);
@@ -1342,6 +1434,8 @@ mod tests {
                 command_line: "payload.exe".to_owned(),
                 user_sid: None,
                 is_admin: false,
+                device_hostname: None,
+                device_groups: Vec::new(),
                 now_ms: 3_000,
                 active_relaxations: Vec::new(),
             },
@@ -1372,14 +1466,122 @@ mod tests {
         let (_p, lin) = full_tracker.resolve_process_context(overflow.key, "overflow.exe");
         assert!(lin.untracked);
 
-        // 4. Reusing a live PID retires the previous instance while retaining it for grace period.
+        // 4. Late start for older PID instance is retired using newer generation's start time
+        //    even after the newer generation has exited.
         let mut reuse = LineageTracker::new(16, 5_000);
-        let first = proc_node(500, 1_000, r"C:\Apps\old.exe", None, None, None);
-        let second = proc_node(500, 2_000, r"C:\Apps\new.exe", None, None, None);
-        assert!(reuse.record_start(first.clone()));
-        assert!(reuse.record_start(second.clone()));
-        assert_eq!(reuse.get(first.key).unwrap().exited_at_ms, Some(2_000));
-        assert_eq!(reuse.live_key_for_pid(500), Some(second.key));
+        let newer = proc_node(500, 2_000, r"C:\Apps\new.exe", None, None, None);
+        let late_older = proc_node(500, 1_000, r"C:\Apps\old.exe", None, None, None);
+        assert!(reuse.record_start(newer.clone()));
+        reuse.record_exit(newer.key, 2_500);
+        assert!(reuse.record_start(late_older.clone()));
+        assert_eq!(reuse.get(late_older.key).unwrap().exited_at_ms, Some(2_000));
+        assert!(reuse.live_key_for_pid(500).is_none());
+    }
+
+    #[test]
+    fn deep_physical_ancestors_stay_visible_alongside_broker_logical_parent_and_audit_subpack() {
+        // Build 16 physical ancestors with `winword.exe` at depth 16 and an out-of-tree
+        // broker (`wmiprvse.exe`) at depth 1 carrying a distinct logical parent.
+        let mut tracker = LineageTracker::new(64, 5_000);
+        let logical = proc_node(999, 500, r"C:\Apps\trigger.exe", None, None, None);
+        tracker.record_start(logical.clone());
+
+        let root_word = proc_node(1, 1_000, r"C:\Office\winword.exe", None, None, None);
+        tracker.record_start(root_word.clone());
+        let mut prev_key = root_word.key;
+        for depth in 2..=15_u32 {
+            let hop = proc_node(
+                depth,
+                1_000 + i64::from(depth),
+                &format!(r"C:\Apps\hop{depth}.exe"),
+                None,
+                Some(prev_key),
+                Some(prev_key),
+            );
+            tracker.record_start(hop.clone());
+            prev_key = hop.key;
+        }
+        let broker = proc_node(
+            16,
+            2_000,
+            r"C:\Windows\System32\wbem\wmiprvse.exe",
+            None,
+            Some(prev_key),
+            Some(prev_key),
+        );
+        tracker.record_start(broker.clone());
+        tracker.attach_logical_parent(broker.key, logical.key);
+
+        let leaf = proc_node(
+            17,
+            2_100,
+            r"C:\Temp\drop.exe",
+            None,
+            Some(broker.key),
+            Some(broker.key),
+        );
+        tracker.record_start(leaf.clone());
+
+        let guard = LolbinRuntimeGuard::new(
+            BTreeMap::new(),
+            ControlLevel::Off,
+            vec![ProtectedDescendantConfig {
+                enabled: true,
+                flexibility: DescendantFlexibility::AllDescendants,
+                protected_apps: vec!["winword.exe".to_owned()],
+                block_untrusted_dll_loads: true,
+            }],
+        )
+        .unwrap();
+        let verdict = guard.evaluate(
+            &tracker,
+            &ProcessCreationEvent {
+                process: leaf,
+                command_line: "drop.exe".to_owned(),
+                user_sid: None,
+                is_admin: false,
+                device_hostname: None,
+                device_groups: Vec::new(),
+                now_ms: 3_000,
+                active_relaxations: Vec::new(),
+            },
+            TraceId([14; 16]),
+        );
+        assert_eq!(verdict.outcome, LolbinGuardOutcome::Block);
+        assert_eq!(
+            verdict.blocked_by.as_deref(),
+            Some("protected_descendant/winword.exe")
+        );
+
+        // Audit-mode LOLBin sub-pack returns AuditWouldBlock (not Allow).
+        let mut audit_modes = BTreeMap::new();
+        audit_modes.insert(LolbinSubPackId::RecommendedBlocklist, ControlLevel::Audit);
+        let audit_guard =
+            LolbinRuntimeGuard::new(audit_modes, ControlLevel::Off, Vec::new()).unwrap();
+        let msbuild = proc_node(
+            80,
+            3_000,
+            r"C:\Windows\DotNet\MSBuild.exe",
+            Some("MSBuild.exe"),
+            None,
+            None,
+        );
+        tracker.record_start(msbuild.clone());
+        let audit_verdict = audit_guard.evaluate(
+            &tracker,
+            &ProcessCreationEvent {
+                process: msbuild,
+                command_line: "MSBuild.exe a.csproj".to_owned(),
+                user_sid: None,
+                is_admin: false,
+                device_hostname: None,
+                device_groups: Vec::new(),
+                now_ms: 3_100,
+                active_relaxations: Vec::new(),
+            },
+            TraceId([15; 16]),
+        );
+        assert_eq!(audit_verdict.outcome, LolbinGuardOutcome::AuditWouldBlock);
     }
 
     #[test]
@@ -1423,6 +1625,8 @@ mod tests {
                 command_line: r"dropper.exe".to_owned(),
                 user_sid: None,
                 is_admin: false,
+                device_hostname: None,
+                device_groups: Vec::new(),
                 now_ms: 2000,
                 active_relaxations: Vec::new(),
             },

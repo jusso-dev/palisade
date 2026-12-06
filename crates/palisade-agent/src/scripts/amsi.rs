@@ -25,13 +25,16 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use palisade_core::platform::{ErrorKind, Hive, Registry, RegistryValue};
+use palisade_policy::context::EvaluationContext;
 use palisade_policy::context::cmdline::{
     decode_base64_utf8, decode_base64_utf16le, normalize_dashes, strip_cmd_obfuscation,
 };
-use palisade_policy::model::ControlLevel;
+use palisade_policy::facts::{ObjectFacts, PathVariables};
+use palisade_policy::model::{ActionKind, ControlLevel, Criterion, Field, Operator};
+use palisade_policy::ops::{CompiledCriterion, EvalContext, Tri};
 use palisade_policy::scripts::{
     AmsiAppScope, AmsiSettings, ContentRule, ContentRuleAction, ContentRuleMatch,
-    DotNetReflectionSettings, builtin_dynamic_code_pack, evaluate_content_rules,
+    DotNetReflectionSettings, builtin_dynamic_code_pack,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -335,23 +338,24 @@ impl AmsiRuleEngine {
         }
 
         let norm = self.normaliser.normalise(req.content);
-        let (matched_action, matched_rule_ids) = evaluate_rules_prenormalised(
+        let (matched_action, matched_indices) = evaluate_rules_prenormalised(
             req.app_name,
             &norm.normalised_text,
             &norm.normalised_sha256,
             &self.rules,
         );
 
+        let mut matched_rule_ids = Vec::with_capacity(matched_indices.len());
         let mut mitre = BTreeSet::new();
         let mut is_tamper = false;
-        for id in &matched_rule_ids {
-            if id.starts_with("amsi.bypass.") {
+        for idx in matched_indices {
+            let rule = &self.rules[idx];
+            if rule.id.starts_with("amsi.bypass.") {
                 is_tamper = true;
             }
-            if let Some(rule) = self.rules.iter().find(|r| &r.id == id) {
-                for tag in &rule.mitre_tags {
-                    mitre.insert(tag.clone());
-                }
+            matched_rule_ids.push(rule.id.clone());
+            for tag in &rule.mitre_tags {
+                mitre.insert(tag.clone());
             }
         }
 
@@ -1092,110 +1096,65 @@ fn fold_adjacent_string_concat(input: &str) -> String {
 }
 
 /// Evaluates `rules` directly against the already-normalised text and its exact
-/// `normalised_sha256` without re-normalising (so `Sha256` rules built from
-/// `AmsiScanVerdict::normalised_sha256` match deterministically and buffers above
-/// 256 KiB are scanned across overlapping 256 KiB windows for regex rules).
+/// `normalised_sha256` without re-normalising, returning matched rule **indices**
+/// so rules are tracked by instance rather than by `rule.id`.
+///
+/// Regex rules are evaluated over the full normalised buffer via
+/// `palisade_policy::ops::CompiledCriterion` (bounded linear-time RE2 engine
+/// with `backtrack(false)` and `anchored(false)`), so anchors (`^`/`$`) match
+/// only the true buffer boundaries and cross-chunk matches are never missed.
 fn evaluate_rules_prenormalised(
     app_name: &str,
     normalised: &str,
     normalised_sha256: &str,
     rules: &[ContentRule],
-) -> (Option<ContentRuleAction>, Vec<String>) {
-    const POLICY_REGEX_CHUNK: usize = 256 * 1024;
-    const OVERLAP: usize = 1024;
-
+) -> (Option<ContentRuleAction>, Vec<usize>) {
     let mut matched = Vec::new();
     let mut has_block = false;
     let mut has_audit = false;
     let mut has_allow = false;
 
-    let mut regex_rules: Vec<ContentRule> = Vec::new();
-    for rule in rules {
+    let has_regex = rules
+        .iter()
+        .any(|r| r.enabled && matches!(r.matcher, ContentRuleMatch::Regex { .. }));
+    let regex_facts =
+        has_regex.then(|| ObjectFacts::new().with(Field::MetaFileDescription, normalised));
+    let vars = PathVariables::new();
+    let eval_ctx = EvaluationContext::new();
+    let ops_ctx = EvalContext {
+        action: ActionKind::Deny,
+        variables: &vars,
+        context: &eval_ctx,
+    };
+
+    for (idx, rule) in rules.iter().enumerate() {
         if !rule.enabled || !rule.scope.matches_app_name(app_name) {
             continue;
         }
-        match &rule.matcher {
+        let is_hit = match &rule.matcher {
             ContentRuleMatch::Sha256 { digest } => {
-                if normalised_sha256.eq_ignore_ascii_case(digest.trim()) {
-                    record_rule_match(
-                        rule,
-                        &mut matched,
-                        &mut has_block,
-                        &mut has_audit,
-                        &mut has_allow,
-                    );
-                }
+                normalised_sha256.eq_ignore_ascii_case(digest.trim())
             }
             ContentRuleMatch::Literal { needle } => {
                 let lower = needle.to_ascii_lowercase();
-                if !lower.is_empty() && normalised.contains(&lower) {
-                    record_rule_match(
-                        rule,
-                        &mut matched,
-                        &mut has_block,
-                        &mut has_audit,
-                        &mut has_allow,
-                    );
-                }
+                !lower.is_empty() && normalised.contains(&lower)
             }
             ContentRuleMatch::TokenSequence { tokens } => {
-                if token_sequence_matches(normalised, tokens) {
-                    record_rule_match(
-                        rule,
-                        &mut matched,
-                        &mut has_block,
-                        &mut has_audit,
-                        &mut has_allow,
-                    );
-                }
+                token_sequence_matches(normalised, tokens)
             }
-            ContentRuleMatch::Regex { .. } => {
-                regex_rules.push(rule.clone());
-            }
-        }
-    }
-
-    if !regex_rules.is_empty() {
-        let mut regex_hits = BTreeSet::new();
-        if normalised.len() <= POLICY_REGEX_CHUNK {
-            let res = evaluate_content_rules(app_name, normalised, &regex_rules);
-            for id in res.matched_rule_ids {
-                regex_hits.insert(id);
-            }
-        } else {
-            let mut offset = 0usize;
-            while offset < normalised.len() {
-                let mut end = offset
-                    .saturating_add(POLICY_REGEX_CHUNK)
-                    .min(normalised.len());
-                while end > offset && !normalised.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let slice = &normalised[offset..end];
-                let res = evaluate_content_rules(app_name, slice, &regex_rules);
-                for id in res.matched_rule_ids {
-                    regex_hits.insert(id);
-                }
-                if end >= normalised.len() {
-                    break;
-                }
-                let mut next = end.saturating_sub(OVERLAP);
-                while next < end && !normalised.is_char_boundary(next) {
-                    next += 1;
-                }
-                offset = next.max(offset + 1);
-            }
-        }
-        for rule in &regex_rules {
-            if regex_hits.contains(&rule.id) {
-                record_rule_match(
-                    rule,
-                    &mut matched,
-                    &mut has_block,
-                    &mut has_audit,
-                    &mut has_allow,
-                );
-            }
+            ContentRuleMatch::Regex { pattern } => regex_facts
+                .as_ref()
+                .is_some_and(|facts| regex_matches_full_buffer(pattern, facts, &ops_ctx)),
+        };
+        if is_hit {
+            record_rule_match(
+                idx,
+                rule.action,
+                &mut matched,
+                &mut has_block,
+                &mut has_audit,
+                &mut has_allow,
+            );
         }
     }
 
@@ -1211,15 +1170,28 @@ fn evaluate_rules_prenormalised(
     (action, matched)
 }
 
+fn regex_matches_full_buffer(pattern: &str, facts: &ObjectFacts, ctx: &EvalContext<'_>) -> bool {
+    let mut crit = Criterion::new(
+        Field::MetaFileDescription,
+        Operator::Regex,
+        [pattern.to_owned()],
+    );
+    crit.anchored = Some(false);
+    crit.case_sensitive = Some(false);
+    CompiledCriterion::compile(&crit)
+        .is_ok_and(|compiled| compiled.eval(facts, ctx).result == Tri::Match)
+}
+
 fn record_rule_match(
-    rule: &ContentRule,
-    matched: &mut Vec<String>,
+    idx: usize,
+    action: ContentRuleAction,
+    matched: &mut Vec<usize>,
     has_block: &mut bool,
     has_audit: &mut bool,
     has_allow: &mut bool,
 ) {
-    matched.push(rule.id.clone());
-    match rule.action {
+    matched.push(idx);
+    match action {
         ContentRuleAction::Block => *has_block = true,
         ContentRuleAction::Audit => *has_audit = true,
         ContentRuleAction::Allow => *has_allow = true,
@@ -1234,7 +1206,7 @@ fn token_sequence_matches(haystack: &str, tokens: &[String]) -> bool {
     for tok in tokens {
         let lower = tok.to_ascii_lowercase();
         if lower.is_empty() {
-            continue;
+            return false;
         }
         let Some(rel) = haystack[cursor..].find(&lower) else {
             return false;
@@ -1833,5 +1805,121 @@ mod tests {
                 .iter()
                 .any(|f| f.code == "amsi.registry_read_error")
         );
+    }
+
+    #[test]
+    fn regression_empty_token_duplicate_rule_ids_and_full_buffer_regex() {
+        // 1. Empty token in TokenSequence must NOT match.
+        let empty_tok_engine = AmsiRuleEngine::from_settings(&AmsiSettings {
+            mode: ControlLevel::Enforce,
+            content_rules: vec![ContentRule {
+                id: "custom.empty_tok".to_owned(),
+                name: "Malformed empty token".to_owned(),
+                enabled: true,
+                action: ContentRuleAction::Block,
+                scope: palisade_policy::scripts::AmsiAppScope::default(),
+                matcher: ContentRuleMatch::TokenSequence {
+                    tokens: vec!["".to_owned()],
+                },
+                mitre_tags: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        let clean = empty_tok_engine.scan(&AmsiScanRequest {
+            app_name: "PowerShell",
+            content_name: None,
+            pid: 60,
+            session_id: None,
+            content: "Write-Output 'benign'",
+        });
+        assert_eq!(clean.result, AmsiScanResult::NotDetected);
+        assert!(clean.matched_rule_ids.is_empty());
+
+        // 2. Duplicate rule IDs must be tracked by rule instance index, never leaking
+        //    a non-matching duplicate's action or MITRE tags.
+        let dup_engine = AmsiRuleEngine::from_settings(&AmsiSettings {
+            mode: ControlLevel::Enforce,
+            content_rules: vec![
+                ContentRule {
+                    id: "dup.id".to_owned(),
+                    name: "Matching Audit rule".to_owned(),
+                    enabled: true,
+                    action: ContentRuleAction::Audit,
+                    scope: palisade_policy::scripts::AmsiAppScope::default(),
+                    matcher: ContentRuleMatch::Literal {
+                        needle: "audit-marker".to_owned(),
+                    },
+                    mitre_tags: vec!["T1059.001".to_owned()],
+                },
+                ContentRule {
+                    id: "dup.id".to_owned(),
+                    name: "Non-matching Block rule with same id".to_owned(),
+                    enabled: true,
+                    action: ContentRuleAction::Block,
+                    scope: palisade_policy::scripts::AmsiAppScope::default(),
+                    matcher: ContentRuleMatch::Literal {
+                        needle: "never-present".to_owned(),
+                    },
+                    mitre_tags: vec!["T9999".to_owned()],
+                },
+            ],
+            ..Default::default()
+        });
+        let dup_verdict = dup_engine.scan(&AmsiScanRequest {
+            app_name: "PowerShell",
+            content_name: None,
+            pid: 61,
+            session_id: None,
+            content: "Write-Output 'audit-marker'",
+        });
+        assert_eq!(dup_verdict.result, AmsiScanResult::NotDetected);
+        assert_eq!(dup_verdict.matched_action, Some(ContentRuleAction::Audit));
+        assert!(dup_verdict.mitre_tags.iter().any(|t| t == "T1059.001"));
+        assert!(
+            !dup_verdict.mitre_tags.iter().any(|t| t == "T9999"),
+            "non-matching duplicate rule must not contribute MITRE tags"
+        );
+
+        // 3. Full-buffer regex respects `$` end anchor and matches across >256 KiB buffers.
+        let regex_engine = AmsiRuleEngine::from_settings(&AmsiSettings {
+            mode: ControlLevel::Enforce,
+            max_buffer_kib: 512,
+            content_rules: vec![ContentRule {
+                id: "custom.full_buf_regex".to_owned(),
+                name: "Anchored tail marker".to_owned(),
+                enabled: true,
+                action: ContentRuleAction::Block,
+                scope: palisade_policy::scripts::AmsiAppScope::default(),
+                matcher: ContentRuleMatch::Regex {
+                    pattern: r"head-marker[\s\S]*tail-marker$".to_owned(),
+                },
+                mitre_tags: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        let mut big = String::from("head-marker ");
+        big.push_str(&"x".repeat(270 * 1024));
+        big.push_str(" tail-marker");
+        let matched = regex_engine.scan(&AmsiScanRequest {
+            app_name: "PowerShell",
+            content_name: None,
+            pid: 62,
+            session_id: None,
+            content: &big,
+        });
+        assert_eq!(matched.result, AmsiScanResult::Detected);
+
+        // Adding trailing text breaks the `$` anchor — proves no false chunk-end match.
+        let mut not_at_end = big;
+        not_at_end.push_str(" trailing");
+        let missed = regex_engine.scan(&AmsiScanRequest {
+            app_name: "PowerShell",
+            content_name: None,
+            pid: 62,
+            session_id: None,
+            content: &not_at_end,
+        });
+        assert_eq!(missed.result, AmsiScanResult::NotDetected);
+        assert!(missed.matched_rule_ids.is_empty());
     }
 }

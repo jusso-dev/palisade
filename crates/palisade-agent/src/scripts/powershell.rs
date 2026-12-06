@@ -574,6 +574,10 @@ pub struct PowerShellHardeningReport {
     pub downgrade_surface: DowngradeSurface,
     /// Detected custom `System.Management.Automation` hosts.
     pub custom_sma_findings: Vec<CustomSmaFinding>,
+    /// `true` when live process-module enumeration was unavailable (`Unsupported`)
+    /// so custom SMA host detection is incomplete rather than guaranteed clean.
+    #[serde(default)]
+    pub custom_sma_scan_incomplete: bool,
     /// ISM-1621 compliance (`true` when PS v2 is absent/disabled and `-Version 2` blocking is on).
     pub ism_1621_compliant: bool,
     /// ISM-1622 compliance (`true` when measured/effective mode is CLM under constrained policy).
@@ -649,12 +653,26 @@ impl PowerShellHardeningPlanner {
                 && (wldp_drives_clm || env_clm_active));
         let clm_via_alternate_control_only = clm_effective && !wldp_drives_clm && env_clm_active;
 
-        let processes = backend.list_process_modules()?;
-        let custom_sma_findings = detect_custom_sma_hosts(&processes, settings.custom_host);
+        let (custom_sma_findings, custom_sma_scan_incomplete) = match backend.list_process_modules()
+        {
+            Ok(processes) => (
+                detect_custom_sma_hosts(&processes, settings.custom_host),
+                false,
+            ),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => (Vec::new(), true),
+            Err(err) => return Err(err),
+        };
 
         let mut drift_findings = Vec::new();
         let mut remediation_plan = Vec::new();
         let mut planned_features = BTreeSet::new();
+
+        if custom_sma_scan_incomplete {
+            drift_findings.push(
+                "Custom System.Management.Automation host detection is incomplete (process module enumeration unavailable)."
+                    .to_owned(),
+            );
+        }
 
         if ps_v2_feature == OptionalFeatureState::Enabled
             && planned_features.insert(os_ids::PS_V2_FEATURE_NAME)
@@ -777,6 +795,7 @@ impl PowerShellHardeningPlanner {
             clm_via_alternate_control_only,
             downgrade_surface,
             custom_sma_findings,
+            custom_sma_scan_incomplete,
             ism_1621_compliant,
             ism_1622_compliant,
             ism_1655_compliant,
@@ -1009,5 +1028,71 @@ mod tests {
         assert!(report.ism_1622_compliant);
         assert!(report.drift_findings.iter().any(|d| d.contains("ISM-1621")));
         assert!(report.drift_findings.iter().any(|d| d.contains("ISM-1655")));
+    }
+
+    #[test]
+    fn unsupported_module_enumeration_records_incomplete_scan_without_aborting_assess() {
+        struct UnsupportedModulesProbe(InMemorySystemProbe);
+
+        impl SystemProbeBackend for UnsupportedModulesProbe {
+            fn query_optional_feature(&self, name: &str) -> io::Result<OptionalFeatureState> {
+                self.0.query_optional_feature(name)
+            }
+            fn disable_optional_feature(&mut self, name: &str) -> io::Result<()> {
+                self.0.disable_optional_feature(name)
+            }
+            fn read_hklm_string(
+                &self,
+                subkey: &str,
+                value_name: &str,
+            ) -> io::Result<Option<String>> {
+                self.0.read_hklm_string(subkey, value_name)
+            }
+            fn read_hklm_dword(&self, subkey: &str, value_name: &str) -> io::Result<Option<u32>> {
+                self.0.read_hklm_dword(subkey, value_name)
+            }
+            fn write_hklm_string(
+                &mut self,
+                subkey: &str,
+                value_name: &str,
+                value: &str,
+            ) -> io::Result<()> {
+                self.0.write_hklm_string(subkey, value_name, value)
+            }
+            fn delete_hklm_value(&mut self, subkey: &str, value_name: &str) -> io::Result<()> {
+                self.0.delete_hklm_value(subkey, value_name)
+            }
+            fn query_wldp_state(&self) -> io::Result<WldpLockdownState> {
+                self.0.query_wldp_state()
+            }
+            fn measure_language_mode(&self) -> io::Result<EffectiveLanguageMode> {
+                self.0.measure_language_mode()
+            }
+            fn list_process_modules(&self) -> io::Result<Vec<LoadedProcessModules>> {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "module enumeration unsupported in this test backend",
+                ))
+            }
+        }
+
+        let mut base = InMemorySystemProbe::new();
+        base.wldp_state = WldpLockdownState::Enforce;
+        base.measured_language_mode = EffectiveLanguageMode::ConstrainedLanguage;
+        let probe = UnsupportedModulesProbe(base);
+
+        let report =
+            PowerShellHardeningPlanner::assess(&probe, &PowerShellSettings::default(), true)
+                .expect("Unsupported module enumeration must not abort assessment");
+        assert!(report.custom_sma_scan_incomplete);
+        assert!(report.ism_1621_compliant);
+        assert!(report.ism_1622_compliant);
+        assert!(report.ism_1655_compliant);
+        assert!(
+            report
+                .drift_findings
+                .iter()
+                .any(|d| d.contains("incomplete"))
+        );
     }
 }

@@ -29,8 +29,8 @@ pub use amsi::{
 pub use correlation::{
     AgentScriptVerdictRecord, CorrelatedScriptEvent, NativeEventRef, NativeEventSource,
     NativeScriptEvent, ScriptE8SelfTest, ScriptE8SelfTestContext, ScriptE8SelfTestReport,
-    ScriptEventCorrelator, ScriptEventSeverity, ScriptSelfTestProbeResult, SelfTestProbeStatus,
-    SelfTestRunError,
+    ScriptEventCorrelator, ScriptEventSeverity, ScriptSelfTestProbeResult, SelfTestPolicySource,
+    SelfTestProbeStatus, SelfTestRunError,
 };
 pub use facts_bridge::{
     ScriptAdapterDecision, ScriptAttribution, ScriptDecisionOutcome, ScriptFactsBridge,
@@ -47,7 +47,7 @@ pub use os_logging::{
     OsLoggingEvidenceContext, OsLoggingOwnership, OsLoggingPlanner, PsEngineLifecycleEvent,
     ReassembledScriptBlock, RedactionResult, RegSettingValue, RegistryChange,
     ScriptBlockCaptureMode, ScriptBlockFragment, ScriptBlockIngestOutput, ScriptBlockReassembler,
-    TranscriptionOptions, parse_ps_lifecycle_event,
+    TranscriptionOptions, parse_ps_lifecycle_event, preg_contains_setting,
 };
 pub use powershell::{
     CustomSmaFinding, DowngradeSurface, EffectiveLanguageMode, InMemorySystemProbe,

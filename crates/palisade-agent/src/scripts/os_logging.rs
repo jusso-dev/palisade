@@ -52,8 +52,9 @@ pub trait OsLoggingBackend: Send + Sync {
     /// Returns an I/O error if registry writing fails.
     fn write_value(&mut self, subkey: &str, name: &str, value: &RegSettingValue) -> io::Result<()>;
 
-    /// Returns `true` if `subkey` is currently managed by Group Policy (`managed_elsewhere`, #97).
-    fn is_gpo_managed(&self, subkey: &str) -> bool;
+    /// Returns `true` if the specific setting `(subkey, value_name)` is currently
+    /// managed by an applicable Group Policy (`managed_elsewhere`, #97).
+    fn is_gpo_managed(&self, subkey: &str, value_name: &str) -> bool;
 }
 
 /// Deterministic in-memory [`OsLoggingBackend`] for cross-platform tests.
@@ -61,8 +62,10 @@ pub trait OsLoggingBackend: Send + Sync {
 pub struct InMemoryOsLoggingBackend {
     /// Stored values keyed by `(lowercase_subkey, lowercase_value_name)`.
     pub values: BTreeMap<(String, String), RegSettingValue>,
-    /// Lowercase subkeys marked as managed by Group Policy (GPO).
+    /// Lowercase subkeys marked as wholly managed by Group Policy (GPO).
     pub gpo_managed_keys: std::collections::BTreeSet<String>,
+    /// Specific `(lowercase_subkey, lowercase_value_name)` settings managed by Group Policy.
+    pub gpo_managed_values: std::collections::BTreeSet<(String, String)>,
     /// Audit log of `(subkey, name, value)` writes performed.
     pub write_log: Vec<(String, String, RegSettingValue)>,
 }
@@ -77,6 +80,12 @@ impl InMemoryOsLoggingBackend {
     /// Marks `subkey` as GPO-managed so the applier reports `managed_elsewhere` rather than clobbering it.
     pub fn mark_gpo_managed(&mut self, subkey: &str) {
         self.gpo_managed_keys.insert(subkey.to_ascii_lowercase());
+    }
+
+    /// Marks a specific `(subkey, value_name)` setting as GPO-managed.
+    pub fn mark_gpo_managed_value(&mut self, subkey: &str, value_name: &str) {
+        self.gpo_managed_values
+            .insert((subkey.to_ascii_lowercase(), value_name.to_ascii_lowercase()));
     }
 
     /// Pre-populates a registry value.
@@ -103,19 +112,126 @@ impl OsLoggingBackend for InMemoryOsLoggingBackend {
         Ok(())
     }
 
-    fn is_gpo_managed(&self, subkey: &str) -> bool {
-        self.gpo_managed_keys.contains(&subkey.to_ascii_lowercase())
+    fn is_gpo_managed(&self, subkey: &str, value_name: &str) -> bool {
+        let sk = subkey.to_ascii_lowercase();
+        let vn = value_name.to_ascii_lowercase();
+        self.gpo_managed_keys.contains(&sk) || self.gpo_managed_values.contains(&(sk, vn))
+    }
+}
+
+/// Parses a Windows Administrative Templates `Registry.pol` (`PReg` v1) binary file
+/// and returns `true` when it explicitly sets `(subkey, value_name)` (case-insensitive,
+/// ignoring `**del.*` deletion markers).
+///
+/// Format: 8-byte header `b"PReg\x01\x00\x00\x00"`, followed by entries
+/// `[<utf16le key>\0;<utf16le value>\0;<u32 type>;<u32 size>;<data>]`.
+#[must_use]
+pub fn preg_contains_setting(bytes: &[u8], subkey: &str, value_name: &str) -> bool {
+    const PREG_HEADER: &[u8; 8] = b"PReg\x01\x00\x00\x00";
+    if bytes.len() < PREG_HEADER.len() || &bytes[..8] != PREG_HEADER {
+        return false;
+    }
+    let want_key = subkey.trim_matches('\\').to_ascii_lowercase();
+    let want_val = value_name.to_ascii_lowercase();
+
+    let mut pos = 8usize;
+    while pos + 2 <= bytes.len() {
+        // Expect UTF-16LE '[' (0x005B)
+        if u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) != u16::from(b'[') {
+            break;
+        }
+        pos += 2;
+
+        let Some((entry_key, next)) = read_preg_utf16_nul(bytes, pos) else {
+            break;
+        };
+        pos = next;
+        // Expect UTF-16LE ';'
+        if !consume_preg_u16(bytes, &mut pos, u16::from(b';')) {
+            break;
+        }
+
+        let Some((entry_val, next)) = read_preg_utf16_nul(bytes, pos) else {
+            break;
+        };
+        pos = next;
+        if !consume_preg_u16(bytes, &mut pos, u16::from(b';')) {
+            break;
+        }
+
+        // u32 reg type + ';' + u32 data size + ';'
+        if pos + 4 > bytes.len() {
+            break;
+        }
+        pos += 4;
+        if !consume_preg_u16(bytes, &mut pos, u16::from(b';')) {
+            break;
+        }
+        if pos + 4 > bytes.len() {
+            break;
+        }
+        let data_len =
+            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        pos += 4;
+        if !consume_preg_u16(bytes, &mut pos, u16::from(b';')) {
+            break;
+        }
+        if pos.saturating_add(data_len) > bytes.len() {
+            break;
+        }
+        pos += data_len;
+        if !consume_preg_u16(bytes, &mut pos, u16::from(b']')) {
+            break;
+        }
+
+        let norm_key = entry_key.trim_matches('\\').to_ascii_lowercase();
+        let norm_val = entry_val.to_ascii_lowercase();
+        if !norm_val.starts_with("**") && norm_key == want_key && norm_val == want_val {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_preg_utf16_nul(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut units = Vec::new();
+    let mut pos = start;
+    while pos + 2 <= bytes.len() {
+        let code = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+        pos += 2;
+        if code == 0 {
+            return Some((String::from_utf16_lossy(&units), pos));
+        }
+        units.push(code);
+    }
+    None
+}
+
+fn consume_preg_u16(bytes: &[u8], pos: &mut usize, expected: u16) -> bool {
+    if *pos + 2 > bytes.len() {
+        return false;
+    }
+    let got = u16::from_le_bytes([bytes[*pos], bytes[*pos + 1]]);
+    if got == expected {
+        *pos += 2;
+        true
+    } else {
+        false
     }
 }
 
 /// Safe Windows [`OsLoggingBackend`] backed by `windows-registry` (zero `unsafe` code).
 ///
-/// Ownership detection compares pre-existing values under `SOFTWARE\Policies\...`
-/// against machine Group Policy state (`os_ids::GROUP_POLICY_MACHINE`) and a
-/// Palisade-owned subkey tracker under `os_ids::AGENT_SETTINGS\OsLoggingOwned`,
-/// so Group Policy-applied values (including `EnableScriptBlockLogging = 0`) are
-/// classified as `ConflictManagedElsewhere` before any Enforce write while
-/// unconfigured keys remain distinguishable as unmanaged.
+/// Ownership detection checks applicable machine Group Policy `Registry.pol`
+/// (`PReg`) files for the exact `(subkey, value_name)` setting **before**
+/// consulting the Palisade ownership tracker under
+/// `os_ids::AGENT_SETTINGS\OsLoggingOwned`, so:
+/// - a current Group Policy setting (including `EnableScriptBlockLogging = 0`)
+///   is always classified as GPO-managed (`ConflictManagedElsewhere` /
+///   `EnabledByGpo`) even if Palisade previously wrote that setting; and
+/// - unrelated GPO state combined with a local setting value does NOT falsely
+///   mark an unmanaged setting as GPO-managed.
 #[cfg(windows)]
 #[derive(Clone, Debug, Default)]
 pub struct WindowsOsLoggingBackend;
@@ -199,37 +315,77 @@ impl OsLoggingBackend for WindowsOsLoggingBackend {
                     .map_err(|e| win_os_log_reg::to_io_error(name, e.code().0, &e))?;
             }
         }
-        // Record Palisade ownership of this subkey outside the OS policy tree.
+        // Record Palisade ownership of this specific `(subkey, name)` setting
+        // outside the OS policy tree.
         if let Ok(tracker) =
             windows_registry::LOCAL_MACHINE.create(win_os_log_reg::OWNED_TRACKER_KEY)
         {
-            let _ = tracker.set_u32(&subkey.to_ascii_lowercase(), 1);
+            let marker = format!(
+                "{}\\{}",
+                subkey.to_ascii_lowercase(),
+                name.to_ascii_lowercase()
+            );
+            let _ = tracker.set_u32(&marker, 1);
         }
         Ok(())
     }
 
-    fn is_gpo_managed(&self, subkey: &str) -> bool {
-        // If Palisade previously created/wrote this subkey, it owns it.
-        if let Ok(tracker) = windows_registry::LOCAL_MACHINE.open(win_os_log_reg::OWNED_TRACKER_KEY)
-            && tracker.get_u32(&subkey.to_ascii_lowercase()).ok() == Some(1)
-        {
+    fn is_gpo_managed(&self, subkey: &str, value_name: &str) -> bool {
+        // Check whether any currently applied machine Group Policy `Registry.pol`
+        // explicitly owns `(subkey, value_name)` directly (a past Palisade write
+        // in OWNED_TRACKER_KEY never overrides a newly applied GPO, and unrelated
+        // GPOs never mark this setting managed).
+        win_gpo_owns_setting(subkey, value_name)
+    }
+}
+
+#[cfg(windows)]
+fn win_gpo_owns_setting(subkey: &str, value_name: &str) -> bool {
+    const MAX_POL_BYTES: u64 = 4 * 1024 * 1024;
+    let check_pol_file = |path: &std::path::Path| -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if meta.len() > MAX_POL_BYTES {
             return false;
         }
-        // Check whether machine Group Policy state exists AND the target policy subkey
-        // already contains at least one pre-existing value managed outside Palisade.
-        let gpo_list_key = format!("{}\\GPO-List", os_ids::GROUP_POLICY_MACHINE);
-        let has_gpo_state = windows_registry::LOCAL_MACHINE.open(&gpo_list_key).is_ok()
-            || windows_registry::LOCAL_MACHINE
-                .open(os_ids::GROUP_POLICY_MACHINE)
-                .is_ok();
-        if !has_gpo_state {
-            return false;
-        }
-        match windows_registry::LOCAL_MACHINE.open(subkey) {
-            Ok(key) => key.values().is_ok_and(|mut vals| vals.next().is_some()),
-            Err(_) => false,
+        std::fs::read(path)
+            .ok()
+            .is_some_and(|bytes| preg_contains_setting(&bytes, subkey, value_name))
+    };
+
+    // Check Local Group Policy machine Registry.pol.
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        let local_pol = std::path::PathBuf::from(sys_root)
+            .join("System32")
+            .join("GroupPolicy")
+            .join("Machine")
+            .join("Registry.pol");
+        if check_pol_file(&local_pol) {
+            return true;
         }
     }
+
+    // Check applied Registry CSE GPOs recorded in machine Group Policy History.
+    if let Ok(hist) =
+        windows_registry::LOCAL_MACHINE.open(os_ids::GROUP_POLICY_REGISTRY_CSE_HISTORY)
+        && let Ok(entries) = hist.keys()
+    {
+        for entry in entries {
+            let entry_path = format!("{}\\{entry}", os_ids::GROUP_POLICY_REGISTRY_CSE_HISTORY);
+            if let Ok(gpo_key) = windows_registry::LOCAL_MACHINE.open(&entry_path)
+                && let Ok(fs_path) = gpo_key.get_string("FileSysPath")
+            {
+                let pol_path = std::path::PathBuf::from(fs_path)
+                    .join("Machine")
+                    .join("Registry.pol");
+                if check_pol_file(&pol_path) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Effective compliance attribution for an OS logging setting (#97).
@@ -661,7 +817,7 @@ fn check_value_key(
     warnings: &mut Vec<String>,
 ) -> io::Result<OsLoggingOwnership> {
     let observed = backend.read_value(subkey, name)?;
-    let gpo = backend.is_gpo_managed(subkey);
+    let gpo = backend.is_gpo_managed(subkey, name);
     if observed.as_ref() == Some(&desired) {
         return Ok(if gpo {
             OsLoggingOwnership::EnabledByGpo
@@ -898,6 +1054,19 @@ fn find_ps_command_end(s: &str) -> usize {
                 in_double = false;
             }
         } else {
+            // Skip PowerShell block comments `<# ... #>` without interpreting quotes inside them.
+            if b == b'<' && bytes.get(i + 1) == Some(&b'#') {
+                if let Some(rel_end) = s[i + 2..].find("#>") {
+                    i = i + 2 + rel_end + 2;
+                    continue;
+                }
+                return bytes.len();
+            }
+            // PowerShell line comment `# ...` runs to end of line; do not parse apostrophes inside it.
+            if b == b'#' {
+                let nl = s[i..].find(['\n', '\r']).map_or(bytes.len(), |x| i + x);
+                return nl;
+            }
             match b {
                 b'\'' => in_single = true,
                 b'"' => in_double = true,
@@ -910,12 +1079,68 @@ fn find_ps_command_end(s: &str) -> usize {
     bytes.len()
 }
 
+/// Returns `true` when byte offset `target_pos` lies inside a PowerShell `#`
+/// line comment on its line (outside quotes).
+fn offset_is_in_ps_line_comment(input: &str, target_pos: usize) -> bool {
+    let line_start = input[..target_pos].rfind(['\n', '\r']).map_or(0, |x| x + 1);
+    let prefix = &input[line_start..target_pos];
+    let bytes = prefix.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'`' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if b == b'<' && bytes.get(i + 1) == Some(&b'#') {
+            if let Some(rel_end) = prefix[i + 2..].find("#>") {
+                i = i + 2 + rel_end + 2;
+                continue;
+            }
+            return true;
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn collect_ps_secure_string_spans(input: &str, spans: &mut Vec<(usize, usize, &'static str)>) {
     let lower = input.to_ascii_lowercase();
     let needle = "convertto-securestring";
     let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find(needle) {
-        let after_cmd = pos + rel + needle.len();
+    while pos < lower.len() {
+        let Some(rel) = lower[pos..].find(needle) else {
+            break;
+        };
+        let cmd_start = pos + rel;
+        if offset_is_in_ps_line_comment(input, cmd_start) {
+            pos = input[cmd_start..]
+                .find(['\n', '\r'])
+                .map_or(input.len(), |x| cmd_start + x + 1);
+            continue;
+        }
+        let after_cmd = cmd_start + needle.len();
         let line_end = after_cmd + find_ps_command_end(&input[after_cmd..]);
         let segment = &input[after_cmd..line_end];
         let seg_lower = &lower[after_cmd..line_end];
@@ -1196,21 +1421,67 @@ fn collect_high_entropy_assignment_spans(
             let vs = i + 1;
             if let Some((s, e)) = next_conn_value_span(input, vs) {
                 let raw = input[s..e].trim_matches(['"', '\'']);
-                if raw.len() >= 24
-                    && !raw.contains('\\')
-                    && !raw.starts_with("http")
-                    && !raw.starts_with('/')
-                    && shannon_entropy(raw) >= 4.0
-                {
+                if is_high_entropy_secret_value(raw) {
                     spans.push((s, e, "high_entropy_secret"));
+                } else {
+                    // Outer value was rejected (for example a URL like
+                    // `https://host/cb?session_id=<secret>`). Scan nested
+                    // assignment delimiters inside `[s..e]` in a single linear
+                    // pass so nested secrets are still redacted in O(n) time.
+                    collect_nested_high_entropy_spans(input, s, e, spans);
                 }
-                // Advance past the entire scanned value token so each value is
-                // evaluated once in linear time even if it contains `=` or `:`.
+                // Advance past the entire scanned outer value token so each byte
+                // is scanned at most once at the outer level (strictly O(n)).
                 i = e.max(vs);
                 continue;
             }
         }
         i += 1;
+    }
+}
+
+fn is_high_entropy_secret_value(raw: &str) -> bool {
+    raw.len() >= 24
+        && !raw.contains('\\')
+        && !raw.starts_with("http")
+        && !raw.starts_with('/')
+        && shannon_entropy(raw) >= 4.0
+}
+
+fn collect_nested_high_entropy_spans(
+    input: &str,
+    start: usize,
+    end: usize,
+    spans: &mut Vec<(usize, usize, &'static str)>,
+) {
+    let bytes = input.as_bytes();
+    let mut j = start;
+    while j < end {
+        if bytes[j] == b'=' || bytes[j] == b':' {
+            let mut val_s = j + 1;
+            while val_s < end && bytes[val_s] == b' ' {
+                val_s += 1;
+            }
+            let mut val_e = val_s;
+            while val_e < end
+                && !bytes[val_e].is_ascii_whitespace()
+                && !matches!(
+                    bytes[val_e],
+                    b'&' | b'?' | b'#' | b';' | b',' | b'"' | b'\'' | b')' | b'=' | b':'
+                )
+            {
+                val_e += 1;
+            }
+            if val_e > val_s {
+                let nested = input[val_s..val_e].trim_matches(['"', '\'']);
+                if is_high_entropy_secret_value(nested) {
+                    spans.push((val_s, val_e, "high_entropy_secret"));
+                }
+                j = val_e;
+                continue;
+            }
+        }
+        j += 1;
     }
 }
 
@@ -1580,6 +1851,7 @@ impl ScriptBlockReassembler {
                 1,
                 1,
                 false,
+                false,
                 frag.is_blocked,
                 frag.timestamp_ms,
             );
@@ -1597,6 +1869,9 @@ impl ScriptBlockReassembler {
                     if let Some(entry) = self.inflight.remove(&oldest)
                         && entry.is_blocked
                     {
+                        // Capacity-evicted partial blocked records retain metadata (and digest
+                        // when capture != Off) but omit source text in both Truncated and Full
+                        // modes so split secrets across missing fragments are never emitted raw.
                         let combined: String = entry.parts.values().map(String::as_str).collect();
                         let parts_received = u32::try_from(entry.parts.len()).unwrap_or(u32::MAX);
                         evicted_blocked.push(self.finalize(
@@ -1607,6 +1882,7 @@ impl ScriptBlockReassembler {
                             combined,
                             parts_received,
                             entry.expected_total,
+                            true,
                             true,
                             true,
                             frag.timestamp_ms,
@@ -1654,6 +1930,7 @@ impl ScriptBlockReassembler {
                     parts_received,
                     entry.expected_total,
                     false,
+                    false,
                     entry.is_blocked,
                     frag.timestamp_ms,
                 )
@@ -1693,6 +1970,7 @@ impl ScriptBlockReassembler {
                     parts_received,
                     entry.expected_total,
                     true,
+                    false,
                     entry.is_blocked,
                     now_ms,
                 ));
@@ -1718,6 +1996,7 @@ impl ScriptBlockReassembler {
         parts_received: u32,
         parts_expected: u32,
         incomplete: bool,
+        omit_text: bool,
         is_blocked: bool,
         now_ms: i64,
     ) -> ReassembledScriptBlock {
@@ -1743,17 +2022,22 @@ impl ScriptBlockReassembler {
             Some(computed_digest)
         };
 
-        let (text, truncated, redacted_spans) = match self.capture_mode {
-            ScriptBlockCaptureMode::Off | ScriptBlockCaptureMode::HashOnly => (None, false, 0),
-            ScriptBlockCaptureMode::Truncated => {
-                let red = self.redactor.redact(&raw_text);
-                let (cut, was_cut) = truncate_str(&red.text, DEFAULT_SCRIPT_BLOCK_TRUNCATE_BYTES);
-                (Some(cut), was_cut, red.redacted_count)
-            }
-            ScriptBlockCaptureMode::Full => {
-                let red = self.redactor.redact(&raw_text);
-                let (cut, was_cut) = truncate_str(&red.text, MAX_SCRIPT_BLOCK_FULL_BYTES);
-                (Some(cut), was_cut, red.redacted_count)
+        let (text, truncated, redacted_spans) = if omit_text {
+            (None, false, 0)
+        } else {
+            match self.capture_mode {
+                ScriptBlockCaptureMode::Off | ScriptBlockCaptureMode::HashOnly => (None, false, 0),
+                ScriptBlockCaptureMode::Truncated => {
+                    let red = self.redactor.redact(&raw_text);
+                    let (cut, was_cut) =
+                        truncate_str(&red.text, DEFAULT_SCRIPT_BLOCK_TRUNCATE_BYTES);
+                    (Some(cut), was_cut, red.redacted_count)
+                }
+                ScriptBlockCaptureMode::Full => {
+                    let red = self.redactor.redact(&raw_text);
+                    let (cut, was_cut) = truncate_str(&red.text, MAX_SCRIPT_BLOCK_FULL_BYTES);
+                    (Some(cut), was_cut, red.redacted_count)
+                }
             }
         };
 
@@ -2165,5 +2449,122 @@ PreviousEngineState=None";
         assert!(flushed[0].incomplete);
         assert_eq!(flushed[0].parts_received, 1);
         assert_eq!(flushed[0].parts_expected, 3);
+    }
+
+    #[test]
+    fn regression_ps_comment_apostrophe_nested_url_secret_evicted_text_and_preg() {
+        let redactor = EnhancedScriptRedactor::default();
+
+        // 1. Apostrophe inside a PowerShell comment must NOT swallow a following
+        //    `ConvertTo-SecureString` secret.
+        let ps_comment =
+            "# don't skip next line\nConvertTo-SecureString 'AfterCommentSec!' -AsPlainText -Force";
+        let ps_res = redactor.redact(ps_comment);
+        assert!(!ps_res.text.contains("AfterCommentSec!"));
+        assert!(ps_res.text.contains("[REDACTED:ps_secure_string:"));
+
+        // 2. High-entropy secret nested inside a URL query param is redacted.
+        let nested_tok = ["qW8eR4tY", "2uI6oP0a", "S3dF7gH1", "jK5lZ9xC"].concat();
+        let url_sample = format!("url=https://api.example/v1/login?session_id={nested_tok}&mode=1");
+        let url_res = redactor.redact(&url_sample);
+        assert!(
+            !url_res.text.contains(&nested_tok),
+            "nested URL query token must be redacted: {}",
+            url_res.text
+        );
+
+        // 3. Capacity-evicted partial blocked script block omits raw `text` even in `Full` mode.
+        let mut full_cap1 = ScriptBlockReassembler::new(
+            1,
+            30_000,
+            4,
+            ScriptBlockCaptureMode::Full,
+            EnhancedScriptRedactor::default(),
+        );
+        let _ = full_cap1.ingest(ScriptBlockFragment {
+            pid: 88,
+            script_block_id: "blocked-full-evict".to_owned(),
+            message_number: 1,
+            message_total: 2,
+            text: "ConvertTo-SecureString 'PartialHalfOnly".to_owned(),
+            path: None,
+            user: Some("u1".to_owned()),
+            timestamp_ms: 1_000,
+            is_blocked: true,
+        });
+        let out = full_cap1.ingest(ScriptBlockFragment {
+            pid: 89,
+            script_block_id: "new-block".to_owned(),
+            message_number: 1,
+            message_total: 2,
+            text: "Write-Output 1".to_owned(),
+            path: None,
+            user: Some("u2".to_owned()),
+            timestamp_ms: 2_000,
+            is_blocked: false,
+        });
+        assert_eq!(out.evicted_blocked.len(), 1);
+        assert!(out.evicted_blocked[0].incomplete);
+        assert!(out.evicted_blocked[0].sha256.is_some());
+        assert!(
+            out.evicted_blocked[0].text.is_none(),
+            "capacity-evicted partial blocked block must omit text"
+        );
+
+        // 4. PReg (`Registry.pol`) parser matches exact `(subkey, value_name)` and ignores
+        //    unrelated values and `**del.*` deletion entries.
+        fn utf16le_nul(s: &str) -> Vec<u8> {
+            let mut out = Vec::new();
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+        fn push_preg_entry(buf: &mut Vec<u8>, key: &str, value: &str, data: &[u8]) {
+            buf.extend_from_slice(&(b'[' as u16).to_le_bytes());
+            buf.extend_from_slice(&utf16le_nul(key));
+            buf.extend_from_slice(&(b';' as u16).to_le_bytes());
+            buf.extend_from_slice(&utf16le_nul(value));
+            buf.extend_from_slice(&(b';' as u16).to_le_bytes());
+            buf.extend_from_slice(&4u32.to_le_bytes()); // REG_DWORD
+            buf.extend_from_slice(&(b';' as u16).to_le_bytes());
+            buf.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+            buf.extend_from_slice(&(b';' as u16).to_le_bytes());
+            buf.extend_from_slice(data);
+            buf.extend_from_slice(&(b']' as u16).to_le_bytes());
+        }
+
+        let mut pol = Vec::new();
+        pol.extend_from_slice(b"PReg");
+        pol.extend_from_slice(&1u32.to_le_bytes());
+        push_preg_entry(
+            &mut pol,
+            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+            "EnableScriptBlockLogging",
+            &1u32.to_le_bytes(),
+        );
+        push_preg_entry(
+            &mut pol,
+            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+            "**del.EnableScriptBlockInvocationLogging",
+            &[],
+        );
+
+        assert!(preg_contains_setting(
+            &pol,
+            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+            "EnableScriptBlockLogging"
+        ));
+        assert!(!preg_contains_setting(
+            &pol,
+            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+            "EnableScriptBlockInvocationLogging"
+        ));
+        assert!(!preg_contains_setting(
+            &pol,
+            os_ids::PS_CORE_SCRIPT_BLOCK_LOGGING_POLICY,
+            "EnableScriptBlockLogging"
+        ));
     }
 }

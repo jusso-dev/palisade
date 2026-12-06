@@ -7,11 +7,13 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use palisade_core::path::VolumeMap;
+use palisade_policy::bundle::LoadedPolicy;
 use palisade_policy::decision::TraceId;
 use palisade_policy::engine::Snapshot;
+use palisade_policy::evaluate::Evaluator;
 use palisade_policy::facts::PathVariables;
 use palisade_policy::mode::DeviceState;
-use palisade_policy::model::{Mode, PolicyDocument};
+use palisade_policy::model::Mode;
 use palisade_policy::scripts::ScriptSettings;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -180,6 +182,7 @@ struct CorrelationSlot {
     record: CorrelatedScriptEvent,
     has_agent_verdict: bool,
     correlation_id: Option<String>,
+    correlation_source: Option<NativeEventSource>,
     last_updated_ms: i64,
 }
 
@@ -238,6 +241,7 @@ impl ScriptEventCorrelator {
             verdict.target_sha256.as_deref(),
             verdict.target_path.as_deref(),
             None,
+            None,
             false,
         ) && let Some(slot) = self.slots.get_mut(idx)
         {
@@ -275,6 +279,7 @@ impl ScriptEventCorrelator {
             },
             has_agent_verdict: true,
             correlation_id: None,
+            correlation_source: None,
             last_updated_ms: ts,
         });
         emitted
@@ -299,6 +304,7 @@ impl ScriptEventCorrelator {
             native.target_sha256.as_deref(),
             native.target_path.as_deref(),
             native.correlation_id.as_deref(),
+            Some(native.source),
             true,
         ) && let Some(slot) = self.slots.get_mut(idx)
         {
@@ -308,6 +314,7 @@ impl ScriptEventCorrelator {
             }
             if slot.correlation_id.is_none() && native.correlation_id.is_some() {
                 slot.correlation_id = native.correlation_id;
+                slot.correlation_source = Some(native.source);
             }
             if slot.record.signer_name.is_none() && native.signer_name.is_some() {
                 slot.record.signer_name = native.signer_name;
@@ -347,6 +354,7 @@ impl ScriptEventCorrelator {
         let id = format!("native-{}", self.next_synthetic_id);
         self.next_synthetic_id += 1;
         let ts = native.timestamp_ms;
+        let corr_source = native.correlation_id.as_ref().map(|_| native.source);
         self.slots.push_back(CorrelationSlot {
             record: CorrelatedScriptEvent {
                 event_id: id,
@@ -369,6 +377,7 @@ impl ScriptEventCorrelator {
             },
             has_agent_verdict: false,
             correlation_id: native.correlation_id,
+            correlation_source: corr_source,
             last_updated_ms: ts,
         });
         emitted
@@ -400,6 +409,7 @@ impl ScriptEventCorrelator {
         self.slots.len()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn find_matching_slot_index(
         &self,
         pid: u32,
@@ -407,6 +417,7 @@ impl ScriptEventCorrelator {
         sha256: Option<&str>,
         path: Option<&str>,
         correlation_id: Option<&str>,
+        native_source: Option<NativeEventSource>,
         allow_agent_slots: bool,
     ) -> Option<usize> {
         let window = self.window_ms.unsigned_abs();
@@ -424,6 +435,14 @@ impl ScriptEventCorrelator {
                 if timestamp_ms.abs_diff(slot.record.timestamp_ms) > window {
                     return false;
                 }
+                // Reject candidates with differing correlation IDs in the same native namespace.
+                if let (Some(src), Some(slot_src)) = (native_source, slot.correlation_source)
+                    && src == slot_src
+                    && let (Some(a), Some(b)) = (slot.correlation_id.as_deref(), correlation_id)
+                    && !a.eq_ignore_ascii_case(b)
+                {
+                    return false;
+                }
                 // Reject match whenever both digests are present and disagree, even if paths match.
                 if let (Some(a), Some(b)) = (slot.record.target_sha256.as_deref(), sha256)
                     && !a.eq_ignore_ascii_case(b)
@@ -439,13 +458,16 @@ impl ScriptEventCorrelator {
             return None;
         }
 
-        // 1. Prefer native correlation identifier when present on both sides.
+        // 1. Prefer native correlation identifier when present on both sides (same namespace).
         if let Some(cid) = correlation_id
             && let Some(&idx) = eligible.iter().find(|&&i| {
-                self.slots[i]
-                    .correlation_id
-                    .as_deref()
-                    .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
+                (native_source.is_none()
+                    || self.slots[i].correlation_source.is_none()
+                    || self.slots[i].correlation_source == native_source)
+                    && self.slots[i]
+                        .correlation_id
+                        .as_deref()
+                        .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
             })
         {
             return Some(idx);
@@ -702,6 +724,38 @@ pub struct ScriptE8SelfTestReport {
     pub probes: Vec<ScriptSelfTestProbeResult>,
 }
 
+/// Immutable policy source evaluated and fingerprinted by [`ScriptE8SelfTest`] (#103).
+///
+/// Couples the evaluator with its document and resolved library fingerprint so
+/// `policy_snapshot_hash` distinguishes snapshots that share the same policy
+/// document, script settings, and mode while differing in resolved library
+/// contents.
+#[derive(Clone, Copy)]
+pub enum SelfTestPolicySource<'a> {
+    /// Loaded policy bundle carrying `bundle_hash` and `SectionHashes` (document,
+    /// resolved libraries, source revisions, and governance metadata).
+    Loaded(&'a LoadedPolicy),
+    /// Standalone compiled [`Snapshot`] with an optional fingerprint of any
+    /// resolved scope/set libraries bound into the snapshot.
+    Snapshot {
+        /// Compiled policy snapshot.
+        snapshot: &'a Snapshot,
+        /// Optional deterministic fingerprint of resolved library contents.
+        resolved_library_hash: Option<&'a str>,
+    },
+}
+
+impl<'a> SelfTestPolicySource<'a> {
+    /// Returns the compiled policy evaluator bound to this policy source.
+    #[must_use]
+    pub fn evaluator(&self) -> &'a Evaluator<'a> {
+        match self {
+            Self::Loaded(loaded) => loaded.snapshot().evaluator(),
+            Self::Snapshot { snapshot, .. } => snapshot.evaluator(),
+        }
+    }
+}
+
 /// Inputs required to execute [`ScriptE8SelfTest::run`] without mutating host files.
 pub struct ScriptE8SelfTestContext<'a> {
     /// Host identifier for evidence output.
@@ -710,9 +764,9 @@ pub struct ScriptE8SelfTestContext<'a> {
     pub executed_at_ms: i64,
     /// Policy settings under test.
     pub settings: &'a ScriptSettings,
-    /// Compiled policy snapshot under test (couples the evaluator and policy document
-    /// so `policy_snapshot_hash` is derived from the exact policy evaluated).
-    pub snapshot: &'a Snapshot,
+    /// Immutable compiled policy source under test (loaded bundle or snapshot +
+    /// resolved library fingerprint).
+    pub policy: SelfTestPolicySource<'a>,
     /// Effective device state (mode/connectivity).
     pub device_state: &'a DeviceState,
     /// Latest PowerShell hardening compliance report (#94).
@@ -1027,11 +1081,8 @@ impl ScriptE8SelfTest {
             .iter()
             .all(|p| p.status == SelfTestProbeStatus::Passed);
 
-        let policy_snapshot_hash = compute_policy_snapshot_hash(
-            ctx.snapshot.policy().document(),
-            ctx.settings,
-            ctx.device_state.mode,
-        );
+        let policy_snapshot_hash =
+            compute_policy_snapshot_hash(ctx.policy, ctx.settings, ctx.device_state.mode);
 
         Ok(ScriptE8SelfTestReport {
             executed_at_ms: ctx.executed_at_ms,
@@ -1071,7 +1122,7 @@ fn run_adapter_probe(
             &inv,
             &BTreeMap::<String, TargetIdentityOverride>::new(),
             ctx.settings,
-            ctx.snapshot.evaluator(),
+            ctx.policy.evaluator(),
             vars,
             vols,
             ctx.device_state,
@@ -1129,6 +1180,8 @@ fn probe_ps_v2_blocked(guard: &LolbinRuntimeGuard, now_ms: i64) -> bool {
             command_line: "powershell.exe -Version 2 -Command 1".to_owned(),
             user_sid: Some("S-1-5-21-0-0-0-1999".to_owned()),
             is_admin: false,
+            device_hostname: None,
+            device_groups: Vec::new(),
             now_ms,
             active_relaxations: Vec::new(),
         },
@@ -1200,6 +1253,8 @@ fn probe_child_block(
             command_line: cmdline.to_owned(),
             user_sid: Some("S-1-5-21-0-0-0-1999".to_owned()),
             is_admin: false,
+            device_hostname: None,
+            device_groups: Vec::new(),
             now_ms,
             active_relaxations: Vec::new(),
         },
@@ -1209,12 +1264,40 @@ fn probe_child_block(
 }
 
 fn compute_policy_snapshot_hash(
-    document: &PolicyDocument,
+    source: SelfTestPolicySource<'_>,
     settings: &ScriptSettings,
     mode: Mode,
 ) -> String {
-    let serialized = serde_json::to_vec(&(document, settings, mode)).unwrap_or_default();
-    let digest = Sha256::digest(&serialized);
+    let mut hasher = Sha256::new();
+    match source {
+        SelfTestPolicySource::Loaded(loaded) => {
+            hasher.update(b"loaded\0");
+            hasher.update(loaded.bundle_hash());
+            let sec = loaded.sections();
+            hasher.update(sec.document);
+            hasher.update(sec.libraries);
+            hasher.update(sec.source_revisions);
+            hasher.update(sec.metadata_digest);
+            let doc_bytes = serde_json::to_vec(loaded.policy().document()).unwrap_or_default();
+            hasher.update(doc_bytes);
+        }
+        SelfTestPolicySource::Snapshot {
+            snapshot,
+            resolved_library_hash,
+        } => {
+            hasher.update(b"snapshot\0");
+            let doc_bytes = serde_json::to_vec(snapshot.policy().document()).unwrap_or_default();
+            hasher.update(doc_bytes);
+            if let Some(lib_hash) = resolved_library_hash {
+                hasher.update(b"\0lib:");
+                hasher.update(lib_hash.as_bytes());
+            }
+        }
+    }
+    hasher.update(b"\0settings:");
+    let cfg_bytes = serde_json::to_vec(&(settings, mode)).unwrap_or_default();
+    hasher.update(cfg_bytes);
+    let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
     for b in digest {
         use std::fmt::Write as _;
@@ -1506,12 +1589,15 @@ mod tests {
             lockdown: false,
         };
 
-        // 1. Fully hardened host passes all 10 E8 script probes!
+        // 1. Fully hardened host passes all E8 script probes!
         let ctx = ScriptE8SelfTestContext {
             host_id: "host-01",
             executed_at_ms: 1_700_000_000_000,
             settings: &settings,
-            snapshot: &snap_v1,
+            policy: SelfTestPolicySource::Snapshot {
+                snapshot: &snap_v1,
+                resolved_library_hash: Some("lib-hash-a"),
+            },
             device_state: &state,
             powershell_report: &ps_report,
             os_logging_report: &log_report,
@@ -1527,13 +1613,30 @@ mod tests {
         assert_eq!(report.ism_control_pass.get("ISM-1657"), Some(&true));
         assert_eq!(report.ism_control_pass.get("ISM-1622"), Some(&true));
 
-        // Policy snapshot hash distinguishes distinct compiled policies (even with same settings & mode).
+        // Policy snapshot hash distinguishes distinct compiled policies (even with same settings & mode)
+        // AND distinct resolved library digests for the same policy document.
         let ctx_v2 = ScriptE8SelfTestContext {
-            snapshot: &snap_v2,
+            policy: SelfTestPolicySource::Snapshot {
+                snapshot: &snap_v2,
+                resolved_library_hash: Some("lib-hash-a"),
+            },
             ..ctx
         };
         let report_v2 = ScriptE8SelfTest::run(&ctx_v2).unwrap();
         assert_ne!(report.policy_snapshot_hash, report_v2.policy_snapshot_hash);
+
+        let ctx_diff_lib = ScriptE8SelfTestContext {
+            policy: SelfTestPolicySource::Snapshot {
+                snapshot: &snap_v1,
+                resolved_library_hash: Some("lib-hash-b"),
+            },
+            ..ctx
+        };
+        let report_diff_lib = ScriptE8SelfTest::run(&ctx_diff_lib).unwrap();
+        assert_ne!(
+            report.policy_snapshot_hash,
+            report_diff_lib.policy_snapshot_hash
+        );
 
         // ISM-1623 and ISM-1889 are reported independently while overall_passed fails if either fails.
         let sbl_only_log_report = OsLoggingPlanner::plan_with_evidence(
@@ -1663,5 +1766,38 @@ mod tests {
         assert!(!all[0].notify_tray);
         assert_eq!(all[1].severity, ScriptEventSeverity::Critical);
         assert!(all[1].notify_tray);
+    }
+
+    #[test]
+    fn correlator_keeps_distinct_same_source_correlation_ids_separate_even_with_same_sha256() {
+        let mut corr = ScriptEventCorrelator::default();
+        let sha = "c".repeat(64);
+        corr.ingest_native_event(NativeScriptEvent {
+            source: NativeEventSource::CodeIntegrity,
+            event_id: 3077,
+            record_id: Some(201),
+            correlation_id: Some("ci-exec-1".to_owned()),
+            timestamp_ms: 20_000,
+            pid: 7001,
+            target_path: Some(r"C:\Temp\repeat.vbs".to_owned()),
+            target_sha256: Some(sha.clone()),
+            signer_name: None,
+            cmdline_redacted: None,
+            summary: None,
+        });
+        corr.ingest_native_event(NativeScriptEvent {
+            source: NativeEventSource::CodeIntegrity,
+            event_id: 3077,
+            record_id: Some(202),
+            correlation_id: Some("ci-exec-2".to_owned()),
+            timestamp_ms: 20_100,
+            pid: 7001,
+            target_path: Some(r"C:\Temp\repeat.vbs".to_owned()),
+            target_sha256: Some(sha),
+            signer_name: None,
+            cmdline_redacted: None,
+            summary: None,
+        });
+        assert_eq!(corr.buffered_count(), 2);
     }
 }

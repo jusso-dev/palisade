@@ -72,6 +72,8 @@ pub const NETLOGON_PARAMETERS: &str = r"SYSTEM\CurrentControlSet\Services\Netlog
 /// Machine Group Policy state key (computer identity metadata).
 pub const GROUP_POLICY_MACHINE: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\State\Machine";
+/// Machine Group Policy Registry CSE history key listing applied Administrative Template GPOs (#97).
+pub const GROUP_POLICY_REGISTRY_CSE_HISTORY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History\{35378EAC-683F-11D2-A89A-00C04FBBCFA2}";
 /// Agent settings registry key for VDI persistent ID overrides.
 pub const AGENT_SETTINGS: &str = r"SOFTWARE\Palisade\Agent";
 /// Volatile/non-persistent boot hint (`MiniNT`).
