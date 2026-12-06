@@ -72,8 +72,10 @@ registered in `palisade-cli` and dispatching to `palisade-agent --selftest-e8` /
   relaxation state as unknown and refuses by default; passing `--force-non-representative` allows
   an offline policy-simulation run and stamps `representative: false`.
 - **Verifiable evidence signing**: Supply a protected persistent HMAC key (>= 32 bytes or 64 hex
-  chars) via `--signing-key-file <path|->` (or `<data_dir>/selftest_e8.key`) so the emitted JSON
-  evidence artefact can be independently verified with `E8EvidenceReport::verify_signature`.
+  chars) with `--json` so the command emits a signed JSON evidence artefact that can be
+  independently verified with `E8EvidenceReport::verify_signature` (e.g.
+  `pal selftest e8 --json --force-non-representative --signing-key-file <path|->`, or using
+  `<data_dir>/selftest_e8.key`).
 - Note the `execution_mode` field in the signed evidence report: offline CLI invocation runs in
   `policy_simulation` mode (evaluating a single pinned `PolicyCache` snapshot across all 16 E8 file
   types and both ISM-1870 / ISM-1871 location classes, returning `simulated_blocked` without

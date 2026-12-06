@@ -615,15 +615,12 @@ fn selftest_cmd(args: &cli::Args) -> ExitCode {
 
 /// `--selftest-e8`: runs the Essential Eight coverage self-test (`pal selftest e8`, #103, #230).
 fn selftest_e8_cmd(args: &cli::Args) -> ExitCode {
-    use std::io::Read as _;
-
     use palisade_agent::{
         admin, health,
         health::selftest_e8::{E8SelfTestRunner, ExecutionGuardState},
         platform::SystemClock,
     };
     use palisade_proto::events::Timestamp;
-    use zeroize::Zeroizing;
 
     let config = match admin_config(args) {
         Ok(loaded) => loaded.config,
@@ -653,15 +650,18 @@ fn selftest_e8_cmd(args: &cli::Args) -> ExitCode {
         return ExitCode::from(2);
     };
     let raw_key_bytes = if key_path.as_os_str() == "-" {
-        let mut buf = Zeroizing::new(Vec::new());
-        if let Err(e) = std::io::stdin().take(4096).read_to_end(&mut buf) {
-            eprintln!("palisade-agent: cannot read --signing-key-file from stdin: {e}");
-            return ExitCode::from(2);
+        match read_bounded_signing_key(std::io::stdin(), MAX_SELFTEST_SIGNING_KEY_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("palisade-agent: cannot read --signing-key-file from stdin: {e}");
+                return ExitCode::from(2);
+            }
         }
-        buf
     } else {
-        match std::fs::read(&key_path) {
-            Ok(bytes) => Zeroizing::new(bytes),
+        match std::fs::File::open(&key_path)
+            .and_then(|f| read_bounded_signing_key(f, MAX_SELFTEST_SIGNING_KEY_BYTES))
+        {
+            Ok(bytes) => bytes,
             Err(e) => {
                 eprintln!(
                     "palisade-agent: cannot read E8 evidence signing key `{}` ({e}); supply a protected persistent key via --signing-key-file <path|->",
@@ -734,6 +734,27 @@ fn selftest_e8_cmd(args: &cli::Args) -> ExitCode {
     } else {
         ExitCode::from(3)
     }
+}
+
+const MAX_SELFTEST_SIGNING_KEY_BYTES: usize = 4096;
+
+/// Reads up to `max_bytes + 1` bytes from `reader` and rejects oversized input
+/// instead of silently truncating a signing key prefix.
+fn read_bounded_signing_key(
+    reader: impl std::io::Read,
+    max_bytes: usize,
+) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::Read as _;
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    reader.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("signing key exceeds maximum length of {max_bytes} bytes"),
+        ));
+    }
+    Ok(buf)
 }
 
 /// Decodes an E8 evidence HMAC key file: accepts trimmed even-length hex (>= 64 hex chars)
@@ -1011,4 +1032,22 @@ fn simulate(_: &cli::Args) -> ExitCode {
          `cargo run -p palisade-agent --features test-util -- --simulate`"
     );
     ExitCode::from(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_signing_key_accepts_exact_limit_and_rejects_oversized() {
+        let exact = vec![0xABu8; MAX_SELFTEST_SIGNING_KEY_BYTES];
+        let got = read_bounded_signing_key(&exact[..], MAX_SELFTEST_SIGNING_KEY_BYTES)
+            .expect("exact limit must succeed");
+        assert_eq!(got.len(), MAX_SELFTEST_SIGNING_KEY_BYTES);
+
+        let oversized = vec![0xABu8; MAX_SELFTEST_SIGNING_KEY_BYTES + 1];
+        let err = read_bounded_signing_key(&oversized[..], MAX_SELFTEST_SIGNING_KEY_BYTES)
+            .expect_err("oversized key must be rejected instead of silently truncated");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
 }

@@ -368,10 +368,16 @@ impl DllEvaluator {
 
     /// Returns the `palisade-fileid` identity tiers required on loaded libraries to
     /// evaluate this DLL policy (hash, signer, metadata, and ACL checks).
+    ///
+    /// Inheritance-only `Classify | Hash | Trust` tiers for [`LibraryInheritanceMode::SameSignerSameDir`]
+    /// are requested only when `host_approved_by_strong_identity` is `true` so unapproved
+    /// hosts do not incur unnecessary signature verification. Explicit DLL rule tiers and
+    /// elevated hijack ACL tiers are always preserved.
     #[must_use]
     pub fn required_library_tiers(
         &self,
         host_is_elevated_or_system: bool,
+        host_approved_by_strong_identity: bool,
     ) -> palisade_fileid::identity::Tiers {
         use palisade_fileid::identity::{Tier, Tiers};
 
@@ -392,7 +398,9 @@ impl DllEvaluator {
                 LibraryMatcher::PathGlob { .. } | LibraryMatcher::FileName { .. } => {}
             }
         }
-        if self.config.inheritance_mode == LibraryInheritanceMode::SameSignerSameDir {
+        if host_approved_by_strong_identity
+            && self.config.inheritance_mode == LibraryInheritanceMode::SameSignerSameDir
+        {
             tiers.insert(Tier::Classify);
             tiers.insert(Tier::Hash);
             tiers.insert(Tier::Trust);
@@ -893,5 +901,49 @@ mod tests {
             "S-1-5-21-1",
             10_000 + ALLOW_DEDUP_WINDOW_SECS
         ));
+    }
+
+    #[test]
+    fn required_library_tiers_gates_inheritance_on_host_approval() {
+        use palisade_fileid::identity::{Tier, Tiers};
+
+        // Default SameSignerSameDir with no explicit rules: unapproved non-elevated
+        // host needs no extra tiers; approved host requests Classify|Hash|Trust;
+        // elevated unapproved host still requests Context for hijack ACL protection.
+        let default_eval = DllEvaluator::new(DllPolicyConfig::default());
+        assert_eq!(
+            default_eval.required_library_tiers(false, false),
+            Tiers::EMPTY
+        );
+        let elevated_only = default_eval.required_library_tiers(true, false);
+        assert!(elevated_only.contains(Tier::Context));
+        assert!(!elevated_only.contains(Tier::Trust));
+        let approved = default_eval.required_library_tiers(false, true);
+        assert!(approved.contains(Tier::Classify));
+        assert!(approved.contains(Tier::Hash));
+        assert!(approved.contains(Tier::Trust));
+        assert!(!approved.contains(Tier::Context));
+
+        // Explicit publisher+product rule still requests Classify|Hash|Trust|Deep even
+        // when host is unapproved.
+        let explicit_eval = DllEvaluator::new(DllPolicyConfig {
+            rules: vec![HostScopedDllRule {
+                rule_id: "r1".into(),
+                action: VerdictAction::Deny,
+                is_blocklist: false,
+                exempt_from_elevated_hijack_check: false,
+                host: HostMatcher::Any,
+                library: LibraryMatcher::Publisher {
+                    subject: "CN=Acme".into(),
+                    product: Some("Suite".into()),
+                },
+            }],
+            ..Default::default()
+        });
+        let explicit_tiers = explicit_eval.required_library_tiers(false, false);
+        assert!(explicit_tiers.contains(Tier::Classify));
+        assert!(explicit_tiers.contains(Tier::Hash));
+        assert!(explicit_tiers.contains(Tier::Trust));
+        assert!(explicit_tiers.contains(Tier::Deep));
     }
 }

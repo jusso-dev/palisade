@@ -362,23 +362,42 @@ pub enum Event3114Tag {
     Confirmed,
 }
 
+/// Retention window (microseconds) applied relative to the monotonic event-time
+/// watermark before pruning `3114` correlation entries, providing bounded tolerance
+/// for out-of-order record delivery while keeping the 1-second event-time pair
+/// check ([`EVENT_3114_DEDUP_WINDOW_MICROS`]) strict.
+pub const EVENT_3114_RETENTION_WINDOW_MICROS: i64 = 5_000_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LastEvent3114 {
     timestamp_micros: i64,
-    record_id: Option<u64>,
-    last_tag: Event3114Tag,
+    seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeenEvent3114 {
+    timestamp_micros: i64,
+    tag: Event3114Tag,
+    seq: u64,
 }
 
 /// Bounded, expiring deduplicator for OS-native dynamic-code security event `3114` (#109).
 ///
 /// A single isolated `3114` event is tagged [`Event3114Tag::LikelyFalsePositive`];
-/// a second distinct event for the same `(pid, assembly_key)` within 1 second is tagged
-/// [`Event3114Tag::Confirmed`]. Entries older than [`EVENT_3114_DEDUP_WINDOW_MICROS`] are
-/// pruned and total retained entries are capped at `max_entries` (default [`MAX_EVENT_3114_ENTRIES`]).
+/// a second distinct event for the same non-empty `(pid, assembly_key)` within 1 second
+/// is tagged [`Event3114Tag::Confirmed`]. Original classifications are retained by
+/// source `record_id` separately from the latest assembly observation so replays
+/// return their original tag without mutating `last_seen`. Expiry uses a monotonic
+/// event-time watermark plus [`EVENT_3114_RETENTION_WINDOW_MICROS`] tolerance so out-of-order
+/// records cannot wipe active entries, while total retained keys are capped at
+/// `max_entries` (default [`MAX_EVENT_3114_ENTRIES`]).
 #[derive(Clone, Debug)]
 pub struct DynamicCode3114Deduplicator {
     max_entries: usize,
+    next_seq: u64,
+    watermark_micros: Option<i64>,
     last_seen: BTreeMap<(u32, String), LastEvent3114>,
+    seen_records: BTreeMap<u64, SeenEvent3114>,
 }
 
 impl Default for DynamicCode3114Deduplicator {
@@ -399,7 +418,10 @@ impl DynamicCode3114Deduplicator {
     pub fn with_capacity(max_entries: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
+            next_seq: 0,
+            watermark_micros: None,
             last_seen: BTreeMap::new(),
+            seen_records: BTreeMap::new(),
         }
     }
 
@@ -417,6 +439,9 @@ impl DynamicCode3114Deduplicator {
 
     /// Classifies a `3114` record without mutating correlation state (so failed
     /// projections or sink refusals can retry without self-confirming).
+    ///
+    /// Empty `assembly_key` values never confirm a pair. Previously committed
+    /// `record_id` values return their original tag throughout the retention window.
     #[must_use]
     pub fn classify_record(
         &self,
@@ -425,30 +450,30 @@ impl DynamicCode3114Deduplicator {
         timestamp_micros: i64,
         record_id: Option<u64>,
     ) -> Event3114Tag {
-        let key = (pid, assembly_key.trim().to_ascii_lowercase());
+        let normalized_key = assembly_key.trim().to_ascii_lowercase();
+        if normalized_key.is_empty() {
+            return Event3114Tag::LikelyFalsePositive;
+        }
+        // Idempotent by source record ID across the replay window, independent of
+        // newer observations that may have advanced `last_seen`.
+        if let Some(rid) = record_id
+            && let Some(seen) = self.seen_records.get(&rid)
+        {
+            return seen.tag;
+        }
+        let key = (pid, normalized_key);
+        let window = u64::try_from(EVENT_3114_DEDUP_WINDOW_MICROS).unwrap_or(0);
         match self.last_seen.get(&key) {
-            Some(prev) => {
-                // Idempotent by source record ID: a replayed record never confirms itself.
-                if let (Some(rid), Some(prev_rid)) = (record_id, prev.record_id)
-                    && rid == prev_rid
-                {
-                    return prev.last_tag;
-                }
-                if timestamp_micros >= prev.timestamp_micros
-                    && timestamp_micros.saturating_sub(prev.timestamp_micros)
-                        <= EVENT_3114_DEDUP_WINDOW_MICROS
-                {
-                    Event3114Tag::Confirmed
-                } else {
-                    Event3114Tag::LikelyFalsePositive
-                }
+            Some(prev) if timestamp_micros.abs_diff(prev.timestamp_micros) <= window => {
+                Event3114Tag::Confirmed
             }
-            None => Event3114Tag::LikelyFalsePositive,
+            _ => Event3114Tag::LikelyFalsePositive,
         }
     }
 
     /// Commits a classified `3114` record after downstream projection succeeds, pruning
-    /// entries older than [`EVENT_3114_DEDUP_WINDOW_MICROS`] and enforcing `max_entries`.
+    /// entries older than [`EVENT_3114_RETENTION_WINDOW_MICROS`] relative to the
+    /// monotonic watermark and enforcing `max_entries`.
     pub fn commit_record(
         &mut self,
         pid: u32,
@@ -457,35 +482,76 @@ impl DynamicCode3114Deduplicator {
         record_id: Option<u64>,
         tag: Event3114Tag,
     ) {
-        self.prune_expired(timestamp_micros);
-        let key = (pid, assembly_key.trim().to_ascii_lowercase());
-        if let Some(prev) = self.last_seen.get(&key)
-            && let (Some(rid), Some(prev_rid)) = (record_id, prev.record_id)
-            && rid == prev_rid
+        let normalized_key = assembly_key.trim().to_ascii_lowercase();
+        if normalized_key.is_empty() {
+            return;
+        }
+        // A replayed record_id keeps its original classification and never mutates `last_seen`.
+        if let Some(rid) = record_id
+            && self.seen_records.contains_key(&rid)
         {
             return;
         }
-        if !self.last_seen.contains_key(&key) {
-            while self.last_seen.len() >= self.max_entries {
-                let oldest_key = self
-                    .last_seen
+        self.watermark_micros = Some(
+            self.watermark_micros
+                .map_or(timestamp_micros, |w| w.max(timestamp_micros)),
+        );
+        self.prune_expired();
+
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+
+        if let Some(rid) = record_id {
+            let max_seen = self.max_entries.saturating_mul(2).max(2);
+            while self.seen_records.len() >= max_seen {
+                let oldest_rid = self
+                    .seen_records
                     .iter()
-                    .min_by_key(|(_, entry)| entry.timestamp_micros)
-                    .map(|(k, _)| k.clone());
-                match oldest_key {
+                    .min_by_key(|(_, entry)| (entry.timestamp_micros, entry.seq))
+                    .map(|(k, _)| *k);
+                match oldest_rid {
                     Some(k) => {
-                        self.last_seen.remove(&k);
+                        self.seen_records.remove(&k);
                     }
                     None => break,
                 }
+            }
+            self.seen_records.insert(
+                rid,
+                SeenEvent3114 {
+                    timestamp_micros,
+                    tag,
+                    seq,
+                },
+            );
+        }
+
+        let key = (pid, normalized_key);
+        if let Some(prev) = self.last_seen.get_mut(&key) {
+            if timestamp_micros >= prev.timestamp_micros {
+                prev.timestamp_micros = timestamp_micros;
+                prev.seq = seq;
+            }
+            return;
+        }
+        while self.last_seen.len() >= self.max_entries {
+            let oldest_key = self
+                .last_seen
+                .iter()
+                .min_by_key(|(_, entry)| (entry.timestamp_micros, entry.seq))
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(k) => {
+                    self.last_seen.remove(&k);
+                }
+                None => break,
             }
         }
         self.last_seen.insert(
             key,
             LastEvent3114 {
                 timestamp_micros,
-                record_id,
-                last_tag: tag,
+                seq,
             },
         );
     }
@@ -497,12 +563,15 @@ impl DynamicCode3114Deduplicator {
         tag
     }
 
-    fn prune_expired(&mut self, now_micros: i64) {
-        self.last_seen.retain(|_, entry| {
-            now_micros >= entry.timestamp_micros
-                && now_micros.saturating_sub(entry.timestamp_micros)
-                    <= EVENT_3114_DEDUP_WINDOW_MICROS
-        });
+    fn prune_expired(&mut self) {
+        let Some(watermark) = self.watermark_micros else {
+            return;
+        };
+        let cutoff = watermark.saturating_sub(EVENT_3114_RETENTION_WINDOW_MICROS);
+        self.last_seen
+            .retain(|_, entry| entry.timestamp_micros >= cutoff);
+        self.seen_records
+            .retain(|_, entry| entry.timestamp_micros >= cutoff);
     }
 }
 
@@ -736,17 +805,75 @@ mod tests {
             Event3114Tag::Confirmed
         );
 
-        // Replaying the same record_id never self-confirms.
+        // Replaying an earlier record_id after a newer record updated `last_seen`
+        // still returns the earlier record's original tag without mutating `last_seen`,
+        // and a third distinct record_id still confirms a pair.
         let t1 = bounded.classify_record(9, "replay.dll", 2_000_000, Some(77));
         assert_eq!(t1, Event3114Tag::LikelyFalsePositive);
         bounded.commit_record(9, "replay.dll", 2_000_000, Some(77), t1);
+        let t2 = bounded.classify_record(9, "replay.dll", 2_200_000, Some(78));
+        assert_eq!(t2, Event3114Tag::Confirmed);
+        bounded.commit_record(9, "replay.dll", 2_200_000, Some(78), t2);
+        // Replaying record 77 returns its original LikelyFalsePositive and does NOT regress last_seen!
         assert_eq!(
             bounded.classify_record(9, "replay.dll", 2_000_000, Some(77)),
             Event3114Tag::LikelyFalsePositive
         );
+        bounded.commit_record(
+            9,
+            "replay.dll",
+            2_000_000,
+            Some(77),
+            Event3114Tag::LikelyFalsePositive,
+        );
+        // Record 79 at 3_100_000 is within 1s of record 78 (2_200_000), proving replay of 77 did not regress last_seen.
         assert_eq!(
-            bounded.classify_record(9, "replay.dll", 2_200_000, Some(78)),
+            bounded.classify_record(9, "replay.dll", 3_100_000, Some(79)),
             Event3114Tag::Confirmed
+        );
+
+        // Out-of-order records for another assembly must not expire active entries.
+        let mut ooo = DynamicCode3114Deduplicator::with_capacity(8);
+        assert_eq!(
+            ooo.observe(10, "asm_a.dll", 10_000_000),
+            Event3114Tag::LikelyFalsePositive
+        );
+        // Earlier timestamp for another assembly arrives out of order.
+        assert_eq!(
+            ooo.observe(11, "asm_b.dll", 9_400_000),
+            Event3114Tag::LikelyFalsePositive
+        );
+        // Later timestamp for a third assembly within reorder tolerance also keeps asm_a alive.
+        assert_eq!(
+            ooo.observe(12, "asm_c.dll", 12_000_000),
+            Event3114Tag::LikelyFalsePositive
+        );
+        assert_eq!(
+            ooo.observe(10, "asm_a.dll", 10_400_000),
+            Event3114Tag::Confirmed
+        );
+        // Advancing well past EVENT_3114_RETENTION_WINDOW_MICROS prunes old entries.
+        assert_eq!(
+            ooo.observe(13, "asm_d.dll", 25_000_000),
+            Event3114Tag::LikelyFalsePositive
+        );
+        assert_eq!(ooo.len(), 1);
+
+        // Empty or whitespace-only assembly keys can never confirm a pair.
+        assert_eq!(
+            ooo.classify_record(14, "", 25_100_000, Some(101)),
+            Event3114Tag::LikelyFalsePositive
+        );
+        ooo.commit_record(
+            14,
+            "",
+            25_100_000,
+            Some(101),
+            Event3114Tag::LikelyFalsePositive,
+        );
+        assert_eq!(
+            ooo.classify_record(14, "   ", 25_200_000, Some(102)),
+            Event3114Tag::LikelyFalsePositive
         );
     }
 
