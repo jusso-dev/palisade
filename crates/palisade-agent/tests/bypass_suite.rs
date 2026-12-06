@@ -9,7 +9,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use palisade_agent::enforce::capabilities::{
@@ -70,17 +69,14 @@ use palisade_proto::driver::bootcache::{
 use palisade_proto::events::Timestamp;
 use yaml_rust2::{Yaml, YamlLoader};
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-}
+/// Embedded at compile time so the compiled test binary runs self-contained
+/// (e.g. inside the Windows Server Core container without the git source tree).
+const SCENARIOS_YAML: &str = include_str!("../../../tests/bypass/scenarios.yaml");
+const THREAT_MODEL_MD: &str = include_str!("../../../docs/security/threat-model.md");
 
 fn load_scenarios() -> Vec<Yaml> {
-    let path = repo_root().join("tests/bypass/scenarios.yaml");
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    let docs = YamlLoader::load_from_str(&text).expect("scenarios.yaml must be valid YAML");
+    let docs =
+        YamlLoader::load_from_str(SCENARIOS_YAML).expect("scenarios.yaml must be valid YAML");
     assert_eq!(docs.len(), 1, "scenarios.yaml must contain one document");
     let root = &docs[0];
     assert_eq!(root["schema_version"].as_i64(), Some(1));
@@ -91,10 +87,8 @@ fn load_scenarios() -> Vec<Yaml> {
 }
 
 fn defined_threat_ids() -> BTreeSet<String> {
-    let path = repo_root().join("docs/security/threat-model.md");
-    let text = std::fs::read_to_string(&path).expect("threat-model.md must exist");
     let mut ids = BTreeSet::new();
-    for line in text.lines() {
+    for line in THREAT_MODEL_MD.lines() {
         let trimmed = line.trim();
         if let Some(inner) = trimmed.strip_prefix('|')
             && let Some(first_cell) = inner.split('|').next()
