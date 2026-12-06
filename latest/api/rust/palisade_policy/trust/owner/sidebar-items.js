@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FORBIDDEN_BROAD_SIDS","SID_ADMINISTRATORS","SID_MACHINE_ADMINISTRATOR_TEMPLATE","SID_SYSTEM","SID_TRUSTED_INSTALLER"],"enum":["OwnerLocationPolicy","OwnerTrustVerdict"],"fn":["forbidden_broad_sid_name","is_valid_exact_sid","validate_owner_trust"],"struct":["OwnerTrustPolicy","TrustedOwnerEntry"]};

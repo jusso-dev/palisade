@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_CONCURRENT_SESSIONS","MAX_TAGGED_FILES_PER_SESSION"],"enum":["SessionStartError","WriteAttribution"],"struct":["InstallerSession","SessionSummary","SessionTracker"]};

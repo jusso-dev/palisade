@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["LocationAclState","LocationCrawlError"],"fn":["crawl_location_snapshot","diff_snapshots"],"struct":["CrawlFileInput","LocationAclValidator","LocationSnapshot","LocationUnsafeAlert","SnapshotDiff","SnapshotEntry"]};

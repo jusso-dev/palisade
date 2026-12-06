@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_LOCAL_GROUP_CACHE_TTL_SECS"],"enum":["PrincipalDenyReason"],"fn":["evaluate_trusted_principal"],"struct":["LocalGroupCache","PrincipalEvalInput","PrincipalEvalOutcome"]};
