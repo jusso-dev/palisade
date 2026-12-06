@@ -31,6 +31,7 @@ pub mod scripts;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod trace;
+pub mod trust;
 pub mod unknown;
 pub mod validate;
 

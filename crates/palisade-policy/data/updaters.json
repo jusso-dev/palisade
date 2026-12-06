@@ -1,0 +1,628 @@
+{
+  "catalogue_version": 1,
+  "entries": [
+    {
+      "id": "os-update-agent",
+      "display_name": "OS Update Agent",
+      "vendor_display": "OS Vendor",
+      "platforms": ["windows"],
+      "category": "os",
+      "version": "1.0.0",
+      "default_enabled": true,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-os-update-svchost",
+          "name": "OS Update Service Host",
+          "comment": "Library-qualified service host for OS updates",
+          "identity": {
+            "path": "C:\\Windows\\System32\\svchost.exe",
+            "signer": {
+              "publisher": "OS Vendor",
+              "product": "Operating System"
+            },
+            "original_filename": "svchost.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 6,
+          "ttl_secs": 14400,
+          "scope_paths": [
+            "C:\\Windows\\SoftwareDistribution",
+            "C:\\Windows\\WinSxS\\Temp"
+          ],
+          "library_qualifier": {
+            "module_name": "wups.dll",
+            "signer": {
+              "publisher": "OS Vendor",
+              "product": "Operating System"
+            }
+          },
+          "log_level": "summary"
+        },
+        {
+          "kind": "allow_rule",
+          "id": "allow-os-update-staging",
+          "path_pattern": "C:\\Windows\\SoftwareDistribution\\Download\\*\\*.exe",
+          "signer": {
+            "publisher": "OS Vendor",
+            "product": "Operating System"
+          }
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial OS update agent definition"
+    },
+    {
+      "id": "os-delivery-optimisation",
+      "display_name": "OS Delivery Optimisation",
+      "vendor_display": "OS Vendor",
+      "platforms": ["windows"],
+      "category": "os",
+      "version": "1.0.0",
+      "default_enabled": true,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-dosvc",
+          "name": "Delivery Optimisation Service Host",
+          "comment": "Library-qualified service host for delivery optimisation",
+          "identity": {
+            "path": "C:\\Windows\\System32\\svchost.exe",
+            "signer": {
+              "publisher": "OS Vendor",
+              "product": "Operating System"
+            },
+            "original_filename": "svchost.exe"
+          },
+          "mode": "direct",
+          "grants": ["update"],
+          "max_depth": 0,
+          "ttl_secs": 14400,
+          "scope_paths": [
+            "C:\\Windows\\ServiceProfiles\\NetworkService\\AppData\\Local\\DeliveryOptimization"
+          ],
+          "library_qualifier": {
+            "module_name": "dosvc.dll",
+            "signer": {
+              "publisher": "OS Vendor"
+            }
+          },
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial delivery optimisation definition"
+    },
+    {
+      "id": "os-servicing-stack",
+      "display_name": "OS Servicing Stack and Module Installer",
+      "vendor_display": "OS Vendor",
+      "platforms": ["windows"],
+      "category": "os",
+      "version": "1.0.0",
+      "default_enabled": true,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-trustedinstaller",
+          "name": "TrustedInstaller Module Service",
+          "comment": "Core OS servicing stack module installer",
+          "identity": {
+            "path": "C:\\Windows\\servicing\\TrustedInstaller.exe",
+            "signer": {
+              "publisher": "OS Vendor",
+              "product": "Operating System"
+            },
+            "original_filename": "TrustedInstaller.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 6,
+          "ttl_secs": 14400,
+          "scope_paths": ["C:\\Windows", "C:\\Program Files"],
+          "log_level": "summary"
+        },
+        {
+          "kind": "installer_designation",
+          "id": "inst-tiworker",
+          "name": "Servicing Stack Worker",
+          "comment": "Side-by-side servicing worker",
+          "identity": {
+            "path": "C:\\Windows\\WinSxS\\*\\TiWorker.exe",
+            "signer": {
+              "publisher": "OS Vendor",
+              "product": "Operating System"
+            },
+            "original_filename": "TiWorker.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 6,
+          "ttl_secs": 14400,
+          "scope_paths": ["C:\\Windows"],
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial servicing stack definition"
+    },
+    {
+      "id": "dotnet-runtime-servicing",
+      "display_name": "Managed Runtime Servicing and Native Image Generator",
+      "vendor_display": "OS Vendor",
+      "platforms": ["windows"],
+      "category": "runtime",
+      "version": "1.0.0",
+      "default_enabled": true,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-ngen",
+          "name": "Native Image Service",
+          "comment": "Compiles native images into assembly cache",
+          "identity": {
+            "path": "C:\\Windows\\NetRuntime\\Framework64\\*\\mscorsvw.exe",
+            "signer": {
+              "publisher": "OS Vendor",
+              "product": "Managed Runtime"
+            },
+            "original_filename": "mscorsvw.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 4,
+          "ttl_secs": 14400,
+          "scope_paths": ["C:\\Windows\\assembly"],
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial managed runtime servicing definition"
+    },
+    {
+      "id": "platform-antimalware-updates",
+      "display_name": "Platform Antimalware Engine and Definitions",
+      "vendor_display": "OS Vendor",
+      "platforms": ["windows"],
+      "category": "security",
+      "version": "1.0.0",
+      "default_enabled": true,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-platform-av-updater",
+          "name": "Built-in Antimalware Definition Updater",
+          "comment": "Updates platform antimalware engine and signature definitions",
+          "identity": {
+            "path": "C:\\ProgramData\\PlatformSecurity\\Platform\\*\\AntimalwareUpdate.exe",
+            "signer": {
+              "publisher": "OS Vendor",
+              "product": "Platform Antimalware"
+            },
+            "original_filename": "AntimalwareUpdate.exe"
+          },
+          "mode": "direct",
+          "grants": ["update"],
+          "max_depth": 0,
+          "ttl_secs": 3600,
+          "scope_paths": ["C:\\ProgramData\\PlatformSecurity\\Definition Updates"],
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial platform antimalware definition updater"
+    },
+    {
+      "id": "office-suite-click-to-run",
+      "display_name": "Office Suite Click-to-Run Updater",
+      "vendor_display": "OS Vendor",
+      "platforms": ["windows"],
+      "category": "office",
+      "version": "1.0.0",
+      "default_enabled": false,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-office-c2r",
+          "name": "Click-to-Run Update Service",
+          "comment": "Office suite background streaming updater",
+          "identity": {
+            "path": "C:\\Program Files\\Common Files\\OfficeSuite\\ClickToRun\\OfficeClickToRun.exe",
+            "signer": {
+              "publisher": "OS Vendor",
+              "product": "Office Suite"
+            },
+            "original_filename": "OfficeClickToRun.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 4,
+          "ttl_secs": 14400,
+          "scope_paths": ["C:\\Program Files\\OfficeSuite"],
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [
+        {
+          "name": "update_channel_share",
+          "kind": "unc_path",
+          "required": false,
+          "description": "Optional internal UNC distribution share for offline updates"
+        }
+      ],
+      "changelog": "Initial office suite click-to-run updater"
+    },
+    {
+      "id": "store-app-updates",
+      "display_name": "Platform App Store Package Updates",
+      "vendor_display": "OS Vendor",
+      "platforms": ["windows"],
+      "category": "os",
+      "version": "1.0.0",
+      "default_enabled": true,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-store-deploy",
+          "name": "Package Deployment Service Host",
+          "comment": "Library-qualified service host for signed packaged app updates",
+          "identity": {
+            "path": "C:\\Windows\\System32\\svchost.exe",
+            "signer": {
+              "publisher": "OS Vendor",
+              "product": "Operating System"
+            },
+            "original_filename": "svchost.exe"
+          },
+          "mode": "direct",
+          "grants": ["update"],
+          "max_depth": 0,
+          "ttl_secs": 7200,
+          "scope_paths": ["C:\\Program Files\\WindowsApps"],
+          "library_qualifier": {
+            "module_name": "appxdeploymentserver.dll",
+            "signer": {
+              "publisher": "OS Vendor"
+            }
+          },
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial store app updater definition"
+    },
+    {
+      "id": "browser-vendor-a-updater",
+      "display_name": "Web Browser (Vendor A) Self-Updater",
+      "vendor_display": "Browser Vendor A",
+      "platforms": ["windows"],
+      "category": "browser",
+      "version": "1.0.0",
+      "default_enabled": false,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-browser-a",
+          "name": "Browser A Update Service",
+          "comment": "Machine-wide browser update service",
+          "identity": {
+            "path": "C:\\Program Files (x86)\\BrowserVendorA\\Update\\BrowserAUpdate.exe",
+            "signer": {
+              "publisher": "Browser Vendor A",
+              "product": "Browser A"
+            },
+            "original_filename": "BrowserAUpdate.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 4,
+          "ttl_secs": 7200,
+          "scope_paths": ["C:\\Program Files\\BrowserVendorA"],
+          "log_level": "summary"
+        },
+        {
+          "kind": "created_by",
+          "id": "cb-browser-a-temp",
+          "name": "Browser A Temp Staging Payload",
+          "writer": {
+            "path": "C:\\Program Files (x86)\\BrowserVendorA\\Update\\BrowserAUpdate.exe",
+            "signer": {
+              "publisher": "Browser Vendor A",
+              "product": "Browser A"
+            }
+          },
+          "within_secs": 3600,
+          "file_path_pattern": "C:\\Program Files (x86)\\BrowserVendorA\\Temp\\*\\setup.exe",
+          "file_signer": {
+            "publisher": "Browser Vendor A"
+          }
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial browser vendor A updater"
+    },
+    {
+      "id": "browser-vendor-b-updater",
+      "display_name": "Web Browser (Vendor B) Self-Updater",
+      "vendor_display": "Browser Vendor B",
+      "platforms": ["windows"],
+      "category": "browser",
+      "version": "1.0.0",
+      "default_enabled": false,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-browser-b",
+          "name": "Browser B Maintenance Service",
+          "comment": "Machine-wide browser maintenance updater",
+          "identity": {
+            "path": "C:\\Program Files\\BrowserVendorB\\Maintenance\\maintenanceservice.exe",
+            "signer": {
+              "publisher": "Browser Vendor B",
+              "product": "Browser B"
+            },
+            "original_filename": "maintenanceservice.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 4,
+          "ttl_secs": 7200,
+          "scope_paths": ["C:\\Program Files\\BrowserVendorB"],
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial browser vendor B updater"
+    },
+    {
+      "id": "browser-vendor-c-updater",
+      "display_name": "Web Browser (Vendor C) Self-Updater",
+      "vendor_display": "Browser Vendor C",
+      "platforms": ["windows"],
+      "category": "browser",
+      "version": "1.0.0",
+      "default_enabled": false,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-browser-c",
+          "name": "Browser C Update Service",
+          "comment": "Machine-wide browser update service",
+          "identity": {
+            "path": "C:\\Program Files (x86)\\BrowserVendorC\\Update\\BrowserCUpdate.exe",
+            "signer": {
+              "publisher": "Browser Vendor C",
+              "product": "Browser C"
+            },
+            "original_filename": "BrowserCUpdate.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 4,
+          "ttl_secs": 7200,
+          "scope_paths": ["C:\\Program Files (x86)\\BrowserVendorC"],
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial browser vendor C updater"
+    },
+    {
+      "id": "pdf-reader-updater",
+      "display_name": "Document Reader Self-Updater",
+      "vendor_display": "Document Suite Vendor",
+      "platforms": ["windows"],
+      "category": "office",
+      "version": "1.0.0",
+      "default_enabled": false,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-pdf-updater",
+          "name": "Document Reader Update Service",
+          "comment": "Background patch service for document reader",
+          "identity": {
+            "path": "C:\\Program Files (x86)\\Common Files\\DocSuite\\Updater\\DocUpdaterSvc.exe",
+            "signer": {
+              "publisher": "Document Suite Vendor",
+              "product": "Document Reader"
+            },
+            "original_filename": "DocUpdaterSvc.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 4,
+          "ttl_secs": 7200,
+          "scope_paths": ["C:\\Program Files\\DocSuite"],
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial document reader updater"
+    },
+    {
+      "id": "java-runtime-updater",
+      "display_name": "Java Runtime Updater",
+      "vendor_display": "Java Runtime Vendor",
+      "platforms": ["windows"],
+      "category": "runtime",
+      "version": "1.0.0",
+      "default_enabled": false,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-java-updater",
+          "name": "Java Update Scheduler",
+          "comment": "Signed Java runtime update utility",
+          "identity": {
+            "path": "C:\\Program Files (x86)\\Common Files\\JavaRuntime\\Update\\jucheck.exe",
+            "signer": {
+              "publisher": "Java Runtime Vendor",
+              "product": "Java Runtime"
+            },
+            "original_filename": "jucheck.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 4,
+          "ttl_secs": 7200,
+          "scope_paths": ["C:\\Program Files\\JavaRuntime"],
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial Java runtime updater"
+    },
+    {
+      "id": "printer-driver-staging",
+      "display_name": "Printer Driver Staging",
+      "vendor_display": "OS Vendor",
+      "platforms": ["windows"],
+      "category": "driver_hardware",
+      "version": "1.0.0",
+      "default_enabled": false,
+      "non_removable": false,
+      "risk_note": "Stages print driver binaries; kernel driver loads remain governed by vulnerable driver blocklists",
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-print-isolation",
+          "name": "Print Driver Isolation Host",
+          "comment": "Spooler driver staging host",
+          "identity": {
+            "path": "C:\\Windows\\System32\\PrintIsolationHost.exe",
+            "signer": {
+              "publisher": "OS Vendor",
+              "product": "Operating System"
+            },
+            "original_filename": "PrintIsolationHost.exe"
+          },
+          "mode": "direct",
+          "grants": ["update"],
+          "max_depth": 0,
+          "ttl_secs": 3600,
+          "scope_paths": ["C:\\Windows\\System32\\spool\\drivers"],
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial printer driver staging definition"
+    },
+    {
+      "id": "collaboration-client-updater",
+      "display_name": "Collaboration Client Per-User Updater",
+      "vendor_display": "Collaboration Vendor",
+      "platforms": ["windows"],
+      "category": "collaboration",
+      "version": "1.0.0",
+      "default_enabled": false,
+      "non_removable": false,
+      "risk_note": "per-user install location; prefer machine-wide install",
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-collab-updater",
+          "name": "Collaboration Client Updater",
+          "comment": "Signed collaboration updater binary",
+          "identity": {
+            "path": "C:\\Program Files\\CollabSuite\\Updater\\collab_updater.exe",
+            "signer": {
+              "publisher": "Collaboration Vendor",
+              "product": "Collaboration Client"
+            },
+            "original_filename": "collab_updater.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 3,
+          "ttl_secs": 3600,
+          "scope_paths": ["C:\\Program Files\\CollabSuite"],
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial collaboration client updater"
+    },
+    {
+      "id": "hardware-utility-vendor-a",
+      "display_name": "Hardware Firmware and Driver Utility (Vendor A)",
+      "vendor_display": "Hardware Vendor A",
+      "platforms": ["windows"],
+      "category": "driver_hardware",
+      "version": "1.0.0",
+      "default_enabled": false,
+      "non_removable": false,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-hw-vendor-a",
+          "name": "Hardware Vendor A Update Agent",
+          "comment": "Signed firmware and device utility updater",
+          "identity": {
+            "path": "C:\\Program Files\\HardwareVendorA\\Update\\hw_updater.exe",
+            "signer": {
+              "publisher": "Hardware Vendor A",
+              "product": "Hardware Update Utility"
+            },
+            "original_filename": "hw_updater.exe"
+          },
+          "mode": "chained",
+          "grants": ["update"],
+          "max_depth": 4,
+          "ttl_secs": 7200,
+          "scope_paths": ["C:\\Program Files\\HardwareVendorA"],
+          "log_level": "summary"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Initial hardware vendor A update utility"
+    },
+    {
+      "id": "palisade-agent-self-update",
+      "display_name": "Palisade Agent Self-Update",
+      "vendor_display": "Palisade Project",
+      "platforms": ["windows"],
+      "category": "security",
+      "version": "1.0.0",
+      "default_enabled": true,
+      "non_removable": true,
+      "components": [
+        {
+          "kind": "installer_designation",
+          "id": "inst-palisade-updater",
+          "name": "Palisade Self-Updater",
+          "comment": "Always-on verified self-update binary for Palisade agent",
+          "identity": {
+            "path": "C:\\Program Files\\Palisade\\palisade-updater.exe",
+            "signer": {
+              "publisher": "Palisade Project",
+              "product": "Palisade Agent"
+            },
+            "original_filename": "palisade-updater.exe"
+          },
+          "mode": "direct",
+          "grants": ["update", "execute"],
+          "max_depth": 0,
+          "ttl_secs": 3600,
+          "scope_paths": ["C:\\Program Files\\Palisade"],
+          "log_level": "full"
+        }
+      ],
+      "parameters": [],
+      "changelog": "Always-on Palisade agent self-updater"
+    }
+  ]
+}
