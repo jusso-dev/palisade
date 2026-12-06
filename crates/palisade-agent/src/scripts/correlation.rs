@@ -954,21 +954,39 @@ impl ScriptE8SelfTest {
             ),
         });
 
-        // Probe 9: Script Block Logging & Process Creation CmdLine auditing (ISM-1623, ISM-1889)
-        let logging_ok =
-            ctx.os_logging_report.ism_1623_compliant && ctx.os_logging_report.ism_1889_compliant;
+        // Probe 9a: PowerShell Script Block Logging + central collection (ISM-1623)
         probes.push(ScriptSelfTestProbeResult {
-            probe_id: "ism_1623_1889.script_logging".to_owned(),
-            title: "PowerShell Script Block Logging (4104) and Process Creation CmdLine auditing enabled".to_owned(),
-            ism_controls: vec!["ISM-1623".to_owned(), "ISM-1889".to_owned()],
-            status: if logging_ok {
+            probe_id: "ism_1623.ps_script_block_logging".to_owned(),
+            title: "PowerShell Script Block Logging (4104) and central log collection verified"
+                .to_owned(),
+            ism_controls: vec!["ISM-1623".to_owned()],
+            status: if ctx.os_logging_report.ism_1623_compliant {
                 SelfTestProbeStatus::Passed
             } else {
                 SelfTestProbeStatus::Failed
             },
             detail: format!(
-                "ism_1623={}, ism_1889={}",
-                ctx.os_logging_report.ism_1623_compliant, ctx.os_logging_report.ism_1889_compliant
+                "local_sbl_enabled={}, central_forwarding_verified={}",
+                ctx.os_logging_report.ps_script_block_logging_local_enabled,
+                ctx.os_logging_report.central_ps_log_forwarding_verified
+            ),
+        });
+
+        // Probe 9b: Process Creation Command-Line & Audit Process Creation (ISM-1889)
+        probes.push(ScriptSelfTestProbeResult {
+            probe_id: "ism_1889.process_creation_cmdline_audit".to_owned(),
+            title: "Process Creation command-line logging and Audit Process Creation enabled"
+                .to_owned(),
+            ism_controls: vec!["ISM-1889".to_owned()],
+            status: if ctx.os_logging_report.ism_1889_compliant {
+                SelfTestProbeStatus::Passed
+            } else {
+                SelfTestProbeStatus::Failed
+            },
+            detail: format!(
+                "cmdline_audit={:?}, process_creation_audit_success={}",
+                ctx.os_logging_report.process_creation_cmdline_audit,
+                ctx.os_logging_report.process_creation_audit_success_enabled
             ),
         });
 
@@ -1516,6 +1534,57 @@ mod tests {
         };
         let report_v2 = ScriptE8SelfTest::run(&ctx_v2).unwrap();
         assert_ne!(report.policy_snapshot_hash, report_v2.policy_snapshot_hash);
+
+        // ISM-1623 and ISM-1889 are reported independently while overall_passed fails if either fails.
+        let sbl_only_log_report = OsLoggingPlanner::plan_with_evidence(
+            &log_backend,
+            &OsLoggingSettings::default(),
+            &TranscriptionOptions::default(),
+            &OsLoggingEvidenceContext {
+                central_ps_log_forwarding_verified: true,
+                process_creation_audit_success_enabled: false,
+            },
+        )
+        .unwrap();
+        let sbl_only_ctx = ScriptE8SelfTestContext {
+            os_logging_report: &sbl_only_log_report,
+            ..ctx
+        };
+        let sbl_only_report = ScriptE8SelfTest::run(&sbl_only_ctx).unwrap();
+        assert!(!sbl_only_report.overall_passed);
+        assert_eq!(
+            sbl_only_report.ism_control_pass.get("ISM-1623"),
+            Some(&true)
+        );
+        assert_eq!(
+            sbl_only_report.ism_control_pass.get("ISM-1889"),
+            Some(&false)
+        );
+
+        let proc_only_log_report = OsLoggingPlanner::plan_with_evidence(
+            &log_backend,
+            &OsLoggingSettings::default(),
+            &TranscriptionOptions::default(),
+            &OsLoggingEvidenceContext {
+                central_ps_log_forwarding_verified: false,
+                process_creation_audit_success_enabled: true,
+            },
+        )
+        .unwrap();
+        let proc_only_ctx = ScriptE8SelfTestContext {
+            os_logging_report: &proc_only_log_report,
+            ..ctx
+        };
+        let proc_only_report = ScriptE8SelfTest::run(&proc_only_ctx).unwrap();
+        assert!(!proc_only_report.overall_passed);
+        assert_eq!(
+            proc_only_report.ism_control_pass.get("ISM-1623"),
+            Some(&false)
+        );
+        assert_eq!(
+            proc_only_report.ism_control_pass.get("ISM-1889"),
+            Some(&true)
+        );
 
         // 2. Flipping vbscript to audit causes ISM-1657 to fail!
         let mut weakened = settings.clone();
