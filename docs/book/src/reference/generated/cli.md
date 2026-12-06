@@ -21,6 +21,8 @@ Commands:
   catalogue        Compile or validate an offline catalogue source with the server's importer
   inventory-top    Show the most prevalent files in completed inventories using the configured runtime database login
   migrate          Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
+  create-admin     Create a break-glass local Super Admin user in the configured database (#130)
+  audit            Verify tamper-evident admin audit hash chains (#132, #229)
   dev-server       Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
   dev-unlock       Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
   help             Print this message or the help of the given subcommand(s)

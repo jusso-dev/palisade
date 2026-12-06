@@ -4479,3 +4479,6 @@ mod prod_admin_routes;
 
 #[path = "postgres/prod_discovery_learning_apps_catalogue.rs"]
 mod prod_discovery_learning_apps_catalogue;
+
+#[path = "postgres/mgmt_core.rs"]
+mod mgmt_core;
