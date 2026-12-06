@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod bytes;
 pub mod codeintegrity;
 pub mod crc32;
+pub mod driver_abi;
 mod id;
 mod mode;
 mod object;

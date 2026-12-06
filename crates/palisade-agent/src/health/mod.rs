@@ -226,6 +226,7 @@ pub fn policy_facts(
 pub type HealthSource = std::sync::Arc<dyn Fn() -> Option<HealthDetail> + Send + Sync>;
 
 pub mod selftest;
+pub mod selftest_e8;
 pub mod subsystem;
 
 /// Health and update commit evidence share the enrolled identity's store.
