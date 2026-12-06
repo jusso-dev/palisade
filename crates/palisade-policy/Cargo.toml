@@ -23,6 +23,7 @@ hmac = { workspace = true }
 jiff = { workspace = true }
 palisade-core = { workspace = true, features = ["std", "schema"] }
 arc-swap = { workspace = true }
+quick-xml = { workspace = true }
 regex-automata = { workspace = true }
 regex-syntax = { workspace = true }
 schemars = { workspace = true }

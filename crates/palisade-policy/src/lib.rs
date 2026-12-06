@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod migrate;
 pub mod mode;
 pub mod model;
+pub mod native;
 pub mod ops;
 pub mod precedence;
 #[doc(hidden)]

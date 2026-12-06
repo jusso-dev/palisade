@@ -272,6 +272,125 @@ impl VerificationError {
             Self::BasicConstraintsViolated => "basic_constraints_violated",
         }
     }
+
+    /// Actionable human remediation guidance for this verification result (#90).
+    #[must_use]
+    pub const fn remediation_hint(&self) -> &'static str {
+        match self {
+            Self::Ok => "Signature verified successfully; no remediation required.",
+            Self::InvalidHash => {
+                "File content does not match its signature digest; obtain an untampered build or investigate modification."
+            }
+            Self::SharedWritableSections => {
+                "Binary contains shared writable PE sections; rebuild without shared writable sections or allow by hash only after review."
+            }
+            Self::NotSigned => {
+                "File is unsigned; sign the binary with a trusted certificate or allow it with a SHA-256 hash rule."
+            }
+            Self::Revoked => {
+                "Signing certificate has been revoked; replace with a build signed by a valid, non-revoked certificate."
+            }
+            Self::Expired => {
+                "Signing certificate expired without a valid countersignature; re-sign with a current certificate and RFC 3161 timestamp."
+            }
+            Self::WeakHashAlgorithm => {
+                "Signature uses a deprecated digest algorithm (such as SHA-1); re-sign using SHA-256 or stronger."
+            }
+            Self::UntrustedRoot => {
+                "Certificate chain ends at an untrusted root; add the appropriate PCA/issuer signer rule or install the enterprise root."
+            }
+            Self::Generic => {
+                "Signature validation failed for a generic OS error; inspect the event status code and certificate chain."
+            }
+            Self::SigningTimeUntrusted => {
+                "Signature lacks a trusted RFC 3161 timestamp; re-sign with a trusted timestamp authority."
+            }
+            Self::PageHashesRequired => {
+                "Scenario requires embedded page hashes (for example memory integrity); re-sign with page hashing enabled."
+            }
+            Self::PageHashMismatch => {
+                "An image page hash does not match; re-download the binary or investigate on-disk corruption/tampering."
+            }
+            Self::NotValidForProtectedProcessLight => {
+                "Binary does not carry the protected-process-light signing level required by its host process."
+            }
+            Self::NotValidForProtectedProcess => {
+                "Binary does not carry the protected-process signing level required by its host process."
+            }
+            Self::MissingArmEku => {
+                "Signature is missing the ARM code-signing EKU required on ARM platforms; re-sign with an ARM-capable certificate."
+            }
+            Self::CertifiedDriverCheckFailed => {
+                "Kernel driver failed the hardware certification check; obtain a hardware-certified driver or review option 2."
+            }
+            Self::DefaultPolicySigningLevelNotMet => {
+                "Binary did not meet the OS default policy signing level; authorise via a publisher or hash rule if legitimate."
+            }
+            Self::CustomPolicySigningLevelNotMet => {
+                "Binary did not meet the custom code integrity policy signing level; add a matching signer or file rule."
+            }
+            Self::CustomSignersNotMet => {
+                "Binary signature did not match any allowed signer in the active policy; add a FilePublisher or Publisher rule."
+            }
+            Self::RevokedByHash => {
+                "File hash is on a revocation or blocklist; do not allow unless an explicit security exemption is approved."
+            }
+            Self::Sha1TimestampPastCutoff => {
+                "SHA-1 signature was timestamped after the OS cutoff date; re-sign with SHA-256."
+            }
+            Self::PolicyFailed => {
+                "File failed the active OS-native code integrity policy; review policy attribution and add an allow rule if approved."
+            }
+            Self::NotIsolatedUserModeSigned => {
+                "Binary is not signed for isolated user mode (VBS enclave/trustlet); obtain a properly signed build."
+            }
+            Self::UnsupportedKeyAlgorithm => {
+                "ECC signatures unsupported for signer rules — use hash rule."
+            }
+            Self::PreReleaseRootNotAllowed => {
+                "Pre-release (flight) signing root is blocked by policy option 4; use a production-signed binary."
+            }
+            Self::AntiCheatPolicyViolation => {
+                "Binary violated the OS anti-cheat signing policy; obtain an updated vendor-signed component."
+            }
+            Self::ExplicitlyDenied => {
+                "File matched an explicit deny rule or blocklist; verify whether a blocklist exemption is appropriate."
+            }
+            Self::ChainTampered => {
+                "Certificate chain appears tampered or inconsistent; treat as suspicious and inspect the binary."
+            }
+            Self::ResourcePageHashMismatch => {
+                "Resource page hash does not match; re-obtain an unmodified copy of the binary."
+            }
+            Self::DigestMismatch => {
+                "Internal Authenticode or timestamp digest mismatch; verify the file was not modified after signing."
+            }
+            Self::MalformedSignature => {
+                "PKCS#7 / Authenticode structure is malformed; re-sign the file or treat as untrusted."
+            }
+            Self::ChainIncomplete => {
+                "Intermediate or signer certificates are missing from the embedded signature; re-sign with the full certificate chain."
+            }
+            Self::MissingRequiredEku => {
+                "Certificate lacks the code-signing EKU required by policy; re-sign with a code-signing certificate."
+            }
+            Self::KeyTooSmall => {
+                "Signing key is smaller than the policy minimum key size; re-sign with at least a 2048-bit RSA key."
+            }
+            Self::CountersignatureRequired => {
+                "Policy requires an RFC 3161 countersignature timestamp; re-sign with a trusted timestamp."
+            }
+            Self::RevocationUnavailable => {
+                "Certificate revocation status could not be checked; verify CRL/OCSP connectivity or offline revocation cache."
+            }
+            Self::TimeNotNested => {
+                "Certificate validity period falls outside its issuer's validity window; reissue the signing certificate."
+            }
+            Self::BasicConstraintsViolated => {
+                "Issuer certificate violates CA basic constraints or path length; reissue the certificate chain."
+            }
+        }
+    }
 }
 
 impl fmt::Display for VerificationError {

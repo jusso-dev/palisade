@@ -1577,6 +1577,7 @@ dependencies = [
  "jiff",
  "palisade-core",
  "proptest",
+ "quick-xml",
  "regex-automata",
  "regex-syntax",
  "schemars",

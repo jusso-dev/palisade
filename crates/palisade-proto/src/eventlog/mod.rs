@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activation;
 pub mod correlate;
 pub mod decode;
 pub mod evtx;

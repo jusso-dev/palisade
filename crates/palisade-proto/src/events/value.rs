@@ -402,60 +402,9 @@ impl JsonSchema for HexBytes {
     }
 }
 
-/// A GUID of any version in canonical lowercase form without braces.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Guid([u8; 16]);
-
-impl Guid {
-    /// Wraps 16 bytes, in the order of the text form.
-    #[must_use]
-    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
-        Self(bytes)
-    }
-    /// The 16 bytes, in the order of the text form.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 16] {
-        &self.0
-    }
-}
-impl FromStr for Guid {
-    type Err = ValueError;
-    fn from_str(s: &str) -> Result<Self, ValueError> {
-        const ERR: ValueError = ValueError("expected a GUID in canonical lowercase form");
-        if s.len() != 36 {
-            return Err(ERR);
-        }
-        let parts: Vec<&str> = s.split('-').collect();
-        let &[a, b, c, d, e] = parts.as_slice() else {
-            return Err(ERR);
-        };
-        if [a.len(), b.len(), c.len(), d.len(), e.len()] != [8, 4, 4, 4, 12] {
-            return Err(ERR);
-        }
-        let mut bytes = [0u8; 16];
-        let hex: String = [a, b, c, d, e].concat();
-        parse_hex_into(&hex, &mut bytes).map_err(|_| ERR)?;
-        Ok(Self(bytes))
-    }
-}
-impl fmt::Display for Guid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, byte) in self.0.iter().enumerate() {
-            if matches!(i, 4 | 6 | 8 | 10) {
-                f.write_str("-")?;
-            }
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
-impl_display_debug!(Guid, "Guid");
-string_serde!(Guid, "a GUID in canonical lowercase form");
-impl_schema!(Guid, "Guid", {
-    "description": "A GUID in canonical lowercase form, without braces.",
-    "type": "string",
-    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-});
+/// A GUID of any version in canonical lowercase form without braces, promoted
+/// to `palisade-core` so core, policy and wire crates share one type.
+pub use palisade_core::Guid;
 
 /// A Windows security identifier in its canonical text form.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
