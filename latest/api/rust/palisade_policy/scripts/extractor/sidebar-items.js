@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["TargetKind"],"fn":["extract_for_kind","extract_for_processor","parse_unix_shebang"],"struct":["ExtractedTarget"]};

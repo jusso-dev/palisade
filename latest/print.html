@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-08d84e0c.js";
+            window.path_to_searchindex_js = "searchindex-bc617c03.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-2c340688.js"></script>
+        <script src="toc-9ef01315.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -1949,15 +1949,20 @@ document.</p>
 <h2 id="object-types"><a class="header" href="#object-types">Object types</a></h2>
 <ul>
 <li><a href="#action"><code>Action</code></a>: The action of a rule (#34).</li>
+<li><a href="#amsisettings"><code>AmsiSettings</code></a>: AMSI provider &amp; dynamic-code inspection settings (<code>scripts.amsi</code>, #96).</li>
 <li><a href="#breakglasssettings"><code>BreakGlassSettings</code></a>: Break-glass unlock settings delivered in a signed policy bundle (#222).</li>
 <li><a href="#clientfilter"><code>ClientFilter</code></a>: The client connected to a remote desktop session, for per-client scoping on multi-session hosts. Each list that is set must match.</li>
 <li><a href="#cloudobject"><code>CloudObject</code></a>: An object in a cloud directory: a group of users or of devices.</li>
+<li><a href="#cmdsettings"><code>CmdSettings</code></a>: <code>cmd.exe</code> adapter settings (<code>scripts.cmd</code>, #98).</li>
 <li><a href="#commsendpoint"><code>CommsEndpoint</code></a>: A direct HTTPS endpoint, or an HTTP CONNECT relay to the enrolled server.</li>
 <li><a href="#commssettings"><code>CommsSettings</code></a>: Signed per-group communications settings (#62). Absent settings keep using the check-in interval advertised by the server.</li>
+<li><a href="#contentrule"><code>ContentRule</code></a>: Declarative AMSI content rule (#96).</li>
+<li><a href="#contentrulematch"><code>ContentRuleMatch</code></a>: Matching mode for a <code>ContentRule</code> (#96).</li>
 <li><a href="#criterion"><code>Criterion</code></a>: A test of one fact about the object or its context: <code>field operator values</code>.</li>
 <li><a href="#daterange"><code>DateRange</code></a>: An inclusive range of dates. <code>to</code> unset means the single day <code>from</code>.</li>
 <li><a href="#deviceref"><code>DeviceRef</code></a>: A device or group of devices (#38).</li>
 <li><a href="#directorygroup"><code>DirectoryGroup</code></a>: A directory group.</li>
+<li><a href="#dotnetreflectionsettings"><code>DotNetReflectionSettings</code></a>: <code>.NET</code> in-memory reflection loading controls (<code>scripts.amsi.dotnet_reflection</code>, #96).</li>
 <li><a href="#effects"><code>Effects</code></a>: The effect flags of one rule. Unset fields take the action's default.</li>
 <li><a href="#eventfieldpredicate"><code>EventFieldPredicate</code></a>: Single event-field predicate inside an <code>EventFilterExpr</code> (#63, #197).</li>
 <li><a href="#eventfilterexpr"><code>EventFilterExpr</code></a>: Boolean AND/OR/NOT expression matching event fields for exclusion of summarisable events (#63, #197).</li>
@@ -1966,6 +1971,7 @@ document.</p>
 <li><a href="#fileuploadsettings"><code>FileUploadSettings</code></a>: Restrictions on binary retrieval. Only executable content is eligible.</li>
 <li><a href="#governancesettings"><code>GovernanceSettings</code></a>: The tenant's governance settings (#40). Every field is optional.</li>
 <li><a href="#inventorysettings"><code>InventorySettings</code></a>: Policy-delivered inventory scanning settings (#60, #68).</li>
+<li><a href="#javasettings"><code>JavaSettings</code></a>: Java adapter settings (<code>scripts.java</code>, #98).</li>
 <li><a href="#learningscope"><code>LearningScope</code></a>: What a learning window learns from. Every filter is optional, and the filters that are set must all hold. Any one trigger is enough: with any trigger set, learning starts only once one fires, and lasts <code>post_trigger_secs</code>.</li>
 <li><a href="#learningtrigger"><code>LearningTrigger</code></a>: What starts learning in a window that has triggers.</li>
 <li><a href="#libraryref"><code>LibraryRef</code></a>: A reference to a library from a match tree or a hierarchy assignment.</li>
@@ -1975,8 +1981,10 @@ document.</p>
 <li><a href="#metadata"><code>Metadata</code></a>: Governance metadata (#40), on a policy, a rule set or a rule. Every field is optional. Metadata is not decision-relevant: it never changes what a rule decides (<code>PolicyDocument::decision_relevant</code>).</li>
 <li><a href="#modeoptions"><code>ModeOptions</code></a>: Mode settings besides the base <code>mode</code>. Each is optional in a document.</li>
 <li><a href="#modetimebox"><code>ModeTimeBox</code></a>: A time-boxed base mode carried in the policy (#69, <code>mode_until</code>).</li>
+<li><a href="#msisettings"><code>MsiSettings</code></a>: MSI / MSP / MSU installer adapter settings (<code>scripts.msi</code>, #98).</li>
 <li><a href="#networkref"><code>NetworkRef</code></a>: A network location test (#38). Address tests match when any local interface address does.</li>
 <li><a href="#onexpire"><code>OnExpire</code></a>: What happens when a rule expires.</li>
+<li><a href="#osloggingsettings"><code>OsLoggingSettings</code></a>: OS script logging &amp; visibility settings (<code>scripts.os_logging</code>, #97, ISM-1623).</li>
 <li><a href="#ouref"><code>OuRef</code></a>: A directory organisational unit.</li>
 <li><a href="#perfbudgets"><code>PerfBudgets</code></a>: Optional overrides for the agent's resource budgets (#65, #446). Unset fields keep the device class's built-in defaults.</li>
 <li><a href="#perfexclusion"><code>PerfExclusion</code></a>: One scoped, accountable performance exclusion (<code>exclusions.*</code>) (#65, #446).</li>
@@ -1985,10 +1993,13 @@ document.</p>
 <li><a href="#policy"><code>Policy</code></a>: The decision part of a policy: which rule sets apply, and how.</li>
 <li><a href="#policyapplywindow"><code>PolicyApplyWindow</code></a>: When non-emergency policy updates downloaded by the agent are activated (#62).</li>
 <li><a href="#policysettings"><code>PolicySettings</code></a>: Settings that apply to the whole policy. Every field is optional in a document and has the default shown in the schema.</li>
+<li><a href="#powershellsettings"><code>PowerShellSettings</code></a>: Typed PowerShell lockdown and downgrade-protection settings (#94).</li>
 <li><a href="#precedenceoptions"><code>PrecedenceOptions</code></a>: Settings of the precedence models. Each is optional in a document.</li>
 <li><a href="#principalref"><code>PrincipalRef</code></a>: A user or group (#38). Each is an object with one key, the kind.</li>
 <li><a href="#processscope"><code>ProcessScope</code></a>: A process whose tree is learned from.</li>
 <li><a href="#promptsettings"><code>PromptSettings</code></a>: How the <code>prompt</code> level asks the user.</li>
+<li><a href="#protecteddescendantconfig"><code>ProtectedDescendantConfig</code></a>: Protected-descendant mode configuration for content handlers (#100).</li>
+<li><a href="#pythonsettings"><code>PythonSettings</code></a>: Python adapter settings (<code>scripts.python</code>, #98).</li>
 <li><a href="#reflist"><code>RefList</code></a>: An <code>include</code> and an <code>exclude</code> list. An empty <code>include</code> means every entry; a match in <code>exclude</code> always wins.</li>
 <li><a href="#reflist2"><code>RefList2</code></a>: An <code>include</code> and an <code>exclude</code> list. An empty <code>include</code> means every entry; a match in <code>exclude</code> always wins.</li>
 <li><a href="#reflist3"><code>RefList3</code></a>: An <code>include</code> and an <code>exclude</code> list. An empty <code>include</code> means every entry; a match in <code>exclude</code> always wins.</li>
@@ -1998,6 +2009,9 @@ document.</p>
 <li><a href="#schedule"><code>Schedule</code></a>: When a scope is active (#38).</li>
 <li><a href="#scope"><code>Scope</code></a>: Who, where and when a rule applies (#38).</li>
 <li><a href="#scopelimit"><code>ScopeLimit</code></a>: One contributing policy's limit on where its unknown settings apply, in an effective policy (<code>UnknownPolicy::scope_limits</code>). It holds when every scope of <code>all_of</code> matches and, if <code>any_of</code> is not empty, one of its scopes matches.</li>
+<li><a href="#scriptsettings"><code>ScriptSettings</code></a>: Top-level typed script-control settings under <code>PolicySettings::scripts</code> (#92–#100).</li>
+<li><a href="#scripttype"><code>ScriptType</code></a>: One script or content type definition in the registry (#92).</li>
+<li><a href="#scripttypepolicy"><code>ScriptTypePolicy</code></a>: Per-script-type policy entry (<code>scripts.types.&lt;id&gt;</code>, #92).</li>
 <li><a href="#sessionfilter"><code>SessionFilter</code></a>: Session criteria (#38).</li>
 <li><a href="#signeroptions"><code>SignerOptions</code></a>: The options of a signer criterion (#31).</li>
 <li><a href="#tampersettings"><code>TamperSettings</code></a>: Policy-delivered tamper protection settings (#220).</li>
@@ -2009,6 +2023,7 @@ document.</p>
 <li><a href="#updatewindow"><code>UpdateWindow</code></a>: A local-time maintenance window for updates (<code>update.window</code>, #66).</li>
 <li><a href="#vdisettings"><code>VdiSettings</code></a>: Virtual desktop infrastructure (VDI) and non-persistent image settings (#68).</li>
 <li><a href="#window"><code>Window</code></a>: One weekly window.</li>
+<li><a href="#wshsettings"><code>WshSettings</code></a>: Windows Script Host &amp; HTA adapter settings (<code>scripts.wsh</code>, #98).</li>
 </ul>
 <p>Enumerations and string formats: <a href="#value-types">Value types</a>.</p>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
@@ -2156,6 +2171,29 @@ warns.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/action.md"><code>docs/book/src/reference/generated/policy/action.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="amsisettings"><a class="header" href="#amsisettings">AmsiSettings</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>AMSI provider &amp; dynamic-code inspection settings (<code>scripts.amsi</code>, #96).</p>
+<p>Appears at: <code>/policy/settings/scripts/amsi</code>.</p>
+<h2 id="fields-1"><a class="header" href="#fields-1">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>builtin_dynamic_code_pack</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Enable the built-in dynamic-code &amp; AMSI tamper-indicator content pack.</td></tr>
+<tr><td><code>content_rules</code></td><td>array of <a href="#contentrule"><code>ContentRule</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Additional policy-defined AMSI content rules.</td></tr>
+<tr><td><code>dotnet_reflection</code></td><td><a href="#dotnetreflectionsettings"><code>DotNetReflectionSettings</code></a></td><td>no</td><td><code>{"block_in_memory_assembly_load":false}</code></td><td></td><td>1.0.0</td><td><code>.NET</code> in-memory reflection assembly loading controls.</td></tr>
+<tr><td><code>max_buffer_kib</code></td><td>integer</td><td>no</td><td><code>256</code></td><td>16 to 4096; format <code>uint32</code></td><td>1.0.0</td><td>Maximum buffer size scanned by the AMSI provider, in KiB (default 256, max 4096).</td></tr>
+<tr><td><code>mode</code></td><td><a href="#controllevel"><code>ControlLevel</code></a></td><td>no</td><td><code>"audit"</code></td><td></td><td>1.0.0</td><td>Control level for Palisade's AMSI content inspection (<code>off</code>, <code>audit</code>, <code>enforce</code>).</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/amsi-settings.md"><code>docs/book/src/reference/generated/policy/amsi-settings.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="breakglasssettings"><a class="header" href="#breakglasssettings">BreakGlassSettings</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Break-glass unlock settings delivered in a signed policy bundle (#222).</p>
@@ -2163,7 +2201,7 @@ warns.</p>
 <code>cli_password_hash</code> must be self-describing Argon2id PHC strings (or legacy
 PBKDF2 hashes).</p>
 <p>Appears at: <code>/policy/settings/break_glass</code>.</p>
-<h2 id="fields-1"><a class="header" href="#fields-1">Fields</a></h2>
+<h2 id="fields-2"><a class="header" href="#fields-2">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2191,7 +2229,7 @@ PBKDF2 hashes).</p>
 <p>The client connected to a remote desktop session, for per-client
 scoping on multi-session hosts. Each list that is set must match.</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/sessions/client</code>, <code>/policy/scope/sessions/client</code>, <code>/policy/unknown/scope_limits/all_of/sessions/client</code>, <code>/policy/unknown/scope_limits/any_of/sessions/client</code>, <code>/policy/unknown/scopes/sessions/client</code>, <code>/rule_sets/rules/scope/sessions/client</code>.</p>
-<h2 id="fields-2"><a class="header" href="#fields-2">Fields</a></h2>
+<h2 id="fields-3"><a class="header" href="#fields-3">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2212,7 +2250,7 @@ scoping on multi-session hosts. Each list that is set must match.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>An object in a cloud directory: a group of users or of devices.</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/devices/exclude/cloud_device_group</code>, <code>/policy/rule_set_scopes/scopes/devices/include/cloud_device_group</code>, <code>/policy/rule_set_scopes/scopes/principals/exclude/cloud_group</code>, <code>/policy/rule_set_scopes/scopes/principals/include/cloud_group</code>, <code>/policy/scope/devices/exclude/cloud_device_group</code>, <code>/policy/scope/devices/include/cloud_device_group</code>, and more.</p>
-<h2 id="fields-3"><a class="header" href="#fields-3">Fields</a></h2>
+<h2 id="fields-4"><a class="header" href="#fields-4">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2228,11 +2266,31 @@ scoping on multi-session hosts. Each list that is set must match.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/cloud-object.md"><code>docs/book/src/reference/generated/policy/cloud-object.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="cmdsettings"><a class="header" href="#cmdsettings">CmdSettings</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p><code>cmd.exe</code> adapter settings (<code>scripts.cmd</code>, #98).</p>
+<p>Appears at: <code>/policy/settings/scripts/cmd</code>.</p>
+<h2 id="fields-5"><a class="header" href="#fields-5">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>block_interactive_for_non_admins</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Block interactive <code>cmd.exe</code> for non-administrators.</td></tr>
+<tr><td><code>mode</code></td><td><a href="#cmdmode"><code>CmdMode</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Enforcement posture for <code>cmd.exe</code> and <code>.bat</code>/<code>.cmd</code> scripts.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/cmd-settings.md"><code>docs/book/src/reference/generated/policy/cmd-settings.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="commsendpoint"><a class="header" href="#commsendpoint">CommsEndpoint</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>A direct HTTPS endpoint, or an HTTP CONNECT relay to the enrolled server.</p>
 <p>Appears at: <code>/policy/settings/comms/endpoints</code>.</p>
-<h2 id="fields-4"><a class="header" href="#fields-4">Fields</a></h2>
+<h2 id="fields-6"><a class="header" href="#fields-6">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2254,7 +2312,7 @@ scoping on multi-session hosts. Each list that is set must match.</p>
 <p>Signed per-group communications settings (#62). Absent settings keep
 using the check-in interval advertised by the server.</p>
 <p>Appears at: <code>/policy/settings/comms</code>.</p>
-<h2 id="fields-5"><a class="header" href="#fields-5">Fields</a></h2>
+<h2 id="fields-7"><a class="header" href="#fields-7">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2282,13 +2340,98 @@ using the check-in interval advertised by the server.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/comms-settings.md"><code>docs/book/src/reference/generated/policy/comms-settings.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="contentrulematch"><a class="header" href="#contentrulematch">ContentRuleMatch</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>Matching mode for a <code>ContentRule</code> (#96).</p>
+<p>Appears at: <code>/policy/settings/scripts/amsi/content_rules/matcher</code>.</p>
+<h2 id="variants-1"><a class="header" href="#variants-1">Variants</a></h2>
+<h3 id="kind-sha256"><a class="header" href="#kind-sha256"><code>kind: sha256</code></a></h3>
+<p>Exact SHA-256 hex digest of the normalised content buffer.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>digest</code></td><td>string</td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Lowercase 64-character SHA-256 hex digest.</td></tr>
+<tr><td><code>kind</code></td><td>constant</td><td>yes</td><td></td><td>always <code>"sha256"</code></td><td>1.0.0</td><td></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="kind-literal"><a class="header" href="#kind-literal"><code>kind: literal</code></a></h3>
+<p>Case-insensitive substring match against the normalised content buffer.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>kind</code></td><td>constant</td><td>yes</td><td></td><td>always <code>"literal"</code></td><td>1.0.0</td><td></td></tr>
+<tr><td><code>needle</code></td><td>string</td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Substring to look for.</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="kind-regex"><a class="header" href="#kind-regex"><code>kind: regex</code></a></h3>
+<p>Bounded linear-time regular expression against the normalised content buffer.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>kind</code></td><td>constant</td><td>yes</td><td></td><td>always <code>"regex"</code></td><td>1.0.0</td><td></td></tr>
+<tr><td><code>pattern</code></td><td>string</td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Rust regex pattern (no look-around or backreferences).</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="kind-token_sequence"><a class="header" href="#kind-token_sequence"><code>kind: token_sequence</code></a></h3>
+<p>Ordered sequence of case-insensitive tokens that must all appear in order.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>kind</code></td><td>constant</td><td>yes</td><td></td><td>always <code>"token_sequence"</code></td><td>1.0.0</td><td></td></tr>
+<tr><td><code>tokens</code></td><td>array of string</td><td>yes</td><td></td><td>1 to 16 items</td><td>1.0.0</td><td>Ordered tokens that must appear in sequence.</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/content-rule-match.md"><code>docs/book/src/reference/generated/policy/content-rule-match.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="contentrule"><a class="header" href="#contentrule">ContentRule</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>Declarative AMSI content rule (#96).</p>
+<p>Appears at: <code>/policy/settings/scripts/amsi/content_rules</code>.</p>
+<h2 id="fields-8"><a class="header" href="#fields-8">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>action</code></td><td><a href="#contentruleaction"><code>ContentRuleAction</code></a></td><td>no</td><td><code>"block"</code></td><td></td><td>1.0.0</td><td>Action taken on match.</td></tr>
+<tr><td><code>enabled</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Whether this rule is active.</td></tr>
+<tr><td><code>id</code></td><td>string</td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Stable rule slug.</td></tr>
+<tr><td><code>matcher</code></td><td><a href="#contentrulematch"><code>ContentRuleMatch</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Matcher applied to normalised content.</td></tr>
+<tr><td><code>mitre_tags</code></td><td>array of string</td><td>no</td><td></td><td></td><td>1.0.0</td><td>MITRE ATT&amp;CK technique tags (e.g. <code>T1059.001</code>, <code>T1562.001</code>).</td></tr>
+<tr><td><code>name</code></td><td>string</td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Human-readable title.</td></tr>
+<tr><td><code>scope</code></td><td><a href="#amsiappscope"><code>AmsiAppScope</code></a></td><td>no</td><td><code>"any"</code></td><td></td><td>1.0.0</td><td>AMSI host scope.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/content-rule.md"><code>docs/book/src/reference/generated/policy/content-rule.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="criterion"><a class="header" href="#criterion">Criterion</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>A test of one fact about the object or its context: <code>field operator values</code>.</p>
 <p>Values are combined with OR for positive operators and with AND for
 negative ones (#32): <code>not_contains [a, b]</code> means neither <code>a</code> nor <code>b</code>.</p>
 <p>Appears at: <code>/rule_sets/rules/match/all/all/not/criterion</code>, <code>/rule_sets/rules/match/all/all/criterion</code>, <code>/rule_sets/rules/match/all/any/not/criterion</code>, <code>/rule_sets/rules/match/all/any/criterion</code>, <code>/rule_sets/rules/match/all/not/all/criterion</code>, <code>/rule_sets/rules/match/all/not/any/criterion</code>, and more.</p>
-<h2 id="fields-6"><a class="header" href="#fields-6">Fields</a></h2>
+<h2 id="fields-9"><a class="header" href="#fields-9">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2320,7 +2463,7 @@ negative ones (#32): <code>not_contains [a, b]</code> means neither <code>a</cod
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>An inclusive range of dates. <code>to</code> unset means the single day <code>from</code>.</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/schedule/dates</code>, <code>/policy/rule_set_scopes/scopes/schedule/except_dates</code>, <code>/policy/scope/schedule/dates</code>, <code>/policy/scope/schedule/except_dates</code>, <code>/policy/unknown/scope_limits/all_of/schedule/dates</code>, <code>/policy/unknown/scope_limits/all_of/schedule/except_dates</code>, and more.</p>
-<h2 id="fields-7"><a class="header" href="#fields-7">Fields</a></h2>
+<h2 id="fields-10"><a class="header" href="#fields-10">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2340,7 +2483,7 @@ negative ones (#32): <code>not_contains [a, b]</code> means neither <code>a</cod
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>A device or group of devices (#38).</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/devices/exclude</code>, <code>/policy/rule_set_scopes/scopes/devices/include</code>, <code>/policy/scope/devices/exclude</code>, <code>/policy/scope/devices/include</code>, <code>/policy/unknown/scope_limits/all_of/devices/exclude</code>, <code>/policy/unknown/scope_limits/all_of/devices/include</code>, and more.</p>
-<h2 id="variants-1"><a class="header" href="#variants-1">Variants</a></h2>
+<h2 id="variants-2"><a class="header" href="#variants-2">Variants</a></h2>
 <h3 id="device_id"><a class="header" href="#device_id"><code>device_id</code></a></h3>
 <p>The device's Palisade ID.</p>
 <div class="table-wrapper">
@@ -2434,7 +2577,7 @@ works out which sets a device is in.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>A directory group.</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/principals/exclude/directory_group</code>, <code>/policy/rule_set_scopes/scopes/principals/include/directory_group</code>, <code>/policy/scope/principals/exclude/directory_group</code>, <code>/policy/scope/principals/include/directory_group</code>, <code>/policy/unknown/scope_limits/all_of/principals/exclude/directory_group</code>, <code>/policy/unknown/scope_limits/all_of/principals/include/directory_group</code>, and more.</p>
-<h2 id="fields-8"><a class="header" href="#fields-8">Fields</a></h2>
+<h2 id="fields-11"><a class="header" href="#fields-11">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2450,11 +2593,31 @@ works out which sets a device is in.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/directory-group.md"><code>docs/book/src/reference/generated/policy/directory-group.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="dotnetreflectionsettings"><a class="header" href="#dotnetreflectionsettings">DotNetReflectionSettings</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p><code>.NET</code> in-memory reflection loading controls (<code>scripts.amsi.dotnet_reflection</code>, #96).</p>
+<p>Appears at: <code>/policy/settings/scripts/amsi/dotnet_reflection</code>.</p>
+<h2 id="fields-12"><a class="header" href="#fields-12">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>block_in_memory_assembly_load</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Block unsigned in-memory <code>Assembly.Load(byte[])</code> / <code>Assembly.LoadFrom</code> via AMSI.</td></tr>
+<tr><td><code>host_exceptions</code></td><td>array of string</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Host process names exempted from in-memory <code>.NET</code> assembly blocking (e.g. build tools).</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/dot-net-reflection-settings.md"><code>docs/book/src/reference/generated/policy/dot-net-reflection-settings.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="effects"><a class="header" href="#effects">Effects</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>The effect flags of one rule. Unset fields take the action's default.</p>
 <p>Appears at: <code>/policy/unknown/effects</code>, <code>/rule_sets/rules/effects</code>.</p>
-<h2 id="fields-9"><a class="header" href="#fields-9">Fields</a></h2>
+<h2 id="fields-13"><a class="header" href="#fields-13">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2480,7 +2643,7 @@ works out which sets a device is in.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Single event-field predicate inside an <code>EventFilterExpr</code> (#63, #197).</p>
 <p>Appears at: <code>/policy/settings/events/exclude_filters/all/all/not/predicate</code>, <code>/policy/settings/events/exclude_filters/all/all/predicate</code>, <code>/policy/settings/events/exclude_filters/all/any/not/predicate</code>, <code>/policy/settings/events/exclude_filters/all/any/predicate</code>, <code>/policy/settings/events/exclude_filters/all/not/all/predicate</code>, <code>/policy/settings/events/exclude_filters/all/not/any/predicate</code>, and more.</p>
-<h2 id="fields-10"><a class="header" href="#fields-10">Fields</a></h2>
+<h2 id="fields-14"><a class="header" href="#fields-14">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2504,7 +2667,7 @@ summarisable events (#63, #197).</p>
 <p>Blocked, audited, tamper, and security-class events are never excluded by
 these expressions.</p>
 <p>Appears at: <code>/policy/settings/events/exclude_filters</code>, <code>/policy/settings/events/exclude_filters/all</code>, <code>/policy/settings/events/exclude_filters/all/all</code>, <code>/policy/settings/events/exclude_filters/all/all/all</code>, <code>/policy/settings/events/exclude_filters/all/all/any</code>, <code>/policy/settings/events/exclude_filters/all/all/not</code>, and more.</p>
-<h2 id="variants-2"><a class="header" href="#variants-2">Variants</a></h2>
+<h2 id="variants-3"><a class="header" href="#variants-3">Variants</a></h2>
 <h3 id="all"><a class="header" href="#all"><code>all</code></a></h3>
 <p>Every child expression must match (logical AND).</p>
 <div class="table-wrapper">
@@ -2562,7 +2725,7 @@ these expressions.</p>
 windows, per-type/per-extension/AND-OR exclusion filters, per-rule filter
 bypasses, and privacy/redaction controls (#63, #197).</p>
 <p>Appears at: <code>/policy/settings/events</code>.</p>
-<h2 id="fields-11"><a class="header" href="#fields-11">Fields</a></h2>
+<h2 id="fields-15"><a class="header" href="#fields-15">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2592,7 +2755,7 @@ bypasses, and privacy/redaction controls (#63, #197).</p>
 <p>Public DER certificates and issuer-signed DER CRLs, in standard padded base64.
 Roots apply only to their listed purpose. All lists are replaced together.</p>
 <p>Appears at: <code>/policy/settings/file_signing</code>.</p>
-<h2 id="fields-12"><a class="header" href="#fields-12">Fields</a></h2>
+<h2 id="fields-16"><a class="header" href="#fields-16">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2613,7 +2776,7 @@ Roots apply only to their listed purpose. All lists are replaced together.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Restrictions on binary retrieval. Only executable content is eligible.</p>
 <p>Appears at: <code>/policy/settings/file_upload</code>.</p>
-<h2 id="fields-13"><a class="header" href="#fields-13">Fields</a></h2>
+<h2 id="fields-17"><a class="header" href="#fields-17">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2634,7 +2797,7 @@ Roots apply only to their listed purpose. All lists are replaced together.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>The tenant's governance settings (#40). Every field is optional.</p>
 <p>Appears at: <code>/policy/governance</code>.</p>
-<h2 id="fields-14"><a class="header" href="#fields-14">Fields</a></h2>
+<h2 id="fields-18"><a class="header" href="#fields-18">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2658,7 +2821,7 @@ Roots apply only to their listed purpose. All lists are replaced together.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Policy-delivered inventory scanning settings (#60, #68).</p>
 <p>Appears at: <code>/policy/settings/inventory</code>.</p>
-<h2 id="fields-15"><a class="header" href="#fields-15">Fields</a></h2>
+<h2 id="fields-19"><a class="header" href="#fields-19">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2683,6 +2846,26 @@ Roots apply only to their listed purpose. All lists are replaced together.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/inventory-settings.md"><code>docs/book/src/reference/generated/policy/inventory-settings.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="javasettings"><a class="header" href="#javasettings">JavaSettings</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>Java adapter settings (<code>scripts.java</code>, #98).</p>
+<p>Appears at: <code>/policy/settings/scripts/java</code>.</p>
+<h2 id="fields-20"><a class="header" href="#fields-20">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>block_unpacked_classpath</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Block <code>-cp</code> / <code>-classpath</code> directory launches without an allowlisted <code>.jar</code>.</td></tr>
+<tr><td><code>mode</code></td><td><a href="#javamode"><code>JavaMode</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Enforcement posture for <code>java</code>/<code>javaw</code>/<code>javaws</code> and <code>.jar</code>/<code>.jnlp</code>.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/java-settings.md"><code>docs/book/src/reference/generated/policy/java-settings.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="learningscope"><a class="header" href="#learningscope">LearningScope</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>What a learning window learns from. Every filter is optional, and the
@@ -2690,7 +2873,7 @@ filters that are set must all hold. Any one trigger is enough: with any
 trigger set, learning starts only once one fires, and lasts
 <code>post_trigger_secs</code>.</p>
 <p>Appears at: <code>/policy/mode_options/learning</code>.</p>
-<h2 id="fields-16"><a class="header" href="#fields-16">Fields</a></h2>
+<h2 id="fields-21"><a class="header" href="#fields-21">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2719,7 +2902,7 @@ trigger set, learning starts only once one fires, and lasts
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>What starts learning in a window that has triggers.</p>
 <p>Appears at: <code>/policy/mode_options/learning/triggers</code>.</p>
-<h2 id="variants-3"><a class="header" href="#variants-3">Variants</a></h2>
+<h2 id="variants-4"><a class="header" href="#variants-4">Variants</a></h2>
 <h3 id="process_start"><a class="header" href="#process_start"><code>process_start</code></a></h3>
 <p>A process whose image matches this <code>path.full</code> wildcard pattern
 starts.</p>
@@ -2752,7 +2935,7 @@ starts.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>A reference to a library from a match tree or a hierarchy assignment.</p>
 <p>Appears at: <code>/policy/location_profiles/all/network_set</code>, <code>/policy/rule_set_scopes/scopes/devices/exclude/device_set</code>, <code>/policy/rule_set_scopes/scopes/devices/include/device_set</code>, <code>/policy/rule_set_scopes/scopes/network/exclude/network_set</code>, <code>/policy/rule_set_scopes/scopes/network/include/network_set</code>, <code>/policy/rule_set_scopes/scopes/principals/exclude/principal_set</code>, and more.</p>
-<h2 id="fields-17"><a class="header" href="#fields-17">Fields</a></h2>
+<h2 id="fields-22"><a class="header" href="#fields-22">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2774,7 +2957,7 @@ starts.</p>
 (#38). The agent evaluates the profiles when the network changes and on
 every heartbeat, and scopes test the result with <code>location_profile</code>.</p>
 <p>Appears at: <code>/policy/location_profiles</code>.</p>
-<h2 id="fields-18"><a class="header" href="#fields-18">Fields</a></h2>
+<h2 id="fields-23"><a class="header" href="#fields-23">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2800,7 +2983,7 @@ set). Mandatory denies and lockdown always enforce (ADR 0004). Validation
 emits a warning whenever enabled because relaxing enforcement during logon
 reduces security coverage.</p>
 <p>Appears at: <code>/policy/settings/logon_grace</code>.</p>
-<h2 id="fields-19"><a class="header" href="#fields-19">Fields</a></h2>
+<h2 id="fields-24"><a class="header" href="#fields-24">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2823,7 +3006,7 @@ reduces security coverage.</p>
 <p>Each node is an object with exactly one key: <code>all</code>, <code>any</code>, <code>not</code>,
 <code>criterion</code> or <code>ref</code>.</p>
 <p>Appears at: <code>/rule_sets/rules/match</code>, <code>/rule_sets/rules/match/all</code>, <code>/rule_sets/rules/match/all/all</code>, <code>/rule_sets/rules/match/all/all/all</code>, <code>/rule_sets/rules/match/all/all/any</code>, <code>/rule_sets/rules/match/all/all/not</code>, and more.</p>
-<h2 id="variants-4"><a class="header" href="#variants-4">Variants</a></h2>
+<h2 id="variants-5"><a class="header" href="#variants-5">Variants</a></h2>
 <h3 id="all-1"><a class="header" href="#all-1"><code>all</code></a></h3>
 <p>Matches when every child matches. Needs at least one child, except
 as the whole match of a <code>catch_all</code> rule, where an empty <code>all</code>
@@ -2899,7 +3082,7 @@ policy, and validation rejects one that is left (<code>unresolved_ref</code>).</
 field is optional. Metadata is not decision-relevant: it never changes
 what a rule decides (<code>PolicyDocument::decision_relevant</code>).</p>
 <p>Appears at: <code>/policy/metadata</code>, <code>/rule_sets/metadata</code>, <code>/rule_sets/rules/metadata</code>.</p>
-<h2 id="fields-20"><a class="header" href="#fields-20">Fields</a></h2>
+<h2 id="fields-25"><a class="header" href="#fields-25">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2936,7 +3119,7 @@ what a rule decides (<code>PolicyDocument::decision_relevant</code>).</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Mode settings besides the base <code>mode</code>. Each is optional in a document.</p>
 <p>Appears at: <code>/policy/mode_options</code>.</p>
-<h2 id="fields-21"><a class="header" href="#fields-21">Fields</a></h2>
+<h2 id="fields-26"><a class="header" href="#fields-26">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2968,7 +3151,7 @@ policy's <code>mode</code> with no server involved. Whether it is active is
 so a clock that cannot be trusted keeps the device in the policy's
 <code>mode</code>, which validation requires to be at least as strict.</p>
 <p>Appears at: <code>/policy/mode_options/time_box</code>.</p>
-<h2 id="fields-22"><a class="header" href="#fields-22">Fields</a></h2>
+<h2 id="fields-27"><a class="header" href="#fields-27">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -2987,12 +3170,33 @@ so a clock that cannot be trusted keeps the device in the policy's
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/mode-time-box.md"><code>docs/book/src/reference/generated/policy/mode-time-box.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="msisettings"><a class="header" href="#msisettings">MsiSettings</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>MSI / MSP / MSU installer adapter settings (<code>scripts.msi</code>, #98).</p>
+<p>Appears at: <code>/policy/settings/scripts/msi</code>.</p>
+<h2 id="fields-28"><a class="header" href="#fields-28">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>inspect_custom_actions</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Inspect embedded custom actions and script streams inside MSI packages.</td></tr>
+<tr><td><code>mode</code></td><td><a href="#controllevel"><code>ControlLevel</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Control level for Windows Installer packages (<code>.msi</code>, <code>.msp</code>, <code>.mst</code>, <code>.msu</code>).</td></tr>
+<tr><td><code>require_signed_installers</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Require Authenticode signatures on <code>.msi</code>/<code>.msp</code> packages unless explicitly allowed by hash.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/msi-settings.md"><code>docs/book/src/reference/generated/policy/msi-settings.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="networkref"><a class="header" href="#networkref">NetworkRef</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>A network location test (#38). Address tests match when any local
 interface address does.</p>
 <p>Appears at: <code>/policy/location_profiles/all</code>, <code>/policy/rule_set_scopes/scopes/network/exclude</code>, <code>/policy/rule_set_scopes/scopes/network/include</code>, <code>/policy/scope/network/exclude</code>, <code>/policy/scope/network/include</code>, <code>/policy/unknown/scope_limits/all_of/network/exclude</code>, and more.</p>
-<h2 id="variants-5"><a class="header" href="#variants-5">Variants</a></h2>
+<h2 id="variants-6"><a class="header" href="#variants-6">Variants</a></h2>
 <h3 id="cidr"><a class="header" href="#cidr"><code>cidr</code></a></h3>
 <p>An address block, such as <code>10.20.0.0/16</code> or <code>2001:db8::/32</code>.</p>
 <div class="table-wrapper">
@@ -3086,7 +3290,7 @@ suffixes.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>What happens when a rule expires.</p>
 <p>Appears at: <code>/rule_sets/rules/on_expire</code>.</p>
-<h2 id="variants-6"><a class="header" href="#variants-6">Variants</a></h2>
+<h2 id="variants-7"><a class="header" href="#variants-7">Variants</a></h2>
 <h3 id="delete_after_days"><a class="header" href="#delete_after_days"><code>delete_after_days</code></a></h3>
 <p>The rule is deleted this many days after it expires (1 to 3650):
 it behaves as absent at once, and <code>crate::lifecycle::retire_due</code>
@@ -3104,11 +3308,35 @@ lists it for deletion once the days have passed.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/on-expire.md"><code>docs/book/src/reference/generated/policy/on-expire.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="osloggingsettings"><a class="header" href="#osloggingsettings">OsLoggingSettings</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>OS script logging &amp; visibility settings (<code>scripts.os_logging</code>, #97, ISM-1623).</p>
+<p>Appears at: <code>/policy/settings/scripts/os_logging</code>.</p>
+<h2 id="fields-29"><a class="header" href="#fields-29">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>mode</code></td><td><a href="#osloggingmode"><code>OsLoggingMode</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Whether the agent manages OS script-logging settings (<code>off</code>, <code>audit_only</code>, <code>enforce</code>).</td></tr>
+<tr><td><code>process_creation_cmdline_audit</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Enable Process Creation Command-Line auditing (<code>4688</code> + <code>ProcessCreationIncludeCmdLine_Enabled</code>).</td></tr>
+<tr><td><code>ps_module_logging</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Enable PowerShell Module Logging (<code>4103</code>).</td></tr>
+<tr><td><code>ps_script_block_logging</code></td><td><a href="#psscriptblockloggingmode"><code>PsScriptBlockLoggingMode</code></a></td><td>no</td><td><code>"standard"</code></td><td></td><td>1.0.0</td><td>PowerShell Script Block Logging level (<code>4104</code>).</td></tr>
+<tr><td><code>ps_transcription</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Enable PowerShell Transcription to a protected local directory.</td></tr>
+<tr><td><code>wsh_logging</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Enable WSH / AMSI script telemetry forwarding.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/os-logging-settings.md"><code>docs/book/src/reference/generated/policy/os-logging-settings.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="ouref"><a class="header" href="#ouref">OuRef</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>A directory organisational unit.</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/devices/exclude/ou</code>, <code>/policy/rule_set_scopes/scopes/devices/include/ou</code>, <code>/policy/scope/devices/exclude/ou</code>, <code>/policy/scope/devices/include/ou</code>, <code>/policy/unknown/scope_limits/all_of/devices/exclude/ou</code>, <code>/policy/unknown/scope_limits/all_of/devices/include/ou</code>, and more.</p>
-<h2 id="fields-23"><a class="header" href="#fields-23">Fields</a></h2>
+<h2 id="fields-30"><a class="header" href="#fields-30">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3128,7 +3356,7 @@ lists it for deletion once the days have passed.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Optional overrides for the agent's resource budgets (#65, #446).
 Unset fields keep the device class's built-in defaults.</p>
-<h2 id="fields-24"><a class="header" href="#fields-24">Fields</a></h2>
+<h2 id="fields-31"><a class="header" href="#fields-31">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3155,7 +3383,7 @@ Unset fields keep the device class's built-in defaults.</p>
 <p>One scoped, accountable performance exclusion (<code>exclusions.*</code>) (#65,
 #446).</p>
 <p>Appears at: <code>/policy/exclusions/hash_skip_paths</code>, <code>/policy/exclusions/inventory_exclusions</code>, <code>/policy/exclusions/monitoring_exclusions</code>.</p>
-<h2 id="fields-25"><a class="header" href="#fields-25">Fields</a></h2>
+<h2 id="fields-32"><a class="header" href="#fields-32">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3182,7 +3410,7 @@ exclusion kind is rejected so no performance exclusion can bypass an
 execution decision. Every exclusion weakens visibility and is flagged
 during validation and in the console (#10).</p>
 <p>Appears at: <code>/policy/exclusions</code>.</p>
-<h2 id="fields-26"><a class="header" href="#fields-26">Fields</a></h2>
+<h2 id="fields-33"><a class="header" href="#fields-33">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3206,7 +3434,7 @@ during validation and in the console (#10).</p>
 <code>by_device_class</code>. Unset fields keep the agent's built-in defaults for
 the device's class.</p>
 <p>Appears at: <code>/policy/perf</code>.</p>
-<h2 id="fields-27"><a class="header" href="#fields-27">Fields</a></h2>
+<h2 id="fields-34"><a class="header" href="#fields-34">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3233,7 +3461,7 @@ the device's class.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>When non-emergency policy updates downloaded by the agent are activated (#62).</p>
 <p>Appears at: <code>/policy/settings/comms/policy_apply_window</code>.</p>
-<h2 id="variants-7"><a class="header" href="#variants-7">Variants</a></h2>
+<h2 id="variants-8"><a class="header" href="#variants-8">Variants</a></h2>
 <h3 id="mode-immediate"><a class="header" href="#mode-immediate"><code>mode: immediate</code></a></h3>
 <p>Activate verified policy updates as soon as they are downloaded.</p>
 <div class="table-wrapper">
@@ -3271,7 +3499,7 @@ supported), plus up to <code>jitter_s</code> seconds of per-device stagger.</p>
 <p>Settings that apply to the whole policy. Every field is optional in a
 document and has the default shown in the schema.</p>
 <p>Appears at: <code>/policy/settings</code>.</p>
-<h2 id="fields-28"><a class="header" href="#fields-28">Fields</a></h2>
+<h2 id="fields-35"><a class="header" href="#fields-35">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3304,6 +3532,7 @@ document and has the default shown in the schema.</p>
 <tr><td><code>poll_interval_secs</code></td><td>integer</td><td>no</td><td><code>900</code></td><td>60 to 604800; format <code>uint32</code></td><td>1.0.0</td><td>Agent check-in interval, in seconds.</td></tr>
 <tr><td><code>script_control</code></td><td><a href="#controllevel"><code>ControlLevel</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Control level for scripts of a kind not listed in <code>script_control_by_kind</code>.</td></tr>
 <tr><td><code>script_control_by_kind</code></td><td>map of <a href="#controllevel"><code>ControlLevel</code></a></td><td>no</td><td></td><td>keys: one of <code>powershell</code>, <code>batch</code>, <code>cmd</code>, <code>vbscript</code>, <code>jscript</code>, <code>wsf</code>, <code>wsc</code>, <code>python</code>, <code>java</code>, <code>reg</code>, <code>other</code></td><td>1.0.0</td><td>Control level per script kind, overriding <code>script_control</code>.</td></tr>
+<tr><td><code>scripts</code></td><td><a href="#scriptsettings"><code>ScriptSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100).</td></tr>
 <tr><td><code>tamper</code></td><td><a href="#tampersettings"><code>TamperSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional tamper protection settings delivered in the signed policy (#220).</td></tr>
 <tr><td><code>time_zone_basis</code></td><td><a href="#timezonebasis"><code>TimeZoneBasis</code></a></td><td>no</td><td><code>"device_local"</code></td><td></td><td>1.0.0</td><td>Which clock schedules use, unless a schedule sets its own (#38).</td></tr>
 <tr><td><code>ui</code></td><td><a href="#uisettings"><code>UiSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional endpoint UI presentation settings (#222 <code>ui.hide_uninstall</code>).</td></tr>
@@ -3321,7 +3550,7 @@ document and has the default shown in the schema.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>The decision part of a policy: which rule sets apply, and how.</p>
 <p>Appears at: <code>/policy</code>.</p>
-<h2 id="fields-29"><a class="header" href="#fields-29">Fields</a></h2>
+<h2 id="fields-36"><a class="header" href="#fields-36">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3354,11 +3583,39 @@ document and has the default shown in the schema.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/policy.md"><code>docs/book/src/reference/generated/policy/policy.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="powershellsettings"><a class="header" href="#powershellsettings">PowerShellSettings</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>Typed PowerShell lockdown and downgrade-protection settings (#94).</p>
+<p>Appears at: <code>/policy/settings/scripts/powershell</code>.</p>
+<h2 id="fields-37"><a class="header" href="#fields-37">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>block_v2_downgrade</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Block <code>powershell.exe -Version 2</code> downgrade attempts (ISM-1621).</td></tr>
+<tr><td><code>collect_clm_analytic_events</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Enable <code>PowerShellCore/Analytic</code> event 16387 audit collection in audit mode (PS 7.4+).</td></tr>
+<tr><td><code>custom_host</code></td><td><a href="#custompshostaction"><code>CustomPsHostAction</code></a></td><td>no</td><td><code>"audit"</code></td><td></td><td>1.0.0</td><td>Policy for non-standard hosts loading <code>System.Management.Automation.dll</code>.</td></tr>
+<tr><td><code>file_only_entry</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Restrict PowerShell entry to <code>-File</code> only (requires PS &gt;= 7.6.6 natively; uses #99 argument rules on older versions).</td></tr>
+<tr><td><code>full_language_risk_acknowledged</code></td><td>boolean</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Explicit acknowledgement required when <code>language_mode == full</code>.</td></tr>
+<tr><td><code>interactive</code></td><td><a href="#interactivepowershellpolicy"><code>InteractivePowerShellPolicy</code></a></td><td>no</td><td><code>"constrained"</code></td><td></td><td>1.0.0</td><td>Interactive PowerShell session control.</td></tr>
+<tr><td><code>language_mode</code></td><td><a href="#powershelllanguagemode"><code>PowerShellLanguageMode</code></a></td><td>no</td><td><code>"constrained_for_untrusted"</code></td><td></td><td>1.0.0</td><td>Desired language mode posture.</td></tr>
+<tr><td><code>legacy_env_lockdown_fallback</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Legacy fallback setting <code>__PSLockdownPolicy=4</code> (weak/admin-reversible; off by default).</td></tr>
+<tr><td><code>on_untrusted_script</code></td><td><a href="#untrustedscriptaction"><code>UntrustedScriptAction</code></a></td><td>no</td><td><code>"run_constrained"</code></td><td></td><td>1.0.0</td><td>Action on untrusted script files (<code>run_constrained</code> or <code>block</code>).</td></tr>
+<tr><td><code>signal_lockdown_via_probe</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Deny <code>__PSScriptPolicyTest_*</code> probe temp files when enforcing without native policy so PS enters CLM.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/power-shell-settings.md"><code>docs/book/src/reference/generated/policy/power-shell-settings.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="precedenceoptions"><a class="header" href="#precedenceoptions">PrecedenceOptions</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Settings of the precedence models. Each is optional in a document.</p>
 <p>Appears at: <code>/policy/precedence_options</code>.</p>
-<h2 id="fields-30"><a class="header" href="#fields-30">Fields</a></h2>
+<h2 id="fields-38"><a class="header" href="#fields-38">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3381,7 +3638,7 @@ document and has the default shown in the schema.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>A user or group (#38). Each is an object with one key, the kind.</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/principals/exclude</code>, <code>/policy/rule_set_scopes/scopes/principals/include</code>, <code>/policy/scope/principals/exclude</code>, <code>/policy/scope/principals/include</code>, <code>/policy/unknown/scope_limits/all_of/principals/exclude</code>, <code>/policy/unknown/scope_limits/all_of/principals/include</code>, and more.</p>
-<h2 id="variants-8"><a class="header" href="#variants-8">Variants</a></h2>
+<h2 id="variants-9"><a class="header" href="#variants-9">Variants</a></h2>
 <h3 id="sid"><a class="header" href="#sid"><code>sid</code></a></h3>
 <p>A user or group SID, such as <code>S-1-5-32-544</code>.</p>
 <div class="table-wrapper">
@@ -3475,7 +3732,7 @@ an object run, and only widen a deny (validation).</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>A process whose tree is learned from.</p>
 <p>Appears at: <code>/policy/mode_options/learning/processes</code>.</p>
-<h2 id="fields-31"><a class="header" href="#fields-31">Fields</a></h2>
+<h2 id="fields-39"><a class="header" href="#fields-39">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3495,7 +3752,7 @@ an object run, and only widen a deny (validation).</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>How the <code>prompt</code> level asks the user.</p>
 <p>Appears at: <code>/policy/unknown/prompt</code>.</p>
-<h2 id="fields-32"><a class="header" href="#fields-32">Fields</a></h2>
+<h2 id="fields-40"><a class="header" href="#fields-40">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3516,12 +3773,55 @@ an object run, and only widen a deny (validation).</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/prompt-settings.md"><code>docs/book/src/reference/generated/policy/prompt-settings.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="protecteddescendantconfig"><a class="header" href="#protecteddescendantconfig">ProtectedDescendantConfig</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>Protected-descendant mode configuration for content handlers (#100).</p>
+<p>Appears at: <code>/policy/settings/scripts/protected_descendants</code>.</p>
+<h2 id="fields-41"><a class="header" href="#fields-41">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>block_untrusted_dll_loads</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Deny untrusted DLL loads into protected applications when the image-load hook is active.</td></tr>
+<tr><td><code>enabled</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Whether protected-descendant enforcement is enabled.</td></tr>
+<tr><td><code>flexibility</code></td><td><a href="#descendantflexibility"><code>DescendantFlexibility</code></a></td><td>no</td><td><code>"all_descendants"</code></td><td></td><td>1.0.0</td><td>Direct children vs all descendants.</td></tr>
+<tr><td><code>protected_apps</code></td><td>array of string</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Protected content-handler image names (office suite, browsers, PDF readers).</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/protected-descendant-config.md"><code>docs/book/src/reference/generated/policy/protected-descendant-config.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="pythonsettings"><a class="header" href="#pythonsettings">PythonSettings</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>Python adapter settings (<code>scripts.python</code>, #98).</p>
+<p>Appears at: <code>/policy/settings/scripts/python</code>.</p>
+<h2 id="fields-42"><a class="header" href="#fields-42">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>allowed_modules</code></td><td>array of string</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Allowlisted <code>-m &lt;module&gt;</code> names (evaluated alongside interpreter trust).</td></tr>
+<tr><td><code>inspect_launcher_stubs</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Inspect distlib/pip console-script launcher stubs and evaluate the embedded entry script.</td></tr>
+<tr><td><code>mode</code></td><td><a href="#pythonmode"><code>PythonMode</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Enforcement posture for Python interpreters.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/python-settings.md"><code>docs/book/src/reference/generated/policy/python-settings.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="reflist"><a class="header" href="#reflist">RefList</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>An <code>include</code> and an <code>exclude</code> list. An empty <code>include</code> means every
 entry; a match in <code>exclude</code> always wins.</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/principals</code>, <code>/policy/scope/principals</code>, <code>/policy/unknown/scope_limits/all_of/principals</code>, <code>/policy/unknown/scope_limits/any_of/principals</code>, <code>/policy/unknown/scopes/principals</code>, <code>/rule_sets/rules/scope/principals</code>.</p>
-<h2 id="fields-33"><a class="header" href="#fields-33">Fields</a></h2>
+<h2 id="fields-43"><a class="header" href="#fields-43">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3542,7 +3842,7 @@ entry; a match in <code>exclude</code> always wins.</p>
 <p>An <code>include</code> and an <code>exclude</code> list. An empty <code>include</code> means every
 entry; a match in <code>exclude</code> always wins.</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/devices</code>, <code>/policy/scope/devices</code>, <code>/policy/unknown/scope_limits/all_of/devices</code>, <code>/policy/unknown/scope_limits/any_of/devices</code>, <code>/policy/unknown/scopes/devices</code>, <code>/rule_sets/rules/scope/devices</code>.</p>
-<h2 id="fields-34"><a class="header" href="#fields-34">Fields</a></h2>
+<h2 id="fields-44"><a class="header" href="#fields-44">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3563,7 +3863,7 @@ entry; a match in <code>exclude</code> always wins.</p>
 <p>An <code>include</code> and an <code>exclude</code> list. An empty <code>include</code> means every
 entry; a match in <code>exclude</code> always wins.</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/network</code>, <code>/policy/scope/network</code>, <code>/policy/unknown/scope_limits/all_of/network</code>, <code>/policy/unknown/scope_limits/any_of/network</code>, <code>/policy/unknown/scopes/network</code>, <code>/rule_sets/rules/scope/network</code>.</p>
-<h2 id="fields-35"><a class="header" href="#fields-35">Fields</a></h2>
+<h2 id="fields-45"><a class="header" href="#fields-45">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3584,7 +3884,7 @@ entry; a match in <code>exclude</code> always wins.</p>
 <p>The scopes of one rule-set assignment: every one must match for the
 set's rules to apply.</p>
 <p>Appears at: <code>/policy/rule_set_scopes</code>.</p>
-<h2 id="fields-36"><a class="header" href="#fields-36">Fields</a></h2>
+<h2 id="fields-46"><a class="header" href="#fields-46">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3604,7 +3904,7 @@ set's rules to apply.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>A named, reusable, ordered collection of rules.</p>
 <p>Appears at: <code>/rule_sets</code>.</p>
-<h2 id="fields-37"><a class="header" href="#fields-37">Fields</a></h2>
+<h2 id="fields-47"><a class="header" href="#fields-47">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3637,7 +3937,7 @@ set's rules to apply.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>One rule: a match tree and the action taken when it matches.</p>
 <p>Appears at: <code>/rule_sets/rules</code>.</p>
-<h2 id="fields-38"><a class="header" href="#fields-38">Fields</a></h2>
+<h2 id="fields-48"><a class="header" href="#fields-48">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3679,7 +3979,7 @@ the next day: <code>22:00</code> to <code>06:00</code> wraps midnight) or for <c
 With no windows, every time of day is in. <code>dates</code> and <code>except_dates</code>
 test the local date of the moment being decided.</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/schedule</code>, <code>/policy/scope/schedule</code>, <code>/policy/unknown/scope_limits/all_of/schedule</code>, <code>/policy/unknown/scope_limits/any_of/schedule</code>, <code>/policy/unknown/scopes/schedule</code>, <code>/rule_sets/rules/scope/schedule</code>.</p>
-<h2 id="fields-39"><a class="header" href="#fields-39">Fields</a></h2>
+<h2 id="fields-49"><a class="header" href="#fields-49">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3706,7 +4006,7 @@ an effective policy (<code>UnknownPolicy::scope_limits</code>). It holds when
 every scope of <code>all_of</code> matches and, if <code>any_of</code> is not empty, one of
 its scopes matches.</p>
 <p>Appears at: <code>/policy/unknown/scope_limits</code>.</p>
-<h2 id="fields-40"><a class="header" href="#fields-40">Fields</a></h2>
+<h2 id="fields-50"><a class="header" href="#fields-50">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3730,7 +4030,7 @@ always. A scope only ever narrows: a rule applies when its match tree
 matches <strong>and</strong> every scope on the way to it matches (the policy's, its
 rule set assignment's, and its own).</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes</code>, <code>/policy/scope</code>, <code>/policy/unknown/scope_limits/all_of</code>, <code>/policy/unknown/scope_limits/any_of</code>, <code>/policy/unknown/scopes</code>, <code>/rule_sets/rules/scope</code>.</p>
-<h2 id="fields-41"><a class="header" href="#fields-41">Fields</a></h2>
+<h2 id="fields-51"><a class="header" href="#fields-51">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3754,11 +4054,98 @@ rule set assignment's, and its own).</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/scope.md"><code>docs/book/src/reference/generated/policy/scope.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="scriptsettings"><a class="header" href="#scriptsettings">ScriptSettings</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>Top-level typed script-control settings under <code>PolicySettings::scripts</code> (#92–#100).</p>
+<p>Appears at: <code>/policy/settings/scripts</code>.</p>
+<h2 id="fields-52"><a class="header" href="#fields-52">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>amsi</code></td><td><a href="#amsisettings"><code>AmsiSettings</code></a></td><td>no</td><td><code>{"builtin_dynamic_code_pack":true,"dotnet_reflection":{"block_in_memory_assembly_load":false},"max_buffer_kib":256,"mode":"audit"}</code></td><td></td><td>1.0.0</td><td>AMSI content inspection &amp; <code>.NET</code> reflection settings (#96).</td></tr>
+<tr><td><code>block_relocated_interpreters</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Deny known script processors executed from non-canonical directories (#92).</td></tr>
+<tr><td><code>block_renamed_interpreters</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Deny known script processors renamed to a different filename (#92).</td></tr>
+<tr><td><code>block_scripts_on_network_paths</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Deny script files loaded from UNC / SMB / WebDAV network shares.</td></tr>
+<tr><td><code>cmd</code></td><td><a href="#cmdsettings"><code>CmdSettings</code></a></td><td>no</td><td><code>{"block_interactive_for_non_admins":false,"mode":"enforce"}</code></td><td></td><td>1.0.0</td><td><code>cmd.exe</code> batch-script settings (#98).</td></tr>
+<tr><td><code>custom_types</code></td><td>array of <a href="#scripttype"><code>ScriptType</code></a></td><td>no</td><td></td><td>at most 64 items</td><td>1.0.0</td><td>Organisation-defined custom script types (up to 64, #92).</td></tr>
+<tr><td><code>java</code></td><td><a href="#javasettings"><code>JavaSettings</code></a></td><td>no</td><td><code>{"block_unpacked_classpath":false,"mode":"enforce"}</code></td><td></td><td>1.0.0</td><td>Java (<code>.jar</code>/<code>.jnlp</code>) settings (#98).</td></tr>
+<tr><td><code>lolbin_packs</code></td><td>map of <a href="#controllevel"><code>ControlLevel</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Per-sub-pack control levels for <code>palisade.builtin.lolbin</code> (#100).</td></tr>
+<tr><td><code>mode</code></td><td><a href="#scriptmastermode"><code>ScriptMasterMode</code></a></td><td>no</td><td><code>"audit"</code></td><td></td><td>1.0.0</td><td>Master script enforcement mode (<code>off</code>, <code>audit</code>, <code>enforce</code>, #92).</td></tr>
+<tr><td><code>msi</code></td><td><a href="#msisettings"><code>MsiSettings</code></a></td><td>no</td><td><code>{"inspect_custom_actions":true,"mode":"enforce","require_signed_installers":false}</code></td><td></td><td>1.0.0</td><td>Windows Installer (<code>.msi</code>/<code>.msp</code>/<code>.mst</code>/<code>.msu</code>) settings (#98).</td></tr>
+<tr><td><code>open_as_executable_processes</code></td><td>array of string</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Additional processor image names subject to <code>read_as_execute</code> interception.</td></tr>
+<tr><td><code>os_logging</code></td><td><a href="#osloggingsettings"><code>OsLoggingSettings</code></a></td><td>no</td><td><code>{"mode":"enforce","process_creation_cmdline_audit":true,"ps_module_logging":true,"ps_script_block_logging":"standard","ps_transcription":false,"wsh_logging":true}</code></td><td></td><td>1.0.0</td><td>OS script-logging compliance &amp; telemetry settings (#97, ISM-1623).</td></tr>
+<tr><td><code>powershell</code></td><td><a href="#powershellsettings"><code>PowerShellSettings</code></a></td><td>no</td><td><code>{"block_v2_downgrade":true,"collect_clm_analytic_events":false,"custom_host":"audit","file_only_entry":false,"interactive":"constrained","language_mode":"constrained_for_untrusted","legacy_env_lockdown_fallback":false,"on_untrusted_script":"run_constrained","signal_lockdown_via_probe":true}</code></td><td></td><td>1.0.0</td><td>PowerShell language-mode and downgrade-protection settings (#94).</td></tr>
+<tr><td><code>protected_descendants</code></td><td>array of <a href="#protecteddescendantconfig"><code>ProtectedDescendantConfig</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Protected-descendant ("never spawn") enforcement configs (#100).</td></tr>
+<tr><td><code>python</code></td><td><a href="#pythonsettings"><code>PythonSettings</code></a></td><td>no</td><td><code>{"inspect_launcher_stubs":false,"mode":"enforce"}</code></td><td></td><td>1.0.0</td><td>Python (<code>.py</code>/<code>.pyw</code>/<code>.pyc</code>) settings (#98).</td></tr>
+<tr><td><code>read_as_execute</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Treat <code>FILE_READ_DATA</code> opens of controlled script extensions by registered processors as execution attempts (closes read-then-eval gaps, #92).</td></tr>
+<tr><td><code>strict_script_signers</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Enforce ISM-1471 strict signer pinning on script rules (publisher + product/root).</td></tr>
+<tr><td><code>types</code></td><td>map</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Per-script-type mode overrides and extra extensions/processors (<code>scripts.types.&lt;id&gt;</code>).</td></tr>
+<tr><td><code>verify_script_signatures</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Verify embedded script signatures (Authenticode SIP / JAR PKCS#7) before allowing (#95).</td></tr>
+<tr><td><code>wsh</code></td><td><a href="#wshsettings"><code>WshSettings</code></a></td><td>no</td><td><code>{"block_network_scripts":true,"deny_mshta":true,"require_signed_wsh":false}</code></td><td></td><td>1.0.0</td><td>Windows Script Host &amp; HTA settings (#98).</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/script-settings.md"><code>docs/book/src/reference/generated/policy/script-settings.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="scripttypepolicy"><a class="header" href="#scripttypepolicy">ScriptTypePolicy</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>Per-script-type policy entry (<code>scripts.types.&lt;id&gt;</code>, #92).</p>
+<h2 id="fields-53"><a class="header" href="#fields-53">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>extra_extensions</code></td><td>array of string</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Additional file extensions mapped onto this script type (e.g. <code>[".myscript"]</code>).</td></tr>
+<tr><td><code>extra_processors</code></td><td>array of string</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Additional processor image names mapped onto this script type.</td></tr>
+<tr><td><code>mode</code></td><td><a href="#scripttypemode"><code>ScriptTypeMode</code></a></td><td>no</td><td><code>"inherit"</code></td><td></td><td>1.0.0</td><td>Mode override for this script type (<code>inherit</code>, <code>enforce</code>, <code>audit</code>, <code>off</code>).</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/script-type-policy.md"><code>docs/book/src/reference/generated/policy/script-type-policy.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="scripttype"><a class="header" href="#scripttype">ScriptType</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>One script or content type definition in the registry (#92).</p>
+<p>Appears at: <code>/policy/settings/scripts/custom_types</code>.</p>
+<h2 id="fields-54"><a class="header" href="#fields-54">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>builtin</code></td><td>boolean</td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Whether shipped in the built-in registry (<code>false</code> for admin-defined custom types).</td></tr>
+<tr><td><code>default_mode</code></td><td><a href="#scripttypemode"><code>ScriptTypeMode</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Default per-type mode for new policies.</td></tr>
+<tr><td><code>definition_kind</code></td><td><a href="#definitionkind"><code>DefinitionKind</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>File-association vs explicit-processor binding.</td></tr>
+<tr><td><code>display_name</code></td><td>string</td><td>yes</td><td></td><td>1 to 128 characters</td><td>1.0.0</td><td>Human-readable display name.</td></tr>
+<tr><td><code>enlightened</code></td><td>boolean</td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Whether the primary host is enlightened for OS lockdown policy.</td></tr>
+<tr><td><code>extensions</code></td><td>array of string</td><td>no</td><td><code>[]</code></td><td></td><td>1.0.0</td><td>Lowercase file extensions without leading dot (may be empty for pseudo-types such as <code>office_macro</code>).</td></tr>
+<tr><td><code>id</code></td><td><a href="#scripttypeid"><code>ScriptTypeId</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Stable slug identifier.</td></tr>
+<tr><td><code>ism_category</code></td><td><a href="#ismcategory"><code>IsmCategory</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Essential Eight / ISM-1657 category.</td></tr>
+<tr><td><code>notes</code></td><td>string</td><td>no</td><td><code>""</code></td><td></td><td>1.0.0</td><td>Guidance and caveat notes.</td></tr>
+<tr><td><code>platforms</code></td><td>array of <a href="#scriptplatform"><code>ScriptPlatform</code></a></td><td>yes</td><td></td><td></td><td>1.0.0</td><td>Platforms on which this type applies.</td></tr>
+<tr><td><code>processors</code></td><td>array of string</td><td>no</td><td><code>[]</code></td><td></td><td>1.0.0</td><td>Processor IDs that execute this type.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/script-type.md"><code>docs/book/src/reference/generated/policy/script-type.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="sessionfilter"><a class="header" href="#sessionfilter">SessionFilter</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Session criteria (#38).</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/sessions</code>, <code>/policy/scope/sessions</code>, <code>/policy/unknown/scope_limits/all_of/sessions</code>, <code>/policy/unknown/scope_limits/any_of/sessions</code>, <code>/policy/unknown/scopes/sessions</code>, <code>/rule_sets/rules/scope/sessions</code>.</p>
-<h2 id="fields-42"><a class="header" href="#fields-42">Fields</a></h2>
+<h2 id="fields-55"><a class="header" href="#fields-55">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3784,7 +4171,7 @@ constraint here (<code>signed_after</code>, <code>countersigned</code>, <code>mi
 <code>disallowed_algorithms</code>). A constraint whose fact is unknown makes that
 signature's result unknown, never a match.</p>
 <p>Appears at: <code>/rule_sets/rules/match/all/all/criterion/signer</code>, <code>/rule_sets/rules/match/all/any/criterion/signer</code>, <code>/rule_sets/rules/match/all/not/criterion/signer</code>, <code>/rule_sets/rules/match/all/criterion/signer</code>, <code>/rule_sets/rules/match/any/all/criterion/signer</code>, <code>/rule_sets/rules/match/any/any/criterion/signer</code>, and more.</p>
-<h2 id="fields-43"><a class="header" href="#fields-43">Fields</a></h2>
+<h2 id="fields-56"><a class="header" href="#fields-56">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3812,7 +4199,7 @@ signature's result unknown, never a match.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Policy-delivered tamper protection settings (#220).</p>
 <p>Appears at: <code>/policy/settings/tamper</code>.</p>
-<h2 id="fields-44"><a class="header" href="#fields-44">Fields</a></h2>
+<h2 id="fields-57"><a class="header" href="#fields-57">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -3867,6 +4254,23 @@ signature's result unknown, never a match.</p>
 </tbody>
 </table>
 </div>
+<h2 id="amsiappscope"><a class="header" href="#amsiappscope">AmsiAppScope</a></h2>
+<p>AMSI <code>appName</code> scope targeted by a <code>ContentRule</code> (#96).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>any</code></td><td>Any AMSI-enlightened host.</td></tr>
+<tr><td><code>power_shell</code></td><td>PowerShell (<code>PowerShell_*</code>).</td></tr>
+<tr><td><code>wsh</code></td><td>Windows Script Host (<code>VBScript</code>, <code>JScript</code>).</td></tr>
+<tr><td><code>vba</code></td><td>Office VBA / Excel 4.0 XLM (<code>Office_VBA</code>, <code>Excel4</code>).</td></tr>
+<tr><td><code>dot_net</code></td><td><code>.NET</code> Common Language Runtime (<code>DotNet</code>).</td></tr>
+<tr><td><code>wmi</code></td><td>Windows Management Instrumentation (<code>WMI</code>).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="approvalscope"><a class="header" href="#approvalscope">ApprovalScope</a></h2>
 <p>Who a device-local approval applies to.</p>
 <div class="table-wrapper">
@@ -3910,6 +4314,21 @@ in the context until then.</p>
 </tbody>
 </table>
 </div>
+<h2 id="cmdmode"><a class="header" href="#cmdmode">CmdMode</a></h2>
+<p><code>cmd.exe</code> batch-script adapter mode (<code>scripts.cmd.mode</code>, #98).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>audit</code></td><td>Audit batch invocations without blocking.</td></tr>
+<tr><td><code>enforce</code></td><td>Enforce allow/deny policy on <code>.bat</code>/<code>.cmd</code> files and <code>cmd.exe /c</code> payloads (default).</td></tr>
+<tr><td><code>strict</code></td><td>Restrict <code>cmd.exe</code> to allowlisted scripts/administrators only.</td></tr>
+<tr><td><code>off</code></td><td>Disabled.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="combine"><a class="header" href="#combine">Combine</a></h2>
 <p>How a scope's dimensions combine.</p>
 <div class="table-wrapper">
@@ -3942,6 +4361,20 @@ Ordered from the least to the most demanding.</p>
 <h2 id="containmentprofileref"><a class="header" href="#containmentprofileref">ContainmentProfileRef</a></h2>
 <p>The ID of a containment profile (#14, #173).</p>
 <p>Type: <a href="#uuid7"><code>Uuid7</code></a>.</p>
+<h2 id="contentruleaction"><a class="header" href="#contentruleaction">ContentRuleAction</a></h2>
+<p>Action taken when a <code>ContentRule</code> matches (#96).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>block</code></td><td>Return <code>AMSI_RESULT_DETECTED</code> to abort execution.</td></tr>
+<tr><td><code>audit</code></td><td>Emit an audit event and return <code>AMSI_RESULT_NOT_DETECTED</code>.</td></tr>
+<tr><td><code>allow</code></td><td>Explicitly allow matching content (never overrides a <code>Block</code> rule).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="controllevel"><a class="header" href="#controllevel">ControlLevel</a></h2>
 <p>Whether a class of object is controlled.</p>
 <div class="table-wrapper">
@@ -3959,9 +4392,48 @@ Ordered from the least to the most demanding.</p>
 <h2 id="cpupercent"><a class="header" href="#cpupercent">CpuPercent</a></h2>
 <p>CPU share from <code>0.01</code> to <code>100</code> percent, with at most two decimal places (for example <code>"0.5"</code>, <code>"1"</code>, <code>"25"</code>).</p>
 <p>Type: string; matches <code>^(100(\.0{1,2})?\|[1-9][0-9]?(\.[0-9]{1,2})?\|0\.(0[1-9]\|[1-9][0-9]?))$</code>.</p>
+<h2 id="custompshostaction"><a class="header" href="#custompshostaction">CustomPsHostAction</a></h2>
+<p>Action taken when a non-standard host loads <code>System.Management.Automation.dll</code> (#94).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>audit</code></td><td>Log a <code>custom_ps_host</code> audit event (default).</td></tr>
+<tr><td><code>block</code></td><td>Block custom PowerShell hosts.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="date"><a class="header" href="#date">Date</a></h2>
 <p>A calendar date, <code>YYYY-MM-DD</code>.</p>
 <p>Type: string; matches <code>^[0-9]{4}-[0-9]{2}-[0-9]{2}$</code>.</p>
+<h2 id="definitionkind"><a class="header" href="#definitionkind">DefinitionKind</a></h2>
+<p>How a script type is bound to processors (#92).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>file_association</code></td><td>Bound via OS default file association plus known hosts.</td></tr>
+<tr><td><code>explicit_processor</code></td><td>Bound explicitly to named processors (required on Unix-like systems and for shared extensions such as <code>.js</code>).</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="descendantflexibility"><a class="header" href="#descendantflexibility">DescendantFlexibility</a></h2>
+<p>Protected-descendant ("trusted application protection") flexibility mode (#100).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>direct_children</code></td><td>Enforce trust requirements on direct children only.</td></tr>
+<tr><td><code>all_descendants</code></td><td>Enforce trust requirements on every descendant process in the tree (default).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="digestalgorithm"><a class="header" href="#digestalgorithm">DigestAlgorithm</a></h2>
 <p>A digest algorithm a signature uses (#31, ADR 0008).</p>
 <div class="table-wrapper">
@@ -4199,6 +4671,25 @@ matcher.</p>
 <tr><td><code>grandparent.file_name</code></td><td>Context (#74, #75): the grandparent process's image file name.</td></tr>
 <tr><td><code>grandparent.hash_sha256</code></td><td>Context (#74, #75): the grandparent process image's SHA-256 hash.</td></tr>
 <tr><td><code>grandparent.publisher</code></td><td>Context (#74, #75): the grandparent process image's trusted signer publisher.</td></tr>
+<tr><td><code>hash.script_normalised_sha256</code></td><td>SHA-256 of script text after stripping a UTF-8/UTF-16 BOM and normalising CRLF/CR to LF (#92, #95).</td></tr>
+<tr><td><code>script.type</code></td><td>The script type slug from the Palisade script registry, such as <code>powershell</code>, <code>vbscript</code>, <code>python</code> or <code>java_archive</code> (#92).</td></tr>
+<tr><td><code>script.processor</code></td><td>The resolved script processor/interpreter identifier, such as <code>powershell</code>, <code>cscript</code>, <code>mshta</code>, <code>python</code> or <code>java</code> (#92).</td></tr>
+<tr><td><code>python.module</code></td><td>The Python module name invoked via <code>python -m &lt;module&gt;</code> (#98). Combine with an interpreter path or signer.</td></tr>
+<tr><td><code>process.param</code></td><td>Context (#99): canonicalised named parameters parsed from the process command line (PowerShell abbreviations and Unicode dashes resolved, formatted as <code>Name</code> and <code>Name=Value</code>). Attacker-controlled.</td></tr>
+<tr><td><code>process.decoded_cmdline</code></td><td>Context (#99): Base64-decoded payload text extracted from <code>-EncodedCommand</code> or <code>-EncodedArguments</code> (UTF-16LE or UTF-8). Attacker-controlled.</td></tr>
+<tr><td><code>process.arg_count</code></td><td>Context (#99): number of command-line arguments after the program name. Attacker-controlled.</td></tr>
+<tr><td><code>creator.path</code></td><td>Context (#100): spoof-aware creating process's normalised image path (recorded separately from declared parent when <code>PROC_THREAD_ATTRIBUTE_PARENT_PROCESS</code> is used).</td></tr>
+<tr><td><code>creator.file_name</code></td><td>Context (#100): spoof-aware creating process's image file name.</td></tr>
+<tr><td><code>creator.hash_sha256</code></td><td>Context (#100): spoof-aware creating process image's SHA-256 hash.</td></tr>
+<tr><td><code>creator.publisher</code></td><td>Context (#100): spoof-aware creating process image's trusted signer publisher.</td></tr>
+<tr><td><code>logical_parent.path</code></td><td>Context (#100): out-of-tree logical parent process's normalised image path (correlated across COM, WMI or Task Scheduler launches).</td></tr>
+<tr><td><code>logical_parent.file_name</code></td><td>Context (#100): out-of-tree logical parent process's image file name.</td></tr>
+<tr><td><code>logical_parent.hash_sha256</code></td><td>Context (#100): out-of-tree logical parent process image's SHA-256 hash.</td></tr>
+<tr><td><code>logical_parent.publisher</code></td><td>Context (#100): out-of-tree logical parent process image's trusted signer publisher.</td></tr>
+<tr><td><code>any_ancestor.path</code></td><td>Context (#100): normalised image path of any ancestor process up to depth 16.</td></tr>
+<tr><td><code>any_ancestor.file_name</code></td><td>Context (#100): image file name of any ancestor process up to depth 16.</td></tr>
+<tr><td><code>any_ancestor.hash_sha256</code></td><td>Context (#100): SHA-256 hash of any ancestor process image up to depth 16.</td></tr>
+<tr><td><code>any_ancestor.publisher</code></td><td>Context (#100): trusted signer publisher of any ancestor process image up to depth 16.</td></tr>
 </tbody>
 </table>
 </div>
@@ -4254,6 +4745,53 @@ when the device transitions into <code>enforce</code> mode (#69).</p>
 <tr><td><code>none</code></td><td>No implicit device-local allows are created (the default).</td></tr>
 <tr><td><code>existing_at_install</code></td><td>Files present at the initial inventory scan (#60) and unchanged since become visible, time-bounded device-local allows.</td></tr>
 <tr><td><code>seen_during_learning</code></td><td>Files observed and learned during the learning window become visible, time-bounded device-local allows.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="interactivepowershellpolicy"><a class="header" href="#interactivepowershellpolicy">InteractivePowerShellPolicy</a></h2>
+<p>Policy for interactive PowerShell sessions (<code>powershell.interactive</code>, #94).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>allow</code></td><td>Permit interactive sessions.</td></tr>
+<tr><td><code>constrained</code></td><td>Permit interactive sessions in Constrained Language Mode (default).</td></tr>
+<tr><td><code>deny_for_non_admins</code></td><td>Deny interactive PowerShell for non-administrators (stricter ISM-1491 posture).</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="ismcategory"><a class="header" href="#ismcategory">IsmCategory</a></h2>
+<p>ISM / Essential Eight content category (#92, ISM-1657).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>script</code></td><td>Scripts (PowerShell, WSH, batch, Python, Node, etc.).</td></tr>
+<tr><td><code>installer</code></td><td>Installers (<code>.msi</code>, <code>.msp</code>, <code>.mst</code>, <code>.msu</code>, <code>.inf</code>).</td></tr>
+<tr><td><code>compiled_html</code></td><td>Compiled HTML Help (<code>.chm</code>).</td></tr>
+<tr><td><code>html_application</code></td><td>HTML Application (<code>.hta</code>).</td></tr>
+<tr><td><code>control_panel_applet</code></td><td>Control Panel applet (<code>.cpl</code>).</td></tr>
+<tr><td><code>library</code></td><td>Native library / extension module (<code>.pyd</code>, <code>.dll</code>).</td></tr>
+<tr><td><code>macro</code></td><td>Office-suite document macro (#101).</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="javamode"><a class="header" href="#javamode">JavaMode</a></h2>
+<p>Java adapter mode (<code>scripts.java.mode</code>, #98).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>audit</code></td><td>Audit JAR/class launches.</td></tr>
+<tr><td><code>enforce</code></td><td>Require allowlist match on JAR/JNLP targets (default).</td></tr>
+<tr><td><code>signed_only</code></td><td>Require signed JARs (<code>META-INF/*.SF</code> + PKCS#7) or explicit hash allowlist.</td></tr>
+<tr><td><code>off</code></td><td>Disabled.</td></tr>
 </tbody>
 </table>
 </div>
@@ -4436,12 +4974,41 @@ will be added in a minor version.</p>
 </tbody>
 </table>
 </div>
+<h2 id="osloggingmode"><a class="header" href="#osloggingmode">OsLoggingMode</a></h2>
+<p>OS script-logging posture (<code>scripts.os_logging.mode</code>, #97).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>off</code></td><td>Leave OS script logging untouched.</td></tr>
+<tr><td><code>audit_only</code></td><td>Audit current OS script-logging compliance without modifying registry keys.</td></tr>
+<tr><td><code>enforce</code></td><td>Actively configure and verify OS script-logging registry keys (ISM-1623, default).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="pin"><a class="header" href="#pin">Pin</a></h2>
 <p><code>latest</code> (the newest version) or one version number.</p>
 <p>Type: constant or integer.</p>
 <h2 id="policyid"><a class="header" href="#policyid">PolicyId</a></h2>
 <p>The stable ID of a policy.</p>
 <p>Type: <a href="#uuid7"><code>Uuid7</code></a>.</p>
+<h2 id="powershelllanguagemode"><a class="header" href="#powershelllanguagemode">PowerShellLanguageMode</a></h2>
+<p>PowerShell language mode policy (<code>powershell.language_mode</code>, #94).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>default</code></td><td>Do not influence PowerShell language mode.</td></tr>
+<tr><td><code>full</code></td><td>Explicitly ensure <code>FullLanguage</code> (warning-level; requires explicit risk acknowledgement).</td></tr>
+<tr><td><code>constrained_for_untrusted</code></td><td>Untrusted scripts and interactive sessions run in Constrained Language Mode (recommended).</td></tr>
+<tr><td><code>constrained_always</code></td><td>Every session enters CLM; only signed or allowlisted scripts receive <code>FullLanguage</code>.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="precedencemodel"><a class="header" href="#precedencemodel">PrecedenceModel</a></h2>
 <p>How the matching rules of the ordinary rule sets are combined (#35).</p>
 <p>The mandatory-deny tier and the implicit deny for unmatched files apply
@@ -4501,6 +5068,35 @@ installed (origin <code>preexisting</code>).</p>
 <tr><td><code>allow_always_local</code></td><td>Run it, and approve its hash on this device (<code>crate::unknown::LocalApproval</code>). The approval is uploaded for review, and is temporary for objects from the internet, removable media or a network.</td></tr>
 <tr><td><code>request_approval</code></td><td>Do not run it, and ask an administrator to approve it (#11).</td></tr>
 <tr><td><code>block</code></td><td>Do not run it.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="psscriptblockloggingmode"><a class="header" href="#psscriptblockloggingmode">PsScriptBlockLoggingMode</a></h2>
+<p>PowerShell Script Block Logging granularity (<code>scripts.os_logging.ps_script_block_logging</code>, #97).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>off</code></td><td>Off.</td></tr>
+<tr><td><code>standard</code></td><td>Standard Script Block Logging (Event ID 4104).</td></tr>
+<tr><td><code>invocation</code></td><td>Script Block Logging plus invocation start/stop (Event IDs 4104, 4105, 4106).</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="pythonmode"><a class="header" href="#pythonmode">PythonMode</a></h2>
+<p>Python interpreter adapter mode (<code>scripts.python.mode</code>, #98).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>audit</code></td><td>Audit Python script invocations.</td></tr>
+<tr><td><code>enforce</code></td><td>Enforce allow/deny policy on <code>.py</code>/<code>.pyw</code>/<code>.pyc</code> targets (default).</td></tr>
+<tr><td><code>file_only</code></td><td>Block inline <code>-c</code>, stdin <code>-</code>, and interactive REPL for non-administrators.</td></tr>
+<tr><td><code>off</code></td><td>Disabled.</td></tr>
 </tbody>
 </table>
 </div>
@@ -4606,6 +5202,53 @@ weakest to the strongest.</p>
 <tr><td><code>process_user</code></td><td>The user the process runs as. The default.</td></tr>
 <tr><td><code>session_user</code></td><td>The user logged on to the process's session, for example to scope a service running as SYSTEM on behalf of the interactive user.</td></tr>
 <tr><td><code>parent_process_user</code></td><td>The user the parent process runs as.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="scriptmastermode"><a class="header" href="#scriptmastermode">ScriptMasterMode</a></h2>
+<p>Master script-control switch (<code>script_control.mode</code>, #92).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>disabled</code></td><td>Script control is completely disabled for every type.</td></tr>
+<tr><td><code>audit</code></td><td>Evaluate script rules and log <code>would_block</code> without blocking (default for new policies).</td></tr>
+<tr><td><code>enforce</code></td><td>Enforce script rules according to each type's configured mode.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="scriptplatform"><a class="header" href="#scriptplatform">ScriptPlatform</a></h2>
+<p>Target operating system platform for a script type.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>windows</code></td><td>Windows.</td></tr>
+<tr><td><code>linux</code></td><td>Linux.</td></tr>
+<tr><td><code>mac_os</code></td><td>macOS.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="scripttypeid"><a class="header" href="#scripttypeid">ScriptTypeId</a></h2>
+<p>Stable typed slug identifying a <code>ScriptType</code> (for example <code>powershell</code>,
+<code>vbscript</code>, <code>windows_installer</code>, <code>java_archive</code>, <code>python</code>, <code>office_macro</code>).</p>
+<p>Type: string; matches <code>^[a-z][a-z0-9_]{0,63}$</code>.</p>
+<h2 id="scripttypemode"><a class="header" href="#scripttypemode">ScriptTypeMode</a></h2>
+<p>Per-script-type mode override (<code>script_control.types[&lt;id&gt;].mode</code>, #92).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>inherit</code></td><td>Follow the master switch.</td></tr>
+<tr><td><code>disabled</code></td><td>Disable control for this script type.</td></tr>
+<tr><td><code>audit</code></td><td>Audit this script type (never stricter than the master mode).</td></tr>
+<tr><td><code>enforce</code></td><td>Enforce this script type when the master switch is also <code>enforce</code>.</td></tr>
 </tbody>
 </table>
 </div>
@@ -4767,6 +5410,19 @@ test must be (#31, #318).</p>
 </tbody>
 </table>
 </div>
+<h2 id="untrustedscriptaction"><a class="header" href="#untrustedscriptaction">UntrustedScriptAction</a></h2>
+<p>What happens when an untrusted PowerShell script is run (<code>powershell.on_untrusted_script</code>, #94).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>run_constrained</code></td><td>Execute in Constrained Language Mode (default).</td></tr>
+<tr><td><code>block</code></td><td>Block execution outright (maps to <code>BlockScriptOnPolicyFailure</code> in OS-native policy).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="updatemode"><a class="header" href="#updatemode">UpdateMode</a></h2>
 <p>How the agent applies software updates (<code>update.mode</code>, #66).</p>
 <div class="table-wrapper">
@@ -4890,7 +5546,7 @@ test must be (#31, #318).</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>User-interface presentation settings on the endpoint (#222).</p>
 <p>Appears at: <code>/policy/settings/ui</code>.</p>
-<h2 id="fields-45"><a class="header" href="#fields-45">Fields</a></h2>
+<h2 id="fields-58"><a class="header" href="#fields-58">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4909,7 +5565,7 @@ test must be (#31, #318).</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Uninstall policy settings on the endpoint (#222).</p>
 <p>Appears at: <code>/policy/settings/uninstall</code>.</p>
-<h2 id="fields-46"><a class="header" href="#fields-46">Fields</a></h2>
+<h2 id="fields-59"><a class="header" href="#fields-59">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4929,7 +5585,7 @@ test must be (#31, #318).</p>
 <p>The unknown-application policy (#39). Every field is optional in a
 document; the defaults block every unknown object.</p>
 <p>Appears at: <code>/policy/unknown</code>.</p>
-<h2 id="fields-47"><a class="header" href="#fields-47">Fields</a></h2>
+<h2 id="fields-60"><a class="header" href="#fields-60">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4960,7 +5616,7 @@ document; the defaults block every unknown object.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Signed per-group settings for agent self-update (<code>update.*</code>, #66).</p>
 <p>Appears at: <code>/policy/settings/update</code>.</p>
-<h2 id="fields-48"><a class="header" href="#fields-48">Fields</a></h2>
+<h2 id="fields-61"><a class="header" href="#fields-61">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -4988,7 +5644,7 @@ document; the defaults block every unknown object.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Which release the device targets (<code>update.target</code>, #66).</p>
 <p>Appears at: <code>/policy/settings/update/target</code>.</p>
-<h2 id="variants-9"><a class="header" href="#variants-9">Variants</a></h2>
+<h2 id="variants-10"><a class="header" href="#variants-10">Variants</a></h2>
 <h3 id="type-pinned"><a class="header" href="#type-pinned"><code>type: pinned</code></a></h3>
 <p>Stay on a specific release version (<code>major.minor.patch</code>).</p>
 <div class="table-wrapper">
@@ -5036,7 +5692,7 @@ document; the defaults block every unknown object.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>A local-time maintenance window for updates (<code>update.window</code>, #66).</p>
 <p>Appears at: <code>/policy/settings/update/window</code>.</p>
-<h2 id="fields-49"><a class="header" href="#fields-49">Fields</a></h2>
+<h2 id="fields-62"><a class="header" href="#fields-62">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5057,7 +5713,7 @@ document; the defaults block every unknown object.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>Virtual desktop infrastructure (VDI) and non-persistent image settings (#68).</p>
 <p>Appears at: <code>/policy/settings/vdi</code>.</p>
-<h2 id="fields-50"><a class="header" href="#fields-50">Fields</a></h2>
+<h2 id="fields-63"><a class="header" href="#fields-63">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5079,7 +5735,7 @@ document; the defaults block every unknown object.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
 <p>One weekly window.</p>
 <p>Appears at: <code>/policy/rule_set_scopes/scopes/schedule/windows</code>, <code>/policy/scope/schedule/windows</code>, <code>/policy/unknown/scope_limits/all_of/schedule/windows</code>, <code>/policy/unknown/scope_limits/any_of/schedule/windows</code>, <code>/policy/unknown/scopes/schedule/windows</code>, <code>/rule_sets/rules/scope/schedule/windows</code>.</p>
-<h2 id="fields-51"><a class="header" href="#fields-51">Fields</a></h2>
+<h2 id="fields-64"><a class="header" href="#fields-64">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5097,13 +5753,34 @@ document; the defaults block every unknown object.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/window.md"><code>docs/book/src/reference/generated/policy/window.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="wshsettings"><a class="header" href="#wshsettings">WshSettings</a></h1>
+<!-- Generated by `cargo xtask docs generate` from `schemas/policy/v1.json`. Do not edit by hand. -->
+<p>Windows Script Host &amp; HTA adapter settings (<code>scripts.wsh</code>, #98).</p>
+<p>Appears at: <code>/policy/settings/scripts/wsh</code>.</p>
+<h2 id="fields-65"><a class="header" href="#fields-65">Fields</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>block_network_scripts</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Block WSH execution from UNC/WebDAV network paths.</td></tr>
+<tr><td><code>deny_mshta</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Whether <code>mshta.exe</code> is denied for standard users (default <code>true</code>).</td></tr>
+<tr><td><code>require_signed_wsh</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Whether WSH (<code>wscript.exe</code> / <code>cscript.exe</code>) runs in SAFER/enlightened mode.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Unknown fields are rejected.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/policy/wsh-settings.md"><code>docs/book/src/reference/generated/policy/wsh-settings.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="palisade-canonical-event"><a class="header" href="#palisade-canonical-event">Palisade canonical event</a></h1>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>One canonical event.</p>
 <p>Field order here is the serialisation order, so <code>Event::to_canonical_json</code>
 is deterministic.</p>
 <p>Schema: <a href="https://github.com/jusso-dev/palisade/blob/main/schemas/events/v1.json"><code>schemas/events/v1.json</code></a> (<code>$id</code> <code>https://github.com/jusso-dev/palisade/schemas/events/v1.json</code>), version 1.10.0. Regenerate the schema with <code>PALISADE_BLESS=1 cargo test -p palisade-proto --test events_schema</code>, then these pages with <code>cargo xtask docs generate</code>.</p>
-<h2 id="fields-52"><a class="header" href="#fields-52">Fields</a></h2>
+<h2 id="fields-66"><a class="header" href="#fields-66">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5206,7 +5883,7 @@ is deterministic.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>An account or group in a directory or on the device.</p>
 <p>Appears at: <code>/identity/group</code>, <code>/identity/member</code>.</p>
-<h2 id="fields-53"><a class="header" href="#fields-53">Fields</a></h2>
+<h2 id="fields-67"><a class="header" href="#fields-67">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5228,7 +5905,7 @@ is deterministic.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>An administrative action on the server (#132).</p>
 <p>Appears at: <code>/admin</code>.</p>
-<h2 id="fields-54"><a class="header" href="#fields-54">Fields</a></h2>
+<h2 id="fields-68"><a class="header" href="#fields-68">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5259,7 +5936,7 @@ is deterministic.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>Agent state.</p>
 <p>Appears at: <code>/agent</code>.</p>
-<h2 id="fields-55"><a class="header" href="#fields-55">Fields</a></h2>
+<h2 id="fields-69"><a class="header" href="#fields-69">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5287,7 +5964,7 @@ is deterministic.</p>
 <p>The count an aggregated event carries. Counts are exact: every
 occurrence is in exactly one aggregate or one single event.</p>
 <p>Appears at: <code>/aggregate</code>.</p>
-<h2 id="fields-56"><a class="header" href="#fields-56">Fields</a></h2>
+<h2 id="fields-70"><a class="header" href="#fields-70">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5312,7 +5989,7 @@ occurrence is in exactly one aggregate or one single event.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>An approval request and its decision.</p>
 <p>Appears at: <code>/approval</code>.</p>
-<h2 id="fields-57"><a class="header" href="#fields-57">Fields</a></h2>
+<h2 id="fields-71"><a class="header" href="#fields-71">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5339,7 +6016,7 @@ occurrence is in exactly one aggregate or one single event.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A change to the OS audit policy.</p>
 <p>Appears at: <code>/audit_policy</code>.</p>
-<h2 id="fields-58"><a class="header" href="#fields-58">Fields</a></h2>
+<h2 id="fields-72"><a class="header" href="#fields-72">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5360,7 +6037,7 @@ occurrence is in exactly one aggregate or one single event.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>Cache counters.</p>
 <p>Appears at: <code>/agent/cache</code>.</p>
-<h2 id="fields-59"><a class="header" href="#fields-59">Fields</a></h2>
+<h2 id="fields-73"><a class="header" href="#fields-73">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5382,7 +6059,7 @@ occurrence is in exactly one aggregate or one single event.</p>
 <p>Signed attestation that the device's event hash chain was initialised or
 restarted (for example after an agent reinstall) (#63, #220). Since 1.9.</p>
 <p>Appears at: <code>/agent/chain_reset</code>.</p>
-<h2 id="fields-60"><a class="header" href="#fields-60">Fields</a></h2>
+<h2 id="fields-74"><a class="header" href="#fields-74">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5404,7 +6081,7 @@ restarted (for example after an agent reinstall) (#63, #220). Since 1.9.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>One change to an object.</p>
 <p>Appears at: <code>/admin/changes</code>.</p>
-<h2 id="fields-61"><a class="header" href="#fields-61">Fields</a></h2>
+<h2 id="fields-75"><a class="header" href="#fields-75">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5426,7 +6103,7 @@ restarted (for example after an agent reinstall) (#63, #220). Since 1.9.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A peripheral device.</p>
 <p>Appears at: <code>/device</code>.</p>
-<h2 id="fields-62"><a class="header" href="#fields-62">Fields</a></h2>
+<h2 id="fields-76"><a class="header" href="#fields-76">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5452,7 +6129,7 @@ restarted (for example after an agent reinstall) (#63, #220). Since 1.9.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A privilege elevation.</p>
 <p>Appears at: <code>/elevation</code>.</p>
-<h2 id="fields-63"><a class="header" href="#fields-63">Fields</a></h2>
+<h2 id="fields-77"><a class="header" href="#fields-77">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5476,7 +6153,7 @@ restarted (for example after an agent reinstall) (#63, #220). Since 1.9.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The file an event is about: the target of a decision.</p>
 <p>Appears at: <code>/file</code>.</p>
-<h2 id="fields-64"><a class="header" href="#fields-64">Fields</a></h2>
+<h2 id="fields-78"><a class="header" href="#fields-78">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5509,7 +6186,7 @@ restarted (for example after an agent reinstall) (#63, #220). Since 1.9.</p>
 <p>A change to a monitored file (#183). The file as it is now is
 <code>super::Event::file</code>; this records what it was before.</p>
 <p>Appears at: <code>/fim</code>.</p>
-<h2 id="fields-65"><a class="header" href="#fields-65">Fields</a></h2>
+<h2 id="fields-79"><a class="header" href="#fields-79">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5538,7 +6215,7 @@ digest for scripts and other signable formats. SHA-1 and MD5 are for
 matching OS and imported data only, never the sole basis of a decision
 (ADR 0008).</p>
 <p>Appears at: <code>/file/hashes</code>, <code>/process/hashes</code>, <code>/process/parent/hashes</code>.</p>
-<h2 id="fields-66"><a class="header" href="#fields-66">Fields</a></h2>
+<h2 id="fields-80"><a class="header" href="#fields-80">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5561,7 +6238,7 @@ matching OS and imported data only, never the sole basis of a decision
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The device an event is about.</p>
 <p>Appears at: <code>/host</code>.</p>
-<h2 id="fields-67"><a class="header" href="#fields-67">Fields</a></h2>
+<h2 id="fields-81"><a class="header" href="#fields-81">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5590,7 +6267,7 @@ matching OS and imported data only, never the sole basis of a decision
 <p>Identity details: logons and group membership changes. The account that
 logged on, or that made a change, is <code>super::Event::user</code>.</p>
 <p>Appears at: <code>/identity</code>.</p>
-<h2 id="fields-68"><a class="header" href="#fields-68">Fields</a></h2>
+<h2 id="fields-82"><a class="header" href="#fields-82">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5617,7 +6294,7 @@ logged on, or that made a change, is <code>super::Event::user</code>.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The recorder's first match, evaluated with the device's path variables and trusted clock.</p>
 <p>Appears at: <code>/learning/trigger</code>.</p>
-<h2 id="fields-69"><a class="header" href="#fields-69">Fields</a></h2>
+<h2 id="fields-83"><a class="header" href="#fields-83">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5640,7 +6317,7 @@ put in the not-learned queue. The file is <code>super::Event::file</code>, the
 process that ran or loaded it <code>super::Event::process</code> and the user
 <code>super::Event::user</code>. Since 1.5.</p>
 <p>Appears at: <code>/learning</code>.</p>
-<h2 id="fields-70"><a class="header" href="#fields-70">Fields</a></h2>
+<h2 id="fields-84"><a class="header" href="#fields-84">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5669,7 +6346,7 @@ process that ran or loaded it <code>super::Event::process</code> and the user
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>One kind of loss.</p>
 <p>Appears at: <code>/agent/losses</code>.</p>
-<h2 id="fields-71"><a class="header" href="#fields-71">Fields</a></h2>
+<h2 id="fields-85"><a class="header" href="#fields-85">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5692,7 +6369,7 @@ process that ran or loaded it <code>super::Event::process</code> and the user
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A change of the device's base enforcement mode (#69, #447). Since 1.6.</p>
 <p>Appears at: <code>/mode_change</code>.</p>
-<h2 id="fields-72"><a class="header" href="#fields-72">Fields</a></h2>
+<h2 id="fields-86"><a class="header" href="#fields-86">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5717,7 +6394,7 @@ process that ran or loaded it <code>super::Event::process</code> and the user
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>Typed provider fields that qualify a native diagnostic.</p>
 <p>Appears at: <code>/native/diagnostics</code>.</p>
-<h2 id="fields-73"><a class="header" href="#fields-73">Fields</a></h2>
+<h2 id="fields-87"><a class="header" href="#fields-87">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5756,7 +6433,7 @@ rule-collection engines.</p>
 <p>These are the OS's own identifiers. Linking them to the Palisade policy
 and rule that produced the native policy fills <code>Event::policy</code> (#90).</p>
 <p>Appears at: <code>/native</code>.</p>
-<h2 id="fields-74"><a class="header" href="#fields-74">Fields</a></h2>
+<h2 id="fields-88"><a class="header" href="#fields-88">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5796,7 +6473,7 @@ and rule that produced the native policy fills <code>Event::policy</code> (#90).
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A network connection or request.</p>
 <p>Appears at: <code>/network</code>.</p>
-<h2 id="fields-75"><a class="header" href="#fields-75">Fields</a></h2>
+<h2 id="fields-89"><a class="header" href="#fields-89">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5824,7 +6501,7 @@ and rule that produced the native policy fills <code>Event::policy</code> (#90).
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>Where a file came from.</p>
 <p>Appears at: <code>/process/origin</code>, <code>/process/parent/origin</code>.</p>
-<h2 id="fields-76"><a class="header" href="#fields-76">Fields</a></h2>
+<h2 id="fields-90"><a class="header" href="#fields-90">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5846,7 +6523,7 @@ and rule that produced the native policy fills <code>Event::policy</code> (#90).
 <p>A parent process. It has no parent of its own: the grandparent is
 summarised on the child.</p>
 <p>Appears at: <code>/process/parent</code>.</p>
-<h2 id="fields-77"><a class="header" href="#fields-77">Fields</a></h2>
+<h2 id="fields-91"><a class="header" href="#fields-91">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5876,7 +6553,7 @@ summarised on the child.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The Palisade policy and rule behind a decision.</p>
 <p>Appears at: <code>/policy</code>.</p>
-<h2 id="fields-78"><a class="header" href="#fields-78">Fields</a></h2>
+<h2 id="fields-92"><a class="header" href="#fields-92">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5903,7 +6580,7 @@ summarised on the child.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>Who acted, as the server knows them.</p>
 <p>Appears at: <code>/admin/actor</code>, <code>/approval/decided_by</code>, <code>/elevation/approver</code>.</p>
-<h2 id="fields-79"><a class="header" href="#fields-79">Fields</a></h2>
+<h2 id="fields-93"><a class="header" href="#fields-93">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5926,7 +6603,7 @@ summarised on the child.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>One compliance probe and its result (#210).</p>
 <p>Appears at: <code>/probe</code>.</p>
-<h2 id="fields-80"><a class="header" href="#fields-80">Fields</a></h2>
+<h2 id="fields-94"><a class="header" href="#fields-94">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5951,7 +6628,7 @@ summarised on the child.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A short description of a process.</p>
 <p>Appears at: <code>/process/grandparent</code>.</p>
-<h2 id="fields-81"><a class="header" href="#fields-81">Fields</a></h2>
+<h2 id="fields-95"><a class="header" href="#fields-95">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -5972,7 +6649,7 @@ summarised on the child.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The process that acted.</p>
 <p>Appears at: <code>/process</code>.</p>
-<h2 id="fields-82"><a class="header" href="#fields-82">Fields</a></h2>
+<h2 id="fields-96"><a class="header" href="#fields-96">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6008,7 +6685,7 @@ summarised on the child.</p>
 <p>Registry value data: recorded truncated, hashed, or both, never in full
 beyond the preview limit.</p>
 <p>Appears at: <code>/registry/new</code>, <code>/registry/old</code>.</p>
-<h2 id="fields-83"><a class="header" href="#fields-83">Fields</a></h2>
+<h2 id="fields-97"><a class="header" href="#fields-97">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6031,7 +6708,7 @@ beyond the preview limit.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>A registry key or value.</p>
 <p>Appears at: <code>/registry</code>.</p>
-<h2 id="fields-84"><a class="header" href="#fields-84">Fields</a></h2>
+<h2 id="fields-98"><a class="header" href="#fields-98">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6056,7 +6733,7 @@ beyond the preview limit.</p>
 <p>A restriction a script interpreter applied, or in audit mode would have
 applied, because the script is not allowed to run unrestricted.</p>
 <p>Appears at: <code>/restriction</code>.</p>
-<h2 id="fields-85"><a class="header" href="#fields-85">Fields</a></h2>
+<h2 id="fields-99"><a class="header" href="#fields-99">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6081,7 +6758,7 @@ applied, because the script is not allowed to run unrestricted.</p>
 exactly one of the two.
 A file-backed script's digests and signatures are in <code>Event::file</code>.</p>
 <p>Appears at: <code>/script</code>.</p>
-<h2 id="fields-86"><a class="header" href="#fields-86">Fields</a></h2>
+<h2 id="fields-100"><a class="header" href="#fields-100">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6111,7 +6788,7 @@ A file-backed script's digests and signatures are in <code>Event::file</code>.</
 codes as numbers, so values the decoder tables (#90) do not know yet are
 not lost.</p>
 <p>Appears at: <code>/file/signers</code>, <code>/process/parent/signers</code>, <code>/process/signers</code>.</p>
-<h2 id="fields-87"><a class="header" href="#fields-87">Fields</a></h2>
+<h2 id="fields-101"><a class="header" href="#fields-101">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6139,7 +6816,7 @@ not lost.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The log an event was translated from.</p>
 <p>Appears at: <code>/source</code>.</p>
-<h2 id="fields-88"><a class="header" href="#fields-88">Fields</a></h2>
+<h2 id="fields-102"><a class="header" href="#fields-102">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6165,7 +6842,7 @@ not lost.</p>
 <p>Connection facts reported by Terminal Services. Client-supplied values are
 observations and do not authenticate the peer.</p>
 <p>Appears at: <code>/user/session</code>.</p>
-<h2 id="fields-89"><a class="header" href="#fields-89">Fields</a></h2>
+<h2 id="fields-103"><a class="header" href="#fields-103">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6972,7 +7649,7 @@ ordering.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The user an event is about.</p>
 <p>Appears at: <code>/user</code>.</p>
-<h2 id="fields-90"><a class="header" href="#fields-90">Fields</a></h2>
+<h2 id="fields-104"><a class="header" href="#fields-104">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -7000,7 +7677,7 @@ ordering.</p>
 <!-- Generated by `cargo xtask docs generate` from `schemas/events/v1.json`. Do not edit by hand. -->
 <p>The version resource of a PE file.</p>
 <p>Appears at: <code>/file/version_info</code>, <code>/process/parent/version_info</code>, <code>/process/version_info</code>.</p>
-<h2 id="fields-91"><a class="header" href="#fields-91">Fields</a></h2>
+<h2 id="fields-105"><a class="header" href="#fields-105">Fields</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -7290,20 +7967,22 @@ Options:
 Usage: pal &lt;COMMAND&gt;
 
 Commands:
-  fileid     Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  discover   Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV
-  capture    Capture a running process or folder/share into a `palisade.capture.v1` file
-  scan       Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
-  explain    Explain the active policy decision for a file and record its redacted trace
-  agent      Inspect and administer the installed endpoint agent (#67)
-  policy     Manage or test policies
-  inbox      List, inspect and triage applications on the admin listener
-  recommend  Run, list, inspect, accept and dismiss rule recommendations on the admin listener
-  verify     Verify a release MSI against signed update metadata, provenance and its SBOM offline
-  update     Sign and verify the signed update manifest of a release
-  unlock     Offline break-glass unlock utilities (QR code rendering and secret hashing)
-  pki        Run offline PKI root ceremonies, key generation and emergency key rotation
-  help       Print this message or the help of the given subcommand(s)
+  fileid        Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  discover      Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV
+  capture       Capture a running process or folder/share into a `palisade.capture.v1` file
+  scan          Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
+  explain       Explain the active policy decision for a file and record its redacted trace
+  agent         Inspect and administer the installed endpoint agent (#67)
+  policy        Manage or test policies
+  inbox         List, inspect and triage applications on the admin listener
+  recommend     Run, list, inspect, accept and dismiss rule recommendations on the admin listener
+  verify        Verify a release MSI or inspect and verify a script offline (`pal verify script`)
+  script-types  List and inspect built-in and custom script types and processors (#92)
+  rule          Test command-line normalisation, script target extraction, and argument/LOLBin rules (#99)
+  update        Sign and verify the signed update manifest of a release
+  unlock        Offline break-glass unlock utilities (QR code rendering and secret hashing)
+  pki           Run offline PKI root ceremonies, key generation and emergency key rotation
+  help          Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
@@ -8298,9 +8977,14 @@ Options:
           Print help
 </code></pre>
 <h2 id="pal-verify"><a class="header" href="#pal-verify"><code>pal verify</code></a></h2>
-<pre><code class="language-text">Verify a release MSI against signed update metadata, provenance and its SBOM offline
+<pre><code class="language-text">Verify a release MSI or inspect and verify a script offline (`pal verify script`)
 
 Usage: pal verify [OPTIONS] --bundle &lt;BUNDLE&gt; --trusted-root &lt;TRUSTED_ROOT&gt; &lt;ARTIFACT&gt;
+       pal verify &lt;COMMAND&gt;
+
+Commands:
+  script  Verify a script's embedded signature, JAR signature, or Python launcher stub offline (#95)
+  help    Print this message or the help of the given subcommand(s)
 
 Arguments:
   &lt;ARTIFACT&gt;  `Palisade-&lt;version&gt;-&lt;arch&gt;.msi`, beside its release update manifest and .cdx.json
@@ -8324,6 +9008,81 @@ Options:
           Print the result as JSON, including verification failures
   -h, --help
           Print help
+</code></pre>
+<h2 id="pal-verify-script"><a class="header" href="#pal-verify-script"><code>pal verify script</code></a></h2>
+<pre><code class="language-text">Verify a script's embedded signature, JAR signature, or Python launcher stub offline (#95)
+
+Usage: pal verify script [OPTIONS] &lt;PATH&gt;
+
+Arguments:
+  &lt;PATH&gt;  Path to the script, JAR, or Python launcher stub to inspect and verify
+
+Options:
+      --kind &lt;KIND&gt;      Override script format (`powershell`, `vbs`, `js`, `wsf`, `jar`, `python_stub`)
+      --policy &lt;POLICY&gt;  Optional policy file (JSON or YAML) to evaluate the verified script against
+      --json             Print output as JSON
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-script-types"><a class="header" href="#pal-script-types"><code>pal script-types</code></a></h2>
+<pre><code class="language-text">List and inspect built-in and custom script types and processors (#92)
+
+Usage: pal script-types &lt;COMMAND&gt;
+
+Commands:
+  list  List all registered script types (built-in and any custom types from `--policy`)
+  show  Show detailed metadata, extensions, and processors for one script type
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-script-types-list"><a class="header" href="#pal-script-types-list"><code>pal script-types list</code></a></h2>
+<pre><code class="language-text">List all registered script types (built-in and any custom types from `--policy`)
+
+Usage: pal script-types list [OPTIONS]
+
+Options:
+      --policy &lt;POLICY&gt;  Optional policy file (JSON or YAML) to include custom script types and effective modes
+      --json             Print output as JSON
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-script-types-show"><a class="header" href="#pal-script-types-show"><code>pal script-types show</code></a></h2>
+<pre><code class="language-text">Show detailed metadata, extensions, and processors for one script type
+
+Usage: pal script-types show [OPTIONS] &lt;ID&gt;
+
+Arguments:
+  &lt;ID&gt;  Script type slug (for example `powershell`, `vbscript`, `python`, `java_archive`)
+
+Options:
+      --policy &lt;POLICY&gt;  Optional policy file (JSON or YAML) to include custom script types and effective mode
+      --json             Print output as JSON
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-rule"><a class="header" href="#pal-rule"><code>pal rule</code></a></h2>
+<pre><code class="language-text">Test command-line normalisation, script target extraction, and argument/LOLBin rules (#99)
+
+Usage: pal rule &lt;COMMAND&gt;
+
+Commands:
+  test  Test command-line normalisation, script target extraction, and rule evaluation
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-rule-test"><a class="header" href="#pal-rule-test"><code>pal rule test</code></a></h2>
+<pre><code class="language-text">Test command-line normalisation, script target extraction, and rule evaluation
+
+Usage: pal rule test [OPTIONS] --cmdline &lt;CMDLINE&gt; --image &lt;IMAGE&gt;
+
+Options:
+      --cmdline &lt;CMDLINE&gt;  Raw process command line to normalise and test
+      --image &lt;IMAGE&gt;      Target executable image path or filename (for example `powershell.exe` or `C:\Windows\System32\cmd.exe`)
+      --policy &lt;POLICY&gt;    Optional policy file (JSON or YAML). When omitted, tests against the built-in argument &amp; LOLBin packs
+      --admin              Simulate an administrator user (`user.is_admin = true`); defaults to standard user (`false`)
+      --json               Print output as JSON
+  -h, --help               Print help
 </code></pre>
 <h2 id="pal-update"><a class="header" href="#pal-update"><code>pal update</code></a></h2>
 <pre><code class="language-text">Sign and verify the signed update manifest of a release

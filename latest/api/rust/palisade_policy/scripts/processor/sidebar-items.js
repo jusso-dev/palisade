@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ArgExtractorKind","MatchedAttribute","ProcessorClass"],"fn":["builtin_processors","identify_processor"],"struct":["NoopClassifier","Processor","ProcessorCandidate","ProcessorMatch","ProcessorSigner"],"trait":["ContentClassifier"]};

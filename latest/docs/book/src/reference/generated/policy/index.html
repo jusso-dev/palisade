@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-08d84e0c.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-bc617c03.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-2c340688.js"></script>
+        <script src="../../../../../../toc-9ef01315.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -205,15 +205,20 @@
 <h2 id="object-types"><a class="header" href="#object-types">Object types</a></h2>
 <ul>
 <li><a href="action.html"><code>Action</code></a>: The action of a rule (#34).</li>
+<li><a href="amsi-settings.html"><code>AmsiSettings</code></a>: AMSI provider &amp; dynamic-code inspection settings (<code>scripts.amsi</code>, #96).</li>
 <li><a href="break-glass-settings.html"><code>BreakGlassSettings</code></a>: Break-glass unlock settings delivered in a signed policy bundle (#222).</li>
 <li><a href="client-filter.html"><code>ClientFilter</code></a>: The client connected to a remote desktop session, for per-client scoping on multi-session hosts. Each list that is set must match.</li>
 <li><a href="cloud-object.html"><code>CloudObject</code></a>: An object in a cloud directory: a group of users or of devices.</li>
+<li><a href="cmd-settings.html"><code>CmdSettings</code></a>: <code>cmd.exe</code> adapter settings (<code>scripts.cmd</code>, #98).</li>
 <li><a href="comms-endpoint.html"><code>CommsEndpoint</code></a>: A direct HTTPS endpoint, or an HTTP CONNECT relay to the enrolled server.</li>
 <li><a href="comms-settings.html"><code>CommsSettings</code></a>: Signed per-group communications settings (#62). Absent settings keep using the check-in interval advertised by the server.</li>
+<li><a href="content-rule.html"><code>ContentRule</code></a>: Declarative AMSI content rule (#96).</li>
+<li><a href="content-rule-match.html"><code>ContentRuleMatch</code></a>: Matching mode for a <code>ContentRule</code> (#96).</li>
 <li><a href="criterion.html"><code>Criterion</code></a>: A test of one fact about the object or its context: <code>field operator values</code>.</li>
 <li><a href="date-range.html"><code>DateRange</code></a>: An inclusive range of dates. <code>to</code> unset means the single day <code>from</code>.</li>
 <li><a href="device-ref.html"><code>DeviceRef</code></a>: A device or group of devices (#38).</li>
 <li><a href="directory-group.html"><code>DirectoryGroup</code></a>: A directory group.</li>
+<li><a href="dot-net-reflection-settings.html"><code>DotNetReflectionSettings</code></a>: <code>.NET</code> in-memory reflection loading controls (<code>scripts.amsi.dotnet_reflection</code>, #96).</li>
 <li><a href="effects.html"><code>Effects</code></a>: The effect flags of one rule. Unset fields take the action's default.</li>
 <li><a href="event-field-predicate.html"><code>EventFieldPredicate</code></a>: Single event-field predicate inside an <code>EventFilterExpr</code> (#63, #197).</li>
 <li><a href="event-filter-expr.html"><code>EventFilterExpr</code></a>: Boolean AND/OR/NOT expression matching event fields for exclusion of summarisable events (#63, #197).</li>
@@ -222,6 +227,7 @@
 <li><a href="file-upload-settings.html"><code>FileUploadSettings</code></a>: Restrictions on binary retrieval. Only executable content is eligible.</li>
 <li><a href="governance-settings.html"><code>GovernanceSettings</code></a>: The tenant's governance settings (#40). Every field is optional.</li>
 <li><a href="inventory-settings.html"><code>InventorySettings</code></a>: Policy-delivered inventory scanning settings (#60, #68).</li>
+<li><a href="java-settings.html"><code>JavaSettings</code></a>: Java adapter settings (<code>scripts.java</code>, #98).</li>
 <li><a href="learning-scope.html"><code>LearningScope</code></a>: What a learning window learns from. Every filter is optional, and the filters that are set must all hold. Any one trigger is enough: with any trigger set, learning starts only once one fires, and lasts <code>post_trigger_secs</code>.</li>
 <li><a href="learning-trigger.html"><code>LearningTrigger</code></a>: What starts learning in a window that has triggers.</li>
 <li><a href="library-ref.html"><code>LibraryRef</code></a>: A reference to a library from a match tree or a hierarchy assignment.</li>
@@ -231,8 +237,10 @@
 <li><a href="metadata.html"><code>Metadata</code></a>: Governance metadata (#40), on a policy, a rule set or a rule. Every field is optional. Metadata is not decision-relevant: it never changes what a rule decides (<code>PolicyDocument::decision_relevant</code>).</li>
 <li><a href="mode-options.html"><code>ModeOptions</code></a>: Mode settings besides the base <code>mode</code>. Each is optional in a document.</li>
 <li><a href="mode-time-box.html"><code>ModeTimeBox</code></a>: A time-boxed base mode carried in the policy (#69, <code>mode_until</code>).</li>
+<li><a href="msi-settings.html"><code>MsiSettings</code></a>: MSI / MSP / MSU installer adapter settings (<code>scripts.msi</code>, #98).</li>
 <li><a href="network-ref.html"><code>NetworkRef</code></a>: A network location test (#38). Address tests match when any local interface address does.</li>
 <li><a href="on-expire.html"><code>OnExpire</code></a>: What happens when a rule expires.</li>
+<li><a href="os-logging-settings.html"><code>OsLoggingSettings</code></a>: OS script logging &amp; visibility settings (<code>scripts.os_logging</code>, #97, ISM-1623).</li>
 <li><a href="ou-ref.html"><code>OuRef</code></a>: A directory organisational unit.</li>
 <li><a href="perf-budgets.html"><code>PerfBudgets</code></a>: Optional overrides for the agent's resource budgets (#65, #446). Unset fields keep the device class's built-in defaults.</li>
 <li><a href="perf-exclusion.html"><code>PerfExclusion</code></a>: One scoped, accountable performance exclusion (<code>exclusions.*</code>) (#65, #446).</li>
@@ -241,10 +249,13 @@
 <li><a href="policy.html"><code>Policy</code></a>: The decision part of a policy: which rule sets apply, and how.</li>
 <li><a href="policy-apply-window.html"><code>PolicyApplyWindow</code></a>: When non-emergency policy updates downloaded by the agent are activated (#62).</li>
 <li><a href="policy-settings.html"><code>PolicySettings</code></a>: Settings that apply to the whole policy. Every field is optional in a document and has the default shown in the schema.</li>
+<li><a href="power-shell-settings.html"><code>PowerShellSettings</code></a>: Typed PowerShell lockdown and downgrade-protection settings (#94).</li>
 <li><a href="precedence-options.html"><code>PrecedenceOptions</code></a>: Settings of the precedence models. Each is optional in a document.</li>
 <li><a href="principal-ref.html"><code>PrincipalRef</code></a>: A user or group (#38). Each is an object with one key, the kind.</li>
 <li><a href="process-scope.html"><code>ProcessScope</code></a>: A process whose tree is learned from.</li>
 <li><a href="prompt-settings.html"><code>PromptSettings</code></a>: How the <code>prompt</code> level asks the user.</li>
+<li><a href="protected-descendant-config.html"><code>ProtectedDescendantConfig</code></a>: Protected-descendant mode configuration for content handlers (#100).</li>
+<li><a href="python-settings.html"><code>PythonSettings</code></a>: Python adapter settings (<code>scripts.python</code>, #98).</li>
 <li><a href="ref-list.html"><code>RefList</code></a>: An <code>include</code> and an <code>exclude</code> list. An empty <code>include</code> means every entry; a match in <code>exclude</code> always wins.</li>
 <li><a href="ref-list2.html"><code>RefList2</code></a>: An <code>include</code> and an <code>exclude</code> list. An empty <code>include</code> means every entry; a match in <code>exclude</code> always wins.</li>
 <li><a href="ref-list3.html"><code>RefList3</code></a>: An <code>include</code> and an <code>exclude</code> list. An empty <code>include</code> means every entry; a match in <code>exclude</code> always wins.</li>
@@ -254,6 +265,9 @@
 <li><a href="schedule.html"><code>Schedule</code></a>: When a scope is active (#38).</li>
 <li><a href="scope.html"><code>Scope</code></a>: Who, where and when a rule applies (#38).</li>
 <li><a href="scope-limit.html"><code>ScopeLimit</code></a>: One contributing policy's limit on where its unknown settings apply, in an effective policy (<code>UnknownPolicy::scope_limits</code>). It holds when every scope of <code>all_of</code> matches and, if <code>any_of</code> is not empty, one of its scopes matches.</li>
+<li><a href="script-settings.html"><code>ScriptSettings</code></a>: Top-level typed script-control settings under <code>PolicySettings::scripts</code> (#92–#100).</li>
+<li><a href="script-type.html"><code>ScriptType</code></a>: One script or content type definition in the registry (#92).</li>
+<li><a href="script-type-policy.html"><code>ScriptTypePolicy</code></a>: Per-script-type policy entry (<code>scripts.types.&lt;id&gt;</code>, #92).</li>
 <li><a href="session-filter.html"><code>SessionFilter</code></a>: Session criteria (#38).</li>
 <li><a href="signer-options.html"><code>SignerOptions</code></a>: The options of a signer criterion (#31).</li>
 <li><a href="tamper-settings.html"><code>TamperSettings</code></a>: Policy-delivered tamper protection settings (#220).</li>
@@ -265,6 +279,7 @@
 <li><a href="update-window.html"><code>UpdateWindow</code></a>: A local-time maintenance window for updates (<code>update.window</code>, #66).</li>
 <li><a href="vdi-settings.html"><code>VdiSettings</code></a>: Virtual desktop infrastructure (VDI) and non-persistent image settings (#68).</li>
 <li><a href="window.html"><code>Window</code></a>: One weekly window.</li>
+<li><a href="wsh-settings.html"><code>WshSettings</code></a>: Windows Script Host &amp; HTA adapter settings (<code>scripts.wsh</code>, #98).</li>
 </ul>
 <p>Enumerations and string formats: <a href="types.html">Value types</a>.</p>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>

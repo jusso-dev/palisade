@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COALESCE_WINDOW_SECS","GLOBAL_BURST_CAP","GLOBAL_BURST_WINDOW_SECS"],"enum":["TrayCoalesceDecision"],"struct":["TrayCoalescer"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["TrayQrError"],"fn":["encode_challenge_long_request_qr","encode_device_qr"],"struct":["RenderedQr"]};

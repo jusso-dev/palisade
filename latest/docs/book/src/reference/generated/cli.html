@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-08d84e0c.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-bc617c03.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../toc-2c340688.js"></script>
+        <script src="../../../../../toc-9ef01315.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -454,20 +454,22 @@ Options:
 Usage: pal &lt;COMMAND&gt;
 
 Commands:
-  fileid     Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  discover   Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV
-  capture    Capture a running process or folder/share into a `palisade.capture.v1` file
-  scan       Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
-  explain    Explain the active policy decision for a file and record its redacted trace
-  agent      Inspect and administer the installed endpoint agent (#67)
-  policy     Manage or test policies
-  inbox      List, inspect and triage applications on the admin listener
-  recommend  Run, list, inspect, accept and dismiss rule recommendations on the admin listener
-  verify     Verify a release MSI against signed update metadata, provenance and its SBOM offline
-  update     Sign and verify the signed update manifest of a release
-  unlock     Offline break-glass unlock utilities (QR code rendering and secret hashing)
-  pki        Run offline PKI root ceremonies, key generation and emergency key rotation
-  help       Print this message or the help of the given subcommand(s)
+  fileid        Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  discover      Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV
+  capture       Capture a running process or folder/share into a `palisade.capture.v1` file
+  scan          Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
+  explain       Explain the active policy decision for a file and record its redacted trace
+  agent         Inspect and administer the installed endpoint agent (#67)
+  policy        Manage or test policies
+  inbox         List, inspect and triage applications on the admin listener
+  recommend     Run, list, inspect, accept and dismiss rule recommendations on the admin listener
+  verify        Verify a release MSI or inspect and verify a script offline (`pal verify script`)
+  script-types  List and inspect built-in and custom script types and processors (#92)
+  rule          Test command-line normalisation, script target extraction, and argument/LOLBin rules (#99)
+  update        Sign and verify the signed update manifest of a release
+  unlock        Offline break-glass unlock utilities (QR code rendering and secret hashing)
+  pki           Run offline PKI root ceremonies, key generation and emergency key rotation
+  help          Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
@@ -1462,9 +1464,14 @@ Options:
           Print help
 </code></pre>
 <h2 id="pal-verify"><a class="header" href="#pal-verify"><code>pal verify</code></a></h2>
-<pre><code class="language-text">Verify a release MSI against signed update metadata, provenance and its SBOM offline
+<pre><code class="language-text">Verify a release MSI or inspect and verify a script offline (`pal verify script`)
 
 Usage: pal verify [OPTIONS] --bundle &lt;BUNDLE&gt; --trusted-root &lt;TRUSTED_ROOT&gt; &lt;ARTIFACT&gt;
+       pal verify &lt;COMMAND&gt;
+
+Commands:
+  script  Verify a script's embedded signature, JAR signature, or Python launcher stub offline (#95)
+  help    Print this message or the help of the given subcommand(s)
 
 Arguments:
   &lt;ARTIFACT&gt;  `Palisade-&lt;version&gt;-&lt;arch&gt;.msi`, beside its release update manifest and .cdx.json
@@ -1488,6 +1495,81 @@ Options:
           Print the result as JSON, including verification failures
   -h, --help
           Print help
+</code></pre>
+<h2 id="pal-verify-script"><a class="header" href="#pal-verify-script"><code>pal verify script</code></a></h2>
+<pre><code class="language-text">Verify a script's embedded signature, JAR signature, or Python launcher stub offline (#95)
+
+Usage: pal verify script [OPTIONS] &lt;PATH&gt;
+
+Arguments:
+  &lt;PATH&gt;  Path to the script, JAR, or Python launcher stub to inspect and verify
+
+Options:
+      --kind &lt;KIND&gt;      Override script format (`powershell`, `vbs`, `js`, `wsf`, `jar`, `python_stub`)
+      --policy &lt;POLICY&gt;  Optional policy file (JSON or YAML) to evaluate the verified script against
+      --json             Print output as JSON
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-script-types"><a class="header" href="#pal-script-types"><code>pal script-types</code></a></h2>
+<pre><code class="language-text">List and inspect built-in and custom script types and processors (#92)
+
+Usage: pal script-types &lt;COMMAND&gt;
+
+Commands:
+  list  List all registered script types (built-in and any custom types from `--policy`)
+  show  Show detailed metadata, extensions, and processors for one script type
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-script-types-list"><a class="header" href="#pal-script-types-list"><code>pal script-types list</code></a></h2>
+<pre><code class="language-text">List all registered script types (built-in and any custom types from `--policy`)
+
+Usage: pal script-types list [OPTIONS]
+
+Options:
+      --policy &lt;POLICY&gt;  Optional policy file (JSON or YAML) to include custom script types and effective modes
+      --json             Print output as JSON
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-script-types-show"><a class="header" href="#pal-script-types-show"><code>pal script-types show</code></a></h2>
+<pre><code class="language-text">Show detailed metadata, extensions, and processors for one script type
+
+Usage: pal script-types show [OPTIONS] &lt;ID&gt;
+
+Arguments:
+  &lt;ID&gt;  Script type slug (for example `powershell`, `vbscript`, `python`, `java_archive`)
+
+Options:
+      --policy &lt;POLICY&gt;  Optional policy file (JSON or YAML) to include custom script types and effective mode
+      --json             Print output as JSON
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-rule"><a class="header" href="#pal-rule"><code>pal rule</code></a></h2>
+<pre><code class="language-text">Test command-line normalisation, script target extraction, and argument/LOLBin rules (#99)
+
+Usage: pal rule &lt;COMMAND&gt;
+
+Commands:
+  test  Test command-line normalisation, script target extraction, and rule evaluation
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-rule-test"><a class="header" href="#pal-rule-test"><code>pal rule test</code></a></h2>
+<pre><code class="language-text">Test command-line normalisation, script target extraction, and rule evaluation
+
+Usage: pal rule test [OPTIONS] --cmdline &lt;CMDLINE&gt; --image &lt;IMAGE&gt;
+
+Options:
+      --cmdline &lt;CMDLINE&gt;  Raw process command line to normalise and test
+      --image &lt;IMAGE&gt;      Target executable image path or filename (for example `powershell.exe` or `C:\Windows\System32\cmd.exe`)
+      --policy &lt;POLICY&gt;    Optional policy file (JSON or YAML). When omitted, tests against the built-in argument &amp; LOLBin packs
+      --admin              Simulate an administrator user (`user.is_admin = true`); defaults to standard user (`false`)
+      --json               Print output as JSON
+  -h, --help               Print help
 </code></pre>
 <h2 id="pal-update"><a class="header" href="#pal-update"><code>pal update</code></a></h2>
 <pre><code class="language-text">Sign and verify the signed update manifest of a release

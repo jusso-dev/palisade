@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_ARG_INDEX"],"fn":["arg_at","split_args"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_ARG_INDEX","MAX_DECODED_PAYLOAD_BYTES"],"enum":["PayloadEncoding","PowerShellEdition"],"fn":["arg_at","canonicalize_powershell_param","decode_base64_utf16le","decode_base64_utf8","is_cmd_image","normalize_cmdline","normalize_dashes","powershell_param_takes_value","split_args","split_cmd_args","strip_cmd_obfuscation"],"struct":["CanonicalParam","DecodedPayload","NormalizedCommandLine"]};

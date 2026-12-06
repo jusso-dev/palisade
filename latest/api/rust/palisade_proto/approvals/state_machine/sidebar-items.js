@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TRANSITIONS"],"enum":["SideEffect","TransitionError","TransitionPermission"],"fn":["find_rule","reopen_request","transition"],"struct":["TransitionActor","TransitionOutcome","TransitionRequest","TransitionRule"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_JAR_SIZE","MAX_JAR_SIGNERS","MAX_SIG_MEMBER_SIZE"],"enum":["JarInvalidReason","JarSignerStatus","JarSigningState"],"fn":["verify_jar","verify_jar_file"],"struct":["JarOptions","JarSignatureReport","JarSigner"]};

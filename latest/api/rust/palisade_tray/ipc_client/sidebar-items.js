@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["IpcClientError"],"struct":["InMemoryTransport","TrayIpcClient"],"trait":["TrayTransport"]};

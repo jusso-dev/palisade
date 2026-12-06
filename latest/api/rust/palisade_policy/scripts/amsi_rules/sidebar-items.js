@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_AMSI_PACK_VERSION","MAX_NORMALIZE_BYTES"],"enum":["AmsiAppScope","ContentRuleAction","ContentRuleMatch"],"fn":["builtin_dynamic_code_pack","evaluate_content_rules","normalize_powershell_content","sha256_hex"],"struct":["AmsiContentPack","ContentEvaluation","ContentRule","DotNetReflectionSettings"]};

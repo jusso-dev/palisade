@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_RECENT_ACTIVITY_ITEMS","RECENT_ACTIVITY_RETENTION_SECS"],"enum":["ActiveDialog","RenderedMenuEntry","TrayToast"],"fn":["default_menu_label","format_countdown","validate_browser_url"],"struct":["TrayUiState"]};

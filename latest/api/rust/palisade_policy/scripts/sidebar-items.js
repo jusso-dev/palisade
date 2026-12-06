@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["amsi_rules","child_process","extractor","lolbin","mode","powershell","processor","registry","settings"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_STUB_FILE_SIZE","MAX_EMBEDDED_SCRIPT_SIZE"],"enum":["PythonStubKind"],"fn":["inspect_python_stub","inspect_python_stub_file"],"struct":["PythonStubReport"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_ARGUMENT_PACK_VERSION"],"enum":["CustomPsHostAction","InteractivePowerShellPolicy","PowerShellLanguageMode","UntrustedScriptAction"],"fn":["builtin_argument_pack_id","builtin_argument_rule_set","builtin_argument_rules"],"struct":["ManagedArgumentRule","PowerShellSettings"]};

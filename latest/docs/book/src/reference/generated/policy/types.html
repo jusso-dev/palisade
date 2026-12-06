@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-08d84e0c.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-bc617c03.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-2c340688.js"></script>
+        <script src="../../../../../../toc-9ef01315.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -221,6 +221,23 @@
 </tbody>
 </table>
 </div>
+<h2 id="amsiappscope"><a class="header" href="#amsiappscope">AmsiAppScope</a></h2>
+<p>AMSI <code>appName</code> scope targeted by a <code>ContentRule</code> (#96).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>any</code></td><td>Any AMSI-enlightened host.</td></tr>
+<tr><td><code>power_shell</code></td><td>PowerShell (<code>PowerShell_*</code>).</td></tr>
+<tr><td><code>wsh</code></td><td>Windows Script Host (<code>VBScript</code>, <code>JScript</code>).</td></tr>
+<tr><td><code>vba</code></td><td>Office VBA / Excel 4.0 XLM (<code>Office_VBA</code>, <code>Excel4</code>).</td></tr>
+<tr><td><code>dot_net</code></td><td><code>.NET</code> Common Language Runtime (<code>DotNet</code>).</td></tr>
+<tr><td><code>wmi</code></td><td>Windows Management Instrumentation (<code>WMI</code>).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="approvalscope"><a class="header" href="#approvalscope">ApprovalScope</a></h2>
 <p>Who a device-local approval applies to.</p>
 <div class="table-wrapper">
@@ -264,6 +281,21 @@ in the context until then.</p>
 </tbody>
 </table>
 </div>
+<h2 id="cmdmode"><a class="header" href="#cmdmode">CmdMode</a></h2>
+<p><code>cmd.exe</code> batch-script adapter mode (<code>scripts.cmd.mode</code>, #98).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>audit</code></td><td>Audit batch invocations without blocking.</td></tr>
+<tr><td><code>enforce</code></td><td>Enforce allow/deny policy on <code>.bat</code>/<code>.cmd</code> files and <code>cmd.exe /c</code> payloads (default).</td></tr>
+<tr><td><code>strict</code></td><td>Restrict <code>cmd.exe</code> to allowlisted scripts/administrators only.</td></tr>
+<tr><td><code>off</code></td><td>Disabled.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="combine"><a class="header" href="#combine">Combine</a></h2>
 <p>How a scope's dimensions combine.</p>
 <div class="table-wrapper">
@@ -296,6 +328,20 @@ Ordered from the least to the most demanding.</p>
 <h2 id="containmentprofileref"><a class="header" href="#containmentprofileref">ContainmentProfileRef</a></h2>
 <p>The ID of a containment profile (#14, #173).</p>
 <p>Type: <a href="types.html#uuid7"><code>Uuid7</code></a>.</p>
+<h2 id="contentruleaction"><a class="header" href="#contentruleaction">ContentRuleAction</a></h2>
+<p>Action taken when a <code>ContentRule</code> matches (#96).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>block</code></td><td>Return <code>AMSI_RESULT_DETECTED</code> to abort execution.</td></tr>
+<tr><td><code>audit</code></td><td>Emit an audit event and return <code>AMSI_RESULT_NOT_DETECTED</code>.</td></tr>
+<tr><td><code>allow</code></td><td>Explicitly allow matching content (never overrides a <code>Block</code> rule).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="controllevel"><a class="header" href="#controllevel">ControlLevel</a></h2>
 <p>Whether a class of object is controlled.</p>
 <div class="table-wrapper">
@@ -313,9 +359,48 @@ Ordered from the least to the most demanding.</p>
 <h2 id="cpupercent"><a class="header" href="#cpupercent">CpuPercent</a></h2>
 <p>CPU share from <code>0.01</code> to <code>100</code> percent, with at most two decimal places (for example <code>"0.5"</code>, <code>"1"</code>, <code>"25"</code>).</p>
 <p>Type: string; matches <code>^(100(\.0{1,2})?\|[1-9][0-9]?(\.[0-9]{1,2})?\|0\.(0[1-9]\|[1-9][0-9]?))$</code>.</p>
+<h2 id="custompshostaction"><a class="header" href="#custompshostaction">CustomPsHostAction</a></h2>
+<p>Action taken when a non-standard host loads <code>System.Management.Automation.dll</code> (#94).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>audit</code></td><td>Log a <code>custom_ps_host</code> audit event (default).</td></tr>
+<tr><td><code>block</code></td><td>Block custom PowerShell hosts.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="date"><a class="header" href="#date">Date</a></h2>
 <p>A calendar date, <code>YYYY-MM-DD</code>.</p>
 <p>Type: string; matches <code>^[0-9]{4}-[0-9]{2}-[0-9]{2}$</code>.</p>
+<h2 id="definitionkind"><a class="header" href="#definitionkind">DefinitionKind</a></h2>
+<p>How a script type is bound to processors (#92).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>file_association</code></td><td>Bound via OS default file association plus known hosts.</td></tr>
+<tr><td><code>explicit_processor</code></td><td>Bound explicitly to named processors (required on Unix-like systems and for shared extensions such as <code>.js</code>).</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="descendantflexibility"><a class="header" href="#descendantflexibility">DescendantFlexibility</a></h2>
+<p>Protected-descendant ("trusted application protection") flexibility mode (#100).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>direct_children</code></td><td>Enforce trust requirements on direct children only.</td></tr>
+<tr><td><code>all_descendants</code></td><td>Enforce trust requirements on every descendant process in the tree (default).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="digestalgorithm"><a class="header" href="#digestalgorithm">DigestAlgorithm</a></h2>
 <p>A digest algorithm a signature uses (#31, ADR 0008).</p>
 <div class="table-wrapper">
@@ -553,6 +638,25 @@ matcher.</p>
 <tr><td><code>grandparent.file_name</code></td><td>Context (#74, #75): the grandparent process's image file name.</td></tr>
 <tr><td><code>grandparent.hash_sha256</code></td><td>Context (#74, #75): the grandparent process image's SHA-256 hash.</td></tr>
 <tr><td><code>grandparent.publisher</code></td><td>Context (#74, #75): the grandparent process image's trusted signer publisher.</td></tr>
+<tr><td><code>hash.script_normalised_sha256</code></td><td>SHA-256 of script text after stripping a UTF-8/UTF-16 BOM and normalising CRLF/CR to LF (#92, #95).</td></tr>
+<tr><td><code>script.type</code></td><td>The script type slug from the Palisade script registry, such as <code>powershell</code>, <code>vbscript</code>, <code>python</code> or <code>java_archive</code> (#92).</td></tr>
+<tr><td><code>script.processor</code></td><td>The resolved script processor/interpreter identifier, such as <code>powershell</code>, <code>cscript</code>, <code>mshta</code>, <code>python</code> or <code>java</code> (#92).</td></tr>
+<tr><td><code>python.module</code></td><td>The Python module name invoked via <code>python -m &lt;module&gt;</code> (#98). Combine with an interpreter path or signer.</td></tr>
+<tr><td><code>process.param</code></td><td>Context (#99): canonicalised named parameters parsed from the process command line (PowerShell abbreviations and Unicode dashes resolved, formatted as <code>Name</code> and <code>Name=Value</code>). Attacker-controlled.</td></tr>
+<tr><td><code>process.decoded_cmdline</code></td><td>Context (#99): Base64-decoded payload text extracted from <code>-EncodedCommand</code> or <code>-EncodedArguments</code> (UTF-16LE or UTF-8). Attacker-controlled.</td></tr>
+<tr><td><code>process.arg_count</code></td><td>Context (#99): number of command-line arguments after the program name. Attacker-controlled.</td></tr>
+<tr><td><code>creator.path</code></td><td>Context (#100): spoof-aware creating process's normalised image path (recorded separately from declared parent when <code>PROC_THREAD_ATTRIBUTE_PARENT_PROCESS</code> is used).</td></tr>
+<tr><td><code>creator.file_name</code></td><td>Context (#100): spoof-aware creating process's image file name.</td></tr>
+<tr><td><code>creator.hash_sha256</code></td><td>Context (#100): spoof-aware creating process image's SHA-256 hash.</td></tr>
+<tr><td><code>creator.publisher</code></td><td>Context (#100): spoof-aware creating process image's trusted signer publisher.</td></tr>
+<tr><td><code>logical_parent.path</code></td><td>Context (#100): out-of-tree logical parent process's normalised image path (correlated across COM, WMI or Task Scheduler launches).</td></tr>
+<tr><td><code>logical_parent.file_name</code></td><td>Context (#100): out-of-tree logical parent process's image file name.</td></tr>
+<tr><td><code>logical_parent.hash_sha256</code></td><td>Context (#100): out-of-tree logical parent process image's SHA-256 hash.</td></tr>
+<tr><td><code>logical_parent.publisher</code></td><td>Context (#100): out-of-tree logical parent process image's trusted signer publisher.</td></tr>
+<tr><td><code>any_ancestor.path</code></td><td>Context (#100): normalised image path of any ancestor process up to depth 16.</td></tr>
+<tr><td><code>any_ancestor.file_name</code></td><td>Context (#100): image file name of any ancestor process up to depth 16.</td></tr>
+<tr><td><code>any_ancestor.hash_sha256</code></td><td>Context (#100): SHA-256 hash of any ancestor process image up to depth 16.</td></tr>
+<tr><td><code>any_ancestor.publisher</code></td><td>Context (#100): trusted signer publisher of any ancestor process image up to depth 16.</td></tr>
 </tbody>
 </table>
 </div>
@@ -608,6 +712,53 @@ when the device transitions into <code>enforce</code> mode (#69).</p>
 <tr><td><code>none</code></td><td>No implicit device-local allows are created (the default).</td></tr>
 <tr><td><code>existing_at_install</code></td><td>Files present at the initial inventory scan (#60) and unchanged since become visible, time-bounded device-local allows.</td></tr>
 <tr><td><code>seen_during_learning</code></td><td>Files observed and learned during the learning window become visible, time-bounded device-local allows.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="interactivepowershellpolicy"><a class="header" href="#interactivepowershellpolicy">InteractivePowerShellPolicy</a></h2>
+<p>Policy for interactive PowerShell sessions (<code>powershell.interactive</code>, #94).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>allow</code></td><td>Permit interactive sessions.</td></tr>
+<tr><td><code>constrained</code></td><td>Permit interactive sessions in Constrained Language Mode (default).</td></tr>
+<tr><td><code>deny_for_non_admins</code></td><td>Deny interactive PowerShell for non-administrators (stricter ISM-1491 posture).</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="ismcategory"><a class="header" href="#ismcategory">IsmCategory</a></h2>
+<p>ISM / Essential Eight content category (#92, ISM-1657).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>script</code></td><td>Scripts (PowerShell, WSH, batch, Python, Node, etc.).</td></tr>
+<tr><td><code>installer</code></td><td>Installers (<code>.msi</code>, <code>.msp</code>, <code>.mst</code>, <code>.msu</code>, <code>.inf</code>).</td></tr>
+<tr><td><code>compiled_html</code></td><td>Compiled HTML Help (<code>.chm</code>).</td></tr>
+<tr><td><code>html_application</code></td><td>HTML Application (<code>.hta</code>).</td></tr>
+<tr><td><code>control_panel_applet</code></td><td>Control Panel applet (<code>.cpl</code>).</td></tr>
+<tr><td><code>library</code></td><td>Native library / extension module (<code>.pyd</code>, <code>.dll</code>).</td></tr>
+<tr><td><code>macro</code></td><td>Office-suite document macro (#101).</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="javamode"><a class="header" href="#javamode">JavaMode</a></h2>
+<p>Java adapter mode (<code>scripts.java.mode</code>, #98).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>audit</code></td><td>Audit JAR/class launches.</td></tr>
+<tr><td><code>enforce</code></td><td>Require allowlist match on JAR/JNLP targets (default).</td></tr>
+<tr><td><code>signed_only</code></td><td>Require signed JARs (<code>META-INF/*.SF</code> + PKCS#7) or explicit hash allowlist.</td></tr>
+<tr><td><code>off</code></td><td>Disabled.</td></tr>
 </tbody>
 </table>
 </div>
@@ -790,12 +941,41 @@ will be added in a minor version.</p>
 </tbody>
 </table>
 </div>
+<h2 id="osloggingmode"><a class="header" href="#osloggingmode">OsLoggingMode</a></h2>
+<p>OS script-logging posture (<code>scripts.os_logging.mode</code>, #97).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>off</code></td><td>Leave OS script logging untouched.</td></tr>
+<tr><td><code>audit_only</code></td><td>Audit current OS script-logging compliance without modifying registry keys.</td></tr>
+<tr><td><code>enforce</code></td><td>Actively configure and verify OS script-logging registry keys (ISM-1623, default).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="pin"><a class="header" href="#pin">Pin</a></h2>
 <p><code>latest</code> (the newest version) or one version number.</p>
 <p>Type: constant or integer.</p>
 <h2 id="policyid"><a class="header" href="#policyid">PolicyId</a></h2>
 <p>The stable ID of a policy.</p>
 <p>Type: <a href="types.html#uuid7"><code>Uuid7</code></a>.</p>
+<h2 id="powershelllanguagemode"><a class="header" href="#powershelllanguagemode">PowerShellLanguageMode</a></h2>
+<p>PowerShell language mode policy (<code>powershell.language_mode</code>, #94).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>default</code></td><td>Do not influence PowerShell language mode.</td></tr>
+<tr><td><code>full</code></td><td>Explicitly ensure <code>FullLanguage</code> (warning-level; requires explicit risk acknowledgement).</td></tr>
+<tr><td><code>constrained_for_untrusted</code></td><td>Untrusted scripts and interactive sessions run in Constrained Language Mode (recommended).</td></tr>
+<tr><td><code>constrained_always</code></td><td>Every session enters CLM; only signed or allowlisted scripts receive <code>FullLanguage</code>.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="precedencemodel"><a class="header" href="#precedencemodel">PrecedenceModel</a></h2>
 <p>How the matching rules of the ordinary rule sets are combined (#35).</p>
 <p>The mandatory-deny tier and the implicit deny for unmatched files apply
@@ -855,6 +1035,35 @@ installed (origin <code>preexisting</code>).</p>
 <tr><td><code>allow_always_local</code></td><td>Run it, and approve its hash on this device (<code>crate::unknown::LocalApproval</code>). The approval is uploaded for review, and is temporary for objects from the internet, removable media or a network.</td></tr>
 <tr><td><code>request_approval</code></td><td>Do not run it, and ask an administrator to approve it (#11).</td></tr>
 <tr><td><code>block</code></td><td>Do not run it.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="psscriptblockloggingmode"><a class="header" href="#psscriptblockloggingmode">PsScriptBlockLoggingMode</a></h2>
+<p>PowerShell Script Block Logging granularity (<code>scripts.os_logging.ps_script_block_logging</code>, #97).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>off</code></td><td>Off.</td></tr>
+<tr><td><code>standard</code></td><td>Standard Script Block Logging (Event ID 4104).</td></tr>
+<tr><td><code>invocation</code></td><td>Script Block Logging plus invocation start/stop (Event IDs 4104, 4105, 4106).</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="pythonmode"><a class="header" href="#pythonmode">PythonMode</a></h2>
+<p>Python interpreter adapter mode (<code>scripts.python.mode</code>, #98).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>audit</code></td><td>Audit Python script invocations.</td></tr>
+<tr><td><code>enforce</code></td><td>Enforce allow/deny policy on <code>.py</code>/<code>.pyw</code>/<code>.pyc</code> targets (default).</td></tr>
+<tr><td><code>file_only</code></td><td>Block inline <code>-c</code>, stdin <code>-</code>, and interactive REPL for non-administrators.</td></tr>
+<tr><td><code>off</code></td><td>Disabled.</td></tr>
 </tbody>
 </table>
 </div>
@@ -960,6 +1169,53 @@ weakest to the strongest.</p>
 <tr><td><code>process_user</code></td><td>The user the process runs as. The default.</td></tr>
 <tr><td><code>session_user</code></td><td>The user logged on to the process's session, for example to scope a service running as SYSTEM on behalf of the interactive user.</td></tr>
 <tr><td><code>parent_process_user</code></td><td>The user the parent process runs as.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="scriptmastermode"><a class="header" href="#scriptmastermode">ScriptMasterMode</a></h2>
+<p>Master script-control switch (<code>script_control.mode</code>, #92).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>disabled</code></td><td>Script control is completely disabled for every type.</td></tr>
+<tr><td><code>audit</code></td><td>Evaluate script rules and log <code>would_block</code> without blocking (default for new policies).</td></tr>
+<tr><td><code>enforce</code></td><td>Enforce script rules according to each type's configured mode.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="scriptplatform"><a class="header" href="#scriptplatform">ScriptPlatform</a></h2>
+<p>Target operating system platform for a script type.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>windows</code></td><td>Windows.</td></tr>
+<tr><td><code>linux</code></td><td>Linux.</td></tr>
+<tr><td><code>mac_os</code></td><td>macOS.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="scripttypeid"><a class="header" href="#scripttypeid">ScriptTypeId</a></h2>
+<p>Stable typed slug identifying a <code>ScriptType</code> (for example <code>powershell</code>,
+<code>vbscript</code>, <code>windows_installer</code>, <code>java_archive</code>, <code>python</code>, <code>office_macro</code>).</p>
+<p>Type: string; matches <code>^[a-z][a-z0-9_]{0,63}$</code>.</p>
+<h2 id="scripttypemode"><a class="header" href="#scripttypemode">ScriptTypeMode</a></h2>
+<p>Per-script-type mode override (<code>script_control.types[&lt;id&gt;].mode</code>, #92).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>inherit</code></td><td>Follow the master switch.</td></tr>
+<tr><td><code>disabled</code></td><td>Disable control for this script type.</td></tr>
+<tr><td><code>audit</code></td><td>Audit this script type (never stricter than the master mode).</td></tr>
+<tr><td><code>enforce</code></td><td>Enforce this script type when the master switch is also <code>enforce</code>.</td></tr>
 </tbody>
 </table>
 </div>
@@ -1118,6 +1374,19 @@ test must be (#31, #318).</p>
 <tbody>
 <tr><td><code>no_match</code></td><td>The rule does not apply. The default.</td></tr>
 <tr><td><code>match</code></td><td>The rule applies, so the deny blocks.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="untrustedscriptaction"><a class="header" href="#untrustedscriptaction">UntrustedScriptAction</a></h2>
+<p>What happens when an untrusted PowerShell script is run (<code>powershell.on_untrusted_script</code>, #94).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>run_constrained</code></td><td>Execute in Constrained Language Mode (default).</td></tr>
+<tr><td><code>block</code></td><td>Block execution outright (maps to <code>BlockScriptOnPolicyFailure</code> in OS-native policy).</td></tr>
 </tbody>
 </table>
 </div>

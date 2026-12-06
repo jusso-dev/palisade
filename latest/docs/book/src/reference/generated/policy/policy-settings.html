@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-08d84e0c.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-bc617c03.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-2c340688.js"></script>
+        <script src="../../../../../../toc-9ef01315.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -223,6 +223,7 @@ document and has the default shown in the schema.</p>
 <tr><td><code>poll_interval_secs</code></td><td>integer</td><td>no</td><td><code>900</code></td><td>60 to 604800; format <code>uint32</code></td><td>1.0.0</td><td>Agent check-in interval, in seconds.</td></tr>
 <tr><td><code>script_control</code></td><td><a href="types.html#controllevel"><code>ControlLevel</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Control level for scripts of a kind not listed in <code>script_control_by_kind</code>.</td></tr>
 <tr><td><code>script_control_by_kind</code></td><td>map of <a href="types.html#controllevel"><code>ControlLevel</code></a></td><td>no</td><td></td><td>keys: one of <code>powershell</code>, <code>batch</code>, <code>cmd</code>, <code>vbscript</code>, <code>jscript</code>, <code>wsf</code>, <code>wsc</code>, <code>python</code>, <code>java</code>, <code>reg</code>, <code>other</code></td><td>1.0.0</td><td>Control level per script kind, overriding <code>script_control</code>.</td></tr>
+<tr><td><code>scripts</code></td><td><a href="script-settings.html"><code>ScriptSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100).</td></tr>
 <tr><td><code>tamper</code></td><td><a href="tamper-settings.html"><code>TamperSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional tamper protection settings delivered in the signed policy (#220).</td></tr>
 <tr><td><code>time_zone_basis</code></td><td><a href="types.html#timezonebasis"><code>TimeZoneBasis</code></a></td><td>no</td><td><code>"device_local"</code></td><td></td><td>1.0.0</td><td>Which clock schedules use, unless a schedule sets its own (#38).</td></tr>
 <tr><td><code>ui</code></td><td><a href="ui-settings.html"><code>UiSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional endpoint UI presentation settings (#222 <code>ui.hide_uninstall</code>).</td></tr>

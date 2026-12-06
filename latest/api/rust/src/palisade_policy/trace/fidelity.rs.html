@@ -370,665 +370,671 @@
 <a href=#370 id=370 data-nosnippet>370</a>        Field::UserGroups <span class="kw">if </span>c.user_groups.is_none() =&gt; <span class="prelude-val">Some</span>(<span class="string">"missing_group_sids"</span>),
 <a href=#371 id=371 data-nosnippet>371</a>        Field::UserPrimaryGroup <span class="kw">if </span>c.user_primary_group.is_none() =&gt; <span class="prelude-val">Some</span>(<span class="string">"missing_group_sids"</span>),
 <a href=#372 id=372 data-nosnippet>372</a>        Field::DeviceGroups <span class="kw">if </span>c.device_groups.is_none() =&gt; <span class="prelude-val">Some</span>(<span class="string">"missing_group_sids"</span>),
-<a href=#373 id=373 data-nosnippet>373</a>        Field::ProcessCommandLine | Field::ProcessArgv <span class="kw">if </span>c.process_command_line.is_none() =&gt; {
-<a href=#374 id=374 data-nosnippet>374</a>            <span class="prelude-val">Some</span>(<span class="string">"missing_process_context"</span>)
-<a href=#375 id=375 data-nosnippet>375</a>        }
-<a href=#376 id=376 data-nosnippet>376</a>        Field::UserIntegrityLevel <span class="kw">if </span>c.user_integrity_level.is_none() =&gt; {
-<a href=#377 id=377 data-nosnippet>377</a>            <span class="prelude-val">Some</span>(<span class="string">"missing_process_context"</span>)
-<a href=#378 id=378 data-nosnippet>378</a>        }
-<a href=#379 id=379 data-nosnippet>379</a>        Field::SignerPublisher | Field::SignerIssuer | Field::SignerLeafThumbprint
-<a href=#380 id=380 data-nosnippet>380</a>            <span class="kw">if </span>signers.is_none() =&gt;
-<a href=#381 id=381 data-nosnippet>381</a>        {
-<a href=#382 id=382 data-nosnippet>382</a>            <span class="prelude-val">Some</span>(<span class="string">"unverified_signer_details"</span>)
-<a href=#383 id=383 data-nosnippet>383</a>        }
-<a href=#384 id=384 data-nosnippet>384</a>        Field::SignerLeafThumbprintSha1
-<a href=#385 id=385 data-nosnippet>385</a>            <span class="kw">if </span>!signers.is_some_and(|l| l.iter().any(|s| s.leaf_thumbprint_sha1.is_some())) =&gt;
-<a href=#386 id=386 data-nosnippet>386</a>        {
-<a href=#387 id=387 data-nosnippet>387</a>            <span class="prelude-val">Some</span>(<span class="string">"unverified_signer_details"</span>)
-<a href=#388 id=388 data-nosnippet>388</a>        }
-<a href=#389 id=389 data-nosnippet>389</a>        Field::SignerTbsHash
-<a href=#390 id=390 data-nosnippet>390</a>            <span class="kw">if </span>!signers.is_some_and(|l| l.iter().any(|s| s.leaf_tbs_hash.is_some())) =&gt;
-<a href=#391 id=391 data-nosnippet>391</a>        {
-<a href=#392 id=392 data-nosnippet>392</a>            <span class="prelude-val">Some</span>(<span class="string">"unverified_signer_details"</span>)
-<a href=#393 id=393 data-nosnippet>393</a>        }
-<a href=#394 id=394 data-nosnippet>394</a>        Field::SignerPca
-<a href=#395 id=395 data-nosnippet>395</a>        | Field::SignerRootThumbprint
-<a href=#396 id=396 data-nosnippet>396</a>        | Field::SignerRootThumbprintSha1
-<a href=#397 id=397 data-nosnippet>397</a>        | Field::SignerEku
-<a href=#398 id=398 data-nosnippet>398</a>        | Field::SignerSpkiSha256 =&gt; <span class="prelude-val">Some</span>(<span class="string">"unverified_signer_details"</span>),
-<a href=#399 id=399 data-nosnippet>399</a>        Field::PathFull | Field::PathDirectory =&gt; <span class="kw">match </span><span class="kw-2">&amp;</span>snapshot.facts.path {
-<a href=#400 id=400 data-nosnippet>400</a>            <span class="prelude-val">None </span>=&gt; <span class="prelude-val">Some</span>(<span class="string">"missing_runtime_fact"</span>),
-<a href=#401 id=401 data-nosnippet>401</a>            <span class="prelude-val">Some</span>(p)
-<a href=#402 id=402 data-nosnippet>402</a>                <span class="kw">if </span>(allow_like &amp;&amp; (p.user_writable.is_none() || p.volume.is_none()))
-<a href=#403 id=403 data-nosnippet>403</a>                    || p.short_name_unresolved
-<a href=#404 id=404 data-nosnippet>404</a>                    || p.fold_unknown =&gt;
-<a href=#405 id=405 data-nosnippet>405</a>            {
-<a href=#406 id=406 data-nosnippet>406</a>                <span class="prelude-val">Some</span>(<span class="string">"missing_path_acl"</span>)
-<a href=#407 id=407 data-nosnippet>407</a>            }
-<a href=#408 id=408 data-nosnippet>408</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#409 id=409 data-nosnippet>409</a>        },
-<a href=#410 id=410 data-nosnippet>410</a>        Field::PathFileName | Field::PathExtension <span class="kw">if </span>snapshot.facts.path.is_none() =&gt; {
-<a href=#411 id=411 data-nosnippet>411</a>            <span class="prelude-val">Some</span>(<span class="string">"missing_runtime_fact"</span>)
-<a href=#412 id=412 data-nosnippet>412</a>        }
-<a href=#413 id=413 data-nosnippet>413</a>        Field::PathDriveType
-<a href=#414 id=414 data-nosnippet>414</a>        | Field::PathBus
-<a href=#415 id=415 data-nosnippet>415</a>        | Field::PathUserCanChangeAcl
-<a href=#416 id=416 data-nosnippet>416</a>        | Field::EnvVar
-<a href=#417 id=417 data-nosnippet>417</a>        | Field::RegKey
-<a href=#418 id=418 data-nosnippet>418</a>        | Field::RegValue
-<a href=#419 id=419 data-nosnippet>419</a>        | Field::FsFile
-<a href=#420 id=420 data-nosnippet>420</a>        | Field::FsFolder
-<a href=#421 id=421 data-nosnippet>421</a>        | Field::NetIp
-<a href=#422 id=422 data-nosnippet>422</a>        | Field::NetMac
-<a href=#423 id=423 data-nosnippet>423</a>        | Field::NetDnsSuffix
-<a href=#424 id=424 data-nosnippet>424</a>        | Field::NetConnectedToServer
-<a href=#425 id=425 data-nosnippet>425</a>        | Field::NetLocation
-<a href=#426 id=426 data-nosnippet>426</a>        | Field::TimeWeekday
-<a href=#427 id=427 data-nosnippet>427</a>        | Field::TimeLocalTime
-<a href=#428 id=428 data-nosnippet>428</a>        | Field::TimeDate
-<a href=#429 id=429 data-nosnippet>429</a>        | Field::UserOu
-<a href=#430 id=430 data-nosnippet>430</a>        | Field::DeviceOu =&gt; <span class="prelude-val">Some</span>(<span class="string">"missing_runtime_fact"</span>),
-<a href=#431 id=431 data-nosnippet>431</a>        <span class="kw">_ </span>=&gt; {
-<a href=#432 id=432 data-nosnippet>432</a>            <span class="kw">let </span>absent = <span class="kw">match </span>field {
-<a href=#433 id=433 data-nosnippet>433</a>                Field::UserSid =&gt; c.user_sid.is_none(),
-<a href=#434 id=434 data-nosnippet>434</a>                Field::UserName =&gt; c.user_account_name.is_none() &amp;&amp; c.user_upn.is_none(),
-<a href=#435 id=435 data-nosnippet>435</a>                Field::UserIsAdmin =&gt; c.user_is_admin.is_none(),
-<a href=#436 id=436 data-nosnippet>436</a>                Field::UserIsElevated =&gt; c.user_is_elevated.is_none(),
-<a href=#437 id=437 data-nosnippet>437</a>                Field::UserIsServiceAccount =&gt; c.user_is_service_account.is_none(),
-<a href=#438 id=438 data-nosnippet>438</a>                Field::UserIsSystem =&gt; c.user_is_system.is_none(),
-<a href=#439 id=439 data-nosnippet>439</a>                Field::DeviceHostname =&gt; c.device_hostname.is_none(),
-<a href=#440 id=440 data-nosnippet>440</a>                Field::DeviceFqdn =&gt; c.device_fqdn.is_none(),
-<a href=#441 id=441 data-nosnippet>441</a>                Field::DeviceDomain =&gt; c.device_domain.is_none(),
-<a href=#442 id=442 data-nosnippet>442</a>                Field::DeviceNetbios =&gt; c.device_netbios.is_none(),
-<a href=#443 id=443 data-nosnippet>443</a>                Field::DeviceAdSite =&gt; c.device_ad_site.is_none(),
-<a href=#444 id=444 data-nosnippet>444</a>                Field::DeviceTags =&gt; c.device_tags.is_none(),
-<a href=#445 id=445 data-nosnippet>445</a>                Field::DeviceOsVersion =&gt; c.device_os_version.is_none(),
-<a href=#446 id=446 data-nosnippet>446</a>                Field::DeviceOsBuild =&gt; c.device_os_build.is_none(),
-<a href=#447 id=447 data-nosnippet>447</a>                Field::DeviceOsEdition =&gt; c.device_os_edition.is_none(),
-<a href=#448 id=448 data-nosnippet>448</a>                Field::DeviceArch =&gt; c.device_arch.is_none(),
-<a href=#449 id=449 data-nosnippet>449</a>                Field::DeviceIsServer =&gt; c.device_is_server.is_none(),
-<a href=#450 id=450 data-nosnippet>450</a>                Field::DeviceIsDomainController =&gt; c.device_is_domain_controller.is_none(),
-<a href=#451 id=451 data-nosnippet>451</a>                Field::DeviceIsLaptop =&gt; c.device_is_laptop.is_none(),
-<a href=#452 id=452 data-nosnippet>452</a>                Field::DeviceIsVdi =&gt; c.device_is_vdi.is_none(),
-<a href=#453 id=453 data-nosnippet>453</a>                Field::DeviceIsTerminalServer =&gt; c.device_is_terminal_server.is_none(),
-<a href=#454 id=454 data-nosnippet>454</a>                Field::SessionType =&gt; c.session_type.is_none(),
-<a href=#455 id=455 data-nosnippet>455</a>                Field::SessionId =&gt; c.session_id.is_none(),
-<a href=#456 id=456 data-nosnippet>456</a>                Field::SessionClientHostname =&gt; c.session_client_hostname.is_none(),
-<a href=#457 id=457 data-nosnippet>457</a>                Field::SessionClientIp =&gt; c.session_client_ip.is_none(),
-<a href=#458 id=458 data-nosnippet>458</a>                Field::SessionIsRemote =&gt; c.session_is_remote.is_none(),
-<a href=#459 id=459 data-nosnippet>459</a>                <span class="kw">_ </span>=&gt; <span class="bool-val">false</span>,
-<a href=#460 id=460 data-nosnippet>460</a>            };
-<a href=#461 id=461 data-nosnippet>461</a>            absent.then_some(<span class="string">"missing_runtime_fact"</span>)
-<a href=#462 id=462 data-nosnippet>462</a>        }
-<a href=#463 id=463 data-nosnippet>463</a>    };
-<a href=#464 id=464 data-nosnippet>464</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(reason) = reason {
-<a href=#465 id=465 data-nosnippet>465</a>        reasons.insert(reason.to_owned());
-<a href=#466 id=466 data-nosnippet>466</a>        missing.insert(field_name(field).to_owned());
-<a href=#467 id=467 data-nosnippet>467</a>    }
-<a href=#468 id=468 data-nosnippet>468</a>}
-<a href=#469 id=469 data-nosnippet>469</a>
-<a href=#470 id=470 data-nosnippet>470</a><span class="kw">fn </span>check_scope(
-<a href=#471 id=471 data-nosnippet>471</a>    scope: <span class="kw-2">&amp;</span>ScopeNeeds,
-<a href=#472 id=472 data-nosnippet>472</a>    snapshot: <span class="kw-2">&amp;</span>FactsSnapshot,
-<a href=#473 id=473 data-nosnippet>473</a>    reasons: <span class="kw-2">&amp;mut </span>BTreeSet&lt;String&gt;,
-<a href=#474 id=474 data-nosnippet>474</a>    missing: <span class="kw-2">&amp;mut </span>BTreeSet&lt;String&gt;,
-<a href=#475 id=475 data-nosnippet>475</a>) {
-<a href=#476 id=476 data-nosnippet>476</a>    <span class="kw">const </span>GROUPS: <span class="kw-2">&amp;</span>str = <span class="string">"missing_group_sids"</span>;
-<a href=#477 id=477 data-nosnippet>477</a>    <span class="kw">const </span>SCOPE: <span class="kw-2">&amp;</span>str = <span class="string">"missing_scope_fact"</span>;
-<a href=#478 id=478 data-nosnippet>478</a>    <span class="kw">let </span>c = <span class="kw-2">&amp;</span>snapshot.context;
-<a href=#479 id=479 data-nosnippet>479</a>    <span class="kw">let </span>dev_id_missing = snapshot
-<a href=#480 id=480 data-nosnippet>480</a>        .device_id
-<a href=#481 id=481 data-nosnippet>481</a>        .as_deref()
-<a href=#482 id=482 data-nosnippet>482</a>        .and_then(|s| s.parse::&lt;palisade_core::Uuid7&gt;().ok())
-<a href=#483 id=483 data-nosnippet>483</a>        .is_none();
-<a href=#484 id=484 data-nosnippet>484</a>    <span class="kw">for </span>(flag, reason, fact) <span class="kw">in </span>[
-<a href=#485 id=485 data-nosnippet>485</a>        (
-<a href=#486 id=486 data-nosnippet>486</a>            scope.user_groups &amp;&amp; c.user_groups.is_none(),
-<a href=#487 id=487 data-nosnippet>487</a>            GROUPS,
-<a href=#488 id=488 data-nosnippet>488</a>            <span class="string">"scope.principals.groups"</span>,
-<a href=#489 id=489 data-nosnippet>489</a>        ),
-<a href=#490 id=490 data-nosnippet>490</a>        (
-<a href=#491 id=491 data-nosnippet>491</a>            scope.user_sid &amp;&amp; c.user_sid.is_none(),
-<a href=#492 id=492 data-nosnippet>492</a>            SCOPE,
-<a href=#493 id=493 data-nosnippet>493</a>            <span class="string">"scope.principals.user_sid"</span>,
-<a href=#494 id=494 data-nosnippet>494</a>        ),
-<a href=#495 id=495 data-nosnippet>495</a>        (
-<a href=#496 id=496 data-nosnippet>496</a>            scope.user_account_name &amp;&amp; c.user_account_name.is_none(),
-<a href=#497 id=497 data-nosnippet>497</a>            SCOPE,
-<a href=#498 id=498 data-nosnippet>498</a>            <span class="string">"scope.principals.user_account_name"</span>,
-<a href=#499 id=499 data-nosnippet>499</a>        ),
-<a href=#500 id=500 data-nosnippet>500</a>        (scope.local_groups, GROUPS, <span class="string">"scope.principals.local_groups"</span>),
-<a href=#501 id=501 data-nosnippet>501</a>        (scope.cloud_groups, GROUPS, <span class="string">"scope.principals.cloud_groups"</span>),
-<a href=#502 id=502 data-nosnippet>502</a>        (
-<a href=#503 id=503 data-nosnippet>503</a>            scope.principal_set &amp;&amp; c.user_groups.is_none(),
-<a href=#504 id=504 data-nosnippet>504</a>            GROUPS,
-<a href=#505 id=505 data-nosnippet>505</a>            <span class="string">"scope.principals.principal_set"</span>,
-<a href=#506 id=506 data-nosnippet>506</a>        ),
-<a href=#507 id=507 data-nosnippet>507</a>        (
-<a href=#508 id=508 data-nosnippet>508</a>            scope.non_process_token,
-<a href=#509 id=509 data-nosnippet>509</a>            SCOPE,
-<a href=#510 id=510 data-nosnippet>510</a>            <span class="string">"scope.principals.subject_token"</span>,
-<a href=#511 id=511 data-nosnippet>511</a>        ),
-<a href=#512 id=512 data-nosnippet>512</a>        (
-<a href=#513 id=513 data-nosnippet>513</a>            scope.device_id &amp;&amp; dev_id_missing,
-<a href=#514 id=514 data-nosnippet>514</a>            SCOPE,
-<a href=#515 id=515 data-nosnippet>515</a>            <span class="string">"scope.devices.device_id"</span>,
-<a href=#516 id=516 data-nosnippet>516</a>        ),
-<a href=#517 id=517 data-nosnippet>517</a>        (
-<a href=#518 id=518 data-nosnippet>518</a>            scope.device_hostname &amp;&amp; c.device_hostname.is_none() &amp;&amp; c.device_fqdn.is_none(),
-<a href=#519 id=519 data-nosnippet>519</a>            SCOPE,
-<a href=#520 id=520 data-nosnippet>520</a>            <span class="string">"scope.devices.hostname"</span>,
-<a href=#521 id=521 data-nosnippet>521</a>        ),
-<a href=#522 id=522 data-nosnippet>522</a>        (
-<a href=#523 id=523 data-nosnippet>523</a>            scope.device_groups &amp;&amp; c.device_groups.is_none(),
-<a href=#524 id=524 data-nosnippet>524</a>            GROUPS,
-<a href=#525 id=525 data-nosnippet>525</a>            <span class="string">"scope.devices.groups"</span>,
-<a href=#526 id=526 data-nosnippet>526</a>        ),
-<a href=#527 id=527 data-nosnippet>527</a>        (
-<a href=#528 id=528 data-nosnippet>528</a>            scope.device_tags &amp;&amp; c.device_tags.is_none(),
-<a href=#529 id=529 data-nosnippet>529</a>            SCOPE,
-<a href=#530 id=530 data-nosnippet>530</a>            <span class="string">"scope.devices.tags"</span>,
-<a href=#531 id=531 data-nosnippet>531</a>        ),
-<a href=#532 id=532 data-nosnippet>532</a>        (scope.device_other, SCOPE, <span class="string">"scope.devices"</span>),
-<a href=#533 id=533 data-nosnippet>533</a>        (scope.network, SCOPE, <span class="string">"scope.network"</span>),
-<a href=#534 id=534 data-nosnippet>534</a>        (
-<a href=#535 id=535 data-nosnippet>535</a>            scope.sessions &amp;&amp; c.session_type.is_none(),
-<a href=#536 id=536 data-nosnippet>536</a>            SCOPE,
-<a href=#537 id=537 data-nosnippet>537</a>            <span class="string">"scope.sessions"</span>,
-<a href=#538 id=538 data-nosnippet>538</a>        ),
-<a href=#539 id=539 data-nosnippet>539</a>        (scope.schedule, SCOPE, <span class="string">"scope.schedule"</span>),
+<a href=#373 id=373 data-nosnippet>373</a>        Field::ProcessCommandLine
+<a href=#374 id=374 data-nosnippet>374</a>        | Field::ProcessArgv
+<a href=#375 id=375 data-nosnippet>375</a>        | Field::ProcessParam
+<a href=#376 id=376 data-nosnippet>376</a>        | Field::ProcessDecodedCmdline
+<a href=#377 id=377 data-nosnippet>377</a>        | Field::ProcessArgCount
+<a href=#378 id=378 data-nosnippet>378</a>            <span class="kw">if </span>c.process_command_line.is_none() =&gt;
+<a href=#379 id=379 data-nosnippet>379</a>        {
+<a href=#380 id=380 data-nosnippet>380</a>            <span class="prelude-val">Some</span>(<span class="string">"missing_process_context"</span>)
+<a href=#381 id=381 data-nosnippet>381</a>        }
+<a href=#382 id=382 data-nosnippet>382</a>        Field::UserIntegrityLevel <span class="kw">if </span>c.user_integrity_level.is_none() =&gt; {
+<a href=#383 id=383 data-nosnippet>383</a>            <span class="prelude-val">Some</span>(<span class="string">"missing_process_context"</span>)
+<a href=#384 id=384 data-nosnippet>384</a>        }
+<a href=#385 id=385 data-nosnippet>385</a>        Field::SignerPublisher | Field::SignerIssuer | Field::SignerLeafThumbprint
+<a href=#386 id=386 data-nosnippet>386</a>            <span class="kw">if </span>signers.is_none() =&gt;
+<a href=#387 id=387 data-nosnippet>387</a>        {
+<a href=#388 id=388 data-nosnippet>388</a>            <span class="prelude-val">Some</span>(<span class="string">"unverified_signer_details"</span>)
+<a href=#389 id=389 data-nosnippet>389</a>        }
+<a href=#390 id=390 data-nosnippet>390</a>        Field::SignerLeafThumbprintSha1
+<a href=#391 id=391 data-nosnippet>391</a>            <span class="kw">if </span>!signers.is_some_and(|l| l.iter().any(|s| s.leaf_thumbprint_sha1.is_some())) =&gt;
+<a href=#392 id=392 data-nosnippet>392</a>        {
+<a href=#393 id=393 data-nosnippet>393</a>            <span class="prelude-val">Some</span>(<span class="string">"unverified_signer_details"</span>)
+<a href=#394 id=394 data-nosnippet>394</a>        }
+<a href=#395 id=395 data-nosnippet>395</a>        Field::SignerTbsHash
+<a href=#396 id=396 data-nosnippet>396</a>            <span class="kw">if </span>!signers.is_some_and(|l| l.iter().any(|s| s.leaf_tbs_hash.is_some())) =&gt;
+<a href=#397 id=397 data-nosnippet>397</a>        {
+<a href=#398 id=398 data-nosnippet>398</a>            <span class="prelude-val">Some</span>(<span class="string">"unverified_signer_details"</span>)
+<a href=#399 id=399 data-nosnippet>399</a>        }
+<a href=#400 id=400 data-nosnippet>400</a>        Field::SignerPca
+<a href=#401 id=401 data-nosnippet>401</a>        | Field::SignerRootThumbprint
+<a href=#402 id=402 data-nosnippet>402</a>        | Field::SignerRootThumbprintSha1
+<a href=#403 id=403 data-nosnippet>403</a>        | Field::SignerEku
+<a href=#404 id=404 data-nosnippet>404</a>        | Field::SignerSpkiSha256 =&gt; <span class="prelude-val">Some</span>(<span class="string">"unverified_signer_details"</span>),
+<a href=#405 id=405 data-nosnippet>405</a>        Field::PathFull | Field::PathDirectory =&gt; <span class="kw">match </span><span class="kw-2">&amp;</span>snapshot.facts.path {
+<a href=#406 id=406 data-nosnippet>406</a>            <span class="prelude-val">None </span>=&gt; <span class="prelude-val">Some</span>(<span class="string">"missing_runtime_fact"</span>),
+<a href=#407 id=407 data-nosnippet>407</a>            <span class="prelude-val">Some</span>(p)
+<a href=#408 id=408 data-nosnippet>408</a>                <span class="kw">if </span>(allow_like &amp;&amp; (p.user_writable.is_none() || p.volume.is_none()))
+<a href=#409 id=409 data-nosnippet>409</a>                    || p.short_name_unresolved
+<a href=#410 id=410 data-nosnippet>410</a>                    || p.fold_unknown =&gt;
+<a href=#411 id=411 data-nosnippet>411</a>            {
+<a href=#412 id=412 data-nosnippet>412</a>                <span class="prelude-val">Some</span>(<span class="string">"missing_path_acl"</span>)
+<a href=#413 id=413 data-nosnippet>413</a>            }
+<a href=#414 id=414 data-nosnippet>414</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#415 id=415 data-nosnippet>415</a>        },
+<a href=#416 id=416 data-nosnippet>416</a>        Field::PathFileName | Field::PathExtension <span class="kw">if </span>snapshot.facts.path.is_none() =&gt; {
+<a href=#417 id=417 data-nosnippet>417</a>            <span class="prelude-val">Some</span>(<span class="string">"missing_runtime_fact"</span>)
+<a href=#418 id=418 data-nosnippet>418</a>        }
+<a href=#419 id=419 data-nosnippet>419</a>        Field::PathDriveType
+<a href=#420 id=420 data-nosnippet>420</a>        | Field::PathBus
+<a href=#421 id=421 data-nosnippet>421</a>        | Field::PathUserCanChangeAcl
+<a href=#422 id=422 data-nosnippet>422</a>        | Field::EnvVar
+<a href=#423 id=423 data-nosnippet>423</a>        | Field::RegKey
+<a href=#424 id=424 data-nosnippet>424</a>        | Field::RegValue
+<a href=#425 id=425 data-nosnippet>425</a>        | Field::FsFile
+<a href=#426 id=426 data-nosnippet>426</a>        | Field::FsFolder
+<a href=#427 id=427 data-nosnippet>427</a>        | Field::NetIp
+<a href=#428 id=428 data-nosnippet>428</a>        | Field::NetMac
+<a href=#429 id=429 data-nosnippet>429</a>        | Field::NetDnsSuffix
+<a href=#430 id=430 data-nosnippet>430</a>        | Field::NetConnectedToServer
+<a href=#431 id=431 data-nosnippet>431</a>        | Field::NetLocation
+<a href=#432 id=432 data-nosnippet>432</a>        | Field::TimeWeekday
+<a href=#433 id=433 data-nosnippet>433</a>        | Field::TimeLocalTime
+<a href=#434 id=434 data-nosnippet>434</a>        | Field::TimeDate
+<a href=#435 id=435 data-nosnippet>435</a>        | Field::UserOu
+<a href=#436 id=436 data-nosnippet>436</a>        | Field::DeviceOu =&gt; <span class="prelude-val">Some</span>(<span class="string">"missing_runtime_fact"</span>),
+<a href=#437 id=437 data-nosnippet>437</a>        <span class="kw">_ </span>=&gt; {
+<a href=#438 id=438 data-nosnippet>438</a>            <span class="kw">let </span>absent = <span class="kw">match </span>field {
+<a href=#439 id=439 data-nosnippet>439</a>                Field::UserSid =&gt; c.user_sid.is_none(),
+<a href=#440 id=440 data-nosnippet>440</a>                Field::UserName =&gt; c.user_account_name.is_none() &amp;&amp; c.user_upn.is_none(),
+<a href=#441 id=441 data-nosnippet>441</a>                Field::UserIsAdmin =&gt; c.user_is_admin.is_none(),
+<a href=#442 id=442 data-nosnippet>442</a>                Field::UserIsElevated =&gt; c.user_is_elevated.is_none(),
+<a href=#443 id=443 data-nosnippet>443</a>                Field::UserIsServiceAccount =&gt; c.user_is_service_account.is_none(),
+<a href=#444 id=444 data-nosnippet>444</a>                Field::UserIsSystem =&gt; c.user_is_system.is_none(),
+<a href=#445 id=445 data-nosnippet>445</a>                Field::DeviceHostname =&gt; c.device_hostname.is_none(),
+<a href=#446 id=446 data-nosnippet>446</a>                Field::DeviceFqdn =&gt; c.device_fqdn.is_none(),
+<a href=#447 id=447 data-nosnippet>447</a>                Field::DeviceDomain =&gt; c.device_domain.is_none(),
+<a href=#448 id=448 data-nosnippet>448</a>                Field::DeviceNetbios =&gt; c.device_netbios.is_none(),
+<a href=#449 id=449 data-nosnippet>449</a>                Field::DeviceAdSite =&gt; c.device_ad_site.is_none(),
+<a href=#450 id=450 data-nosnippet>450</a>                Field::DeviceTags =&gt; c.device_tags.is_none(),
+<a href=#451 id=451 data-nosnippet>451</a>                Field::DeviceOsVersion =&gt; c.device_os_version.is_none(),
+<a href=#452 id=452 data-nosnippet>452</a>                Field::DeviceOsBuild =&gt; c.device_os_build.is_none(),
+<a href=#453 id=453 data-nosnippet>453</a>                Field::DeviceOsEdition =&gt; c.device_os_edition.is_none(),
+<a href=#454 id=454 data-nosnippet>454</a>                Field::DeviceArch =&gt; c.device_arch.is_none(),
+<a href=#455 id=455 data-nosnippet>455</a>                Field::DeviceIsServer =&gt; c.device_is_server.is_none(),
+<a href=#456 id=456 data-nosnippet>456</a>                Field::DeviceIsDomainController =&gt; c.device_is_domain_controller.is_none(),
+<a href=#457 id=457 data-nosnippet>457</a>                Field::DeviceIsLaptop =&gt; c.device_is_laptop.is_none(),
+<a href=#458 id=458 data-nosnippet>458</a>                Field::DeviceIsVdi =&gt; c.device_is_vdi.is_none(),
+<a href=#459 id=459 data-nosnippet>459</a>                Field::DeviceIsTerminalServer =&gt; c.device_is_terminal_server.is_none(),
+<a href=#460 id=460 data-nosnippet>460</a>                Field::SessionType =&gt; c.session_type.is_none(),
+<a href=#461 id=461 data-nosnippet>461</a>                Field::SessionId =&gt; c.session_id.is_none(),
+<a href=#462 id=462 data-nosnippet>462</a>                Field::SessionClientHostname =&gt; c.session_client_hostname.is_none(),
+<a href=#463 id=463 data-nosnippet>463</a>                Field::SessionClientIp =&gt; c.session_client_ip.is_none(),
+<a href=#464 id=464 data-nosnippet>464</a>                Field::SessionIsRemote =&gt; c.session_is_remote.is_none(),
+<a href=#465 id=465 data-nosnippet>465</a>                <span class="kw">_ </span>=&gt; <span class="bool-val">false</span>,
+<a href=#466 id=466 data-nosnippet>466</a>            };
+<a href=#467 id=467 data-nosnippet>467</a>            absent.then_some(<span class="string">"missing_runtime_fact"</span>)
+<a href=#468 id=468 data-nosnippet>468</a>        }
+<a href=#469 id=469 data-nosnippet>469</a>    };
+<a href=#470 id=470 data-nosnippet>470</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(reason) = reason {
+<a href=#471 id=471 data-nosnippet>471</a>        reasons.insert(reason.to_owned());
+<a href=#472 id=472 data-nosnippet>472</a>        missing.insert(field_name(field).to_owned());
+<a href=#473 id=473 data-nosnippet>473</a>    }
+<a href=#474 id=474 data-nosnippet>474</a>}
+<a href=#475 id=475 data-nosnippet>475</a>
+<a href=#476 id=476 data-nosnippet>476</a><span class="kw">fn </span>check_scope(
+<a href=#477 id=477 data-nosnippet>477</a>    scope: <span class="kw-2">&amp;</span>ScopeNeeds,
+<a href=#478 id=478 data-nosnippet>478</a>    snapshot: <span class="kw-2">&amp;</span>FactsSnapshot,
+<a href=#479 id=479 data-nosnippet>479</a>    reasons: <span class="kw-2">&amp;mut </span>BTreeSet&lt;String&gt;,
+<a href=#480 id=480 data-nosnippet>480</a>    missing: <span class="kw-2">&amp;mut </span>BTreeSet&lt;String&gt;,
+<a href=#481 id=481 data-nosnippet>481</a>) {
+<a href=#482 id=482 data-nosnippet>482</a>    <span class="kw">const </span>GROUPS: <span class="kw-2">&amp;</span>str = <span class="string">"missing_group_sids"</span>;
+<a href=#483 id=483 data-nosnippet>483</a>    <span class="kw">const </span>SCOPE: <span class="kw-2">&amp;</span>str = <span class="string">"missing_scope_fact"</span>;
+<a href=#484 id=484 data-nosnippet>484</a>    <span class="kw">let </span>c = <span class="kw-2">&amp;</span>snapshot.context;
+<a href=#485 id=485 data-nosnippet>485</a>    <span class="kw">let </span>dev_id_missing = snapshot
+<a href=#486 id=486 data-nosnippet>486</a>        .device_id
+<a href=#487 id=487 data-nosnippet>487</a>        .as_deref()
+<a href=#488 id=488 data-nosnippet>488</a>        .and_then(|s| s.parse::&lt;palisade_core::Uuid7&gt;().ok())
+<a href=#489 id=489 data-nosnippet>489</a>        .is_none();
+<a href=#490 id=490 data-nosnippet>490</a>    <span class="kw">for </span>(flag, reason, fact) <span class="kw">in </span>[
+<a href=#491 id=491 data-nosnippet>491</a>        (
+<a href=#492 id=492 data-nosnippet>492</a>            scope.user_groups &amp;&amp; c.user_groups.is_none(),
+<a href=#493 id=493 data-nosnippet>493</a>            GROUPS,
+<a href=#494 id=494 data-nosnippet>494</a>            <span class="string">"scope.principals.groups"</span>,
+<a href=#495 id=495 data-nosnippet>495</a>        ),
+<a href=#496 id=496 data-nosnippet>496</a>        (
+<a href=#497 id=497 data-nosnippet>497</a>            scope.user_sid &amp;&amp; c.user_sid.is_none(),
+<a href=#498 id=498 data-nosnippet>498</a>            SCOPE,
+<a href=#499 id=499 data-nosnippet>499</a>            <span class="string">"scope.principals.user_sid"</span>,
+<a href=#500 id=500 data-nosnippet>500</a>        ),
+<a href=#501 id=501 data-nosnippet>501</a>        (
+<a href=#502 id=502 data-nosnippet>502</a>            scope.user_account_name &amp;&amp; c.user_account_name.is_none(),
+<a href=#503 id=503 data-nosnippet>503</a>            SCOPE,
+<a href=#504 id=504 data-nosnippet>504</a>            <span class="string">"scope.principals.user_account_name"</span>,
+<a href=#505 id=505 data-nosnippet>505</a>        ),
+<a href=#506 id=506 data-nosnippet>506</a>        (scope.local_groups, GROUPS, <span class="string">"scope.principals.local_groups"</span>),
+<a href=#507 id=507 data-nosnippet>507</a>        (scope.cloud_groups, GROUPS, <span class="string">"scope.principals.cloud_groups"</span>),
+<a href=#508 id=508 data-nosnippet>508</a>        (
+<a href=#509 id=509 data-nosnippet>509</a>            scope.principal_set &amp;&amp; c.user_groups.is_none(),
+<a href=#510 id=510 data-nosnippet>510</a>            GROUPS,
+<a href=#511 id=511 data-nosnippet>511</a>            <span class="string">"scope.principals.principal_set"</span>,
+<a href=#512 id=512 data-nosnippet>512</a>        ),
+<a href=#513 id=513 data-nosnippet>513</a>        (
+<a href=#514 id=514 data-nosnippet>514</a>            scope.non_process_token,
+<a href=#515 id=515 data-nosnippet>515</a>            SCOPE,
+<a href=#516 id=516 data-nosnippet>516</a>            <span class="string">"scope.principals.subject_token"</span>,
+<a href=#517 id=517 data-nosnippet>517</a>        ),
+<a href=#518 id=518 data-nosnippet>518</a>        (
+<a href=#519 id=519 data-nosnippet>519</a>            scope.device_id &amp;&amp; dev_id_missing,
+<a href=#520 id=520 data-nosnippet>520</a>            SCOPE,
+<a href=#521 id=521 data-nosnippet>521</a>            <span class="string">"scope.devices.device_id"</span>,
+<a href=#522 id=522 data-nosnippet>522</a>        ),
+<a href=#523 id=523 data-nosnippet>523</a>        (
+<a href=#524 id=524 data-nosnippet>524</a>            scope.device_hostname &amp;&amp; c.device_hostname.is_none() &amp;&amp; c.device_fqdn.is_none(),
+<a href=#525 id=525 data-nosnippet>525</a>            SCOPE,
+<a href=#526 id=526 data-nosnippet>526</a>            <span class="string">"scope.devices.hostname"</span>,
+<a href=#527 id=527 data-nosnippet>527</a>        ),
+<a href=#528 id=528 data-nosnippet>528</a>        (
+<a href=#529 id=529 data-nosnippet>529</a>            scope.device_groups &amp;&amp; c.device_groups.is_none(),
+<a href=#530 id=530 data-nosnippet>530</a>            GROUPS,
+<a href=#531 id=531 data-nosnippet>531</a>            <span class="string">"scope.devices.groups"</span>,
+<a href=#532 id=532 data-nosnippet>532</a>        ),
+<a href=#533 id=533 data-nosnippet>533</a>        (
+<a href=#534 id=534 data-nosnippet>534</a>            scope.device_tags &amp;&amp; c.device_tags.is_none(),
+<a href=#535 id=535 data-nosnippet>535</a>            SCOPE,
+<a href=#536 id=536 data-nosnippet>536</a>            <span class="string">"scope.devices.tags"</span>,
+<a href=#537 id=537 data-nosnippet>537</a>        ),
+<a href=#538 id=538 data-nosnippet>538</a>        (scope.device_other, SCOPE, <span class="string">"scope.devices"</span>),
+<a href=#539 id=539 data-nosnippet>539</a>        (scope.network, SCOPE, <span class="string">"scope.network"</span>),
 <a href=#540 id=540 data-nosnippet>540</a>        (
-<a href=#541 id=541 data-nosnippet>541</a>            scope.instance_limit,
+<a href=#541 id=541 data-nosnippet>541</a>            scope.sessions &amp;&amp; c.session_type.is_none(),
 <a href=#542 id=542 data-nosnippet>542</a>            SCOPE,
-<a href=#543 id=543 data-nosnippet>543</a>            <span class="string">"scope.max_instances_per_session"</span>,
+<a href=#543 id=543 data-nosnippet>543</a>            <span class="string">"scope.sessions"</span>,
 <a href=#544 id=544 data-nosnippet>544</a>        ),
-<a href=#545 id=545 data-nosnippet>545</a>    ] {
-<a href=#546 id=546 data-nosnippet>546</a>        <span class="kw">if </span>flag {
-<a href=#547 id=547 data-nosnippet>547</a>            reasons.insert(reason.to_owned());
-<a href=#548 id=548 data-nosnippet>548</a>            missing.insert(fact.to_owned());
-<a href=#549 id=549 data-nosnippet>549</a>        }
-<a href=#550 id=550 data-nosnippet>550</a>    }
-<a href=#551 id=551 data-nosnippet>551</a>}
-<a href=#552 id=552 data-nosnippet>552</a>
-<a href=#553 id=553 data-nosnippet>553</a><span class="kw">fn </span>reason_for_field(field: Field, notes: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
-<a href=#554 id=554 data-nosnippet>554</a>    <span class="kw">if </span>notes
-<a href=#555 id=555 data-nosnippet>555</a>        .iter()
-<a href=#556 id=556 data-nosnippet>556</a>        .any(|n| <span class="kw-2">*</span>n == <span class="string">"path_variable_unknown" </span>|| <span class="kw-2">*</span>n == <span class="string">"variable_unknown"</span>)
-<a href=#557 id=557 data-nosnippet>557</a>    {
-<a href=#558 id=558 data-nosnippet>558</a>        <span class="kw">return </span><span class="string">"unresolved_path_variable"</span>;
-<a href=#559 id=559 data-nosnippet>559</a>    }
-<a href=#560 id=560 data-nosnippet>560</a>    <span class="kw">if </span>notes.contains(<span class="kw-2">&amp;</span><span class="string">"path_acl_unsafe"</span>) {
-<a href=#561 id=561 data-nosnippet>561</a>        <span class="kw">return </span><span class="string">"missing_path_acl"</span>;
-<a href=#562 id=562 data-nosnippet>562</a>    }
-<a href=#563 id=563 data-nosnippet>563</a>    <span class="kw">match </span>field {
-<a href=#564 id=564 data-nosnippet>564</a>        Field::UserGroups | Field::UserPrimaryGroup | Field::DeviceGroups =&gt; <span class="string">"missing_group_sids"</span>,
-<a href=#565 id=565 data-nosnippet>565</a>        Field::ProcessCommandLine | Field::ProcessArgv | Field::UserIntegrityLevel =&gt; {
-<a href=#566 id=566 data-nosnippet>566</a>            <span class="string">"missing_process_context"
-<a href=#567 id=567 data-nosnippet>567</a>        </span>}
-<a href=#568 id=568 data-nosnippet>568</a>        f <span class="kw">if </span>f.is_signer() =&gt; <span class="string">"unverified_signer_details"</span>,
-<a href=#569 id=569 data-nosnippet>569</a>        Field::PathFull | Field::PathDirectory =&gt; <span class="string">"missing_path_acl"</span>,
-<a href=#570 id=570 data-nosnippet>570</a>        <span class="kw">_ </span>=&gt; <span class="string">"missing_runtime_fact"</span>,
-<a href=#571 id=571 data-nosnippet>571</a>    }
-<a href=#572 id=572 data-nosnippet>572</a>}
-<a href=#573 id=573 data-nosnippet>573</a>
-<a href=#574 id=574 data-nosnippet>574</a><span class="attr">#[cfg(test)]
-<a href=#575 id=575 data-nosnippet>575</a></span><span class="kw">mod </span>tests {
-<a href=#576 id=576 data-nosnippet>576</a>    <span class="attr">#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-<a href=#577 id=577 data-nosnippet>577</a>
-<a href=#578 id=578 data-nosnippet>578</a>    </span><span class="kw">use </span>serde_json::{Value, json};
-<a href=#579 id=579 data-nosnippet>579</a>    <span class="kw">use </span>std::collections::BTreeSet;
-<a href=#580 id=580 data-nosnippet>580</a>
-<a href=#581 id=581 data-nosnippet>581</a>    <span class="kw">use super</span>::{FidelityAccumulator, check_field, field_name};
-<a href=#582 id=582 data-nosnippet>582</a>    <span class="kw">use </span><span class="kw">crate</span>::decision::Outcome;
-<a href=#583 id=583 data-nosnippet>583</a>    <span class="kw">use </span><span class="kw">crate</span>::model::{
-<a href=#584 id=584 data-nosnippet>584</a>        ControlLevel, EnforcementOverride, Field, Mode, ObjectType, PolicyDocument, RuleSetKind,
-<a href=#585 id=585 data-nosnippet>585</a>    };
-<a href=#586 id=586 data-nosnippet>586</a>    <span class="kw">use </span><span class="kw">crate</span>::trace::simulate::{
-<a href=#587 id=587 data-nosnippet>587</a>        FactsSnapshot, FidelityIndex, Simulator, SnapshotPath, SnapshotVolume, mode_source_of,
-<a href=#588 id=588 data-nosnippet>588</a>    };
-<a href=#589 id=589 data-nosnippet>589</a>    <span class="kw">use </span><span class="kw">crate</span>::trace::{TraceLevel, TraceOptions};
-<a href=#590 id=590 data-nosnippet>590</a>
-<a href=#591 id=591 data-nosnippet>591</a>    <span class="kw">fn </span>crit(field: <span class="kw-2">&amp;</span>str, op: <span class="kw-2">&amp;</span>str, val: <span class="kw-2">&amp;</span>str) -&gt; Value {
-<a href=#592 id=592 data-nosnippet>592</a>        <span class="macro">json!</span>({<span class="string">"criterion"</span>: {<span class="string">"field"</span>: field, <span class="string">"operator"</span>: op, <span class="string">"values"</span>: [val]}})
-<a href=#593 id=593 data-nosnippet>593</a>    }
-<a href=#594 id=594 data-nosnippet>594</a>
-<a href=#595 id=595 data-nosnippet>595</a>    <span class="kw">fn </span>rule_json(suffix: <span class="kw-2">&amp;</span>str, name: <span class="kw-2">&amp;</span>str, m: Value) -&gt; Value {
-<a href=#596 id=596 data-nosnippet>596</a>        <span class="macro">json!</span>({
-<a href=#597 id=597 data-nosnippet>597</a>            <span class="string">"id"</span>: <span class="macro">format!</span>(<span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3e{suffix}"</span>),
-<a href=#598 id=598 data-nosnippet>598</a>            <span class="string">"name"</span>: name, <span class="string">"object_types"</span>: [<span class="string">"executable"</span>], <span class="string">"match"</span>: m, <span class="string">"action"</span>: {<span class="string">"type"</span>: <span class="string">"allow"</span>}
-<a href=#599 id=599 data-nosnippet>599</a>        })
-<a href=#600 id=600 data-nosnippet>600</a>    }
-<a href=#601 id=601 data-nosnippet>601</a>
-<a href=#602 id=602 data-nosnippet>602</a>    <span class="kw">fn </span>fidelity_policy() -&gt; <span class="kw">crate</span>::validate::ValidatedPolicy {
-<a href=#603 id=603 data-nosnippet>603</a>        <span class="kw">let </span>ha = <span class="string">"a"</span>.repeat(<span class="number">64</span>);
-<a href=#604 id=604 data-nosnippet>604</a>        <span class="kw">let </span>hb = <span class="string">"b"</span>.repeat(<span class="number">64</span>);
-<a href=#605 id=605 data-nosnippet>605</a>        <span class="kw">let </span>doc = <span class="macro">json!</span>({
-<a href=#606 id=606 data-nosnippet>606</a>            <span class="string">"schema_version"</span>: <span class="string">"1.0.0"</span>,
-<a href=#607 id=607 data-nosnippet>607</a>            <span class="string">"policy"</span>: {
-<a href=#608 id=608 data-nosnippet>608</a>                <span class="string">"id"</span>: <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f"</span>, <span class="string">"name"</span>: <span class="string">"Fidelity"</span>,
-<a href=#609 id=609 data-nosnippet>609</a>                <span class="string">"revision"</span>: <span class="number">1</span>, <span class="string">"mode"</span>: <span class="string">"audit"</span>, <span class="string">"rule_sets"</span>: [<span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"</span>]
-<a href=#610 id=610 data-nosnippet>610</a>            },
-<a href=#611 id=611 data-nosnippet>611</a>            <span class="string">"rule_sets"</span>: [{
-<a href=#612 id=612 data-nosnippet>612</a>                <span class="string">"id"</span>: <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"</span>, <span class="string">"name"</span>: <span class="string">"Rules"</span>, <span class="string">"kind"</span>: <span class="string">"allowlist"</span>,
-<a href=#613 id=613 data-nosnippet>613</a>                <span class="string">"rules"</span>: [
-<a href=#614 id=614 data-nosnippet>614</a>                    rule_json(<span class="string">"0001"</span>, <span class="string">"group-allow"</span>, <span class="macro">json!</span>({<span class="string">"all"</span>: [crit(<span class="string">"hash.sha256"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span>ha), crit(<span class="string">"user.groups"</span>, <span class="string">"member_of"</span>, <span class="string">"S-1-5-32-544"</span>)]})),
-<a href=#615 id=615 data-nosnippet>615</a>                    rule_json(<span class="string">"0002"</span>, <span class="string">"var-path-allow"</span>, crit(<span class="string">"path.full"</span>, <span class="string">"wildcard"</span>, <span class="string">"%PROGRAMFILES%\\Corp\\*.exe"</span>)),
-<a href=#616 id=616 data-nosnippet>616</a>                    rule_json(<span class="string">"0003"</span>, <span class="string">"signer-allow"</span>, crit(<span class="string">"signer.publisher"</span>, <span class="string">"equals"</span>, <span class="string">"Corp Ltd"</span>)),
-<a href=#617 id=617 data-nosnippet>617</a>                    rule_json(<span class="string">"0004"</span>, <span class="string">"cmdline-allow"</span>, <span class="macro">json!</span>({<span class="string">"all"</span>: [crit(<span class="string">"hash.sha256"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span>hb), crit(<span class="string">"process.command_line"</span>, <span class="string">"contains"</span>, <span class="string">"--safe"</span>)]})),
-<a href=#618 id=618 data-nosnippet>618</a>                ]
-<a href=#619 id=619 data-nosnippet>619</a>            }]
-<a href=#620 id=620 data-nosnippet>620</a>        });
-<a href=#621 id=621 data-nosnippet>621</a>        PolicyDocument::from_json(<span class="kw-2">&amp;</span>doc.to_string())
-<a href=#622 id=622 data-nosnippet>622</a>            .unwrap()
-<a href=#623 id=623 data-nosnippet>623</a>            .validate()
-<a href=#624 id=624 data-nosnippet>624</a>            .unwrap()
-<a href=#625 id=625 data-nosnippet>625</a>    }
-<a href=#626 id=626 data-nosnippet>626</a>
-<a href=#627 id=627 data-nosnippet>627</a>    <span class="kw">fn </span>event(id: <span class="kw-2">&amp;</span>str) -&gt; FactsSnapshot {
-<a href=#628 id=628 data-nosnippet>628</a>        serde_json::from_value(<span class="macro">json!</span>({<span class="string">"event_id"</span>: id, <span class="string">"object_type"</span>: <span class="string">"executable"</span>})).unwrap()
-<a href=#629 id=629 data-nosnippet>629</a>    }
-<a href=#630 id=630 data-nosnippet>630</a>
-<a href=#631 id=631 data-nosnippet>631</a>    <span class="kw">fn </span>single_rule_doc(m: Value) -&gt; PolicyDocument {
-<a href=#632 id=632 data-nosnippet>632</a>        <span class="kw">let </span><span class="kw-2">mut </span>doc = fidelity_policy().document().clone();
-<a href=#633 id=633 data-nosnippet>633</a>        doc.rule_sets[<span class="number">0</span>].rules.truncate(<span class="number">1</span>);
-<a href=#634 id=634 data-nosnippet>634</a>        doc.rule_sets[<span class="number">0</span>].rules[<span class="number">0</span>].match_ = serde_json::from_value(m).unwrap();
-<a href=#635 id=635 data-nosnippet>635</a>        doc
-<a href=#636 id=636 data-nosnippet>636</a>    }
-<a href=#637 id=637 data-nosnippet>637</a>
-<a href=#638 id=638 data-nosnippet>638</a>    <span class="attr">#[test]
-<a href=#639 id=639 data-nosnippet>639</a>    </span><span class="kw">fn </span>flags_missing_group_sids_path_vars_signer_and_process_context_and_clears_when_present() {
-<a href=#640 id=640 data-nosnippet>640</a>        <span class="kw">let </span>policy = fidelity_policy();
-<a href=#641 id=641 data-nosnippet>641</a>        <span class="kw">let </span>(index, sim) = (
-<a href=#642 id=642 data-nosnippet>642</a>            FidelityIndex::new(<span class="kw-2">&amp;</span>policy),
-<a href=#643 id=643 data-nosnippet>643</a>            Simulator::new(<span class="kw-2">&amp;</span>policy).unwrap(),
-<a href=#644 id=644 data-nosnippet>644</a>        );
-<a href=#645 id=645 data-nosnippet>645</a>        <span class="kw">let </span><span class="kw-2">mut </span>sparse = event(<span class="string">"ev-sparse"</span>);
-<a href=#646 id=646 data-nosnippet>646</a>        sparse
-<a href=#647 id=647 data-nosnippet>647</a>            .facts
-<a href=#648 id=648 data-nosnippet>648</a>            .values
-<a href=#649 id=649 data-nosnippet>649</a>            .insert(Field::HashSha256, <span class="string">"a"</span>.repeat(<span class="number">64</span>));
-<a href=#650 id=650 data-nosnippet>650</a>        sparse.facts.path = <span class="prelude-val">Some</span>(SnapshotPath {
-<a href=#651 id=651 data-nosnippet>651</a>            path: <span class="string">"C:\\Program Files\\Corp\\tool.exe"</span>.to_owned(),
-<a href=#652 id=652 data-nosnippet>652</a>            alias: <span class="prelude-val">None</span>,
-<a href=#653 id=653 data-nosnippet>653</a>            short_name_unresolved: <span class="bool-val">false</span>,
-<a href=#654 id=654 data-nosnippet>654</a>            fold_unknown: <span class="bool-val">false</span>,
-<a href=#655 id=655 data-nosnippet>655</a>            user_writable: <span class="prelude-val">Some</span>(<span class="bool-val">false</span>),
-<a href=#656 id=656 data-nosnippet>656</a>            volume: <span class="prelude-val">Some</span>(SnapshotVolume::Fixed),
-<a href=#657 id=657 data-nosnippet>657</a>        });
-<a href=#658 id=658 data-nosnippet>658</a>
-<a href=#659 id=659 data-nosnippet>659</a>        <span class="kw">let </span>trace = sim
-<a href=#660 id=660 data-nosnippet>660</a>            .trace(<span class="kw-2">&amp;</span>sparse, <span class="kw-2">&amp;</span>TraceOptions::at(TraceLevel::Full))
-<a href=#661 id=661 data-nosnippet>661</a>            .unwrap();
-<a href=#662 id=662 data-nosnippet>662</a>        <span class="macro">assert_eq!</span>(
-<a href=#663 id=663 data-nosnippet>663</a>            trace.decision.as_ref().unwrap().outcome(),
-<a href=#664 id=664 data-nosnippet>664</a>            Outcome::AllowedAudit
-<a href=#665 id=665 data-nosnippet>665</a>        );
-<a href=#666 id=666 data-nosnippet>666</a>        <span class="macro">assert_eq!</span>(
-<a href=#667 id=667 data-nosnippet>667</a>            mode_source_of(<span class="kw-2">&amp;</span>policy, <span class="kw-2">&amp;</span>sparse, trace.decision.as_ref()),
-<a href=#668 id=668 data-nosnippet>668</a>            <span class="string">"policy_mode"
-<a href=#669 id=669 data-nosnippet>669</a>        </span>);
-<a href=#670 id=670 data-nosnippet>670</a>
-<a href=#671 id=671 data-nosnippet>671</a>        <span class="kw">let </span>flagged = index.check_with_trace(<span class="kw-2">&amp;</span>sparse, <span class="kw-2">&amp;</span>trace);
-<a href=#672 id=672 data-nosnippet>672</a>        <span class="kw">for </span>(name, reason) <span class="kw">in </span>[
-<a href=#673 id=673 data-nosnippet>673</a>            (<span class="string">"group-allow"</span>, <span class="string">"missing_group_sids"</span>),
-<a href=#674 id=674 data-nosnippet>674</a>            (<span class="string">"var-path-allow"</span>, <span class="string">"unresolved_path_variable"</span>),
-<a href=#675 id=675 data-nosnippet>675</a>            (<span class="string">"signer-allow"</span>, <span class="string">"unverified_signer_details"</span>),
-<a href=#676 id=676 data-nosnippet>676</a>            (<span class="string">"cmdline-allow"</span>, <span class="string">"missing_process_context"</span>),
-<a href=#677 id=677 data-nosnippet>677</a>        ] {
-<a href=#678 id=678 data-nosnippet>678</a>            <span class="kw">let </span>r = flagged.iter().find(|r| r.rule_name == name).unwrap();
-<a href=#679 id=679 data-nosnippet>679</a>            <span class="macro">assert!</span>(r.reasons.iter().any(|s| s == reason), <span class="string">"{name}"</span>);
-<a href=#680 id=680 data-nosnippet>680</a>        }
-<a href=#681 id=681 data-nosnippet>681</a>
-<a href=#682 id=682 data-nosnippet>682</a>        <span class="kw">let </span><span class="kw-2">mut </span>rich = sparse;
-<a href=#683 id=683 data-nosnippet>683</a>        rich.event_id = <span class="string">"ev-rich"</span>.to_owned();
-<a href=#684 id=684 data-nosnippet>684</a>        rich.variables.insert(
-<a href=#685 id=685 data-nosnippet>685</a>            <span class="string">"PROGRAMFILES"</span>.to_owned(),
-<a href=#686 id=686 data-nosnippet>686</a>            <span class="macro">vec!</span>[<span class="string">"C:\\Program Files"</span>.to_owned()],
-<a href=#687 id=687 data-nosnippet>687</a>        );
-<a href=#688 id=688 data-nosnippet>688</a>        rich.facts.signers = <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[
-<a href=#689 id=689 data-nosnippet>689</a>            serde_json::from_value(
-<a href=#690 id=690 data-nosnippet>690</a>                <span class="macro">json!</span>({<span class="string">"status"</span>: <span class="string">"valid"</span>, <span class="string">"catalog"</span>: <span class="bool-val">false</span>, <span class="string">"publisher"</span>: <span class="string">"Other"</span>}),
-<a href=#691 id=691 data-nosnippet>691</a>            )
-<a href=#692 id=692 data-nosnippet>692</a>            .unwrap(),
-<a href=#693 id=693 data-nosnippet>693</a>        ]);
-<a href=#694 id=694 data-nosnippet>694</a>        rich.context.user_groups = <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[<span class="string">"S-1-5-32-544"</span>.to_owned()]);
-<a href=#695 id=695 data-nosnippet>695</a>        rich.context.process_command_line = <span class="prelude-val">Some</span>(<span class="string">"tool.exe --safe"</span>.to_owned());
-<a href=#696 id=696 data-nosnippet>696</a>
-<a href=#697 id=697 data-nosnippet>697</a>        <span class="kw">let </span>rich_trace = sim
-<a href=#698 id=698 data-nosnippet>698</a>            .trace(<span class="kw-2">&amp;</span>rich, <span class="kw-2">&amp;</span>TraceOptions::at(TraceLevel::Full))
-<a href=#699 id=699 data-nosnippet>699</a>            .unwrap();
-<a href=#700 id=700 data-nosnippet>700</a>        <span class="macro">assert_eq!</span>(
-<a href=#701 id=701 data-nosnippet>701</a>            rich_trace.decision.as_ref().unwrap().outcome(),
-<a href=#702 id=702 data-nosnippet>702</a>            Outcome::Allowed
-<a href=#703 id=703 data-nosnippet>703</a>        );
-<a href=#704 id=704 data-nosnippet>704</a>        <span class="macro">assert!</span>(index.check_with_trace(<span class="kw-2">&amp;</span>rich, <span class="kw-2">&amp;</span>rich_trace).is_empty());
-<a href=#705 id=705 data-nosnippet>705</a>    }
-<a href=#706 id=706 data-nosnippet>706</a>
-<a href=#707 id=707 data-nosnippet>707</a>    <span class="attr">#[test]
-<a href=#708 id=708 data-nosnippet>708</a>    </span><span class="kw">fn </span>replay_distinguishes_unrecorded_scope_from_known_empty_memberships() {
-<a href=#709 id=709 data-nosnippet>709</a>        <span class="kw">let </span><span class="kw-2">mut </span>doc = single_rule_doc(crit(<span class="string">"hash.sha256"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span><span class="string">"a"</span>.repeat(<span class="number">64</span>)));
-<a href=#710 id=710 data-nosnippet>710</a>        doc.rule_sets[<span class="number">0</span>].rules[<span class="number">0</span>].scope = <span class="prelude-val">Some</span>(serde_json::from_value(<span class="macro">json!</span>({
-<a href=#711 id=711 data-nosnippet>711</a>            <span class="string">"subject"</span>: <span class="string">"session_user"</span>,
-<a href=#712 id=712 data-nosnippet>712</a>            <span class="string">"principals"</span>: {
-<a href=#713 id=713 data-nosnippet>713</a>                <span class="string">"include"</span>: [
-<a href=#714 id=714 data-nosnippet>714</a>                    {<span class="string">"well_known"</span>: <span class="string">"administrators"</span>}, {<span class="string">"directory_group"</span>: {<span class="string">"sid"</span>: <span class="string">"S-1-5-32-544"</span>}},
-<a href=#715 id=715 data-nosnippet>715</a>                    {<span class="string">"local_group"</span>: <span class="string">"admins"</span>},
-<a href=#716 id=716 data-nosnippet>716</a>                    {<span class="string">"cloud_group"</span>: {<span class="string">"tenant_id"</span>: <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"</span>, <span class="string">"object_id"</span>: <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0002"</span>}}
-<a href=#717 id=717 data-nosnippet>717</a>                ],
-<a href=#718 id=718 data-nosnippet>718</a>                <span class="string">"exclude"</span>: [{<span class="string">"user_pattern"</span>: <span class="string">"CORP\\svc_*"</span>}]
-<a href=#719 id=719 data-nosnippet>719</a>            },
-<a href=#720 id=720 data-nosnippet>720</a>            <span class="string">"devices"</span>: {<span class="string">"include"</span>: [
-<a href=#721 id=721 data-nosnippet>721</a>                {<span class="string">"device_id"</span>: <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d1111"</span>}, {<span class="string">"hostname_pattern"</span>: <span class="string">"HQ-*"</span>},
-<a href=#722 id=722 data-nosnippet>722</a>                {<span class="string">"directory_computer_group"</span>: <span class="string">"S-1-5-32-544"</span>}, {<span class="string">"tag"</span>: <span class="string">"HQ"</span>}, {<span class="string">"ou"</span>: {<span class="string">"dn"</span>: <span class="string">"OU=HQ,DC=corp,DC=example"</span>}}
-<a href=#723 id=723 data-nosnippet>723</a>            ]},
-<a href=#724 id=724 data-nosnippet>724</a>            <span class="string">"network"</span>: {<span class="string">"include"</span>: [{<span class="string">"cidr"</span>: <span class="string">"10.0.0.0/8"</span>}]},
-<a href=#725 id=725 data-nosnippet>725</a>            <span class="string">"sessions"</span>: {<span class="string">"types"</span>: [<span class="string">"rdp"</span>]},
-<a href=#726 id=726 data-nosnippet>726</a>            <span class="string">"schedule"</span>: {<span class="string">"dates"</span>: [{<span class="string">"from"</span>: <span class="string">"2026-01-01"</span>, <span class="string">"to"</span>: <span class="string">"2026-01-31"</span>}]},
-<a href=#727 id=727 data-nosnippet>727</a>            <span class="string">"max_instances_per_session"</span>: <span class="number">2
-<a href=#728 id=728 data-nosnippet>728</a>        </span>})).unwrap());
-<a href=#729 id=729 data-nosnippet>729</a>        <span class="kw">let </span>index = FidelityIndex::new(<span class="kw-2">&amp;</span>doc.validate().unwrap());
-<a href=#730 id=730 data-nosnippet>730</a>        <span class="kw">let </span><span class="kw-2">mut </span>recorded = event(<span class="string">"empty"</span>);
-<a href=#731 id=731 data-nosnippet>731</a>        <span class="kw">let </span>gap = <span class="kw-2">&amp;</span>index.check_snapshot(<span class="kw-2">&amp;</span>recorded)[<span class="number">0</span>];
-<a href=#732 id=732 data-nosnippet>732</a>        <span class="macro">assert_eq!</span>(gap.reasons, [<span class="string">"missing_group_sids"</span>, <span class="string">"missing_scope_fact"</span>]);
-<a href=#733 id=733 data-nosnippet>733</a>        <span class="macro">assert_eq!</span>(
-<a href=#734 id=734 data-nosnippet>734</a>            gap.missing_facts,
-<a href=#735 id=735 data-nosnippet>735</a>            [
-<a href=#736 id=736 data-nosnippet>736</a>                <span class="string">"scope.devices"</span>,
-<a href=#737 id=737 data-nosnippet>737</a>                <span class="string">"scope.devices.device_id"</span>,
-<a href=#738 id=738 data-nosnippet>738</a>                <span class="string">"scope.devices.groups"</span>,
-<a href=#739 id=739 data-nosnippet>739</a>                <span class="string">"scope.devices.hostname"</span>,
-<a href=#740 id=740 data-nosnippet>740</a>                <span class="string">"scope.devices.tags"</span>,
-<a href=#741 id=741 data-nosnippet>741</a>                <span class="string">"scope.max_instances_per_session"</span>,
-<a href=#742 id=742 data-nosnippet>742</a>                <span class="string">"scope.network"</span>,
-<a href=#743 id=743 data-nosnippet>743</a>                <span class="string">"scope.principals.cloud_groups"</span>,
-<a href=#744 id=744 data-nosnippet>744</a>                <span class="string">"scope.principals.groups"</span>,
-<a href=#745 id=745 data-nosnippet>745</a>                <span class="string">"scope.principals.local_groups"</span>,
-<a href=#746 id=746 data-nosnippet>746</a>                <span class="string">"scope.principals.subject_token"</span>,
-<a href=#747 id=747 data-nosnippet>747</a>                <span class="string">"scope.principals.user_account_name"</span>,
-<a href=#748 id=748 data-nosnippet>748</a>                <span class="string">"scope.principals.user_sid"</span>,
-<a href=#749 id=749 data-nosnippet>749</a>                <span class="string">"scope.schedule"</span>,
-<a href=#750 id=750 data-nosnippet>750</a>                <span class="string">"scope.sessions"</span>,
-<a href=#751 id=751 data-nosnippet>751</a>            ]
-<a href=#752 id=752 data-nosnippet>752</a>        );
-<a href=#753 id=753 data-nosnippet>753</a>        recorded.device_id = <span class="prelude-val">Some</span>(<span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d1111"</span>.into());
-<a href=#754 id=754 data-nosnippet>754</a>        recorded.context = serde_json::from_value(<span class="macro">json!</span>({
-<a href=#755 id=755 data-nosnippet>755</a>            <span class="string">"user_sid"</span>: <span class="string">"S-1-5-18"</span>, <span class="string">"user_account_name"</span>: <span class="string">"SYSTEM"</span>, <span class="string">"user_groups"</span>: [],
-<a href=#756 id=756 data-nosnippet>756</a>            <span class="string">"device_fqdn"</span>: <span class="string">"hq-01.corp.example"</span>, <span class="string">"device_tags"</span>: [], <span class="string">"device_groups"</span>: [], <span class="string">"session_type"</span>: <span class="string">"rdp"
-<a href=#757 id=757 data-nosnippet>757</a>        </span>})).unwrap();
-<a href=#758 id=758 data-nosnippet>758</a>        <span class="macro">assert_eq!</span>(
-<a href=#759 id=759 data-nosnippet>759</a>            index.check_snapshot(<span class="kw-2">&amp;</span>recorded)[<span class="number">0</span>].missing_facts,
-<a href=#760 id=760 data-nosnippet>760</a>            [
-<a href=#761 id=761 data-nosnippet>761</a>                <span class="string">"scope.devices"</span>,
-<a href=#762 id=762 data-nosnippet>762</a>                <span class="string">"scope.max_instances_per_session"</span>,
-<a href=#763 id=763 data-nosnippet>763</a>                <span class="string">"scope.network"</span>,
-<a href=#764 id=764 data-nosnippet>764</a>                <span class="string">"scope.principals.cloud_groups"</span>,
-<a href=#765 id=765 data-nosnippet>765</a>                <span class="string">"scope.principals.local_groups"</span>,
-<a href=#766 id=766 data-nosnippet>766</a>                <span class="string">"scope.principals.subject_token"</span>,
-<a href=#767 id=767 data-nosnippet>767</a>                <span class="string">"scope.schedule"</span>,
-<a href=#768 id=768 data-nosnippet>768</a>            ]
-<a href=#769 id=769 data-nosnippet>769</a>        );
-<a href=#770 id=770 data-nosnippet>770</a>    }
-<a href=#771 id=771 data-nosnippet>771</a>
-<a href=#772 id=772 data-nosnippet>772</a>    <span class="attr">#[test]
-<a href=#773 id=773 data-nosnippet>773</a>    </span><span class="kw">fn </span>signer_thumbprints_and_tbs_require_the_recorded_certificate_details() {
-<a href=#774 id=774 data-nosnippet>774</a>        <span class="kw">let </span>doc = single_rule_doc(<span class="macro">json!</span>({<span class="string">"all"</span>: [
-<a href=#775 id=775 data-nosnippet>775</a>            crit(<span class="string">"signer.leaf_thumbprint_sha1"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span><span class="string">"1"</span>.repeat(<span class="number">40</span>)),
-<a href=#776 id=776 data-nosnippet>776</a>            crit(<span class="string">"signer.tbs_hash"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span><span class="string">"2"</span>.repeat(<span class="number">64</span>)),
-<a href=#777 id=777 data-nosnippet>777</a>        ]}));
-<a href=#778 id=778 data-nosnippet>778</a>        <span class="kw">let </span>index = FidelityIndex::new(<span class="kw-2">&amp;</span>doc.validate().unwrap());
-<a href=#779 id=779 data-nosnippet>779</a>        <span class="kw">let </span><span class="kw-2">mut </span>signed = event(<span class="string">"signed"</span>);
-<a href=#780 id=780 data-nosnippet>780</a>        signed.facts.signers = <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[
-<a href=#781 id=781 data-nosnippet>781</a>            serde_json::from_value(
-<a href=#782 id=782 data-nosnippet>782</a>                <span class="macro">json!</span>({<span class="string">"status"</span>: <span class="string">"valid"</span>, <span class="string">"publisher"</span>: <span class="string">"Corp"</span>, <span class="string">"catalog"</span>: <span class="bool-val">false</span>}),
-<a href=#783 id=783 data-nosnippet>783</a>            )
-<a href=#784 id=784 data-nosnippet>784</a>            .unwrap(),
-<a href=#785 id=785 data-nosnippet>785</a>        ]);
-<a href=#786 id=786 data-nosnippet>786</a>        <span class="macro">assert_eq!</span>(
-<a href=#787 id=787 data-nosnippet>787</a>            index.check_snapshot(<span class="kw-2">&amp;</span>signed)[<span class="number">0</span>].missing_facts,
-<a href=#788 id=788 data-nosnippet>788</a>            [<span class="string">"signer.leaf_thumbprint_sha1"</span>, <span class="string">"signer.tbs_hash"</span>]
-<a href=#789 id=789 data-nosnippet>789</a>        );
-<a href=#790 id=790 data-nosnippet>790</a>        signed.facts.signers.as_mut().unwrap()[<span class="number">0</span>].leaf_thumbprint_sha1 = <span class="prelude-val">Some</span>(<span class="string">"1"</span>.repeat(<span class="number">40</span>));
-<a href=#791 id=791 data-nosnippet>791</a>        <span class="macro">assert_eq!</span>(
-<a href=#792 id=792 data-nosnippet>792</a>            index.check_snapshot(<span class="kw-2">&amp;</span>signed)[<span class="number">0</span>].missing_facts,
-<a href=#793 id=793 data-nosnippet>793</a>            [<span class="string">"signer.tbs_hash"</span>]
-<a href=#794 id=794 data-nosnippet>794</a>        );
-<a href=#795 id=795 data-nosnippet>795</a>        signed.facts.signers.as_mut().unwrap()[<span class="number">0</span>].leaf_tbs_hash = <span class="prelude-val">Some</span>(<span class="string">"2"</span>.repeat(<span class="number">64</span>));
-<a href=#796 id=796 data-nosnippet>796</a>        <span class="macro">assert!</span>(index.check_snapshot(<span class="kw-2">&amp;</span>signed).is_empty());
-<a href=#797 id=797 data-nosnippet>797</a>    }
-<a href=#798 id=798 data-nosnippet>798</a>
-<a href=#799 id=799 data-nosnippet>799</a>    <span class="attr">#[test]
-<a href=#800 id=800 data-nosnippet>800</a>    </span><span class="kw">fn </span>replay_distinguishes_recorded_false_or_empty_context_from_absent_fields() {
-<a href=#801 id=801 data-nosnippet>801</a>        <span class="kw">let </span>sparse = event(<span class="string">"sparse"</span>);
-<a href=#802 id=802 data-nosnippet>802</a>        <span class="kw">for </span>(field, key, value) <span class="kw">in </span>[
-<a href=#803 id=803 data-nosnippet>803</a>            (Field::UserSid, <span class="string">"user_sid"</span>, <span class="macro">json!</span>(<span class="string">"S-1-5-18"</span>)),
-<a href=#804 id=804 data-nosnippet>804</a>            (Field::UserName, <span class="string">"user_upn"</span>, <span class="macro">json!</span>(<span class="string">"user@corp.example"</span>)),
-<a href=#805 id=805 data-nosnippet>805</a>            (Field::UserGroups, <span class="string">"user_groups"</span>, <span class="macro">json!</span>([])),
-<a href=#806 id=806 data-nosnippet>806</a>            (
-<a href=#807 id=807 data-nosnippet>807</a>                Field::UserPrimaryGroup,
-<a href=#808 id=808 data-nosnippet>808</a>                <span class="string">"user_primary_group"</span>,
-<a href=#809 id=809 data-nosnippet>809</a>                <span class="macro">json!</span>(<span class="string">"S-1-5-32-545"</span>),
-<a href=#810 id=810 data-nosnippet>810</a>            ),
-<a href=#811 id=811 data-nosnippet>811</a>            (Field::UserIsAdmin, <span class="string">"user_is_admin"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
-<a href=#812 id=812 data-nosnippet>812</a>            (Field::UserIsElevated, <span class="string">"user_is_elevated"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
-<a href=#813 id=813 data-nosnippet>813</a>            (
-<a href=#814 id=814 data-nosnippet>814</a>                Field::UserIsServiceAccount,
-<a href=#815 id=815 data-nosnippet>815</a>                <span class="string">"user_is_service_account"</span>,
-<a href=#816 id=816 data-nosnippet>816</a>                <span class="macro">json!</span>(<span class="bool-val">false</span>),
-<a href=#817 id=817 data-nosnippet>817</a>            ),
-<a href=#818 id=818 data-nosnippet>818</a>            (Field::UserIsSystem, <span class="string">"user_is_system"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
+<a href=#545 id=545 data-nosnippet>545</a>        (scope.schedule, SCOPE, <span class="string">"scope.schedule"</span>),
+<a href=#546 id=546 data-nosnippet>546</a>        (
+<a href=#547 id=547 data-nosnippet>547</a>            scope.instance_limit,
+<a href=#548 id=548 data-nosnippet>548</a>            SCOPE,
+<a href=#549 id=549 data-nosnippet>549</a>            <span class="string">"scope.max_instances_per_session"</span>,
+<a href=#550 id=550 data-nosnippet>550</a>        ),
+<a href=#551 id=551 data-nosnippet>551</a>    ] {
+<a href=#552 id=552 data-nosnippet>552</a>        <span class="kw">if </span>flag {
+<a href=#553 id=553 data-nosnippet>553</a>            reasons.insert(reason.to_owned());
+<a href=#554 id=554 data-nosnippet>554</a>            missing.insert(fact.to_owned());
+<a href=#555 id=555 data-nosnippet>555</a>        }
+<a href=#556 id=556 data-nosnippet>556</a>    }
+<a href=#557 id=557 data-nosnippet>557</a>}
+<a href=#558 id=558 data-nosnippet>558</a>
+<a href=#559 id=559 data-nosnippet>559</a><span class="kw">fn </span>reason_for_field(field: Field, notes: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
+<a href=#560 id=560 data-nosnippet>560</a>    <span class="kw">if </span>notes
+<a href=#561 id=561 data-nosnippet>561</a>        .iter()
+<a href=#562 id=562 data-nosnippet>562</a>        .any(|n| <span class="kw-2">*</span>n == <span class="string">"path_variable_unknown" </span>|| <span class="kw-2">*</span>n == <span class="string">"variable_unknown"</span>)
+<a href=#563 id=563 data-nosnippet>563</a>    {
+<a href=#564 id=564 data-nosnippet>564</a>        <span class="kw">return </span><span class="string">"unresolved_path_variable"</span>;
+<a href=#565 id=565 data-nosnippet>565</a>    }
+<a href=#566 id=566 data-nosnippet>566</a>    <span class="kw">if </span>notes.contains(<span class="kw-2">&amp;</span><span class="string">"path_acl_unsafe"</span>) {
+<a href=#567 id=567 data-nosnippet>567</a>        <span class="kw">return </span><span class="string">"missing_path_acl"</span>;
+<a href=#568 id=568 data-nosnippet>568</a>    }
+<a href=#569 id=569 data-nosnippet>569</a>    <span class="kw">match </span>field {
+<a href=#570 id=570 data-nosnippet>570</a>        Field::UserGroups | Field::UserPrimaryGroup | Field::DeviceGroups =&gt; <span class="string">"missing_group_sids"</span>,
+<a href=#571 id=571 data-nosnippet>571</a>        Field::ProcessCommandLine | Field::ProcessArgv | Field::UserIntegrityLevel =&gt; {
+<a href=#572 id=572 data-nosnippet>572</a>            <span class="string">"missing_process_context"
+<a href=#573 id=573 data-nosnippet>573</a>        </span>}
+<a href=#574 id=574 data-nosnippet>574</a>        f <span class="kw">if </span>f.is_signer() =&gt; <span class="string">"unverified_signer_details"</span>,
+<a href=#575 id=575 data-nosnippet>575</a>        Field::PathFull | Field::PathDirectory =&gt; <span class="string">"missing_path_acl"</span>,
+<a href=#576 id=576 data-nosnippet>576</a>        <span class="kw">_ </span>=&gt; <span class="string">"missing_runtime_fact"</span>,
+<a href=#577 id=577 data-nosnippet>577</a>    }
+<a href=#578 id=578 data-nosnippet>578</a>}
+<a href=#579 id=579 data-nosnippet>579</a>
+<a href=#580 id=580 data-nosnippet>580</a><span class="attr">#[cfg(test)]
+<a href=#581 id=581 data-nosnippet>581</a></span><span class="kw">mod </span>tests {
+<a href=#582 id=582 data-nosnippet>582</a>    <span class="attr">#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+<a href=#583 id=583 data-nosnippet>583</a>
+<a href=#584 id=584 data-nosnippet>584</a>    </span><span class="kw">use </span>serde_json::{Value, json};
+<a href=#585 id=585 data-nosnippet>585</a>    <span class="kw">use </span>std::collections::BTreeSet;
+<a href=#586 id=586 data-nosnippet>586</a>
+<a href=#587 id=587 data-nosnippet>587</a>    <span class="kw">use super</span>::{FidelityAccumulator, check_field, field_name};
+<a href=#588 id=588 data-nosnippet>588</a>    <span class="kw">use </span><span class="kw">crate</span>::decision::Outcome;
+<a href=#589 id=589 data-nosnippet>589</a>    <span class="kw">use </span><span class="kw">crate</span>::model::{
+<a href=#590 id=590 data-nosnippet>590</a>        ControlLevel, EnforcementOverride, Field, Mode, ObjectType, PolicyDocument, RuleSetKind,
+<a href=#591 id=591 data-nosnippet>591</a>    };
+<a href=#592 id=592 data-nosnippet>592</a>    <span class="kw">use </span><span class="kw">crate</span>::trace::simulate::{
+<a href=#593 id=593 data-nosnippet>593</a>        FactsSnapshot, FidelityIndex, Simulator, SnapshotPath, SnapshotVolume, mode_source_of,
+<a href=#594 id=594 data-nosnippet>594</a>    };
+<a href=#595 id=595 data-nosnippet>595</a>    <span class="kw">use </span><span class="kw">crate</span>::trace::{TraceLevel, TraceOptions};
+<a href=#596 id=596 data-nosnippet>596</a>
+<a href=#597 id=597 data-nosnippet>597</a>    <span class="kw">fn </span>crit(field: <span class="kw-2">&amp;</span>str, op: <span class="kw-2">&amp;</span>str, val: <span class="kw-2">&amp;</span>str) -&gt; Value {
+<a href=#598 id=598 data-nosnippet>598</a>        <span class="macro">json!</span>({<span class="string">"criterion"</span>: {<span class="string">"field"</span>: field, <span class="string">"operator"</span>: op, <span class="string">"values"</span>: [val]}})
+<a href=#599 id=599 data-nosnippet>599</a>    }
+<a href=#600 id=600 data-nosnippet>600</a>
+<a href=#601 id=601 data-nosnippet>601</a>    <span class="kw">fn </span>rule_json(suffix: <span class="kw-2">&amp;</span>str, name: <span class="kw-2">&amp;</span>str, m: Value) -&gt; Value {
+<a href=#602 id=602 data-nosnippet>602</a>        <span class="macro">json!</span>({
+<a href=#603 id=603 data-nosnippet>603</a>            <span class="string">"id"</span>: <span class="macro">format!</span>(<span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3e{suffix}"</span>),
+<a href=#604 id=604 data-nosnippet>604</a>            <span class="string">"name"</span>: name, <span class="string">"object_types"</span>: [<span class="string">"executable"</span>], <span class="string">"match"</span>: m, <span class="string">"action"</span>: {<span class="string">"type"</span>: <span class="string">"allow"</span>}
+<a href=#605 id=605 data-nosnippet>605</a>        })
+<a href=#606 id=606 data-nosnippet>606</a>    }
+<a href=#607 id=607 data-nosnippet>607</a>
+<a href=#608 id=608 data-nosnippet>608</a>    <span class="kw">fn </span>fidelity_policy() -&gt; <span class="kw">crate</span>::validate::ValidatedPolicy {
+<a href=#609 id=609 data-nosnippet>609</a>        <span class="kw">let </span>ha = <span class="string">"a"</span>.repeat(<span class="number">64</span>);
+<a href=#610 id=610 data-nosnippet>610</a>        <span class="kw">let </span>hb = <span class="string">"b"</span>.repeat(<span class="number">64</span>);
+<a href=#611 id=611 data-nosnippet>611</a>        <span class="kw">let </span>doc = <span class="macro">json!</span>({
+<a href=#612 id=612 data-nosnippet>612</a>            <span class="string">"schema_version"</span>: <span class="string">"1.0.0"</span>,
+<a href=#613 id=613 data-nosnippet>613</a>            <span class="string">"policy"</span>: {
+<a href=#614 id=614 data-nosnippet>614</a>                <span class="string">"id"</span>: <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f"</span>, <span class="string">"name"</span>: <span class="string">"Fidelity"</span>,
+<a href=#615 id=615 data-nosnippet>615</a>                <span class="string">"revision"</span>: <span class="number">1</span>, <span class="string">"mode"</span>: <span class="string">"audit"</span>, <span class="string">"rule_sets"</span>: [<span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"</span>]
+<a href=#616 id=616 data-nosnippet>616</a>            },
+<a href=#617 id=617 data-nosnippet>617</a>            <span class="string">"rule_sets"</span>: [{
+<a href=#618 id=618 data-nosnippet>618</a>                <span class="string">"id"</span>: <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"</span>, <span class="string">"name"</span>: <span class="string">"Rules"</span>, <span class="string">"kind"</span>: <span class="string">"allowlist"</span>,
+<a href=#619 id=619 data-nosnippet>619</a>                <span class="string">"rules"</span>: [
+<a href=#620 id=620 data-nosnippet>620</a>                    rule_json(<span class="string">"0001"</span>, <span class="string">"group-allow"</span>, <span class="macro">json!</span>({<span class="string">"all"</span>: [crit(<span class="string">"hash.sha256"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span>ha), crit(<span class="string">"user.groups"</span>, <span class="string">"member_of"</span>, <span class="string">"S-1-5-32-544"</span>)]})),
+<a href=#621 id=621 data-nosnippet>621</a>                    rule_json(<span class="string">"0002"</span>, <span class="string">"var-path-allow"</span>, crit(<span class="string">"path.full"</span>, <span class="string">"wildcard"</span>, <span class="string">"%PROGRAMFILES%\\Corp\\*.exe"</span>)),
+<a href=#622 id=622 data-nosnippet>622</a>                    rule_json(<span class="string">"0003"</span>, <span class="string">"signer-allow"</span>, crit(<span class="string">"signer.publisher"</span>, <span class="string">"equals"</span>, <span class="string">"Corp Ltd"</span>)),
+<a href=#623 id=623 data-nosnippet>623</a>                    rule_json(<span class="string">"0004"</span>, <span class="string">"cmdline-allow"</span>, <span class="macro">json!</span>({<span class="string">"all"</span>: [crit(<span class="string">"hash.sha256"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span>hb), crit(<span class="string">"process.command_line"</span>, <span class="string">"contains"</span>, <span class="string">"--safe"</span>)]})),
+<a href=#624 id=624 data-nosnippet>624</a>                ]
+<a href=#625 id=625 data-nosnippet>625</a>            }]
+<a href=#626 id=626 data-nosnippet>626</a>        });
+<a href=#627 id=627 data-nosnippet>627</a>        PolicyDocument::from_json(<span class="kw-2">&amp;</span>doc.to_string())
+<a href=#628 id=628 data-nosnippet>628</a>            .unwrap()
+<a href=#629 id=629 data-nosnippet>629</a>            .validate()
+<a href=#630 id=630 data-nosnippet>630</a>            .unwrap()
+<a href=#631 id=631 data-nosnippet>631</a>    }
+<a href=#632 id=632 data-nosnippet>632</a>
+<a href=#633 id=633 data-nosnippet>633</a>    <span class="kw">fn </span>event(id: <span class="kw-2">&amp;</span>str) -&gt; FactsSnapshot {
+<a href=#634 id=634 data-nosnippet>634</a>        serde_json::from_value(<span class="macro">json!</span>({<span class="string">"event_id"</span>: id, <span class="string">"object_type"</span>: <span class="string">"executable"</span>})).unwrap()
+<a href=#635 id=635 data-nosnippet>635</a>    }
+<a href=#636 id=636 data-nosnippet>636</a>
+<a href=#637 id=637 data-nosnippet>637</a>    <span class="kw">fn </span>single_rule_doc(m: Value) -&gt; PolicyDocument {
+<a href=#638 id=638 data-nosnippet>638</a>        <span class="kw">let </span><span class="kw-2">mut </span>doc = fidelity_policy().document().clone();
+<a href=#639 id=639 data-nosnippet>639</a>        doc.rule_sets[<span class="number">0</span>].rules.truncate(<span class="number">1</span>);
+<a href=#640 id=640 data-nosnippet>640</a>        doc.rule_sets[<span class="number">0</span>].rules[<span class="number">0</span>].match_ = serde_json::from_value(m).unwrap();
+<a href=#641 id=641 data-nosnippet>641</a>        doc
+<a href=#642 id=642 data-nosnippet>642</a>    }
+<a href=#643 id=643 data-nosnippet>643</a>
+<a href=#644 id=644 data-nosnippet>644</a>    <span class="attr">#[test]
+<a href=#645 id=645 data-nosnippet>645</a>    </span><span class="kw">fn </span>flags_missing_group_sids_path_vars_signer_and_process_context_and_clears_when_present() {
+<a href=#646 id=646 data-nosnippet>646</a>        <span class="kw">let </span>policy = fidelity_policy();
+<a href=#647 id=647 data-nosnippet>647</a>        <span class="kw">let </span>(index, sim) = (
+<a href=#648 id=648 data-nosnippet>648</a>            FidelityIndex::new(<span class="kw-2">&amp;</span>policy),
+<a href=#649 id=649 data-nosnippet>649</a>            Simulator::new(<span class="kw-2">&amp;</span>policy).unwrap(),
+<a href=#650 id=650 data-nosnippet>650</a>        );
+<a href=#651 id=651 data-nosnippet>651</a>        <span class="kw">let </span><span class="kw-2">mut </span>sparse = event(<span class="string">"ev-sparse"</span>);
+<a href=#652 id=652 data-nosnippet>652</a>        sparse
+<a href=#653 id=653 data-nosnippet>653</a>            .facts
+<a href=#654 id=654 data-nosnippet>654</a>            .values
+<a href=#655 id=655 data-nosnippet>655</a>            .insert(Field::HashSha256, <span class="string">"a"</span>.repeat(<span class="number">64</span>));
+<a href=#656 id=656 data-nosnippet>656</a>        sparse.facts.path = <span class="prelude-val">Some</span>(SnapshotPath {
+<a href=#657 id=657 data-nosnippet>657</a>            path: <span class="string">"C:\\Program Files\\Corp\\tool.exe"</span>.to_owned(),
+<a href=#658 id=658 data-nosnippet>658</a>            alias: <span class="prelude-val">None</span>,
+<a href=#659 id=659 data-nosnippet>659</a>            short_name_unresolved: <span class="bool-val">false</span>,
+<a href=#660 id=660 data-nosnippet>660</a>            fold_unknown: <span class="bool-val">false</span>,
+<a href=#661 id=661 data-nosnippet>661</a>            user_writable: <span class="prelude-val">Some</span>(<span class="bool-val">false</span>),
+<a href=#662 id=662 data-nosnippet>662</a>            volume: <span class="prelude-val">Some</span>(SnapshotVolume::Fixed),
+<a href=#663 id=663 data-nosnippet>663</a>        });
+<a href=#664 id=664 data-nosnippet>664</a>
+<a href=#665 id=665 data-nosnippet>665</a>        <span class="kw">let </span>trace = sim
+<a href=#666 id=666 data-nosnippet>666</a>            .trace(<span class="kw-2">&amp;</span>sparse, <span class="kw-2">&amp;</span>TraceOptions::at(TraceLevel::Full))
+<a href=#667 id=667 data-nosnippet>667</a>            .unwrap();
+<a href=#668 id=668 data-nosnippet>668</a>        <span class="macro">assert_eq!</span>(
+<a href=#669 id=669 data-nosnippet>669</a>            trace.decision.as_ref().unwrap().outcome(),
+<a href=#670 id=670 data-nosnippet>670</a>            Outcome::AllowedAudit
+<a href=#671 id=671 data-nosnippet>671</a>        );
+<a href=#672 id=672 data-nosnippet>672</a>        <span class="macro">assert_eq!</span>(
+<a href=#673 id=673 data-nosnippet>673</a>            mode_source_of(<span class="kw-2">&amp;</span>policy, <span class="kw-2">&amp;</span>sparse, trace.decision.as_ref()),
+<a href=#674 id=674 data-nosnippet>674</a>            <span class="string">"policy_mode"
+<a href=#675 id=675 data-nosnippet>675</a>        </span>);
+<a href=#676 id=676 data-nosnippet>676</a>
+<a href=#677 id=677 data-nosnippet>677</a>        <span class="kw">let </span>flagged = index.check_with_trace(<span class="kw-2">&amp;</span>sparse, <span class="kw-2">&amp;</span>trace);
+<a href=#678 id=678 data-nosnippet>678</a>        <span class="kw">for </span>(name, reason) <span class="kw">in </span>[
+<a href=#679 id=679 data-nosnippet>679</a>            (<span class="string">"group-allow"</span>, <span class="string">"missing_group_sids"</span>),
+<a href=#680 id=680 data-nosnippet>680</a>            (<span class="string">"var-path-allow"</span>, <span class="string">"unresolved_path_variable"</span>),
+<a href=#681 id=681 data-nosnippet>681</a>            (<span class="string">"signer-allow"</span>, <span class="string">"unverified_signer_details"</span>),
+<a href=#682 id=682 data-nosnippet>682</a>            (<span class="string">"cmdline-allow"</span>, <span class="string">"missing_process_context"</span>),
+<a href=#683 id=683 data-nosnippet>683</a>        ] {
+<a href=#684 id=684 data-nosnippet>684</a>            <span class="kw">let </span>r = flagged.iter().find(|r| r.rule_name == name).unwrap();
+<a href=#685 id=685 data-nosnippet>685</a>            <span class="macro">assert!</span>(r.reasons.iter().any(|s| s == reason), <span class="string">"{name}"</span>);
+<a href=#686 id=686 data-nosnippet>686</a>        }
+<a href=#687 id=687 data-nosnippet>687</a>
+<a href=#688 id=688 data-nosnippet>688</a>        <span class="kw">let </span><span class="kw-2">mut </span>rich = sparse;
+<a href=#689 id=689 data-nosnippet>689</a>        rich.event_id = <span class="string">"ev-rich"</span>.to_owned();
+<a href=#690 id=690 data-nosnippet>690</a>        rich.variables.insert(
+<a href=#691 id=691 data-nosnippet>691</a>            <span class="string">"PROGRAMFILES"</span>.to_owned(),
+<a href=#692 id=692 data-nosnippet>692</a>            <span class="macro">vec!</span>[<span class="string">"C:\\Program Files"</span>.to_owned()],
+<a href=#693 id=693 data-nosnippet>693</a>        );
+<a href=#694 id=694 data-nosnippet>694</a>        rich.facts.signers = <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[
+<a href=#695 id=695 data-nosnippet>695</a>            serde_json::from_value(
+<a href=#696 id=696 data-nosnippet>696</a>                <span class="macro">json!</span>({<span class="string">"status"</span>: <span class="string">"valid"</span>, <span class="string">"catalog"</span>: <span class="bool-val">false</span>, <span class="string">"publisher"</span>: <span class="string">"Other"</span>}),
+<a href=#697 id=697 data-nosnippet>697</a>            )
+<a href=#698 id=698 data-nosnippet>698</a>            .unwrap(),
+<a href=#699 id=699 data-nosnippet>699</a>        ]);
+<a href=#700 id=700 data-nosnippet>700</a>        rich.context.user_groups = <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[<span class="string">"S-1-5-32-544"</span>.to_owned()]);
+<a href=#701 id=701 data-nosnippet>701</a>        rich.context.process_command_line = <span class="prelude-val">Some</span>(<span class="string">"tool.exe --safe"</span>.to_owned());
+<a href=#702 id=702 data-nosnippet>702</a>
+<a href=#703 id=703 data-nosnippet>703</a>        <span class="kw">let </span>rich_trace = sim
+<a href=#704 id=704 data-nosnippet>704</a>            .trace(<span class="kw-2">&amp;</span>rich, <span class="kw-2">&amp;</span>TraceOptions::at(TraceLevel::Full))
+<a href=#705 id=705 data-nosnippet>705</a>            .unwrap();
+<a href=#706 id=706 data-nosnippet>706</a>        <span class="macro">assert_eq!</span>(
+<a href=#707 id=707 data-nosnippet>707</a>            rich_trace.decision.as_ref().unwrap().outcome(),
+<a href=#708 id=708 data-nosnippet>708</a>            Outcome::Allowed
+<a href=#709 id=709 data-nosnippet>709</a>        );
+<a href=#710 id=710 data-nosnippet>710</a>        <span class="macro">assert!</span>(index.check_with_trace(<span class="kw-2">&amp;</span>rich, <span class="kw-2">&amp;</span>rich_trace).is_empty());
+<a href=#711 id=711 data-nosnippet>711</a>    }
+<a href=#712 id=712 data-nosnippet>712</a>
+<a href=#713 id=713 data-nosnippet>713</a>    <span class="attr">#[test]
+<a href=#714 id=714 data-nosnippet>714</a>    </span><span class="kw">fn </span>replay_distinguishes_unrecorded_scope_from_known_empty_memberships() {
+<a href=#715 id=715 data-nosnippet>715</a>        <span class="kw">let </span><span class="kw-2">mut </span>doc = single_rule_doc(crit(<span class="string">"hash.sha256"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span><span class="string">"a"</span>.repeat(<span class="number">64</span>)));
+<a href=#716 id=716 data-nosnippet>716</a>        doc.rule_sets[<span class="number">0</span>].rules[<span class="number">0</span>].scope = <span class="prelude-val">Some</span>(serde_json::from_value(<span class="macro">json!</span>({
+<a href=#717 id=717 data-nosnippet>717</a>            <span class="string">"subject"</span>: <span class="string">"session_user"</span>,
+<a href=#718 id=718 data-nosnippet>718</a>            <span class="string">"principals"</span>: {
+<a href=#719 id=719 data-nosnippet>719</a>                <span class="string">"include"</span>: [
+<a href=#720 id=720 data-nosnippet>720</a>                    {<span class="string">"well_known"</span>: <span class="string">"administrators"</span>}, {<span class="string">"directory_group"</span>: {<span class="string">"sid"</span>: <span class="string">"S-1-5-32-544"</span>}},
+<a href=#721 id=721 data-nosnippet>721</a>                    {<span class="string">"local_group"</span>: <span class="string">"admins"</span>},
+<a href=#722 id=722 data-nosnippet>722</a>                    {<span class="string">"cloud_group"</span>: {<span class="string">"tenant_id"</span>: <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"</span>, <span class="string">"object_id"</span>: <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0002"</span>}}
+<a href=#723 id=723 data-nosnippet>723</a>                ],
+<a href=#724 id=724 data-nosnippet>724</a>                <span class="string">"exclude"</span>: [{<span class="string">"user_pattern"</span>: <span class="string">"CORP\\svc_*"</span>}]
+<a href=#725 id=725 data-nosnippet>725</a>            },
+<a href=#726 id=726 data-nosnippet>726</a>            <span class="string">"devices"</span>: {<span class="string">"include"</span>: [
+<a href=#727 id=727 data-nosnippet>727</a>                {<span class="string">"device_id"</span>: <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d1111"</span>}, {<span class="string">"hostname_pattern"</span>: <span class="string">"HQ-*"</span>},
+<a href=#728 id=728 data-nosnippet>728</a>                {<span class="string">"directory_computer_group"</span>: <span class="string">"S-1-5-32-544"</span>}, {<span class="string">"tag"</span>: <span class="string">"HQ"</span>}, {<span class="string">"ou"</span>: {<span class="string">"dn"</span>: <span class="string">"OU=HQ,DC=corp,DC=example"</span>}}
+<a href=#729 id=729 data-nosnippet>729</a>            ]},
+<a href=#730 id=730 data-nosnippet>730</a>            <span class="string">"network"</span>: {<span class="string">"include"</span>: [{<span class="string">"cidr"</span>: <span class="string">"10.0.0.0/8"</span>}]},
+<a href=#731 id=731 data-nosnippet>731</a>            <span class="string">"sessions"</span>: {<span class="string">"types"</span>: [<span class="string">"rdp"</span>]},
+<a href=#732 id=732 data-nosnippet>732</a>            <span class="string">"schedule"</span>: {<span class="string">"dates"</span>: [{<span class="string">"from"</span>: <span class="string">"2026-01-01"</span>, <span class="string">"to"</span>: <span class="string">"2026-01-31"</span>}]},
+<a href=#733 id=733 data-nosnippet>733</a>            <span class="string">"max_instances_per_session"</span>: <span class="number">2
+<a href=#734 id=734 data-nosnippet>734</a>        </span>})).unwrap());
+<a href=#735 id=735 data-nosnippet>735</a>        <span class="kw">let </span>index = FidelityIndex::new(<span class="kw-2">&amp;</span>doc.validate().unwrap());
+<a href=#736 id=736 data-nosnippet>736</a>        <span class="kw">let </span><span class="kw-2">mut </span>recorded = event(<span class="string">"empty"</span>);
+<a href=#737 id=737 data-nosnippet>737</a>        <span class="kw">let </span>gap = <span class="kw-2">&amp;</span>index.check_snapshot(<span class="kw-2">&amp;</span>recorded)[<span class="number">0</span>];
+<a href=#738 id=738 data-nosnippet>738</a>        <span class="macro">assert_eq!</span>(gap.reasons, [<span class="string">"missing_group_sids"</span>, <span class="string">"missing_scope_fact"</span>]);
+<a href=#739 id=739 data-nosnippet>739</a>        <span class="macro">assert_eq!</span>(
+<a href=#740 id=740 data-nosnippet>740</a>            gap.missing_facts,
+<a href=#741 id=741 data-nosnippet>741</a>            [
+<a href=#742 id=742 data-nosnippet>742</a>                <span class="string">"scope.devices"</span>,
+<a href=#743 id=743 data-nosnippet>743</a>                <span class="string">"scope.devices.device_id"</span>,
+<a href=#744 id=744 data-nosnippet>744</a>                <span class="string">"scope.devices.groups"</span>,
+<a href=#745 id=745 data-nosnippet>745</a>                <span class="string">"scope.devices.hostname"</span>,
+<a href=#746 id=746 data-nosnippet>746</a>                <span class="string">"scope.devices.tags"</span>,
+<a href=#747 id=747 data-nosnippet>747</a>                <span class="string">"scope.max_instances_per_session"</span>,
+<a href=#748 id=748 data-nosnippet>748</a>                <span class="string">"scope.network"</span>,
+<a href=#749 id=749 data-nosnippet>749</a>                <span class="string">"scope.principals.cloud_groups"</span>,
+<a href=#750 id=750 data-nosnippet>750</a>                <span class="string">"scope.principals.groups"</span>,
+<a href=#751 id=751 data-nosnippet>751</a>                <span class="string">"scope.principals.local_groups"</span>,
+<a href=#752 id=752 data-nosnippet>752</a>                <span class="string">"scope.principals.subject_token"</span>,
+<a href=#753 id=753 data-nosnippet>753</a>                <span class="string">"scope.principals.user_account_name"</span>,
+<a href=#754 id=754 data-nosnippet>754</a>                <span class="string">"scope.principals.user_sid"</span>,
+<a href=#755 id=755 data-nosnippet>755</a>                <span class="string">"scope.schedule"</span>,
+<a href=#756 id=756 data-nosnippet>756</a>                <span class="string">"scope.sessions"</span>,
+<a href=#757 id=757 data-nosnippet>757</a>            ]
+<a href=#758 id=758 data-nosnippet>758</a>        );
+<a href=#759 id=759 data-nosnippet>759</a>        recorded.device_id = <span class="prelude-val">Some</span>(<span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d1111"</span>.into());
+<a href=#760 id=760 data-nosnippet>760</a>        recorded.context = serde_json::from_value(<span class="macro">json!</span>({
+<a href=#761 id=761 data-nosnippet>761</a>            <span class="string">"user_sid"</span>: <span class="string">"S-1-5-18"</span>, <span class="string">"user_account_name"</span>: <span class="string">"SYSTEM"</span>, <span class="string">"user_groups"</span>: [],
+<a href=#762 id=762 data-nosnippet>762</a>            <span class="string">"device_fqdn"</span>: <span class="string">"hq-01.corp.example"</span>, <span class="string">"device_tags"</span>: [], <span class="string">"device_groups"</span>: [], <span class="string">"session_type"</span>: <span class="string">"rdp"
+<a href=#763 id=763 data-nosnippet>763</a>        </span>})).unwrap();
+<a href=#764 id=764 data-nosnippet>764</a>        <span class="macro">assert_eq!</span>(
+<a href=#765 id=765 data-nosnippet>765</a>            index.check_snapshot(<span class="kw-2">&amp;</span>recorded)[<span class="number">0</span>].missing_facts,
+<a href=#766 id=766 data-nosnippet>766</a>            [
+<a href=#767 id=767 data-nosnippet>767</a>                <span class="string">"scope.devices"</span>,
+<a href=#768 id=768 data-nosnippet>768</a>                <span class="string">"scope.max_instances_per_session"</span>,
+<a href=#769 id=769 data-nosnippet>769</a>                <span class="string">"scope.network"</span>,
+<a href=#770 id=770 data-nosnippet>770</a>                <span class="string">"scope.principals.cloud_groups"</span>,
+<a href=#771 id=771 data-nosnippet>771</a>                <span class="string">"scope.principals.local_groups"</span>,
+<a href=#772 id=772 data-nosnippet>772</a>                <span class="string">"scope.principals.subject_token"</span>,
+<a href=#773 id=773 data-nosnippet>773</a>                <span class="string">"scope.schedule"</span>,
+<a href=#774 id=774 data-nosnippet>774</a>            ]
+<a href=#775 id=775 data-nosnippet>775</a>        );
+<a href=#776 id=776 data-nosnippet>776</a>    }
+<a href=#777 id=777 data-nosnippet>777</a>
+<a href=#778 id=778 data-nosnippet>778</a>    <span class="attr">#[test]
+<a href=#779 id=779 data-nosnippet>779</a>    </span><span class="kw">fn </span>signer_thumbprints_and_tbs_require_the_recorded_certificate_details() {
+<a href=#780 id=780 data-nosnippet>780</a>        <span class="kw">let </span>doc = single_rule_doc(<span class="macro">json!</span>({<span class="string">"all"</span>: [
+<a href=#781 id=781 data-nosnippet>781</a>            crit(<span class="string">"signer.leaf_thumbprint_sha1"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span><span class="string">"1"</span>.repeat(<span class="number">40</span>)),
+<a href=#782 id=782 data-nosnippet>782</a>            crit(<span class="string">"signer.tbs_hash"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span><span class="string">"2"</span>.repeat(<span class="number">64</span>)),
+<a href=#783 id=783 data-nosnippet>783</a>        ]}));
+<a href=#784 id=784 data-nosnippet>784</a>        <span class="kw">let </span>index = FidelityIndex::new(<span class="kw-2">&amp;</span>doc.validate().unwrap());
+<a href=#785 id=785 data-nosnippet>785</a>        <span class="kw">let </span><span class="kw-2">mut </span>signed = event(<span class="string">"signed"</span>);
+<a href=#786 id=786 data-nosnippet>786</a>        signed.facts.signers = <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[
+<a href=#787 id=787 data-nosnippet>787</a>            serde_json::from_value(
+<a href=#788 id=788 data-nosnippet>788</a>                <span class="macro">json!</span>({<span class="string">"status"</span>: <span class="string">"valid"</span>, <span class="string">"publisher"</span>: <span class="string">"Corp"</span>, <span class="string">"catalog"</span>: <span class="bool-val">false</span>}),
+<a href=#789 id=789 data-nosnippet>789</a>            )
+<a href=#790 id=790 data-nosnippet>790</a>            .unwrap(),
+<a href=#791 id=791 data-nosnippet>791</a>        ]);
+<a href=#792 id=792 data-nosnippet>792</a>        <span class="macro">assert_eq!</span>(
+<a href=#793 id=793 data-nosnippet>793</a>            index.check_snapshot(<span class="kw-2">&amp;</span>signed)[<span class="number">0</span>].missing_facts,
+<a href=#794 id=794 data-nosnippet>794</a>            [<span class="string">"signer.leaf_thumbprint_sha1"</span>, <span class="string">"signer.tbs_hash"</span>]
+<a href=#795 id=795 data-nosnippet>795</a>        );
+<a href=#796 id=796 data-nosnippet>796</a>        signed.facts.signers.as_mut().unwrap()[<span class="number">0</span>].leaf_thumbprint_sha1 = <span class="prelude-val">Some</span>(<span class="string">"1"</span>.repeat(<span class="number">40</span>));
+<a href=#797 id=797 data-nosnippet>797</a>        <span class="macro">assert_eq!</span>(
+<a href=#798 id=798 data-nosnippet>798</a>            index.check_snapshot(<span class="kw-2">&amp;</span>signed)[<span class="number">0</span>].missing_facts,
+<a href=#799 id=799 data-nosnippet>799</a>            [<span class="string">"signer.tbs_hash"</span>]
+<a href=#800 id=800 data-nosnippet>800</a>        );
+<a href=#801 id=801 data-nosnippet>801</a>        signed.facts.signers.as_mut().unwrap()[<span class="number">0</span>].leaf_tbs_hash = <span class="prelude-val">Some</span>(<span class="string">"2"</span>.repeat(<span class="number">64</span>));
+<a href=#802 id=802 data-nosnippet>802</a>        <span class="macro">assert!</span>(index.check_snapshot(<span class="kw-2">&amp;</span>signed).is_empty());
+<a href=#803 id=803 data-nosnippet>803</a>    }
+<a href=#804 id=804 data-nosnippet>804</a>
+<a href=#805 id=805 data-nosnippet>805</a>    <span class="attr">#[test]
+<a href=#806 id=806 data-nosnippet>806</a>    </span><span class="kw">fn </span>replay_distinguishes_recorded_false_or_empty_context_from_absent_fields() {
+<a href=#807 id=807 data-nosnippet>807</a>        <span class="kw">let </span>sparse = event(<span class="string">"sparse"</span>);
+<a href=#808 id=808 data-nosnippet>808</a>        <span class="kw">for </span>(field, key, value) <span class="kw">in </span>[
+<a href=#809 id=809 data-nosnippet>809</a>            (Field::UserSid, <span class="string">"user_sid"</span>, <span class="macro">json!</span>(<span class="string">"S-1-5-18"</span>)),
+<a href=#810 id=810 data-nosnippet>810</a>            (Field::UserName, <span class="string">"user_upn"</span>, <span class="macro">json!</span>(<span class="string">"user@corp.example"</span>)),
+<a href=#811 id=811 data-nosnippet>811</a>            (Field::UserGroups, <span class="string">"user_groups"</span>, <span class="macro">json!</span>([])),
+<a href=#812 id=812 data-nosnippet>812</a>            (
+<a href=#813 id=813 data-nosnippet>813</a>                Field::UserPrimaryGroup,
+<a href=#814 id=814 data-nosnippet>814</a>                <span class="string">"user_primary_group"</span>,
+<a href=#815 id=815 data-nosnippet>815</a>                <span class="macro">json!</span>(<span class="string">"S-1-5-32-545"</span>),
+<a href=#816 id=816 data-nosnippet>816</a>            ),
+<a href=#817 id=817 data-nosnippet>817</a>            (Field::UserIsAdmin, <span class="string">"user_is_admin"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
+<a href=#818 id=818 data-nosnippet>818</a>            (Field::UserIsElevated, <span class="string">"user_is_elevated"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
 <a href=#819 id=819 data-nosnippet>819</a>            (
-<a href=#820 id=820 data-nosnippet>820</a>                Field::UserIntegrityLevel,
-<a href=#821 id=821 data-nosnippet>821</a>                <span class="string">"user_integrity_level"</span>,
-<a href=#822 id=822 data-nosnippet>822</a>                <span class="macro">json!</span>(<span class="string">"medium"</span>),
+<a href=#820 id=820 data-nosnippet>820</a>                Field::UserIsServiceAccount,
+<a href=#821 id=821 data-nosnippet>821</a>                <span class="string">"user_is_service_account"</span>,
+<a href=#822 id=822 data-nosnippet>822</a>                <span class="macro">json!</span>(<span class="bool-val">false</span>),
 <a href=#823 id=823 data-nosnippet>823</a>            ),
-<a href=#824 id=824 data-nosnippet>824</a>            (
-<a href=#825 id=825 data-nosnippet>825</a>                Field::ProcessArgv,
-<a href=#826 id=826 data-nosnippet>826</a>                <span class="string">"process_command_line"</span>,
-<a href=#827 id=827 data-nosnippet>827</a>                <span class="macro">json!</span>(<span class="string">"tool.exe"</span>),
-<a href=#828 id=828 data-nosnippet>828</a>            ),
-<a href=#829 id=829 data-nosnippet>829</a>            (Field::DeviceHostname, <span class="string">"device_hostname"</span>, <span class="macro">json!</span>(<span class="string">"hq-01"</span>)),
+<a href=#824 id=824 data-nosnippet>824</a>            (Field::UserIsSystem, <span class="string">"user_is_system"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
+<a href=#825 id=825 data-nosnippet>825</a>            (
+<a href=#826 id=826 data-nosnippet>826</a>                Field::UserIntegrityLevel,
+<a href=#827 id=827 data-nosnippet>827</a>                <span class="string">"user_integrity_level"</span>,
+<a href=#828 id=828 data-nosnippet>828</a>                <span class="macro">json!</span>(<span class="string">"medium"</span>),
+<a href=#829 id=829 data-nosnippet>829</a>            ),
 <a href=#830 id=830 data-nosnippet>830</a>            (
-<a href=#831 id=831 data-nosnippet>831</a>                Field::DeviceFqdn,
-<a href=#832 id=832 data-nosnippet>832</a>                <span class="string">"device_fqdn"</span>,
-<a href=#833 id=833 data-nosnippet>833</a>                <span class="macro">json!</span>(<span class="string">"hq-01.corp.example"</span>),
+<a href=#831 id=831 data-nosnippet>831</a>                Field::ProcessArgv,
+<a href=#832 id=832 data-nosnippet>832</a>                <span class="string">"process_command_line"</span>,
+<a href=#833 id=833 data-nosnippet>833</a>                <span class="macro">json!</span>(<span class="string">"tool.exe"</span>),
 <a href=#834 id=834 data-nosnippet>834</a>            ),
-<a href=#835 id=835 data-nosnippet>835</a>            (Field::DeviceDomain, <span class="string">"device_domain"</span>, <span class="macro">json!</span>(<span class="string">"CORP"</span>)),
-<a href=#836 id=836 data-nosnippet>836</a>            (Field::DeviceNetbios, <span class="string">"device_netbios"</span>, <span class="macro">json!</span>(<span class="string">"HQ-01"</span>)),
-<a href=#837 id=837 data-nosnippet>837</a>            (Field::DeviceAdSite, <span class="string">"device_ad_site"</span>, <span class="macro">json!</span>(<span class="string">"HQ"</span>)),
-<a href=#838 id=838 data-nosnippet>838</a>            (Field::DeviceTags, <span class="string">"device_tags"</span>, <span class="macro">json!</span>([])),
-<a href=#839 id=839 data-nosnippet>839</a>            (Field::DeviceGroups, <span class="string">"device_groups"</span>, <span class="macro">json!</span>([])),
-<a href=#840 id=840 data-nosnippet>840</a>            (Field::DeviceOsVersion, <span class="string">"device_os_version"</span>, <span class="macro">json!</span>(<span class="string">"10.0"</span>)),
-<a href=#841 id=841 data-nosnippet>841</a>            (Field::DeviceOsBuild, <span class="string">"device_os_build"</span>, <span class="macro">json!</span>(<span class="number">25000</span>)),
-<a href=#842 id=842 data-nosnippet>842</a>            (Field::DeviceOsEdition, <span class="string">"device_os_edition"</span>, <span class="macro">json!</span>(<span class="string">"Pro"</span>)),
-<a href=#843 id=843 data-nosnippet>843</a>            (Field::DeviceArch, <span class="string">"device_arch"</span>, <span class="macro">json!</span>(<span class="string">"x64"</span>)),
-<a href=#844 id=844 data-nosnippet>844</a>            (Field::DeviceIsServer, <span class="string">"device_is_server"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
-<a href=#845 id=845 data-nosnippet>845</a>            (
-<a href=#846 id=846 data-nosnippet>846</a>                Field::DeviceIsDomainController,
-<a href=#847 id=847 data-nosnippet>847</a>                <span class="string">"device_is_domain_controller"</span>,
-<a href=#848 id=848 data-nosnippet>848</a>                <span class="macro">json!</span>(<span class="bool-val">false</span>),
-<a href=#849 id=849 data-nosnippet>849</a>            ),
-<a href=#850 id=850 data-nosnippet>850</a>            (Field::DeviceIsLaptop, <span class="string">"device_is_laptop"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
-<a href=#851 id=851 data-nosnippet>851</a>            (Field::DeviceIsVdi, <span class="string">"device_is_vdi"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
-<a href=#852 id=852 data-nosnippet>852</a>            (
-<a href=#853 id=853 data-nosnippet>853</a>                Field::DeviceIsTerminalServer,
-<a href=#854 id=854 data-nosnippet>854</a>                <span class="string">"device_is_terminal_server"</span>,
-<a href=#855 id=855 data-nosnippet>855</a>                <span class="macro">json!</span>(<span class="bool-val">false</span>),
-<a href=#856 id=856 data-nosnippet>856</a>            ),
-<a href=#857 id=857 data-nosnippet>857</a>            (Field::SessionType, <span class="string">"session_type"</span>, <span class="macro">json!</span>(<span class="string">"console"</span>)),
-<a href=#858 id=858 data-nosnippet>858</a>            (Field::SessionId, <span class="string">"session_id"</span>, <span class="macro">json!</span>(<span class="number">0</span>)),
-<a href=#859 id=859 data-nosnippet>859</a>            (
-<a href=#860 id=860 data-nosnippet>860</a>                Field::SessionClientHostname,
-<a href=#861 id=861 data-nosnippet>861</a>                <span class="string">"session_client_hostname"</span>,
-<a href=#862 id=862 data-nosnippet>862</a>                <span class="macro">json!</span>(<span class="string">"hq-01"</span>),
-<a href=#863 id=863 data-nosnippet>863</a>            ),
-<a href=#864 id=864 data-nosnippet>864</a>            (
-<a href=#865 id=865 data-nosnippet>865</a>                Field::SessionClientIp,
-<a href=#866 id=866 data-nosnippet>866</a>                <span class="string">"session_client_ip"</span>,
-<a href=#867 id=867 data-nosnippet>867</a>                <span class="macro">json!</span>(<span class="string">"192.0.2.1"</span>),
-<a href=#868 id=868 data-nosnippet>868</a>            ),
-<a href=#869 id=869 data-nosnippet>869</a>            (Field::SessionIsRemote, <span class="string">"session_is_remote"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
-<a href=#870 id=870 data-nosnippet>870</a>        ] {
-<a href=#871 id=871 data-nosnippet>871</a>            <span class="kw">let </span>(<span class="kw-2">mut </span>reasons, <span class="kw-2">mut </span>missing) = (BTreeSet::new(), BTreeSet::new());
-<a href=#872 id=872 data-nosnippet>872</a>            check_field(field, <span class="bool-val">true</span>, <span class="kw-2">&amp;</span>sparse, <span class="kw-2">&amp;mut </span>reasons, <span class="kw-2">&amp;mut </span>missing);
-<a href=#873 id=873 data-nosnippet>873</a>            <span class="macro">assert_eq!</span>(reasons.len(), <span class="number">1</span>, <span class="string">"{key}"</span>);
-<a href=#874 id=874 data-nosnippet>874</a>            <span class="macro">assert_eq!</span>(missing, BTreeSet::from([field_name(field).to_owned()]));
-<a href=#875 id=875 data-nosnippet>875</a>            <span class="kw">let </span><span class="kw-2">mut </span>recorded = event(<span class="string">"recorded"</span>);
-<a href=#876 id=876 data-nosnippet>876</a>            recorded.context = serde_json::from_value(<span class="macro">json!</span>({(key): value})).unwrap();
-<a href=#877 id=877 data-nosnippet>877</a>            reasons.clear();
-<a href=#878 id=878 data-nosnippet>878</a>            missing.clear();
-<a href=#879 id=879 data-nosnippet>879</a>            check_field(field, <span class="bool-val">true</span>, <span class="kw-2">&amp;</span>recorded, <span class="kw-2">&amp;mut </span>reasons, <span class="kw-2">&amp;mut </span>missing);
-<a href=#880 id=880 data-nosnippet>880</a>            <span class="macro">assert!</span>(reasons.is_empty() &amp;&amp; missing.is_empty(), <span class="string">"{key}"</span>);
-<a href=#881 id=881 data-nosnippet>881</a>        }
-<a href=#882 id=882 data-nosnippet>882</a>    }
-<a href=#883 id=883 data-nosnippet>883</a>
-<a href=#884 id=884 data-nosnippet>884</a>    <span class="attr">#[test]
-<a href=#885 id=885 data-nosnippet>885</a>    </span><span class="kw">fn </span>partial_batch_reports_union_facts_and_count_only_affected_events() {
-<a href=#886 id=886 data-nosnippet>886</a>        <span class="kw">let </span>policy = fidelity_policy();
-<a href=#887 id=887 data-nosnippet>887</a>        <span class="kw">let </span>(sim, index) = (
-<a href=#888 id=888 data-nosnippet>888</a>            Simulator::new(<span class="kw-2">&amp;</span>policy).unwrap(),
-<a href=#889 id=889 data-nosnippet>889</a>            FidelityIndex::new(<span class="kw-2">&amp;</span>policy),
-<a href=#890 id=890 data-nosnippet>890</a>        );
-<a href=#891 id=891 data-nosnippet>891</a>        <span class="kw">let </span><span class="kw-2">mut </span>totals = FidelityAccumulator::default();
-<a href=#892 id=892 data-nosnippet>892</a>        totals.tally(<span class="kw-2">&amp;</span>index, <span class="kw-2">&amp;</span>event(<span class="string">"first"</span>));
-<a href=#893 id=893 data-nosnippet>893</a>
-<a href=#894 id=894 data-nosnippet>894</a>        <span class="kw">let </span><span class="kw-2">mut </span>second = event(<span class="string">"second"</span>);
-<a href=#895 id=895 data-nosnippet>895</a>        second.facts.signers = <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[]);
-<a href=#896 id=896 data-nosnippet>896</a>        second.context.user_groups = <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[]);
-<a href=#897 id=897 data-nosnippet>897</a>        <span class="kw">let </span>trace = sim
-<a href=#898 id=898 data-nosnippet>898</a>            .trace(<span class="kw-2">&amp;</span>second, <span class="kw-2">&amp;</span>TraceOptions::at(TraceLevel::Full))
-<a href=#899 id=899 data-nosnippet>899</a>            .unwrap();
-<a href=#900 id=900 data-nosnippet>900</a>        totals.merge_rules(<span class="kw-2">&amp;</span>index, <span class="kw-2">&amp;</span>index.check_with_trace(<span class="kw-2">&amp;</span>second, <span class="kw-2">&amp;</span>trace));
-<a href=#901 id=901 data-nosnippet>901</a>
-<a href=#902 id=902 data-nosnippet>902</a>        <span class="kw">let </span><span class="kw-2">mut </span>library = event(<span class="string">"library"</span>);
-<a href=#903 id=903 data-nosnippet>903</a>        library.object_type = ObjectType::Library;
-<a href=#904 id=904 data-nosnippet>904</a>        totals.tally(<span class="kw-2">&amp;</span>index, <span class="kw-2">&amp;</span>library);
-<a href=#905 id=905 data-nosnippet>905</a>
-<a href=#906 id=906 data-nosnippet>906</a>        <span class="kw">let </span>warnings = totals.finish(<span class="kw-2">&amp;</span>index);
-<a href=#907 id=907 data-nosnippet>907</a>        <span class="kw">let </span>grouped: Vec&lt;<span class="kw">_</span>&gt; = warnings
-<a href=#908 id=908 data-nosnippet>908</a>            .iter()
-<a href=#909 id=909 data-nosnippet>909</a>            .map(|w| (w.rule_name.as_str(), w.affected_events))
-<a href=#910 id=910 data-nosnippet>910</a>            .collect();
-<a href=#911 id=911 data-nosnippet>911</a>        <span class="macro">assert_eq!</span>(
-<a href=#912 id=912 data-nosnippet>912</a>            grouped,
-<a href=#913 id=913 data-nosnippet>913</a>            [
-<a href=#914 id=914 data-nosnippet>914</a>                (<span class="string">"var-path-allow"</span>, <span class="number">2</span>),
-<a href=#915 id=915 data-nosnippet>915</a>                (<span class="string">"cmdline-allow"</span>, <span class="number">2</span>),
-<a href=#916 id=916 data-nosnippet>916</a>                (<span class="string">"group-allow"</span>, <span class="number">1</span>),
-<a href=#917 id=917 data-nosnippet>917</a>                (<span class="string">"signer-allow"</span>, <span class="number">1</span>)
-<a href=#918 id=918 data-nosnippet>918</a>            ]
-<a href=#919 id=919 data-nosnippet>919</a>        );
-<a href=#920 id=920 data-nosnippet>920</a>        <span class="macro">assert_eq!</span>(warnings[<span class="number">0</span>].missing_facts, [<span class="string">"%PROGRAMFILES%"</span>, <span class="string">"path.full"</span>]);
-<a href=#921 id=921 data-nosnippet>921</a>    }
-<a href=#922 id=922 data-nosnippet>922</a>
-<a href=#923 id=923 data-nosnippet>923</a>    <span class="attr">#[test]
-<a href=#924 id=924 data-nosnippet>924</a>    </span><span class="kw">fn </span>replay_reports_the_rule_or_set_that_changed_enforcement() {
-<a href=#925 id=925 data-nosnippet>925</a>        <span class="kw">let </span><span class="kw-2">mut </span>base = single_rule_doc(crit(<span class="string">"hash.sha256"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span><span class="string">"a"</span>.repeat(<span class="number">64</span>)));
-<a href=#926 id=926 data-nosnippet>926</a>        base.policy.mode = Mode::Enforce;
-<a href=#927 id=927 data-nosnippet>927</a>        base.rule_sets[<span class="number">0</span>].kind = RuleSetKind::Blocklist;
-<a href=#928 id=928 data-nosnippet>928</a>        <span class="kw">let </span><span class="kw-2">mut </span>allowed = base.rule_sets[<span class="number">0</span>].clone();
-<a href=#929 id=929 data-nosnippet>929</a>        allowed.id = <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d1234"</span>.parse().unwrap();
-<a href=#930 id=930 data-nosnippet>930</a>        allowed.kind = RuleSetKind::Allowlist;
-<a href=#931 id=931 data-nosnippet>931</a>        allowed.name = <span class="string">"Approved hashes"</span>.into();
-<a href=#932 id=932 data-nosnippet>932</a>        allowed.rules[<span class="number">0</span>].id = <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3e1234"</span>.parse().unwrap();
-<a href=#933 id=933 data-nosnippet>933</a>        base.rule_sets[<span class="number">0</span>].rules[<span class="number">0</span>].action =
-<a href=#934 id=934 data-nosnippet>934</a>            serde_json::from_value(<span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"deny"</span>})).unwrap();
-<a href=#935 id=935 data-nosnippet>935</a>        base.policy.rule_sets.push(allowed.id);
-<a href=#936 id=936 data-nosnippet>936</a>        base.rule_sets.push(allowed);
-<a href=#937 id=937 data-nosnippet>937</a>
-<a href=#938 id=938 data-nosnippet>938</a>        <span class="kw">let </span><span class="kw-2">mut </span>snapshot = event(<span class="string">"blocked-file"</span>);
-<a href=#939 id=939 data-nosnippet>939</a>        snapshot
-<a href=#940 id=940 data-nosnippet>940</a>            .facts
-<a href=#941 id=941 data-nosnippet>941</a>            .values
-<a href=#942 id=942 data-nosnippet>942</a>            .insert(Field::HashSha256, <span class="string">"a"</span>.repeat(<span class="number">64</span>));
-<a href=#943 id=943 data-nosnippet>943</a>        <span class="kw">use </span>EnforcementOverride::{AlwaysEnforce, Inherit, NeverEnforce};
-<a href=#944 id=944 data-nosnippet>944</a>        <span class="kw">for </span>(mandatory, set_mode, override_, source, outcome) <span class="kw">in </span>[
-<a href=#945 id=945 data-nosnippet>945</a>            (<span class="bool-val">false</span>, <span class="prelude-val">None</span>, Inherit, <span class="string">"policy_mode"</span>, Outcome::Blocked),
-<a href=#946 id=946 data-nosnippet>946</a>            (
-<a href=#947 id=947 data-nosnippet>947</a>                <span class="bool-val">false</span>,
-<a href=#948 id=948 data-nosnippet>948</a>                <span class="prelude-val">Some</span>(Mode::Audit),
-<a href=#949 id=949 data-nosnippet>949</a>                Inherit,
-<a href=#950 id=950 data-nosnippet>950</a>                <span class="string">"rule_set_override"</span>,
-<a href=#951 id=951 data-nosnippet>951</a>                Outcome::AllowedAudit,
-<a href=#952 id=952 data-nosnippet>952</a>            ),
-<a href=#953 id=953 data-nosnippet>953</a>            (
-<a href=#954 id=954 data-nosnippet>954</a>                <span class="bool-val">false</span>,
-<a href=#955 id=955 data-nosnippet>955</a>                <span class="prelude-val">Some</span>(Mode::Audit),
-<a href=#956 id=956 data-nosnippet>956</a>                AlwaysEnforce,
-<a href=#957 id=957 data-nosnippet>957</a>                <span class="string">"rule_override"</span>,
-<a href=#958 id=958 data-nosnippet>958</a>                Outcome::Blocked,
-<a href=#959 id=959 data-nosnippet>959</a>            ),
-<a href=#960 id=960 data-nosnippet>960</a>            (
-<a href=#961 id=961 data-nosnippet>961</a>                <span class="bool-val">false</span>,
-<a href=#962 id=962 data-nosnippet>962</a>                <span class="prelude-val">None</span>,
-<a href=#963 id=963 data-nosnippet>963</a>                NeverEnforce,
-<a href=#964 id=964 data-nosnippet>964</a>                <span class="string">"rule_override"</span>,
-<a href=#965 id=965 data-nosnippet>965</a>                Outcome::AllowedAudit,
-<a href=#966 id=966 data-nosnippet>966</a>            ),
-<a href=#967 id=967 data-nosnippet>967</a>            (
-<a href=#968 id=968 data-nosnippet>968</a>                <span class="bool-val">true</span>,
-<a href=#969 id=969 data-nosnippet>969</a>                <span class="prelude-val">None</span>,
-<a href=#970 id=970 data-nosnippet>970</a>                AlwaysEnforce,
-<a href=#971 id=971 data-nosnippet>971</a>                <span class="string">"mandatory_deny"</span>,
-<a href=#972 id=972 data-nosnippet>972</a>                Outcome::Blocked,
-<a href=#973 id=973 data-nosnippet>973</a>            ),
-<a href=#974 id=974 data-nosnippet>974</a>        ] {
-<a href=#975 id=975 data-nosnippet>975</a>            <span class="kw">let </span><span class="kw-2">mut </span>doc = base.clone();
-<a href=#976 id=976 data-nosnippet>976</a>            doc.rule_sets[<span class="number">0</span>].mandatory = mandatory;
-<a href=#977 id=977 data-nosnippet>977</a>            doc.rule_sets[<span class="number">0</span>].mode_override = set_mode;
-<a href=#978 id=978 data-nosnippet>978</a>            doc.rule_sets[<span class="number">0</span>].rules[<span class="number">0</span>].enforcement_override = override_;
-<a href=#979 id=979 data-nosnippet>979</a>            <span class="kw">let </span>policy = doc.validate().unwrap();
-<a href=#980 id=980 data-nosnippet>980</a>            <span class="kw">let </span>trace = Simulator::new(<span class="kw-2">&amp;</span>policy)
-<a href=#981 id=981 data-nosnippet>981</a>                .unwrap()
-<a href=#982 id=982 data-nosnippet>982</a>                .trace(<span class="kw-2">&amp;</span>snapshot, <span class="kw-2">&amp;</span>TraceOptions::at(TraceLevel::Full))
-<a href=#983 id=983 data-nosnippet>983</a>                .unwrap();
-<a href=#984 id=984 data-nosnippet>984</a>            <span class="kw">let </span>decision = trace.decision.as_ref().unwrap();
-<a href=#985 id=985 data-nosnippet>985</a>            <span class="macro">assert!</span>(decision.matched_rule().is_some(), <span class="string">"{source}"</span>);
-<a href=#986 id=986 data-nosnippet>986</a>            <span class="macro">assert_eq!</span>(decision.outcome(), outcome, <span class="string">"{source}"</span>);
-<a href=#987 id=987 data-nosnippet>987</a>            <span class="macro">assert_eq!</span>(mode_source_of(<span class="kw-2">&amp;</span>policy, <span class="kw-2">&amp;</span>snapshot, <span class="prelude-val">Some</span>(decision)), source);
-<a href=#988 id=988 data-nosnippet>988</a>        }
-<a href=#989 id=989 data-nosnippet>989</a>    }
-<a href=#990 id=990 data-nosnippet>990</a>
-<a href=#991 id=991 data-nosnippet>991</a>    <span class="attr">#[test]
-<a href=#992 id=992 data-nosnippet>992</a>    </span><span class="kw">fn </span>recorded_device_and_policy_overrides_explain_no_match_decisions() {
-<a href=#993 id=993 data-nosnippet>993</a>        <span class="kw">let </span><span class="kw-2">mut </span>doc = fidelity_policy().document().clone();
-<a href=#994 id=994 data-nosnippet>994</a>        doc.policy.mode_options.mode_disconnected = <span class="prelude-val">Some</span>(Mode::Enforce);
-<a href=#995 id=995 data-nosnippet>995</a>        doc.policy
-<a href=#996 id=996 data-nosnippet>996</a>            .mode_options
-<a href=#997 id=997 data-nosnippet>997</a>            .mode_by_type
-<a href=#998 id=998 data-nosnippet>998</a>            .insert(ObjectType::Installer, Mode::Monitor);
-<a href=#999 id=999 data-nosnippet>999</a>        doc.policy.settings.dll_control = ControlLevel::Off;
-<a href=#1000 id=1000 data-nosnippet>1000</a>        <span class="kw">let </span>policy = doc.validate().unwrap();
-<a href=#1001 id=1001 data-nosnippet>1001</a>        <span class="kw">let </span>sim = Simulator::new(<span class="kw-2">&amp;</span>policy).unwrap();
-<a href=#1002 id=1002 data-nosnippet>1002</a>
-<a href=#1003 id=1003 data-nosnippet>1003</a>        <span class="kw">for </span>(object_type, state, expected) <span class="kw">in </span>[
-<a href=#1004 id=1004 data-nosnippet>1004</a>            (<span class="string">"executable"</span>, <span class="macro">json!</span>({}), <span class="string">"policy_mode"</span>),
-<a href=#1005 id=1005 data-nosnippet>1005</a>            (<span class="string">"executable"</span>, <span class="macro">json!</span>({<span class="string">"mode"</span>: <span class="string">"enforce"</span>}), <span class="string">"device_mode"</span>),
-<a href=#1006 id=1006 data-nosnippet>1006</a>            (<span class="string">"executable"</span>, <span class="macro">json!</span>({<span class="string">"disconnected"</span>: <span class="bool-val">true</span>}), <span class="string">"disconnected"</span>),
-<a href=#1007 id=1007 data-nosnippet>1007</a>            (
-<a href=#1008 id=1008 data-nosnippet>1008</a>                <span class="string">"executable"</span>,
-<a href=#1009 id=1009 data-nosnippet>1009</a>                <span class="macro">json!</span>({<span class="string">"session"</span>: <span class="string">"audit"</span>, <span class="string">"mode"</span>: <span class="string">"enforce"</span>}),
-<a href=#1010 id=1010 data-nosnippet>1010</a>                <span class="string">"override_session"</span>,
-<a href=#1011 id=1011 data-nosnippet>1011</a>            ),
-<a href=#1012 id=1012 data-nosnippet>1012</a>            (
-<a href=#1013 id=1013 data-nosnippet>1013</a>                <span class="string">"executable"</span>,
-<a href=#1014 id=1014 data-nosnippet>1014</a>                <span class="macro">json!</span>({<span class="string">"session"</span>: <span class="string">"audit"</span>, <span class="string">"lockdown"</span>: <span class="bool-val">true</span>}),
-<a href=#1015 id=1015 data-nosnippet>1015</a>                <span class="string">"lockdown"</span>,
-<a href=#1016 id=1016 data-nosnippet>1016</a>            ),
-<a href=#1017 id=1017 data-nosnippet>1017</a>            (<span class="string">"installer"</span>, <span class="macro">json!</span>({}), <span class="string">"object_type"</span>),
-<a href=#1018 id=1018 data-nosnippet>1018</a>            (<span class="string">"library"</span>, <span class="macro">json!</span>({}), <span class="string">"control_level"</span>),
-<a href=#1019 id=1019 data-nosnippet>1019</a>        ] {
-<a href=#1020 id=1020 data-nosnippet>1020</a>            <span class="kw">let </span>snapshot = serde_json::from_value(
-<a href=#1021 id=1021 data-nosnippet>1021</a>                <span class="macro">json!</span>({<span class="string">"event_id"</span>: expected, <span class="string">"object_type"</span>: object_type, <span class="string">"device_state"</span>: state}),
-<a href=#1022 id=1022 data-nosnippet>1022</a>            )
-<a href=#1023 id=1023 data-nosnippet>1023</a>            .unwrap();
-<a href=#1024 id=1024 data-nosnippet>1024</a>            <span class="kw">let </span>trace = sim
-<a href=#1025 id=1025 data-nosnippet>1025</a>                .trace(<span class="kw-2">&amp;</span>snapshot, <span class="kw-2">&amp;</span>TraceOptions::at(TraceLevel::Full))
-<a href=#1026 id=1026 data-nosnippet>1026</a>                .unwrap();
-<a href=#1027 id=1027 data-nosnippet>1027</a>            <span class="macro">assert_eq!</span>(
-<a href=#1028 id=1028 data-nosnippet>1028</a>                mode_source_of(<span class="kw-2">&amp;</span>policy, <span class="kw-2">&amp;</span>snapshot, trace.decision.as_ref()),
-<a href=#1029 id=1029 data-nosnippet>1029</a>                expected
-<a href=#1030 id=1030 data-nosnippet>1030</a>            );
-<a href=#1031 id=1031 data-nosnippet>1031</a>        }
-<a href=#1032 id=1032 data-nosnippet>1032</a>    }
-<a href=#1033 id=1033 data-nosnippet>1033</a>}
+<a href=#835 id=835 data-nosnippet>835</a>            (Field::DeviceHostname, <span class="string">"device_hostname"</span>, <span class="macro">json!</span>(<span class="string">"hq-01"</span>)),
+<a href=#836 id=836 data-nosnippet>836</a>            (
+<a href=#837 id=837 data-nosnippet>837</a>                Field::DeviceFqdn,
+<a href=#838 id=838 data-nosnippet>838</a>                <span class="string">"device_fqdn"</span>,
+<a href=#839 id=839 data-nosnippet>839</a>                <span class="macro">json!</span>(<span class="string">"hq-01.corp.example"</span>),
+<a href=#840 id=840 data-nosnippet>840</a>            ),
+<a href=#841 id=841 data-nosnippet>841</a>            (Field::DeviceDomain, <span class="string">"device_domain"</span>, <span class="macro">json!</span>(<span class="string">"CORP"</span>)),
+<a href=#842 id=842 data-nosnippet>842</a>            (Field::DeviceNetbios, <span class="string">"device_netbios"</span>, <span class="macro">json!</span>(<span class="string">"HQ-01"</span>)),
+<a href=#843 id=843 data-nosnippet>843</a>            (Field::DeviceAdSite, <span class="string">"device_ad_site"</span>, <span class="macro">json!</span>(<span class="string">"HQ"</span>)),
+<a href=#844 id=844 data-nosnippet>844</a>            (Field::DeviceTags, <span class="string">"device_tags"</span>, <span class="macro">json!</span>([])),
+<a href=#845 id=845 data-nosnippet>845</a>            (Field::DeviceGroups, <span class="string">"device_groups"</span>, <span class="macro">json!</span>([])),
+<a href=#846 id=846 data-nosnippet>846</a>            (Field::DeviceOsVersion, <span class="string">"device_os_version"</span>, <span class="macro">json!</span>(<span class="string">"10.0"</span>)),
+<a href=#847 id=847 data-nosnippet>847</a>            (Field::DeviceOsBuild, <span class="string">"device_os_build"</span>, <span class="macro">json!</span>(<span class="number">25000</span>)),
+<a href=#848 id=848 data-nosnippet>848</a>            (Field::DeviceOsEdition, <span class="string">"device_os_edition"</span>, <span class="macro">json!</span>(<span class="string">"Pro"</span>)),
+<a href=#849 id=849 data-nosnippet>849</a>            (Field::DeviceArch, <span class="string">"device_arch"</span>, <span class="macro">json!</span>(<span class="string">"x64"</span>)),
+<a href=#850 id=850 data-nosnippet>850</a>            (Field::DeviceIsServer, <span class="string">"device_is_server"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
+<a href=#851 id=851 data-nosnippet>851</a>            (
+<a href=#852 id=852 data-nosnippet>852</a>                Field::DeviceIsDomainController,
+<a href=#853 id=853 data-nosnippet>853</a>                <span class="string">"device_is_domain_controller"</span>,
+<a href=#854 id=854 data-nosnippet>854</a>                <span class="macro">json!</span>(<span class="bool-val">false</span>),
+<a href=#855 id=855 data-nosnippet>855</a>            ),
+<a href=#856 id=856 data-nosnippet>856</a>            (Field::DeviceIsLaptop, <span class="string">"device_is_laptop"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
+<a href=#857 id=857 data-nosnippet>857</a>            (Field::DeviceIsVdi, <span class="string">"device_is_vdi"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
+<a href=#858 id=858 data-nosnippet>858</a>            (
+<a href=#859 id=859 data-nosnippet>859</a>                Field::DeviceIsTerminalServer,
+<a href=#860 id=860 data-nosnippet>860</a>                <span class="string">"device_is_terminal_server"</span>,
+<a href=#861 id=861 data-nosnippet>861</a>                <span class="macro">json!</span>(<span class="bool-val">false</span>),
+<a href=#862 id=862 data-nosnippet>862</a>            ),
+<a href=#863 id=863 data-nosnippet>863</a>            (Field::SessionType, <span class="string">"session_type"</span>, <span class="macro">json!</span>(<span class="string">"console"</span>)),
+<a href=#864 id=864 data-nosnippet>864</a>            (Field::SessionId, <span class="string">"session_id"</span>, <span class="macro">json!</span>(<span class="number">0</span>)),
+<a href=#865 id=865 data-nosnippet>865</a>            (
+<a href=#866 id=866 data-nosnippet>866</a>                Field::SessionClientHostname,
+<a href=#867 id=867 data-nosnippet>867</a>                <span class="string">"session_client_hostname"</span>,
+<a href=#868 id=868 data-nosnippet>868</a>                <span class="macro">json!</span>(<span class="string">"hq-01"</span>),
+<a href=#869 id=869 data-nosnippet>869</a>            ),
+<a href=#870 id=870 data-nosnippet>870</a>            (
+<a href=#871 id=871 data-nosnippet>871</a>                Field::SessionClientIp,
+<a href=#872 id=872 data-nosnippet>872</a>                <span class="string">"session_client_ip"</span>,
+<a href=#873 id=873 data-nosnippet>873</a>                <span class="macro">json!</span>(<span class="string">"192.0.2.1"</span>),
+<a href=#874 id=874 data-nosnippet>874</a>            ),
+<a href=#875 id=875 data-nosnippet>875</a>            (Field::SessionIsRemote, <span class="string">"session_is_remote"</span>, <span class="macro">json!</span>(<span class="bool-val">false</span>)),
+<a href=#876 id=876 data-nosnippet>876</a>        ] {
+<a href=#877 id=877 data-nosnippet>877</a>            <span class="kw">let </span>(<span class="kw-2">mut </span>reasons, <span class="kw-2">mut </span>missing) = (BTreeSet::new(), BTreeSet::new());
+<a href=#878 id=878 data-nosnippet>878</a>            check_field(field, <span class="bool-val">true</span>, <span class="kw-2">&amp;</span>sparse, <span class="kw-2">&amp;mut </span>reasons, <span class="kw-2">&amp;mut </span>missing);
+<a href=#879 id=879 data-nosnippet>879</a>            <span class="macro">assert_eq!</span>(reasons.len(), <span class="number">1</span>, <span class="string">"{key}"</span>);
+<a href=#880 id=880 data-nosnippet>880</a>            <span class="macro">assert_eq!</span>(missing, BTreeSet::from([field_name(field).to_owned()]));
+<a href=#881 id=881 data-nosnippet>881</a>            <span class="kw">let </span><span class="kw-2">mut </span>recorded = event(<span class="string">"recorded"</span>);
+<a href=#882 id=882 data-nosnippet>882</a>            recorded.context = serde_json::from_value(<span class="macro">json!</span>({(key): value})).unwrap();
+<a href=#883 id=883 data-nosnippet>883</a>            reasons.clear();
+<a href=#884 id=884 data-nosnippet>884</a>            missing.clear();
+<a href=#885 id=885 data-nosnippet>885</a>            check_field(field, <span class="bool-val">true</span>, <span class="kw-2">&amp;</span>recorded, <span class="kw-2">&amp;mut </span>reasons, <span class="kw-2">&amp;mut </span>missing);
+<a href=#886 id=886 data-nosnippet>886</a>            <span class="macro">assert!</span>(reasons.is_empty() &amp;&amp; missing.is_empty(), <span class="string">"{key}"</span>);
+<a href=#887 id=887 data-nosnippet>887</a>        }
+<a href=#888 id=888 data-nosnippet>888</a>    }
+<a href=#889 id=889 data-nosnippet>889</a>
+<a href=#890 id=890 data-nosnippet>890</a>    <span class="attr">#[test]
+<a href=#891 id=891 data-nosnippet>891</a>    </span><span class="kw">fn </span>partial_batch_reports_union_facts_and_count_only_affected_events() {
+<a href=#892 id=892 data-nosnippet>892</a>        <span class="kw">let </span>policy = fidelity_policy();
+<a href=#893 id=893 data-nosnippet>893</a>        <span class="kw">let </span>(sim, index) = (
+<a href=#894 id=894 data-nosnippet>894</a>            Simulator::new(<span class="kw-2">&amp;</span>policy).unwrap(),
+<a href=#895 id=895 data-nosnippet>895</a>            FidelityIndex::new(<span class="kw-2">&amp;</span>policy),
+<a href=#896 id=896 data-nosnippet>896</a>        );
+<a href=#897 id=897 data-nosnippet>897</a>        <span class="kw">let </span><span class="kw-2">mut </span>totals = FidelityAccumulator::default();
+<a href=#898 id=898 data-nosnippet>898</a>        totals.tally(<span class="kw-2">&amp;</span>index, <span class="kw-2">&amp;</span>event(<span class="string">"first"</span>));
+<a href=#899 id=899 data-nosnippet>899</a>
+<a href=#900 id=900 data-nosnippet>900</a>        <span class="kw">let </span><span class="kw-2">mut </span>second = event(<span class="string">"second"</span>);
+<a href=#901 id=901 data-nosnippet>901</a>        second.facts.signers = <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[]);
+<a href=#902 id=902 data-nosnippet>902</a>        second.context.user_groups = <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[]);
+<a href=#903 id=903 data-nosnippet>903</a>        <span class="kw">let </span>trace = sim
+<a href=#904 id=904 data-nosnippet>904</a>            .trace(<span class="kw-2">&amp;</span>second, <span class="kw-2">&amp;</span>TraceOptions::at(TraceLevel::Full))
+<a href=#905 id=905 data-nosnippet>905</a>            .unwrap();
+<a href=#906 id=906 data-nosnippet>906</a>        totals.merge_rules(<span class="kw-2">&amp;</span>index, <span class="kw-2">&amp;</span>index.check_with_trace(<span class="kw-2">&amp;</span>second, <span class="kw-2">&amp;</span>trace));
+<a href=#907 id=907 data-nosnippet>907</a>
+<a href=#908 id=908 data-nosnippet>908</a>        <span class="kw">let </span><span class="kw-2">mut </span>library = event(<span class="string">"library"</span>);
+<a href=#909 id=909 data-nosnippet>909</a>        library.object_type = ObjectType::Library;
+<a href=#910 id=910 data-nosnippet>910</a>        totals.tally(<span class="kw-2">&amp;</span>index, <span class="kw-2">&amp;</span>library);
+<a href=#911 id=911 data-nosnippet>911</a>
+<a href=#912 id=912 data-nosnippet>912</a>        <span class="kw">let </span>warnings = totals.finish(<span class="kw-2">&amp;</span>index);
+<a href=#913 id=913 data-nosnippet>913</a>        <span class="kw">let </span>grouped: Vec&lt;<span class="kw">_</span>&gt; = warnings
+<a href=#914 id=914 data-nosnippet>914</a>            .iter()
+<a href=#915 id=915 data-nosnippet>915</a>            .map(|w| (w.rule_name.as_str(), w.affected_events))
+<a href=#916 id=916 data-nosnippet>916</a>            .collect();
+<a href=#917 id=917 data-nosnippet>917</a>        <span class="macro">assert_eq!</span>(
+<a href=#918 id=918 data-nosnippet>918</a>            grouped,
+<a href=#919 id=919 data-nosnippet>919</a>            [
+<a href=#920 id=920 data-nosnippet>920</a>                (<span class="string">"var-path-allow"</span>, <span class="number">2</span>),
+<a href=#921 id=921 data-nosnippet>921</a>                (<span class="string">"cmdline-allow"</span>, <span class="number">2</span>),
+<a href=#922 id=922 data-nosnippet>922</a>                (<span class="string">"group-allow"</span>, <span class="number">1</span>),
+<a href=#923 id=923 data-nosnippet>923</a>                (<span class="string">"signer-allow"</span>, <span class="number">1</span>)
+<a href=#924 id=924 data-nosnippet>924</a>            ]
+<a href=#925 id=925 data-nosnippet>925</a>        );
+<a href=#926 id=926 data-nosnippet>926</a>        <span class="macro">assert_eq!</span>(warnings[<span class="number">0</span>].missing_facts, [<span class="string">"%PROGRAMFILES%"</span>, <span class="string">"path.full"</span>]);
+<a href=#927 id=927 data-nosnippet>927</a>    }
+<a href=#928 id=928 data-nosnippet>928</a>
+<a href=#929 id=929 data-nosnippet>929</a>    <span class="attr">#[test]
+<a href=#930 id=930 data-nosnippet>930</a>    </span><span class="kw">fn </span>replay_reports_the_rule_or_set_that_changed_enforcement() {
+<a href=#931 id=931 data-nosnippet>931</a>        <span class="kw">let </span><span class="kw-2">mut </span>base = single_rule_doc(crit(<span class="string">"hash.sha256"</span>, <span class="string">"equals"</span>, <span class="kw-2">&amp;</span><span class="string">"a"</span>.repeat(<span class="number">64</span>)));
+<a href=#932 id=932 data-nosnippet>932</a>        base.policy.mode = Mode::Enforce;
+<a href=#933 id=933 data-nosnippet>933</a>        base.rule_sets[<span class="number">0</span>].kind = RuleSetKind::Blocklist;
+<a href=#934 id=934 data-nosnippet>934</a>        <span class="kw">let </span><span class="kw-2">mut </span>allowed = base.rule_sets[<span class="number">0</span>].clone();
+<a href=#935 id=935 data-nosnippet>935</a>        allowed.id = <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3d1234"</span>.parse().unwrap();
+<a href=#936 id=936 data-nosnippet>936</a>        allowed.kind = RuleSetKind::Allowlist;
+<a href=#937 id=937 data-nosnippet>937</a>        allowed.name = <span class="string">"Approved hashes"</span>.into();
+<a href=#938 id=938 data-nosnippet>938</a>        allowed.rules[<span class="number">0</span>].id = <span class="string">"01936b2e-8c4a-7b3d-9f21-0a1b2c3e1234"</span>.parse().unwrap();
+<a href=#939 id=939 data-nosnippet>939</a>        base.rule_sets[<span class="number">0</span>].rules[<span class="number">0</span>].action =
+<a href=#940 id=940 data-nosnippet>940</a>            serde_json::from_value(<span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"deny"</span>})).unwrap();
+<a href=#941 id=941 data-nosnippet>941</a>        base.policy.rule_sets.push(allowed.id);
+<a href=#942 id=942 data-nosnippet>942</a>        base.rule_sets.push(allowed);
+<a href=#943 id=943 data-nosnippet>943</a>
+<a href=#944 id=944 data-nosnippet>944</a>        <span class="kw">let </span><span class="kw-2">mut </span>snapshot = event(<span class="string">"blocked-file"</span>);
+<a href=#945 id=945 data-nosnippet>945</a>        snapshot
+<a href=#946 id=946 data-nosnippet>946</a>            .facts
+<a href=#947 id=947 data-nosnippet>947</a>            .values
+<a href=#948 id=948 data-nosnippet>948</a>            .insert(Field::HashSha256, <span class="string">"a"</span>.repeat(<span class="number">64</span>));
+<a href=#949 id=949 data-nosnippet>949</a>        <span class="kw">use </span>EnforcementOverride::{AlwaysEnforce, Inherit, NeverEnforce};
+<a href=#950 id=950 data-nosnippet>950</a>        <span class="kw">for </span>(mandatory, set_mode, override_, source, outcome) <span class="kw">in </span>[
+<a href=#951 id=951 data-nosnippet>951</a>            (<span class="bool-val">false</span>, <span class="prelude-val">None</span>, Inherit, <span class="string">"policy_mode"</span>, Outcome::Blocked),
+<a href=#952 id=952 data-nosnippet>952</a>            (
+<a href=#953 id=953 data-nosnippet>953</a>                <span class="bool-val">false</span>,
+<a href=#954 id=954 data-nosnippet>954</a>                <span class="prelude-val">Some</span>(Mode::Audit),
+<a href=#955 id=955 data-nosnippet>955</a>                Inherit,
+<a href=#956 id=956 data-nosnippet>956</a>                <span class="string">"rule_set_override"</span>,
+<a href=#957 id=957 data-nosnippet>957</a>                Outcome::AllowedAudit,
+<a href=#958 id=958 data-nosnippet>958</a>            ),
+<a href=#959 id=959 data-nosnippet>959</a>            (
+<a href=#960 id=960 data-nosnippet>960</a>                <span class="bool-val">false</span>,
+<a href=#961 id=961 data-nosnippet>961</a>                <span class="prelude-val">Some</span>(Mode::Audit),
+<a href=#962 id=962 data-nosnippet>962</a>                AlwaysEnforce,
+<a href=#963 id=963 data-nosnippet>963</a>                <span class="string">"rule_override"</span>,
+<a href=#964 id=964 data-nosnippet>964</a>                Outcome::Blocked,
+<a href=#965 id=965 data-nosnippet>965</a>            ),
+<a href=#966 id=966 data-nosnippet>966</a>            (
+<a href=#967 id=967 data-nosnippet>967</a>                <span class="bool-val">false</span>,
+<a href=#968 id=968 data-nosnippet>968</a>                <span class="prelude-val">None</span>,
+<a href=#969 id=969 data-nosnippet>969</a>                NeverEnforce,
+<a href=#970 id=970 data-nosnippet>970</a>                <span class="string">"rule_override"</span>,
+<a href=#971 id=971 data-nosnippet>971</a>                Outcome::AllowedAudit,
+<a href=#972 id=972 data-nosnippet>972</a>            ),
+<a href=#973 id=973 data-nosnippet>973</a>            (
+<a href=#974 id=974 data-nosnippet>974</a>                <span class="bool-val">true</span>,
+<a href=#975 id=975 data-nosnippet>975</a>                <span class="prelude-val">None</span>,
+<a href=#976 id=976 data-nosnippet>976</a>                AlwaysEnforce,
+<a href=#977 id=977 data-nosnippet>977</a>                <span class="string">"mandatory_deny"</span>,
+<a href=#978 id=978 data-nosnippet>978</a>                Outcome::Blocked,
+<a href=#979 id=979 data-nosnippet>979</a>            ),
+<a href=#980 id=980 data-nosnippet>980</a>        ] {
+<a href=#981 id=981 data-nosnippet>981</a>            <span class="kw">let </span><span class="kw-2">mut </span>doc = base.clone();
+<a href=#982 id=982 data-nosnippet>982</a>            doc.rule_sets[<span class="number">0</span>].mandatory = mandatory;
+<a href=#983 id=983 data-nosnippet>983</a>            doc.rule_sets[<span class="number">0</span>].mode_override = set_mode;
+<a href=#984 id=984 data-nosnippet>984</a>            doc.rule_sets[<span class="number">0</span>].rules[<span class="number">0</span>].enforcement_override = override_;
+<a href=#985 id=985 data-nosnippet>985</a>            <span class="kw">let </span>policy = doc.validate().unwrap();
+<a href=#986 id=986 data-nosnippet>986</a>            <span class="kw">let </span>trace = Simulator::new(<span class="kw-2">&amp;</span>policy)
+<a href=#987 id=987 data-nosnippet>987</a>                .unwrap()
+<a href=#988 id=988 data-nosnippet>988</a>                .trace(<span class="kw-2">&amp;</span>snapshot, <span class="kw-2">&amp;</span>TraceOptions::at(TraceLevel::Full))
+<a href=#989 id=989 data-nosnippet>989</a>                .unwrap();
+<a href=#990 id=990 data-nosnippet>990</a>            <span class="kw">let </span>decision = trace.decision.as_ref().unwrap();
+<a href=#991 id=991 data-nosnippet>991</a>            <span class="macro">assert!</span>(decision.matched_rule().is_some(), <span class="string">"{source}"</span>);
+<a href=#992 id=992 data-nosnippet>992</a>            <span class="macro">assert_eq!</span>(decision.outcome(), outcome, <span class="string">"{source}"</span>);
+<a href=#993 id=993 data-nosnippet>993</a>            <span class="macro">assert_eq!</span>(mode_source_of(<span class="kw-2">&amp;</span>policy, <span class="kw-2">&amp;</span>snapshot, <span class="prelude-val">Some</span>(decision)), source);
+<a href=#994 id=994 data-nosnippet>994</a>        }
+<a href=#995 id=995 data-nosnippet>995</a>    }
+<a href=#996 id=996 data-nosnippet>996</a>
+<a href=#997 id=997 data-nosnippet>997</a>    <span class="attr">#[test]
+<a href=#998 id=998 data-nosnippet>998</a>    </span><span class="kw">fn </span>recorded_device_and_policy_overrides_explain_no_match_decisions() {
+<a href=#999 id=999 data-nosnippet>999</a>        <span class="kw">let </span><span class="kw-2">mut </span>doc = fidelity_policy().document().clone();
+<a href=#1000 id=1000 data-nosnippet>1000</a>        doc.policy.mode_options.mode_disconnected = <span class="prelude-val">Some</span>(Mode::Enforce);
+<a href=#1001 id=1001 data-nosnippet>1001</a>        doc.policy
+<a href=#1002 id=1002 data-nosnippet>1002</a>            .mode_options
+<a href=#1003 id=1003 data-nosnippet>1003</a>            .mode_by_type
+<a href=#1004 id=1004 data-nosnippet>1004</a>            .insert(ObjectType::Installer, Mode::Monitor);
+<a href=#1005 id=1005 data-nosnippet>1005</a>        doc.policy.settings.dll_control = ControlLevel::Off;
+<a href=#1006 id=1006 data-nosnippet>1006</a>        <span class="kw">let </span>policy = doc.validate().unwrap();
+<a href=#1007 id=1007 data-nosnippet>1007</a>        <span class="kw">let </span>sim = Simulator::new(<span class="kw-2">&amp;</span>policy).unwrap();
+<a href=#1008 id=1008 data-nosnippet>1008</a>
+<a href=#1009 id=1009 data-nosnippet>1009</a>        <span class="kw">for </span>(object_type, state, expected) <span class="kw">in </span>[
+<a href=#1010 id=1010 data-nosnippet>1010</a>            (<span class="string">"executable"</span>, <span class="macro">json!</span>({}), <span class="string">"policy_mode"</span>),
+<a href=#1011 id=1011 data-nosnippet>1011</a>            (<span class="string">"executable"</span>, <span class="macro">json!</span>({<span class="string">"mode"</span>: <span class="string">"enforce"</span>}), <span class="string">"device_mode"</span>),
+<a href=#1012 id=1012 data-nosnippet>1012</a>            (<span class="string">"executable"</span>, <span class="macro">json!</span>({<span class="string">"disconnected"</span>: <span class="bool-val">true</span>}), <span class="string">"disconnected"</span>),
+<a href=#1013 id=1013 data-nosnippet>1013</a>            (
+<a href=#1014 id=1014 data-nosnippet>1014</a>                <span class="string">"executable"</span>,
+<a href=#1015 id=1015 data-nosnippet>1015</a>                <span class="macro">json!</span>({<span class="string">"session"</span>: <span class="string">"audit"</span>, <span class="string">"mode"</span>: <span class="string">"enforce"</span>}),
+<a href=#1016 id=1016 data-nosnippet>1016</a>                <span class="string">"override_session"</span>,
+<a href=#1017 id=1017 data-nosnippet>1017</a>            ),
+<a href=#1018 id=1018 data-nosnippet>1018</a>            (
+<a href=#1019 id=1019 data-nosnippet>1019</a>                <span class="string">"executable"</span>,
+<a href=#1020 id=1020 data-nosnippet>1020</a>                <span class="macro">json!</span>({<span class="string">"session"</span>: <span class="string">"audit"</span>, <span class="string">"lockdown"</span>: <span class="bool-val">true</span>}),
+<a href=#1021 id=1021 data-nosnippet>1021</a>                <span class="string">"lockdown"</span>,
+<a href=#1022 id=1022 data-nosnippet>1022</a>            ),
+<a href=#1023 id=1023 data-nosnippet>1023</a>            (<span class="string">"installer"</span>, <span class="macro">json!</span>({}), <span class="string">"object_type"</span>),
+<a href=#1024 id=1024 data-nosnippet>1024</a>            (<span class="string">"library"</span>, <span class="macro">json!</span>({}), <span class="string">"control_level"</span>),
+<a href=#1025 id=1025 data-nosnippet>1025</a>        ] {
+<a href=#1026 id=1026 data-nosnippet>1026</a>            <span class="kw">let </span>snapshot = serde_json::from_value(
+<a href=#1027 id=1027 data-nosnippet>1027</a>                <span class="macro">json!</span>({<span class="string">"event_id"</span>: expected, <span class="string">"object_type"</span>: object_type, <span class="string">"device_state"</span>: state}),
+<a href=#1028 id=1028 data-nosnippet>1028</a>            )
+<a href=#1029 id=1029 data-nosnippet>1029</a>            .unwrap();
+<a href=#1030 id=1030 data-nosnippet>1030</a>            <span class="kw">let </span>trace = sim
+<a href=#1031 id=1031 data-nosnippet>1031</a>                .trace(<span class="kw-2">&amp;</span>snapshot, <span class="kw-2">&amp;</span>TraceOptions::at(TraceLevel::Full))
+<a href=#1032 id=1032 data-nosnippet>1032</a>                .unwrap();
+<a href=#1033 id=1033 data-nosnippet>1033</a>            <span class="macro">assert_eq!</span>(
+<a href=#1034 id=1034 data-nosnippet>1034</a>                mode_source_of(<span class="kw-2">&amp;</span>policy, <span class="kw-2">&amp;</span>snapshot, trace.decision.as_ref()),
+<a href=#1035 id=1035 data-nosnippet>1035</a>                expected
+<a href=#1036 id=1036 data-nosnippet>1036</a>            );
+<a href=#1037 id=1037 data-nosnippet>1037</a>        }
+<a href=#1038 id=1038 data-nosnippet>1038</a>    }
+<a href=#1039 id=1039 data-nosnippet>1039</a>}
 </code></pre></div></section></main></body></html>

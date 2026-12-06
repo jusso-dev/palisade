@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["CmdMode","JavaMode","OsLoggingMode","PsScriptBlockLoggingMode","PythonMode"],"struct":["AmsiSettings","CmdSettings","JavaSettings","MsiSettings","OsLoggingSettings","PythonSettings","ScriptSettings","ScriptTypePolicy","WshSettings"]};

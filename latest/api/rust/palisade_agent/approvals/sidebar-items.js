@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["queue","self_approval","session"]};

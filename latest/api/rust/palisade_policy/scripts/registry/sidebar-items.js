@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_REGISTRY_VERSION"],"enum":["DefinitionKind","IsmCategory","ScriptPlatform"],"fn":["builtin_script_types"],"struct":["ReadAsExecuteOverride","RegistryIssue","ScriptRegistry","ScriptType","ScriptTypeId"]};

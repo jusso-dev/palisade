@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_CHILD_PROCESS_VERSION"],"enum":["ChildProcessAction","DescendantFlexibility","LineageScope"],"fn":["builtin_child_process_rule_set","builtin_child_process_rule_set_id","builtin_child_process_templates"],"struct":["ChildProcessRule","ProcessLineageCondition","ProtectedDescendantConfig"]};

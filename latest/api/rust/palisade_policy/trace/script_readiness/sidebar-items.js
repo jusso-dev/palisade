@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_SCRIPT_READINESS_DAYS","DEFAULT_TOP_PROCESSORS","DEFAULT_TOP_SUGGESTIONS","MAX_SCRIPT_READINESS_DAYS"],"fn":["script_readiness","simulate_script_delta"],"struct":["ProcessorTally","ScriptDeltaReport","ScriptReadinessOptions","ScriptReadinessReport","ScriptTypeDelta","ScriptTypeReadiness","SuggestedScriptRule"]};
