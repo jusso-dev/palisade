@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_BUILD_HOST_TIMEOUT_SECS"],"enum":["BuildHostError","ConverterMode"],"struct":["BuildHostManifestEntry","BuildHostRequest","BuildHostResponse","DifferentialConverter","MockBuildHostConverter","PowerShellCommandSpec","PowerShellConfigCiAdapter"],"trait":["BuildHostConverter"]};

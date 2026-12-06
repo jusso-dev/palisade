@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DriftStatus"],"fn":["reconcile_plan"],"struct":["ActivePolicySnapshot","ObservedPolicy","PolicyDriftEntry","ReconciliationReport"]};

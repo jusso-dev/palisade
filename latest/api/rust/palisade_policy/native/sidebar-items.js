@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["attribute","ci","os_ids","rulecoll"]};
+window.SIDEBAR_ITEMS = {"mod":["attribute","ci","lint","os_ids","rulecoll","simulate"]};

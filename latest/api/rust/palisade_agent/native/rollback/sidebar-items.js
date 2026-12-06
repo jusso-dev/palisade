@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_DEADMAN_SOAK_SECS","MAX_LKG_GENERATIONS"],"enum":["RollbackDecision","RollbackError","RollbackTrigger","SafeModePolicy"],"struct":["DeadManRollbackTimer","LkgGeneration","LkgStore","LkgUnitRecord","PostDeployHealth","VerifiedLkgUnit"]};

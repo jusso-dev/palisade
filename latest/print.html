@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-8b290714.js";
+            window.path_to_searchindex_js = "searchindex-70e7fac1.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-f901083c.js"></script>
+        <script src="toc-09cfba5c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -8735,9 +8735,15 @@ Options:
 Usage: pal native &lt;COMMAND&gt;
 
 Commands:
-  ci        OS code integrity policy translation, XML, merge, and binary `.cip` tools
-  rulecoll  Legacy rule-collection XML emission and validation tools
-  help      Print this message or the help of the given subcommand(s)
+  ci         OS code integrity policy translation, XML, merge, and binary `.cip` tools
+  rulecoll   Legacy rule-collection XML emission and validation tools
+  plan       Decompose a Palisade policy into a multi-policy base + supplemental deployment plan (#83)
+  lint       Run the pre-deployment native policy linter (`NAT001`–`NAT2xx`, #91)
+  simulate   Simulate OS code integrity policy evaluation against a JSON file inventory (#91)
+  sign       Sign a code integrity policy into a PKCS#7 SignedData `.cip` or verify a signed envelope (#85)
+  blocklist  Ingest, inspect, diff, or merge upstream recommended blocklist XML files (#87)
+  export     Export a multi-policy plan to MDM SyncML, Group Policy, or offline directory bundles (#89)
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -19722,6 +19728,217 @@ closing the incident.</li>
 </ol>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/security/secret-rotation.md"><code>docs/security/secret-rotation.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="os-native-code-integrity-boot-stop-recovery-runbook"><a class="header" href="#os-native-code-integrity-boot-stop-recovery-runbook">OS-Native Code Integrity Boot-Stop Recovery Runbook</a></h1>
+<blockquote>
+<p><strong>Audience:</strong> Incident responders, endpoint engineers, and Windows administrators recovering a workstation or server whose OS-native code integrity policy prevents normal boot or blocks critical management tooling.</p>
+<p><strong>Related issues:</strong> #85 (signed code integrity policies), #89 (deployment backends), #91 (pre-deployment linter, LKG rollback, and boot-stop recovery), ADR 0018.</p>
+</blockquote>
+<h2 id="1-prerequisites--pre-deployment-safety-checks"><a class="header" href="#1-prerequisites--pre-deployment-safety-checks">1. Prerequisites &amp; Pre-Deployment Safety Checks</a></h2>
+<p>Before rolling out enforcing OS-native code integrity policies (especially <strong>signed</strong> policies), verify all prerequisites:</p>
+<ol>
+<li><strong>Disk Encryption Recovery Key:</strong> Confirm every targeted device's full-disk encryption recovery key is escrowed in Active Directory, your MDM console, or an offline vault. Disabling Secure Boot during signed-policy recovery <strong>triggers disk encryption recovery</strong>.</li>
+<li><strong>First-Ring Boot Options:</strong> Ring 0 / pilot enforcing bases should enable:
+<ul>
+<li><strong>Option 9 (<code>EnabledAdvancedBootOptionsMenu</code>)</strong> — exposes the F8 pre-boot recovery menu.</li>
+<li><strong>Option 10 (<code>EnabledBootAuditOnFailure</code>)</strong> — automatically falls back to audit mode if a boot-critical driver would be blocked.</li>
+</ul>
+</li>
+<li><strong>Pre-Deployment Linter (<code>pal native lint</code>):</strong> Never deploy a plan with unresolved <code>NAT001</code>–<code>NAT018</code> hard errors.</li>
+<li><strong>Local Break-Glass Credentials:</strong> Confirm local administrator or WinRE recovery credentials are available for affected hosts.</li>
+</ol>
+<hr>
+<h2 id="2-live-removal-system-still-boots"><a class="header" href="#2-live-removal-system-still-boots">2. Live Removal (System Still Boots)</a></h2>
+<h3 id="21-unsigned-multi-policy-unit-windows-11-22h2--server-2025"><a class="header" href="#21-unsigned-multi-policy-unit-windows-11-22h2--server-2025">2.1 Unsigned Multi-Policy Unit (Windows 11 22H2+ / Server 2025)</a></h3>
+<ol>
+<li>Identify Palisade policy GUIDs using the OS policy management executable (never remove OS inbox/system policies where <code>IsSystemPolicy = true</code>):
+<pre><code class="language-powershell">&amp; "$env:SystemRoot\System32\&lt;os-policy-tool&gt;" --list-policies --json
+</code></pre>
+</li>
+<li>Remove the specific unsigned policy GUID:
+<pre><code class="language-powershell">&amp; "$env:SystemRoot\System32\&lt;os-policy-tool&gt;" --remove-policy "{&lt;POLICY-GUID&gt;}" --json
+</code></pre>
+</li>
+<li>On older builds without rebootless removal, replace the policy with an unsigned allow-all policy carrying the same <code>PolicyID</code>, delete the <code>.cip</code> file from <code>C:\Windows\System32\CodeIntegrity\CiPolicies\Active\</code>, and reboot.</li>
+</ol>
+<h3 id="22-signed-base-policy-strict-automated-retirement-sequence--no-secure-boot-disable"><a class="header" href="#22-signed-base-policy-strict-automated-retirement-sequence--no-secure-boot-disable">2.2 Signed Base Policy (Strict Automated Retirement Sequence — No Secure Boot Disable)</a></h3>
+<p><strong>NEVER directly delete a signed base <code>.cip</code> file while Secure Boot is enabled.</strong> Deleting a signed base directly causes a boot stop error (<code>0xc0000428</code> / <code>CRITICAL_PROCESS_DIED</code>).</p>
+<p>Instead, run the signed retirement sequence:</p>
+<ol>
+<li>Generate a retirement transition policy with the <strong>same <code>PolicyID</code></strong>, a strictly <strong>higher <code>VersionEx</code></strong>, the existing <code>UpdatePolicySigners</code> preserved, and <strong>Option 6 (<code>EnabledUnsignedPolicy</code>) added</strong>.</li>
+<li>Sign the transition policy with an existing authorized <code>UpdatePolicySigner</code> key (dual-control approval required).</li>
+<li>Stage the signed transition policy to <strong>both</strong>:
+<ul>
+<li><code>C:\Windows\System32\CodeIntegrity\CiPolicies\Active\{&lt;POLICY-GUID&gt;}.cip</code></li>
+<li><code>&lt;ESP&gt;\EFI\&lt;os-vendor-dir&gt;\Boot\CiPolicies\Active\{&lt;POLICY-GUID&gt;}.cip</code></li>
+</ul>
+</li>
+<li>Reboot the endpoint and confirm via Event ID <code>3099</code> (or the OS policy tool's <code>--list-policies</code> output) that the new version is active with Option 6 (<code>UnsignedSIP</code>) enabled.</li>
+<li>Delete <code>{&lt;POLICY-GUID&gt;}.cip</code> from <strong>both</strong> the OS active directory and the EFI System Partition (ESP).</li>
+<li>Reboot once more and confirm the policy is no longer listed.</li>
+</ol>
+<blockquote>
+<p><strong>Note:</strong> Signed <strong>supplemental</strong> policies can be removed directly without the transition sequence.</p>
+</blockquote>
+<hr>
+<h2 id="3-boot-stop-recovery--unsigned-policy-winre"><a class="header" href="#3-boot-stop-recovery--unsigned-policy-winre">3. Boot-Stop Recovery — Unsigned Policy (WinRE)</a></h2>
+<p>Use this procedure when an unsigned code integrity policy stops Windows from booting:</p>
+<ol>
+<li><strong>Enter Advanced Boot Options:</strong>
+<ul>
+<li>If Option 9 was enabled, press <code>F8</code> during boot and choose <strong>Disable driver signature enforcement</strong> for one boot.</li>
+<li>Otherwise, interrupt boot three times (or boot from Windows installation media) to enter the <strong>Windows Recovery Environment (WinRE)</strong> → <strong>Troubleshoot</strong> → <strong>Advanced options</strong> → <strong>Command Prompt</strong>.</li>
+</ul>
+</li>
+<li><strong>Locate the OS Volume:</strong>
+<pre><code class="language-cmd">diskpart
+list volume
+exit
+</code></pre>
+Identify the drive letter assigned to the Windows volume (often <code>D:</code> or <code>C:</code> in WinRE; substitute <code>&lt;OSVOL&gt;</code> below).</li>
+<li><strong>Remove Palisade Unsigned Policies (Preserve Inbox Policies):</strong>
+<ul>
+<li>Inspect <code>&lt;OSVOL&gt;\Windows\System32\CodeIntegrity\CiPolicies\Active\</code> and move or delete only the offending Palisade <code>{&lt;POLICY-GUID&gt;}.cip</code> file(s).</li>
+<li>If using the legacy single-policy format, delete <code>&lt;OSVOL&gt;\Windows\System32\CodeIntegrity\SiPolicy.p7b</code>.</li>
+<li><strong>Do NOT delete OS inbox policy files</strong> (such as the inbox vulnerable driver blocklist <code>{D2BDA982-CCF6-4344-AC5B-0B44427B6816}</code>).</li>
+</ul>
+</li>
+<li><strong>Reboot</strong> normally into Windows. Verify the Palisade agent records the recovery event and rolls forward to a verified Last-Known-Good (LKG) policy.</li>
+</ol>
+<hr>
+<h2 id="4-boot-stop-recovery--signed-policy-winre--firmware"><a class="header" href="#4-boot-stop-recovery--signed-policy-winre--firmware">4. Boot-Stop Recovery — Signed Policy (WinRE + Firmware)</a></h2>
+<p>Use this procedure when a <strong>signed</strong> policy stops boot and the live retirement sequence cannot run:</p>
+<ol>
+<li><strong>Retrieve Disk Encryption Recovery Key:</strong> Have the device's 48-digit recovery key ready before modifying firmware settings.</li>
+<li><strong>Suspend Disk Encryption (if bootable into Safe Mode / WinRE unlock):</strong>
+<ul>
+<li>If unlocking in WinRE Command Prompt:
+<pre><code class="language-cmd">manage-bde -unlock C: -RecoveryPassword &lt;48-DIGIT-RECOVERY-KEY&gt;
+manage-bde -protectors -disable C:
+</code></pre>
+</li>
+</ul>
+</li>
+<li><strong>Disable Secure Boot in UEFI Firmware:</strong>
+<ul>
+<li>Reboot into UEFI setup and temporarily disable <strong>Secure Boot</strong>. Save and exit.</li>
+</ul>
+</li>
+<li><strong>Boot into WinRE Command Prompt</strong> (or choose <strong>Disable driver signature enforcement</strong> from Advanced Boot Options).</li>
+<li><strong>Mount the EFI System Partition (ESP):</strong>
+<pre><code class="language-cmd">mountvol S: /S
+</code></pre>
+</li>
+<li><strong>Delete the Signed Policy from BOTH Locations:</strong>
+<ul>
+<li>Remove <code>{&lt;POLICY-GUID&gt;}.cip</code> from <code>&lt;OSVOL&gt;\Windows\System32\CodeIntegrity\CiPolicies\Active\</code>.</li>
+<li>Remove <code>{&lt;POLICY-GUID&gt;}.cip</code> from <code>S:\EFI\&lt;os-vendor-dir&gt;\Boot\CiPolicies\Active\</code> (and <code>S:\EFI\&lt;os-vendor-dir&gt;\Boot\SiPolicy.p7b</code> if legacy single format).</li>
+<li>Unmount the ESP:
+<pre><code class="language-cmd">mountvol S: /D
+</code></pre>
+</li>
+</ul>
+</li>
+<li><strong>Reboot into Windows</strong> and confirm normal OS startup.</li>
+<li><strong>Re-enable Secure Boot &amp; Disk Encryption Protectors:</strong>
+<ul>
+<li>Reboot into UEFI setup and <strong>re-enable Secure Boot</strong>.</li>
+<li>Once back in Windows, re-enable disk encryption protectors:
+<pre><code class="language-cmd">manage-bde -protectors -enable C:
+</code></pre>
+</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="5-winre-compatible-recovery-powershell-script-template"><a class="header" href="#5-winre-compatible-recovery-powershell-script-template">5. WinRE-Compatible Recovery PowerShell Script Template</a></h2>
+<p>Save this script on an encrypted recovery USB or offline export bundle (<code>recover-native-ci.ps1</code>):</p>
+<pre><code class="language-powershell">#Requires -RunAsAdministrator
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$OsVolume = "C:",
+
+    [Parameter(Mandatory = $true)]
+    [string[]]$PolicyGuids,
+
+    [switch]$IncludeEsp,
+
+    [Parameter(Mandatory = $false)]
+    [string]$EfiVendorDir = "&lt;os-vendor-dir&gt;"
+)
+
+$ErrorActionPreference = "Stop"
+
+# Hard guard: never allow removal of known OS inbox / reserved GUIDs
+$InboxGuids = @(
+    "{D2BDA982-CCF6-4344-AC5B-0B44427B6816}",
+    "{A244370E-44C9-4C06-B551-F6016E563076}",
+    "{2A5A0136-F09F-498E-99CC-51099011157C}"
+)
+
+$ActiveDir = Join-Path $OsVolume "Windows\System32\CodeIntegrity\CiPolicies\Active"
+$LegacyFile = Join-Path $OsVolume "Windows\System32\CodeIntegrity\SiPolicy.p7b"
+
+foreach ($rawGuid in $PolicyGuids) {
+    $norm = $rawGuid.ToUpperInvariant()
+    if (-not $norm.StartsWith("{")) { $norm = "{$norm}" }
+    if ($InboxGuids -contains $norm) {
+        throw "Refusing to remove protected OS inbox policy $norm"
+    }
+    $target = Join-Path $ActiveDir "$norm.cip"
+    if (Test-Path -LiteralPath $target) {
+        Remove-Item -LiteralPath $target -Force
+        Write-Host "Removed OS active policy: $target"
+    }
+}
+
+if (Test-Path -LiteralPath $LegacyFile) {
+    Remove-Item -LiteralPath $LegacyFile -Force
+    Write-Host "Removed legacy single policy: $LegacyFile"
+}
+
+if ($IncludeEsp) {
+    $espDrive = "S:"
+    &amp; mountvol.exe $espDrive /S
+    try {
+        $espActive = Join-Path $espDrive "EFI\$EfiVendorDir\Boot\CiPolicies\Active"
+        foreach ($rawGuid in $PolicyGuids) {
+            $norm = $rawGuid.ToUpperInvariant()
+            if (-not $norm.StartsWith("{")) { $norm = "{$norm}" }
+            $espTarget = Join-Path $espActive "$norm.cip"
+            if (Test-Path -LiteralPath $espTarget) {
+                Remove-Item -LiteralPath $espTarget -Force
+                Write-Host "Removed ESP signed policy: $espTarget"
+            }
+        }
+    } finally {
+        &amp; mountvol.exe $espDrive /D
+    }
+}
+
+Write-Host "Recovery complete. Reboot and re-enable Secure Boot if it was disabled."
+</code></pre>
+<hr>
+<h2 id="6-post-recovery-diagnostics-collection"><a class="header" href="#6-post-recovery-diagnostics-collection">6. Post-Recovery Diagnostics Collection</a></h2>
+<p>After recovering the endpoint, capture diagnostics before re-enabling enforcement:</p>
+<ol>
+<li>Export the Code Integrity Operational event log (<code>CodeIntegrity/Operational</code>) covering Event IDs <code>3076</code>, <code>3077</code>, <code>3089</code>, <code>3095</code>–<code>3105</code>, and <code>3110</code>–<code>3114</code>.</li>
+<li>Export the Code Integrity registry configuration:
+<pre><code class="language-cmd">reg export "HKLM\SYSTEM\CurrentControlSet\Control\CI" ci-registry.reg /y
+</code></pre>
+</li>
+<li>Run <code>pal native ci inspect &lt;file.cip&gt; --json</code> on the offending policy and attach the pre-deployment <code>pal native lint</code> output to the incident ticket.</li>
+<li>Check the agent's 3-generation LKG directory (<code>&lt;agent-data&gt;\native-lkg\lkg-index.json</code>) to confirm whether the dead-man rollback timer or Option 10 audit fallback fired.</li>
+</ol>
+<hr>
+<h2 id="7-safe-mode-behaviour--adr-0018-invariant"><a class="header" href="#7-safe-mode-behaviour--adr-0018-invariant">7. Safe-Mode Behaviour &amp; ADR 0018 Invariant</a></h2>
+<ul>
+<li>OS-native code integrity policies <strong>remain enforced in Windows Safe Mode</strong>.</li>
+<li>Under <strong>ADR 0018</strong>, if the Palisade agent enters emergency mode due to local bundle cache corruption, it <strong>never modifies, downgrades, or removes installed OS-native policies</strong> — kernel enforcement stays intact until a fresh verified policy bundle is delivered.</li>
+<li>Clearing legacy rule-collection policies follows the separate clearing runbook emitted by <code>palisade_policy::native::rulecoll::clearing_runbook()</code>.</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/runbooks/native-ci-recovery.md"><code>docs/runbooks/native-ci-recovery.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="antivirus-and-edr-coexistence"><a class="header" href="#antivirus-and-edr-coexistence">Antivirus and EDR coexistence</a></h1>
 <p>Palisade is designed to run alongside existing antivirus (AV) and endpoint detection and response

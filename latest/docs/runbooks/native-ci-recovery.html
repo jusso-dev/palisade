@@ -1,0 +1,456 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Native code integrity recovery runbook - Palisade</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="Palisade: an educational Windows application allowlisting project">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../../css/general-2459343d.css">
+        <link rel="stylesheet" href="../../css/chrome-ae938929.css">
+        <link rel="stylesheet" href="../../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../../theme/palisade-1bbd7bbc.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../../searchindex-70e7fac1.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../../toc-09cfba5c.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div class="palisade-disclaimer" role="note" aria-label="Disclaimer">
+                    <strong>Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.</strong>
+                </div>
+                <nav class="palisade-versions" aria-label="Documentation version">
+                    <label for="palisade-version-select">Version</label>
+                    <select id="palisade-version-select" hidden></select>
+                </nav>
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Palisade</h1>
+
+                    <div class="right-buttons">
+                        <a href="../../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/jusso-dev/palisade" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="os-native-code-integrity-boot-stop-recovery-runbook"><a class="header" href="#os-native-code-integrity-boot-stop-recovery-runbook">OS-Native Code Integrity Boot-Stop Recovery Runbook</a></h1>
+<blockquote>
+<p><strong>Audience:</strong> Incident responders, endpoint engineers, and Windows administrators recovering a workstation or server whose OS-native code integrity policy prevents normal boot or blocks critical management tooling.</p>
+<p><strong>Related issues:</strong> #85 (signed code integrity policies), #89 (deployment backends), #91 (pre-deployment linter, LKG rollback, and boot-stop recovery), ADR 0018.</p>
+</blockquote>
+<h2 id="1-prerequisites--pre-deployment-safety-checks"><a class="header" href="#1-prerequisites--pre-deployment-safety-checks">1. Prerequisites &amp; Pre-Deployment Safety Checks</a></h2>
+<p>Before rolling out enforcing OS-native code integrity policies (especially <strong>signed</strong> policies), verify all prerequisites:</p>
+<ol>
+<li><strong>Disk Encryption Recovery Key:</strong> Confirm every targeted device's full-disk encryption recovery key is escrowed in Active Directory, your MDM console, or an offline vault. Disabling Secure Boot during signed-policy recovery <strong>triggers disk encryption recovery</strong>.</li>
+<li><strong>First-Ring Boot Options:</strong> Ring 0 / pilot enforcing bases should enable:
+<ul>
+<li><strong>Option 9 (<code>EnabledAdvancedBootOptionsMenu</code>)</strong> — exposes the F8 pre-boot recovery menu.</li>
+<li><strong>Option 10 (<code>EnabledBootAuditOnFailure</code>)</strong> — automatically falls back to audit mode if a boot-critical driver would be blocked.</li>
+</ul>
+</li>
+<li><strong>Pre-Deployment Linter (<code>pal native lint</code>):</strong> Never deploy a plan with unresolved <code>NAT001</code>–<code>NAT018</code> hard errors.</li>
+<li><strong>Local Break-Glass Credentials:</strong> Confirm local administrator or WinRE recovery credentials are available for affected hosts.</li>
+</ol>
+<hr>
+<h2 id="2-live-removal-system-still-boots"><a class="header" href="#2-live-removal-system-still-boots">2. Live Removal (System Still Boots)</a></h2>
+<h3 id="21-unsigned-multi-policy-unit-windows-11-22h2--server-2025"><a class="header" href="#21-unsigned-multi-policy-unit-windows-11-22h2--server-2025">2.1 Unsigned Multi-Policy Unit (Windows 11 22H2+ / Server 2025)</a></h3>
+<ol>
+<li>Identify Palisade policy GUIDs using the OS policy management executable (never remove OS inbox/system policies where <code>IsSystemPolicy = true</code>):
+<pre><code class="language-powershell">&amp; "$env:SystemRoot\System32\&lt;os-policy-tool&gt;" --list-policies --json
+</code></pre>
+</li>
+<li>Remove the specific unsigned policy GUID:
+<pre><code class="language-powershell">&amp; "$env:SystemRoot\System32\&lt;os-policy-tool&gt;" --remove-policy "{&lt;POLICY-GUID&gt;}" --json
+</code></pre>
+</li>
+<li>On older builds without rebootless removal, replace the policy with an unsigned allow-all policy carrying the same <code>PolicyID</code>, delete the <code>.cip</code> file from <code>C:\Windows\System32\CodeIntegrity\CiPolicies\Active\</code>, and reboot.</li>
+</ol>
+<h3 id="22-signed-base-policy-strict-automated-retirement-sequence--no-secure-boot-disable"><a class="header" href="#22-signed-base-policy-strict-automated-retirement-sequence--no-secure-boot-disable">2.2 Signed Base Policy (Strict Automated Retirement Sequence — No Secure Boot Disable)</a></h3>
+<p><strong>NEVER directly delete a signed base <code>.cip</code> file while Secure Boot is enabled.</strong> Deleting a signed base directly causes a boot stop error (<code>0xc0000428</code> / <code>CRITICAL_PROCESS_DIED</code>).</p>
+<p>Instead, run the signed retirement sequence:</p>
+<ol>
+<li>Generate a retirement transition policy with the <strong>same <code>PolicyID</code></strong>, a strictly <strong>higher <code>VersionEx</code></strong>, the existing <code>UpdatePolicySigners</code> preserved, and <strong>Option 6 (<code>EnabledUnsignedPolicy</code>) added</strong>.</li>
+<li>Sign the transition policy with an existing authorized <code>UpdatePolicySigner</code> key (dual-control approval required).</li>
+<li>Stage the signed transition policy to <strong>both</strong>:
+<ul>
+<li><code>C:\Windows\System32\CodeIntegrity\CiPolicies\Active\{&lt;POLICY-GUID&gt;}.cip</code></li>
+<li><code>&lt;ESP&gt;\EFI\&lt;os-vendor-dir&gt;\Boot\CiPolicies\Active\{&lt;POLICY-GUID&gt;}.cip</code></li>
+</ul>
+</li>
+<li>Reboot the endpoint and confirm via Event ID <code>3099</code> (or the OS policy tool's <code>--list-policies</code> output) that the new version is active with Option 6 (<code>UnsignedSIP</code>) enabled.</li>
+<li>Delete <code>{&lt;POLICY-GUID&gt;}.cip</code> from <strong>both</strong> the OS active directory and the EFI System Partition (ESP).</li>
+<li>Reboot once more and confirm the policy is no longer listed.</li>
+</ol>
+<blockquote>
+<p><strong>Note:</strong> Signed <strong>supplemental</strong> policies can be removed directly without the transition sequence.</p>
+</blockquote>
+<hr>
+<h2 id="3-boot-stop-recovery--unsigned-policy-winre"><a class="header" href="#3-boot-stop-recovery--unsigned-policy-winre">3. Boot-Stop Recovery — Unsigned Policy (WinRE)</a></h2>
+<p>Use this procedure when an unsigned code integrity policy stops Windows from booting:</p>
+<ol>
+<li><strong>Enter Advanced Boot Options:</strong>
+<ul>
+<li>If Option 9 was enabled, press <code>F8</code> during boot and choose <strong>Disable driver signature enforcement</strong> for one boot.</li>
+<li>Otherwise, interrupt boot three times (or boot from Windows installation media) to enter the <strong>Windows Recovery Environment (WinRE)</strong> → <strong>Troubleshoot</strong> → <strong>Advanced options</strong> → <strong>Command Prompt</strong>.</li>
+</ul>
+</li>
+<li><strong>Locate the OS Volume:</strong>
+<pre><code class="language-cmd">diskpart
+list volume
+exit
+</code></pre>
+Identify the drive letter assigned to the Windows volume (often <code>D:</code> or <code>C:</code> in WinRE; substitute <code>&lt;OSVOL&gt;</code> below).</li>
+<li><strong>Remove Palisade Unsigned Policies (Preserve Inbox Policies):</strong>
+<ul>
+<li>Inspect <code>&lt;OSVOL&gt;\Windows\System32\CodeIntegrity\CiPolicies\Active\</code> and move or delete only the offending Palisade <code>{&lt;POLICY-GUID&gt;}.cip</code> file(s).</li>
+<li>If using the legacy single-policy format, delete <code>&lt;OSVOL&gt;\Windows\System32\CodeIntegrity\SiPolicy.p7b</code>.</li>
+<li><strong>Do NOT delete OS inbox policy files</strong> (such as the inbox vulnerable driver blocklist <code>{D2BDA982-CCF6-4344-AC5B-0B44427B6816}</code>).</li>
+</ul>
+</li>
+<li><strong>Reboot</strong> normally into Windows. Verify the Palisade agent records the recovery event and rolls forward to a verified Last-Known-Good (LKG) policy.</li>
+</ol>
+<hr>
+<h2 id="4-boot-stop-recovery--signed-policy-winre--firmware"><a class="header" href="#4-boot-stop-recovery--signed-policy-winre--firmware">4. Boot-Stop Recovery — Signed Policy (WinRE + Firmware)</a></h2>
+<p>Use this procedure when a <strong>signed</strong> policy stops boot and the live retirement sequence cannot run:</p>
+<ol>
+<li><strong>Retrieve Disk Encryption Recovery Key:</strong> Have the device's 48-digit recovery key ready before modifying firmware settings.</li>
+<li><strong>Suspend Disk Encryption (if bootable into Safe Mode / WinRE unlock):</strong>
+<ul>
+<li>If unlocking in WinRE Command Prompt:
+<pre><code class="language-cmd">manage-bde -unlock C: -RecoveryPassword &lt;48-DIGIT-RECOVERY-KEY&gt;
+manage-bde -protectors -disable C:
+</code></pre>
+</li>
+</ul>
+</li>
+<li><strong>Disable Secure Boot in UEFI Firmware:</strong>
+<ul>
+<li>Reboot into UEFI setup and temporarily disable <strong>Secure Boot</strong>. Save and exit.</li>
+</ul>
+</li>
+<li><strong>Boot into WinRE Command Prompt</strong> (or choose <strong>Disable driver signature enforcement</strong> from Advanced Boot Options).</li>
+<li><strong>Mount the EFI System Partition (ESP):</strong>
+<pre><code class="language-cmd">mountvol S: /S
+</code></pre>
+</li>
+<li><strong>Delete the Signed Policy from BOTH Locations:</strong>
+<ul>
+<li>Remove <code>{&lt;POLICY-GUID&gt;}.cip</code> from <code>&lt;OSVOL&gt;\Windows\System32\CodeIntegrity\CiPolicies\Active\</code>.</li>
+<li>Remove <code>{&lt;POLICY-GUID&gt;}.cip</code> from <code>S:\EFI\&lt;os-vendor-dir&gt;\Boot\CiPolicies\Active\</code> (and <code>S:\EFI\&lt;os-vendor-dir&gt;\Boot\SiPolicy.p7b</code> if legacy single format).</li>
+<li>Unmount the ESP:
+<pre><code class="language-cmd">mountvol S: /D
+</code></pre>
+</li>
+</ul>
+</li>
+<li><strong>Reboot into Windows</strong> and confirm normal OS startup.</li>
+<li><strong>Re-enable Secure Boot &amp; Disk Encryption Protectors:</strong>
+<ul>
+<li>Reboot into UEFI setup and <strong>re-enable Secure Boot</strong>.</li>
+<li>Once back in Windows, re-enable disk encryption protectors:
+<pre><code class="language-cmd">manage-bde -protectors -enable C:
+</code></pre>
+</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="5-winre-compatible-recovery-powershell-script-template"><a class="header" href="#5-winre-compatible-recovery-powershell-script-template">5. WinRE-Compatible Recovery PowerShell Script Template</a></h2>
+<p>Save this script on an encrypted recovery USB or offline export bundle (<code>recover-native-ci.ps1</code>):</p>
+<pre><code class="language-powershell">#Requires -RunAsAdministrator
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$OsVolume = "C:",
+
+    [Parameter(Mandatory = $true)]
+    [string[]]$PolicyGuids,
+
+    [switch]$IncludeEsp,
+
+    [Parameter(Mandatory = $false)]
+    [string]$EfiVendorDir = "&lt;os-vendor-dir&gt;"
+)
+
+$ErrorActionPreference = "Stop"
+
+# Hard guard: never allow removal of known OS inbox / reserved GUIDs
+$InboxGuids = @(
+    "{D2BDA982-CCF6-4344-AC5B-0B44427B6816}",
+    "{A244370E-44C9-4C06-B551-F6016E563076}",
+    "{2A5A0136-F09F-498E-99CC-51099011157C}"
+)
+
+$ActiveDir = Join-Path $OsVolume "Windows\System32\CodeIntegrity\CiPolicies\Active"
+$LegacyFile = Join-Path $OsVolume "Windows\System32\CodeIntegrity\SiPolicy.p7b"
+
+foreach ($rawGuid in $PolicyGuids) {
+    $norm = $rawGuid.ToUpperInvariant()
+    if (-not $norm.StartsWith("{")) { $norm = "{$norm}" }
+    if ($InboxGuids -contains $norm) {
+        throw "Refusing to remove protected OS inbox policy $norm"
+    }
+    $target = Join-Path $ActiveDir "$norm.cip"
+    if (Test-Path -LiteralPath $target) {
+        Remove-Item -LiteralPath $target -Force
+        Write-Host "Removed OS active policy: $target"
+    }
+}
+
+if (Test-Path -LiteralPath $LegacyFile) {
+    Remove-Item -LiteralPath $LegacyFile -Force
+    Write-Host "Removed legacy single policy: $LegacyFile"
+}
+
+if ($IncludeEsp) {
+    $espDrive = "S:"
+    &amp; mountvol.exe $espDrive /S
+    try {
+        $espActive = Join-Path $espDrive "EFI\$EfiVendorDir\Boot\CiPolicies\Active"
+        foreach ($rawGuid in $PolicyGuids) {
+            $norm = $rawGuid.ToUpperInvariant()
+            if (-not $norm.StartsWith("{")) { $norm = "{$norm}" }
+            $espTarget = Join-Path $espActive "$norm.cip"
+            if (Test-Path -LiteralPath $espTarget) {
+                Remove-Item -LiteralPath $espTarget -Force
+                Write-Host "Removed ESP signed policy: $espTarget"
+            }
+        }
+    } finally {
+        &amp; mountvol.exe $espDrive /D
+    }
+}
+
+Write-Host "Recovery complete. Reboot and re-enable Secure Boot if it was disabled."
+</code></pre>
+<hr>
+<h2 id="6-post-recovery-diagnostics-collection"><a class="header" href="#6-post-recovery-diagnostics-collection">6. Post-Recovery Diagnostics Collection</a></h2>
+<p>After recovering the endpoint, capture diagnostics before re-enabling enforcement:</p>
+<ol>
+<li>Export the Code Integrity Operational event log (<code>CodeIntegrity/Operational</code>) covering Event IDs <code>3076</code>, <code>3077</code>, <code>3089</code>, <code>3095</code>–<code>3105</code>, and <code>3110</code>–<code>3114</code>.</li>
+<li>Export the Code Integrity registry configuration:
+<pre><code class="language-cmd">reg export "HKLM\SYSTEM\CurrentControlSet\Control\CI" ci-registry.reg /y
+</code></pre>
+</li>
+<li>Run <code>pal native ci inspect &lt;file.cip&gt; --json</code> on the offending policy and attach the pre-deployment <code>pal native lint</code> output to the incident ticket.</li>
+<li>Check the agent's 3-generation LKG directory (<code>&lt;agent-data&gt;\native-lkg\lkg-index.json</code>) to confirm whether the dead-man rollback timer or Option 10 audit fallback fired.</li>
+</ol>
+<hr>
+<h2 id="7-safe-mode-behaviour--adr-0018-invariant"><a class="header" href="#7-safe-mode-behaviour--adr-0018-invariant">7. Safe-Mode Behaviour &amp; ADR 0018 Invariant</a></h2>
+<ul>
+<li>OS-native code integrity policies <strong>remain enforced in Windows Safe Mode</strong>.</li>
+<li>Under <strong>ADR 0018</strong>, if the Palisade agent enters emergency mode due to local bundle cache corruption, it <strong>never modifies, downgrades, or removes installed OS-native policies</strong> — kernel enforcement stays intact until a fresh verified policy bundle is delivered.</li>
+<li>Clearing legacy rule-collection policies follows the separate clearing runbook emitted by <code>palisade_policy::native::rulecoll::clearing_runbook()</code>.</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/runbooks/native-ci-recovery.md"><code>docs/runbooks/native-ci-recovery.md</code></a> on GitHub.</small></p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../../docs/security/secret-rotation.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../../docs/security/av-edr-coexistence.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../../docs/security/secret-rotation.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../../docs/security/av-edr-coexistence.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../../mark-09e88c2c.min.js"></script>
+        <script src="../../searcher-c2a407aa.js"></script>
+
+        <script src="../../clipboard-1626706a.min.js"></script>
+        <script src="../../highlight-abc7f01d.js"></script>
+        <script src="../../book-a0b12cfe.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../../theme/palisade-c327a96e.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

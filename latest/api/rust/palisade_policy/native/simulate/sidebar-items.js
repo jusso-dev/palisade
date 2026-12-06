@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["NativeVerdict"],"fn":["compare_with_palisade_verdict","simulate_plan","simulate_single_policy","wildcard_match_ci"],"struct":["SimulatedFile","SimulationResult","UnitEvaluation"]};
