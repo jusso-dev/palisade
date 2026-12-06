@@ -107,7 +107,11 @@ enum SelftestCommand {
         /// Agent install-time configuration file for policy-cache lookup.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Allow execution during an active override/maintenance window (marks report non-representative).
+        /// Protected persistent HMAC signing key file (>= 32 raw bytes or >= 64 hex chars, or `-` for stdin)
+        /// so saved JSON evidence can be verified with `E8EvidenceReport::verify_signature`.
+        #[arg(long, value_name = "PATH")]
+        signing_key_file: Option<PathBuf>,
+        /// Allow execution when live override/maintenance state is active or unavailable offline (marks report non-representative).
         #[arg(long)]
         force_non_representative: bool,
     },
@@ -908,6 +912,7 @@ fn main() -> ExitCode {
                 SelftestCommand::E8 {
                     json,
                     config,
+                    signing_key_file,
                     force_non_representative,
                 },
         } => {
@@ -917,6 +922,10 @@ fn main() -> ExitCode {
             }
             if force_non_representative {
                 argv.push(OsString::from("--force-non-representative"));
+            }
+            if let Some(path) = signing_key_file {
+                argv.push(OsString::from("--signing-key-file"));
+                argv.push(path.into_os_string());
             }
             if let Some(path) = config {
                 argv.push(OsString::from("--config"));
@@ -1048,7 +1057,15 @@ mod tests {
             &["pal", "agent", "service", "restart"],
             &["pal", "agent", "groups", "refresh"],
             &["pal", "selftest", "e8", "--json"],
-            &["pal", "selftest", "e8", "--force-non-representative"],
+            &[
+                "pal",
+                "selftest",
+                "e8",
+                "--json",
+                "--signing-key-file",
+                "e8.key",
+                "--force-non-representative",
+            ],
         ];
         for argv in cases {
             Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed for {argv:?}: {e}"));

@@ -357,6 +357,32 @@ impl ComIndex {
             .unwrap_or_default()
     }
 
+    /// Returns all indexed [`ComRegistration`] records registered to `path`, preserving
+    /// per-registration `appid`, `display_name`, and hive metadata (#107).
+    #[must_use]
+    pub fn registrations_for_server_path(&self, path: &str) -> Vec<&ComRegistration> {
+        let key = normalize_path_key(path);
+        let Some(clsids) = self.by_server_path.get(&key) else {
+            return Vec::new();
+        };
+        let mut regs = Vec::new();
+        for clsid in clsids {
+            // Prefer per-user HKCU registration when it matches `path` (matches Windows COM resolution order),
+            // and include HKLM registration when it matches `path`.
+            if let Some(reg) = self.hkcu.get(clsid)
+                && registration_matches_path_key(reg, &key)
+            {
+                regs.push(reg);
+            }
+            if let Some(reg) = self.hklm.get(clsid)
+                && registration_matches_path_key(reg, &key)
+            {
+                regs.push(reg);
+            }
+        }
+        regs
+    }
+
     /// Detects every per-user `HKCU` CLSID registration that shadows an `HKLM` machine CLSID (#107).
     #[must_use]
     pub fn detect_hkcu_shadows(&self) -> Vec<ComHijackFinding> {
@@ -771,6 +797,36 @@ fn normalize_guid(guid: &str) -> String {
 
 fn normalize_path_key(path: &str) -> String {
     path.trim().replace('/', "\\").to_ascii_lowercase()
+}
+
+fn registration_matches_path_key(reg: &ComRegistration, key: &str) -> bool {
+    reg.inproc_server32
+        .as_deref()
+        .is_some_and(|p| normalize_path_key(p) == key)
+        || reg
+            .local_server32
+            .as_deref()
+            .is_some_and(|p| normalize_path_key(p) == key)
+}
+
+/// Infers the native [`ComProvider`] category from a host executable image path (#107).
+#[must_use]
+pub fn infer_com_provider(host_image_path: &str) -> ComProvider {
+    let base = host_image_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(host_image_path)
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "powershell.exe" | "pwsh.exe" => ComProvider::Powershell,
+        "wscript.exe" | "cscript.exe" => ComProvider::ScriptHost,
+        "msiexec.exe" => ComProvider::Installer,
+        "winword.exe" | "excel.exe" | "powerpnt.exe" | "outlook.exe" | "msaccess.exe" => {
+            ComProvider::Vba
+        }
+        "iexplore.exe" | "mshta.exe" => ComProvider::BrowserEngine,
+        _ => ComProvider::AllHosts,
+    }
 }
 
 #[cfg(test)]

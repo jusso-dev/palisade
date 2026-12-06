@@ -333,6 +333,76 @@ impl DllEvaluator {
         Self { config }
     }
 
+    /// Returns the `palisade-fileid` identity tiers required on host executables to
+    /// evaluate this DLL policy (independent of the main policy's own tier demands).
+    #[must_use]
+    pub fn required_host_tiers(
+        &self,
+        host_approved_by_strong_identity: bool,
+    ) -> palisade_fileid::identity::Tiers {
+        use palisade_fileid::identity::{Tier, Tiers};
+
+        let mut tiers = Tiers::EMPTY;
+        for rule in &self.config.rules {
+            match &rule.host {
+                HostMatcher::Sha256 { .. } => {
+                    tiers.insert(Tier::Hash);
+                }
+                HostMatcher::Publisher { .. } => {
+                    tiers.insert(Tier::Classify);
+                    tiers.insert(Tier::Hash);
+                    tiers.insert(Tier::Trust);
+                }
+                HostMatcher::Any | HostMatcher::PathGlob { .. } => {}
+            }
+        }
+        if host_approved_by_strong_identity
+            && self.config.inheritance_mode == LibraryInheritanceMode::SameSignerSameDir
+        {
+            tiers.insert(Tier::Classify);
+            tiers.insert(Tier::Hash);
+            tiers.insert(Tier::Trust);
+        }
+        tiers
+    }
+
+    /// Returns the `palisade-fileid` identity tiers required on loaded libraries to
+    /// evaluate this DLL policy (hash, signer, metadata, and ACL checks).
+    #[must_use]
+    pub fn required_library_tiers(
+        &self,
+        host_is_elevated_or_system: bool,
+    ) -> palisade_fileid::identity::Tiers {
+        use palisade_fileid::identity::{Tier, Tiers};
+
+        let mut tiers = Tiers::EMPTY;
+        for rule in &self.config.rules {
+            match &rule.library {
+                LibraryMatcher::Sha256 { .. } => {
+                    tiers.insert(Tier::Hash);
+                }
+                LibraryMatcher::Publisher { product, .. } => {
+                    tiers.insert(Tier::Classify);
+                    tiers.insert(Tier::Hash);
+                    tiers.insert(Tier::Trust);
+                    if product.is_some() {
+                        tiers.insert(Tier::Deep);
+                    }
+                }
+                LibraryMatcher::PathGlob { .. } | LibraryMatcher::FileName { .. } => {}
+            }
+        }
+        if self.config.inheritance_mode == LibraryInheritanceMode::SameSignerSameDir {
+            tiers.insert(Tier::Classify);
+            tiers.insert(Tier::Hash);
+            tiers.insert(Tier::Trust);
+        }
+        if self.config.elevated_hijack_protection && host_is_elevated_or_system {
+            tiers.insert(Tier::Context);
+        }
+        tiers
+    }
+
     /// Evaluates a library load request inside `host` (#104).
     // threat: T-native-08
     #[must_use]

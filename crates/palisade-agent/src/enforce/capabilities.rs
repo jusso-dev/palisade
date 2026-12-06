@@ -358,7 +358,6 @@ struct LastProbeState {
     probe: RuntimeProbeInput,
     driver_only_rules: Vec<String>,
     coexisting: Vec<CoexistingProduct>,
-    last_timestamp: Timestamp,
 }
 
 /// Deterministic state machine managing driver-absent fallback, fail-safe/fail-secure
@@ -432,7 +431,6 @@ impl FallbackStateMachine {
             probe: probe.clone(),
             driver_only_rules: driver_only_rules.to_vec(),
             coexisting,
-            last_timestamp: now,
         });
 
         let abi_verified_compatible = probe
@@ -496,6 +494,7 @@ impl FallbackStateMachine {
     fn record_driver_degradation(
         &mut self,
         reason: &'static str,
+        now: Timestamp,
         mutate_probe: impl FnOnce(&mut RuntimeProbeInput),
     ) {
         if let Some(mut last) = self.last_probe_state.clone() {
@@ -506,7 +505,7 @@ impl FallbackStateMachine {
                 &last.driver_only_rules,
                 last.coexisting,
                 reason,
-                last.last_timestamp,
+                now,
             );
         } else {
             self.current_capabilities = None;
@@ -519,20 +518,24 @@ impl FallbackStateMachine {
 
     /// Evaluates one driver failure condition according to the #113 fail-safe/fail-secure table.
     ///
-    /// Disconnect and ABI-mismatch transitions are recorded before per-image exemptions so
+    /// Disconnect and ABI-mismatch transitions are recorded at `now` before per-image exemptions so
     /// phase, capability snapshots, and transitions remain accurate even when the first
     /// post-disconnect image is exempt. Palisade's own agent binaries and OS boot-critical
-    /// images are always allowed so the host can never deadlock.
+    /// images are always allowed so the host can never deadlock, while still propagating
+    /// [`CapabilityAlert::VerdictTimeoutsHigh`] once timeout counts reach threshold.
     pub fn decide_on_failure(
         &mut self,
         condition: FallbackCondition,
         image: &ImageTrustContext,
+        now: Timestamp,
     ) -> FallbackDecision {
         // Record condition-level state transitions and timeout counts BEFORE per-image
-        // exemptions so an exempt first image never hides a disconnect or ABI mismatch.
+        // exemptions so an exempt first image never hides a disconnect, ABI mismatch,
+        // or high-timeout threshold crossing.
+        let mut timeout_alert = None;
         match condition {
             FallbackCondition::AgentDisconnected => {
-                self.record_driver_degradation("agent_disconnected", |p| {
+                self.record_driver_degradation("agent_disconnected", now, |p| {
                     p.driver_connected = false;
                 });
             }
@@ -540,24 +543,27 @@ impl FallbackStateMachine {
                 driver_version,
                 agent_version,
             } => {
-                self.record_driver_degradation("abi_version_mismatch", |p| {
+                self.record_driver_degradation("abi_version_mismatch", now, |p| {
                     p.driver_abi_version = Some(driver_version);
                     p.agent_abi_version = agent_version;
                 });
             }
             FallbackCondition::VerdictTimeout => {
                 self.recent_timeouts = self.recent_timeouts.saturating_add(1);
+                timeout_alert = (self.recent_timeouts >= self.config.timeout_alert_threshold)
+                    .then_some(CapabilityAlert::VerdictTimeoutsHigh);
             }
             FallbackCondition::BootBeforeAgentConnected
             | FallbackCondition::InFlightQueueOverflow { .. } => {}
         }
 
-        // Deadlock prevention (#113): always permit agent and boot-critical OS images.
+        // Deadlock prevention (#113): always permit agent and boot-critical OS images,
+        // while still propagating VerdictTimeoutsHigh when a timeout crosses threshold.
         if image.is_palisade_agent_image || image.is_os_boot_critical {
             return FallbackDecision {
                 action: VerdictAction::Allow,
                 audit_reason: "boot_critical_or_agent_exempt",
-                alert: None,
+                alert: timeout_alert,
             };
         }
 
@@ -592,32 +598,28 @@ impl FallbackStateMachine {
                     }
                 }
             }
-            (FallbackCondition::VerdictTimeout, mode) => {
-                let alert = (self.recent_timeouts >= self.config.timeout_alert_threshold)
-                    .then_some(CapabilityAlert::VerdictTimeoutsHigh);
-                match mode {
-                    DriverFailureMode::FailSafe => FallbackDecision {
-                        action: VerdictAction::AuditAllow,
-                        audit_reason: "verdict_timeout",
-                        alert: alert.or(Some(CapabilityAlert::FailSafeActive)),
-                    },
-                    DriverFailureMode::FailSecure => {
-                        if image.has_cached_allow() || image.is_os_vendor_signed {
-                            FallbackDecision {
-                                action: VerdictAction::Allow,
-                                audit_reason: "verdict_timeout_cached_or_os_signed",
-                                alert,
-                            }
-                        } else {
-                            FallbackDecision {
-                                action: VerdictAction::Deny,
-                                audit_reason: "verdict_timeout",
-                                alert,
-                            }
+            (FallbackCondition::VerdictTimeout, mode) => match mode {
+                DriverFailureMode::FailSafe => FallbackDecision {
+                    action: VerdictAction::AuditAllow,
+                    audit_reason: "verdict_timeout",
+                    alert: timeout_alert.or(Some(CapabilityAlert::FailSafeActive)),
+                },
+                DriverFailureMode::FailSecure => {
+                    if image.has_cached_allow() || image.is_os_vendor_signed {
+                        FallbackDecision {
+                            action: VerdictAction::Allow,
+                            audit_reason: "verdict_timeout_cached_or_os_signed",
+                            alert: timeout_alert,
+                        }
+                    } else {
+                        FallbackDecision {
+                            action: VerdictAction::Deny,
+                            audit_reason: "verdict_timeout",
+                            alert: timeout_alert,
                         }
                     }
                 }
-            }
+            },
             (FallbackCondition::AgentDisconnected, DriverFailureMode::FailSafe) => {
                 FallbackDecision {
                     action: VerdictAction::AuditAllow,
@@ -949,24 +951,40 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            fs.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &cached_allow)
-                .action,
+            fs.decide_on_failure(
+                FallbackCondition::BootBeforeAgentConnected,
+                &cached_allow,
+                ts(100)
+            )
+            .action,
             VerdictAction::Allow
         );
         assert_eq!(
-            fs.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &unknown)
-                .action,
+            fs.decide_on_failure(
+                FallbackCondition::BootBeforeAgentConnected,
+                &unknown,
+                ts(101)
+            )
+            .action,
             VerdictAction::AuditAllow
         );
         assert_eq!(
-            fs.decide_on_failure(FallbackCondition::VerdictTimeout, &unknown)
+            fs.decide_on_failure(FallbackCondition::VerdictTimeout, &unknown, ts(102))
                 .action,
             VerdictAction::AuditAllow
         );
-        let d2 = fs.decide_on_failure(FallbackCondition::VerdictTimeout, &unknown);
+        let d2 = fs.decide_on_failure(FallbackCondition::VerdictTimeout, &unknown, ts(103));
         assert_eq!(d2.alert, Some(CapabilityAlert::VerdictTimeoutsHigh));
+        // Exempt agent image on timeout still returns Allow AND propagates VerdictTimeoutsHigh.
+        let d_exempt_to =
+            fs.decide_on_failure(FallbackCondition::VerdictTimeout, &agent_img, ts(104));
+        assert_eq!(d_exempt_to.action, VerdictAction::Allow);
         assert_eq!(
-            fs.decide_on_failure(FallbackCondition::AgentDisconnected, &unknown)
+            d_exempt_to.alert,
+            Some(CapabilityAlert::VerdictTimeoutsHigh)
+        );
+        assert_eq!(
+            fs.decide_on_failure(FallbackCondition::AgentDisconnected, &unknown, ts(105))
                 .action,
             VerdictAction::AuditAllow
         );
@@ -976,7 +994,8 @@ mod tests {
                     driver_version: pack_abi_version(2, 0),
                     agent_version: ABI_VERSION,
                 },
-                &unknown
+                &unknown,
+                ts(106)
             )
             .action,
             VerdictAction::AuditAllow
@@ -987,7 +1006,8 @@ mod tests {
                     in_flight: 256,
                     limit: 256
                 },
-                &unknown
+                &unknown,
+                ts(107)
             )
             .action,
             VerdictAction::AuditAllow
@@ -1001,49 +1021,65 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            fsec.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &cached_allow)
-                .action,
+            fsec.decide_on_failure(
+                FallbackCondition::BootBeforeAgentConnected,
+                &cached_allow,
+                ts(200)
+            )
+            .action,
             VerdictAction::Allow
         );
         // Cached Deny is NEVER treated as an allow hit in fail-secure fallback.
         assert_eq!(
-            fsec.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &cached_deny)
-                .action,
+            fsec.decide_on_failure(
+                FallbackCondition::BootBeforeAgentConnected,
+                &cached_deny,
+                ts(201)
+            )
+            .action,
             VerdictAction::Deny
         );
         assert_eq!(
-            fsec.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &os_signed)
-                .action,
+            fsec.decide_on_failure(
+                FallbackCondition::BootBeforeAgentConnected,
+                &os_signed,
+                ts(202)
+            )
+            .action,
             VerdictAction::Allow
         );
         assert_eq!(
-            fsec.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &unknown)
-                .action,
+            fsec.decide_on_failure(
+                FallbackCondition::BootBeforeAgentConnected,
+                &unknown,
+                ts(203)
+            )
+            .action,
             VerdictAction::Deny
         );
         // Fail-secure timeout & queue overflow allow OS-signed or cached-allow images,
         // deny unknown or cached-deny images, and preserve timeout counter/alert.
         assert_eq!(
-            fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &os_signed)
+            fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &os_signed, ts(204))
                 .action,
             VerdictAction::Allow
         );
-        let t2 = fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &cached_allow);
+        let t2 = fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &cached_allow, ts(205));
         assert_eq!(t2.action, VerdictAction::Allow);
         assert_eq!(t2.alert, Some(CapabilityAlert::VerdictTimeoutsHigh));
         assert_eq!(fsec.recent_timeouts(), 2);
         assert_eq!(
-            fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &unknown)
+            fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &unknown, ts(206))
                 .action,
             VerdictAction::Deny
         );
         assert_eq!(
-            fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &cached_deny)
+            fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &cached_deny, ts(207))
                 .action,
             VerdictAction::Deny
         );
         assert_eq!(
-            fsec.decide_on_failure(FallbackCondition::AgentDisconnected, &unknown)
+            fsec.decide_on_failure(FallbackCondition::AgentDisconnected, &unknown, ts(208))
                 .action,
             VerdictAction::Deny
         );
@@ -1053,7 +1089,8 @@ mod tests {
                     in_flight: 256,
                     limit: 256
                 },
-                &os_signed
+                &os_signed,
+                ts(209)
             )
             .action,
             VerdictAction::Allow
@@ -1064,7 +1101,8 @@ mod tests {
                     in_flight: 256,
                     limit: 256
                 },
-                &cached_allow
+                &cached_allow,
+                ts(210)
             )
             .action,
             VerdictAction::Allow
@@ -1075,14 +1113,15 @@ mod tests {
                     in_flight: 256,
                     limit: 256
                 },
-                &unknown
+                &unknown,
+                ts(211)
             )
             .action,
             VerdictAction::Deny
         );
         // Agent image is ALWAYS allowed even under fail_secure.
         assert_eq!(
-            fsec.decide_on_failure(FallbackCondition::AgentDisconnected, &agent_img)
+            fsec.decide_on_failure(FallbackCondition::AgentDisconnected, &agent_img, ts(212))
                 .action,
             VerdictAction::Allow
         );
@@ -1162,10 +1201,12 @@ mod tests {
             is_palisade_agent_image: true,
             ..Default::default()
         };
-        let exempt_dec = sm_do.decide_on_failure(FallbackCondition::AgentDisconnected, &agent_img);
+        let exempt_dec =
+            sm_do.decide_on_failure(FallbackCondition::AgentDisconnected, &agent_img, ts(55));
         assert_eq!(exempt_dec.action, VerdictAction::Allow);
         assert_eq!(sm_do.phase(), FallbackPhase::DegradedFailSecure);
         assert_eq!(sm_do.transitions().len(), 1);
+        assert_eq!(sm_do.transitions()[0].occurred_at, ts(55));
         assert!(!sm_do.capabilities().unwrap().driver_connected);
         assert_eq!(
             sm_do.capabilities().unwrap().not_enforced_rule_ids,

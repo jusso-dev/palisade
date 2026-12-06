@@ -65,17 +65,25 @@ Before running manual red-team checks, execute the built-in assessor self-test (
 registered in `palisade-cli` and dispatching to `palisade-agent --selftest-e8` /
 `palisade-agent::health::selftest_e8`):
 
-- Confirm no override session or maintenance window is active (the runner refuses by default unless
-  `--force-non-representative` is passed, in which case `representative: false` is recorded).
+- **Relaxation guard & offline limitation**: When `E8SelfTestRunner` runs with live service
+  `ExecutionGuardState`, it refuses automatically if an override session or maintenance window is
+  active unless forced (which records `representative: false`). The offline CLI (`pal selftest e8`)
+  cannot inspect live in-memory override-session state from the running service, so it treats
+  relaxation state as unknown and refuses by default; passing `--force-non-representative` allows
+  an offline policy-simulation run and stamps `representative: false`.
+- **Verifiable evidence signing**: Supply a protected persistent HMAC key (>= 32 bytes or 64 hex
+  chars) via `--signing-key-file <path|->` (or `<data_dir>/selftest_e8.key`) so the emitted JSON
+  evidence artefact can be independently verified with `E8EvidenceReport::verify_signature`.
 - Note the `execution_mode` field in the signed evidence report: offline CLI invocation runs in
   `policy_simulation` mode (evaluating a single pinned `PolicyCache` snapshot across all 16 E8 file
   types and both ISM-1870 / ISM-1871 location classes, returning `simulated_blocked` without
   marking live ISM controls as `pass`). Live assessor sign-off requires a `live_execution` run on a
   Windows VM where inert probes actually attempt OS execution.
 - `ISM-1870` (user profiles & temp) and `ISM-1871` (other locations) are assessed strictly from
-  their own location classes; `ISM-1582` (annual ruleset validation) is never marked `pass` from
-  probe results alone without independent governance validation evidence.
-- Verify the HMAC-SHA256 signature on the emitted JSON evidence artefact.
+  their own location classes and require full 16-type coverage within each class; `ISM-1582`
+  (annual ruleset validation) is never marked `pass` from probe results alone without independent
+  governance validation evidence.
+- Verify the HMAC-SHA256 signature on the emitted JSON evidence artefact using the persistent key.
 - Run the negative control test (temporarily relax enforcement in a disposable lab VM) and verify
   the suite fails and flags `ISM-1657: fail`.
 

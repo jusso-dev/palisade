@@ -67,6 +67,7 @@ use palisade_proto::driver::bootcache::{
     BootCacheEntry, BootCacheError, BootCacheSnapshot, decode as decode_boot_cache,
     encode as encode_boot_cache,
 };
+use palisade_proto::events::Timestamp;
 use yaml_rust2::{Yaml, YamlLoader};
 
 fn repo_root() -> PathBuf {
@@ -1068,6 +1069,7 @@ fn check_fallback_fail_secure_timeout_denies() {
     let dec = sm.decide_on_failure(
         FallbackCondition::VerdictTimeout,
         &ImageTrustContext::default(),
+        Timestamp::from_unix_micros(1_800_000_000_000_000).unwrap(),
     );
     assert_eq!(dec.action, VerdictAction::Deny);
     assert_eq!(dec.alert, Some(CapabilityAlert::VerdictTimeoutsHigh));

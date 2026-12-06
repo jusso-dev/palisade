@@ -615,15 +615,15 @@ fn selftest_cmd(args: &cli::Args) -> ExitCode {
 
 /// `--selftest-e8`: runs the Essential Eight coverage self-test (`pal selftest e8`, #103, #230).
 fn selftest_e8_cmd(args: &cli::Args) -> ExitCode {
+    use std::io::Read as _;
+
     use palisade_agent::{
         admin, health,
         health::selftest_e8::{E8SelfTestRunner, ExecutionGuardState},
         platform::SystemClock,
-        policy_cache::{BoundedSink, PolicyCache},
     };
-    use palisade_policy::engine::EngineConfig;
     use palisade_proto::events::Timestamp;
-    use sha2::{Digest as _, Sha256};
+    use zeroize::Zeroizing;
 
     let config = match admin_config(args) {
         Ok(loaded) => loaded.config,
@@ -632,29 +632,68 @@ fn selftest_e8_cmd(args: &cli::Args) -> ExitCode {
     let now_micros = admin::now_micros();
     let now = Timestamp::from_unix_micros(now_micros).unwrap_or(Timestamp::MIN);
     let data_dir = health::data_dir(|k| std::env::var(k).ok());
-    let cache = admin::open_configured_policy_cache(data_dir.as_deref(), now, &config)
-        .unwrap_or_else(|_| {
-            PolicyCache::unenrolled(
-                EngineConfig::default(),
-                std::sync::Arc::new(BoundedSink::new(16)),
-            )
-        });
+    let cache = match admin::open_configured_policy_cache(data_dir.as_deref(), now, &config) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("palisade-agent: cannot open configured policy cache: {e}");
+            return ExitCode::from(3);
+        }
+    };
+
+    // Load a persistent verifiable signing key from `--signing-key-file` (or stdin `-`)
+    // or `<data_dir>/selftest_e8.key`. Never derive a predictable or discarded key.
+    let key_source = args
+        .signing_key_file
+        .clone()
+        .or_else(|| data_dir.as_ref().map(|d| d.join("selftest_e8.key")));
+    let Some(key_path) = key_source else {
+        eprintln!(
+            "palisade-agent: E8 evidence signing requires a protected persistent key (>= 32 bytes); pass --signing-key-file <path|->"
+        );
+        return ExitCode::from(2);
+    };
+    let raw_key_bytes = if key_path.as_os_str() == "-" {
+        let mut buf = Zeroizing::new(Vec::new());
+        if let Err(e) = std::io::stdin().take(4096).read_to_end(&mut buf) {
+            eprintln!("palisade-agent: cannot read --signing-key-file from stdin: {e}");
+            return ExitCode::from(2);
+        }
+        buf
+    } else {
+        match std::fs::read(&key_path) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(e) => {
+                eprintln!(
+                    "palisade-agent: cannot read E8 evidence signing key `{}` ({e}); supply a protected persistent key via --signing-key-file <path|->",
+                    key_path.display()
+                );
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let signing_key = decode_selftest_signing_key(&raw_key_bytes);
+    if signing_key.len() < 32 {
+        eprintln!(
+            "palisade-agent: E8 evidence signing key must be at least 32 bytes (or 64 hex chars)"
+        );
+        return ExitCode::from(2);
+    }
+
     let host_id = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "localhost".to_owned());
 
-    // Derive an ephemeral 32-byte per-run HMAC signing key for offline policy-simulation evidence.
-    let mut key_hasher = Sha256::new();
-    key_hasher.update(b"palisade-selftest-e8-ephemeral\0");
-    key_hasher.update(host_id.as_bytes());
-    key_hasher.update(now_micros.to_le_bytes());
-    key_hasher.update(std::process::id().to_le_bytes());
-    let signing_key: [u8; 32] = key_hasher.finalize().into();
-
+    // Offline CLI execution can inspect the active policy's diagnostic window,
+    // but cannot query the live Windows service's in-memory override session state.
+    // Fail closed (`relaxation_state_unknown: true`) unless `--force-non-representative` is set.
+    let active = cache.current();
+    let maintenance_window_active =
+        active.policy().policy().document().policy.mode != palisade_policy::model::Mode::Enforce;
     let runner = E8SelfTestRunner::default();
     let guard = ExecutionGuardState {
         override_session_active: false,
-        maintenance_window_active: false,
+        maintenance_window_active,
+        relaxation_state_unknown: true,
         force_non_representative: args.force_non_representative,
     };
     let report = match runner.run_policy_simulation(
@@ -681,9 +720,10 @@ fn selftest_e8_cmd(args: &cli::Args) -> ExitCode {
         }
     } else {
         println!(
-            "E8 self-test ({:?}): policy_version={} simulation_all_blocked={} overall_pass={} probes={}",
+            "E8 self-test ({:?}): policy_version={} representative={} simulation_all_blocked={} overall_pass={} probes={}",
             report.payload.execution_mode,
             report.payload.policy_version,
+            report.payload.representative,
             report.payload.simulation_all_blocked,
             report.payload.overall_pass,
             report.payload.results.len(),
@@ -694,6 +734,30 @@ fn selftest_e8_cmd(args: &cli::Args) -> ExitCode {
     } else {
         ExitCode::from(3)
     }
+}
+
+/// Decodes an E8 evidence HMAC key file: accepts trimmed even-length hex (>= 64 hex chars)
+/// or raw bytes (>= 32 bytes).
+fn decode_selftest_signing_key(raw: &[u8]) -> zeroize::Zeroizing<Vec<u8>> {
+    if let Ok(text) = std::str::from_utf8(raw) {
+        let trimmed = text.trim();
+        if trimmed.len() >= 64
+            && trimmed.len().is_multiple_of(2)
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let mut decoded = Vec::with_capacity(trimmed.len() / 2);
+            let (pairs, _) = trimmed.as_bytes().as_chunks::<2>();
+            for pair in pairs {
+                if let Ok(s) = std::str::from_utf8(pair)
+                    && let Ok(byte) = u8::from_str_radix(s, 16)
+                {
+                    decoded.push(byte);
+                }
+            }
+            return zeroize::Zeroizing::new(decoded);
+        }
+    }
+    zeroize::Zeroizing::new(raw.to_vec())
 }
 
 /// `--support-bundle <path>`: writes an encrypted support bundle (#67).

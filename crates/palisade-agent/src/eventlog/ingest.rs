@@ -524,8 +524,12 @@ impl Ingest {
         }
         // Classify OS Code Integrity dynamic-code event 3114 before publishing a
         // blocked outcome (#109): an isolated 3114 is downgraded to Info (likely false
-        // positive), while a second matching 3114 within 1 s confirms the block.
-        if item.kind == SourceKind::OsCodeIntegrity && item.group.record.event_id == 3114 {
+        // positive), while a second distinct 3114 within 1 s confirms the block.
+        // State is committed ONLY after `ctx.sink.offer` succeeds (and is also
+        // idempotent by `record_id`) so a retried projection never confirms itself.
+        let pending_3114 = if item.kind == SourceKind::OsCodeIntegrity
+            && item.group.record.event_id == 3114
+        {
             let pid = event.process.as_ref().and_then(|p| p.pid).unwrap_or(0);
             let assembly_key = event
                 .file
@@ -536,15 +540,16 @@ impl Ingest {
                         .or(f.path.as_ref())
                         .map(|p| p.as_str())
                 })
-                .unwrap_or("");
-            match self
-                .dynamic_code_3114
-                .observe(pid, assembly_key, event.ts.unix_micros())
-            {
+                .unwrap_or("")
+                .to_owned();
+            let ts_micros = event.ts.unix_micros();
+            let record_id = item.group.record.record_id;
+            let tag =
+                self.dynamic_code_3114
+                    .classify_record(pid, &assembly_key, ts_micros, record_id);
+            match tag {
                 crate::enforce::dotnet::Event3114Tag::LikelyFalsePositive => {
                     event.outcome = Outcome::Info;
-                    self.stats.isolated_3114_downgraded =
-                        self.stats.isolated_3114_downgraded.saturating_add(1);
                     let updated = format!(
                         "{} [isolated event 3114; likely false positive]",
                         event.description.as_str()
@@ -565,7 +570,10 @@ impl Ingest {
                     }
                 }
             }
-        }
+            Some((pid, assembly_key, ts_micros, record_id, tag))
+        } else {
+            None
+        };
         if self.is_engine_duplicate(&event) {
             self.stats.suppressed_duplicates = self.stats.suppressed_duplicates.saturating_add(1);
             return;
@@ -575,6 +583,14 @@ impl Ingest {
         }
         if ctx.sink.offer(event) {
             self.stats.emitted = self.stats.emitted.saturating_add(1);
+            if let Some((pid, assembly_key, ts_micros, record_id, tag)) = pending_3114 {
+                if tag == crate::enforce::dotnet::Event3114Tag::LikelyFalsePositive {
+                    self.stats.isolated_3114_downgraded =
+                        self.stats.isolated_3114_downgraded.saturating_add(1);
+                }
+                self.dynamic_code_3114
+                    .commit_record(pid, &assembly_key, ts_micros, record_id, tag);
+            }
         } else {
             self.stats.sink_refused = self.stats.sink_refused.saturating_add(1);
         }
@@ -1627,20 +1643,37 @@ mod tests {
         let mut ingest = Ingest::new().unwrap();
         let mut env = Envelopes(0);
         let mut out = Sink(Vec::new(), false);
-        let mut ctx = Context {
-            now: 1,
-            tree: None,
-            envelopes: &mut env,
-            sink: &mut out,
-        };
 
         // First isolated 3114 -> downgraded to Info (likely false positive).
         let r1 = make_3114(101, "2026-11-24T03:15:22.0000000Z");
-        // Second 3114 within 1 s -> confirmed Blocked.
+        // Second distinct 3114 within 1 s -> confirmed Blocked.
         let r2 = make_3114(102, "2026-11-24T03:15:22.4000000Z");
         // Third 3114 > 1 s later -> isolated Info again.
         let r3 = make_3114(103, "2026-11-24T03:15:25.0000000Z");
 
+        // Simulate sink refusal on first attempt of r1 followed by retry: r1 must NOT
+        // confirm itself when re-projected after a refusal.
+        out.1 = true;
+        {
+            let mut refused_ctx = Context {
+                now: 1,
+                tree: None,
+                envelopes: &mut env,
+                sink: &mut out,
+            };
+            ingest.push(Source::CodeIntegrity, r1.as_bytes(), &mut refused_ctx);
+            ingest.flush(&mut refused_ctx);
+        }
+        assert_eq!(ingest.stats().sink_refused, 1);
+        assert!(out.0.is_empty());
+
+        out.1 = false;
+        let mut ctx = Context {
+            now: 2,
+            tree: None,
+            envelopes: &mut env,
+            sink: &mut out,
+        };
         ingest.push(Source::CodeIntegrity, r1.as_bytes(), &mut ctx);
         ingest.push(Source::CodeIntegrity, r2.as_bytes(), &mut ctx);
         ingest.push(Source::CodeIntegrity, r3.as_bytes(), &mut ctx);

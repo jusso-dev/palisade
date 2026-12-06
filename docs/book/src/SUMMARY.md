@@ -184,6 +184,7 @@
     - [Key compromise runbook](../../security/key-compromise-runbook.md)
     - [Secret rotation runbook](../../security/secret-rotation.md)
     - [AV and EDR coexistence](../../security/av-edr-coexistence.md)
+    - [Red-team and E8 assessor checklist](../../security/red-team-checklist.md)
     - [Hardening guide](security/hardening.md)
     - [Reporting a vulnerability](../../../SECURITY.md)
     - [Responsible use](../../responsible-use.md)

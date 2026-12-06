@@ -248,7 +248,11 @@ pub struct ExecutionGuardState {
     pub override_session_active: bool,
     /// Whether a maintenance / learning / monitor window is active.
     pub maintenance_window_active: bool,
-    /// Operator explicitly forced execution despite active relaxation (marks report non-representative).
+    /// Whether live override/maintenance relaxation state could not be queried
+    /// (for example during offline CLI invocation). Treated fail-closed unless
+    /// `force_non_representative` is set.
+    pub relaxation_state_unknown: bool,
+    /// Operator explicitly forced execution despite active/unknown relaxation (marks report non-representative).
     pub force_non_representative: bool,
 }
 
@@ -599,16 +603,22 @@ impl E8SelfTestRunner {
             return Err(E8SelfTestError::WeakSigningKey);
         }
         let guard = ctx.guard;
-        let relaxed = guard.override_session_active || guard.maintenance_window_active;
-        if relaxed && !guard.force_non_representative {
+        let relaxed_or_unknown = guard.override_session_active
+            || guard.maintenance_window_active
+            || guard.relaxation_state_unknown;
+        if relaxed_or_unknown && !guard.force_non_representative {
             let reason = match (
                 guard.override_session_active,
                 guard.maintenance_window_active,
+                guard.relaxation_state_unknown,
             ) {
-                (true, true) => "override session and maintenance window are active",
-                (true, false) => "override session is active",
-                (false, true) => "maintenance window is active",
-                (false, false) => unreachable!(),
+                (true, true, _) => "override session and maintenance window are active",
+                (true, false, _) => "override session is active",
+                (false, true, _) => "maintenance window is active",
+                (false, false, true) => {
+                    "live override/maintenance relaxation state is unavailable offline; pass --force-non-representative to run a non-representative simulation"
+                }
+                (false, false, false) => unreachable!(),
             };
             return Err(E8SelfTestError::RefusedDuringRelaxation {
                 reason: reason.to_owned(),
@@ -633,7 +643,7 @@ impl E8SelfTestRunner {
             }
         }
 
-        let representative = !relaxed;
+        let representative = !relaxed_or_unknown;
         let all_live_blocked = execution_mode == E8ExecutionMode::LiveExecution
             && !results.is_empty()
             && results.iter().all(|r| r.outcome == E8ProbeOutcome::Blocked);
@@ -654,8 +664,9 @@ impl E8SelfTestRunner {
             .filter(|r| r.location_class == E8LocationClass::OtherLocations)
             .collect();
 
-        let tested_types: BTreeSet<E8FileType> = results.iter().map(|r| r.file_type).collect();
-        let covers_all_16_types = tested_types.len() == E8FileType::ALL.len();
+        let covers_all_16_types = covers_all_e8_types(&all_refs);
+        let user_temp_complete = covers_all_e8_types(&user_temp_refs);
+        let other_loc_complete = covers_all_e8_types(&other_loc_refs);
 
         let mut ism_controls = BTreeMap::new();
         let ism_1657 = assess_probe_slice(
@@ -664,8 +675,18 @@ impl E8SelfTestRunner {
             execution_mode,
             covers_all_16_types,
         );
-        let ism_1870 = assess_probe_slice(&user_temp_refs, representative, execution_mode, true);
-        let ism_1871 = assess_probe_slice(&other_loc_refs, representative, execution_mode, true);
+        let ism_1870 = assess_probe_slice(
+            &user_temp_refs,
+            representative,
+            execution_mode,
+            user_temp_complete,
+        );
+        let ism_1871 = assess_probe_slice(
+            &other_loc_refs,
+            representative,
+            execution_mode,
+            other_loc_complete,
+        );
         let ism_1582 = match ctx.annual_ruleset_validation_verified {
             Some(true) => IsmControlStatus::Pass,
             Some(false) => IsmControlStatus::Fail,
@@ -700,6 +721,11 @@ impl E8SelfTestRunner {
             signature_hex,
         })
     }
+}
+
+fn covers_all_e8_types(results: &[&E8ProbeResult]) -> bool {
+    let tested: BTreeSet<E8FileType> = results.iter().map(|r| r.file_type).collect();
+    tested.len() == E8FileType::ALL.len()
 }
 
 fn assess_probe_slice(
@@ -906,6 +932,38 @@ mod tests {
             report.payload.ism_controls.get("ISM-1582"),
             Some(&IsmControlStatus::Pass)
         );
+
+        // Incomplete file-type coverage within a location class stays NotAssessed even when blocked.
+        let partial_runner = E8SelfTestRunner::new(
+            vec![default_e8_probes().remove(0)],
+            vec![r"C:\Temp".into(), r"E:\RemovableProbe".into()],
+        );
+        let partial = partial_runner
+            .run(
+                &StubLiveExecutor { allow_type: None },
+                &clock,
+                E8RunContext {
+                    host_id: "host-001".into(),
+                    policy_version: 1,
+                    policy_snapshot_sha256: "aa".repeat(32),
+                    guard: ExecutionGuardState::default(),
+                    annual_ruleset_validation_verified: None,
+                },
+                &key,
+            )
+            .unwrap();
+        assert_eq!(
+            partial.payload.ism_controls.get("ISM-1657"),
+            Some(&IsmControlStatus::NotAssessed)
+        );
+        assert_eq!(
+            partial.payload.ism_controls.get("ISM-1870"),
+            Some(&IsmControlStatus::NotAssessed)
+        );
+        assert_eq!(
+            partial.payload.ism_controls.get("ISM-1871"),
+            Some(&IsmControlStatus::NotAssessed)
+        );
     }
 
     #[test]
@@ -976,6 +1034,7 @@ mod tests {
                 guard: ExecutionGuardState {
                     override_session_active: true,
                     maintenance_window_active: false,
+                    relaxation_state_unknown: false,
                     force_non_representative: false,
                 },
                 annual_ruleset_validation_verified: None,
@@ -998,6 +1057,7 @@ mod tests {
                     guard: ExecutionGuardState {
                         override_session_active: false,
                         maintenance_window_active: true,
+                        relaxation_state_unknown: false,
                         force_non_representative: true,
                     },
                     annual_ruleset_validation_verified: None,

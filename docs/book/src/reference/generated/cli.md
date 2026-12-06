@@ -224,6 +224,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --status [--json] | --show-config [--json] [--config <path>]
        palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config <path>]
+       palisade-agent --selftest-e8 [--json] [--signing-key-file <path|->] [--force-non-representative] [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <path> [--encrypt-key <path> | --password-file <path>] [--etl] [--duration <secs>] [--include-policy] [--no-redact-pii] [--config <path>]
@@ -321,6 +322,7 @@ Commands:
   update     Sign and verify the signed update manifest of a release
   unlock     Offline break-glass unlock utilities (QR code rendering and secret hashing)
   pki        Run offline PKI root ceremonies, key generation and emergency key rotation
+  selftest   Run compliance and coverage self-tests (e.g. `pal selftest e8`)
   help       Print this message or the help of the given subcommand(s)
 
 Options:
