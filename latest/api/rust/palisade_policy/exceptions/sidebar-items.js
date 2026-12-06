@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_KILL_SWITCH_SECS","MAX_POLICY_SUSPENSION_SECS"],"enum":["ExclusionError","KillSwitchModule","PathExclusionFlag","ProcessExclusionType","ProcessMatcher","ProtectedModule"],"mod":["blocklist","register","windows"],"struct":["ModuleKillSwitch","PathExclusion","PolicySuspension","ProcessExclusion","RelaxationScope","TimedAllow","WeeklySlot"]};

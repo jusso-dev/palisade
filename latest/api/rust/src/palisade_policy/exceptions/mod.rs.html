@@ -1,0 +1,908 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/palisade-policy/src/exceptions/mod.rs`."><title>mod.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="palisade_policy" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">palisade_policy/exceptions/</div>mod.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Unified policy exceptions, exclusions, maintenance windows, and the
+<a href=#2 id=2 data-nosnippet>2</a>//! blocklist-always-wins invariant (#125, #124, #122).
+<a href=#3 id=3 data-nosnippet>3</a>//!
+<a href=#4 id=4 data-nosnippet>4</a>//! Every relaxation primitive in this module implements [`Relaxation`] (so it
+<a href=#5 id=5 data-nosnippet>5</a>//! can only run *after* stage-1 mandatory blocklist screening via
+<a href=#6 id=6 data-nosnippet>6</a>//! [`ScreenedDecision`]) and [`RegisteredRelaxation`] (so it maps into
+<a href=#7 id=7 data-nosnippet>7</a>//! [`ExceptionRegister`]).
+<a href=#8 id=8 data-nosnippet>8</a>
+<a href=#9 id=9 data-nosnippet>9</a></span><span class="kw">pub mod </span>blocklist;
+<a href=#10 id=10 data-nosnippet>10</a><span class="kw">pub mod </span>register;
+<a href=#11 id=11 data-nosnippet>11</a><span class="kw">pub mod </span>windows;
+<a href=#12 id=12 data-nosnippet>12</a>
+<a href=#13 id=13 data-nosnippet>13</a><span class="kw">use </span>core::fmt;
+<a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span>std::collections::BTreeSet;
+<a href=#15 id=15 data-nosnippet>15</a>
+<a href=#16 id=16 data-nosnippet>16</a><span class="kw">use </span>jiff::tz::{TimeZone, TimeZoneDatabase};
+<a href=#17 id=17 data-nosnippet>17</a><span class="kw">use </span>serde::{Deserialize, Serialize};
+<a href=#18 id=18 data-nosnippet>18</a>
+<a href=#19 id=19 data-nosnippet>19</a><span class="kw">use </span><span class="kw">crate</span>::evaluate::Subject;
+<a href=#20 id=20 data-nosnippet>20</a><span class="kw">use </span><span class="kw">crate</span>::model::{RuleId, Timestamp};
+<a href=#21 id=21 data-nosnippet>21</a><span class="kw">use </span><span class="kw">crate</span>::scope::Weekday;
+<a href=#22 id=22 data-nosnippet>22</a>
+<a href=#23 id=23 data-nosnippet>23</a><span class="kw">pub use </span>blocklist::{
+<a href=#24 id=24 data-nosnippet>24</a>    BlocklistEntryRef, BlocklistExemption, BlocklistExemptionError, BlocklistScreened,
+<a href=#25 id=25 data-nosnippet>25</a>    ExemptionScope, IdentityNarrowing, MAX_EXEMPTION_SECS, Relaxation, RelaxationKind,
+<a href=#26 id=26 data-nosnippet>26</a>    RelaxationOutcome, ScreenedDecision, SuppressedRelaxation, TwoPersonApproval, Unscreened,
+<a href=#27 id=27 data-nosnippet>27</a>};
+<a href=#28 id=28 data-nosnippet>28</a><span class="kw">pub use </span>register::{
+<a href=#29 id=29 data-nosnippet>29</a>    ExceptionKind, ExceptionRecord, ExceptionRegister, ExceptionStatus, ImportReport,
+<a href=#30 id=30 data-nosnippet>30</a>    ImportRowResult, MAX_REVIEW_HORIZON_SECS, RegisterError, RegisteredRelaxation,
+<a href=#31 id=31 data-nosnippet>31</a>    ReminderThreshold, RiskLevel,
+<a href=#32 id=32 data-nosnippet>32</a>};
+<a href=#33 id=33 data-nosnippet>33</a><span class="kw">pub use </span>windows::{
+<a href=#34 id=34 data-nosnippet>34</a>    ActiveWindowInstance, AuthorisedChange, ChangeEvent, ConditionTrigger,
+<a href=#35 id=35 data-nosnippet>35</a>    DEFAULT_ARM_HORIZON_SECS, DEFAULT_DWELL_THRESHOLD_SECS, DEFAULT_RRULE_HORIZON_DAYS,
+<a href=#36 id=36 data-nosnippet>36</a>    DEFAULT_WINDOW_DURATION_MINUTES, DwellTimeConfig, EffectiveWindows, LearningTarget,
+<a href=#37 id=37 data-nosnippet>37</a>    MAX_ARM_HORIZON_SECS, MAX_TAMPER_OFF_DURATION_MINUTES, MAX_WINDOW_DURATION_MINUTES,
+<a href=#38 id=38 data-nosnippet>38</a>    MIN_WINDOW_DURATION_MINUTES, MaintenanceWindow, RecurringHygieneFinding, RruleFreq,
+<a href=#39 id=39 data-nosnippet>39</a>    RruleSchedule, StartCondition, TicketRequirement, WindowDwellAlert, WindowError, WindowKind,
+<a href=#40 id=40 data-nosnippet>40</a>    WindowOccurrence, WindowSchedule, WindowStatus, check_dwell_time, check_recurring_hygiene,
+<a href=#41 id=41 data-nosnippet>41</a>    reconcile_change,
+<a href=#42 id=42 data-nosnippet>42</a>};
+<a href=#43 id=43 data-nosnippet>43</a>
+<a href=#44 id=44 data-nosnippet>44</a><span class="doccomment">/// Maximum duration of a [`PolicySuspension`]: 8 hours (#124).
+<a href=#45 id=45 data-nosnippet>45</a></span><span class="kw">pub const </span>MAX_POLICY_SUSPENSION_SECS: u64 = <span class="number">8 </span>* <span class="number">3600</span>;
+<a href=#46 id=46 data-nosnippet>46</a>
+<a href=#47 id=47 data-nosnippet>47</a><span class="doccomment">/// Maximum duration of a [`ModuleKillSwitch`]: 24 hours (#124).
+<a href=#48 id=48 data-nosnippet>48</a></span><span class="kw">pub const </span>MAX_KILL_SWITCH_SECS: i64 = <span class="number">24 </span>* <span class="number">3600</span>;
+<a href=#49 id=49 data-nosnippet>49</a>
+<a href=#50 id=50 data-nosnippet>50</a><span class="doccomment">/// Target scope for an exclusion or troubleshooting kill-switch (#124).
+<a href=#51 id=51 data-nosnippet>51</a></span><span class="attr">#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#52 id=52 data-nosnippet>52</a></span><span class="kw">pub struct </span>RelaxationScope {
+<a href=#53 id=53 data-nosnippet>53</a>    <span class="doccomment">/// Device hostnames or endpoint IDs (`empty` = any endpoint when other lists are empty).
+<a href=#54 id=54 data-nosnippet>54</a>    </span><span class="attr">#[serde(default)]
+<a href=#55 id=55 data-nosnippet>55</a>    </span><span class="kw">pub </span>endpoints: Vec&lt;String&gt;,
+<a href=#56 id=56 data-nosnippet>56</a>    <span class="doccomment">/// Device group IDs/SIDs.
+<a href=#57 id=57 data-nosnippet>57</a>    </span><span class="attr">#[serde(default)]
+<a href=#58 id=58 data-nosnippet>58</a>    </span><span class="kw">pub </span>device_groups: Vec&lt;String&gt;,
+<a href=#59 id=59 data-nosnippet>59</a>    <span class="doccomment">/// User SIDs.
+<a href=#60 id=60 data-nosnippet>60</a>    </span><span class="attr">#[serde(default)]
+<a href=#61 id=61 data-nosnippet>61</a>    </span><span class="kw">pub </span>users: Vec&lt;String&gt;,
+<a href=#62 id=62 data-nosnippet>62</a>}
+<a href=#63 id=63 data-nosnippet>63</a>
+<a href=#64 id=64 data-nosnippet>64</a><span class="kw">impl </span>RelaxationScope {
+<a href=#65 id=65 data-nosnippet>65</a>    <span class="doccomment">/// Returns `true` if `subject` falls inside this scope (or scope is unrestricted).
+<a href=#66 id=66 data-nosnippet>66</a>    </span><span class="attr">#[must_use]
+<a href=#67 id=67 data-nosnippet>67</a>    </span><span class="kw">pub fn </span>matches(<span class="kw-2">&amp;</span><span class="self">self</span>, subject: <span class="kw-2">&amp;</span>Subject&lt;<span class="lifetime">'_</span>&gt;) -&gt; bool {
+<a href=#68 id=68 data-nosnippet>68</a>        <span class="kw">if </span><span class="self">self</span>.endpoints.is_empty() &amp;&amp; <span class="self">self</span>.device_groups.is_empty() &amp;&amp; <span class="self">self</span>.users.is_empty() {
+<a href=#69 id=69 data-nosnippet>69</a>            <span class="kw">return </span><span class="bool-val">true</span>;
+<a href=#70 id=70 data-nosnippet>70</a>        }
+<a href=#71 id=71 data-nosnippet>71</a>        <span class="kw">let </span>ep = !<span class="self">self</span>.endpoints.is_empty()
+<a href=#72 id=72 data-nosnippet>72</a>            &amp;&amp; subject
+<a href=#73 id=73 data-nosnippet>73</a>                .context
+<a href=#74 id=74 data-nosnippet>74</a>                .device
+<a href=#75 id=75 data-nosnippet>75</a>                .hostname
+<a href=#76 id=76 data-nosnippet>76</a>                .as_deref()
+<a href=#77 id=77 data-nosnippet>77</a>                .is_some_and(|h| <span class="self">self</span>.endpoints.iter().any(|e| e.eq_ignore_ascii_case(h)));
+<a href=#78 id=78 data-nosnippet>78</a>        <span class="kw">let </span>grp = !<span class="self">self</span>.device_groups.is_empty()
+<a href=#79 id=79 data-nosnippet>79</a>            &amp;&amp; subject.context.device.groups.as_deref().is_some_and(|gs| {
+<a href=#80 id=80 data-nosnippet>80</a>                gs.iter().any(|g| {
+<a href=#81 id=81 data-nosnippet>81</a>                    <span class="self">self</span>.device_groups
+<a href=#82 id=82 data-nosnippet>82</a>                        .iter()
+<a href=#83 id=83 data-nosnippet>83</a>                        .any(|want| want.eq_ignore_ascii_case(g))
+<a href=#84 id=84 data-nosnippet>84</a>                })
+<a href=#85 id=85 data-nosnippet>85</a>            });
+<a href=#86 id=86 data-nosnippet>86</a>        <span class="kw">let </span>usr = !<span class="self">self</span>.users.is_empty()
+<a href=#87 id=87 data-nosnippet>87</a>            &amp;&amp; subject
+<a href=#88 id=88 data-nosnippet>88</a>                .context
+<a href=#89 id=89 data-nosnippet>89</a>                .user
+<a href=#90 id=90 data-nosnippet>90</a>                .sid
+<a href=#91 id=91 data-nosnippet>91</a>                .as_deref()
+<a href=#92 id=92 data-nosnippet>92</a>                .is_some_and(|sid| <span class="self">self</span>.users.iter().any(|u| u.eq_ignore_ascii_case(sid)));
+<a href=#93 id=93 data-nosnippet>93</a>        ep || grp || usr
+<a href=#94 id=94 data-nosnippet>94</a>    }
+<a href=#95 id=95 data-nosnippet>95</a>}
+<a href=#96 id=96 data-nosnippet>96</a>
+<a href=#97 id=97 data-nosnippet>97</a><span class="doccomment">/// Validation errors for `#124` exclusion objects.
+<a href=#98 id=98 data-nosnippet>98</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
+<a href=#99 id=99 data-nosnippet>99</a></span><span class="kw">pub enum </span>ExclusionError {
+<a href=#100 id=100 data-nosnippet>100</a>    <span class="doccomment">/// Identifier is empty.
+<a href=#101 id=101 data-nosnippet>101</a>    </span>EmptyId,
+<a href=#102 id=102 data-nosnippet>102</a>    <span class="doccomment">/// Process exclusion has an empty matcher or no exclusion types.
+<a href=#103 id=103 data-nosnippet>103</a>    </span>InvalidProcessExclusion(<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str),
+<a href=#104 id=104 data-nosnippet>104</a>    <span class="doccomment">/// Name-only process exclusions are disallowed in strict mode (#124).
+<a href=#105 id=105 data-nosnippet>105</a>    </span>NameOnlyForbiddenInStrictMode,
+<a href=#106 id=106 data-nosnippet>106</a>    <span class="doccomment">/// Path exclusion has an empty pattern or no flags.
+<a href=#107 id=107 data-nosnippet>107</a>    </span>InvalidPathExclusion(<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str),
+<a href=#108 id=108 data-nosnippet>108</a>    <span class="doccomment">/// User-writable path exclusion or `detach_volume` flag requires explicit
+<a href=#109 id=109 data-nosnippet>109</a>    /// critical risk acknowledgement and an `exception.critical` approver (#124).
+<a href=#110 id=110 data-nosnippet>110</a>    </span>CriticalApprovalRequired,
+<a href=#111 id=111 data-nosnippet>111</a>    <span class="doccomment">/// Weekly schedule slot or time zone is invalid.
+<a href=#112 id=112 data-nosnippet>112</a>    </span>InvalidSchedule(String),
+<a href=#113 id=113 data-nosnippet>113</a>    <span class="doccomment">/// Policy suspension principals, duration (&gt;8h), or excluded modules are invalid.
+<a href=#114 id=114 data-nosnippet>114</a>    </span>InvalidPolicySuspension(<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str),
+<a href=#115 id=115 data-nosnippet>115</a>    <span class="doccomment">/// Kill-switch targets a protected module that can never be disabled (#124).
+<a href=#116 id=116 data-nosnippet>116</a>    </span>ForbiddenKillSwitchModule(String),
+<a href=#117 id=117 data-nosnippet>117</a>    <span class="doccomment">/// Kill-switch duration exceeds 24 hours or ends before it starts (#124).
+<a href=#118 id=118 data-nosnippet>118</a>    </span>InvalidKillSwitchDuration,
+<a href=#119 id=119 data-nosnippet>119</a>    <span class="doccomment">/// Kill-switch requires an approver with `exception.critical` permission.
+<a href=#120 id=120 data-nosnippet>120</a>    </span>KillSwitchApproverRequired,
+<a href=#121 id=121 data-nosnippet>121</a>}
+<a href=#122 id=122 data-nosnippet>122</a>
+<a href=#123 id=123 data-nosnippet>123</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>ExclusionError {
+<a href=#124 id=124 data-nosnippet>124</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
+<a href=#125 id=125 data-nosnippet>125</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#126 id=126 data-nosnippet>126</a>            <span class="self">Self</span>::EmptyId =&gt; f.write_str(<span class="string">"exclusion ID must not be empty"</span>),
+<a href=#127 id=127 data-nosnippet>127</a>            <span class="self">Self</span>::InvalidProcessExclusion(msg) =&gt; <span class="macro">write!</span>(f, <span class="string">"invalid process exclusion: {msg}"</span>),
+<a href=#128 id=128 data-nosnippet>128</a>            <span class="self">Self</span>::NameOnlyForbiddenInStrictMode =&gt; {
+<a href=#129 id=129 data-nosnippet>129</a>                f.write_str(<span class="string">"name-only process exclusions are disabled in strict mode (#124)"</span>)
+<a href=#130 id=130 data-nosnippet>130</a>            }
+<a href=#131 id=131 data-nosnippet>131</a>            <span class="self">Self</span>::InvalidPathExclusion(msg) =&gt; <span class="macro">write!</span>(f, <span class="string">"invalid path exclusion: {msg}"</span>),
+<a href=#132 id=132 data-nosnippet>132</a>            <span class="self">Self</span>::CriticalApprovalRequired =&gt; f.write_str(
+<a href=#133 id=133 data-nosnippet>133</a>                <span class="string">"user-writable path exclusion or detach_volume requires critical risk acknowledgement and exception.critical approval (#124)"</span>,
+<a href=#134 id=134 data-nosnippet>134</a>            ),
+<a href=#135 id=135 data-nosnippet>135</a>            <span class="self">Self</span>::InvalidSchedule(msg) =&gt; <span class="macro">write!</span>(f, <span class="string">"invalid timed-allow schedule: {msg}"</span>),
+<a href=#136 id=136 data-nosnippet>136</a>            <span class="self">Self</span>::InvalidPolicySuspension(msg) =&gt; <span class="macro">write!</span>(f, <span class="string">"invalid policy suspension: {msg}"</span>),
+<a href=#137 id=137 data-nosnippet>137</a>            <span class="self">Self</span>::ForbiddenKillSwitchModule(m) =&gt; {
+<a href=#138 id=138 data-nosnippet>138</a>                <span class="macro">write!</span>(f, <span class="string">"module '{m}' cannot be disabled by a kill-switch (#124)"</span>)
+<a href=#139 id=139 data-nosnippet>139</a>            }
+<a href=#140 id=140 data-nosnippet>140</a>            <span class="self">Self</span>::InvalidKillSwitchDuration =&gt; {
+<a href=#141 id=141 data-nosnippet>141</a>                f.write_str(<span class="string">"module kill-switch duration must be between 1s and 24h (#124)"</span>)
+<a href=#142 id=142 data-nosnippet>142</a>            }
+<a href=#143 id=143 data-nosnippet>143</a>            <span class="self">Self</span>::KillSwitchApproverRequired =&gt; {
+<a href=#144 id=144 data-nosnippet>144</a>                f.write_str(<span class="string">"module kill-switch requires an exception.critical approver (#124)"</span>)
+<a href=#145 id=145 data-nosnippet>145</a>            }
+<a href=#146 id=146 data-nosnippet>146</a>        }
+<a href=#147 id=147 data-nosnippet>147</a>    }
+<a href=#148 id=148 data-nosnippet>148</a>}
+<a href=#149 id=149 data-nosnippet>149</a>
+<a href=#150 id=150 data-nosnippet>150</a><span class="kw">impl </span>std::error::Error <span class="kw">for </span>ExclusionError {}
+<a href=#151 id=151 data-nosnippet>151</a>
+<a href=#152 id=152 data-nosnippet>152</a><span class="doccomment">/// How a [`ProcessExclusion`] identifies its process (#124).
+<a href=#153 id=153 data-nosnippet>153</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#154 id=154 data-nosnippet>154</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#155 id=155 data-nosnippet>155</a></span><span class="kw">pub enum </span>ProcessMatcher {
+<a href=#156 id=156 data-nosnippet>156</a>    <span class="doccomment">/// Recommended: full path plus trusted signer publisher.
+<a href=#157 id=157 data-nosnippet>157</a>    </span>PathAndSigner {
+<a href=#158 id=158 data-nosnippet>158</a>        <span class="doccomment">/// Full path or wildcard pattern.
+<a href=#159 id=159 data-nosnippet>159</a>        </span>path: String,
+<a href=#160 id=160 data-nosnippet>160</a>        <span class="doccomment">/// Signer publisher name.
+<a href=#161 id=161 data-nosnippet>161</a>        </span>publisher: String,
+<a href=#162 id=162 data-nosnippet>162</a>    },
+<a href=#163 id=163 data-nosnippet>163</a>    <span class="doccomment">/// Full image path pattern without signer anchor.
+<a href=#164 id=164 data-nosnippet>164</a>    </span>PathOnly(String),
+<a href=#165 id=165 data-nosnippet>165</a>    <span class="doccomment">/// Bare executable file name (high risk; forbidden in strict mode).
+<a href=#166 id=166 data-nosnippet>166</a>    </span>NameOnly(String),
+<a href=#167 id=167 data-nosnippet>167</a>}
+<a href=#168 id=168 data-nosnippet>168</a>
+<a href=#169 id=169 data-nosnippet>169</a><span class="kw">impl </span>ProcessMatcher {
+<a href=#170 id=170 data-nosnippet>170</a>    <span class="doccomment">/// Returns `true` if `subject` matches this process identity.
+<a href=#171 id=171 data-nosnippet>171</a>    </span><span class="attr">#[must_use]
+<a href=#172 id=172 data-nosnippet>172</a>    </span><span class="kw">pub fn </span>matches(<span class="kw-2">&amp;</span><span class="self">self</span>, subject: <span class="kw-2">&amp;</span>Subject&lt;<span class="lifetime">'_</span>&gt;) -&gt; bool {
+<a href=#173 id=173 data-nosnippet>173</a>        <span class="kw">let </span>path = subject
+<a href=#174 id=174 data-nosnippet>174</a>            .facts
+<a href=#175 id=175 data-nosnippet>175</a>            .path
+<a href=#176 id=176 data-nosnippet>176</a>            .as_ref()
+<a href=#177 id=177 data-nosnippet>177</a>            .map(|p| p.path.as_str())
+<a href=#178 id=178 data-nosnippet>178</a>            .or(subject.context.process.parent.path.as_deref());
+<a href=#179 id=179 data-nosnippet>179</a>        <span class="kw">let </span>name = subject
+<a href=#180 id=180 data-nosnippet>180</a>            .facts
+<a href=#181 id=181 data-nosnippet>181</a>            .path
+<a href=#182 id=182 data-nosnippet>182</a>            .as_ref()
+<a href=#183 id=183 data-nosnippet>183</a>            .and_then(|p| p.path.file_name())
+<a href=#184 id=184 data-nosnippet>184</a>            .or(subject.context.process.parent.file_name.as_deref());
+<a href=#185 id=185 data-nosnippet>185</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#186 id=186 data-nosnippet>186</a>            <span class="self">Self</span>::PathAndSigner {
+<a href=#187 id=187 data-nosnippet>187</a>                path: pat,
+<a href=#188 id=188 data-nosnippet>188</a>                publisher,
+<a href=#189 id=189 data-nosnippet>189</a>            } =&gt; {
+<a href=#190 id=190 data-nosnippet>190</a>                <span class="kw">let </span>path_ok = path.is_some_and(|p| windows::wildcard_fold_match(pat, p));
+<a href=#191 id=191 data-nosnippet>191</a>                <span class="kw">let </span>signer_ok = subject.facts.signers.as_deref().is_some_and(|signers| {
+<a href=#192 id=192 data-nosnippet>192</a>                    signers.iter().any(|s| {
+<a href=#193 id=193 data-nosnippet>193</a>                        s.status.is_trusted()
+<a href=#194 id=194 data-nosnippet>194</a>                            &amp;&amp; s.publisher
+<a href=#195 id=195 data-nosnippet>195</a>                                .as_deref()
+<a href=#196 id=196 data-nosnippet>196</a>                                .is_some_and(|pub_name| pub_name.eq_ignore_ascii_case(publisher))
+<a href=#197 id=197 data-nosnippet>197</a>                    })
+<a href=#198 id=198 data-nosnippet>198</a>                }) || subject
+<a href=#199 id=199 data-nosnippet>199</a>                    .context
+<a href=#200 id=200 data-nosnippet>200</a>                    .process
+<a href=#201 id=201 data-nosnippet>201</a>                    .parent
+<a href=#202 id=202 data-nosnippet>202</a>                    .publisher
+<a href=#203 id=203 data-nosnippet>203</a>                    .as_deref()
+<a href=#204 id=204 data-nosnippet>204</a>                    .is_some_and(|p| p.eq_ignore_ascii_case(publisher));
+<a href=#205 id=205 data-nosnippet>205</a>                path_ok &amp;&amp; signer_ok
+<a href=#206 id=206 data-nosnippet>206</a>            }
+<a href=#207 id=207 data-nosnippet>207</a>            <span class="self">Self</span>::PathOnly(pat) =&gt; path.is_some_and(|p| windows::wildcard_fold_match(pat, p)),
+<a href=#208 id=208 data-nosnippet>208</a>            <span class="self">Self</span>::NameOnly(want) =&gt; name.is_some_and(|n| {
+<a href=#209 id=209 data-nosnippet>209</a>                palisade_core::upcase::fold(n) == palisade_core::upcase::fold(want)
+<a href=#210 id=210 data-nosnippet>210</a>            }),
+<a href=#211 id=211 data-nosnippet>211</a>        }
+<a href=#212 id=212 data-nosnippet>212</a>    }
+<a href=#213 id=213 data-nosnippet>213</a>}
+<a href=#214 id=214 data-nosnippet>214</a>
+<a href=#215 id=215 data-nosnippet>215</a><span class="doccomment">/// Capabilities exempted by a [`ProcessExclusion`] (#124).
+<a href=#216 id=216 data-nosnippet>216</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+<a href=#217 id=217 data-nosnippet>217</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#218 id=218 data-nosnippet>218</a></span><span class="kw">pub enum </span>ProcessExclusionType {
+<a href=#219 id=219 data-nosnippet>219</a>    <span class="doccomment">/// Children of the excluded process bypass evaluation (except blocklists).
+<a href=#220 id=220 data-nosnippet>220</a>    </span>ExecuteChildren,
+<a href=#221 id=221 data-nosnippet>221</a>    <span class="doccomment">/// Writes are not tagged and not evaluated by change control.
+<a href=#222 id=222 data-nosnippet>222</a>    </span>InstallTagging,
+<a href=#223 id=223 data-nosnippet>223</a>    <span class="doccomment">/// Script control skipped for this process.
+<a href=#224 id=224 data-nosnippet>224</a>    </span>ScriptControl,
+<a href=#225 id=225 data-nosnippet>225</a>    <span class="doccomment">/// DLL control skipped for this process.
+<a href=#226 id=226 data-nosnippet>226</a>    </span>DllControl,
+<a href=#227 id=227 data-nosnippet>227</a>    <span class="doccomment">/// Containment skipped for this process.
+<a href=#228 id=228 data-nosnippet>228</a>    </span>Containment,
+<a href=#229 id=229 data-nosnippet>229</a>    <span class="doccomment">/// Non-block telemetry events suppressed (suppressing `blocked` events is forbidden).
+<a href=#230 id=230 data-nosnippet>230</a>    </span>Telemetry,
+<a href=#231 id=231 data-nosnippet>231</a>}
+<a href=#232 id=232 data-nosnippet>232</a>
+<a href=#233 id=233 data-nosnippet>233</a><span class="doccomment">/// Process exclusion (#124).
+<a href=#234 id=234 data-nosnippet>234</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#235 id=235 data-nosnippet>235</a></span><span class="kw">pub struct </span>ProcessExclusion {
+<a href=#236 id=236 data-nosnippet>236</a>    <span class="doccomment">/// Unique exclusion identifier.
+<a href=#237 id=237 data-nosnippet>237</a>    </span><span class="kw">pub </span>id: String,
+<a href=#238 id=238 data-nosnippet>238</a>    <span class="doccomment">/// Process matcher (`PathAndSigner` recommended; `NameOnly` rejected in strict mode).
+<a href=#239 id=239 data-nosnippet>239</a>    </span><span class="kw">pub </span>process: ProcessMatcher,
+<a href=#240 id=240 data-nosnippet>240</a>    <span class="doccomment">/// Optional target file path qualifier.
+<a href=#241 id=241 data-nosnippet>241</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#242 id=242 data-nosnippet>242</a>    </span><span class="kw">pub </span>file_path: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#243 id=243 data-nosnippet>243</a>    <span class="doccomment">/// Non-empty set of excluded capabilities.
+<a href=#244 id=244 data-nosnippet>244</a>    </span><span class="kw">pub </span>types: BTreeSet&lt;ProcessExclusionType&gt;,
+<a href=#245 id=245 data-nosnippet>245</a>    <span class="doccomment">/// Target scope.
+<a href=#246 id=246 data-nosnippet>246</a>    </span><span class="attr">#[serde(default)]
+<a href=#247 id=247 data-nosnippet>247</a>    </span><span class="kw">pub </span>scope: RelaxationScope,
+<a href=#248 id=248 data-nosnippet>248</a>    <span class="doccomment">/// Optional expiry timestamp (`None` = governed by register).
+<a href=#249 id=249 data-nosnippet>249</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#250 id=250 data-nosnippet>250</a>    </span><span class="kw">pub </span>expires_at: <span class="prelude-ty">Option</span>&lt;Timestamp&gt;,
+<a href=#251 id=251 data-nosnippet>251</a>}
+<a href=#252 id=252 data-nosnippet>252</a>
+<a href=#253 id=253 data-nosnippet>253</a><span class="kw">impl </span>ProcessExclusion {
+<a href=#254 id=254 data-nosnippet>254</a>    <span class="doccomment">/// Validates this process exclusion under `strict_mode`.
+<a href=#255 id=255 data-nosnippet>255</a>    ///
+<a href=#256 id=256 data-nosnippet>256</a>    /// Returns a list of non-fatal warnings (e.g. name-only matching when
+<a href=#257 id=257 data-nosnippet>257</a>    /// `strict_mode == false`).
+<a href=#258 id=258 data-nosnippet>258</a>    ///
+<a href=#259 id=259 data-nosnippet>259</a>    /// # Errors
+<a href=#260 id=260 data-nosnippet>260</a>    ///
+<a href=#261 id=261 data-nosnippet>261</a>    /// Returns [`ExclusionError`] if the exclusion is malformed or uses
+<a href=#262 id=262 data-nosnippet>262</a>    /// `NameOnly` in strict mode.
+<a href=#263 id=263 data-nosnippet>263</a>    </span><span class="kw">pub fn </span>validate(<span class="kw-2">&amp;</span><span class="self">self</span>, strict_mode: bool) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str&gt;, ExclusionError&gt; {
+<a href=#264 id=264 data-nosnippet>264</a>        <span class="kw">if </span><span class="self">self</span>.id.trim().is_empty() {
+<a href=#265 id=265 data-nosnippet>265</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::EmptyId);
+<a href=#266 id=266 data-nosnippet>266</a>        }
+<a href=#267 id=267 data-nosnippet>267</a>        <span class="kw">if </span><span class="self">self</span>.types.is_empty() {
+<a href=#268 id=268 data-nosnippet>268</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidProcessExclusion(
+<a href=#269 id=269 data-nosnippet>269</a>                <span class="string">"at least one exclusion type is required"</span>,
+<a href=#270 id=270 data-nosnippet>270</a>            ));
+<a href=#271 id=271 data-nosnippet>271</a>        }
+<a href=#272 id=272 data-nosnippet>272</a>        <span class="kw">let </span><span class="kw-2">mut </span>warnings = Vec::new();
+<a href=#273 id=273 data-nosnippet>273</a>        <span class="kw">match </span><span class="kw-2">&amp;</span><span class="self">self</span>.process {
+<a href=#274 id=274 data-nosnippet>274</a>            ProcessMatcher::PathAndSigner { path, publisher } =&gt; {
+<a href=#275 id=275 data-nosnippet>275</a>                <span class="kw">if </span>path.trim().is_empty() || publisher.trim().is_empty() {
+<a href=#276 id=276 data-nosnippet>276</a>                    <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidProcessExclusion(
+<a href=#277 id=277 data-nosnippet>277</a>                        <span class="string">"path and publisher must be non-empty"</span>,
+<a href=#278 id=278 data-nosnippet>278</a>                    ));
+<a href=#279 id=279 data-nosnippet>279</a>                }
+<a href=#280 id=280 data-nosnippet>280</a>            }
+<a href=#281 id=281 data-nosnippet>281</a>            ProcessMatcher::PathOnly(path) =&gt; {
+<a href=#282 id=282 data-nosnippet>282</a>                <span class="kw">if </span>path.trim().is_empty() {
+<a href=#283 id=283 data-nosnippet>283</a>                    <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidProcessExclusion(
+<a href=#284 id=284 data-nosnippet>284</a>                        <span class="string">"path must be non-empty"</span>,
+<a href=#285 id=285 data-nosnippet>285</a>                    ));
+<a href=#286 id=286 data-nosnippet>286</a>                }
+<a href=#287 id=287 data-nosnippet>287</a>                warnings.push(<span class="string">"path_only_process_exclusion_without_signer"</span>);
+<a href=#288 id=288 data-nosnippet>288</a>            }
+<a href=#289 id=289 data-nosnippet>289</a>            ProcessMatcher::NameOnly(name) =&gt; {
+<a href=#290 id=290 data-nosnippet>290</a>                <span class="kw">if </span>name.trim().is_empty() {
+<a href=#291 id=291 data-nosnippet>291</a>                    <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidProcessExclusion(
+<a href=#292 id=292 data-nosnippet>292</a>                        <span class="string">"process name must be non-empty"</span>,
+<a href=#293 id=293 data-nosnippet>293</a>                    ));
+<a href=#294 id=294 data-nosnippet>294</a>                }
+<a href=#295 id=295 data-nosnippet>295</a>                <span class="kw">if </span>strict_mode {
+<a href=#296 id=296 data-nosnippet>296</a>                    <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::NameOnlyForbiddenInStrictMode);
+<a href=#297 id=297 data-nosnippet>297</a>                }
+<a href=#298 id=298 data-nosnippet>298</a>                warnings.push(<span class="string">"name_only_process_exclusion_high_risk"</span>);
+<a href=#299 id=299 data-nosnippet>299</a>            }
+<a href=#300 id=300 data-nosnippet>300</a>        }
+<a href=#301 id=301 data-nosnippet>301</a>        <span class="prelude-val">Ok</span>(warnings)
+<a href=#302 id=302 data-nosnippet>302</a>    }
+<a href=#303 id=303 data-nosnippet>303</a>
+<a href=#304 id=304 data-nosnippet>304</a>    <span class="doccomment">/// Per `#124`, suppressing `blocked` events is never permitted even when
+<a href=#305 id=305 data-nosnippet>305</a>    /// `ProcessExclusionType::Telemetry` is set.
+<a href=#306 id=306 data-nosnippet>306</a>    </span><span class="attr">#[must_use]
+<a href=#307 id=307 data-nosnippet>307</a>    </span><span class="kw">pub const fn </span>suppresses_blocked_events(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; bool {
+<a href=#308 id=308 data-nosnippet>308</a>        <span class="bool-val">false
+<a href=#309 id=309 data-nosnippet>309</a>    </span>}
+<a href=#310 id=310 data-nosnippet>310</a>}
+<a href=#311 id=311 data-nosnippet>311</a>
+<a href=#312 id=312 data-nosnippet>312</a><span class="kw">impl </span>Relaxation <span class="kw">for </span>ProcessExclusion {
+<a href=#313 id=313 data-nosnippet>313</a>    <span class="kw">fn </span>relaxation_kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; RelaxationKind {
+<a href=#314 id=314 data-nosnippet>314</a>        RelaxationKind::ProcessExclusion
+<a href=#315 id=315 data-nosnippet>315</a>    }
+<a href=#316 id=316 data-nosnippet>316</a>
+<a href=#317 id=317 data-nosnippet>317</a>    <span class="kw">fn </span>relaxation_id(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>str {
+<a href=#318 id=318 data-nosnippet>318</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.id
+<a href=#319 id=319 data-nosnippet>319</a>    }
+<a href=#320 id=320 data-nosnippet>320</a>
+<a href=#321 id=321 data-nosnippet>321</a>    <span class="kw">fn </span>would_relax(<span class="kw-2">&amp;</span><span class="self">self</span>, subject: <span class="kw-2">&amp;</span>Subject&lt;<span class="lifetime">'_</span>&gt;, now: Timestamp) -&gt; bool {
+<a href=#322 id=322 data-nosnippet>322</a>        <span class="kw">if </span><span class="self">self</span>.expires_at.is_some_and(|exp| now.<span class="number">0 </span>&gt;= exp.<span class="number">0</span>) {
+<a href=#323 id=323 data-nosnippet>323</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#324 id=324 data-nosnippet>324</a>        }
+<a href=#325 id=325 data-nosnippet>325</a>        <span class="kw">if </span>!<span class="self">self</span>.scope.matches(subject) || !<span class="self">self</span>.process.matches(subject) {
+<a href=#326 id=326 data-nosnippet>326</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#327 id=327 data-nosnippet>327</a>        }
+<a href=#328 id=328 data-nosnippet>328</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(fp) = <span class="kw-2">&amp;</span><span class="self">self</span>.file_path {
+<a href=#329 id=329 data-nosnippet>329</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(actual) = subject.facts.path.as_ref().map(|p| p.path.as_str()) <span class="kw">else </span>{
+<a href=#330 id=330 data-nosnippet>330</a>                <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#331 id=331 data-nosnippet>331</a>            };
+<a href=#332 id=332 data-nosnippet>332</a>            <span class="kw">if </span>!windows::wildcard_fold_match(fp, actual) {
+<a href=#333 id=333 data-nosnippet>333</a>                <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#334 id=334 data-nosnippet>334</a>            }
+<a href=#335 id=335 data-nosnippet>335</a>        }
+<a href=#336 id=336 data-nosnippet>336</a>        <span class="bool-val">true
+<a href=#337 id=337 data-nosnippet>337</a>    </span>}
+<a href=#338 id=338 data-nosnippet>338</a>}
+<a href=#339 id=339 data-nosnippet>339</a>
+<a href=#340 id=340 data-nosnippet>340</a><span class="kw">impl </span>RegisteredRelaxation <span class="kw">for </span>ProcessExclusion {
+<a href=#341 id=341 data-nosnippet>341</a>    <span class="kw">fn </span>exception_kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; ExceptionKind {
+<a href=#342 id=342 data-nosnippet>342</a>        ExceptionKind::ProcessExclusion
+<a href=#343 id=343 data-nosnippet>343</a>    }
+<a href=#344 id=344 data-nosnippet>344</a>
+<a href=#345 id=345 data-nosnippet>345</a>    <span class="kw">fn </span>risk_rating(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; RiskLevel {
+<a href=#346 id=346 data-nosnippet>346</a>        <span class="kw">match </span><span class="kw-2">&amp;</span><span class="self">self</span>.process {
+<a href=#347 id=347 data-nosnippet>347</a>            ProcessMatcher::NameOnly(<span class="kw">_</span>) =&gt; RiskLevel::High,
+<a href=#348 id=348 data-nosnippet>348</a>            <span class="kw">_ if </span><span class="self">self</span>.types.contains(<span class="kw-2">&amp;</span>ProcessExclusionType::ExecuteChildren)
+<a href=#349 id=349 data-nosnippet>349</a>                || <span class="self">self</span>.types.contains(<span class="kw-2">&amp;</span>ProcessExclusionType::ScriptControl)
+<a href=#350 id=350 data-nosnippet>350</a>                || <span class="self">self</span>.types.contains(<span class="kw-2">&amp;</span>ProcessExclusionType::DllControl) =&gt;
+<a href=#351 id=351 data-nosnippet>351</a>            {
+<a href=#352 id=352 data-nosnippet>352</a>                RiskLevel::High
+<a href=#353 id=353 data-nosnippet>353</a>            }
+<a href=#354 id=354 data-nosnippet>354</a>            <span class="kw">_ if </span><span class="self">self</span>.types.contains(<span class="kw-2">&amp;</span>ProcessExclusionType::InstallTagging)
+<a href=#355 id=355 data-nosnippet>355</a>                || <span class="self">self</span>.types.contains(<span class="kw-2">&amp;</span>ProcessExclusionType::Containment) =&gt;
+<a href=#356 id=356 data-nosnippet>356</a>            {
+<a href=#357 id=357 data-nosnippet>357</a>                RiskLevel::Medium
+<a href=#358 id=358 data-nosnippet>358</a>            }
+<a href=#359 id=359 data-nosnippet>359</a>            <span class="kw">_ </span>=&gt; RiskLevel::Low,
+<a href=#360 id=360 data-nosnippet>360</a>        }
+<a href=#361 id=361 data-nosnippet>361</a>    }
+<a href=#362 id=362 data-nosnippet>362</a>}
+<a href=#363 id=363 data-nosnippet>363</a>
+<a href=#364 id=364 data-nosnippet>364</a><span class="doccomment">/// Risk-rated flags for a [`PathExclusion`] (#124).
+<a href=#365 id=365 data-nosnippet>365</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+<a href=#366 id=366 data-nosnippet>366</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#367 id=367 data-nosnippet>367</a></span><span class="kw">pub enum </span>PathExclusionFlag {
+<a href=#368 id=368 data-nosnippet>368</a>    <span class="doccomment">/// Skip execution evaluation (except mandatory blocklists) — **high** risk.
+<a href=#369 id=369 data-nosnippet>369</a>    </span>SkipExecuteEvaluation,
+<a href=#370 id=370 data-nosnippet>370</a>    <span class="doccomment">/// Skip script control — **high** risk.
+<a href=#371 id=371 data-nosnippet>371</a>    </span>SkipScriptControl,
+<a href=#372 id=372 data-nosnippet>372</a>    <span class="doccomment">/// Skip DLL control — **high** risk.
+<a href=#373 id=373 data-nosnippet>373</a>    </span>SkipDllControl,
+<a href=#374 id=374 data-nosnippet>374</a>    <span class="doccomment">/// Skip origin tagging — **medium** risk.
+<a href=#375 id=375 data-nosnippet>375</a>    </span>SkipOriginTagging,
+<a href=#376 id=376 data-nosnippet>376</a>    <span class="doccomment">/// Skip change control — **medium** risk.
+<a href=#377 id=377 data-nosnippet>377</a>    </span>SkipChangeControl,
+<a href=#378 id=378 data-nosnippet>378</a>    <span class="doccomment">/// Skip non-block telemetry — **low** risk.
+<a href=#379 id=379 data-nosnippet>379</a>    </span>SkipTelemetry,
+<a href=#380 id=380 data-nosnippet>380</a>    <span class="doccomment">/// Detach minifilter from volume — **critical** risk.
+<a href=#381 id=381 data-nosnippet>381</a>    </span>DetachVolume,
+<a href=#382 id=382 data-nosnippet>382</a>}
+<a href=#383 id=383 data-nosnippet>383</a>
+<a href=#384 id=384 data-nosnippet>384</a><span class="kw">impl </span>PathExclusionFlag {
+<a href=#385 id=385 data-nosnippet>385</a>    <span class="doccomment">/// Fixed risk rating for this flag (#124).
+<a href=#386 id=386 data-nosnippet>386</a>    </span><span class="attr">#[must_use]
+<a href=#387 id=387 data-nosnippet>387</a>    </span><span class="kw">pub const fn </span>risk_rating(<span class="self">self</span>) -&gt; RiskLevel {
+<a href=#388 id=388 data-nosnippet>388</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#389 id=389 data-nosnippet>389</a>            <span class="self">Self</span>::SkipTelemetry =&gt; RiskLevel::Low,
+<a href=#390 id=390 data-nosnippet>390</a>            <span class="self">Self</span>::SkipOriginTagging | <span class="self">Self</span>::SkipChangeControl =&gt; RiskLevel::Medium,
+<a href=#391 id=391 data-nosnippet>391</a>            <span class="self">Self</span>::SkipExecuteEvaluation | <span class="self">Self</span>::SkipScriptControl | <span class="self">Self</span>::SkipDllControl =&gt; {
+<a href=#392 id=392 data-nosnippet>392</a>                RiskLevel::High
+<a href=#393 id=393 data-nosnippet>393</a>            }
+<a href=#394 id=394 data-nosnippet>394</a>            <span class="self">Self</span>::DetachVolume =&gt; RiskLevel::Critical,
+<a href=#395 id=395 data-nosnippet>395</a>        }
+<a href=#396 id=396 data-nosnippet>396</a>    }
+<a href=#397 id=397 data-nosnippet>397</a>}
+<a href=#398 id=398 data-nosnippet>398</a>
+<a href=#399 id=399 data-nosnippet>399</a><span class="doccomment">/// Path exclusion with explicit risk flags and `user_writable` ACL gate (#124).
+<a href=#400 id=400 data-nosnippet>400</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#401 id=401 data-nosnippet>401</a></span><span class="kw">pub struct </span>PathExclusion {
+<a href=#402 id=402 data-nosnippet>402</a>    <span class="doccomment">/// Unique exclusion identifier.
+<a href=#403 id=403 data-nosnippet>403</a>    </span><span class="kw">pub </span>id: String,
+<a href=#404 id=404 data-nosnippet>404</a>    <span class="doccomment">/// Path pattern (supports `*` and `?` wildcards, NTFS case-folded).
+<a href=#405 id=405 data-nosnippet>405</a>    </span><span class="kw">pub </span>path: String,
+<a href=#406 id=406 data-nosnippet>406</a>    <span class="doccomment">/// Non-empty set of risk-rated exclusion flags.
+<a href=#407 id=407 data-nosnippet>407</a>    </span><span class="kw">pub </span>flags: BTreeSet&lt;PathExclusionFlag&gt;,
+<a href=#408 id=408 data-nosnippet>408</a>    <span class="doccomment">/// Whether the `#116` ACL scanner found this path user-writable by non-admins.
+<a href=#409 id=409 data-nosnippet>409</a>    </span><span class="attr">#[serde(default)]
+<a href=#410 id=410 data-nosnippet>410</a>    </span><span class="kw">pub </span>user_writable: bool,
+<a href=#411 id=411 data-nosnippet>411</a>    <span class="doccomment">/// Explicit acknowledgement of critical risk (required for `user_writable` or `detach_volume`).
+<a href=#412 id=412 data-nosnippet>412</a>    </span><span class="attr">#[serde(default)]
+<a href=#413 id=413 data-nosnippet>413</a>    </span><span class="kw">pub </span>critical_risk_acknowledged: bool,
+<a href=#414 id=414 data-nosnippet>414</a>    <span class="doccomment">/// Approver carrying `exception.critical` permission (required for `user_writable` or `detach_volume`).
+<a href=#415 id=415 data-nosnippet>415</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#416 id=416 data-nosnippet>416</a>    </span><span class="kw">pub </span>critical_approver: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#417 id=417 data-nosnippet>417</a>    <span class="doccomment">/// Target scope.
+<a href=#418 id=418 data-nosnippet>418</a>    </span><span class="attr">#[serde(default)]
+<a href=#419 id=419 data-nosnippet>419</a>    </span><span class="kw">pub </span>scope: RelaxationScope,
+<a href=#420 id=420 data-nosnippet>420</a>    <span class="doccomment">/// Optional expiry timestamp.
+<a href=#421 id=421 data-nosnippet>421</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#422 id=422 data-nosnippet>422</a>    </span><span class="kw">pub </span>expires_at: <span class="prelude-ty">Option</span>&lt;Timestamp&gt;,
+<a href=#423 id=423 data-nosnippet>423</a>}
+<a href=#424 id=424 data-nosnippet>424</a>
+<a href=#425 id=425 data-nosnippet>425</a><span class="kw">impl </span>PathExclusion {
+<a href=#426 id=426 data-nosnippet>426</a>    <span class="doccomment">/// Effective risk rating: [`RiskLevel::Critical`] if `user_writable` or
+<a href=#427 id=427 data-nosnippet>427</a>    /// `detach_volume`, otherwise the highest risk among configured `flags`.
+<a href=#428 id=428 data-nosnippet>428</a>    </span><span class="attr">#[must_use]
+<a href=#429 id=429 data-nosnippet>429</a>    </span><span class="kw">pub fn </span>effective_risk(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; RiskLevel {
+<a href=#430 id=430 data-nosnippet>430</a>        <span class="kw">if </span><span class="self">self</span>.user_writable {
+<a href=#431 id=431 data-nosnippet>431</a>            <span class="kw">return </span>RiskLevel::Critical;
+<a href=#432 id=432 data-nosnippet>432</a>        }
+<a href=#433 id=433 data-nosnippet>433</a>        <span class="self">self</span>.flags
+<a href=#434 id=434 data-nosnippet>434</a>            .iter()
+<a href=#435 id=435 data-nosnippet>435</a>            .map(|f| f.risk_rating())
+<a href=#436 id=436 data-nosnippet>436</a>            .max()
+<a href=#437 id=437 data-nosnippet>437</a>            .unwrap_or(RiskLevel::Low)
+<a href=#438 id=438 data-nosnippet>438</a>    }
+<a href=#439 id=439 data-nosnippet>439</a>
+<a href=#440 id=440 data-nosnippet>440</a>    <span class="doccomment">/// Validates this path exclusion, enforcing the `#124` `user_writable` ACL
+<a href=#441 id=441 data-nosnippet>441</a>    /// rejection gate unless critical risk is acknowledged and signed off by an
+<a href=#442 id=442 data-nosnippet>442</a>    /// `exception.critical` approver.
+<a href=#443 id=443 data-nosnippet>443</a>    ///
+<a href=#444 id=444 data-nosnippet>444</a>    /// # Errors
+<a href=#445 id=445 data-nosnippet>445</a>    ///
+<a href=#446 id=446 data-nosnippet>446</a>    /// Returns [`ExclusionError`] on any violation.
+<a href=#447 id=447 data-nosnippet>447</a>    </span><span class="kw">pub fn </span>validate(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;(), ExclusionError&gt; {
+<a href=#448 id=448 data-nosnippet>448</a>        <span class="kw">if </span><span class="self">self</span>.id.trim().is_empty() {
+<a href=#449 id=449 data-nosnippet>449</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::EmptyId);
+<a href=#450 id=450 data-nosnippet>450</a>        }
+<a href=#451 id=451 data-nosnippet>451</a>        <span class="kw">if </span><span class="self">self</span>.path.trim().is_empty() {
+<a href=#452 id=452 data-nosnippet>452</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidPathExclusion(
+<a href=#453 id=453 data-nosnippet>453</a>                <span class="string">"path pattern must not be empty"</span>,
+<a href=#454 id=454 data-nosnippet>454</a>            ));
+<a href=#455 id=455 data-nosnippet>455</a>        }
+<a href=#456 id=456 data-nosnippet>456</a>        <span class="kw">if </span><span class="self">self</span>.flags.is_empty() {
+<a href=#457 id=457 data-nosnippet>457</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidPathExclusion(
+<a href=#458 id=458 data-nosnippet>458</a>                <span class="string">"at least one path exclusion flag is required"</span>,
+<a href=#459 id=459 data-nosnippet>459</a>            ));
+<a href=#460 id=460 data-nosnippet>460</a>        }
+<a href=#461 id=461 data-nosnippet>461</a>        <span class="kw">let </span>needs_critical =
+<a href=#462 id=462 data-nosnippet>462</a>            <span class="self">self</span>.user_writable || <span class="self">self</span>.flags.contains(<span class="kw-2">&amp;</span>PathExclusionFlag::DetachVolume);
+<a href=#463 id=463 data-nosnippet>463</a>        <span class="kw">if </span>needs_critical {
+<a href=#464 id=464 data-nosnippet>464</a>            <span class="kw">let </span>has_approver = <span class="self">self
+<a href=#465 id=465 data-nosnippet>465</a>                </span>.critical_approver
+<a href=#466 id=466 data-nosnippet>466</a>                .as_deref()
+<a href=#467 id=467 data-nosnippet>467</a>                .is_some_and(|a| !a.trim().is_empty());
+<a href=#468 id=468 data-nosnippet>468</a>            <span class="kw">if </span>!<span class="self">self</span>.critical_risk_acknowledged || !has_approver {
+<a href=#469 id=469 data-nosnippet>469</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::CriticalApprovalRequired);
+<a href=#470 id=470 data-nosnippet>470</a>            }
+<a href=#471 id=471 data-nosnippet>471</a>        }
+<a href=#472 id=472 data-nosnippet>472</a>        <span class="prelude-val">Ok</span>(())
+<a href=#473 id=473 data-nosnippet>473</a>    }
+<a href=#474 id=474 data-nosnippet>474</a>}
+<a href=#475 id=475 data-nosnippet>475</a>
+<a href=#476 id=476 data-nosnippet>476</a><span class="kw">impl </span>Relaxation <span class="kw">for </span>PathExclusion {
+<a href=#477 id=477 data-nosnippet>477</a>    <span class="kw">fn </span>relaxation_kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; RelaxationKind {
+<a href=#478 id=478 data-nosnippet>478</a>        RelaxationKind::PathExclusion
+<a href=#479 id=479 data-nosnippet>479</a>    }
+<a href=#480 id=480 data-nosnippet>480</a>
+<a href=#481 id=481 data-nosnippet>481</a>    <span class="kw">fn </span>relaxation_id(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>str {
+<a href=#482 id=482 data-nosnippet>482</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.id
+<a href=#483 id=483 data-nosnippet>483</a>    }
+<a href=#484 id=484 data-nosnippet>484</a>
+<a href=#485 id=485 data-nosnippet>485</a>    <span class="kw">fn </span>would_relax(<span class="kw-2">&amp;</span><span class="self">self</span>, subject: <span class="kw-2">&amp;</span>Subject&lt;<span class="lifetime">'_</span>&gt;, now: Timestamp) -&gt; bool {
+<a href=#486 id=486 data-nosnippet>486</a>        <span class="kw">if </span><span class="self">self</span>.validate().is_err() {
+<a href=#487 id=487 data-nosnippet>487</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#488 id=488 data-nosnippet>488</a>        }
+<a href=#489 id=489 data-nosnippet>489</a>        <span class="kw">if </span><span class="self">self</span>.expires_at.is_some_and(|exp| now.<span class="number">0 </span>&gt;= exp.<span class="number">0</span>) {
+<a href=#490 id=490 data-nosnippet>490</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#491 id=491 data-nosnippet>491</a>        }
+<a href=#492 id=492 data-nosnippet>492</a>        <span class="kw">if </span>!<span class="self">self</span>.scope.matches(subject) {
+<a href=#493 id=493 data-nosnippet>493</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#494 id=494 data-nosnippet>494</a>        }
+<a href=#495 id=495 data-nosnippet>495</a>        subject
+<a href=#496 id=496 data-nosnippet>496</a>            .facts
+<a href=#497 id=497 data-nosnippet>497</a>            .path
+<a href=#498 id=498 data-nosnippet>498</a>            .as_ref()
+<a href=#499 id=499 data-nosnippet>499</a>            .is_some_and(|p| windows::wildcard_fold_match(<span class="kw-2">&amp;</span><span class="self">self</span>.path, p.path.as_str()))
+<a href=#500 id=500 data-nosnippet>500</a>    }
+<a href=#501 id=501 data-nosnippet>501</a>}
+<a href=#502 id=502 data-nosnippet>502</a>
+<a href=#503 id=503 data-nosnippet>503</a><span class="kw">impl </span>RegisteredRelaxation <span class="kw">for </span>PathExclusion {
+<a href=#504 id=504 data-nosnippet>504</a>    <span class="kw">fn </span>exception_kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; ExceptionKind {
+<a href=#505 id=505 data-nosnippet>505</a>        ExceptionKind::PathExclusion
+<a href=#506 id=506 data-nosnippet>506</a>    }
+<a href=#507 id=507 data-nosnippet>507</a>
+<a href=#508 id=508 data-nosnippet>508</a>    <span class="kw">fn </span>risk_rating(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; RiskLevel {
+<a href=#509 id=509 data-nosnippet>509</a>        <span class="self">self</span>.effective_risk()
+<a href=#510 id=510 data-nosnippet>510</a>    }
+<a href=#511 id=511 data-nosnippet>511</a>}
+<a href=#512 id=512 data-nosnippet>512</a>
+<a href=#513 id=513 data-nosnippet>513</a><span class="doccomment">/// One weekday + minute-of-day range inside a [`TimedAllow`] weekly grid (#124).
+<a href=#514 id=514 data-nosnippet>514</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+<a href=#515 id=515 data-nosnippet>515</a></span><span class="kw">pub struct </span>WeeklySlot {
+<a href=#516 id=516 data-nosnippet>516</a>    <span class="doccomment">/// Day of the week.
+<a href=#517 id=517 data-nosnippet>517</a>    </span><span class="kw">pub </span>weekday: Weekday,
+<a href=#518 id=518 data-nosnippet>518</a>    <span class="doccomment">/// Inclusive start minute since midnight (`0..1440`).
+<a href=#519 id=519 data-nosnippet>519</a>    </span><span class="kw">pub </span>start_minute: u16,
+<a href=#520 id=520 data-nosnippet>520</a>    <span class="doccomment">/// Exclusive end minute since midnight (`1..=1440`, must be `&gt; start_minute`).
+<a href=#521 id=521 data-nosnippet>521</a>    </span><span class="kw">pub </span>end_minute: u16,
+<a href=#522 id=522 data-nosnippet>522</a>}
+<a href=#523 id=523 data-nosnippet>523</a>
+<a href=#524 id=524 data-nosnippet>524</a><span class="kw">impl </span>WeeklySlot {
+<a href=#525 id=525 data-nosnippet>525</a>    <span class="doccomment">/// Validates minute bounds (`start_minute &lt; end_minute &lt;= 1440`).
+<a href=#526 id=526 data-nosnippet>526</a>    </span><span class="attr">#[must_use]
+<a href=#527 id=527 data-nosnippet>527</a>    </span><span class="kw">pub const fn </span>is_valid(<span class="self">self</span>) -&gt; bool {
+<a href=#528 id=528 data-nosnippet>528</a>        <span class="self">self</span>.start_minute &lt; <span class="self">self</span>.end_minute &amp;&amp; <span class="self">self</span>.end_minute &lt;= <span class="number">1440
+<a href=#529 id=529 data-nosnippet>529</a>    </span>}
+<a href=#530 id=530 data-nosnippet>530</a>}
+<a href=#531 id=531 data-nosnippet>531</a>
+<a href=#532 id=532 data-nosnippet>532</a><span class="doccomment">/// Time-boxed allow item with a weekly schedule grid evaluated via `jiff` (#124).
+<a href=#533 id=533 data-nosnippet>533</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#534 id=534 data-nosnippet>534</a></span><span class="kw">pub struct </span>TimedAllow {
+<a href=#535 id=535 data-nosnippet>535</a>    <span class="doccomment">/// Unique timed-allow identifier.
+<a href=#536 id=536 data-nosnippet>536</a>    </span><span class="kw">pub </span>id: String,
+<a href=#537 id=537 data-nosnippet>537</a>    <span class="doccomment">/// Underlying allow rule ID governed by this schedule.
+<a href=#538 id=538 data-nosnippet>538</a>    </span><span class="kw">pub </span>allow_rule_id: RuleId,
+<a href=#539 id=539 data-nosnippet>539</a>    <span class="doccomment">/// Weekly access-time grid (weekday + `[start_minute, end_minute)`).
+<a href=#540 id=540 data-nosnippet>540</a>    </span><span class="kw">pub </span>active_schedule: Vec&lt;WeeklySlot&gt;,
+<a href=#541 id=541 data-nosnippet>541</a>    <span class="doccomment">/// IANA time-zone name (resolved from `jiff`'s bundled database) or `"UTC"`.
+<a href=#542 id=542 data-nosnippet>542</a>    </span><span class="kw">pub </span>timezone: String,
+<a href=#543 id=543 data-nosnippet>543</a>    <span class="doccomment">/// Optional start of overall validity (`now &gt;= valid_from`).
+<a href=#544 id=544 data-nosnippet>544</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#545 id=545 data-nosnippet>545</a>    </span><span class="kw">pub </span>valid_from: <span class="prelude-ty">Option</span>&lt;Timestamp&gt;,
+<a href=#546 id=546 data-nosnippet>546</a>    <span class="doccomment">/// Optional end of overall validity (`now &lt; valid_until`).
+<a href=#547 id=547 data-nosnippet>547</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#548 id=548 data-nosnippet>548</a>    </span><span class="kw">pub </span>valid_until: <span class="prelude-ty">Option</span>&lt;Timestamp&gt;,
+<a href=#549 id=549 data-nosnippet>549</a>    <span class="doccomment">/// Target scope.
+<a href=#550 id=550 data-nosnippet>550</a>    </span><span class="attr">#[serde(default)]
+<a href=#551 id=551 data-nosnippet>551</a>    </span><span class="kw">pub </span>scope: RelaxationScope,
+<a href=#552 id=552 data-nosnippet>552</a>}
+<a href=#553 id=553 data-nosnippet>553</a>
+<a href=#554 id=554 data-nosnippet>554</a><span class="kw">impl </span>TimedAllow {
+<a href=#555 id=555 data-nosnippet>555</a>    <span class="doccomment">/// Validates schedule slots, validity bounds, and IANA time-zone name.
+<a href=#556 id=556 data-nosnippet>556</a>    ///
+<a href=#557 id=557 data-nosnippet>557</a>    /// # Errors
+<a href=#558 id=558 data-nosnippet>558</a>    ///
+<a href=#559 id=559 data-nosnippet>559</a>    /// Returns [`ExclusionError`] if any slot, bound, or time zone is invalid.
+<a href=#560 id=560 data-nosnippet>560</a>    </span><span class="kw">pub fn </span>validate(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;TimeZone, ExclusionError&gt; {
+<a href=#561 id=561 data-nosnippet>561</a>        <span class="kw">if </span><span class="self">self</span>.id.trim().is_empty() {
+<a href=#562 id=562 data-nosnippet>562</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::EmptyId);
+<a href=#563 id=563 data-nosnippet>563</a>        }
+<a href=#564 id=564 data-nosnippet>564</a>        <span class="kw">if </span><span class="self">self</span>.active_schedule.is_empty() || !<span class="self">self</span>.active_schedule.iter().all(|s| s.is_valid()) {
+<a href=#565 id=565 data-nosnippet>565</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidSchedule(
+<a href=#566 id=566 data-nosnippet>566</a>                <span class="string">"active_schedule must contain valid slots with start_minute &lt; end_minute &lt;= 1440"
+<a href=#567 id=567 data-nosnippet>567</a>                    </span>.to_owned(),
+<a href=#568 id=568 data-nosnippet>568</a>            ));
+<a href=#569 id=569 data-nosnippet>569</a>        }
+<a href=#570 id=570 data-nosnippet>570</a>        <span class="kw">if let </span>(<span class="prelude-val">Some</span>(from), <span class="prelude-val">Some</span>(until)) = (<span class="self">self</span>.valid_from, <span class="self">self</span>.valid_until)
+<a href=#571 id=571 data-nosnippet>571</a>            &amp;&amp; until.<span class="number">0 </span>&lt;= from.<span class="number">0
+<a href=#572 id=572 data-nosnippet>572</a>        </span>{
+<a href=#573 id=573 data-nosnippet>573</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidSchedule(
+<a href=#574 id=574 data-nosnippet>574</a>                <span class="string">"valid_until must be after valid_from"</span>.to_owned(),
+<a href=#575 id=575 data-nosnippet>575</a>            ));
+<a href=#576 id=576 data-nosnippet>576</a>        }
+<a href=#577 id=577 data-nosnippet>577</a>        <span class="kw">if </span><span class="self">self</span>.timezone.eq_ignore_ascii_case(<span class="string">"utc"</span>) {
+<a href=#578 id=578 data-nosnippet>578</a>            <span class="prelude-val">Ok</span>(TimeZone::UTC)
+<a href=#579 id=579 data-nosnippet>579</a>        } <span class="kw">else </span>{
+<a href=#580 id=580 data-nosnippet>580</a>            TimeZoneDatabase::bundled()
+<a href=#581 id=581 data-nosnippet>581</a>                .get(<span class="kw-2">&amp;</span><span class="self">self</span>.timezone)
+<a href=#582 id=582 data-nosnippet>582</a>                .map_err(|<span class="kw">_</span>| {
+<a href=#583 id=583 data-nosnippet>583</a>                    ExclusionError::InvalidSchedule(<span class="macro">format!</span>(<span class="string">"unknown timezone '{}'"</span>, <span class="self">self</span>.timezone))
+<a href=#584 id=584 data-nosnippet>584</a>                })
+<a href=#585 id=585 data-nosnippet>585</a>        }
+<a href=#586 id=586 data-nosnippet>586</a>    }
+<a href=#587 id=587 data-nosnippet>587</a>
+<a href=#588 id=588 data-nosnippet>588</a>    <span class="doccomment">/// Evaluates whether this timed allow is active at trusted instant `now`
+<a href=#589 id=589 data-nosnippet>589</a>    /// using `jiff`'s bundled IANA time-zone database (DST-safe, no host I/O).
+<a href=#590 id=590 data-nosnippet>590</a>    ///
+<a href=#591 id=591 data-nosnippet>591</a>    /// # Errors
+<a href=#592 id=592 data-nosnippet>592</a>    ///
+<a href=#593 id=593 data-nosnippet>593</a>    /// Returns [`ExclusionError::InvalidSchedule`] if the schedule or instant is invalid.
+<a href=#594 id=594 data-nosnippet>594</a>    </span><span class="kw">pub fn </span>is_active_at(<span class="kw-2">&amp;</span><span class="self">self</span>, now: Timestamp) -&gt; <span class="prelude-ty">Result</span>&lt;bool, ExclusionError&gt; {
+<a href=#595 id=595 data-nosnippet>595</a>        <span class="kw">let </span>tz = <span class="self">self</span>.validate()<span class="question-mark">?</span>;
+<a href=#596 id=596 data-nosnippet>596</a>        <span class="kw">if </span><span class="self">self</span>.valid_from.is_some_and(|from| now.<span class="number">0 </span>&lt; from.<span class="number">0</span>) {
+<a href=#597 id=597 data-nosnippet>597</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="bool-val">false</span>);
+<a href=#598 id=598 data-nosnippet>598</a>        }
+<a href=#599 id=599 data-nosnippet>599</a>        <span class="kw">if </span><span class="self">self</span>.valid_until.is_some_and(|until| now.<span class="number">0 </span>&gt;= until.<span class="number">0</span>) {
+<a href=#600 id=600 data-nosnippet>600</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="bool-val">false</span>);
+<a href=#601 id=601 data-nosnippet>601</a>        }
+<a href=#602 id=602 data-nosnippet>602</a>        <span class="kw">let </span>jts = jiff::Timestamp::from_second(now.<span class="number">0</span>)
+<a href=#603 id=603 data-nosnippet>603</a>            .map_err(|<span class="kw">_</span>| ExclusionError::InvalidSchedule(<span class="string">"timestamp out of range"</span>.to_owned()))<span class="question-mark">?</span>;
+<a href=#604 id=604 data-nosnippet>604</a>        <span class="kw">let </span>local = tz.to_datetime(jts);
+<a href=#605 id=605 data-nosnippet>605</a>        <span class="kw">let </span>wd = Weekday::of(local.date());
+<a href=#606 id=606 data-nosnippet>606</a>        <span class="kw">let </span>minute = u16::try_from(local.hour())
+<a href=#607 id=607 data-nosnippet>607</a>            .unwrap_or(<span class="number">0</span>)
+<a href=#608 id=608 data-nosnippet>608</a>            .saturating_mul(<span class="number">60</span>)
+<a href=#609 id=609 data-nosnippet>609</a>            .saturating_add(u16::try_from(local.minute()).unwrap_or(<span class="number">0</span>));
+<a href=#610 id=610 data-nosnippet>610</a>        <span class="prelude-val">Ok</span>(<span class="self">self</span>.active_schedule.iter().any(|slot| {
+<a href=#611 id=611 data-nosnippet>611</a>            slot.weekday == wd &amp;&amp; minute &gt;= slot.start_minute &amp;&amp; minute &lt; slot.end_minute
+<a href=#612 id=612 data-nosnippet>612</a>        }))
+<a href=#613 id=613 data-nosnippet>613</a>    }
+<a href=#614 id=614 data-nosnippet>614</a>}
+<a href=#615 id=615 data-nosnippet>615</a>
+<a href=#616 id=616 data-nosnippet>616</a><span class="kw">impl </span>Relaxation <span class="kw">for </span>TimedAllow {
+<a href=#617 id=617 data-nosnippet>617</a>    <span class="kw">fn </span>relaxation_kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; RelaxationKind {
+<a href=#618 id=618 data-nosnippet>618</a>        RelaxationKind::TimedAllow
+<a href=#619 id=619 data-nosnippet>619</a>    }
+<a href=#620 id=620 data-nosnippet>620</a>
+<a href=#621 id=621 data-nosnippet>621</a>    <span class="kw">fn </span>relaxation_id(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>str {
+<a href=#622 id=622 data-nosnippet>622</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.id
+<a href=#623 id=623 data-nosnippet>623</a>    }
+<a href=#624 id=624 data-nosnippet>624</a>
+<a href=#625 id=625 data-nosnippet>625</a>    <span class="kw">fn </span>would_relax(<span class="kw-2">&amp;</span><span class="self">self</span>, subject: <span class="kw-2">&amp;</span>Subject&lt;<span class="lifetime">'_</span>&gt;, now: Timestamp) -&gt; bool {
+<a href=#626 id=626 data-nosnippet>626</a>        <span class="self">self</span>.scope.matches(subject) &amp;&amp; <span class="self">self</span>.is_active_at(now).unwrap_or(<span class="bool-val">false</span>)
+<a href=#627 id=627 data-nosnippet>627</a>    }
+<a href=#628 id=628 data-nosnippet>628</a>}
+<a href=#629 id=629 data-nosnippet>629</a>
+<a href=#630 id=630 data-nosnippet>630</a><span class="kw">impl </span>RegisteredRelaxation <span class="kw">for </span>TimedAllow {
+<a href=#631 id=631 data-nosnippet>631</a>    <span class="kw">fn </span>exception_kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; ExceptionKind {
+<a href=#632 id=632 data-nosnippet>632</a>        ExceptionKind::TimedAllow
+<a href=#633 id=633 data-nosnippet>633</a>    }
+<a href=#634 id=634 data-nosnippet>634</a>
+<a href=#635 id=635 data-nosnippet>635</a>    <span class="kw">fn </span>risk_rating(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; RiskLevel {
+<a href=#636 id=636 data-nosnippet>636</a>        RiskLevel::Medium
+<a href=#637 id=637 data-nosnippet>637</a>    }
+<a href=#638 id=638 data-nosnippet>638</a>}
+<a href=#639 id=639 data-nosnippet>639</a>
+<a href=#640 id=640 data-nosnippet>640</a><span class="doccomment">/// Core protection modules that can NEVER be suspended by [`PolicySuspension`] (#124).
+<a href=#641 id=641 data-nosnippet>641</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+<a href=#642 id=642 data-nosnippet>642</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#643 id=643 data-nosnippet>643</a></span><span class="kw">pub enum </span>ProtectedModule {
+<a href=#644 id=644 data-nosnippet>644</a>    <span class="doccomment">/// Mandatory blocklists (#125).
+<a href=#645 id=645 data-nosnippet>645</a>    </span>Blocklists,
+<a href=#646 id=646 data-nosnippet>646</a>    <span class="doccomment">/// Agent tamper protection (#18).
+<a href=#647 id=647 data-nosnippet>647</a>    </span>TamperProtection,
+<a href=#648 id=648 data-nosnippet>648</a>    <span class="doccomment">/// Containment threat rules (#14).
+<a href=#649 id=649 data-nosnippet>649</a>    </span>ContainmentThreatRules,
+<a href=#650 id=650 data-nosnippet>650</a>}
+<a href=#651 id=651 data-nosnippet>651</a>
+<a href=#652 id=652 data-nosnippet>652</a><span class="kw">impl </span>ProtectedModule {
+<a href=#653 id=653 data-nosnippet>653</a>    <span class="doccomment">/// Every mandatory protected module that must always stay excluded from suspension.
+<a href=#654 id=654 data-nosnippet>654</a>    </span><span class="kw">pub const </span>REQUIRED: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>[<span class="self">Self</span>] = <span class="kw-2">&amp;</span>[
+<a href=#655 id=655 data-nosnippet>655</a>        <span class="self">Self</span>::Blocklists,
+<a href=#656 id=656 data-nosnippet>656</a>        <span class="self">Self</span>::TamperProtection,
+<a href=#657 id=657 data-nosnippet>657</a>        <span class="self">Self</span>::ContainmentThreatRules,
+<a href=#658 id=658 data-nosnippet>658</a>    ];
+<a href=#659 id=659 data-nosnippet>659</a>}
+<a href=#660 id=660 data-nosnippet>660</a>
+<a href=#661 id=661 data-nosnippet>661</a><span class="doccomment">/// Designated-user policy suspension (#124).
+<a href=#662 id=662 data-nosnippet>662</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#663 id=663 data-nosnippet>663</a></span><span class="kw">pub struct </span>PolicySuspension {
+<a href=#664 id=664 data-nosnippet>664</a>    <span class="doccomment">/// Unique policy-suspension identifier.
+<a href=#665 id=665 data-nosnippet>665</a>    </span><span class="kw">pub </span>id: String,
+<a href=#666 id=666 data-nosnippet>666</a>    <span class="doccomment">/// Users or group SIDs permitted to invoke suspension.
+<a href=#667 id=667 data-nosnippet>667</a>    </span><span class="kw">pub </span>principals: Vec&lt;String&gt;,
+<a href=#668 id=668 data-nosnippet>668</a>    <span class="doccomment">/// Maximum session duration in seconds (`1..=8h`).
+<a href=#669 id=669 data-nosnippet>669</a>    </span><span class="kw">pub </span>max_duration_secs: u64,
+<a href=#670 id=670 data-nosnippet>670</a>    <span class="doccomment">/// Whether re-authentication is required at invocation.
+<a href=#671 id=671 data-nosnippet>671</a>    </span><span class="kw">pub </span>requires_reauth: bool,
+<a href=#672 id=672 data-nosnippet>672</a>    <span class="doccomment">/// Modules strictly excluded from suspension (must always include [`ProtectedModule::REQUIRED`]).
+<a href=#673 id=673 data-nosnippet>673</a>    </span><span class="kw">pub </span>excluded_modules: BTreeSet&lt;ProtectedModule&gt;,
+<a href=#674 id=674 data-nosnippet>674</a>    <span class="doccomment">/// Optional active session end time when currently invoked.
+<a href=#675 id=675 data-nosnippet>675</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#676 id=676 data-nosnippet>676</a>    </span><span class="kw">pub </span>active_until: <span class="prelude-ty">Option</span>&lt;Timestamp&gt;,
+<a href=#677 id=677 data-nosnippet>677</a>}
+<a href=#678 id=678 data-nosnippet>678</a>
+<a href=#679 id=679 data-nosnippet>679</a><span class="kw">impl </span>PolicySuspension {
+<a href=#680 id=680 data-nosnippet>680</a>    <span class="doccomment">/// Constructs a new policy suspension pre-populated with all required
+<a href=#681 id=681 data-nosnippet>681</a>    /// protected modules excluded.
+<a href=#682 id=682 data-nosnippet>682</a>    </span><span class="attr">#[must_use]
+<a href=#683 id=683 data-nosnippet>683</a>    </span><span class="kw">pub fn </span>new(
+<a href=#684 id=684 data-nosnippet>684</a>        id: <span class="kw">impl </span>Into&lt;String&gt;,
+<a href=#685 id=685 data-nosnippet>685</a>        principals: Vec&lt;String&gt;,
+<a href=#686 id=686 data-nosnippet>686</a>        max_duration_secs: u64,
+<a href=#687 id=687 data-nosnippet>687</a>        requires_reauth: bool,
+<a href=#688 id=688 data-nosnippet>688</a>    ) -&gt; <span class="self">Self </span>{
+<a href=#689 id=689 data-nosnippet>689</a>        <span class="self">Self </span>{
+<a href=#690 id=690 data-nosnippet>690</a>            id: id.into(),
+<a href=#691 id=691 data-nosnippet>691</a>            principals,
+<a href=#692 id=692 data-nosnippet>692</a>            max_duration_secs,
+<a href=#693 id=693 data-nosnippet>693</a>            requires_reauth,
+<a href=#694 id=694 data-nosnippet>694</a>            excluded_modules: ProtectedModule::REQUIRED.iter().copied().collect(),
+<a href=#695 id=695 data-nosnippet>695</a>            active_until: <span class="prelude-val">None</span>,
+<a href=#696 id=696 data-nosnippet>696</a>        }
+<a href=#697 id=697 data-nosnippet>697</a>    }
+<a href=#698 id=698 data-nosnippet>698</a>
+<a href=#699 id=699 data-nosnippet>699</a>    <span class="doccomment">/// Validates duration (`&lt;= 8 h`), principals, and mandatory excluded modules (#124).
+<a href=#700 id=700 data-nosnippet>700</a>    ///
+<a href=#701 id=701 data-nosnippet>701</a>    /// # Errors
+<a href=#702 id=702 data-nosnippet>702</a>    ///
+<a href=#703 id=703 data-nosnippet>703</a>    /// Returns [`ExclusionError`] on any violation.
+<a href=#704 id=704 data-nosnippet>704</a>    </span><span class="kw">pub fn </span>validate(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;(), ExclusionError&gt; {
+<a href=#705 id=705 data-nosnippet>705</a>        <span class="kw">if </span><span class="self">self</span>.id.trim().is_empty() {
+<a href=#706 id=706 data-nosnippet>706</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::EmptyId);
+<a href=#707 id=707 data-nosnippet>707</a>        }
+<a href=#708 id=708 data-nosnippet>708</a>        <span class="kw">if </span><span class="self">self</span>.principals.is_empty() || <span class="self">self</span>.principals.iter().all(|p| p.trim().is_empty()) {
+<a href=#709 id=709 data-nosnippet>709</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidPolicySuspension(
+<a href=#710 id=710 data-nosnippet>710</a>                <span class="string">"at least one principal is required"</span>,
+<a href=#711 id=711 data-nosnippet>711</a>            ));
+<a href=#712 id=712 data-nosnippet>712</a>        }
+<a href=#713 id=713 data-nosnippet>713</a>        <span class="kw">if </span><span class="self">self</span>.max_duration_secs == <span class="number">0 </span>|| <span class="self">self</span>.max_duration_secs &gt; MAX_POLICY_SUSPENSION_SECS {
+<a href=#714 id=714 data-nosnippet>714</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidPolicySuspension(
+<a href=#715 id=715 data-nosnippet>715</a>                <span class="string">"max_duration_secs must be between 1s and 8h (28800s)"</span>,
+<a href=#716 id=716 data-nosnippet>716</a>            ));
+<a href=#717 id=717 data-nosnippet>717</a>        }
+<a href=#718 id=718 data-nosnippet>718</a>        <span class="kw">for </span>req <span class="kw">in </span>ProtectedModule::REQUIRED {
+<a href=#719 id=719 data-nosnippet>719</a>            <span class="kw">if </span>!<span class="self">self</span>.excluded_modules.contains(req) {
+<a href=#720 id=720 data-nosnippet>720</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidPolicySuspension(
+<a href=#721 id=721 data-nosnippet>721</a>                    <span class="string">"blocklists, tamper_protection, and containment_threat_rules must always be excluded"</span>,
+<a href=#722 id=722 data-nosnippet>722</a>                ));
+<a href=#723 id=723 data-nosnippet>723</a>            }
+<a href=#724 id=724 data-nosnippet>724</a>        }
+<a href=#725 id=725 data-nosnippet>725</a>        <span class="prelude-val">Ok</span>(())
+<a href=#726 id=726 data-nosnippet>726</a>    }
+<a href=#727 id=727 data-nosnippet>727</a>}
+<a href=#728 id=728 data-nosnippet>728</a>
+<a href=#729 id=729 data-nosnippet>729</a><span class="kw">impl </span>Relaxation <span class="kw">for </span>PolicySuspension {
+<a href=#730 id=730 data-nosnippet>730</a>    <span class="kw">fn </span>relaxation_kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; RelaxationKind {
+<a href=#731 id=731 data-nosnippet>731</a>        RelaxationKind::PolicySuspension
+<a href=#732 id=732 data-nosnippet>732</a>    }
+<a href=#733 id=733 data-nosnippet>733</a>
+<a href=#734 id=734 data-nosnippet>734</a>    <span class="kw">fn </span>relaxation_id(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>str {
+<a href=#735 id=735 data-nosnippet>735</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.id
+<a href=#736 id=736 data-nosnippet>736</a>    }
+<a href=#737 id=737 data-nosnippet>737</a>
+<a href=#738 id=738 data-nosnippet>738</a>    <span class="kw">fn </span>would_relax(<span class="kw-2">&amp;</span><span class="self">self</span>, subject: <span class="kw-2">&amp;</span>Subject&lt;<span class="lifetime">'_</span>&gt;, now: Timestamp) -&gt; bool {
+<a href=#739 id=739 data-nosnippet>739</a>        <span class="kw">if </span><span class="self">self</span>.validate().is_err() {
+<a href=#740 id=740 data-nosnippet>740</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#741 id=741 data-nosnippet>741</a>        }
+<a href=#742 id=742 data-nosnippet>742</a>        <span class="kw">if </span><span class="self">self</span>.active_until.is_some_and(|until| now.<span class="number">0 </span>&gt;= until.<span class="number">0</span>) {
+<a href=#743 id=743 data-nosnippet>743</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#744 id=744 data-nosnippet>744</a>        }
+<a href=#745 id=745 data-nosnippet>745</a>        <span class="kw">let </span>user_match = subject
+<a href=#746 id=746 data-nosnippet>746</a>            .context
+<a href=#747 id=747 data-nosnippet>747</a>            .user
+<a href=#748 id=748 data-nosnippet>748</a>            .sid
+<a href=#749 id=749 data-nosnippet>749</a>            .as_deref()
+<a href=#750 id=750 data-nosnippet>750</a>            .is_some_and(|sid| <span class="self">self</span>.principals.iter().any(|p| p.eq_ignore_ascii_case(sid)));
+<a href=#751 id=751 data-nosnippet>751</a>        <span class="kw">let </span>group_match = subject.context.user.groups.as_deref().is_some_and(|gs| {
+<a href=#752 id=752 data-nosnippet>752</a>            gs.iter()
+<a href=#753 id=753 data-nosnippet>753</a>                .any(|g| <span class="self">self</span>.principals.iter().any(|p| p.eq_ignore_ascii_case(g)))
+<a href=#754 id=754 data-nosnippet>754</a>        });
+<a href=#755 id=755 data-nosnippet>755</a>        user_match || group_match
+<a href=#756 id=756 data-nosnippet>756</a>    }
+<a href=#757 id=757 data-nosnippet>757</a>}
+<a href=#758 id=758 data-nosnippet>758</a>
+<a href=#759 id=759 data-nosnippet>759</a><span class="kw">impl </span>RegisteredRelaxation <span class="kw">for </span>PolicySuspension {
+<a href=#760 id=760 data-nosnippet>760</a>    <span class="kw">fn </span>exception_kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; ExceptionKind {
+<a href=#761 id=761 data-nosnippet>761</a>        ExceptionKind::PolicySuspension
+<a href=#762 id=762 data-nosnippet>762</a>    }
+<a href=#763 id=763 data-nosnippet>763</a>
+<a href=#764 id=764 data-nosnippet>764</a>    <span class="kw">fn </span>risk_rating(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; RiskLevel {
+<a href=#765 id=765 data-nosnippet>765</a>        RiskLevel::High
+<a href=#766 id=766 data-nosnippet>766</a>    }
+<a href=#767 id=767 data-nosnippet>767</a>}
+<a href=#768 id=768 data-nosnippet>768</a>
+<a href=#769 id=769 data-nosnippet>769</a><span class="doccomment">/// Modules that a [`ModuleKillSwitch`] may disable during troubleshooting (#124).
+<a href=#770 id=770 data-nosnippet>770</a>///
+<a href=#771 id=771 data-nosnippet>771</a>/// Blocklists, tamper protection, and decision telemetry are intentionally
+<a href=#772 id=772 data-nosnippet>772</a>/// absent from this enum and rejected by [`KillSwitchModule::parse`].
+<a href=#773 id=773 data-nosnippet>773</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+<a href=#774 id=774 data-nosnippet>774</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#775 id=775 data-nosnippet>775</a></span><span class="kw">pub enum </span>KillSwitchModule {
+<a href=#776 id=776 data-nosnippet>776</a>    <span class="doccomment">/// Script control module.
+<a href=#777 id=777 data-nosnippet>777</a>    </span>ScriptControl,
+<a href=#778 id=778 data-nosnippet>778</a>    <span class="doccomment">/// DLL control module.
+<a href=#779 id=779 data-nosnippet>779</a>    </span>DllControl,
+<a href=#780 id=780 data-nosnippet>780</a>    <span class="doccomment">/// AMSI inspection integration.
+<a href=#781 id=781 data-nosnippet>781</a>    </span>Amsi,
+<a href=#782 id=782 data-nosnippet>782</a>    <span class="doccomment">/// Owner-based trust heuristic.
+<a href=#783 id=783 data-nosnippet>783</a>    </span>OwnerTrust,
+<a href=#784 id=784 data-nosnippet>784</a>    <span class="doccomment">/// Agentic AI policy module.
+<a href=#785 id=785 data-nosnippet>785</a>    </span>AgenticPolicy,
+<a href=#786 id=786 data-nosnippet>786</a>    <span class="doccomment">/// Application containment module.
+<a href=#787 id=787 data-nosnippet>787</a>    </span>Containment,
+<a href=#788 id=788 data-nosnippet>788</a>    <span class="doccomment">/// End-user tray notifications.
+<a href=#789 id=789 data-nosnippet>789</a>    </span>Notifications,
+<a href=#790 id=790 data-nosnippet>790</a>}
+<a href=#791 id=791 data-nosnippet>791</a>
+<a href=#792 id=792 data-nosnippet>792</a><span class="kw">impl </span>KillSwitchModule {
+<a href=#793 id=793 data-nosnippet>793</a>    <span class="doccomment">/// Parses a module name, explicitly rejecting protected core modules
+<a href=#794 id=794 data-nosnippet>794</a>    /// (`blocklists`, `tamper_protection`, `telemetry`, `decision_telemetry`).
+<a href=#795 id=795 data-nosnippet>795</a>    ///
+<a href=#796 id=796 data-nosnippet>796</a>    /// # Errors
+<a href=#797 id=797 data-nosnippet>797</a>    ///
+<a href=#798 id=798 data-nosnippet>798</a>    /// Returns [`ExclusionError::ForbiddenKillSwitchModule`] for protected or unknown modules.
+<a href=#799 id=799 data-nosnippet>799</a>    </span><span class="kw">pub fn </span>parse(name: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, ExclusionError&gt; {
+<a href=#800 id=800 data-nosnippet>800</a>        <span class="kw">match </span>name.trim().to_ascii_lowercase().as_str() {
+<a href=#801 id=801 data-nosnippet>801</a>            <span class="string">"script_control" </span>=&gt; <span class="prelude-val">Ok</span>(<span class="self">Self</span>::ScriptControl),
+<a href=#802 id=802 data-nosnippet>802</a>            <span class="string">"dll_control" </span>=&gt; <span class="prelude-val">Ok</span>(<span class="self">Self</span>::DllControl),
+<a href=#803 id=803 data-nosnippet>803</a>            <span class="string">"amsi" </span>=&gt; <span class="prelude-val">Ok</span>(<span class="self">Self</span>::Amsi),
+<a href=#804 id=804 data-nosnippet>804</a>            <span class="string">"owner_trust" </span>=&gt; <span class="prelude-val">Ok</span>(<span class="self">Self</span>::OwnerTrust),
+<a href=#805 id=805 data-nosnippet>805</a>            <span class="string">"agentic_policy" </span>=&gt; <span class="prelude-val">Ok</span>(<span class="self">Self</span>::AgenticPolicy),
+<a href=#806 id=806 data-nosnippet>806</a>            <span class="string">"containment" </span>=&gt; <span class="prelude-val">Ok</span>(<span class="self">Self</span>::Containment),
+<a href=#807 id=807 data-nosnippet>807</a>            <span class="string">"notifications" </span>=&gt; <span class="prelude-val">Ok</span>(<span class="self">Self</span>::Notifications),
+<a href=#808 id=808 data-nosnippet>808</a>            other =&gt; <span class="prelude-val">Err</span>(ExclusionError::ForbiddenKillSwitchModule(other.to_owned())),
+<a href=#809 id=809 data-nosnippet>809</a>        }
+<a href=#810 id=810 data-nosnippet>810</a>    }
+<a href=#811 id=811 data-nosnippet>811</a>
+<a href=#812 id=812 data-nosnippet>812</a>    <span class="doccomment">/// Canonical snake-case name.
+<a href=#813 id=813 data-nosnippet>813</a>    </span><span class="attr">#[must_use]
+<a href=#814 id=814 data-nosnippet>814</a>    </span><span class="kw">pub const fn </span>as_str(<span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
+<a href=#815 id=815 data-nosnippet>815</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#816 id=816 data-nosnippet>816</a>            <span class="self">Self</span>::ScriptControl =&gt; <span class="string">"script_control"</span>,
+<a href=#817 id=817 data-nosnippet>817</a>            <span class="self">Self</span>::DllControl =&gt; <span class="string">"dll_control"</span>,
+<a href=#818 id=818 data-nosnippet>818</a>            <span class="self">Self</span>::Amsi =&gt; <span class="string">"amsi"</span>,
+<a href=#819 id=819 data-nosnippet>819</a>            <span class="self">Self</span>::OwnerTrust =&gt; <span class="string">"owner_trust"</span>,
+<a href=#820 id=820 data-nosnippet>820</a>            <span class="self">Self</span>::AgenticPolicy =&gt; <span class="string">"agentic_policy"</span>,
+<a href=#821 id=821 data-nosnippet>821</a>            <span class="self">Self</span>::Containment =&gt; <span class="string">"containment"</span>,
+<a href=#822 id=822 data-nosnippet>822</a>            <span class="self">Self</span>::Notifications =&gt; <span class="string">"notifications"</span>,
+<a href=#823 id=823 data-nosnippet>823</a>        }
+<a href=#824 id=824 data-nosnippet>824</a>    }
+<a href=#825 id=825 data-nosnippet>825</a>}
+<a href=#826 id=826 data-nosnippet>826</a>
+<a href=#827 id=827 data-nosnippet>827</a><span class="doccomment">/// Per-scope troubleshooting kill-switch capped at 24 hours (#124).
+<a href=#828 id=828 data-nosnippet>828</a>///
+<a href=#829 id=829 data-nosnippet>829</a>/// Strictly cannot disable blocklists, tamper protection, or decision telemetry.
+<a href=#830 id=830 data-nosnippet>830</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#831 id=831 data-nosnippet>831</a></span><span class="kw">pub struct </span>ModuleKillSwitch {
+<a href=#832 id=832 data-nosnippet>832</a>    <span class="doccomment">/// Unique kill-switch identifier.
+<a href=#833 id=833 data-nosnippet>833</a>    </span><span class="kw">pub </span>id: String,
+<a href=#834 id=834 data-nosnippet>834</a>    <span class="doccomment">/// Allowed troubleshooting target module.
+<a href=#835 id=835 data-nosnippet>835</a>    </span><span class="kw">pub </span>module: KillSwitchModule,
+<a href=#836 id=836 data-nosnippet>836</a>    <span class="doccomment">/// Scope where the module is temporarily disabled.
+<a href=#837 id=837 data-nosnippet>837</a>    </span><span class="attr">#[serde(default)]
+<a href=#838 id=838 data-nosnippet>838</a>    </span><span class="kw">pub </span>scope: RelaxationScope,
+<a href=#839 id=839 data-nosnippet>839</a>    <span class="doccomment">/// Activation start timestamp.
+<a href=#840 id=840 data-nosnippet>840</a>    </span><span class="kw">pub </span>started_at: Timestamp,
+<a href=#841 id=841 data-nosnippet>841</a>    <span class="doccomment">/// Hard auto-expiry timestamp (`&lt;= started_at + 24 hours`).
+<a href=#842 id=842 data-nosnippet>842</a>    </span><span class="kw">pub </span>expires_at: Timestamp,
+<a href=#843 id=843 data-nosnippet>843</a>    <span class="doccomment">/// Approver carrying `exception.critical` permission.
+<a href=#844 id=844 data-nosnippet>844</a>    </span><span class="kw">pub </span>critical_approver: String,
+<a href=#845 id=845 data-nosnippet>845</a>}
+<a href=#846 id=846 data-nosnippet>846</a>
+<a href=#847 id=847 data-nosnippet>847</a><span class="kw">impl </span>ModuleKillSwitch {
+<a href=#848 id=848 data-nosnippet>848</a>    <span class="doccomment">/// Validates the 24-hour cap and `exception.critical` approver requirement (#124).
+<a href=#849 id=849 data-nosnippet>849</a>    ///
+<a href=#850 id=850 data-nosnippet>850</a>    /// # Errors
+<a href=#851 id=851 data-nosnippet>851</a>    ///
+<a href=#852 id=852 data-nosnippet>852</a>    /// Returns [`ExclusionError`] on any violation.
+<a href=#853 id=853 data-nosnippet>853</a>    </span><span class="kw">pub fn </span>validate(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;(), ExclusionError&gt; {
+<a href=#854 id=854 data-nosnippet>854</a>        <span class="kw">if </span><span class="self">self</span>.id.trim().is_empty() {
+<a href=#855 id=855 data-nosnippet>855</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::EmptyId);
+<a href=#856 id=856 data-nosnippet>856</a>        }
+<a href=#857 id=857 data-nosnippet>857</a>        <span class="kw">if </span><span class="self">self</span>.critical_approver.trim().is_empty() {
+<a href=#858 id=858 data-nosnippet>858</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::KillSwitchApproverRequired);
+<a href=#859 id=859 data-nosnippet>859</a>        }
+<a href=#860 id=860 data-nosnippet>860</a>        <span class="kw">let </span>span = <span class="self">self
+<a href=#861 id=861 data-nosnippet>861</a>            </span>.expires_at
+<a href=#862 id=862 data-nosnippet>862</a>            .<span class="number">0
+<a href=#863 id=863 data-nosnippet>863</a>            </span>.checked_sub(<span class="self">self</span>.started_at.<span class="number">0</span>)
+<a href=#864 id=864 data-nosnippet>864</a>            .ok_or(ExclusionError::InvalidKillSwitchDuration)<span class="question-mark">?</span>;
+<a href=#865 id=865 data-nosnippet>865</a>        <span class="kw">if </span>span &lt;= <span class="number">0 </span>|| span &gt; MAX_KILL_SWITCH_SECS {
+<a href=#866 id=866 data-nosnippet>866</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ExclusionError::InvalidKillSwitchDuration);
+<a href=#867 id=867 data-nosnippet>867</a>        }
+<a href=#868 id=868 data-nosnippet>868</a>        <span class="prelude-val">Ok</span>(())
+<a href=#869 id=869 data-nosnippet>869</a>    }
+<a href=#870 id=870 data-nosnippet>870</a>
+<a href=#871 id=871 data-nosnippet>871</a>    <span class="doccomment">/// Returns `true` if this kill-switch is valid and active at `now`.
+<a href=#872 id=872 data-nosnippet>872</a>    </span><span class="attr">#[must_use]
+<a href=#873 id=873 data-nosnippet>873</a>    </span><span class="kw">pub fn </span>is_active_at(<span class="kw-2">&amp;</span><span class="self">self</span>, now: Timestamp) -&gt; bool {
+<a href=#874 id=874 data-nosnippet>874</a>        <span class="self">self</span>.validate().is_ok() &amp;&amp; now.<span class="number">0 </span>&gt;= <span class="self">self</span>.started_at.<span class="number">0 </span>&amp;&amp; now.<span class="number">0 </span>&lt; <span class="self">self</span>.expires_at.<span class="number">0
+<a href=#875 id=875 data-nosnippet>875</a>    </span>}
+<a href=#876 id=876 data-nosnippet>876</a>}
+<a href=#877 id=877 data-nosnippet>877</a>
+<a href=#878 id=878 data-nosnippet>878</a><span class="kw">impl </span>Relaxation <span class="kw">for </span>ModuleKillSwitch {
+<a href=#879 id=879 data-nosnippet>879</a>    <span class="kw">fn </span>relaxation_kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; RelaxationKind {
+<a href=#880 id=880 data-nosnippet>880</a>        RelaxationKind::ModuleKillSwitch
+<a href=#881 id=881 data-nosnippet>881</a>    }
+<a href=#882 id=882 data-nosnippet>882</a>
+<a href=#883 id=883 data-nosnippet>883</a>    <span class="kw">fn </span>relaxation_id(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>str {
+<a href=#884 id=884 data-nosnippet>884</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.id
+<a href=#885 id=885 data-nosnippet>885</a>    }
+<a href=#886 id=886 data-nosnippet>886</a>
+<a href=#887 id=887 data-nosnippet>887</a>    <span class="kw">fn </span>would_relax(<span class="kw-2">&amp;</span><span class="self">self</span>, subject: <span class="kw-2">&amp;</span>Subject&lt;<span class="lifetime">'_</span>&gt;, now: Timestamp) -&gt; bool {
+<a href=#888 id=888 data-nosnippet>888</a>        <span class="self">self</span>.is_active_at(now) &amp;&amp; <span class="self">self</span>.scope.matches(subject)
+<a href=#889 id=889 data-nosnippet>889</a>    }
+<a href=#890 id=890 data-nosnippet>890</a>
+<a href=#891 id=891 data-nosnippet>891</a>    <span class="kw">fn </span>relaxation_detail(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
+<a href=#892 id=892 data-nosnippet>892</a>        <span class="prelude-val">Some</span>(<span class="self">self</span>.module.as_str().to_owned())
+<a href=#893 id=893 data-nosnippet>893</a>    }
+<a href=#894 id=894 data-nosnippet>894</a>}
+<a href=#895 id=895 data-nosnippet>895</a>
+<a href=#896 id=896 data-nosnippet>896</a><span class="kw">impl </span>RegisteredRelaxation <span class="kw">for </span>ModuleKillSwitch {
+<a href=#897 id=897 data-nosnippet>897</a>    <span class="kw">fn </span>exception_kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; ExceptionKind {
+<a href=#898 id=898 data-nosnippet>898</a>        ExceptionKind::ModuleKillSwitch
+<a href=#899 id=899 data-nosnippet>899</a>    }
+<a href=#900 id=900 data-nosnippet>900</a>
+<a href=#901 id=901 data-nosnippet>901</a>    <span class="kw">fn </span>risk_rating(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; RiskLevel {
+<a href=#902 id=902 data-nosnippet>902</a>        RiskLevel::Critical
+<a href=#903 id=903 data-nosnippet>903</a>    }
+<a href=#904 id=904 data-nosnippet>904</a>}
+<a href=#905 id=905 data-nosnippet>905</a>
+<a href=#906 id=906 data-nosnippet>906</a><span class="attr">#[cfg(test)]
+<a href=#907 id=907 data-nosnippet>907</a></span><span class="kw">mod </span>tests;
+</code></pre></div></section></main></body></html>

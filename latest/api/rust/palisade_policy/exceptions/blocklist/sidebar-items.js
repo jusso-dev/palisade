@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_EXEMPTION_SECS"],"enum":["BlocklistExemptionError","ExemptionScope","RelaxationKind","RelaxationOutcome"],"struct":["BlocklistEntryRef","BlocklistExemption","BlocklistScreened","IdentityNarrowing","ScreenedDecision","SuppressedRelaxation","TwoPersonApproval","Unscreened"],"trait":["Relaxation"]};

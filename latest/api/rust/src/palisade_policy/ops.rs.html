@@ -2210,385 +2210,396 @@
 <a href=#2210 id=2210 data-nosnippet>2210</a>        || <span class="macro">matches!</span>(field, Field::PathShare)
 <a href=#2211 id=2211 data-nosnippet>2211</a>}
 <a href=#2212 id=2212 data-nosnippet>2212</a>
-<a href=#2213 id=2213 data-nosnippet>2213</a><span class="doccomment">/// Folds a path fact, or a name in one, as NTFS compares names (#399):
-<a href=#2214 id=2214 data-nosnippet>2214</a>/// unless `case_sensitive`, each character is upper-cased with the
-<a href=#2215 id=2215 data-nosnippet>2215</a>/// volume's upcase table ([`palisade_core::upcase::fold`]). There is no
-<a href=#2216 id=2216 data-nosnippet>2216</a>/// NFC: NTFS stores names as written, so a composed and a decomposed
-<a href=#2217 id=2217 data-nosnippet>2217</a>/// spelling are two names.
+<a href=#2213 id=2213 data-nosnippet>2213</a><span class="doccomment">/// Folds a path fact, or a name in one, as NTFS compares names (#399, #397):
+<a href=#2214 id=2214 data-nosnippet>2214</a>/// unless `case_sensitive`, each character is upper-cased with the canonical
+<a href=#2215 id=2215 data-nosnippet>2215</a>/// [`palisade_core::upcase::fold_with_table`] routine. There is no NFC: NTFS
+<a href=#2216 id=2216 data-nosnippet>2216</a>/// stores names as written, so a composed and a decomposed spelling are two
+<a href=#2217 id=2217 data-nosnippet>2217</a>/// names.
 <a href=#2218 id=2218 data-nosnippet>2218</a></span><span class="attr">#[must_use]
 <a href=#2219 id=2219 data-nosnippet>2219</a></span><span class="kw">pub fn </span>fold_path(s: <span class="kw-2">&amp;</span>str, case_sensitive: bool) -&gt; String {
-<a href=#2220 id=2220 data-nosnippet>2220</a>    <span class="kw">if </span>case_sensitive {
-<a href=#2221 id=2221 data-nosnippet>2221</a>        s.to_owned()
-<a href=#2222 id=2222 data-nosnippet>2222</a>    } <span class="kw">else </span>{
-<a href=#2223 id=2223 data-nosnippet>2223</a>        palisade_core::upcase::fold(s)
-<a href=#2224 id=2224 data-nosnippet>2224</a>    }
-<a href=#2225 id=2225 data-nosnippet>2225</a>}
-<a href=#2226 id=2226 data-nosnippet>2226</a>
-<a href=#2227 id=2227 data-nosnippet>2227</a><span class="doccomment">/// Folds a path value of a rule: NFC, the form a bundle stores text in
-<a href=#2228 id=2228 data-nosnippet>2228</a>/// ([`crate::bundle`]), so a value means the same whether it was compiled
-<a href=#2229 id=2229 data-nosnippet>2229</a>/// from a bundle or from the document; then [`fold_path`].
-<a href=#2230 id=2230 data-nosnippet>2230</a></span><span class="attr">#[must_use]
-<a href=#2231 id=2231 data-nosnippet>2231</a></span><span class="kw">pub fn </span>fold_path_value(s: <span class="kw-2">&amp;</span>str, case_sensitive: bool) -&gt; String {
-<a href=#2232 id=2232 data-nosnippet>2232</a>    <span class="kw">let </span>nfc: String = s.nfc().collect();
-<a href=#2233 id=2233 data-nosnippet>2233</a>    fold_path(<span class="kw-2">&amp;</span>nfc, case_sensitive)
-<a href=#2234 id=2234 data-nosnippet>2234</a>}
-<a href=#2235 id=2235 data-nosnippet>2235</a>
-<a href=#2236 id=2236 data-nosnippet>2236</a><span class="doccomment">/// The Unicode simple upper-case mapping: `c` itself when its upper case is
-<a href=#2237 id=2237 data-nosnippet>2237</a>/// not exactly one character.
-<a href=#2238 id=2238 data-nosnippet>2238</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>simple_upper(c: char) -&gt; char {
-<a href=#2239 id=2239 data-nosnippet>2239</a>    <span class="kw">let </span><span class="kw-2">mut </span>upper = c.to_uppercase();
-<a href=#2240 id=2240 data-nosnippet>2240</a>    <span class="kw">match </span>(upper.next(), upper.next()) {
-<a href=#2241 id=2241 data-nosnippet>2241</a>        (<span class="prelude-val">Some</span>(u), <span class="prelude-val">None</span>) =&gt; u,
-<a href=#2242 id=2242 data-nosnippet>2242</a>        <span class="kw">_ </span>=&gt; c,
-<a href=#2243 id=2243 data-nosnippet>2243</a>    }
-<a href=#2244 id=2244 data-nosnippet>2244</a>}
-<a href=#2245 id=2245 data-nosnippet>2245</a>
-<a href=#2246 id=2246 data-nosnippet>2246</a><span class="doccomment">/// Whether this path value expands the opened volume's mounted root.
-<a href=#2247 id=2247 data-nosnippet>2247</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>uses_media_variable(value: <span class="kw-2">&amp;</span>str) -&gt; bool {
-<a href=#2248 id=2248 data-nosnippet>2248</a>    variable_syntax(value).is_some_and(|(name, <span class="kw">_</span>)| {
-<a href=#2249 id=2249 data-nosnippet>2249</a>        name.eq_ignore_ascii_case(<span class="string">"hot"</span>) || name.eq_ignore_ascii_case(<span class="string">"removable"</span>)
-<a href=#2250 id=2250 data-nosnippet>2250</a>    })
-<a href=#2251 id=2251 data-nosnippet>2251</a>}
-<a href=#2252 id=2252 data-nosnippet>2252</a>
-<a href=#2253 id=2253 data-nosnippet>2253</a><span class="doccomment">/// The first known path variable written anywhere in `value`, such as
-<a href=#2254 id=2254 data-nosnippet>2254</a>/// `TEMP` in `\\%TEMP%\\`.
-<a href=#2255 id=2255 data-nosnippet>2255</a></span><span class="kw">fn </span>known_variable_anywhere(value: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt; {
-<a href=#2256 id=2256 data-nosnippet>2256</a>    value.match_indices(<span class="string">'%'</span>).find_map(|(i, <span class="kw">_</span>)| {
-<a href=#2257 id=2257 data-nosnippet>2257</a>        <span class="kw">let </span>(name, <span class="kw">_</span>) = variable_syntax(<span class="kw-2">&amp;</span>value[i..])<span class="question-mark">?</span>;
-<a href=#2258 id=2258 data-nosnippet>2258</a>        PathVariable::from_name(name).map(|<span class="kw">_</span>| name)
-<a href=#2259 id=2259 data-nosnippet>2259</a>    })
-<a href=#2260 id=2260 data-nosnippet>2260</a>}
-<a href=#2261 id=2261 data-nosnippet>2261</a>
-<a href=#2262 id=2262 data-nosnippet>2262</a><span class="doccomment">/// `%NAME%` at the start of `value`, where `NAME` is ASCII letters, digits
-<a href=#2263 id=2263 data-nosnippet>2263</a>/// and `_`: the name and the rest of the value.
-<a href=#2264 id=2264 data-nosnippet>2264</a></span><span class="kw">fn </span>variable_syntax(value: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;(<span class="kw-2">&amp;</span>str, <span class="kw-2">&amp;</span>str)&gt; {
-<a href=#2265 id=2265 data-nosnippet>2265</a>    <span class="kw">let </span>body = value.strip_prefix(<span class="string">'%'</span>)<span class="question-mark">?</span>;
-<a href=#2266 id=2266 data-nosnippet>2266</a>    <span class="kw">let </span>end = body.find(<span class="string">'%'</span>)<span class="question-mark">?</span>;
-<a href=#2267 id=2267 data-nosnippet>2267</a>    <span class="kw">let </span>name = <span class="kw-2">&amp;</span>body[..end];
-<a href=#2268 id=2268 data-nosnippet>2268</a>    <span class="kw">let </span>valid = !name.is_empty() &amp;&amp; name.bytes().all(|b| b.is_ascii_alphanumeric() || b == <span class="string">b'_'</span>);
-<a href=#2269 id=2269 data-nosnippet>2269</a>    valid.then(|| (name, <span class="kw-2">&amp;</span>body[end + <span class="number">1</span>..]))
-<a href=#2270 id=2270 data-nosnippet>2270</a>}
-<a href=#2271 id=2271 data-nosnippet>2271</a>
-<a href=#2272 id=2272 data-nosnippet>2272</a><span class="doccomment">/// A whole number in decimal, with no sign and at most 20 digits.
-<a href=#2273 id=2273 data-nosnippet>2273</a>/// A fact that is not what its field holds: unknown, never a match.
-<a href=#2274 id=2274 data-nosnippet>2274</a></span><span class="kw">fn </span>malformed(notes: <span class="kw-2">&amp;mut </span>Notes) -&gt; Tri {
-<a href=#2275 id=2275 data-nosnippet>2275</a>    notes.insert(Note::FactMalformed);
-<a href=#2276 id=2276 data-nosnippet>2276</a>    Tri::Unknown
-<a href=#2277 id=2277 data-nosnippet>2277</a>}
-<a href=#2278 id=2278 data-nosnippet>2278</a>
-<a href=#2279 id=2279 data-nosnippet>2279</a><span class="doccomment">/// A GUID in canonical form: upper case, braced, as
-<a href=#2280 id=2280 data-nosnippet>2280</a>/// `{12345678-9ABC-DEF0-1234-56789ABCDEF0}`. Accepts either case, with or
-<a href=#2281 id=2281 data-nosnippet>2281</a>/// without the braces. `None` if it is not one.
-<a href=#2282 id=2282 data-nosnippet>2282</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>canonical_guid(s: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
-<a href=#2283 id=2283 data-nosnippet>2283</a>    <span class="kw">let </span>bare = s
-<a href=#2284 id=2284 data-nosnippet>2284</a>        .strip_prefix(<span class="string">'{'</span>)
-<a href=#2285 id=2285 data-nosnippet>2285</a>        .and_then(|b| b.strip_suffix(<span class="string">'}'</span>))
-<a href=#2286 id=2286 data-nosnippet>2286</a>        .unwrap_or(s);
-<a href=#2287 id=2287 data-nosnippet>2287</a>    <span class="kw">let </span>b = bare.as_bytes();
-<a href=#2288 id=2288 data-nosnippet>2288</a>    <span class="kw">let </span>ok = b.len() == <span class="number">36
-<a href=#2289 id=2289 data-nosnippet>2289</a>        </span>&amp;&amp; b.iter().enumerate().all(|(i, <span class="kw-2">&amp;</span>c)| {
-<a href=#2290 id=2290 data-nosnippet>2290</a>            <span class="kw">if </span><span class="macro">matches!</span>(i, <span class="number">8 </span>| <span class="number">13 </span>| <span class="number">18 </span>| <span class="number">23</span>) {
-<a href=#2291 id=2291 data-nosnippet>2291</a>                c == <span class="string">b'-'
-<a href=#2292 id=2292 data-nosnippet>2292</a>            </span>} <span class="kw">else </span>{
-<a href=#2293 id=2293 data-nosnippet>2293</a>                c.is_ascii_hexdigit()
-<a href=#2294 id=2294 data-nosnippet>2294</a>            }
-<a href=#2295 id=2295 data-nosnippet>2295</a>        });
-<a href=#2296 id=2296 data-nosnippet>2296</a>    ok.then(|| <span class="macro">format!</span>(<span class="string">"{{{}}}"</span>, bare.to_ascii_uppercase()))
-<a href=#2297 id=2297 data-nosnippet>2297</a>}
-<a href=#2298 id=2298 data-nosnippet>2298</a>
-<a href=#2299 id=2299 data-nosnippet>2299</a><span class="kw">fn </span>number(s: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;u64&gt; {
-<a href=#2300 id=2300 data-nosnippet>2300</a>    (!s.is_empty() &amp;&amp; s.len() &lt;= <span class="number">20 </span>&amp;&amp; s.bytes().all(|b| b.is_ascii_digit()))
-<a href=#2301 id=2301 data-nosnippet>2301</a>        .then(|| s.parse().ok())
-<a href=#2302 id=2302 data-nosnippet>2302</a>        .flatten()
-<a href=#2303 id=2303 data-nosnippet>2303</a>}
-<a href=#2304 id=2304 data-nosnippet>2304</a>
-<a href=#2305 id=2305 data-nosnippet>2305</a><span class="doccomment">/// The components of a distinguished name, such as `OU=Finance,DC=corp`,
-<a href=#2306 id=2306 data-nosnippet>2306</a>/// from the leaf: each `TYPE=value` with the type upper-cased and the value
-<a href=#2307 id=2307 data-nosnippet>2307</a>/// decoded, trimmed and folded. The escapes of RFC 4514 are decoded, so
-<a href=#2308 id=2308 data-nosnippet>2308</a>/// `\,` and `\2C` are the same comma, kept inside its component. `None` if
-<a href=#2309 id=2309 data-nosnippet>2309</a>/// a component has no `=`, an empty type or value, or an escape that RFC
-<a href=#2310 id=2310 data-nosnippet>2310</a>/// 4514 does not define (`\q`, a lone `\` or hex digits that are not
-<a href=#2311 id=2311 data-nosnippet>2311</a>/// UTF-8): such a name cannot be compared, so a fact is unknown and a rule
-<a href=#2312 id=2312 data-nosnippet>2312</a>/// value is invalid.
-<a href=#2313 id=2313 data-nosnippet>2313</a></span><span class="kw">fn </span>dn_components(s: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Vec&lt;String&gt;&gt; {
-<a href=#2314 id=2314 data-nosnippet>2314</a>    <span class="doccomment">/// One component being read: its type once `=` was seen, and its
-<a href=#2315 id=2315 data-nosnippet>2315</a>    /// characters, each with whether it was escaped (escaped spaces are
-<a href=#2316 id=2316 data-nosnippet>2316</a>    /// not trimmed).
-<a href=#2317 id=2317 data-nosnippet>2317</a>    </span><span class="attr">#[derive(Default)]
-<a href=#2318 id=2318 data-nosnippet>2318</a>    </span><span class="kw">struct </span>Part {
-<a href=#2319 id=2319 data-nosnippet>2319</a>        kind: <span class="prelude-ty">Option</span>&lt;String&gt;,
-<a href=#2320 id=2320 data-nosnippet>2320</a>        chars: Vec&lt;(char, bool)&gt;,
-<a href=#2321 id=2321 data-nosnippet>2321</a>        bytes: Vec&lt;u8&gt;,
-<a href=#2322 id=2322 data-nosnippet>2322</a>    }
-<a href=#2323 id=2323 data-nosnippet>2323</a>    <span class="kw">impl </span>Part {
-<a href=#2324 id=2324 data-nosnippet>2324</a>        <span class="doccomment">/// Moves pending hex-escaped bytes into `chars`; `None` if they
-<a href=#2325 id=2325 data-nosnippet>2325</a>        /// are not UTF-8.
-<a href=#2326 id=2326 data-nosnippet>2326</a>        </span><span class="kw">fn </span>flush(<span class="kw-2">&amp;mut </span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;()&gt; {
-<a href=#2327 id=2327 data-nosnippet>2327</a>            <span class="kw">if </span>!<span class="self">self</span>.bytes.is_empty() {
-<a href=#2328 id=2328 data-nosnippet>2328</a>                <span class="kw">let </span>text = String::from_utf8(core::mem::take(<span class="kw-2">&amp;mut </span><span class="self">self</span>.bytes)).ok()<span class="question-mark">?</span>;
-<a href=#2329 id=2329 data-nosnippet>2329</a>                <span class="self">self</span>.chars.extend(text.chars().map(|c| (c, <span class="bool-val">true</span>)));
-<a href=#2330 id=2330 data-nosnippet>2330</a>            }
-<a href=#2331 id=2331 data-nosnippet>2331</a>            <span class="prelude-val">Some</span>(())
-<a href=#2332 id=2332 data-nosnippet>2332</a>        }
-<a href=#2333 id=2333 data-nosnippet>2333</a>        <span class="kw">fn </span>finish(<span class="kw-2">mut </span><span class="self">self</span>, out: <span class="kw-2">&amp;mut </span>Vec&lt;String&gt;) -&gt; <span class="prelude-ty">Option</span>&lt;()&gt; {
-<a href=#2334 id=2334 data-nosnippet>2334</a>            <span class="self">self</span>.flush()<span class="question-mark">?</span>;
-<a href=#2335 id=2335 data-nosnippet>2335</a>            <span class="kw">let </span>kind = <span class="self">self</span>.kind<span class="question-mark">?</span>;
-<a href=#2336 id=2336 data-nosnippet>2336</a>            <span class="kw">let </span>kind = kind.trim();
-<a href=#2337 id=2337 data-nosnippet>2337</a>            <span class="kw">let </span>start = <span class="self">self
-<a href=#2338 id=2338 data-nosnippet>2338</a>                </span>.chars
-<a href=#2339 id=2339 data-nosnippet>2339</a>                .iter()
-<a href=#2340 id=2340 data-nosnippet>2340</a>                .position(|<span class="kw-2">&amp;</span>(c, e)| e || !c.is_whitespace())<span class="question-mark">?</span>;
-<a href=#2341 id=2341 data-nosnippet>2341</a>            <span class="kw">let </span>end = <span class="self">self
-<a href=#2342 id=2342 data-nosnippet>2342</a>                </span>.chars
-<a href=#2343 id=2343 data-nosnippet>2343</a>                .iter()
-<a href=#2344 id=2344 data-nosnippet>2344</a>                .rposition(|<span class="kw-2">&amp;</span>(c, e)| e || !c.is_whitespace())<span class="question-mark">?</span>;
-<a href=#2345 id=2345 data-nosnippet>2345</a>            <span class="kw">let </span>value: String = <span class="self">self</span>.chars[start..=end].iter().map(|<span class="kw-2">&amp;</span>(c, <span class="kw">_</span>)| c).collect();
-<a href=#2346 id=2346 data-nosnippet>2346</a>            <span class="kw">if </span>kind.is_empty() || !kind.bytes().all(|b| b.is_ascii_alphanumeric()) {
-<a href=#2347 id=2347 data-nosnippet>2347</a>                <span class="kw">return </span><span class="prelude-val">None</span>;
-<a href=#2348 id=2348 data-nosnippet>2348</a>            }
-<a href=#2349 id=2349 data-nosnippet>2349</a>            out.push(<span class="macro">format!</span>(
-<a href=#2350 id=2350 data-nosnippet>2350</a>                <span class="string">"{}={}"</span>,
-<a href=#2351 id=2351 data-nosnippet>2351</a>                kind.to_ascii_uppercase(),
-<a href=#2352 id=2352 data-nosnippet>2352</a>                fold(<span class="kw-2">&amp;</span>value, <span class="bool-val">false</span>)
-<a href=#2353 id=2353 data-nosnippet>2353</a>            ));
-<a href=#2354 id=2354 data-nosnippet>2354</a>            <span class="prelude-val">Some</span>(())
-<a href=#2355 id=2355 data-nosnippet>2355</a>        }
-<a href=#2356 id=2356 data-nosnippet>2356</a>    }
-<a href=#2357 id=2357 data-nosnippet>2357</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
-<a href=#2358 id=2358 data-nosnippet>2358</a>    <span class="kw">let </span><span class="kw-2">mut </span>part = Part::default();
-<a href=#2359 id=2359 data-nosnippet>2359</a>    <span class="kw">let </span><span class="kw-2">mut </span>chars = s.chars().peekable();
-<a href=#2360 id=2360 data-nosnippet>2360</a>    <span class="kw">while let </span><span class="prelude-val">Some</span>(c) = chars.next() {
-<a href=#2361 id=2361 data-nosnippet>2361</a>        <span class="kw">match </span>c {
-<a href=#2362 id=2362 data-nosnippet>2362</a>            <span class="string">'\\' </span>=&gt; {
-<a href=#2363 id=2363 data-nosnippet>2363</a>                <span class="kw">let </span>next = chars.next()<span class="question-mark">?</span>;
-<a href=#2364 id=2364 data-nosnippet>2364</a>                <span class="kw">if </span>next.is_ascii_hexdigit() {
-<a href=#2365 id=2365 data-nosnippet>2365</a>                    <span class="kw">let </span>low = chars.next().filter(char::is_ascii_hexdigit)<span class="question-mark">?</span>;
-<a href=#2366 id=2366 data-nosnippet>2366</a>                    <span class="kw">let </span>hex = [next, low].iter().collect::&lt;String&gt;();
-<a href=#2367 id=2367 data-nosnippet>2367</a>                    part.bytes.push(u8::from_str_radix(<span class="kw-2">&amp;</span>hex, <span class="number">16</span>).ok()<span class="question-mark">?</span>);
-<a href=#2368 id=2368 data-nosnippet>2368</a>                } <span class="kw">else if </span><span class="macro">matches!</span>(
-<a href=#2369 id=2369 data-nosnippet>2369</a>                    next,
-<a href=#2370 id=2370 data-nosnippet>2370</a>                    <span class="string">' ' </span>| <span class="string">'"' </span>| <span class="string">'#' </span>| <span class="string">'+' </span>| <span class="string">',' </span>| <span class="string">';' </span>| <span class="string">'&lt;' </span>| <span class="string">'=' </span>| <span class="string">'&gt;' </span>| <span class="string">'\\'
-<a href=#2371 id=2371 data-nosnippet>2371</a>                </span>) {
-<a href=#2372 id=2372 data-nosnippet>2372</a>                    part.flush()<span class="question-mark">?</span>;
-<a href=#2373 id=2373 data-nosnippet>2373</a>                    part.chars.push((next, <span class="bool-val">true</span>));
-<a href=#2374 id=2374 data-nosnippet>2374</a>                } <span class="kw">else </span>{
-<a href=#2375 id=2375 data-nosnippet>2375</a>                    <span class="kw">return </span><span class="prelude-val">None</span>;
-<a href=#2376 id=2376 data-nosnippet>2376</a>                }
-<a href=#2377 id=2377 data-nosnippet>2377</a>                <span class="comment">// An escape inside the type is not a valid type.
-<a href=#2378 id=2378 data-nosnippet>2378</a>                </span>part.kind.as_ref()<span class="question-mark">?</span>;
-<a href=#2379 id=2379 data-nosnippet>2379</a>            }
-<a href=#2380 id=2380 data-nosnippet>2380</a>            <span class="string">',' </span>=&gt; {
-<a href=#2381 id=2381 data-nosnippet>2381</a>                core::mem::take(<span class="kw-2">&amp;mut </span>part).finish(<span class="kw-2">&amp;mut </span>out)<span class="question-mark">?</span>;
-<a href=#2382 id=2382 data-nosnippet>2382</a>            }
-<a href=#2383 id=2383 data-nosnippet>2383</a>            <span class="string">'=' </span><span class="kw">if </span>part.kind.is_none() =&gt; {
-<a href=#2384 id=2384 data-nosnippet>2384</a>                part.flush()<span class="question-mark">?</span>;
-<a href=#2385 id=2385 data-nosnippet>2385</a>                part.kind = <span class="prelude-val">Some</span>(part.chars.drain(..).map(|(c, <span class="kw">_</span>)| c).collect());
-<a href=#2386 id=2386 data-nosnippet>2386</a>            }
-<a href=#2387 id=2387 data-nosnippet>2387</a>            <span class="kw">_ </span>=&gt; {
-<a href=#2388 id=2388 data-nosnippet>2388</a>                part.flush()<span class="question-mark">?</span>;
-<a href=#2389 id=2389 data-nosnippet>2389</a>                part.chars.push((c, <span class="bool-val">false</span>));
+<a href=#2220 id=2220 data-nosnippet>2220</a>    fold_path_with_table(s, case_sensitive, <span class="prelude-val">None</span>)
+<a href=#2221 id=2221 data-nosnippet>2221</a>}
+<a href=#2222 id=2222 data-nosnippet>2222</a>
+<a href=#2223 id=2223 data-nosnippet>2223</a><span class="doccomment">/// Folds a path fact using an explicit validated volume [`palisade_core::upcase::UpcaseTable`]
+<a href=#2224 id=2224 data-nosnippet>2224</a>/// (or the standard Windows 7+ table when `table` is `None`) (#397).
+<a href=#2225 id=2225 data-nosnippet>2225</a></span><span class="attr">#[must_use]
+<a href=#2226 id=2226 data-nosnippet>2226</a></span><span class="kw">pub fn </span>fold_path_with_table(
+<a href=#2227 id=2227 data-nosnippet>2227</a>    s: <span class="kw-2">&amp;</span>str,
+<a href=#2228 id=2228 data-nosnippet>2228</a>    case_sensitive: bool,
+<a href=#2229 id=2229 data-nosnippet>2229</a>    table: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>palisade_core::upcase::UpcaseTable&gt;,
+<a href=#2230 id=2230 data-nosnippet>2230</a>) -&gt; String {
+<a href=#2231 id=2231 data-nosnippet>2231</a>    <span class="kw">if </span>case_sensitive {
+<a href=#2232 id=2232 data-nosnippet>2232</a>        s.to_owned()
+<a href=#2233 id=2233 data-nosnippet>2233</a>    } <span class="kw">else </span>{
+<a href=#2234 id=2234 data-nosnippet>2234</a>        palisade_core::upcase::fold_with_table(s, table)
+<a href=#2235 id=2235 data-nosnippet>2235</a>    }
+<a href=#2236 id=2236 data-nosnippet>2236</a>}
+<a href=#2237 id=2237 data-nosnippet>2237</a>
+<a href=#2238 id=2238 data-nosnippet>2238</a><span class="doccomment">/// Folds a path value of a rule: NFC, the form a bundle stores text in
+<a href=#2239 id=2239 data-nosnippet>2239</a>/// ([`crate::bundle`]), so a value means the same whether it was compiled
+<a href=#2240 id=2240 data-nosnippet>2240</a>/// from a bundle or from the document; then [`fold_path`].
+<a href=#2241 id=2241 data-nosnippet>2241</a></span><span class="attr">#[must_use]
+<a href=#2242 id=2242 data-nosnippet>2242</a></span><span class="kw">pub fn </span>fold_path_value(s: <span class="kw-2">&amp;</span>str, case_sensitive: bool) -&gt; String {
+<a href=#2243 id=2243 data-nosnippet>2243</a>    <span class="kw">let </span>nfc: String = s.nfc().collect();
+<a href=#2244 id=2244 data-nosnippet>2244</a>    fold_path(<span class="kw-2">&amp;</span>nfc, case_sensitive)
+<a href=#2245 id=2245 data-nosnippet>2245</a>}
+<a href=#2246 id=2246 data-nosnippet>2246</a>
+<a href=#2247 id=2247 data-nosnippet>2247</a><span class="doccomment">/// The Unicode simple upper-case mapping: `c` itself when its upper case is
+<a href=#2248 id=2248 data-nosnippet>2248</a>/// not exactly one character.
+<a href=#2249 id=2249 data-nosnippet>2249</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>simple_upper(c: char) -&gt; char {
+<a href=#2250 id=2250 data-nosnippet>2250</a>    <span class="kw">let </span><span class="kw-2">mut </span>upper = c.to_uppercase();
+<a href=#2251 id=2251 data-nosnippet>2251</a>    <span class="kw">match </span>(upper.next(), upper.next()) {
+<a href=#2252 id=2252 data-nosnippet>2252</a>        (<span class="prelude-val">Some</span>(u), <span class="prelude-val">None</span>) =&gt; u,
+<a href=#2253 id=2253 data-nosnippet>2253</a>        <span class="kw">_ </span>=&gt; c,
+<a href=#2254 id=2254 data-nosnippet>2254</a>    }
+<a href=#2255 id=2255 data-nosnippet>2255</a>}
+<a href=#2256 id=2256 data-nosnippet>2256</a>
+<a href=#2257 id=2257 data-nosnippet>2257</a><span class="doccomment">/// Whether this path value expands the opened volume's mounted root.
+<a href=#2258 id=2258 data-nosnippet>2258</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>uses_media_variable(value: <span class="kw-2">&amp;</span>str) -&gt; bool {
+<a href=#2259 id=2259 data-nosnippet>2259</a>    variable_syntax(value).is_some_and(|(name, <span class="kw">_</span>)| {
+<a href=#2260 id=2260 data-nosnippet>2260</a>        name.eq_ignore_ascii_case(<span class="string">"hot"</span>) || name.eq_ignore_ascii_case(<span class="string">"removable"</span>)
+<a href=#2261 id=2261 data-nosnippet>2261</a>    })
+<a href=#2262 id=2262 data-nosnippet>2262</a>}
+<a href=#2263 id=2263 data-nosnippet>2263</a>
+<a href=#2264 id=2264 data-nosnippet>2264</a><span class="doccomment">/// The first known path variable written anywhere in `value`, such as
+<a href=#2265 id=2265 data-nosnippet>2265</a>/// `TEMP` in `\\%TEMP%\\`.
+<a href=#2266 id=2266 data-nosnippet>2266</a></span><span class="kw">fn </span>known_variable_anywhere(value: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt; {
+<a href=#2267 id=2267 data-nosnippet>2267</a>    value.match_indices(<span class="string">'%'</span>).find_map(|(i, <span class="kw">_</span>)| {
+<a href=#2268 id=2268 data-nosnippet>2268</a>        <span class="kw">let </span>(name, <span class="kw">_</span>) = variable_syntax(<span class="kw-2">&amp;</span>value[i..])<span class="question-mark">?</span>;
+<a href=#2269 id=2269 data-nosnippet>2269</a>        PathVariable::from_name(name).map(|<span class="kw">_</span>| name)
+<a href=#2270 id=2270 data-nosnippet>2270</a>    })
+<a href=#2271 id=2271 data-nosnippet>2271</a>}
+<a href=#2272 id=2272 data-nosnippet>2272</a>
+<a href=#2273 id=2273 data-nosnippet>2273</a><span class="doccomment">/// `%NAME%` at the start of `value`, where `NAME` is ASCII letters, digits
+<a href=#2274 id=2274 data-nosnippet>2274</a>/// and `_`: the name and the rest of the value.
+<a href=#2275 id=2275 data-nosnippet>2275</a></span><span class="kw">fn </span>variable_syntax(value: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;(<span class="kw-2">&amp;</span>str, <span class="kw-2">&amp;</span>str)&gt; {
+<a href=#2276 id=2276 data-nosnippet>2276</a>    <span class="kw">let </span>body = value.strip_prefix(<span class="string">'%'</span>)<span class="question-mark">?</span>;
+<a href=#2277 id=2277 data-nosnippet>2277</a>    <span class="kw">let </span>end = body.find(<span class="string">'%'</span>)<span class="question-mark">?</span>;
+<a href=#2278 id=2278 data-nosnippet>2278</a>    <span class="kw">let </span>name = <span class="kw-2">&amp;</span>body[..end];
+<a href=#2279 id=2279 data-nosnippet>2279</a>    <span class="kw">let </span>valid = !name.is_empty() &amp;&amp; name.bytes().all(|b| b.is_ascii_alphanumeric() || b == <span class="string">b'_'</span>);
+<a href=#2280 id=2280 data-nosnippet>2280</a>    valid.then(|| (name, <span class="kw-2">&amp;</span>body[end + <span class="number">1</span>..]))
+<a href=#2281 id=2281 data-nosnippet>2281</a>}
+<a href=#2282 id=2282 data-nosnippet>2282</a>
+<a href=#2283 id=2283 data-nosnippet>2283</a><span class="doccomment">/// A whole number in decimal, with no sign and at most 20 digits.
+<a href=#2284 id=2284 data-nosnippet>2284</a>/// A fact that is not what its field holds: unknown, never a match.
+<a href=#2285 id=2285 data-nosnippet>2285</a></span><span class="kw">fn </span>malformed(notes: <span class="kw-2">&amp;mut </span>Notes) -&gt; Tri {
+<a href=#2286 id=2286 data-nosnippet>2286</a>    notes.insert(Note::FactMalformed);
+<a href=#2287 id=2287 data-nosnippet>2287</a>    Tri::Unknown
+<a href=#2288 id=2288 data-nosnippet>2288</a>}
+<a href=#2289 id=2289 data-nosnippet>2289</a>
+<a href=#2290 id=2290 data-nosnippet>2290</a><span class="doccomment">/// A GUID in canonical form: upper case, braced, as
+<a href=#2291 id=2291 data-nosnippet>2291</a>/// `{12345678-9ABC-DEF0-1234-56789ABCDEF0}`. Accepts either case, with or
+<a href=#2292 id=2292 data-nosnippet>2292</a>/// without the braces. `None` if it is not one.
+<a href=#2293 id=2293 data-nosnippet>2293</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>canonical_guid(s: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
+<a href=#2294 id=2294 data-nosnippet>2294</a>    <span class="kw">let </span>bare = s
+<a href=#2295 id=2295 data-nosnippet>2295</a>        .strip_prefix(<span class="string">'{'</span>)
+<a href=#2296 id=2296 data-nosnippet>2296</a>        .and_then(|b| b.strip_suffix(<span class="string">'}'</span>))
+<a href=#2297 id=2297 data-nosnippet>2297</a>        .unwrap_or(s);
+<a href=#2298 id=2298 data-nosnippet>2298</a>    <span class="kw">let </span>b = bare.as_bytes();
+<a href=#2299 id=2299 data-nosnippet>2299</a>    <span class="kw">let </span>ok = b.len() == <span class="number">36
+<a href=#2300 id=2300 data-nosnippet>2300</a>        </span>&amp;&amp; b.iter().enumerate().all(|(i, <span class="kw-2">&amp;</span>c)| {
+<a href=#2301 id=2301 data-nosnippet>2301</a>            <span class="kw">if </span><span class="macro">matches!</span>(i, <span class="number">8 </span>| <span class="number">13 </span>| <span class="number">18 </span>| <span class="number">23</span>) {
+<a href=#2302 id=2302 data-nosnippet>2302</a>                c == <span class="string">b'-'
+<a href=#2303 id=2303 data-nosnippet>2303</a>            </span>} <span class="kw">else </span>{
+<a href=#2304 id=2304 data-nosnippet>2304</a>                c.is_ascii_hexdigit()
+<a href=#2305 id=2305 data-nosnippet>2305</a>            }
+<a href=#2306 id=2306 data-nosnippet>2306</a>        });
+<a href=#2307 id=2307 data-nosnippet>2307</a>    ok.then(|| <span class="macro">format!</span>(<span class="string">"{{{}}}"</span>, bare.to_ascii_uppercase()))
+<a href=#2308 id=2308 data-nosnippet>2308</a>}
+<a href=#2309 id=2309 data-nosnippet>2309</a>
+<a href=#2310 id=2310 data-nosnippet>2310</a><span class="kw">fn </span>number(s: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;u64&gt; {
+<a href=#2311 id=2311 data-nosnippet>2311</a>    (!s.is_empty() &amp;&amp; s.len() &lt;= <span class="number">20 </span>&amp;&amp; s.bytes().all(|b| b.is_ascii_digit()))
+<a href=#2312 id=2312 data-nosnippet>2312</a>        .then(|| s.parse().ok())
+<a href=#2313 id=2313 data-nosnippet>2313</a>        .flatten()
+<a href=#2314 id=2314 data-nosnippet>2314</a>}
+<a href=#2315 id=2315 data-nosnippet>2315</a>
+<a href=#2316 id=2316 data-nosnippet>2316</a><span class="doccomment">/// The components of a distinguished name, such as `OU=Finance,DC=corp`,
+<a href=#2317 id=2317 data-nosnippet>2317</a>/// from the leaf: each `TYPE=value` with the type upper-cased and the value
+<a href=#2318 id=2318 data-nosnippet>2318</a>/// decoded, trimmed and folded. The escapes of RFC 4514 are decoded, so
+<a href=#2319 id=2319 data-nosnippet>2319</a>/// `\,` and `\2C` are the same comma, kept inside its component. `None` if
+<a href=#2320 id=2320 data-nosnippet>2320</a>/// a component has no `=`, an empty type or value, or an escape that RFC
+<a href=#2321 id=2321 data-nosnippet>2321</a>/// 4514 does not define (`\q`, a lone `\` or hex digits that are not
+<a href=#2322 id=2322 data-nosnippet>2322</a>/// UTF-8): such a name cannot be compared, so a fact is unknown and a rule
+<a href=#2323 id=2323 data-nosnippet>2323</a>/// value is invalid.
+<a href=#2324 id=2324 data-nosnippet>2324</a></span><span class="kw">fn </span>dn_components(s: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Vec&lt;String&gt;&gt; {
+<a href=#2325 id=2325 data-nosnippet>2325</a>    <span class="doccomment">/// One component being read: its type once `=` was seen, and its
+<a href=#2326 id=2326 data-nosnippet>2326</a>    /// characters, each with whether it was escaped (escaped spaces are
+<a href=#2327 id=2327 data-nosnippet>2327</a>    /// not trimmed).
+<a href=#2328 id=2328 data-nosnippet>2328</a>    </span><span class="attr">#[derive(Default)]
+<a href=#2329 id=2329 data-nosnippet>2329</a>    </span><span class="kw">struct </span>Part {
+<a href=#2330 id=2330 data-nosnippet>2330</a>        kind: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#2331 id=2331 data-nosnippet>2331</a>        chars: Vec&lt;(char, bool)&gt;,
+<a href=#2332 id=2332 data-nosnippet>2332</a>        bytes: Vec&lt;u8&gt;,
+<a href=#2333 id=2333 data-nosnippet>2333</a>    }
+<a href=#2334 id=2334 data-nosnippet>2334</a>    <span class="kw">impl </span>Part {
+<a href=#2335 id=2335 data-nosnippet>2335</a>        <span class="doccomment">/// Moves pending hex-escaped bytes into `chars`; `None` if they
+<a href=#2336 id=2336 data-nosnippet>2336</a>        /// are not UTF-8.
+<a href=#2337 id=2337 data-nosnippet>2337</a>        </span><span class="kw">fn </span>flush(<span class="kw-2">&amp;mut </span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;()&gt; {
+<a href=#2338 id=2338 data-nosnippet>2338</a>            <span class="kw">if </span>!<span class="self">self</span>.bytes.is_empty() {
+<a href=#2339 id=2339 data-nosnippet>2339</a>                <span class="kw">let </span>text = String::from_utf8(core::mem::take(<span class="kw-2">&amp;mut </span><span class="self">self</span>.bytes)).ok()<span class="question-mark">?</span>;
+<a href=#2340 id=2340 data-nosnippet>2340</a>                <span class="self">self</span>.chars.extend(text.chars().map(|c| (c, <span class="bool-val">true</span>)));
+<a href=#2341 id=2341 data-nosnippet>2341</a>            }
+<a href=#2342 id=2342 data-nosnippet>2342</a>            <span class="prelude-val">Some</span>(())
+<a href=#2343 id=2343 data-nosnippet>2343</a>        }
+<a href=#2344 id=2344 data-nosnippet>2344</a>        <span class="kw">fn </span>finish(<span class="kw-2">mut </span><span class="self">self</span>, out: <span class="kw-2">&amp;mut </span>Vec&lt;String&gt;) -&gt; <span class="prelude-ty">Option</span>&lt;()&gt; {
+<a href=#2345 id=2345 data-nosnippet>2345</a>            <span class="self">self</span>.flush()<span class="question-mark">?</span>;
+<a href=#2346 id=2346 data-nosnippet>2346</a>            <span class="kw">let </span>kind = <span class="self">self</span>.kind<span class="question-mark">?</span>;
+<a href=#2347 id=2347 data-nosnippet>2347</a>            <span class="kw">let </span>kind = kind.trim();
+<a href=#2348 id=2348 data-nosnippet>2348</a>            <span class="kw">let </span>start = <span class="self">self
+<a href=#2349 id=2349 data-nosnippet>2349</a>                </span>.chars
+<a href=#2350 id=2350 data-nosnippet>2350</a>                .iter()
+<a href=#2351 id=2351 data-nosnippet>2351</a>                .position(|<span class="kw-2">&amp;</span>(c, e)| e || !c.is_whitespace())<span class="question-mark">?</span>;
+<a href=#2352 id=2352 data-nosnippet>2352</a>            <span class="kw">let </span>end = <span class="self">self
+<a href=#2353 id=2353 data-nosnippet>2353</a>                </span>.chars
+<a href=#2354 id=2354 data-nosnippet>2354</a>                .iter()
+<a href=#2355 id=2355 data-nosnippet>2355</a>                .rposition(|<span class="kw-2">&amp;</span>(c, e)| e || !c.is_whitespace())<span class="question-mark">?</span>;
+<a href=#2356 id=2356 data-nosnippet>2356</a>            <span class="kw">let </span>value: String = <span class="self">self</span>.chars[start..=end].iter().map(|<span class="kw-2">&amp;</span>(c, <span class="kw">_</span>)| c).collect();
+<a href=#2357 id=2357 data-nosnippet>2357</a>            <span class="kw">if </span>kind.is_empty() || !kind.bytes().all(|b| b.is_ascii_alphanumeric()) {
+<a href=#2358 id=2358 data-nosnippet>2358</a>                <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#2359 id=2359 data-nosnippet>2359</a>            }
+<a href=#2360 id=2360 data-nosnippet>2360</a>            out.push(<span class="macro">format!</span>(
+<a href=#2361 id=2361 data-nosnippet>2361</a>                <span class="string">"{}={}"</span>,
+<a href=#2362 id=2362 data-nosnippet>2362</a>                kind.to_ascii_uppercase(),
+<a href=#2363 id=2363 data-nosnippet>2363</a>                fold(<span class="kw-2">&amp;</span>value, <span class="bool-val">false</span>)
+<a href=#2364 id=2364 data-nosnippet>2364</a>            ));
+<a href=#2365 id=2365 data-nosnippet>2365</a>            <span class="prelude-val">Some</span>(())
+<a href=#2366 id=2366 data-nosnippet>2366</a>        }
+<a href=#2367 id=2367 data-nosnippet>2367</a>    }
+<a href=#2368 id=2368 data-nosnippet>2368</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
+<a href=#2369 id=2369 data-nosnippet>2369</a>    <span class="kw">let </span><span class="kw-2">mut </span>part = Part::default();
+<a href=#2370 id=2370 data-nosnippet>2370</a>    <span class="kw">let </span><span class="kw-2">mut </span>chars = s.chars().peekable();
+<a href=#2371 id=2371 data-nosnippet>2371</a>    <span class="kw">while let </span><span class="prelude-val">Some</span>(c) = chars.next() {
+<a href=#2372 id=2372 data-nosnippet>2372</a>        <span class="kw">match </span>c {
+<a href=#2373 id=2373 data-nosnippet>2373</a>            <span class="string">'\\' </span>=&gt; {
+<a href=#2374 id=2374 data-nosnippet>2374</a>                <span class="kw">let </span>next = chars.next()<span class="question-mark">?</span>;
+<a href=#2375 id=2375 data-nosnippet>2375</a>                <span class="kw">if </span>next.is_ascii_hexdigit() {
+<a href=#2376 id=2376 data-nosnippet>2376</a>                    <span class="kw">let </span>low = chars.next().filter(char::is_ascii_hexdigit)<span class="question-mark">?</span>;
+<a href=#2377 id=2377 data-nosnippet>2377</a>                    <span class="kw">let </span>hex = [next, low].iter().collect::&lt;String&gt;();
+<a href=#2378 id=2378 data-nosnippet>2378</a>                    part.bytes.push(u8::from_str_radix(<span class="kw-2">&amp;</span>hex, <span class="number">16</span>).ok()<span class="question-mark">?</span>);
+<a href=#2379 id=2379 data-nosnippet>2379</a>                } <span class="kw">else if </span><span class="macro">matches!</span>(
+<a href=#2380 id=2380 data-nosnippet>2380</a>                    next,
+<a href=#2381 id=2381 data-nosnippet>2381</a>                    <span class="string">' ' </span>| <span class="string">'"' </span>| <span class="string">'#' </span>| <span class="string">'+' </span>| <span class="string">',' </span>| <span class="string">';' </span>| <span class="string">'&lt;' </span>| <span class="string">'=' </span>| <span class="string">'&gt;' </span>| <span class="string">'\\'
+<a href=#2382 id=2382 data-nosnippet>2382</a>                </span>) {
+<a href=#2383 id=2383 data-nosnippet>2383</a>                    part.flush()<span class="question-mark">?</span>;
+<a href=#2384 id=2384 data-nosnippet>2384</a>                    part.chars.push((next, <span class="bool-val">true</span>));
+<a href=#2385 id=2385 data-nosnippet>2385</a>                } <span class="kw">else </span>{
+<a href=#2386 id=2386 data-nosnippet>2386</a>                    <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#2387 id=2387 data-nosnippet>2387</a>                }
+<a href=#2388 id=2388 data-nosnippet>2388</a>                <span class="comment">// An escape inside the type is not a valid type.
+<a href=#2389 id=2389 data-nosnippet>2389</a>                </span>part.kind.as_ref()<span class="question-mark">?</span>;
 <a href=#2390 id=2390 data-nosnippet>2390</a>            }
-<a href=#2391 id=2391 data-nosnippet>2391</a>        }
-<a href=#2392 id=2392 data-nosnippet>2392</a>    }
-<a href=#2393 id=2393 data-nosnippet>2393</a>    part.finish(<span class="kw-2">&amp;mut </span>out)<span class="question-mark">?</span>;
-<a href=#2394 id=2394 data-nosnippet>2394</a>    <span class="prelude-val">Some</span>(out)
-<a href=#2395 id=2395 data-nosnippet>2395</a>}
-<a href=#2396 id=2396 data-nosnippet>2396</a>
-<a href=#2397 id=2397 data-nosnippet>2397</a><span class="doccomment">/// The canonical form of a hash value: without a `0x` prefix, in lowercase.
-<a href=#2398 id=2398 data-nosnippet>2398</a>/// `None` if the rest is not hexadecimal.
-<a href=#2399 id=2399 data-nosnippet>2399</a></span><span class="attr">#[must_use]
-<a href=#2400 id=2400 data-nosnippet>2400</a></span><span class="kw">pub fn </span>normalize_hex(value: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
-<a href=#2401 id=2401 data-nosnippet>2401</a>    <span class="kw">let </span>digits = value
-<a href=#2402 id=2402 data-nosnippet>2402</a>        .strip_prefix(<span class="string">"0x"</span>)
-<a href=#2403 id=2403 data-nosnippet>2403</a>        .or_else(|| value.strip_prefix(<span class="string">"0X"</span>))
-<a href=#2404 id=2404 data-nosnippet>2404</a>        .unwrap_or(value);
-<a href=#2405 id=2405 data-nosnippet>2405</a>    (!digits.is_empty() &amp;&amp; digits.bytes().all(|b| b.is_ascii_hexdigit()))
-<a href=#2406 id=2406 data-nosnippet>2406</a>        .then(|| digits.to_ascii_lowercase())
-<a href=#2407 id=2407 data-nosnippet>2407</a>}
-<a href=#2408 id=2408 data-nosnippet>2408</a>
-<a href=#2409 id=2409 data-nosnippet>2409</a><span class="doccomment">/// The engine configuration: a linear-time engine (a lazy DFA backed by
-<a href=#2410 id=2410 data-nosnippet>2410</a>/// a PikeVM, never a backtracker), with the size limits of #32.
-<a href=#2411 id=2411 data-nosnippet>2411</a></span><span class="kw">fn </span>engine() -&gt; regex_automata::meta::Builder {
-<a href=#2412 id=2412 data-nosnippet>2412</a>    <span class="kw">let </span><span class="kw-2">mut </span>b = Regex::builder();
-<a href=#2413 id=2413 data-nosnippet>2413</a>    b.configure(
-<a href=#2414 id=2414 data-nosnippet>2414</a>        Regex::config()
-<a href=#2415 id=2415 data-nosnippet>2415</a>            .nfa_size_limit(<span class="prelude-val">Some</span>(REGEX_SIZE_LIMIT))
-<a href=#2416 id=2416 data-nosnippet>2416</a>            .hybrid_cache_capacity(REGEX_SIZE_LIMIT)
-<a href=#2417 id=2417 data-nosnippet>2417</a>            <span class="comment">// Off explicitly, so a dependency that enables the bounded
-<a href=#2418 id=2418 data-nosnippet>2418</a>            // backtracker through feature unification cannot turn it on.
-<a href=#2419 id=2419 data-nosnippet>2419</a>            </span>.backtrack(<span class="bool-val">false</span>),
-<a href=#2420 id=2420 data-nosnippet>2420</a>    );
-<a href=#2421 id=2421 data-nosnippet>2421</a>    b
-<a href=#2422 id=2422 data-nosnippet>2422</a>}
-<a href=#2423 id=2423 data-nosnippet>2423</a>
-<a href=#2424 id=2424 data-nosnippet>2424</a><span class="kw">fn </span>build_error(e: <span class="kw-2">&amp;</span>regex_automata::meta::BuildError) -&gt; CompileErrorKind {
-<a href=#2425 id=2425 data-nosnippet>2425</a>    <span class="kw">if </span>e.size_limit().is_some() {
-<a href=#2426 id=2426 data-nosnippet>2426</a>        CompileErrorKind::PatternTooLarge
-<a href=#2427 id=2427 data-nosnippet>2427</a>    } <span class="kw">else </span>{
-<a href=#2428 id=2428 data-nosnippet>2428</a>        CompileErrorKind::RegexSyntax(e.to_string())
-<a href=#2429 id=2429 data-nosnippet>2429</a>    }
-<a href=#2430 id=2430 data-nosnippet>2430</a>}
-<a href=#2431 id=2431 data-nosnippet>2431</a>
-<a href=#2432 id=2432 data-nosnippet>2432</a><span class="doccomment">/// Compiles a user's regular expression, anchored at both ends unless
-<a href=#2433 id=2433 data-nosnippet>2433</a>/// `anchored` is false.
-<a href=#2434 id=2434 data-nosnippet>2434</a></span><span class="kw">fn </span>compile_regex(
-<a href=#2435 id=2435 data-nosnippet>2435</a>    pattern: <span class="kw-2">&amp;</span>str,
-<a href=#2436 id=2436 data-nosnippet>2436</a>    case_sensitive: bool,
-<a href=#2437 id=2437 data-nosnippet>2437</a>    anchored: bool,
-<a href=#2438 id=2438 data-nosnippet>2438</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Regex, CompileErrorKind&gt; {
-<a href=#2439 id=2439 data-nosnippet>2439</a>    <span class="kw">use </span>regex_syntax::ast::ErrorKind;
-<a href=#2440 id=2440 data-nosnippet>2440</a>    <span class="kw">use </span>regex_syntax::hir::{Hir, Look};
-<a href=#2441 id=2441 data-nosnippet>2441</a>
-<a href=#2442 id=2442 data-nosnippet>2442</a>    <span class="comment">// Parse first, and reject anything that does not parse on its own. The
-<a href=#2443 id=2443 data-nosnippet>2443</a>    // anchors are added to the parsed tree, and the engine is built from
-<a href=#2444 id=2444 data-nosnippet>2444</a>    // that tree, so no pattern text is ever joined to other text: no
-<a href=#2445 id=2445 data-nosnippet>2445</a>    // pattern can escape the anchors (`a)|(?:b` is a syntax error), and
-<a href=#2446 id=2446 data-nosnippet>2446</a>    // nothing is printed and parsed again.
-<a href=#2447 id=2447 data-nosnippet>2447</a>    </span><span class="kw">let </span>hir = regex_syntax::ParserBuilder::new()
-<a href=#2448 id=2448 data-nosnippet>2448</a>        .case_insensitive(!case_sensitive)
-<a href=#2449 id=2449 data-nosnippet>2449</a>        .build()
-<a href=#2450 id=2450 data-nosnippet>2450</a>        .parse(pattern)
-<a href=#2451 id=2451 data-nosnippet>2451</a>        .map_err(|e| <span class="kw">match </span><span class="kw-2">&amp;</span>e {
-<a href=#2452 id=2452 data-nosnippet>2452</a>            regex_syntax::Error::Parse(ast) =&gt; <span class="kw">match </span>ast.kind() {
-<a href=#2453 id=2453 data-nosnippet>2453</a>                ErrorKind::UnsupportedLookAround =&gt; CompileErrorKind::RegexLookAround,
-<a href=#2454 id=2454 data-nosnippet>2454</a>                ErrorKind::UnsupportedBackreference =&gt; CompileErrorKind::RegexBackreference,
-<a href=#2455 id=2455 data-nosnippet>2455</a>                <span class="kw">_ </span>=&gt; CompileErrorKind::RegexSyntax(e.to_string()),
-<a href=#2456 id=2456 data-nosnippet>2456</a>            },
-<a href=#2457 id=2457 data-nosnippet>2457</a>            <span class="kw">_ </span>=&gt; CompileErrorKind::RegexSyntax(e.to_string()),
-<a href=#2458 id=2458 data-nosnippet>2458</a>        })<span class="question-mark">?</span>;
-<a href=#2459 id=2459 data-nosnippet>2459</a>    <span class="kw">let </span>tree = <span class="kw">if </span>anchored {
-<a href=#2460 id=2460 data-nosnippet>2460</a>        Hir::concat(<span class="macro">vec!</span>[Hir::look(Look::Start), hir, Hir::look(Look::End)])
-<a href=#2461 id=2461 data-nosnippet>2461</a>    } <span class="kw">else </span>{
-<a href=#2462 id=2462 data-nosnippet>2462</a>        hir
-<a href=#2463 id=2463 data-nosnippet>2463</a>    };
-<a href=#2464 id=2464 data-nosnippet>2464</a>    engine().build_from_hir(<span class="kw-2">&amp;</span>tree).map_err(|e| build_error(<span class="kw-2">&amp;</span>e))
-<a href=#2465 id=2465 data-nosnippet>2465</a>}
-<a href=#2466 id=2466 data-nosnippet>2466</a>
-<a href=#2467 id=2467 data-nosnippet>2467</a><span class="doccomment">/// One piece of a wildcard pattern.
-<a href=#2468 id=2468 data-nosnippet>2468</a></span><span class="attr">#[derive(Clone, Copy, PartialEq, Eq)]
-<a href=#2469 id=2469 data-nosnippet>2469</a></span><span class="kw">enum </span>Token {
-<a href=#2470 id=2470 data-nosnippet>2470</a>    Literal(char),
-<a href=#2471 id=2471 data-nosnippet>2471</a>    Separator,
-<a href=#2472 id=2472 data-nosnippet>2472</a>    Star,
-<a href=#2473 id=2473 data-nosnippet>2473</a>    DoubleStar,
-<a href=#2474 id=2474 data-nosnippet>2474</a>    One,
-<a href=#2475 id=2475 data-nosnippet>2475</a>}
-<a href=#2476 id=2476 data-nosnippet>2476</a>
-<a href=#2477 id=2477 data-nosnippet>2477</a><span class="kw">fn </span>tokens(pattern: <span class="kw-2">&amp;</span>str, path: bool) -&gt; Vec&lt;Token&gt; {
-<a href=#2478 id=2478 data-nosnippet>2478</a>    <span class="kw">let </span>chars: Vec&lt;char&gt; = pattern.chars().collect();
-<a href=#2479 id=2479 data-nosnippet>2479</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::with_capacity(chars.len());
-<a href=#2480 id=2480 data-nosnippet>2480</a>    <span class="kw">let </span><span class="kw-2">mut </span>i = <span class="number">0</span>;
-<a href=#2481 id=2481 data-nosnippet>2481</a>    <span class="kw">while </span>i &lt; chars.len() {
-<a href=#2482 id=2482 data-nosnippet>2482</a>        <span class="kw">match </span>chars[i] {
-<a href=#2483 id=2483 data-nosnippet>2483</a>            <span class="string">'[' </span><span class="kw">if </span><span class="macro">matches!</span>(chars.get(i + <span class="number">1</span>), <span class="prelude-val">Some</span>(<span class="string">'*' </span>| <span class="string">'?'</span>))
-<a href=#2484 id=2484 data-nosnippet>2484</a>                &amp;&amp; chars.get(i + <span class="number">2</span>) == <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="string">']'</span>) =&gt;
-<a href=#2485 id=2485 data-nosnippet>2485</a>            {
-<a href=#2486 id=2486 data-nosnippet>2486</a>                out.push(Token::Literal(chars[i + <span class="number">1</span>]));
-<a href=#2487 id=2487 data-nosnippet>2487</a>                i += <span class="number">3</span>;
-<a href=#2488 id=2488 data-nosnippet>2488</a>            }
-<a href=#2489 id=2489 data-nosnippet>2489</a>            <span class="string">'*' </span>=&gt; {
-<a href=#2490 id=2490 data-nosnippet>2490</a>                <span class="kw">let </span>run = chars[i..].iter().take_while(|c| <span class="kw-2">**</span>c == <span class="string">'*'</span>).count();
-<a href=#2491 id=2491 data-nosnippet>2491</a>                out.push(<span class="kw">if </span>run &gt; <span class="number">1 </span>{
-<a href=#2492 id=2492 data-nosnippet>2492</a>                    Token::DoubleStar
-<a href=#2493 id=2493 data-nosnippet>2493</a>                } <span class="kw">else </span>{
-<a href=#2494 id=2494 data-nosnippet>2494</a>                    Token::Star
-<a href=#2495 id=2495 data-nosnippet>2495</a>                });
-<a href=#2496 id=2496 data-nosnippet>2496</a>                i += run;
-<a href=#2497 id=2497 data-nosnippet>2497</a>            }
-<a href=#2498 id=2498 data-nosnippet>2498</a>            <span class="string">'?' </span>=&gt; {
-<a href=#2499 id=2499 data-nosnippet>2499</a>                out.push(Token::One);
-<a href=#2500 id=2500 data-nosnippet>2500</a>                i += <span class="number">1</span>;
-<a href=#2501 id=2501 data-nosnippet>2501</a>            }
-<a href=#2502 id=2502 data-nosnippet>2502</a>            <span class="string">'\\' </span><span class="kw">if </span>path =&gt; {
-<a href=#2503 id=2503 data-nosnippet>2503</a>                out.push(Token::Separator);
-<a href=#2504 id=2504 data-nosnippet>2504</a>                i += <span class="number">1</span>;
-<a href=#2505 id=2505 data-nosnippet>2505</a>            }
-<a href=#2506 id=2506 data-nosnippet>2506</a>            c =&gt; {
-<a href=#2507 id=2507 data-nosnippet>2507</a>                out.push(Token::Literal(c));
-<a href=#2508 id=2508 data-nosnippet>2508</a>                i += <span class="number">1</span>;
-<a href=#2509 id=2509 data-nosnippet>2509</a>            }
-<a href=#2510 id=2510 data-nosnippet>2510</a>        }
-<a href=#2511 id=2511 data-nosnippet>2511</a>    }
-<a href=#2512 id=2512 data-nosnippet>2512</a>    out
-<a href=#2513 id=2513 data-nosnippet>2513</a>}
-<a href=#2514 id=2514 data-nosnippet>2514</a>
-<a href=#2515 id=2515 data-nosnippet>2515</a><span class="doccomment">/// Compiles a folded wildcard pattern to an anchored regular expression.
-<a href=#2516 id=2516 data-nosnippet>2516</a></span><span class="kw">fn </span>wildcard_regex(pattern: <span class="kw-2">&amp;</span>str, path: bool) -&gt; <span class="prelude-ty">Result</span>&lt;Regex, CompileErrorKind&gt; {
-<a href=#2517 id=2517 data-nosnippet>2517</a>    <span class="kw">let </span><span class="kw-2">mut </span>toks = tokens(pattern, path);
-<a href=#2518 id=2518 data-nosnippet>2518</a>    <span class="kw">if </span>path {
-<a href=#2519 id=2519 data-nosnippet>2519</a>        <span class="comment">// `**\**` is the same as `**`: drop a whole-component `**` that
-<a href=#2520 id=2520 data-nosnippet>2520</a>        // directly follows another.
-<a href=#2521 id=2521 data-nosnippet>2521</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>i = <span class="number">0</span>;
-<a href=#2522 id=2522 data-nosnippet>2522</a>        <span class="kw">while </span>i + <span class="number">2 </span>&lt; toks.len() {
-<a href=#2523 id=2523 data-nosnippet>2523</a>            <span class="kw">let </span>whole_first =
-<a href=#2524 id=2524 data-nosnippet>2524</a>                toks[i] == Token::DoubleStar &amp;&amp; (i == <span class="number">0 </span>|| toks[i - <span class="number">1</span>] == Token::Separator);
-<a href=#2525 id=2525 data-nosnippet>2525</a>            <span class="kw">let </span>whole_second = toks[i + <span class="number">2</span>] == Token::DoubleStar
-<a href=#2526 id=2526 data-nosnippet>2526</a>                &amp;&amp; <span class="macro">matches!</span>(toks.get(i + <span class="number">3</span>), <span class="prelude-val">None </span>| <span class="prelude-val">Some</span>(Token::Separator));
-<a href=#2527 id=2527 data-nosnippet>2527</a>            <span class="kw">if </span>whole_first &amp;&amp; toks[i + <span class="number">1</span>] == Token::Separator &amp;&amp; whole_second {
-<a href=#2528 id=2528 data-nosnippet>2528</a>                toks.drain(i + <span class="number">1</span>..i + <span class="number">3</span>);
-<a href=#2529 id=2529 data-nosnippet>2529</a>            } <span class="kw">else </span>{
-<a href=#2530 id=2530 data-nosnippet>2530</a>                i += <span class="number">1</span>;
-<a href=#2531 id=2531 data-nosnippet>2531</a>            }
-<a href=#2532 id=2532 data-nosnippet>2532</a>        }
-<a href=#2533 id=2533 data-nosnippet>2533</a>    }
-<a href=#2534 id=2534 data-nosnippet>2534</a>    <span class="kw">let </span><span class="kw-2">mut </span>re = String::from(<span class="string">r"(?s)\A"</span>);
-<a href=#2535 id=2535 data-nosnippet>2535</a>    <span class="kw">let </span><span class="kw-2">mut </span>i = <span class="number">0</span>;
-<a href=#2536 id=2536 data-nosnippet>2536</a>    <span class="kw">while </span>i &lt; toks.len() {
-<a href=#2537 id=2537 data-nosnippet>2537</a>        <span class="kw">let </span>next = toks.get(i + <span class="number">1</span>).copied();
-<a href=#2538 id=2538 data-nosnippet>2538</a>        <span class="kw">let </span>after = toks.get(i + <span class="number">2</span>).copied();
-<a href=#2539 id=2539 data-nosnippet>2539</a>        <span class="kw">match </span>toks[i] {
-<a href=#2540 id=2540 data-nosnippet>2540</a>            <span class="comment">// `\**\`: zero or more whole components.
-<a href=#2541 id=2541 data-nosnippet>2541</a>            </span>Token::Separator
-<a href=#2542 id=2542 data-nosnippet>2542</a>                <span class="kw">if </span>path &amp;&amp; next == <span class="prelude-val">Some</span>(Token::DoubleStar) &amp;&amp; after == <span class="prelude-val">Some</span>(Token::Separator) =&gt;
-<a href=#2543 id=2543 data-nosnippet>2543</a>            {
-<a href=#2544 id=2544 data-nosnippet>2544</a>                re.push_str(<span class="string">r"\\(?:.*\\)?"</span>);
-<a href=#2545 id=2545 data-nosnippet>2545</a>                i += <span class="number">3</span>;
-<a href=#2546 id=2546 data-nosnippet>2546</a>            }
-<a href=#2547 id=2547 data-nosnippet>2547</a>            <span class="comment">// A trailing `\**`: the directory itself or anything below it.
-<a href=#2548 id=2548 data-nosnippet>2548</a>            </span>Token::Separator <span class="kw">if </span>path &amp;&amp; next == <span class="prelude-val">Some</span>(Token::DoubleStar) &amp;&amp; after.is_none() =&gt; {
-<a href=#2549 id=2549 data-nosnippet>2549</a>                re.push_str(<span class="string">r"(?:\\.*)?"</span>);
-<a href=#2550 id=2550 data-nosnippet>2550</a>                i += <span class="number">2</span>;
-<a href=#2551 id=2551 data-nosnippet>2551</a>            }
-<a href=#2552 id=2552 data-nosnippet>2552</a>            <span class="comment">// A leading `**\`: any number of leading components.
-<a href=#2553 id=2553 data-nosnippet>2553</a>            </span>Token::DoubleStar <span class="kw">if </span>path &amp;&amp; i == <span class="number">0 </span>&amp;&amp; next == <span class="prelude-val">Some</span>(Token::Separator) =&gt; {
-<a href=#2554 id=2554 data-nosnippet>2554</a>                re.push_str(<span class="string">r"(?:.*\\)?"</span>);
-<a href=#2555 id=2555 data-nosnippet>2555</a>                i += <span class="number">2</span>;
-<a href=#2556 id=2556 data-nosnippet>2556</a>            }
-<a href=#2557 id=2557 data-nosnippet>2557</a>            tok =&gt; {
-<a href=#2558 id=2558 data-nosnippet>2558</a>                <span class="kw">match </span>tok {
-<a href=#2559 id=2559 data-nosnippet>2559</a>                    Token::Separator =&gt; re.push_str(<span class="string">r"\\"</span>),
-<a href=#2560 id=2560 data-nosnippet>2560</a>                    <span class="comment">// A `*` that is a whole component matches a component,
-<a href=#2561 id=2561 data-nosnippet>2561</a>                    // which is never empty: `C:\*` does not match `C:\`.
-<a href=#2562 id=2562 data-nosnippet>2562</a>                    </span>Token::Star
-<a href=#2563 id=2563 data-nosnippet>2563</a>                        <span class="kw">if </span>path
-<a href=#2564 id=2564 data-nosnippet>2564</a>                            &amp;&amp; (i == <span class="number">0 </span>|| toks[i - <span class="number">1</span>] == Token::Separator)
-<a href=#2565 id=2565 data-nosnippet>2565</a>                            &amp;&amp; <span class="macro">matches!</span>(next, <span class="prelude-val">None </span>| <span class="prelude-val">Some</span>(Token::Separator)) =&gt;
-<a href=#2566 id=2566 data-nosnippet>2566</a>                    {
-<a href=#2567 id=2567 data-nosnippet>2567</a>                        re.push_str(<span class="string">r"[^\\]+"</span>);
-<a href=#2568 id=2568 data-nosnippet>2568</a>                    }
-<a href=#2569 id=2569 data-nosnippet>2569</a>                    Token::Star <span class="kw">if </span>path =&gt; re.push_str(<span class="string">r"[^\\]*"</span>),
-<a href=#2570 id=2570 data-nosnippet>2570</a>                    Token::One <span class="kw">if </span>path =&gt; re.push_str(<span class="string">r"[^\\]"</span>),
-<a href=#2571 id=2571 data-nosnippet>2571</a>                    Token::Star | Token::DoubleStar =&gt; re.push_str(<span class="string">".*"</span>),
-<a href=#2572 id=2572 data-nosnippet>2572</a>                    Token::One =&gt; re.push(<span class="string">'.'</span>),
-<a href=#2573 id=2573 data-nosnippet>2573</a>                    Token::Literal(c) =&gt; {
-<a href=#2574 id=2574 data-nosnippet>2574</a>                        <span class="kw">let </span><span class="kw-2">mut </span>buf = [<span class="number">0u8</span>; <span class="number">4</span>];
-<a href=#2575 id=2575 data-nosnippet>2575</a>                        re.push_str(<span class="kw-2">&amp;</span>regex_syntax::escape(c.encode_utf8(<span class="kw-2">&amp;mut </span>buf)));
-<a href=#2576 id=2576 data-nosnippet>2576</a>                    }
-<a href=#2577 id=2577 data-nosnippet>2577</a>                }
-<a href=#2578 id=2578 data-nosnippet>2578</a>                i += <span class="number">1</span>;
-<a href=#2579 id=2579 data-nosnippet>2579</a>            }
-<a href=#2580 id=2580 data-nosnippet>2580</a>        }
-<a href=#2581 id=2581 data-nosnippet>2581</a>    }
-<a href=#2582 id=2582 data-nosnippet>2582</a>    re.push_str(<span class="string">r"\z"</span>);
-<a href=#2583 id=2583 data-nosnippet>2583</a>    <span class="comment">// The text is generated here, with every literal escaped.
-<a href=#2584 id=2584 data-nosnippet>2584</a>    </span>engine().build(<span class="kw-2">&amp;</span>re).map_err(|e| build_error(<span class="kw-2">&amp;</span>e))
-<a href=#2585 id=2585 data-nosnippet>2585</a>}
-<a href=#2586 id=2586 data-nosnippet>2586</a>
-<a href=#2587 id=2587 data-nosnippet>2587</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">mod </span>anchor;
-<a href=#2588 id=2588 data-nosnippet>2588</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">mod </span>scratch;
-<a href=#2589 id=2589 data-nosnippet>2589</a>
-<a href=#2590 id=2590 data-nosnippet>2590</a><span class="kw">use </span>scratch::{with_folded, with_nfc, with_path_folded};
-<a href=#2591 id=2591 data-nosnippet>2591</a>
-<a href=#2592 id=2592 data-nosnippet>2592</a><span class="attr">#[cfg(test)]
-<a href=#2593 id=2593 data-nosnippet>2593</a></span><span class="kw">mod </span>tests;
+<a href=#2391 id=2391 data-nosnippet>2391</a>            <span class="string">',' </span>=&gt; {
+<a href=#2392 id=2392 data-nosnippet>2392</a>                core::mem::take(<span class="kw-2">&amp;mut </span>part).finish(<span class="kw-2">&amp;mut </span>out)<span class="question-mark">?</span>;
+<a href=#2393 id=2393 data-nosnippet>2393</a>            }
+<a href=#2394 id=2394 data-nosnippet>2394</a>            <span class="string">'=' </span><span class="kw">if </span>part.kind.is_none() =&gt; {
+<a href=#2395 id=2395 data-nosnippet>2395</a>                part.flush()<span class="question-mark">?</span>;
+<a href=#2396 id=2396 data-nosnippet>2396</a>                part.kind = <span class="prelude-val">Some</span>(part.chars.drain(..).map(|(c, <span class="kw">_</span>)| c).collect());
+<a href=#2397 id=2397 data-nosnippet>2397</a>            }
+<a href=#2398 id=2398 data-nosnippet>2398</a>            <span class="kw">_ </span>=&gt; {
+<a href=#2399 id=2399 data-nosnippet>2399</a>                part.flush()<span class="question-mark">?</span>;
+<a href=#2400 id=2400 data-nosnippet>2400</a>                part.chars.push((c, <span class="bool-val">false</span>));
+<a href=#2401 id=2401 data-nosnippet>2401</a>            }
+<a href=#2402 id=2402 data-nosnippet>2402</a>        }
+<a href=#2403 id=2403 data-nosnippet>2403</a>    }
+<a href=#2404 id=2404 data-nosnippet>2404</a>    part.finish(<span class="kw-2">&amp;mut </span>out)<span class="question-mark">?</span>;
+<a href=#2405 id=2405 data-nosnippet>2405</a>    <span class="prelude-val">Some</span>(out)
+<a href=#2406 id=2406 data-nosnippet>2406</a>}
+<a href=#2407 id=2407 data-nosnippet>2407</a>
+<a href=#2408 id=2408 data-nosnippet>2408</a><span class="doccomment">/// The canonical form of a hash value: without a `0x` prefix, in lowercase.
+<a href=#2409 id=2409 data-nosnippet>2409</a>/// `None` if the rest is not hexadecimal.
+<a href=#2410 id=2410 data-nosnippet>2410</a></span><span class="attr">#[must_use]
+<a href=#2411 id=2411 data-nosnippet>2411</a></span><span class="kw">pub fn </span>normalize_hex(value: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
+<a href=#2412 id=2412 data-nosnippet>2412</a>    <span class="kw">let </span>digits = value
+<a href=#2413 id=2413 data-nosnippet>2413</a>        .strip_prefix(<span class="string">"0x"</span>)
+<a href=#2414 id=2414 data-nosnippet>2414</a>        .or_else(|| value.strip_prefix(<span class="string">"0X"</span>))
+<a href=#2415 id=2415 data-nosnippet>2415</a>        .unwrap_or(value);
+<a href=#2416 id=2416 data-nosnippet>2416</a>    (!digits.is_empty() &amp;&amp; digits.bytes().all(|b| b.is_ascii_hexdigit()))
+<a href=#2417 id=2417 data-nosnippet>2417</a>        .then(|| digits.to_ascii_lowercase())
+<a href=#2418 id=2418 data-nosnippet>2418</a>}
+<a href=#2419 id=2419 data-nosnippet>2419</a>
+<a href=#2420 id=2420 data-nosnippet>2420</a><span class="doccomment">/// The engine configuration: a linear-time engine (a lazy DFA backed by
+<a href=#2421 id=2421 data-nosnippet>2421</a>/// a PikeVM, never a backtracker), with the size limits of #32.
+<a href=#2422 id=2422 data-nosnippet>2422</a></span><span class="kw">fn </span>engine() -&gt; regex_automata::meta::Builder {
+<a href=#2423 id=2423 data-nosnippet>2423</a>    <span class="kw">let </span><span class="kw-2">mut </span>b = Regex::builder();
+<a href=#2424 id=2424 data-nosnippet>2424</a>    b.configure(
+<a href=#2425 id=2425 data-nosnippet>2425</a>        Regex::config()
+<a href=#2426 id=2426 data-nosnippet>2426</a>            .nfa_size_limit(<span class="prelude-val">Some</span>(REGEX_SIZE_LIMIT))
+<a href=#2427 id=2427 data-nosnippet>2427</a>            .hybrid_cache_capacity(REGEX_SIZE_LIMIT)
+<a href=#2428 id=2428 data-nosnippet>2428</a>            <span class="comment">// Off explicitly, so a dependency that enables the bounded
+<a href=#2429 id=2429 data-nosnippet>2429</a>            // backtracker through feature unification cannot turn it on.
+<a href=#2430 id=2430 data-nosnippet>2430</a>            </span>.backtrack(<span class="bool-val">false</span>),
+<a href=#2431 id=2431 data-nosnippet>2431</a>    );
+<a href=#2432 id=2432 data-nosnippet>2432</a>    b
+<a href=#2433 id=2433 data-nosnippet>2433</a>}
+<a href=#2434 id=2434 data-nosnippet>2434</a>
+<a href=#2435 id=2435 data-nosnippet>2435</a><span class="kw">fn </span>build_error(e: <span class="kw-2">&amp;</span>regex_automata::meta::BuildError) -&gt; CompileErrorKind {
+<a href=#2436 id=2436 data-nosnippet>2436</a>    <span class="kw">if </span>e.size_limit().is_some() {
+<a href=#2437 id=2437 data-nosnippet>2437</a>        CompileErrorKind::PatternTooLarge
+<a href=#2438 id=2438 data-nosnippet>2438</a>    } <span class="kw">else </span>{
+<a href=#2439 id=2439 data-nosnippet>2439</a>        CompileErrorKind::RegexSyntax(e.to_string())
+<a href=#2440 id=2440 data-nosnippet>2440</a>    }
+<a href=#2441 id=2441 data-nosnippet>2441</a>}
+<a href=#2442 id=2442 data-nosnippet>2442</a>
+<a href=#2443 id=2443 data-nosnippet>2443</a><span class="doccomment">/// Compiles a user's regular expression, anchored at both ends unless
+<a href=#2444 id=2444 data-nosnippet>2444</a>/// `anchored` is false.
+<a href=#2445 id=2445 data-nosnippet>2445</a></span><span class="kw">fn </span>compile_regex(
+<a href=#2446 id=2446 data-nosnippet>2446</a>    pattern: <span class="kw-2">&amp;</span>str,
+<a href=#2447 id=2447 data-nosnippet>2447</a>    case_sensitive: bool,
+<a href=#2448 id=2448 data-nosnippet>2448</a>    anchored: bool,
+<a href=#2449 id=2449 data-nosnippet>2449</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Regex, CompileErrorKind&gt; {
+<a href=#2450 id=2450 data-nosnippet>2450</a>    <span class="kw">use </span>regex_syntax::ast::ErrorKind;
+<a href=#2451 id=2451 data-nosnippet>2451</a>    <span class="kw">use </span>regex_syntax::hir::{Hir, Look};
+<a href=#2452 id=2452 data-nosnippet>2452</a>
+<a href=#2453 id=2453 data-nosnippet>2453</a>    <span class="comment">// Parse first, and reject anything that does not parse on its own. The
+<a href=#2454 id=2454 data-nosnippet>2454</a>    // anchors are added to the parsed tree, and the engine is built from
+<a href=#2455 id=2455 data-nosnippet>2455</a>    // that tree, so no pattern text is ever joined to other text: no
+<a href=#2456 id=2456 data-nosnippet>2456</a>    // pattern can escape the anchors (`a)|(?:b` is a syntax error), and
+<a href=#2457 id=2457 data-nosnippet>2457</a>    // nothing is printed and parsed again.
+<a href=#2458 id=2458 data-nosnippet>2458</a>    </span><span class="kw">let </span>hir = regex_syntax::ParserBuilder::new()
+<a href=#2459 id=2459 data-nosnippet>2459</a>        .case_insensitive(!case_sensitive)
+<a href=#2460 id=2460 data-nosnippet>2460</a>        .build()
+<a href=#2461 id=2461 data-nosnippet>2461</a>        .parse(pattern)
+<a href=#2462 id=2462 data-nosnippet>2462</a>        .map_err(|e| <span class="kw">match </span><span class="kw-2">&amp;</span>e {
+<a href=#2463 id=2463 data-nosnippet>2463</a>            regex_syntax::Error::Parse(ast) =&gt; <span class="kw">match </span>ast.kind() {
+<a href=#2464 id=2464 data-nosnippet>2464</a>                ErrorKind::UnsupportedLookAround =&gt; CompileErrorKind::RegexLookAround,
+<a href=#2465 id=2465 data-nosnippet>2465</a>                ErrorKind::UnsupportedBackreference =&gt; CompileErrorKind::RegexBackreference,
+<a href=#2466 id=2466 data-nosnippet>2466</a>                <span class="kw">_ </span>=&gt; CompileErrorKind::RegexSyntax(e.to_string()),
+<a href=#2467 id=2467 data-nosnippet>2467</a>            },
+<a href=#2468 id=2468 data-nosnippet>2468</a>            <span class="kw">_ </span>=&gt; CompileErrorKind::RegexSyntax(e.to_string()),
+<a href=#2469 id=2469 data-nosnippet>2469</a>        })<span class="question-mark">?</span>;
+<a href=#2470 id=2470 data-nosnippet>2470</a>    <span class="kw">let </span>tree = <span class="kw">if </span>anchored {
+<a href=#2471 id=2471 data-nosnippet>2471</a>        Hir::concat(<span class="macro">vec!</span>[Hir::look(Look::Start), hir, Hir::look(Look::End)])
+<a href=#2472 id=2472 data-nosnippet>2472</a>    } <span class="kw">else </span>{
+<a href=#2473 id=2473 data-nosnippet>2473</a>        hir
+<a href=#2474 id=2474 data-nosnippet>2474</a>    };
+<a href=#2475 id=2475 data-nosnippet>2475</a>    engine().build_from_hir(<span class="kw-2">&amp;</span>tree).map_err(|e| build_error(<span class="kw-2">&amp;</span>e))
+<a href=#2476 id=2476 data-nosnippet>2476</a>}
+<a href=#2477 id=2477 data-nosnippet>2477</a>
+<a href=#2478 id=2478 data-nosnippet>2478</a><span class="doccomment">/// One piece of a wildcard pattern.
+<a href=#2479 id=2479 data-nosnippet>2479</a></span><span class="attr">#[derive(Clone, Copy, PartialEq, Eq)]
+<a href=#2480 id=2480 data-nosnippet>2480</a></span><span class="kw">enum </span>Token {
+<a href=#2481 id=2481 data-nosnippet>2481</a>    Literal(char),
+<a href=#2482 id=2482 data-nosnippet>2482</a>    Separator,
+<a href=#2483 id=2483 data-nosnippet>2483</a>    Star,
+<a href=#2484 id=2484 data-nosnippet>2484</a>    DoubleStar,
+<a href=#2485 id=2485 data-nosnippet>2485</a>    One,
+<a href=#2486 id=2486 data-nosnippet>2486</a>}
+<a href=#2487 id=2487 data-nosnippet>2487</a>
+<a href=#2488 id=2488 data-nosnippet>2488</a><span class="kw">fn </span>tokens(pattern: <span class="kw-2">&amp;</span>str, path: bool) -&gt; Vec&lt;Token&gt; {
+<a href=#2489 id=2489 data-nosnippet>2489</a>    <span class="kw">let </span>chars: Vec&lt;char&gt; = pattern.chars().collect();
+<a href=#2490 id=2490 data-nosnippet>2490</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::with_capacity(chars.len());
+<a href=#2491 id=2491 data-nosnippet>2491</a>    <span class="kw">let </span><span class="kw-2">mut </span>i = <span class="number">0</span>;
+<a href=#2492 id=2492 data-nosnippet>2492</a>    <span class="kw">while </span>i &lt; chars.len() {
+<a href=#2493 id=2493 data-nosnippet>2493</a>        <span class="kw">match </span>chars[i] {
+<a href=#2494 id=2494 data-nosnippet>2494</a>            <span class="string">'[' </span><span class="kw">if </span><span class="macro">matches!</span>(chars.get(i + <span class="number">1</span>), <span class="prelude-val">Some</span>(<span class="string">'*' </span>| <span class="string">'?'</span>))
+<a href=#2495 id=2495 data-nosnippet>2495</a>                &amp;&amp; chars.get(i + <span class="number">2</span>) == <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="string">']'</span>) =&gt;
+<a href=#2496 id=2496 data-nosnippet>2496</a>            {
+<a href=#2497 id=2497 data-nosnippet>2497</a>                out.push(Token::Literal(chars[i + <span class="number">1</span>]));
+<a href=#2498 id=2498 data-nosnippet>2498</a>                i += <span class="number">3</span>;
+<a href=#2499 id=2499 data-nosnippet>2499</a>            }
+<a href=#2500 id=2500 data-nosnippet>2500</a>            <span class="string">'*' </span>=&gt; {
+<a href=#2501 id=2501 data-nosnippet>2501</a>                <span class="kw">let </span>run = chars[i..].iter().take_while(|c| <span class="kw-2">**</span>c == <span class="string">'*'</span>).count();
+<a href=#2502 id=2502 data-nosnippet>2502</a>                out.push(<span class="kw">if </span>run &gt; <span class="number">1 </span>{
+<a href=#2503 id=2503 data-nosnippet>2503</a>                    Token::DoubleStar
+<a href=#2504 id=2504 data-nosnippet>2504</a>                } <span class="kw">else </span>{
+<a href=#2505 id=2505 data-nosnippet>2505</a>                    Token::Star
+<a href=#2506 id=2506 data-nosnippet>2506</a>                });
+<a href=#2507 id=2507 data-nosnippet>2507</a>                i += run;
+<a href=#2508 id=2508 data-nosnippet>2508</a>            }
+<a href=#2509 id=2509 data-nosnippet>2509</a>            <span class="string">'?' </span>=&gt; {
+<a href=#2510 id=2510 data-nosnippet>2510</a>                out.push(Token::One);
+<a href=#2511 id=2511 data-nosnippet>2511</a>                i += <span class="number">1</span>;
+<a href=#2512 id=2512 data-nosnippet>2512</a>            }
+<a href=#2513 id=2513 data-nosnippet>2513</a>            <span class="string">'\\' </span><span class="kw">if </span>path =&gt; {
+<a href=#2514 id=2514 data-nosnippet>2514</a>                out.push(Token::Separator);
+<a href=#2515 id=2515 data-nosnippet>2515</a>                i += <span class="number">1</span>;
+<a href=#2516 id=2516 data-nosnippet>2516</a>            }
+<a href=#2517 id=2517 data-nosnippet>2517</a>            c =&gt; {
+<a href=#2518 id=2518 data-nosnippet>2518</a>                out.push(Token::Literal(c));
+<a href=#2519 id=2519 data-nosnippet>2519</a>                i += <span class="number">1</span>;
+<a href=#2520 id=2520 data-nosnippet>2520</a>            }
+<a href=#2521 id=2521 data-nosnippet>2521</a>        }
+<a href=#2522 id=2522 data-nosnippet>2522</a>    }
+<a href=#2523 id=2523 data-nosnippet>2523</a>    out
+<a href=#2524 id=2524 data-nosnippet>2524</a>}
+<a href=#2525 id=2525 data-nosnippet>2525</a>
+<a href=#2526 id=2526 data-nosnippet>2526</a><span class="doccomment">/// Compiles a folded wildcard pattern to an anchored regular expression.
+<a href=#2527 id=2527 data-nosnippet>2527</a></span><span class="kw">fn </span>wildcard_regex(pattern: <span class="kw-2">&amp;</span>str, path: bool) -&gt; <span class="prelude-ty">Result</span>&lt;Regex, CompileErrorKind&gt; {
+<a href=#2528 id=2528 data-nosnippet>2528</a>    <span class="kw">let </span><span class="kw-2">mut </span>toks = tokens(pattern, path);
+<a href=#2529 id=2529 data-nosnippet>2529</a>    <span class="kw">if </span>path {
+<a href=#2530 id=2530 data-nosnippet>2530</a>        <span class="comment">// `**\**` is the same as `**`: drop a whole-component `**` that
+<a href=#2531 id=2531 data-nosnippet>2531</a>        // directly follows another.
+<a href=#2532 id=2532 data-nosnippet>2532</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>i = <span class="number">0</span>;
+<a href=#2533 id=2533 data-nosnippet>2533</a>        <span class="kw">while </span>i + <span class="number">2 </span>&lt; toks.len() {
+<a href=#2534 id=2534 data-nosnippet>2534</a>            <span class="kw">let </span>whole_first =
+<a href=#2535 id=2535 data-nosnippet>2535</a>                toks[i] == Token::DoubleStar &amp;&amp; (i == <span class="number">0 </span>|| toks[i - <span class="number">1</span>] == Token::Separator);
+<a href=#2536 id=2536 data-nosnippet>2536</a>            <span class="kw">let </span>whole_second = toks[i + <span class="number">2</span>] == Token::DoubleStar
+<a href=#2537 id=2537 data-nosnippet>2537</a>                &amp;&amp; <span class="macro">matches!</span>(toks.get(i + <span class="number">3</span>), <span class="prelude-val">None </span>| <span class="prelude-val">Some</span>(Token::Separator));
+<a href=#2538 id=2538 data-nosnippet>2538</a>            <span class="kw">if </span>whole_first &amp;&amp; toks[i + <span class="number">1</span>] == Token::Separator &amp;&amp; whole_second {
+<a href=#2539 id=2539 data-nosnippet>2539</a>                toks.drain(i + <span class="number">1</span>..i + <span class="number">3</span>);
+<a href=#2540 id=2540 data-nosnippet>2540</a>            } <span class="kw">else </span>{
+<a href=#2541 id=2541 data-nosnippet>2541</a>                i += <span class="number">1</span>;
+<a href=#2542 id=2542 data-nosnippet>2542</a>            }
+<a href=#2543 id=2543 data-nosnippet>2543</a>        }
+<a href=#2544 id=2544 data-nosnippet>2544</a>    }
+<a href=#2545 id=2545 data-nosnippet>2545</a>    <span class="kw">let </span><span class="kw-2">mut </span>re = String::from(<span class="string">r"(?s)\A"</span>);
+<a href=#2546 id=2546 data-nosnippet>2546</a>    <span class="kw">let </span><span class="kw-2">mut </span>i = <span class="number">0</span>;
+<a href=#2547 id=2547 data-nosnippet>2547</a>    <span class="kw">while </span>i &lt; toks.len() {
+<a href=#2548 id=2548 data-nosnippet>2548</a>        <span class="kw">let </span>next = toks.get(i + <span class="number">1</span>).copied();
+<a href=#2549 id=2549 data-nosnippet>2549</a>        <span class="kw">let </span>after = toks.get(i + <span class="number">2</span>).copied();
+<a href=#2550 id=2550 data-nosnippet>2550</a>        <span class="kw">match </span>toks[i] {
+<a href=#2551 id=2551 data-nosnippet>2551</a>            <span class="comment">// `\**\`: zero or more whole components.
+<a href=#2552 id=2552 data-nosnippet>2552</a>            </span>Token::Separator
+<a href=#2553 id=2553 data-nosnippet>2553</a>                <span class="kw">if </span>path &amp;&amp; next == <span class="prelude-val">Some</span>(Token::DoubleStar) &amp;&amp; after == <span class="prelude-val">Some</span>(Token::Separator) =&gt;
+<a href=#2554 id=2554 data-nosnippet>2554</a>            {
+<a href=#2555 id=2555 data-nosnippet>2555</a>                re.push_str(<span class="string">r"\\(?:.*\\)?"</span>);
+<a href=#2556 id=2556 data-nosnippet>2556</a>                i += <span class="number">3</span>;
+<a href=#2557 id=2557 data-nosnippet>2557</a>            }
+<a href=#2558 id=2558 data-nosnippet>2558</a>            <span class="comment">// A trailing `\**`: the directory itself or anything below it.
+<a href=#2559 id=2559 data-nosnippet>2559</a>            </span>Token::Separator <span class="kw">if </span>path &amp;&amp; next == <span class="prelude-val">Some</span>(Token::DoubleStar) &amp;&amp; after.is_none() =&gt; {
+<a href=#2560 id=2560 data-nosnippet>2560</a>                re.push_str(<span class="string">r"(?:\\.*)?"</span>);
+<a href=#2561 id=2561 data-nosnippet>2561</a>                i += <span class="number">2</span>;
+<a href=#2562 id=2562 data-nosnippet>2562</a>            }
+<a href=#2563 id=2563 data-nosnippet>2563</a>            <span class="comment">// A leading `**\`: any number of leading components.
+<a href=#2564 id=2564 data-nosnippet>2564</a>            </span>Token::DoubleStar <span class="kw">if </span>path &amp;&amp; i == <span class="number">0 </span>&amp;&amp; next == <span class="prelude-val">Some</span>(Token::Separator) =&gt; {
+<a href=#2565 id=2565 data-nosnippet>2565</a>                re.push_str(<span class="string">r"(?:.*\\)?"</span>);
+<a href=#2566 id=2566 data-nosnippet>2566</a>                i += <span class="number">2</span>;
+<a href=#2567 id=2567 data-nosnippet>2567</a>            }
+<a href=#2568 id=2568 data-nosnippet>2568</a>            tok =&gt; {
+<a href=#2569 id=2569 data-nosnippet>2569</a>                <span class="kw">match </span>tok {
+<a href=#2570 id=2570 data-nosnippet>2570</a>                    Token::Separator =&gt; re.push_str(<span class="string">r"\\"</span>),
+<a href=#2571 id=2571 data-nosnippet>2571</a>                    <span class="comment">// A `*` that is a whole component matches a component,
+<a href=#2572 id=2572 data-nosnippet>2572</a>                    // which is never empty: `C:\*` does not match `C:\`.
+<a href=#2573 id=2573 data-nosnippet>2573</a>                    </span>Token::Star
+<a href=#2574 id=2574 data-nosnippet>2574</a>                        <span class="kw">if </span>path
+<a href=#2575 id=2575 data-nosnippet>2575</a>                            &amp;&amp; (i == <span class="number">0 </span>|| toks[i - <span class="number">1</span>] == Token::Separator)
+<a href=#2576 id=2576 data-nosnippet>2576</a>                            &amp;&amp; <span class="macro">matches!</span>(next, <span class="prelude-val">None </span>| <span class="prelude-val">Some</span>(Token::Separator)) =&gt;
+<a href=#2577 id=2577 data-nosnippet>2577</a>                    {
+<a href=#2578 id=2578 data-nosnippet>2578</a>                        re.push_str(<span class="string">r"[^\\]+"</span>);
+<a href=#2579 id=2579 data-nosnippet>2579</a>                    }
+<a href=#2580 id=2580 data-nosnippet>2580</a>                    Token::Star <span class="kw">if </span>path =&gt; re.push_str(<span class="string">r"[^\\]*"</span>),
+<a href=#2581 id=2581 data-nosnippet>2581</a>                    Token::One <span class="kw">if </span>path =&gt; re.push_str(<span class="string">r"[^\\]"</span>),
+<a href=#2582 id=2582 data-nosnippet>2582</a>                    Token::Star | Token::DoubleStar =&gt; re.push_str(<span class="string">".*"</span>),
+<a href=#2583 id=2583 data-nosnippet>2583</a>                    Token::One =&gt; re.push(<span class="string">'.'</span>),
+<a href=#2584 id=2584 data-nosnippet>2584</a>                    Token::Literal(c) =&gt; {
+<a href=#2585 id=2585 data-nosnippet>2585</a>                        <span class="kw">let </span><span class="kw-2">mut </span>buf = [<span class="number">0u8</span>; <span class="number">4</span>];
+<a href=#2586 id=2586 data-nosnippet>2586</a>                        re.push_str(<span class="kw-2">&amp;</span>regex_syntax::escape(c.encode_utf8(<span class="kw-2">&amp;mut </span>buf)));
+<a href=#2587 id=2587 data-nosnippet>2587</a>                    }
+<a href=#2588 id=2588 data-nosnippet>2588</a>                }
+<a href=#2589 id=2589 data-nosnippet>2589</a>                i += <span class="number">1</span>;
+<a href=#2590 id=2590 data-nosnippet>2590</a>            }
+<a href=#2591 id=2591 data-nosnippet>2591</a>        }
+<a href=#2592 id=2592 data-nosnippet>2592</a>    }
+<a href=#2593 id=2593 data-nosnippet>2593</a>    re.push_str(<span class="string">r"\z"</span>);
+<a href=#2594 id=2594 data-nosnippet>2594</a>    <span class="comment">// The text is generated here, with every literal escaped.
+<a href=#2595 id=2595 data-nosnippet>2595</a>    </span>engine().build(<span class="kw-2">&amp;</span>re).map_err(|e| build_error(<span class="kw-2">&amp;</span>e))
+<a href=#2596 id=2596 data-nosnippet>2596</a>}
+<a href=#2597 id=2597 data-nosnippet>2597</a>
+<a href=#2598 id=2598 data-nosnippet>2598</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">mod </span>anchor;
+<a href=#2599 id=2599 data-nosnippet>2599</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">mod </span>scratch;
+<a href=#2600 id=2600 data-nosnippet>2600</a>
+<a href=#2601 id=2601 data-nosnippet>2601</a><span class="kw">use </span>scratch::{with_folded, with_nfc, with_path_folded};
+<a href=#2602 id=2602 data-nosnippet>2602</a>
+<a href=#2603 id=2603 data-nosnippet>2603</a><span class="attr">#[cfg(test)]
+<a href=#2604 id=2604 data-nosnippet>2604</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

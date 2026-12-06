@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["STANDARD_UPCASE_CRC"],"mod":["acl","dfs","meta","motw","ntfs","path","reparse","sid","streams","upcase","vars","volume","writable"],"struct":["FsContext","PathForms"]};
+window.SIDEBAR_ITEMS = {"constant":["STANDARD_UPCASE_CRC"],"enum":["UpcaseError"],"fn":["fold_with_table"],"mod":["acl","dfs","meta","motw","ntfs","path","reparse","sid","streams","upcase","vars","volume","writable"],"struct":["FsContext","PathForms","UpcaseTable"]};

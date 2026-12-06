@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["STANDARD_UPCASE_CRC"],"enum":["FileRecordError","VolumeUpcase"],"fn":["parse_upcase_info","upcase_unit"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_DATA_RUNS","STANDARD_UPCASE_CRC","UPCASE_BYTE_LEN","UPCASE_UNITS"],"enum":["FileRecordError","ReadUpcaseError","UpcaseDataLocation","UpcaseError","VolumeTableResult","VolumeUpcase"],"fn":["crc64","fold_with_table","load_volume_upcase","parse_data_runs","parse_upcase_data","parse_upcase_info","read_upcase_table","upcase_unit"],"struct":["DataRun","UpcaseTable"],"trait":["VolumeClusterReader"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_REVIEW_HORIZON_SECS"],"enum":["ExceptionKind","ExceptionStatus","RegisterError","ReminderThreshold","RiskLevel"],"struct":["ExceptionRecord","ExceptionRegister","ImportReport","ImportRowResult"],"trait":["RegisteredRelaxation"]};

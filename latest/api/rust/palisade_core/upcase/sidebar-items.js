@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["STANDARD_UPCASE_CRC"],"fn":["fold","upcase_char","upcase_unit"]};
+window.SIDEBAR_ITEMS = {"constant":["STANDARD_UPCASE_CRC","UPCASE_BYTE_LEN","UPCASE_UNITS"],"enum":["UpcaseError"],"fn":["crc64","fold","fold_with_table","upcase_char","upcase_unit"],"struct":["UpcaseTable"]};
