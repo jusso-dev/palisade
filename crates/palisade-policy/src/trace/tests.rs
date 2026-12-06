@@ -1122,6 +1122,7 @@ fn level_policy_privacy_redaction_relaxations_and_timing() {
             flag: RelaxationFlag::AllowUntrustedRoot,
             suppressed: palisade_core::VerificationError::UntrustedRoot,
         }],
+        ..ObjectExtras::default()
     };
     let ts = trace_with(
         &p,
@@ -1154,6 +1155,7 @@ fn level_policy_privacy_redaction_relaxations_and_timing() {
             flag: RelaxationFlag::IgnoreExpiry,
             suppressed: palisade_core::VerificationError::Expired,
         }],
+        ..ObjectExtras::default()
     };
     let te = trace_with(
         &pe,
@@ -1487,6 +1489,7 @@ fn draft_identity_fallbacks_nfc_and_precedence_suggestions() {
             flag: RelaxationFlag::IgnoreExpiry,
             suppressed: palisade_core::VerificationError::Expired,
         }],
+        ..ObjectExtras::default()
     };
     assert_eq!(
         trace_with(

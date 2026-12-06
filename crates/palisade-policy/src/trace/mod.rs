@@ -239,6 +239,11 @@ pub enum RelaxationFlag {
 pub struct ObjectExtras {
     /// The signature checks that were relaxed.
     pub signature_relaxations: Vec<SignatureRelaxation>,
+    /// Active non-rule relaxations (OTP sessions, maintenance windows,
+    /// exclusions, grants) that would have applied to this object, so a
+    /// stage-1 mandatory blocklist deny records them in
+    /// [`Trace::suppressed_relaxations`] (#125).
+    pub active_relaxations: Vec<crate::exceptions::SuppressedRelaxation>,
 }
 
 /// A source of monotonic nanoseconds, for stage timing. Evaluation reads no
@@ -308,6 +313,11 @@ pub struct Trace {
     /// full, for a block or a would-block only. The trace never creates a
     /// rule.
     pub allow_suggestion: Option<RuleDraft>,
+    /// Every allow, ignore, exception, window, or override relaxation that
+    /// *would* have applied to this object but was suppressed by a stage-1
+    /// mandatory blocklist deny (#125). Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed_relaxations: Vec<crate::exceptions::SuppressedRelaxation>,
     /// What the limits left out.
     pub omitted: Omitted,
     /// The decision, exactly as the evaluator made it, or `null` for a
@@ -1300,6 +1310,7 @@ impl<'p> Tracer<'p> {
             warnings: Vec::new(),
             inheritance: Vec::new(),
             allow_suggestion: None,
+            suppressed_relaxations: Vec::new(),
             omitted: Omitted::default(),
             decision: None,
         };
@@ -1700,6 +1711,64 @@ impl<'p> Tracer<'p> {
                 && d.reason_code() != crate::decision::ReasonCode::InstanceLimit
         }) {
             trace.allow_suggestion = suggest(subject, privacy, &matched, extras);
+        }
+
+        // #125: record every relaxation suppressed by a stage-1 mandatory blocklist deny.
+        if decision_ref.is_some_and(|d| {
+            d.reason_code() == crate::decision::ReasonCode::MandatoryDeny
+                && d.outcome() == crate::decision::Outcome::Blocked
+        }) {
+            use crate::exceptions::{RelaxationKind, SuppressedRelaxation};
+            let mut suppressed: Vec<SuppressedRelaxation> = Vec::new();
+            for r in &matched {
+                let kind = match r.stage {
+                    RuleStage::Exclusion => Some(RelaxationKind::IgnoreRule),
+                    RuleStage::Policy
+                        if matches!(
+                            r.action(),
+                            ActionKind::Allow
+                                | ActionKind::AllowContained
+                                | ActionKind::AllowElevated
+                        ) =>
+                    {
+                        Some(RelaxationKind::AllowRule)
+                    }
+                    RuleStage::TrustSource => Some(RelaxationKind::OriginTrust),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    let id = r
+                        .rule
+                        .display_id
+                        .clone()
+                        .unwrap_or_else(|| r.rule.id.to_string());
+                    let entry = SuppressedRelaxation::new(kind, id);
+                    if !suppressed.contains(&entry) {
+                        suppressed.push(entry);
+                    }
+                }
+            }
+            for extra in &extras.active_relaxations {
+                if !suppressed.contains(extra) {
+                    suppressed.push(extra.clone());
+                }
+            }
+            if let Some(session) = state.session
+                && !suppressed
+                    .iter()
+                    .any(|s| s.kind == RelaxationKind::OtpSession)
+            {
+                let detail = match session {
+                    crate::mode::SessionKind::Audit => "audit",
+                    crate::mode::SessionKind::FullBypass => "full_bypass",
+                };
+                suppressed.push(
+                    SuppressedRelaxation::new(RelaxationKind::OtpSession, "active")
+                        .with_detail(detail),
+                );
+            }
+            suppressed.truncate(MAX_MATCHED);
+            trace.suppressed_relaxations = suppressed;
         }
 
         if full {
