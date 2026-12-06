@@ -193,7 +193,8 @@ const MAX_ATTRIBUTES: usize = 256;
 const NON_RESIDENT_HEADER_MIN: usize = 64;
 const ATTR_FLAG_COMPRESSED: u16 = 0x0001;
 const ATTR_FLAG_ENCRYPTED: u16 = 0x4000;
-const MAX_DATA_RUNS: usize = 4096;
+/// Maximum number of NTFS mapping-pair runs accepted in one `$UpCase` attribute.
+pub const MAX_DATA_RUNS: usize = 4096;
 const MAX_CLUSTER_BYTES: u32 = 2 * 1024 * 1024;
 
 fn apply_fixups(record: &mut [u8]) -> Option<()> {
