@@ -4,20 +4,23 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use palisade_core::path::VolumeMap;
 use palisade_fileid::identity::FileIdentity;
-use palisade_fileid::script::jar::{JarSignerStatus, JarSigningState};
 use palisade_policy::context::{EvaluationContext, ProcessContext, UserContext};
-use palisade_policy::decision::{Outcome, TraceId};
+use palisade_policy::decision::{Outcome, ReasonCode, TraceId};
 use palisade_policy::evaluate::{Evaluator, Subject};
 use palisade_policy::facts::{
     ObjectFacts, PathFact, PathVariables, SignatureSource, SignerFact, SignerStatus,
 };
 use palisade_policy::mode::DeviceState;
-use palisade_policy::model::{Field, ObjectType, ScriptKind};
-use palisade_policy::scripts::{EffectiveScriptMode, ScriptSettings, ScriptTypeId, TargetKind};
+use palisade_policy::model::{ControlLevel, Field, ObjectType, ScriptKind};
+use palisade_policy::scripts::{
+    CmdMode, EffectiveScriptMode, JavaMode, PythonMode, ScriptSettings, ScriptTypeId, TargetKind,
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::adapters::{
     AdapterAction, AdapterGuardFinding, AdapterVerdictInput, EnforcementSurface, GuardSeverity,
@@ -116,7 +119,7 @@ pub struct ScriptAttribution {
 /// Evaluation verdict for one extracted [`ScriptTarget`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetEvaluationVerdict {
-    /// Raw target value.
+    /// Telemetry-safe target label (inline/protocol source replaced by digest summary).
     pub target: String,
     /// Script type slug evaluated.
     pub script_type: String,
@@ -126,6 +129,9 @@ pub struct TargetEvaluationVerdict {
     pub effective_mode: EffectiveScriptMode,
     /// Outcome for this individual target.
     pub outcome: ScriptDecisionOutcome,
+    /// `true` when the denial came from a mandatory blocklist (`ReasonCode::MandatoryDeny`).
+    #[serde(default)]
+    pub is_mandatory_deny: bool,
     /// Matched policy rule ID, if any.
     pub matched_rule_id: Option<String>,
     /// Matched policy rule name, if any.
@@ -213,29 +219,32 @@ pub fn build_script_object_facts(
         facts = facts.with_path(PathFact::new(p, volumes));
     }
 
-    // Populate SHA-256 hash from identity override, target bytes, or Python launcher stub.
-    if let Some(sha) = identity
-        .and_then(|i| i.sha256.as_deref())
-        .or(target.content_hash.as_deref())
+    // Populate SHA-256 hash ONLY when `FileIdentity` did not already supply an inspected digest
+    // (preserving authoritative inspected file identity over fallback overrides).
+    if facts.get(Field::HashSha256).is_none()
+        && let Some(sha) = identity
+            .and_then(|i| i.sha256.as_deref())
+            .or(target.content_hash.as_deref())
     {
         facts.set(Field::HashSha256, sha);
     }
 
-    if let Some(orig) = identity.and_then(|i| i.original_filename.as_deref()) {
+    if facts.get(Field::MetaOriginalFilename).is_none()
+        && let Some(orig) = identity.and_then(|i| i.original_filename.as_deref())
+    {
         facts.set(Field::MetaOriginalFilename, orig);
     }
 
     // Populate signers from JAR PKCS#7 report if present and `facts.signers` is not already set.
+    // Note: `JarSignerStatus::Valid` verifies PKCS#7 signature and manifest/entry digest integrity,
+    // NOT certificate-chain trust against an OS root store. Keep archive integrity separate from
+    // signer trust by emitting `SignerStatus::UntrustedRoot` unless chain trust was verified.
     if facts.signers.is_none()
         && let Some(ref jar) = target.jar_report
     {
         let mut jar_signers = Vec::new();
         for s in &jar.signers {
-            let status = match (&jar.signing_state, &s.status) {
-                (JarSigningState::Valid, JarSignerStatus::Valid) => SignerStatus::Valid,
-                _ => SignerStatus::UntrustedRoot,
-            };
-            let mut sf = SignerFact::new(status, SignatureSource::Embedded);
+            let mut sf = SignerFact::new(SignerStatus::UntrustedRoot, SignatureSource::Embedded);
             if let Some(ref cert) = s.signer_cert {
                 sf.publisher = Some(cert.subject.to_string());
                 sf.issuer = Some(cert.issuer.to_string());
@@ -453,13 +462,58 @@ impl ScriptFactsBridge {
             };
         };
 
+        let started = Instant::now();
+        let deadline = self.timeout.duration();
+
         let extraction = adapter.extract(invocation, proc_match);
-        let guard_findings = adapter.evaluate_policy_guards(invocation, &extraction, settings);
+        let mut guard_findings = adapter.evaluate_policy_guards(invocation, &extraction, settings);
         let primary_type = extraction.targets.first().map_or_else(
             || adapter.default_script_type().to_owned(),
             |t| t.script_type.clone(),
         );
         let effective_mode = resolve_mode(settings, &primary_type);
+
+        let context = build_script_evaluation_context(invocation);
+
+        // Honor explicit hash-allowlist exemption in `JavaMode::SignedOnly` (#98):
+        // only an explicit hash-based allow match on supplied JAR bytes exempts
+        // `java.unsigned_or_invalid_jar`; an ordinary path allow never bypasses it.
+        if settings.java.mode == JavaMode::SignedOnly
+            && guard_findings
+                .iter()
+                .any(|g| g.guard_id == "java.unsigned_or_invalid_jar")
+        {
+            let all_jar_targets_hash_allowed = extraction
+                .targets
+                .iter()
+                .filter(|t| {
+                    t.kind == TargetKind::File
+                        && (t
+                            .resolved_path
+                            .as_deref()
+                            .is_some_and(|p| p.to_ascii_lowercase().ends_with(".jar"))
+                            || t.raw.to_ascii_lowercase().ends_with(".jar"))
+                })
+                .all(|t| {
+                    // Require actual bytes to have been hashed (not merely an unchecked path).
+                    let Some(sha) = t.content_hash.as_deref() else {
+                        return false;
+                    };
+                    let hash_only_facts = ObjectFacts::new().with(Field::HashSha256, sha);
+                    let subj = Subject {
+                        object_type: ObjectType::Script(ScriptKind::Java),
+                        facts: &hash_only_facts,
+                        variables,
+                        context: &context,
+                    };
+                    evaluator
+                        .evaluate_in(&subj, device_state, trace_id)
+                        .is_some_and(|d| !d.outcome().stops() && d.matched_rule().is_some())
+                });
+            if all_jar_targets_hash_allowed {
+                guard_findings.retain(|g| g.guard_id != "java.unsigned_or_invalid_jar");
+            }
+        }
 
         let attribution = ScriptAttribution {
             adapter_id: extraction.adapter_id.clone(),
@@ -484,7 +538,11 @@ impl ScriptFactsBridge {
             parent_file_name: invocation.parent.file_name.clone(),
             creator_file_name: invocation.creator.file_name.clone(),
             logical_parent_file_name: invocation.logical_parent.file_name.clone(),
-            target_summaries: extraction.targets.iter().map(|t| t.raw.clone()).collect(),
+            target_summaries: extraction
+                .targets
+                .iter()
+                .map(telemetry_target_label)
+                .collect(),
             target_hashes: extraction
                 .targets
                 .iter()
@@ -495,36 +553,21 @@ impl ScriptFactsBridge {
         let obfuscation_flags: Vec<ObfuscationFlag> =
             extraction.obfuscation_flags.iter().copied().collect();
 
-        // Mandatory guard findings short-circuit immediately (blocklist-wins semantics).
-        if let Some(mandatory) = guard_findings.iter().find(|g| g.mandatory_block) {
-            let guard_mode = resolve_mode(settings, &mandatory.script_type);
-            let action = adapter.enforce(
-                AdapterVerdictInput::Deny {
-                    rule_id: Some(mandatory.guard_id.clone()),
-                    reason: mandatory.reason.clone(),
-                    custom_message: None,
-                },
-                guard_mode,
-                self.surface,
-            );
-            let outcome = outcome_from_action(&action);
-            return ScriptAdapterDecision {
-                outcome,
-                action,
-                script_type: mandatory.script_type.clone(),
-                effective_mode: guard_mode,
-                matched_rule_id: Some(mandatory.guard_id.clone()),
-                matched_rule_name: Some(mandatory.reason.clone()),
-                guard_findings,
-                obfuscation_flags,
-                attribution,
-                target_verdicts: Vec::new(),
-                second_look_performed: false,
-            };
-        }
+        // Evaluate EVERY guard finding's effective mode so an audit-mode guard never hides
+        // an enforcing guard or skips target enforcement.
+        let mut strongest_stopping_guard: Option<(
+            bool,
+            &AdapterGuardFinding,
+            EffectiveScriptMode,
+            AdapterAction,
+        )> = None;
+        let mut audit_guard_candidate: Option<(
+            &AdapterGuardFinding,
+            EffectiveScriptMode,
+            AdapterAction,
+        )> = None;
 
-        // Non-mandatory adapter guards (for example interactive cmd block, renamed interpreter).
-        if let Some(guard) = guard_findings.first() {
+        for guard in &guard_findings {
             let guard_mode = resolve_mode(settings, &guard.script_type);
             let action = adapter.enforce(
                 AdapterVerdictInput::Deny {
@@ -536,13 +579,34 @@ impl ScriptFactsBridge {
                 self.surface,
             );
             let outcome = outcome_from_action(&action);
+            if outcome.stops_execution() {
+                let replace = match &strongest_stopping_guard {
+                    None => true,
+                    Some((prev_mandatory, _, _, _)) => !prev_mandatory && guard.mandatory_block,
+                };
+                if replace {
+                    strongest_stopping_guard =
+                        Some((guard.mandatory_block, guard, guard_mode, action));
+                }
+            } else if outcome == ScriptDecisionOutcome::WouldBlock
+                && audit_guard_candidate.is_none()
+            {
+                audit_guard_candidate = Some((guard, guard_mode, action));
+            }
+        }
+
+        if let Some((_, guard, guard_mode, action)) = strongest_stopping_guard {
+            let outcome = outcome_from_action(&action);
+            let script_type = guard.script_type.clone();
+            let guard_id = guard.guard_id.clone();
+            let guard_reason = guard.reason.clone();
             return ScriptAdapterDecision {
                 outcome,
                 action,
-                script_type: guard.script_type.clone(),
+                script_type,
                 effective_mode: guard_mode,
-                matched_rule_id: Some(guard.guard_id.clone()),
-                matched_rule_name: Some(guard.reason.clone()),
+                matched_rule_id: Some(guard_id),
+                matched_rule_name: Some(guard_reason),
                 guard_findings,
                 obfuscation_flags,
                 attribution,
@@ -551,7 +615,10 @@ impl ScriptFactsBridge {
             };
         }
 
-        let context = build_script_evaluation_context(invocation);
+        if started.elapsed() >= deadline {
+            return self.decide_timeout(invocation, &primary_type, effective_mode);
+        }
+
         let mut target_verdicts = evaluate_targets(
             &extraction.targets,
             target_identities,
@@ -564,19 +631,28 @@ impl ScriptFactsBridge {
             trace_id,
         );
 
+        if started.elapsed() >= deadline {
+            return self.decide_timeout(invocation, &primary_type, effective_mode);
+        }
+
         let mut second_look_performed = false;
-        let has_deny = target_verdicts.iter().any(|v| {
-            matches!(
-                v.outcome,
-                ScriptDecisionOutcome::Blocked | ScriptDecisionOutcome::WouldBlock
-            )
-        });
-        if has_deny
+        let has_mandatory_deny = target_verdicts.iter().any(|v| v.is_mandatory_deny);
+        let has_ordinary_deny = !has_mandatory_deny
+            && target_verdicts.iter().any(|v| {
+                matches!(
+                    v.outcome,
+                    ScriptDecisionOutcome::Blocked | ScriptDecisionOutcome::WouldBlock
+                )
+            });
+        if has_ordinary_deny
             && let Some(refresh_fn) = second_look
             && let Some(fresh_eval) = refresh_fn()
         {
+            if started.elapsed() >= deadline {
+                return self.decide_timeout(invocation, &primary_type, effective_mode);
+            }
             second_look_performed = true;
-            target_verdicts = evaluate_targets(
+            let refreshed = evaluate_targets(
                 &extraction.targets,
                 target_identities,
                 settings,
@@ -587,6 +663,10 @@ impl ScriptFactsBridge {
                 device_state,
                 trace_id,
             );
+            if started.elapsed() >= deadline {
+                return self.decide_timeout(invocation, &primary_type, effective_mode);
+            }
+            target_verdicts = refreshed;
         }
 
         // Worst verdict across all targets wins (e.g. an unapproved .mst transform blocks
@@ -612,6 +692,26 @@ impl ScriptFactsBridge {
                 effective_mode: blocking.effective_mode,
                 matched_rule_id: blocking.matched_rule_id.clone(),
                 matched_rule_name: blocking.matched_rule_name.clone(),
+                guard_findings,
+                obfuscation_flags,
+                attribution,
+                target_verdicts,
+                second_look_performed,
+            };
+        }
+
+        // No stopping target verdict: honor any audit-mode guard candidate before target audit.
+        if let Some((guard, guard_mode, action)) = audit_guard_candidate {
+            let script_type = guard.script_type.clone();
+            let guard_id = guard.guard_id.clone();
+            let guard_reason = guard.reason.clone();
+            return ScriptAdapterDecision {
+                outcome: ScriptDecisionOutcome::WouldBlock,
+                action,
+                script_type,
+                effective_mode: guard_mode,
+                matched_rule_id: Some(guard_id),
+                matched_rule_name: Some(guard_reason),
                 guard_findings,
                 obfuscation_flags,
                 attribution,
@@ -680,14 +780,16 @@ fn evaluate_targets(
 ) -> Vec<TargetEvaluationVerdict> {
     let mut verdicts = Vec::with_capacity(targets.len());
     for target in targets {
+        let label = telemetry_target_label(target);
         let eff = resolve_mode(settings, &target.script_type);
         if eff == EffectiveScriptMode::Disabled {
             verdicts.push(TargetEvaluationVerdict {
-                target: target.raw.clone(),
+                target: label,
                 script_type: target.script_type.clone(),
                 kind: target.kind,
                 effective_mode: eff,
                 outcome: ScriptDecisionOutcome::Allowed,
+                is_mandatory_deny: false,
                 matched_rule_id: None,
                 matched_rule_name: None,
                 reason: "Script type enforcement mode is disabled.".to_owned(),
@@ -706,11 +808,12 @@ fn evaluate_targets(
         let decision_opt = evaluator.evaluate_in(&subject, device_state, trace_id);
         let Some(decision) = decision_opt else {
             verdicts.push(TargetEvaluationVerdict {
-                target: target.raw.clone(),
+                target: label,
                 script_type: target.script_type.clone(),
                 kind: target.kind,
                 effective_mode: eff,
                 outcome: ScriptDecisionOutcome::Allowed,
+                is_mandatory_deny: false,
                 matched_rule_id: None,
                 matched_rule_name: None,
                 reason: "Policy engine returned no decision (disabled mode).".to_owned(),
@@ -722,6 +825,7 @@ fn evaluate_targets(
         let matched_rule_name = decision
             .matched_rule()
             .and_then(|r| r.display_id.as_ref().map(ToString::to_string));
+        let is_mandatory_deny = decision.reason_code() == ReasonCode::MandatoryDeny;
         let stops = decision.outcome().stops()
             || (decision.outcome() == Outcome::AllowedAudit && decision.would_have_been().stops());
 
@@ -730,24 +834,22 @@ fn evaluate_targets(
                 EffectiveScriptMode::Enforce if decision.outcome().stops() => (
                     ScriptDecisionOutcome::Blocked,
                     format!(
-                        "Script target `{}` denied by policy ({:?}).",
-                        target.raw,
+                        "Script target `{label}` denied by policy ({:?}).",
                         decision.reason_code()
                     ),
                 ),
                 EffectiveScriptMode::Enforce => (
                     ScriptDecisionOutcome::WouldBlock,
                     format!(
-                        "Script target `{}` audited as would-block ({:?}).",
-                        target.raw,
+                        "Script target `{label}` audited as would-block ({:?}).",
                         decision.reason_code()
                     ),
                 ),
                 EffectiveScriptMode::Audit => (
                     ScriptDecisionOutcome::WouldBlock,
                     format!(
-                        "Script target `{}` would be blocked when `{}` moves to enforce.",
-                        target.raw, target.script_type
+                        "Script target `{label}` would be blocked when `{}` moves to enforce.",
+                        target.script_type
                     ),
                 ),
                 EffectiveScriptMode::Disabled => (
@@ -758,22 +860,49 @@ fn evaluate_targets(
         } else {
             (
                 ScriptDecisionOutcome::Allowed,
-                format!("Script target `{}` allowed by policy.", target.raw),
+                format!("Script target `{label}` allowed by policy."),
             )
         };
 
         verdicts.push(TargetEvaluationVerdict {
-            target: target.raw.clone(),
+            target: label,
             script_type: target.script_type.clone(),
             kind: target.kind,
             effective_mode: eff,
             outcome,
+            is_mandatory_deny,
             matched_rule_id,
             matched_rule_name,
             reason,
         });
     }
     verdicts
+}
+
+fn telemetry_target_label(target: &ScriptTarget) -> String {
+    match target.kind {
+        TargetKind::InlineCode => {
+            format!(
+                "[inline_code:sha256:{}]",
+                sha256_prefix8(target.raw.as_bytes())
+            )
+        }
+        TargetKind::ProtocolScript => format!(
+            "[protocol_script:sha256:{}]",
+            sha256_prefix8(target.raw.as_bytes())
+        ),
+        _ => target.raw.clone(),
+    }
+}
+
+fn sha256_prefix8(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(8);
+    for b in &digest[..4] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 fn lookup_identity<'a>(
@@ -794,14 +923,52 @@ fn lookup_identity<'a>(
 }
 
 fn resolve_mode(settings: &ScriptSettings, script_type: &str) -> EffectiveScriptMode {
-    ScriptTypeId::parse(script_type).map_or(
+    let base = ScriptTypeId::parse(script_type).map_or(
         match settings.mode {
             palisade_policy::scripts::ScriptMasterMode::Disabled => EffectiveScriptMode::Disabled,
             palisade_policy::scripts::ScriptMasterMode::Audit => EffectiveScriptMode::Audit,
             palisade_policy::scripts::ScriptMasterMode::Enforce => EffectiveScriptMode::Enforce,
         },
         |id| settings.effective_mode_for(&id).effective,
-    )
+    );
+    let adapter_cap = match script_type {
+        ScriptTypeId::BATCH | ScriptTypeId::COMMAND => match settings.cmd.mode {
+            CmdMode::Off => EffectiveScriptMode::Disabled,
+            CmdMode::Audit => EffectiveScriptMode::Audit,
+            CmdMode::Enforce | CmdMode::Strict => EffectiveScriptMode::Enforce,
+        },
+        ScriptTypeId::JAVA_ARCHIVE => match settings.java.mode {
+            JavaMode::Off => EffectiveScriptMode::Disabled,
+            JavaMode::Audit => EffectiveScriptMode::Audit,
+            JavaMode::Enforce | JavaMode::SignedOnly => EffectiveScriptMode::Enforce,
+        },
+        ScriptTypeId::PYTHON => match settings.python.mode {
+            PythonMode::Off => EffectiveScriptMode::Disabled,
+            PythonMode::Audit => EffectiveScriptMode::Audit,
+            PythonMode::Enforce | PythonMode::FileOnly => EffectiveScriptMode::Enforce,
+        },
+        ScriptTypeId::WINDOWS_INSTALLER | ScriptTypeId::MSU => match settings.msi.mode {
+            ControlLevel::Off => EffectiveScriptMode::Disabled,
+            ControlLevel::Audit => EffectiveScriptMode::Audit,
+            ControlLevel::Enforce => EffectiveScriptMode::Enforce,
+        },
+        _ => EffectiveScriptMode::Enforce,
+    };
+    min_script_mode(base, adapter_cap)
+}
+
+const fn min_script_mode(a: EffectiveScriptMode, b: EffectiveScriptMode) -> EffectiveScriptMode {
+    match (a, b) {
+        (EffectiveScriptMode::Disabled, _) | (_, EffectiveScriptMode::Disabled) => {
+            EffectiveScriptMode::Disabled
+        }
+        (EffectiveScriptMode::Audit, _) | (_, EffectiveScriptMode::Audit) => {
+            EffectiveScriptMode::Audit
+        }
+        (EffectiveScriptMode::Enforce, EffectiveScriptMode::Enforce) => {
+            EffectiveScriptMode::Enforce
+        }
+    }
 }
 
 const fn outcome_from_action(action: &AdapterAction) -> ScriptDecisionOutcome {
@@ -1080,5 +1247,111 @@ mod tests {
             .with_timeout(TimeoutPolicy::new(500, TimeoutAction::FailOpen));
         let d2 = open.decide_timeout(&inv, ScriptTypeId::VBSCRIPT, EffectiveScriptMode::Enforce);
         assert_eq!(d2.outcome, ScriptDecisionOutcome::TimeoutAllowed);
+    }
+
+    #[test]
+    fn regression_inline_telemetry_redaction_adapter_audit_mode_and_signed_only_hash_allow() {
+        let bridge = ScriptFactsBridge::builtin();
+        let state = DeviceState {
+            mode: Mode::Enforce,
+            connectivity: Connectivity::Connected,
+            session: None,
+            lockdown: false,
+        };
+
+        // 1. Inline protocol script source must be replaced with digest placeholder in telemetry.
+        let validated = policy_allowing_sha(&"0".repeat(64));
+        let evaluator = Evaluator::new(&validated).unwrap();
+        let settings = ScriptSettings {
+            mode: ScriptMasterMode::Enforce,
+            ..Default::default()
+        };
+        let proto_inv = ScriptInvocation {
+            pid: 710,
+            image_path: r"C:\Windows\System32\mshta.exe".to_owned(),
+            command_line: r"mshta.exe vbscript:MsgBox('SecretPayload123')".to_owned(),
+            ..Default::default()
+        };
+        let proto_dec = bridge.evaluate(
+            &proto_inv,
+            &BTreeMap::new(),
+            &settings,
+            &evaluator,
+            &PathVariables::new(),
+            &VolumeMap::default(),
+            &state,
+            TraceId([4; 16]),
+            None,
+        );
+        assert_eq!(proto_dec.outcome, ScriptDecisionOutcome::Blocked);
+        assert!(
+            proto_dec
+                .attribution
+                .target_summaries
+                .iter()
+                .all(|s| !s.contains("SecretPayload123"))
+        );
+        assert!(
+            proto_dec
+                .target_verdicts
+                .iter()
+                .all(|v| !v.target.contains("SecretPayload123")
+                    && !v.reason.contains("SecretPayload123"))
+        );
+
+        // 2. Adapter-specific CmdMode::Audit downgrades enforcement to WouldBlock.
+        let mut audit_cmd_settings = settings.clone();
+        audit_cmd_settings.cmd.mode = palisade_policy::scripts::CmdMode::Audit;
+        let cmd_inv = ScriptInvocation {
+            pid: 711,
+            image_path: r"C:\Windows\System32\cmd.exe".to_owned(),
+            command_line: r"cmd.exe /c C:\Temp\untrusted.bat".to_owned(),
+            ..Default::default()
+        };
+        let cmd_dec = bridge.evaluate(
+            &cmd_inv,
+            &BTreeMap::new(),
+            &audit_cmd_settings,
+            &evaluator,
+            &PathVariables::new(),
+            &VolumeMap::default(),
+            &state,
+            TraceId([5; 16]),
+            None,
+        );
+        assert_eq!(cmd_dec.outcome, ScriptDecisionOutcome::WouldBlock);
+
+        // 3. JavaMode::SignedOnly allows unsigned JAR when its SHA-256 is explicitly allowlisted.
+        let jar_bytes = b"PK\x03\x04unsigned-approved-jar".to_vec();
+        let jar_sha = {
+            use sha2::Digest as _;
+            let d = sha2::Sha256::digest(&jar_bytes);
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let jar_pol = policy_allowing_sha(&jar_sha);
+        let jar_eval = Evaluator::new(&jar_pol).unwrap();
+        let mut java_settings = settings;
+        java_settings.java.mode = palisade_policy::scripts::JavaMode::SignedOnly;
+        let mut jar_inv = ScriptInvocation {
+            pid: 712,
+            image_path: r"C:\Java\bin\java.exe".to_owned(),
+            command_line: r"java.exe -jar C:\Apps\approved.jar".to_owned(),
+            ..Default::default()
+        };
+        jar_inv
+            .target_bytes
+            .insert(r"C:\Apps\approved.jar".to_owned(), jar_bytes);
+        let jar_dec = bridge.evaluate(
+            &jar_inv,
+            &BTreeMap::new(),
+            &java_settings,
+            &jar_eval,
+            &PathVariables::new(),
+            &VolumeMap::default(),
+            &state,
+            TraceId([6; 16]),
+            None,
+        );
+        assert_eq!(jar_dec.outcome, ScriptDecisionOutcome::Allowed);
     }
 }

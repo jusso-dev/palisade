@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use palisade_core::platform::{Hive, Registry, RegistryValue};
+use palisade_core::platform::{ErrorKind, Hive, Registry, RegistryValue};
 use palisade_policy::context::cmdline::{
     decode_base64_utf8, decode_base64_utf16le, normalize_dashes, strip_cmd_obfuscation,
 };
@@ -32,7 +32,6 @@ use palisade_policy::model::ControlLevel;
 use palisade_policy::scripts::{
     AmsiAppScope, AmsiSettings, ContentRule, ContentRuleAction, ContentRuleMatch,
     DotNetReflectionSettings, builtin_dynamic_code_pack, evaluate_content_rules,
-    normalize_powershell_content,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -178,8 +177,9 @@ impl AmsiContentNormaliser {
             depth += 1;
         }
 
-        // Layer 4: Delegate to `palisade-policy`'s bounded PowerShell normaliser.
-        let mut normalised = normalize_powershell_content(&char_folded);
+        // Layer 4: Full-budget PowerShell normalisation (honors `max_buffer_kib` up to 4096 KiB
+        // without clipping at `palisade_policy`'s 256 KiB cap).
+        let mut normalised = normalize_ps_within_budget(&char_folded);
 
         // Layer 5: Detect compressed payload wrappers (`GZipStream` / `DeflateStream`).
         if normalised.contains("gzipstream")
@@ -209,7 +209,7 @@ impl AmsiContentNormaliser {
                 {
                     decoded_any = true;
                     indicators.insert(EvasionIndicator::Base64EncodedPayload);
-                    let norm_stage = normalize_powershell_content(&decoded);
+                    let norm_stage = normalize_ps_within_budget(&decoded);
                     if !norm_stage.is_empty() && !normalised.contains(&norm_stage) {
                         normalised.push(' ');
                         normalised.push_str(&norm_stage);
@@ -335,11 +335,16 @@ impl AmsiRuleEngine {
         }
 
         let norm = self.normaliser.normalise(req.content);
-        let eval = evaluate_content_rules(req.app_name, &norm.normalised_text, &self.rules);
+        let (matched_action, matched_rule_ids) = evaluate_rules_prenormalised(
+            req.app_name,
+            &norm.normalised_text,
+            &norm.normalised_sha256,
+            &self.rules,
+        );
 
         let mut mitre = BTreeSet::new();
         let mut is_tamper = false;
-        for id in &eval.matched_rule_ids {
+        for id in &matched_rule_ids {
             if id.starts_with("amsi.bypass.") {
                 is_tamper = true;
             }
@@ -350,7 +355,7 @@ impl AmsiRuleEngine {
             }
         }
 
-        let result = match (self.mode, eval.action) {
+        let result = match (self.mode, matched_action) {
             (ControlLevel::Enforce, Some(ContentRuleAction::Block)) => AmsiScanResult::Detected,
             (ControlLevel::Enforce, Some(ContentRuleAction::Allow)) => AmsiScanResult::Clean,
             (ControlLevel::Audit, Some(ContentRuleAction::Block | ContentRuleAction::Audit)) => {
@@ -362,8 +367,8 @@ impl AmsiRuleEngine {
 
         AmsiScanVerdict {
             result,
-            matched_action: eval.action,
-            matched_rule_ids: eval.matched_rule_ids,
+            matched_action,
+            matched_rule_ids,
             mitre_tags: mitre.into_iter().collect(),
             is_tamper_indicator: is_tamper,
             normalisation_depth: norm.normalisation_depth,
@@ -375,8 +380,9 @@ impl AmsiRuleEngine {
     }
 
     /// Scans a fragment in the context of an [`AmsiSessionAggregator`], evaluating
-    /// BOTH the individual fragment and the aggregated session buffer so split-across-
-    /// statements evasion is caught across chunks (#96).
+    /// BOTH the individual fragment and the newest aggregated session fragments that
+    /// fit within the engine's configured scan budget so split-across-statements
+    /// evasion is caught without truncating the newest fragments (#96).
     #[must_use]
     pub fn scan_with_session(
         &self,
@@ -387,10 +393,16 @@ impl AmsiRuleEngine {
         let Some(session_id) = req.session_id else {
             return single;
         };
-        let combined = aggregator.record_fragment(req.pid, session_id, req.content);
+        let _ = aggregator.record_fragment(req.pid, session_id, req.content);
         if single.matched_action == Some(ContentRuleAction::Block) {
             return single;
         }
+        let Some(combined) =
+            aggregator.recent_within_budget(req.pid, session_id, self.normaliser.max_bytes)
+        else {
+            // Preserve standalone scan when the single fragment exceeds the scan budget.
+            return single;
+        };
         let combined_req = AmsiScanRequest {
             app_name: req.app_name,
             content_name: req.content_name,
@@ -500,6 +512,35 @@ impl AmsiSessionAggregator {
         if let Some(pos) = self.lru_order.iter().position(|k| *k == key) {
             self.lru_order.remove(pos);
         }
+    }
+
+    /// Selects the newest fragments for `(pid, session_id)` that fit within `max_bytes`
+    /// (counting `\n` separators), returning `None` if the newest single fragment alone
+    /// exceeds `max_bytes` (so the caller preserves the standalone scan).
+    #[must_use]
+    pub fn recent_within_budget(
+        &self,
+        pid: u32,
+        session_id: u64,
+        max_bytes: usize,
+    ) -> Option<String> {
+        let buf = self.sessions.get(&(pid, session_id))?;
+        let mut selected: Vec<&str> = Vec::new();
+        let mut used = 0usize;
+        for frag in buf.fragments.iter().rev() {
+            let sep = usize::from(!selected.is_empty());
+            let needed = frag.len().saturating_add(sep);
+            if used.saturating_add(needed) > max_bytes {
+                break;
+            }
+            used = used.saturating_add(needed);
+            selected.push(frag.as_str());
+        }
+        if selected.is_empty() {
+            return None;
+        }
+        selected.reverse();
+        Some(selected.join("\n"))
     }
 
     /// Current number of active tracked sessions.
@@ -710,8 +751,12 @@ pub struct AmsiTamperReport {
     pub registered_providers_32: Vec<String>,
     /// Observed `AmsiEnable` registry value under Windows Script Settings (`None` = default enabled).
     pub wsh_amsi_enable: Option<u32>,
-    /// `true` when zero tamper indicators were found.
+    /// `true` when zero tamper indicators and zero registry read errors occurred.
     pub clean: bool,
+    /// `true` when one or more registry queries failed with a non-NotFound error
+    /// (access denied / I/O failure), making integrity indeterminate.
+    #[serde(default)]
+    pub indeterminate: bool,
     /// Critical tamper findings requiring immediate alerting.
     pub findings: Vec<AmsiTamperFinding>,
 }
@@ -740,21 +785,63 @@ impl AmsiTamperProbe {
     #[must_use]
     pub fn probe(&self, registry: &dyn Registry) -> AmsiTamperReport {
         let mut findings = Vec::new();
-        let registered_providers_64 = registry
-            .subkeys(Hive::LocalMachine, os_ids::AMSI_PROVIDERS_KEY)
-            .unwrap_or_default();
-        let registered_providers_32 = registry
-            .subkeys(Hive::LocalMachine, os_ids::AMSI_PROVIDERS_WOW64_KEY)
-            .unwrap_or_default();
+        let mut indeterminate = false;
 
-        // Check WSH `AmsiEnable` registry kill-switch (0 disables AMSI for WSH!).
+        let (registered_providers_64, read_64_ok) =
+            match registry.subkeys(Hive::LocalMachine, os_ids::AMSI_PROVIDERS_KEY) {
+                Ok(keys) => (keys, true),
+                Err(e) if e.kind() == ErrorKind::NotFound => (Vec::new(), true),
+                Err(e) => {
+                    indeterminate = true;
+                    findings.push(AmsiTamperFinding {
+                        code: "amsi.registry_read_error".to_owned(),
+                        detail: format!("Failed to enumerate 64-bit HKLM AMSI\\Providers: {e}"),
+                    });
+                    (Vec::new(), false)
+                }
+            };
+
+        let registered_providers_32 = match registry
+            .subkeys(Hive::LocalMachine, os_ids::AMSI_PROVIDERS_WOW64_KEY)
+        {
+            Ok(keys) => keys,
+            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                indeterminate = true;
+                findings.push(AmsiTamperFinding {
+                    code: "amsi.registry_read_error".to_owned(),
+                    detail: format!("Failed to enumerate 32-bit WOW6432Node AMSI\\Providers: {e}"),
+                });
+                Vec::new()
+            }
+        };
+
+        // Check WSH `AmsiEnable` registry kill-switch (0 disables AMSI for WSH; absent = enabled).
         let wsh_amsi_enable = match registry.value(
             Hive::LocalMachine,
             os_ids::AMSI_WSH_SETTINGS_KEY,
             "AmsiEnable",
         ) {
             Ok(Some(RegistryValue::Dword(v))) => Some(v),
-            _ => None,
+            Ok(None) => None,
+            Ok(Some(_)) => {
+                indeterminate = true;
+                findings.push(AmsiTamperFinding {
+                    code: "amsi.registry_read_error".to_owned(),
+                    detail: "HKLM Windows Script Settings\\AmsiEnable has unexpected registry value type."
+                        .to_owned(),
+                });
+                None
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => {
+                indeterminate = true;
+                findings.push(AmsiTamperFinding {
+                    code: "amsi.registry_read_error".to_owned(),
+                    detail: format!("Failed to read HKLM Windows Script Settings\\AmsiEnable: {e}"),
+                });
+                None
+            }
         };
         if wsh_amsi_enable == Some(0) {
             findings.push(AmsiTamperFinding {
@@ -765,7 +852,7 @@ impl AmsiTamperProbe {
             });
         }
 
-        if registered_providers_64.is_empty() {
+        if read_64_ok && registered_providers_64.is_empty() {
             findings.push(AmsiTamperFinding {
                 code: "amsi.no_providers_registered".to_owned(),
                 detail: "No 64-bit AMSI providers are registered under HKLM AMSI\\Providers."
@@ -777,7 +864,7 @@ impl AmsiTamperProbe {
             let present_64 = registered_providers_64
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case(clsid));
-            if !present_64 {
+            if read_64_ok && !present_64 {
                 findings.push(AmsiTamperFinding {
                     code: "amsi.provider_deregistered".to_owned(),
                     detail: format!(
@@ -800,12 +887,27 @@ impl AmsiTamperProbe {
                         });
                     }
                 }
-                _ => {
+                Ok(_) => {
                     findings.push(AmsiTamperFinding {
                         code: "amsi.clsid_inproc_missing".to_owned(),
                         detail: format!(
                             "COM InprocServer32 registration missing for AMSI provider `{clsid}`."
                         ),
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    findings.push(AmsiTamperFinding {
+                        code: "amsi.clsid_inproc_missing".to_owned(),
+                        detail: format!(
+                            "COM InprocServer32 registration missing for AMSI provider `{clsid}`."
+                        ),
+                    });
+                }
+                Err(e) => {
+                    indeterminate = true;
+                    findings.push(AmsiTamperFinding {
+                        code: "amsi.registry_read_error".to_owned(),
+                        detail: format!("Failed to read InprocServer32 for `{clsid}`: {e}"),
                     });
                 }
             }
@@ -819,7 +921,7 @@ impl AmsiTamperProbe {
                         ),
                     });
                 }
-                _ => {
+                Ok(_) => {
                     findings.push(AmsiTamperFinding {
                         code: "amsi.clsid_threading_model_missing".to_owned(),
                         detail: format!(
@@ -827,10 +929,25 @@ impl AmsiTamperProbe {
                         ),
                     });
                 }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    findings.push(AmsiTamperFinding {
+                        code: "amsi.clsid_threading_model_missing".to_owned(),
+                        detail: format!(
+                            "AMSI provider `{clsid}` InprocServer32 ThreadingModel value is missing."
+                        ),
+                    });
+                }
+                Err(e) => {
+                    indeterminate = true;
+                    findings.push(AmsiTamperFinding {
+                        code: "amsi.registry_read_error".to_owned(),
+                        detail: format!("Failed to read ThreadingModel for `{clsid}`: {e}"),
+                    });
+                }
             }
         }
 
-        let clean = findings.is_empty();
+        let clean = findings.is_empty() && !indeterminate;
         AmsiTamperReport {
             expected_clsid: self.expected_clsid.clone(),
             expected_dll_path: self.expected_dll_path.clone(),
@@ -838,9 +955,293 @@ impl AmsiTamperProbe {
             registered_providers_32,
             wsh_amsi_enable,
             clean,
+            indeterminate,
             findings,
         }
     }
+}
+
+fn normalize_ps_within_budget(input: &str) -> String {
+    let de_ticked = strip_ps_backticks(input);
+    let folded = fold_adjacent_string_concat(&de_ticked);
+    let mut out = String::with_capacity(folded.len());
+    let mut prev_ws = true;
+    for ch in folded.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_ps_backticks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_single = false;
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            in_single = !in_single;
+            out.push(c);
+        } else if c == '`' && !in_single {
+            if let Some(&next) = chars.peek() {
+                match next {
+                    'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' => {
+                        out.push(' ');
+                        chars.next();
+                    }
+                    other => {
+                        out.push(other);
+                        chars.next();
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn fold_adjacent_string_concat(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if q == b'\'' || q == b'"' {
+            let start_quote = q;
+            let mut j = i + 1;
+            let mut acc = String::new();
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == start_quote {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                if let Some(ch) = input[j..].chars().next() {
+                    acc.push(ch);
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if closed {
+                let mut cur = j;
+                loop {
+                    let mut k = cur;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'+' {
+                        k += 1;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < bytes.len() && (bytes[k] == b'\'' || bytes[k] == b'"') {
+                            let next_q = bytes[k];
+                            let mut m = k + 1;
+                            let mut next_seg = String::new();
+                            let mut next_closed = false;
+                            while m < bytes.len() {
+                                if bytes[m] == next_q {
+                                    next_closed = true;
+                                    m += 1;
+                                    break;
+                                }
+                                if let Some(ch) = input[m..].chars().next() {
+                                    next_seg.push(ch);
+                                    m += ch.len_utf8();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if next_closed {
+                                acc.push_str(&next_seg);
+                                cur = m;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+                out.push(char::from(start_quote));
+                out.push_str(&acc);
+                out.push(char::from(start_quote));
+                i = cur;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Evaluates `rules` directly against the already-normalised text and its exact
+/// `normalised_sha256` without re-normalising (so `Sha256` rules built from
+/// `AmsiScanVerdict::normalised_sha256` match deterministically and buffers above
+/// 256 KiB are scanned across overlapping 256 KiB windows for regex rules).
+fn evaluate_rules_prenormalised(
+    app_name: &str,
+    normalised: &str,
+    normalised_sha256: &str,
+    rules: &[ContentRule],
+) -> (Option<ContentRuleAction>, Vec<String>) {
+    const POLICY_REGEX_CHUNK: usize = 256 * 1024;
+    const OVERLAP: usize = 1024;
+
+    let mut matched = Vec::new();
+    let mut has_block = false;
+    let mut has_audit = false;
+    let mut has_allow = false;
+
+    let mut regex_rules: Vec<ContentRule> = Vec::new();
+    for rule in rules {
+        if !rule.enabled || !rule.scope.matches_app_name(app_name) {
+            continue;
+        }
+        match &rule.matcher {
+            ContentRuleMatch::Sha256 { digest } => {
+                if normalised_sha256.eq_ignore_ascii_case(digest.trim()) {
+                    record_rule_match(
+                        rule,
+                        &mut matched,
+                        &mut has_block,
+                        &mut has_audit,
+                        &mut has_allow,
+                    );
+                }
+            }
+            ContentRuleMatch::Literal { needle } => {
+                let lower = needle.to_ascii_lowercase();
+                if !lower.is_empty() && normalised.contains(&lower) {
+                    record_rule_match(
+                        rule,
+                        &mut matched,
+                        &mut has_block,
+                        &mut has_audit,
+                        &mut has_allow,
+                    );
+                }
+            }
+            ContentRuleMatch::TokenSequence { tokens } => {
+                if token_sequence_matches(normalised, tokens) {
+                    record_rule_match(
+                        rule,
+                        &mut matched,
+                        &mut has_block,
+                        &mut has_audit,
+                        &mut has_allow,
+                    );
+                }
+            }
+            ContentRuleMatch::Regex { .. } => {
+                regex_rules.push(rule.clone());
+            }
+        }
+    }
+
+    if !regex_rules.is_empty() {
+        let mut regex_hits = BTreeSet::new();
+        if normalised.len() <= POLICY_REGEX_CHUNK {
+            let res = evaluate_content_rules(app_name, normalised, &regex_rules);
+            for id in res.matched_rule_ids {
+                regex_hits.insert(id);
+            }
+        } else {
+            let mut offset = 0usize;
+            while offset < normalised.len() {
+                let mut end = offset
+                    .saturating_add(POLICY_REGEX_CHUNK)
+                    .min(normalised.len());
+                while end > offset && !normalised.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let slice = &normalised[offset..end];
+                let res = evaluate_content_rules(app_name, slice, &regex_rules);
+                for id in res.matched_rule_ids {
+                    regex_hits.insert(id);
+                }
+                if end >= normalised.len() {
+                    break;
+                }
+                let mut next = end.saturating_sub(OVERLAP);
+                while next < end && !normalised.is_char_boundary(next) {
+                    next += 1;
+                }
+                offset = next.max(offset + 1);
+            }
+        }
+        for rule in &regex_rules {
+            if regex_hits.contains(&rule.id) {
+                record_rule_match(
+                    rule,
+                    &mut matched,
+                    &mut has_block,
+                    &mut has_audit,
+                    &mut has_allow,
+                );
+            }
+        }
+    }
+
+    let action = if has_block {
+        Some(ContentRuleAction::Block)
+    } else if has_audit {
+        Some(ContentRuleAction::Audit)
+    } else if has_allow {
+        Some(ContentRuleAction::Allow)
+    } else {
+        None
+    };
+    (action, matched)
+}
+
+fn record_rule_match(
+    rule: &ContentRule,
+    matched: &mut Vec<String>,
+    has_block: &mut bool,
+    has_audit: &mut bool,
+    has_allow: &mut bool,
+) {
+    matched.push(rule.id.clone());
+    match rule.action {
+        ContentRuleAction::Block => *has_block = true,
+        ContentRuleAction::Audit => *has_audit = true,
+        ContentRuleAction::Allow => *has_allow = true,
+    }
+}
+
+fn token_sequence_matches(haystack: &str, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut cursor = 0usize;
+    for tok in tokens {
+        let lower = tok.to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        let Some(rel) = haystack[cursor..].find(&lower) else {
+            return false;
+        };
+        cursor += rel + lower.len();
+    }
+    true
 }
 
 fn extra_builtin_amsi_rules() -> Vec<ContentRule> {
@@ -1321,6 +1722,116 @@ mod tests {
             cred.matched_rule_ids
                 .iter()
                 .any(|id| id == "amsi.cred.lsass_dump_primitive")
+        );
+    }
+
+    #[test]
+    fn regression_max_buffer_above_256kib_and_sha256_rule_roundtrip_and_reg_error() {
+        // 1. max_buffer_kib = 512 retains markers past 256 KiB instead of clipping at 256 KiB.
+        let big_settings = AmsiSettings {
+            mode: ControlLevel::Enforce,
+            max_buffer_kib: 512,
+            ..Default::default()
+        };
+        let big_engine = AmsiRuleEngine::from_settings(&big_settings);
+        let mut padded = "a".repeat(270 * 1024);
+        padded.push_str("\n[Ref].Assembly.GetType('System.Management.Automation.AmsiUtils').GetField('amsiInitFailed','NonPublic,Static').SetValue($null,$true)");
+        let verdict = big_engine.scan(&AmsiScanRequest {
+            app_name: "PowerShell",
+            content_name: None,
+            pid: 50,
+            session_id: None,
+            content: &padded,
+        });
+        assert!(
+            !verdict
+                .evasion_indicators
+                .contains(&EvasionIndicator::BufferTruncated)
+        );
+        assert_eq!(verdict.result, AmsiScanResult::Detected);
+
+        // 2. Sha256 content rule constructed from `normalised_sha256` matches on repeated scan.
+        let probe_verdict = big_engine.scan(&AmsiScanRequest {
+            app_name: "PowerShell",
+            content_name: None,
+            pid: 51,
+            session_id: None,
+            content: "Write-Host   'Hello' + 'World'",
+        });
+        let custom_rule = ContentRule {
+            id: "custom.sha256.block".to_owned(),
+            name: "Block exact normalised digest".to_owned(),
+            enabled: true,
+            action: ContentRuleAction::Block,
+            scope: palisade_policy::scripts::AmsiAppScope::default(),
+            matcher: ContentRuleMatch::Sha256 {
+                digest: probe_verdict.normalised_sha256,
+            },
+            mitre_tags: Vec::new(),
+        };
+        let sha_engine = AmsiRuleEngine::from_settings(&AmsiSettings {
+            mode: ControlLevel::Enforce,
+            content_rules: vec![custom_rule],
+            ..Default::default()
+        });
+        let matched = sha_engine.scan(&AmsiScanRequest {
+            app_name: "PowerShell",
+            content_name: None,
+            pid: 51,
+            session_id: None,
+            content: "Write-Host   'Hello' + 'World'",
+        });
+        assert_eq!(matched.result, AmsiScanResult::Detected);
+        assert!(
+            matched
+                .matched_rule_ids
+                .iter()
+                .any(|id| id == "custom.sha256.block")
+        );
+
+        // 3. Registry read error yields indeterminate = true and clean = false.
+        struct FailingRegistry;
+        impl Registry for FailingRegistry {
+            fn key_exists(
+                &self,
+                _hive: Hive,
+                _path: &str,
+            ) -> palisade_core::platform::Result<bool> {
+                Err(palisade_core::platform::PlatformError::new(
+                    palisade_core::platform::ErrorKind::AccessDenied,
+                    "access denied",
+                ))
+            }
+            fn value(
+                &self,
+                _hive: Hive,
+                _path: &str,
+                _name: &str,
+            ) -> palisade_core::platform::Result<Option<RegistryValue>> {
+                Err(palisade_core::platform::PlatformError::new(
+                    palisade_core::platform::ErrorKind::AccessDenied,
+                    "access denied",
+                ))
+            }
+            fn subkeys(
+                &self,
+                _hive: Hive,
+                _path: &str,
+            ) -> palisade_core::platform::Result<Vec<String>> {
+                Err(palisade_core::platform::PlatformError::new(
+                    palisade_core::platform::ErrorKind::AccessDenied,
+                    "access denied",
+                ))
+            }
+        }
+        let report = AmsiTamperProbe::default().probe(&FailingRegistry);
+        assert!(report.indeterminate);
+        assert!(!report.clean);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "amsi.registry_read_error")
         );
     }
 }

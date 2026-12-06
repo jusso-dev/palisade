@@ -38,14 +38,16 @@ pub use facts_bridge::{
     build_script_object_facts, object_type_for_script_type,
 };
 pub use lolbin_guard::{
-    LineageTracker, LolbinGuardOutcome, LolbinGuardVerdict, LolbinPackExemption,
-    LolbinRuntimeGuard, ProcessCreationEvent, ProcessLineageKey, ResolvedLineage, TrackedProcess,
+    LineageTracker, LolbinExemptionError, LolbinGuardOutcome, LolbinGuardVerdict,
+    LolbinPackExemption, LolbinRuntimeGuard, ProcessCreationEvent, ProcessLineageKey,
+    ResolvedLineage, TrackedProcess,
 };
 pub use os_logging::{
     EnhancedScriptRedactor, InMemoryOsLoggingBackend, OsLoggingBackend, OsLoggingComplianceReport,
-    OsLoggingOwnership, OsLoggingPlanner, PsEngineLifecycleEvent, ReassembledScriptBlock,
-    RedactionResult, RegSettingValue, RegistryChange, ScriptBlockCaptureMode, ScriptBlockFragment,
-    ScriptBlockReassembler, TranscriptionOptions, parse_ps_lifecycle_event,
+    OsLoggingEvidenceContext, OsLoggingOwnership, OsLoggingPlanner, PsEngineLifecycleEvent,
+    ReassembledScriptBlock, RedactionResult, RegSettingValue, RegistryChange,
+    ScriptBlockCaptureMode, ScriptBlockFragment, ScriptBlockIngestOutput, ScriptBlockReassembler,
+    TranscriptionOptions, parse_ps_lifecycle_event,
 };
 pub use powershell::{
     CustomSmaFinding, DowngradeSurface, EffectiveLanguageMode, InMemorySystemProbe,

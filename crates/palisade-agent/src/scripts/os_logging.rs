@@ -15,6 +15,8 @@ use crate::profile::os_ids;
 
 /// Default maximum in-flight multi-part 4104 script blocks tracked (#97).
 pub const MAX_INFLIGHT_SCRIPT_BLOCKS: usize = 2_048;
+/// Default maximum deduplication cache entries for allowed 4104 script blocks (#97).
+pub const MAX_RECENT_ALLOWED_DEDUP: usize = 4_096;
 /// Default reassembly timeout for multi-part 4104 script blocks (30 s, #97).
 pub const DEFAULT_REASSEMBLY_TIMEOUT_MS: i64 = 30_000;
 /// Default truncated script-block text cap (16 KiB, #97).
@@ -107,18 +109,54 @@ impl OsLoggingBackend for InMemoryOsLoggingBackend {
 }
 
 /// Safe Windows [`OsLoggingBackend`] backed by `windows-registry` (zero `unsafe` code).
+///
+/// Ownership detection compares pre-existing values under `SOFTWARE\Policies\...`
+/// against machine Group Policy state (`os_ids::GROUP_POLICY_MACHINE`) and a
+/// Palisade-owned subkey tracker under `os_ids::AGENT_SETTINGS\OsLoggingOwned`,
+/// so Group Policy-applied values (including `EnableScriptBlockLogging = 0`) are
+/// classified as `ConflictManagedElsewhere` before any Enforce write while
+/// unconfigured keys remain distinguishable as unmanaged.
 #[cfg(windows)]
 #[derive(Clone, Debug, Default)]
 pub struct WindowsOsLoggingBackend;
 
 #[cfg(windows)]
+mod win_os_log_reg {
+    use std::fmt;
+    use std::io;
+
+    const NOT_FOUND: i32 = 0x8007_0002_u32.cast_signed();
+    const PATH_NOT_FOUND: i32 = 0x8007_0003_u32.cast_signed();
+    const ACCESS_DENIED: i32 = 0x8007_0005_u32.cast_signed();
+
+    pub const OWNED_TRACKER_KEY: &str = r"SOFTWARE\Palisade\Agent\OsLoggingOwned";
+
+    pub const fn is_not_found(code: i32) -> bool {
+        matches!(code, NOT_FOUND | PATH_NOT_FOUND)
+    }
+
+    pub fn to_io_error(context: &str, code: i32, err: &impl fmt::Display) -> io::Error {
+        let kind = match code {
+            NOT_FOUND | PATH_NOT_FOUND => io::ErrorKind::NotFound,
+            ACCESS_DENIED => io::ErrorKind::PermissionDenied,
+            _ => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, format!("{context}: {err} (HRESULT {code:#010x})"))
+    }
+}
+
+#[cfg(windows)]
 impl OsLoggingBackend for WindowsOsLoggingBackend {
     fn read_value(&self, subkey: &str, name: &str) -> io::Result<Option<RegSettingValue>> {
-        let Ok(key) = windows_registry::LOCAL_MACHINE.open(subkey) else {
-            return Ok(None);
+        let key = match windows_registry::LOCAL_MACHINE.open(subkey) {
+            Ok(k) => k,
+            Err(e) if win_os_log_reg::is_not_found(e.code().0) => return Ok(None),
+            Err(e) => return Err(win_os_log_reg::to_io_error(subkey, e.code().0, &e)),
         };
-        let Ok(val) = key.get_value(name) else {
-            return Ok(None);
+        let val = match key.get_value(name) {
+            Ok(v) => v,
+            Err(e) if win_os_log_reg::is_not_found(e.code().0) => return Ok(None),
+            Err(e) => return Err(win_os_log_reg::to_io_error(name, e.code().0, &e)),
         };
         match val.ty() {
             windows_registry::Type::U32 => u32::try_from(val)
@@ -137,33 +175,60 @@ impl OsLoggingBackend for WindowsOsLoggingBackend {
                     Some(RegSettingValue::MultiString(items))
                 })
                 .map_err(|e| io::Error::other(e.to_string())),
-            _ => Ok(None),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected registry value type for `{subkey}\\{name}`"),
+            )),
         }
     }
 
     fn write_value(&mut self, subkey: &str, name: &str, value: &RegSettingValue) -> io::Result<()> {
         let key = windows_registry::LOCAL_MACHINE
             .create(subkey)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .map_err(|e| win_os_log_reg::to_io_error(subkey, e.code().0, &e))?;
         match value {
             RegSettingValue::Dword(v) => key
                 .set_u32(name, *v)
-                .map_err(|e| io::Error::other(e.to_string())),
+                .map_err(|e| win_os_log_reg::to_io_error(name, e.code().0, &e))?,
             RegSettingValue::String(s) => key
                 .set_string(name, s)
-                .map_err(|e| io::Error::other(e.to_string())),
+                .map_err(|e| win_os_log_reg::to_io_error(name, e.code().0, &e))?,
             RegSettingValue::MultiString(items) => {
                 let refs: Vec<&str> = items.iter().map(String::as_str).collect();
                 key.set_multi_string(name, &refs)
-                    .map_err(|e| io::Error::other(e.to_string()))
+                    .map_err(|e| win_os_log_reg::to_io_error(name, e.code().0, &e))?;
             }
         }
+        // Record Palisade ownership of this subkey outside the OS policy tree.
+        if let Ok(tracker) =
+            windows_registry::LOCAL_MACHINE.create(win_os_log_reg::OWNED_TRACKER_KEY)
+        {
+            let _ = tracker.set_u32(&subkey.to_ascii_lowercase(), 1);
+        }
+        Ok(())
     }
 
-    fn is_gpo_managed(&self, _subkey: &str) -> bool {
-        // Presence of domain Group Policy machine state is used as an indicator when
-        // combined with pre-existing policy keys; conservative default is false.
-        false
+    fn is_gpo_managed(&self, subkey: &str) -> bool {
+        // If Palisade previously created/wrote this subkey, it owns it.
+        if let Ok(tracker) = windows_registry::LOCAL_MACHINE.open(win_os_log_reg::OWNED_TRACKER_KEY)
+            && tracker.get_u32(&subkey.to_ascii_lowercase()).ok() == Some(1)
+        {
+            return false;
+        }
+        // Check whether machine Group Policy state exists AND the target policy subkey
+        // already contains at least one pre-existing value managed outside Palisade.
+        let gpo_list_key = format!("{}\\GPO-List", os_ids::GROUP_POLICY_MACHINE);
+        let has_gpo_state = windows_registry::LOCAL_MACHINE.open(&gpo_list_key).is_ok()
+            || windows_registry::LOCAL_MACHINE
+                .open(os_ids::GROUP_POLICY_MACHINE)
+                .is_ok();
+        if !has_gpo_state {
+            return false;
+        }
+        match windows_registry::LOCAL_MACHINE.open(subkey) {
+            Ok(key) => key.values().is_ok_and(|mut vals| vals.next().is_some()),
+            Err(_) => false,
+        }
     }
 }
 
@@ -211,6 +276,18 @@ pub struct TranscriptionOptions {
     pub include_invocation_headers: bool,
 }
 
+/// External prerequisite evidence required alongside local registry settings
+/// to attest ISM-1623 and ISM-1889 (#97).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsLoggingEvidenceContext {
+    /// Whether central log collection/forwarding for required PowerShell
+    /// event channels (`4104`, `400`/`403`) is verified (ISM-1623).
+    pub central_ps_log_forwarding_verified: bool,
+    /// Whether `Audit Process Creation` (`{0cce922b-69ae-11d9-bed3-505054503030}`)
+    /// success auditing is enabled (see `crate::eventlog::audit_check`; ISM-1889).
+    pub process_creation_audit_success_enabled: bool,
+}
+
 /// Compliance report & drift plan produced by [`OsLoggingPlanner`] (#97, ISM-1623, ISM-1889).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OsLoggingComplianceReport {
@@ -226,9 +303,15 @@ pub struct OsLoggingComplianceReport {
     pub ps_transcription: OsLoggingOwnership,
     /// Process Creation Command-Line auditing (`ProcessCreationIncludeCmdLine_Enabled`) state.
     pub process_creation_cmdline_audit: OsLoggingOwnership,
-    /// `true` when ISM-1623 PowerShell Script Block Logging requirement is met.
+    /// `true` when both Windows PowerShell 5.1 and PowerShell 7+ local SBL registry keys are enabled.
+    pub ps_script_block_logging_local_enabled: bool,
+    /// Whether central forwarding of PowerShell event logs was independently verified.
+    pub central_ps_log_forwarding_verified: bool,
+    /// Whether `Audit Process Creation` success auditing was independently verified.
+    pub process_creation_audit_success_enabled: bool,
+    /// `true` when ISM-1623 PowerShell Script Block Logging + central collection requirement is met.
     pub ism_1623_compliant: bool,
-    /// `true` when ISM-1889 Command-Line Process Creation logging requirement is met.
+    /// `true` when ISM-1889 Command-Line Process Creation + Audit Process Creation requirement is met.
     pub ism_1889_compliant: bool,
     /// Planned registry writes needed to reach desired state.
     pub pending_changes: Vec<RegistryChange>,
@@ -241,8 +324,8 @@ pub struct OsLoggingComplianceReport {
 pub struct OsLoggingPlanner;
 
 impl OsLoggingPlanner {
-    /// Evaluates current registry state against `settings` and produces an
-    /// [`OsLoggingComplianceReport`] with any pending changes.
+    /// Evaluates current registry state against `settings` without external
+    /// forwarding or Advanced Audit Policy evidence (local configuration check only).
     ///
     /// # Errors
     /// Returns an I/O error if registry reads fail.
@@ -250,6 +333,26 @@ impl OsLoggingPlanner {
         backend: &dyn OsLoggingBackend,
         settings: &OsLoggingSettings,
         transcription: &TranscriptionOptions,
+    ) -> io::Result<OsLoggingComplianceReport> {
+        Self::plan_with_evidence(
+            backend,
+            settings,
+            transcription,
+            &OsLoggingEvidenceContext::default(),
+        )
+    }
+
+    /// Evaluates current registry state against `settings` together with
+    /// external `evidence` (central log forwarding and `Audit Process Creation`
+    /// subcategory state) to produce an [`OsLoggingComplianceReport`].
+    ///
+    /// # Errors
+    /// Returns an I/O error if registry reads fail.
+    pub fn plan_with_evidence(
+        backend: &dyn OsLoggingBackend,
+        settings: &OsLoggingSettings,
+        transcription: &TranscriptionOptions,
+        evidence: &OsLoggingEvidenceContext,
     ) -> io::Result<OsLoggingComplianceReport> {
         let mut pending = Vec::new();
         let mut warnings = Vec::new();
@@ -262,6 +365,10 @@ impl OsLoggingPlanner {
                 ps_module_logging: OsLoggingOwnership::Unmanaged,
                 ps_transcription: OsLoggingOwnership::Unmanaged,
                 process_creation_cmdline_audit: OsLoggingOwnership::Unmanaged,
+                ps_script_block_logging_local_enabled: false,
+                central_ps_log_forwarding_verified: evidence.central_ps_log_forwarding_verified,
+                process_creation_audit_success_enabled: evidence
+                    .process_creation_audit_success_enabled,
                 ism_1623_compliant: false,
                 ism_1889_compliant: false,
                 pending_changes: Vec::new(),
@@ -381,8 +488,26 @@ impl OsLoggingPlanner {
             OsLoggingOwnership::Unmanaged
         };
 
-        let ism_1623_compliant = is_enabled_ownership(ps5_sbl) && is_enabled_ownership(ps7_sbl);
-        let ism_1889_compliant = is_enabled_ownership(cmdline_audit);
+        let ps_script_block_logging_local_enabled =
+            is_enabled_ownership(ps5_sbl) && is_enabled_ownership(ps7_sbl);
+        if ps_script_block_logging_local_enabled && !evidence.central_ps_log_forwarding_verified {
+            warnings.push(
+                "Local PowerShell Script Block Logging is enabled, but central log collection/forwarding is unverified (ISM-1623 requires central logging)."
+                    .to_owned(),
+            );
+        }
+        let cmdline_local_enabled = is_enabled_ownership(cmdline_audit);
+        if cmdline_local_enabled && !evidence.process_creation_audit_success_enabled {
+            warnings.push(
+                "ProcessCreationIncludeCmdLine_Enabled is set, but Audit Process Creation success auditing is not verified enabled (ISM-1889 requires both)."
+                    .to_owned(),
+            );
+        }
+
+        let ism_1623_compliant =
+            ps_script_block_logging_local_enabled && evidence.central_ps_log_forwarding_verified;
+        let ism_1889_compliant =
+            cmdline_local_enabled && evidence.process_creation_audit_success_enabled;
 
         Ok(OsLoggingComplianceReport {
             mode: settings.mode,
@@ -391,6 +516,9 @@ impl OsLoggingPlanner {
             ps_module_logging: ps_mod,
             ps_transcription: ps_trans,
             process_creation_cmdline_audit: cmdline_audit,
+            ps_script_block_logging_local_enabled,
+            central_ps_log_forwarding_verified: evidence.central_ps_log_forwarding_verified,
+            process_creation_audit_success_enabled: evidence.process_creation_audit_success_enabled,
             ism_1623_compliant,
             ism_1889_compliant,
             pending_changes: pending,
@@ -400,7 +528,7 @@ impl OsLoggingPlanner {
 
     /// Applies pending registry changes when `settings.mode == OsLoggingMode::Enforce`,
     /// skipping any GPO-managed keys (`managed_elsewhere`), then returns the refreshed
-    /// compliance report.
+    /// compliance report (without external forwarding / audit policy evidence).
     ///
     /// # Errors
     /// Returns an I/O error if registry reads or writes fail.
@@ -409,7 +537,27 @@ impl OsLoggingPlanner {
         settings: &OsLoggingSettings,
         transcription: &TranscriptionOptions,
     ) -> io::Result<OsLoggingComplianceReport> {
-        let initial = Self::plan(backend, settings, transcription)?;
+        Self::apply_with_evidence(
+            backend,
+            settings,
+            transcription,
+            &OsLoggingEvidenceContext::default(),
+        )
+    }
+
+    /// Applies pending registry changes when `settings.mode == OsLoggingMode::Enforce`,
+    /// skipping any GPO-managed keys (`managed_elsewhere`), then returns the refreshed
+    /// compliance report evaluated against `evidence`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if registry reads or writes fail.
+    pub fn apply_with_evidence(
+        backend: &mut dyn OsLoggingBackend,
+        settings: &OsLoggingSettings,
+        transcription: &TranscriptionOptions,
+        evidence: &OsLoggingEvidenceContext,
+    ) -> io::Result<OsLoggingComplianceReport> {
+        let initial = Self::plan_with_evidence(backend, settings, transcription, evidence)?;
         if settings.mode != OsLoggingMode::Enforce {
             return Ok(initial);
         }
@@ -419,7 +567,7 @@ impl OsLoggingPlanner {
             }
             backend.write_value(&change.subkey, &change.name, &change.desired)?;
         }
-        Self::plan(backend, settings, transcription)
+        Self::plan_with_evidence(backend, settings, transcription, evidence)
     }
 }
 
@@ -725,15 +873,50 @@ fn collect_pem_private_key_spans(input: &str, spans: &mut Vec<(usize, usize, &'s
     }
 }
 
+fn find_ps_command_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                // PowerShell escapes a single quote inside single quotes as `''`.
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'`' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'\n' | b'\r' | b';' | b'|' => return i,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
 fn collect_ps_secure_string_spans(input: &str, spans: &mut Vec<(usize, usize, &'static str)>) {
     let lower = input.to_ascii_lowercase();
     let needle = "convertto-securestring";
     let mut pos = 0usize;
     while let Some(rel) = lower[pos..].find(needle) {
         let after_cmd = pos + rel + needle.len();
-        let line_end = input[after_cmd..]
-            .find(['\n', '\r', ';', '|'])
-            .map_or(input.len(), |x| after_cmd + x);
+        let line_end = after_cmd + find_ps_command_end(&input[after_cmd..]);
         let segment = &input[after_cmd..line_end];
         let seg_lower = &lower[after_cmd..line_end];
         if seg_lower.contains("-asplaintext") {
@@ -750,7 +933,10 @@ fn collect_ps_secure_string_spans(input: &str, spans: &mut Vec<(usize, usize, &'
 fn collect_bearer_and_jwt_spans(input: &str, spans: &mut Vec<(usize, usize, &'static str)>) {
     let lower = input.to_ascii_lowercase();
     let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find("bearer ") {
+    while pos < lower.len() {
+        let Some(rel) = lower[pos..].find("bearer ") else {
+            break;
+        };
         let tok_start = pos + rel + "bearer ".len();
         let trimmed_skip = input[tok_start..]
             .bytes()
@@ -766,12 +952,16 @@ fn collect_bearer_and_jwt_spans(input: &str, spans: &mut Vec<(usize, usize, &'st
         if e.saturating_sub(s) >= 8 {
             spans.push((s, e, "bearer_token"));
         }
-        pos = e.max(tok_start + 1);
+        // `e >= tok_start > pos` and `e <= input.len()`, so this strictly advances without OOB.
+        pos = e;
     }
 
     // Standalone JWT (`eyJ<header>.eyJ<payload>.<sig>`)
     let mut jpos = 0usize;
-    while let Some(rel) = input[jpos..].find("eyJ") {
+    while jpos < input.len() {
+        let Some(rel) = input[jpos..].find("eyJ") else {
+            break;
+        };
         let s = jpos + rel;
         let e = s + input[s..]
             .bytes()
@@ -823,7 +1013,10 @@ fn collect_cloud_key_spans(input: &str, spans: &mut Vec<(usize, usize, &'static 
         ("?sig=", "storage_sas_sig"),
     ] {
         let mut p = 0usize;
-        while let Some(rel) = lower[p..].find(marker) {
+        while p < lower.len() {
+            let Some(rel) = lower[p..].find(marker) else {
+                break;
+            };
             let vs = p + rel + marker.len();
             let ve = vs
                 + input[vs..]
@@ -836,7 +1029,8 @@ fn collect_cloud_key_spans(input: &str, spans: &mut Vec<(usize, usize, &'static 
             if ve.saturating_sub(vs) >= 8 {
                 spans.push((vs, ve, rule));
             }
-            p = ve.max(vs + 1);
+            // `ve >= vs > p` and `ve <= input.len()`, so resuming at `ve` never advances past EOF.
+            p = ve;
         }
     }
 }
@@ -1010,6 +1204,10 @@ fn collect_high_entropy_assignment_spans(
                 {
                     spans.push((s, e, "high_entropy_secret"));
                 }
+                // Advance past the entire scanned value token so each value is
+                // evaluated once in linear time even if it contains `=` or `:`.
+                i = e.max(vs);
+                continue;
             }
         }
         i += 1;
@@ -1029,7 +1227,21 @@ fn next_value_span(s: &str, offset: usize) -> Option<(usize, usize)> {
     if bytes[i] == b'"' || bytes[i] == b'\'' {
         let q = bytes[i];
         i += 1;
-        while i < bytes.len() && bytes[i] != q {
+        while i < bytes.len() {
+            if q == b'\'' && bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if q == b'"' && bytes[i] == b'`' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                break;
+            }
             i += 1;
         }
         if i < bytes.len() {
@@ -1231,15 +1443,17 @@ pub struct ReassembledScriptBlock {
     pub path: Option<String>,
     /// User SID or account name.
     pub user: Option<String>,
-    /// SHA-256 hex digest of the full unredacted reassembled script block.
-    pub sha256: String,
+    /// SHA-256 hex digest of the full unredacted reassembled script block,
+    /// omitted (`None`) when [`ScriptBlockCaptureMode::Off`] is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     /// Total unredacted length in bytes.
     pub length_bytes: usize,
     /// Redacted text (according to [`ScriptBlockCaptureMode`]).
     pub text: Option<String>,
     /// `true` if `text` was cut at the capture size cap.
     pub truncated: bool,
-    /// `true` if reassembly timed out before all parts arrived.
+    /// `true` if reassembly timed out or was evicted before all parts arrived.
     pub incomplete: bool,
     /// Number of parts reassembled.
     pub parts_received: u32,
@@ -1249,6 +1463,30 @@ pub struct ReassembledScriptBlock {
     pub redacted_spans: usize,
     /// Whether this event was suppressed as a duplicate allowed block (`false` for blocked events).
     pub deduplicated: bool,
+}
+
+/// Output produced by [`ScriptBlockReassembler::ingest`] (#97).
+///
+/// Carries both any blocked in-flight blocks forcibly emitted as `incomplete`
+/// during capacity eviction and the completed block produced by the incoming
+/// fragment (if all parts arrived).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptBlockIngestOutput {
+    /// Completed block produced by the incoming fragment, if any.
+    pub completed: Option<ReassembledScriptBlock>,
+    /// Blocked in-flight blocks forcibly flushed as `incomplete: true` due to LRU capacity eviction.
+    pub evicted_blocked: Vec<ReassembledScriptBlock>,
+}
+
+impl ScriptBlockIngestOutput {
+    /// Collects all emitted blocks (evicted blocked records first, then any completed block).
+    #[must_use]
+    pub fn into_blocks(mut self) -> Vec<ReassembledScriptBlock> {
+        if let Some(done) = self.completed {
+            self.evicted_blocked.push(done);
+        }
+        self.evicted_blocked
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1265,13 +1503,14 @@ struct InFlightBlock {
 #[derive(Clone, Debug)]
 pub struct ScriptBlockReassembler {
     max_inflight: usize,
+    max_recent_allowed: usize,
     timeout_ms: i64,
     dedup_window_ms: i64,
     capture_mode: ScriptBlockCaptureMode,
     redactor: EnhancedScriptRedactor,
     lru_order: VecDeque<(u32, String)>,
     inflight: HashMap<(u32, String), InFlightBlock>,
-    /// Deduplication map `(user, sha256) -> last_seen_ms`.
+    /// Bounded deduplication map `(user, sha256) -> last_seen_ms`.
     recent_allowed: HashMap<(String, String), i64>,
 }
 
@@ -1299,6 +1538,7 @@ impl ScriptBlockReassembler {
     ) -> Self {
         Self {
             max_inflight: max_inflight.max(1),
+            max_recent_allowed: MAX_RECENT_ALLOWED_DEDUP,
             timeout_ms: timeout_ms.max(1_000),
             dedup_window_ms: dedup_window_ms.max(0),
             capture_mode,
@@ -1309,15 +1549,29 @@ impl ScriptBlockReassembler {
         }
     }
 
-    /// Ingests one `4104` fragment; returns `Some(ReassembledScriptBlock)` as soon as all
-    /// parts `1..=message_total` have arrived.
-    pub fn ingest(&mut self, frag: ScriptBlockFragment) -> Option<ReassembledScriptBlock> {
+    /// Overrides the maximum deduplication cache capacity for allowed blocks (at least 1).
+    #[must_use]
+    pub fn with_max_recent_allowed(mut self, cap: usize) -> Self {
+        self.max_recent_allowed = cap.max(1);
+        self
+    }
+
+    /// Current number of cached allowed-block deduplication entries.
+    #[must_use]
+    pub fn recent_allowed_len(&self) -> usize {
+        self.recent_allowed.len()
+    }
+
+    /// Ingests one `4104` fragment, returning a [`ScriptBlockIngestOutput`] that
+    /// carries both any evicted blocked partial blocks and the completed block
+    /// produced by the incoming fragment once all parts `1..=message_total` arrive.
+    pub fn ingest(&mut self, frag: ScriptBlockFragment) -> ScriptBlockIngestOutput {
         let total = frag.message_total.max(1);
         let num = frag.message_number.clamp(1, total);
 
         // Fast path for single-part script blocks.
         if total == 1 {
-            return Some(self.finalize(
+            let done = self.finalize(
                 frag.pid,
                 frag.script_block_id,
                 frag.path,
@@ -1328,14 +1582,36 @@ impl ScriptBlockReassembler {
                 false,
                 frag.is_blocked,
                 frag.timestamp_ms,
-            ));
+            );
+            return ScriptBlockIngestOutput {
+                completed: Some(done),
+                evicted_blocked: Vec::new(),
+            };
         }
 
+        let mut evicted_blocked = Vec::new();
         let key = (frag.pid, frag.script_block_id.clone());
         if !self.inflight.contains_key(&key) {
             while self.inflight.len() >= self.max_inflight {
                 if let Some(oldest) = self.lru_order.pop_front() {
-                    self.inflight.remove(&oldest);
+                    if let Some(entry) = self.inflight.remove(&oldest)
+                        && entry.is_blocked
+                    {
+                        let combined: String = entry.parts.values().map(String::as_str).collect();
+                        let parts_received = u32::try_from(entry.parts.len()).unwrap_or(u32::MAX);
+                        evicted_blocked.push(self.finalize(
+                            oldest.0,
+                            oldest.1,
+                            entry.path,
+                            entry.user,
+                            combined,
+                            parts_received,
+                            entry.expected_total,
+                            true,
+                            true,
+                            frag.timestamp_ms,
+                        ));
+                    }
                 } else {
                     break;
                 }
@@ -1362,28 +1638,34 @@ impl ScriptBlockReassembler {
             false
         };
 
-        if complete {
-            let entry = self.inflight.remove(&key)?;
-            if let Some(pos) = self.lru_order.iter().position(|k| k == &key) {
-                self.lru_order.remove(pos);
-            }
-            let combined: String = entry.parts.values().map(String::as_str).collect();
-            let parts_received = u32::try_from(entry.parts.len()).unwrap_or(u32::MAX);
-            return Some(self.finalize(
-                key.0,
-                key.1,
-                entry.path,
-                entry.user,
-                combined,
-                parts_received,
-                entry.expected_total,
-                false,
-                entry.is_blocked,
-                frag.timestamp_ms,
-            ));
-        }
+        let completed = if complete {
+            self.inflight.remove(&key).map(|entry| {
+                if let Some(pos) = self.lru_order.iter().position(|k| k == &key) {
+                    self.lru_order.remove(pos);
+                }
+                let combined: String = entry.parts.values().map(String::as_str).collect();
+                let parts_received = u32::try_from(entry.parts.len()).unwrap_or(u32::MAX);
+                self.finalize(
+                    key.0,
+                    key.1,
+                    entry.path,
+                    entry.user,
+                    combined,
+                    parts_received,
+                    entry.expected_total,
+                    false,
+                    entry.is_blocked,
+                    frag.timestamp_ms,
+                )
+            })
+        } else {
+            None
+        };
 
-        None
+        ScriptBlockIngestOutput {
+            completed,
+            evicted_blocked,
+        }
     }
 
     /// Flushes any incomplete in-flight script blocks whose age exceeds `timeout_ms` at `now_ms`.
@@ -1440,19 +1722,26 @@ impl ScriptBlockReassembler {
         now_ms: i64,
     ) -> ReassembledScriptBlock {
         let length_bytes = raw_text.len();
-        let sha256 = sha256_hex(raw_text.as_bytes());
+        let computed_digest = sha256_hex(raw_text.as_bytes());
 
         // Deduplicate identical allowed script blocks within window; NEVER suppress blocked events!
         let mut deduplicated = false;
         if !is_blocked && self.dedup_window_ms > 0 {
-            let dkey = (user.clone().unwrap_or_default(), sha256.clone());
+            let dkey = (user.clone().unwrap_or_default(), computed_digest.clone());
             if let Some(&prev_ms) = self.recent_allowed.get(&dkey)
                 && now_ms.saturating_sub(prev_ms) < self.dedup_window_ms
             {
                 deduplicated = true;
             }
+            self.prune_recent_allowed(now_ms, &dkey);
             self.recent_allowed.insert(dkey, now_ms);
         }
+
+        let sha256 = if self.capture_mode == ScriptBlockCaptureMode::Off {
+            None
+        } else {
+            Some(computed_digest)
+        };
 
         let (text, truncated, redacted_spans) = match self.capture_mode {
             ScriptBlockCaptureMode::Off | ScriptBlockCaptureMode::HashOnly => (None, false, 0),
@@ -1482,6 +1771,30 @@ impl ScriptBlockReassembler {
             parts_expected,
             redacted_spans,
             deduplicated,
+        }
+    }
+
+    fn prune_recent_allowed(&mut self, now_ms: i64, incoming_key: &(String, String)) {
+        if self.recent_allowed.contains_key(incoming_key)
+            || self.recent_allowed.len() < self.max_recent_allowed
+        {
+            return;
+        }
+        // First drop entries older than the deduplication window.
+        let window = self.dedup_window_ms;
+        self.recent_allowed
+            .retain(|_, &mut ts| now_ms.saturating_sub(ts) < window);
+        // If still at or above capacity, evict the oldest timestamped entry.
+        while self.recent_allowed.len() >= self.max_recent_allowed {
+            let Some(oldest_key) = self
+                .recent_allowed
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.recent_allowed.remove(&oldest_key);
         }
     }
 }
@@ -1528,52 +1841,101 @@ mod tests {
             include_invocation_headers: true,
         };
 
-        let report = OsLoggingPlanner::apply(&mut backend, &settings, &trans).unwrap();
+        // Without external central-forwarding / Audit Process Creation evidence,
+        // local settings are enabled but ISM-1623 / ISM-1889 are not yet attested.
+        let local_report = OsLoggingPlanner::apply(&mut backend, &settings, &trans).unwrap();
         assert_eq!(
-            report.ps5_script_block_logging,
+            local_report.ps5_script_block_logging,
             OsLoggingOwnership::EnabledByGpo
         );
         assert_eq!(
-            report.ps7_script_block_logging,
+            local_report.ps7_script_block_logging,
             OsLoggingOwnership::EnabledByPalisade
         );
         assert_eq!(
-            report.process_creation_cmdline_audit,
+            local_report.process_creation_cmdline_audit,
             OsLoggingOwnership::EnabledByPalisade
         );
-        assert!(report.ism_1623_compliant);
-        assert!(report.ism_1889_compliant);
-        assert!(report.pending_changes.is_empty());
-        assert!(report.warnings.iter().any(|w| w.contains("user-writable")));
+        assert!(local_report.ps_script_block_logging_local_enabled);
+        assert!(!local_report.ism_1623_compliant);
+        assert!(!local_report.ism_1889_compliant);
+        assert!(local_report.pending_changes.is_empty());
+        assert!(
+            local_report
+                .warnings
+                .iter()
+                .any(|w| w.contains("user-writable"))
+        );
+
+        // With both external prerequisites verified, ISM-1623 and ISM-1889 pass.
+        let evidence = OsLoggingEvidenceContext {
+            central_ps_log_forwarding_verified: true,
+            process_creation_audit_success_enabled: true,
+        };
+        let full_report =
+            OsLoggingPlanner::plan_with_evidence(&backend, &settings, &trans, &evidence).unwrap();
+        assert!(full_report.ism_1623_compliant);
+        assert!(full_report.ism_1889_compliant);
     }
 
     #[test]
     fn enhanced_redactor_scrubs_all_secret_classes() {
         let redactor = EnhancedScriptRedactor::default();
 
-        let sample = concat!(
-            "ConvertTo-SecureString 'SuperS3cret!' -AsPlainText -Force; ",
-            "curl -H \"Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0In0.sig123456\" https://api.example; ",
-            "key=AKIAIOSFODNN7EXAMPLE ",
-            "api=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3xamBGewQe ",
-            "Server=db;User Id=sa;Password=DbPass!99;AccountKey=dGVzdGFjY291bnRrZXk=; ",
-            "net user alice MyNewPass123 ",
-            "postgres://admin:PgS3cret@db.internal/app ",
-            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+        // Build synthetic secret fixtures dynamically at runtime so no static
+        // secret literals exist in source files.
+        let jwt = [
+            "eyJhbG",
+            "ciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+            "eyJzdWIiOiIxMjM0In0.",
+            "sig123456",
+        ]
+        .concat();
+        let access_key = ["AK", "IA", "IOSFODNN7EXAMPLE"].concat();
+        let cloud_api_key = ["AI", "za", "SyDaGmWKa4JsXZ-HjGw7ISLn_3xamBGewQe"].concat();
+        let storage_key = ["dGVzdGFj", "Y291bnRrZXk="].concat();
+        let pem_begin = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
+        let pem_body = ["MIIEowIB", "AAKCAQEA"].concat();
+        let pem_end = ["-----END ", "RSA PRIVATE KEY-----"].concat();
+
+        let sample = format!(
+            "ConvertTo-SecureString 'SuperS3cret!' -AsPlainText -Force; \
+             curl -H \"Authorization: Bearer {jwt}\" https://api.example; \
+             key={access_key} \
+             api={cloud_api_key} \
+             Server=db;User Id=sa;Password=DbPass!99;AccountKey={storage_key}; \
+             net user alice MyNewPass123 \
+             postgres://admin:PgS3cret@db.internal/app \
+             {pem_begin}\n{pem_body}\n{pem_end}"
         );
-        let res = redactor.redact(sample);
+        let res = redactor.redact(&sample);
         assert!(!res.text.contains("SuperS3cret!"));
-        assert!(!res.text.contains("eyJhbGciOi"));
-        assert!(!res.text.contains("AKIAIOSFODNN7EXAMPLE"));
-        assert!(!res.text.contains("AIzaSyDaGmWKa4JsXZ"));
+        assert!(!res.text.contains(&jwt));
+        assert!(!res.text.contains(&access_key));
+        assert!(!res.text.contains(&cloud_api_key));
         assert!(!res.text.contains("DbPass!99"));
-        assert!(!res.text.contains("dGVzdGFjY291bnRrZXk="));
+        assert!(!res.text.contains(&storage_key));
         assert!(!res.text.contains("MyNewPass123"));
         assert!(!res.text.contains("PgS3cret"));
-        assert!(!res.text.contains("MIIEowIBAAKCAQEA"));
+        assert!(!res.text.contains(&pem_body));
         assert!(res.redacted_count >= 8);
         assert!(res.text.contains("[REDACTED:ps_secure_string:"));
         assert!(res.text.contains("[REDACTED:private_key_pem:"));
+    }
+
+    #[test]
+    fn redactor_handles_quoted_separators_and_eof_markers_safely() {
+        let redactor = EnhancedScriptRedactor::default();
+        let quoted_sep = "ConvertTo-SecureString 'Pa;ss|word!' -AsPlainText -Force; Write-Host ok";
+        let res = redactor.redact(quoted_sep);
+        assert!(!res.text.contains("Pa;ss|word!"));
+        assert!(res.text.contains("[REDACTED:ps_secure_string:"));
+        assert!(res.text.contains("Write-Host ok"));
+
+        // Trailing empty markers at EOF must never panic.
+        let _ = redactor.redact("Authorization: Bearer ");
+        let _ = redactor.redact("AccountKey=");
+        let _ = redactor.redact("val=a=b:c=d:e=f");
     }
 
     #[test]
@@ -1618,7 +1980,7 @@ PreviousEngineState=None";
             timestamp_ms: 10_000,
             is_blocked: false,
         };
-        assert!(reassembler.ingest(part2).is_none());
+        assert!(reassembler.ingest(part2).completed.is_none());
         assert_eq!(reassembler.inflight_count(), 1);
 
         let part1 = ScriptBlockFragment {
@@ -1632,9 +1994,10 @@ PreviousEngineState=None";
             timestamp_ms: 10_100,
             is_blocked: false,
         };
-        let done = reassembler.ingest(part1).expect("reassembled");
+        let done = reassembler.ingest(part1).completed.expect("reassembled");
         assert!(!done.incomplete);
         assert!(!done.deduplicated);
+        assert!(done.sha256.is_some());
         assert_eq!(done.parts_received, 2);
         assert!(!done.text.as_deref().unwrap().contains("TopSecret"));
 
@@ -1651,7 +2014,13 @@ PreviousEngineState=None";
             timestamp_ms: 20_000,
             is_blocked: false,
         };
-        assert!(reassembler.ingest(dup_allowed).unwrap().deduplicated);
+        assert!(
+            reassembler
+                .ingest(dup_allowed)
+                .completed
+                .unwrap()
+                .deduplicated
+        );
 
         // Identical BLOCKED block is NEVER deduplicated!
         let dup_blocked = ScriptBlockFragment {
@@ -1666,20 +2035,109 @@ PreviousEngineState=None";
             timestamp_ms: 21_000,
             is_blocked: true,
         };
-        assert!(!reassembler.ingest(dup_blocked).unwrap().deduplicated);
+        assert!(
+            !reassembler
+                .ingest(dup_blocked)
+                .completed
+                .unwrap()
+                .deduplicated
+        );
+    }
+
+    #[test]
+    fn reassembler_emits_evicted_blocked_block_omits_sha_when_off_and_bounds_dedup() {
+        // 1. Capacity eviction of a blocked in-flight block emits it as incomplete.
+        let mut cap1 = ScriptBlockReassembler::new(
+            1,
+            30_000,
+            60_000,
+            ScriptBlockCaptureMode::HashOnly,
+            EnhancedScriptRedactor::default(),
+        )
+        .with_max_recent_allowed(2);
+
+        let out1 = cap1.ingest(ScriptBlockFragment {
+            pid: 1,
+            script_block_id: "blocked-evict".to_owned(),
+            message_number: 1,
+            message_total: 2,
+            text: "Invoke-Expression $bad".to_owned(),
+            path: None,
+            user: Some("u1".to_owned()),
+            timestamp_ms: 1_000,
+            is_blocked: true,
+        });
+        assert!(out1.completed.is_none());
+        assert!(out1.evicted_blocked.is_empty());
+
+        let out2 = cap1.ingest(ScriptBlockFragment {
+            pid: 2,
+            script_block_id: "new-block".to_owned(),
+            message_number: 1,
+            message_total: 2,
+            text: "Write-Host 'hi'".to_owned(),
+            path: None,
+            user: Some("u2".to_owned()),
+            timestamp_ms: 2_000,
+            is_blocked: false,
+        });
+        assert_eq!(out2.evicted_blocked.len(), 1);
+        assert_eq!(out2.evicted_blocked[0].script_block_id, "blocked-evict");
+        assert!(out2.evicted_blocked[0].incomplete);
+        assert!(out2.evicted_blocked[0].sha256.is_some());
+
+        // 2. Bounded recent_allowed cache never exceeds configured capacity.
+        for idx in 0..5 {
+            let _ = cap1.ingest(ScriptBlockFragment {
+                pid: 10 + idx,
+                script_block_id: format!("single-{idx}"),
+                message_number: 1,
+                message_total: 1,
+                text: format!("Write-Output {idx}"),
+                path: None,
+                user: Some("u1".to_owned()),
+                timestamp_ms: 3_000 + i64::from(idx),
+                is_blocked: false,
+            });
+        }
+        assert!(cap1.recent_allowed_len() <= 2);
+
+        // 3. ScriptBlockCaptureMode::Off omits sha256 and text.
+        let mut off_mode = ScriptBlockReassembler::new(
+            4,
+            30_000,
+            0,
+            ScriptBlockCaptureMode::Off,
+            EnhancedScriptRedactor::default(),
+        );
+        let blk = off_mode
+            .ingest(ScriptBlockFragment {
+                pid: 99,
+                script_block_id: "off-1".to_owned(),
+                message_number: 1,
+                message_total: 1,
+                text: "Get-Date".to_owned(),
+                path: None,
+                user: None,
+                timestamp_ms: 1_000,
+                is_blocked: false,
+            })
+            .completed
+            .unwrap();
+        assert!(blk.sha256.is_none());
+        assert!(blk.text.is_none());
     }
 
     #[test]
     fn redacts_large_base64_high_entropy_and_custom_patterns_and_flushes_expired_4104() {
         let redactor = EnhancedScriptRedactor::new(128, &["CORP-SECRET-[0-9]{6}"]).unwrap();
         let big_b64 = "A".repeat(200);
-        let input = format!(
-            "blob={big_b64} custom=CORP-SECRET-987654 token=xK9mP2vQ7nR4wL8zB3cF6jH1tY5dG0sA"
-        );
+        let high_ent = ["xK9mP2vQ", "7nR4wL8z", "B3cF6jH1", "tY5dG0sA"].concat();
+        let input = format!("blob={big_b64} custom=CORP-SECRET-987654 token={high_ent}");
         let res = redactor.redact(&input);
         assert!(!res.text.contains(&big_b64));
         assert!(!res.text.contains("CORP-SECRET-987654"));
-        assert!(!res.text.contains("xK9mP2vQ7nR4wL8zB3cF6jH1tY5dG0sA"));
+        assert!(!res.text.contains(&high_ent));
         assert!(res.text.contains("[REDACTED:large_base64:"));
 
         // Incomplete 4104 flushes after timeout_ms

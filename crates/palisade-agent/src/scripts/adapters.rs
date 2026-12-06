@@ -30,7 +30,7 @@ use palisade_fileid::script::jar::{JarOptions, JarSignatureReport, JarSigningSta
 use palisade_fileid::script::python_stub::{PythonStubReport, inspect_python_stub};
 use palisade_policy::context::ProcessAncestor;
 use palisade_policy::context::cmdline::{
-    NormalizedCommandLine, normalize_cmdline, normalize_dashes, strip_cmd_obfuscation,
+    NormalizedCommandLine, normalize_cmdline, normalize_dashes, split_args, strip_cmd_obfuscation,
 };
 use palisade_policy::model::ControlLevel;
 use palisade_policy::scripts::{
@@ -508,32 +508,44 @@ impl ScriptAdapter for WshAdapter {
                     .is_some_and(|p| p.to_ascii_lowercase().ends_with(".wsf"));
             if is_wsf
                 && let Some(ref resolved) = target.resolved_path
-                && let Some(bytes) = invocation.lookup_target_bytes(resolved)
+                && let Some(bytes) = invocation
+                    .lookup_target_bytes(resolved)
+                    .or_else(|| {
+                        target
+                            .path
+                            .as_deref()
+                            .and_then(|p| invocation.lookup_target_bytes(p))
+                    })
+                    .or_else(|| invocation.lookup_target_bytes(&target.raw))
             {
                 let mut visited = BTreeSet::new();
                 visited.insert(resolved.to_ascii_lowercase());
-                let refs = collect_wsf_script_refs(bytes, invocation, &mut visited, 0);
-                for src in &refs {
-                    let is_remote = is_remote_url(src) || is_unc_path(src);
+                let refs = collect_wsf_script_refs(
+                    bytes,
+                    parent_dir(resolved),
+                    invocation,
+                    &mut visited,
+                    0,
+                );
+                let mut raw_refs = Vec::with_capacity(refs.len());
+                for (src, child_resolved) in refs {
+                    raw_refs.push(src.clone());
+                    let is_remote = is_remote_url(&src) || is_unc_path(&src);
                     if is_remote {
                         extraction
                             .obfuscation_flags
                             .insert(ObfuscationFlag::RemoteUrlTarget);
                     }
-                    let kind = if is_remote_url(src) {
+                    let kind = if is_remote_url(&src) {
                         TargetKind::Url
                     } else {
                         TargetKind::File
                     };
-                    let script_type = infer_wsh_type(src).to_owned();
-                    let child_resolved = if kind == TargetKind::File {
-                        Some(resolve_relative_path(src, parent_dir(resolved)))
-                    } else {
-                        None
-                    };
+                    let script_type = infer_wsh_type(&src).to_owned();
                     let (content_hash, normalised_hash) = child_resolved
                         .as_deref()
                         .and_then(|p| invocation.lookup_target_bytes(p))
+                        .or_else(|| invocation.lookup_target_bytes(&src))
                         .map_or((None, None), hash_script_bytes);
                     extra_targets.push(ScriptTarget {
                         raw: src.clone(),
@@ -542,7 +554,7 @@ impl ScriptAdapter for WshAdapter {
                         kind,
                         script_type,
                         is_remote,
-                        is_ads: has_ads_stream(src),
+                        is_ads: has_ads_stream(&src),
                         engine_override: target.engine_override.clone(),
                         action_hint: Some("wsf_external_script".to_owned()),
                         content_hash,
@@ -552,7 +564,7 @@ impl ScriptAdapter for WshAdapter {
                         python_stub_report: None,
                     });
                 }
-                target.wsf_external_refs = refs;
+                target.wsf_external_refs = raw_refs;
             }
         }
         extraction.targets.extend(extra_targets);
@@ -646,8 +658,7 @@ impl ScriptAdapter for MshtaAdapter {
             return true;
         }
         if matches_any_name(invocation, &["rundll32.exe"]) {
-            let lower = invocation.command_line.to_ascii_lowercase();
-            return lower.contains("mshtml") && lower.contains("runhtmlapplication");
+            return rundll32_invokes_html_application(&invocation.command_line);
         }
         false
     }
@@ -755,7 +766,9 @@ impl ScriptAdapter for CmdAdapter {
                 .obfuscation_flags
                 .insert(ObfuscationFlag::CmdCommandChaining);
         }
-        extraction.is_interactive = !has_cmd_exec_flag(&extraction.normalized_cmdline.args);
+        // `/c` runs a command and exits; `/k` and bare `cmd.exe` leave an interactive shell open.
+        extraction.is_interactive =
+            !has_cmd_non_interactive_exec_flag(&extraction.normalized_cmdline.args);
         extraction
     }
 
@@ -1136,20 +1149,35 @@ impl ScriptAdapter for JavaAdapter {
                     severity: GuardSeverity::Medium,
                 });
             }
-            if settings.java.mode == JavaMode::SignedOnly
-                && let Some(ref jar) = target.jar_report
-                && jar.signing_state != JarSigningState::Valid
-            {
-                findings.push(AdapterGuardFinding {
-                    guard_id: "java.unsigned_or_invalid_jar".to_owned(),
-                    reason: format!(
-                        "Java archive `{}` failed signed_only verification ({:?}).",
-                        target.raw, jar.signing_state
-                    ),
-                    script_type: ScriptTypeId::JAVA_ARCHIVE.to_owned(),
-                    mandatory_block: false,
-                    severity: GuardSeverity::Medium,
-                });
+            let is_jar = is_jar_target(target);
+            if settings.java.mode == JavaMode::SignedOnly && is_jar {
+                match target.jar_report.as_ref() {
+                    Some(jar) if jar.signing_state == JarSigningState::Valid => {}
+                    Some(jar) => {
+                        findings.push(AdapterGuardFinding {
+                            guard_id: "java.unsigned_or_invalid_jar".to_owned(),
+                            reason: format!(
+                                "Java archive `{}` failed signed_only verification ({:?}).",
+                                target.raw, jar.signing_state
+                            ),
+                            script_type: ScriptTypeId::JAVA_ARCHIVE.to_owned(),
+                            mandatory_block: false,
+                            severity: GuardSeverity::Medium,
+                        });
+                    }
+                    None => {
+                        findings.push(AdapterGuardFinding {
+                            guard_id: "java.unsigned_or_invalid_jar".to_owned(),
+                            reason: format!(
+                                "Java archive `{}` could not be signature-verified in signed_only mode (missing JAR bytes).",
+                                target.raw
+                            ),
+                            script_type: ScriptTypeId::JAVA_ARCHIVE.to_owned(),
+                            mandatory_block: false,
+                            severity: GuardSeverity::Medium,
+                        });
+                    }
+                }
             }
         }
         findings
@@ -1814,10 +1842,48 @@ fn has_cmd_chaining(raw: &str) -> bool {
     false
 }
 
-fn has_cmd_exec_flag(args: &[String]) -> bool {
+fn is_jar_target(target: &ScriptTarget) -> bool {
+    target.kind == TargetKind::File
+        && (target
+            .resolved_path
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase().ends_with(".jar"))
+            || target.raw.to_ascii_lowercase().ends_with(".jar"))
+}
+
+fn rundll32_invokes_html_application(command_line: &str) -> bool {
+    let args = split_args(command_line);
+    // `rundll32.exe <dll>,<export>` (or `<dll> <export>`): inspect the DLL/export position only.
+    let Some(first) = args.get(1) else {
+        return false;
+    };
+    let lower_first = first.trim_matches('"').to_ascii_lowercase();
+    let check_dll = |dll: &str| {
+        let base = dll.rsplit(['\\', '/']).next().unwrap_or(dll);
+        base == "mshtml" || base == "mshtml.dll"
+    };
+    if let Some((dll, export)) = lower_first.split_once(',') {
+        let exp = export.trim().trim_start_matches('#');
+        return check_dll(dll.trim())
+            && (exp == "runhtmlapplication" || exp.starts_with("runhtmlapplication "));
+    }
+    if check_dll(&lower_first)
+        && let Some(second) = args.get(2)
+    {
+        let exp = second
+            .trim_matches('"')
+            .trim_start_matches(',')
+            .trim()
+            .to_ascii_lowercase();
+        return exp == "runhtmlapplication";
+    }
+    false
+}
+
+fn has_cmd_non_interactive_exec_flag(args: &[String]) -> bool {
     args.iter().skip(1).any(|a| {
         let lower = a.to_ascii_lowercase();
-        lower == "/c" || lower == "/k" || lower == "-c" || lower == "-k"
+        lower == "/c" || lower == "-c"
     })
 }
 
@@ -1855,13 +1921,15 @@ fn infer_wsh_type(path: &str) -> &'static str {
 }
 
 /// Extracts `<script ... src="...">` external references from WSF XML content,
+/// resolving each include relative to the declaring file's directory and
 /// recursively following local `.wsf` includes up to [`MAX_WSF_INCLUDE_DEPTH`].
 fn collect_wsf_script_refs(
     bytes: &[u8],
+    base_dir: Option<&str>,
     invocation: &ScriptInvocation,
     visited: &mut BTreeSet<String>,
     depth: usize,
-) -> Vec<String> {
+) -> Vec<(String, Option<String>)> {
     if depth >= MAX_WSF_INCLUDE_DEPTH {
         return Vec::new();
     }
@@ -1880,14 +1948,23 @@ fn collect_wsf_script_refs(
         if let Some(src) = extract_xml_attr(tag, "src")
             && !src.is_empty()
         {
-            out.push(src.clone());
+            let resolved = if is_remote_url(&src) {
+                None
+            } else {
+                Some(resolve_relative_path(strip_extended_prefix(&src), base_dir))
+            };
+            out.push((src.clone(), resolved.clone()));
             if src.to_ascii_lowercase().ends_with(".wsf") {
-                let key = src.to_ascii_lowercase();
-                if visited.insert(key)
-                    && let Some(nested) = invocation.lookup_target_bytes(&src)
+                let lookup_key = resolved.as_deref().unwrap_or(&src);
+                if visited.insert(lookup_key.to_ascii_lowercase())
+                    && let Some(nested) = invocation
+                        .lookup_target_bytes(lookup_key)
+                        .or_else(|| invocation.lookup_target_bytes(&src))
                 {
+                    let nested_dir = resolved.as_deref().and_then(parent_dir).or(base_dir);
                     out.extend(collect_wsf_script_refs(
                         nested,
+                        nested_dir,
                         invocation,
                         visited,
                         depth + 1,
@@ -1902,20 +1979,37 @@ fn collect_wsf_script_refs(
 
 fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
-    let needle = format!("{attr_name}=");
-    let pos = lower.find(&needle)?;
-    let rest = tag[pos + needle.len()..].trim_start();
-    let quote = rest.chars().next()?;
-    if quote == '"' || quote == '\'' {
-        let inner = &rest[1..];
-        let end = inner.find(quote)?;
-        Some(inner[..end].trim().to_owned())
-    } else {
-        let end = rest
-            .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
-            .unwrap_or(rest.len());
-        Some(rest[..end].trim().to_owned())
+    let bytes = lower.as_bytes();
+    let name_bytes = attr_name.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find(attr_name) {
+        let start = search + rel;
+        let boundary_ok = start == 0
+            || bytes[start - 1].is_ascii_whitespace()
+            || matches!(bytes[start - 1], b'<' | b'"' | b'\'');
+        let mut idx = start + name_bytes.len();
+        if boundary_ok {
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < bytes.len() && bytes[idx] == b'=' {
+                idx += 1;
+                let rest = tag[idx..].trim_start();
+                let quote = rest.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let inner = &rest[1..];
+                    let end = inner.find(quote)?;
+                    return Some(inner[..end].trim().to_owned());
+                }
+                let end = rest
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                    .unwrap_or(rest.len());
+                return Some(rest[..end].trim().to_owned());
+            }
+        }
+        search = start + name_bytes.len();
     }
+    None
 }
 
 fn truncate_bytes(s: &str, max_bytes: usize) -> String {
@@ -2253,5 +2347,60 @@ mod tests {
             r"rundll32.exe shell32.dll,Control_RunDLL C:\Temp\bad.cpl",
         );
         assert!(ControlAdapter.matches(&rundll_cpl));
+
+        // Unrelated rundll32 invocation carrying mshtml,RunHTMLApplication only in a trailing argument
+        // must NOT trigger MshtaAdapter.
+        let rundll_unrelated = inv(
+            r"C:\Windows\System32\rundll32.exe",
+            r"rundll32.exe user32.dll,LockWorkStation mshtml.dll,RunHTMLApplication",
+        );
+        assert!(!MshtaAdapter.matches(&rundll_unrelated));
+    }
+
+    #[test]
+    fn regression_wsf_nested_relative_cmd_k_interactive_and_java_signed_only_missing_bytes() {
+        // 1. Nested WSF include resolved relative to declaring file with whitespace around `=`
+        //    and relative key lookup with working directory.
+        let mut wsf_inv = inv(r"C:\Windows\System32\cscript.exe", r"cscript.exe job.wsf");
+        wsf_inv.cwd = Some(r"C:\Root".to_owned());
+        wsf_inv.target_bytes.insert(
+            "job.wsf".to_owned(),
+            br#"<job><script language="VBScript" src = "sub\nested.wsf" /></job>"#.to_vec(),
+        );
+        wsf_inv.target_bytes.insert(
+            r"C:\Root\sub\nested.wsf".to_owned(),
+            br#"<job><script language="VBScript" src = "leaf.vbs" /></job>"#.to_vec(),
+        );
+        let ex = WshAdapter.extract(&wsf_inv, None);
+        assert!(
+            ex.targets
+                .iter()
+                .any(|t| t.resolved_path.as_deref() == Some(r"C:\Root\sub\leaf.vbs")),
+            "expected nested relative leaf.vbs, got {:?}",
+            ex.targets
+        );
+
+        // 2. `cmd /k` stays open -> classified interactive (`is_interactive == true`).
+        let cmd_k = inv(r"C:\Windows\System32\cmd.exe", r"cmd.exe /k dir");
+        let cmd_k_ex = CmdAdapter.extract(&cmd_k, None);
+        assert!(cmd_k_ex.is_interactive);
+        let cmd_c = inv(r"C:\Windows\System32\cmd.exe", r"cmd.exe /c dir");
+        let cmd_c_ex = CmdAdapter.extract(&cmd_c, None);
+        assert!(!cmd_c_ex.is_interactive);
+
+        // 3. JavaMode::SignedOnly emits unsigned_or_invalid_jar when `.jar` bytes are absent.
+        let jar_inv = inv(
+            r"C:\Java\bin\java.exe",
+            r"java.exe -jar C:\Temp\unverified.jar",
+        );
+        let jar_ex = JavaAdapter.extract(&jar_inv, None);
+        let mut settings = ScriptSettings::default();
+        settings.java.mode = JavaMode::SignedOnly;
+        let guards = JavaAdapter.evaluate_policy_guards(&jar_inv, &jar_ex, &settings);
+        assert!(
+            guards
+                .iter()
+                .any(|g| g.guard_id == "java.unsigned_or_invalid_jar")
+        );
     }
 }

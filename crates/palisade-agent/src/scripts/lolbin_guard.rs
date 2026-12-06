@@ -14,7 +14,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 
 use palisade_core::Uuid7;
 use palisade_core::path::VolumeMap;
@@ -24,13 +25,17 @@ use palisade_policy::context::{
 use palisade_policy::decision::TraceId;
 use palisade_policy::engine::{Engine, EngineConfig};
 use palisade_policy::evaluate::Subject;
+use palisade_policy::exceptions::blocklist::{
+    BlocklistEntryRef, BlocklistExemption, BlocklistExemptionError, ExemptionScope,
+    IdentityNarrowing, TwoPersonApproval,
+};
 use palisade_policy::facts::{
     ObjectFacts, PathFact, PathVariables, SignatureSource, SignerFact, SignerStatus,
 };
 use palisade_policy::mode::{Connectivity, DeviceState};
 use palisade_policy::model::{
     ControlLevel, Metadata, Mode, ObjectType, Policy, PolicyDocument, PolicyId, PolicySettings,
-    PrecedenceModel, RuleSet,
+    PrecedenceModel, RuleSet, RuleSetId, Timestamp,
 };
 use palisade_policy::schema;
 use palisade_policy::scripts::child_process::DescendantFlexibility;
@@ -121,6 +126,14 @@ pub struct ResolvedLineage {
     pub logical_parent: Option<String>,
     /// `true` when `creator` and `declared_parent` refer to different process instances.
     pub parent_spoof_detected: bool,
+    /// `true` when a distinct `creator` key was recorded on the process but is no longer
+    /// present in [`LineageTracker`] (declared parent is intentionally NOT substituted).
+    #[serde(default)]
+    pub unresolved_creator: bool,
+    /// `true` when the child process itself was not present in [`LineageTracker`]
+    /// (for example rejected when all `max_nodes` slots were live).
+    #[serde(default)]
+    pub untracked: bool,
     /// Ordered ancestor image-name chain from immediate parent/creator up to root (max 16).
     pub ancestor_chain: Vec<String>,
 }
@@ -133,6 +146,7 @@ pub struct LineageTracker {
     live_by_pid: HashMap<u32, ProcessLineageKey>,
     max_nodes: usize,
     exit_grace_ms: i64,
+    rejected_count: u64,
 }
 
 impl Default for LineageTracker {
@@ -150,11 +164,15 @@ impl LineageTracker {
             live_by_pid: HashMap::new(),
             max_nodes: max_nodes.max(16),
             exit_grace_ms: exit_grace_ms.max(0),
+            rejected_count: 0,
         }
     }
 
     /// Registers a newly created process instance.
-    pub fn record_start(&mut self, mut proc_node: TrackedProcess) {
+    ///
+    /// Returns `true` if the record was stored, or `false` if the tracker is at
+    /// `max_nodes` capacity with no exited processes available to evict.
+    pub fn record_start(&mut self, mut proc_node: TrackedProcess) -> bool {
         if proc_node.file_name.is_empty() {
             proc_node.file_name = proc_node
                 .image_path
@@ -163,20 +181,55 @@ impl LineageTracker {
                 .unwrap_or(&proc_node.image_path)
                 .to_owned();
         }
-        // Evict oldest exited node if at capacity.
-        if self.nodes.len() >= self.max_nodes
-            && let Some(evict_key) = self
+        let key = proc_node.key;
+
+        // If a strictly newer process instance reuses a live PID, retire the
+        // previous instance while retaining it during the exit grace period.
+        let mut should_update_live = true;
+        if let Some(&prev_key) = self.live_by_pid.get(&key.pid)
+            && prev_key != key
+        {
+            if key.start_time_ms > prev_key.start_time_ms {
+                if let Some(prev_node) = self.nodes.get_mut(&prev_key) {
+                    prev_node.exited_at_ms = prev_node.exited_at_ms.or(Some(key.start_time_ms));
+                }
+            } else {
+                // Out-of-order older start event: keep the newer instance in `live_by_pid`.
+                should_update_live = false;
+            }
+        }
+
+        // Strictly enforce `max_nodes`: prefer evicting the oldest exited node;
+        // if all records are live, reject insertion and keep both indexes consistent.
+        if !self.nodes.contains_key(&key) && self.nodes.len() >= self.max_nodes {
+            if let Some(evict_key) = self
                 .nodes
                 .iter()
                 .filter(|(_, n)| n.exited_at_ms.is_some())
                 .min_by_key(|(_, n)| n.exited_at_ms.unwrap_or(i64::MAX))
                 .map(|(k, _)| *k)
-        {
-            self.nodes.remove(&evict_key);
+            {
+                self.nodes.remove(&evict_key);
+                if self.live_by_pid.get(&evict_key.pid) == Some(&evict_key) {
+                    self.live_by_pid.remove(&evict_key.pid);
+                }
+            } else {
+                self.rejected_count = self.rejected_count.saturating_add(1);
+                return false;
+            }
         }
-        let key = proc_node.key;
-        self.live_by_pid.insert(key.pid, key);
+
+        if should_update_live {
+            self.live_by_pid.insert(key.pid, key);
+        }
         self.nodes.insert(key, proc_node);
+        true
+    }
+
+    /// Number of `record_start` insertions rejected because all `max_nodes` slots were live.
+    #[must_use]
+    pub const fn rejected_count(&self) -> u64 {
+        self.rejected_count
     }
 
     /// Marks `key` as exited at `exited_at_ms` (retained for `exit_grace_ms` for late correlation).
@@ -215,6 +268,9 @@ impl LineageTracker {
         let count = to_remove.len();
         for k in to_remove {
             self.nodes.remove(&k);
+            if self.live_by_pid.get(&k.pid) == Some(&k) {
+                self.live_by_pid.remove(&k.pid);
+            }
         }
         count
     }
@@ -260,14 +316,21 @@ impl LineageTracker {
         let mut lineage = ResolvedLineage::default();
 
         let Some(node) = child else {
+            lineage.untracked = true;
             return (pctx, lineage);
         };
 
         let declared_node = node.declared_parent.and_then(|k| self.nodes.get(&k));
-        let creator_node = node
-            .creator
-            .and_then(|k| self.nodes.get(&k))
-            .or(declared_node);
+        // Fall back to `declared_parent` ONLY when no creator key was supplied;
+        // if a creator key was supplied but cannot be resolved, do NOT substitute
+        // the (potentially spoofed) declared parent as the creator.
+        let creator_node = match node.creator {
+            Some(cr_key) => self.nodes.get(&cr_key),
+            None => declared_node,
+        };
+        if node.creator.is_some() && creator_node.is_none() {
+            lineage.unresolved_creator = true;
+        }
         let logical_node = node.logical_parent.and_then(|k| self.nodes.get(&k));
 
         if let Some(dp) = declared_node {
@@ -287,14 +350,21 @@ impl LineageTracker {
             lineage.parent_spoof_detected = dp_key != cr_key;
         }
 
-        // Walk creator chain (falling back to declared_parent) up to MAX_ANCESTOR_DEPTH (16).
-        let mut cursor_key = node.creator.or(node.declared_parent);
-        let mut visited = std::collections::BTreeSet::new();
-        visited.insert(child_key);
+        // Walk physical creator chain (falling back to declared_parent only when creator is None)
+        // up to MAX_ANCESTOR_DEPTH (16). Separate `physical_visited` from `emitted_ancestors` so
+        // logical-parent annotations never truncate the physical ancestor walk.
+        let mut cursor_key = match node.creator {
+            Some(cr_key) => self.nodes.contains_key(&cr_key).then_some(cr_key),
+            None => node.declared_parent,
+        };
+        let mut physical_visited = BTreeSet::new();
+        physical_visited.insert(child_key);
+        let mut emitted_ancestors = BTreeSet::new();
+        emitted_ancestors.insert(child_key);
         let mut depth = 0usize;
         while let Some(ak) = cursor_key
             && depth < MAX_ANCESTOR_DEPTH
-            && visited.insert(ak)
+            && physical_visited.insert(ak)
         {
             let Some(ancestor) = self.nodes.get(&ak) else {
                 break;
@@ -302,26 +372,31 @@ impl LineageTracker {
             if depth == 1 {
                 pctx.grandparent = ancestor.to_ancestor();
             }
-            pctx.ancestors.push(ancestor.to_ancestor());
-            lineage.ancestor_chain.push(ancestor.file_name.clone());
-            // If an out-of-tree broker has a logical parent, include it in ancestor walk too!
+            if emitted_ancestors.insert(ak) && pctx.ancestors.len() < MAX_ANCESTOR_DEPTH {
+                pctx.ancestors.push(ancestor.to_ancestor());
+                lineage.ancestor_chain.push(ancestor.file_name.clone());
+            }
+            // If an out-of-tree broker has a logical parent, record it in output without
+            // adding it to `physical_visited` so its own physical ancestors remain reachable.
             if let Some(lp_key) = ancestor.logical_parent
                 && OUT_OF_TREE_BROKERS
                     .iter()
                     .any(|b| b.eq_ignore_ascii_case(&ancestor.file_name))
-                && visited.insert(lp_key)
                 && let Some(lp_node) = self.nodes.get(&lp_key)
             {
                 if pctx.logical_parent == ProcessAncestor::EMPTY {
                     pctx.logical_parent = lp_node.to_ancestor();
                     lineage.logical_parent = Some(lp_node.file_name.clone());
                 }
-                if pctx.ancestors.len() < MAX_ANCESTOR_DEPTH {
+                if emitted_ancestors.insert(lp_key) && pctx.ancestors.len() < MAX_ANCESTOR_DEPTH {
                     pctx.ancestors.push(lp_node.to_ancestor());
                     lineage.ancestor_chain.push(lp_node.file_name.clone());
                 }
             }
-            cursor_key = ancestor.creator.or(ancestor.declared_parent);
+            cursor_key = match ancestor.creator {
+                Some(cr_key) => self.nodes.contains_key(&cr_key).then_some(cr_key),
+                None => ancestor.declared_parent,
+            };
             depth += 1;
         }
 
@@ -329,26 +404,93 @@ impl LineageTracker {
     }
 }
 
+/// Error returned when registering a [`LolbinPackExemption`] fails governance validation (#100, #125).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LolbinExemptionError {
+    /// Named LOLBin entry slug does not exist in the loaded pack.
+    UnknownEntry(String),
+    /// Exemption violated a `#125` [`BlocklistExemption`] invariant (two-person approval,
+    /// non-tenant scope, exception register linkage, justification, or 365-day maximum lifetime).
+    Invalid(BlocklistExemptionError),
+}
+
+impl fmt::Display for LolbinExemptionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownEntry(id) => write!(f, "unknown LOLBin pack entry `{id}`"),
+            Self::Invalid(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for LolbinExemptionError {}
+
 /// Scoped, time-limited per-entry exemption for a LOLBin pack entry (#100, #125).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LolbinPackExemption {
-    /// Exception register identifier.
+    /// Exemption identifier.
     pub id: String,
+    /// Linked critical record ID in the exception register (#124/#125).
+    pub register_id: String,
     /// Specific LOLBin entry slug (e.g. `rec.msbuild`), never a whole pack.
     pub entry_id: String,
-    /// Optional user SID narrowing (`None` = any user on the scoped device).
+    /// Optional user SID narrowing (`None` = requires endpoint/group scope).
     pub user_sid: Option<String>,
-    /// Optional SHA-256 identity narrowing.
+    /// Optional SHA-256 identity narrowing (64 hex chars).
     pub sha256: Option<String>,
-    /// Expiration timestamp in Unix milliseconds (`<= created_at + 365d`).
+    /// Approval completion timestamp in Unix milliseconds.
+    pub approved_at_ms: i64,
+    /// Expiration timestamp in Unix milliseconds (`<= approved_at_ms + 365d`).
     pub expires_at_ms: i64,
-    /// Approver identity recorded in the exception register.
+    /// First approver identity recorded in the exception register.
     pub approved_by: String,
+    /// Second, distinct approver identity required for two-person approval (#125).
+    pub second_approver: String,
     /// Justification text.
     pub justification: String,
 }
 
 impl LolbinPackExemption {
+    /// Converts this entry-scoped LOLBin exemption into a governed
+    /// [`BlocklistExemption`] targeting `(rule_set_id, rule_id)`.
+    #[must_use]
+    pub fn to_blocklist_exemption(
+        &self,
+        rule_set_id: RuleSetId,
+        rule_id: palisade_policy::model::RuleId,
+    ) -> BlocklistExemption {
+        let users: Vec<String> = self.user_sid.iter().cloned().collect();
+        let identity_narrowing = self.sha256.as_ref().map(|sha| IdentityNarrowing {
+            sha256: Some(sha.clone()),
+            file_version: None,
+            path_prefix: None,
+        });
+        let approved_secs = self.approved_at_ms.div_euclid(1_000);
+        let expires_secs = self.expires_at_ms.div_euclid(1_000);
+        BlocklistExemption {
+            id: self.id.clone(),
+            entry_ref: BlocklistEntryRef {
+                rule_set_id,
+                rule_id,
+            },
+            scope: ExemptionScope::Targeted {
+                endpoints: Vec::new(),
+                device_groups: Vec::new(),
+                users,
+            },
+            identity_narrowing,
+            register_id: self.register_id.clone(),
+            justification: self.justification.clone(),
+            approval: TwoPersonApproval {
+                first_approver: self.approved_by.clone(),
+                second_approver: self.second_approver.clone(),
+                approved_at: Timestamp(approved_secs),
+            },
+            created_at: Timestamp(approved_secs),
+            expires_at: Timestamp(expires_secs),
+        }
+    }
+
     /// Returns `true` if this exemption is active at `now_ms` and matches the process/entry.
     #[must_use]
     pub fn applies_to(
@@ -358,7 +500,7 @@ impl LolbinPackExemption {
         sha256: Option<&str>,
         now_ms: i64,
     ) -> bool {
-        if now_ms >= self.expires_at_ms {
+        if now_ms < self.approved_at_ms || now_ms >= self.expires_at_ms {
             return false;
         }
         if !self.entry_id.eq_ignore_ascii_case(entry_id) {
@@ -441,13 +583,16 @@ pub struct LolbinGuardVerdict {
 #[derive(Debug)]
 pub struct LolbinRuntimeGuard {
     pack: LolbinPack,
+    lolbin_rule_set_id: RuleSetId,
     child_process_templates: Vec<ChildProcessRule>,
-    sub_pack_modes: BTreeMap<LolbinSubPackId, ControlLevel>,
-    lolbin_engine: Engine,
+    /// Compiled Enforce-mode LOLBin sub-packs (evaluated first so Audit entries never hide Enforce).
+    lolbin_enforce_engine: Engine,
+    /// Compiled Audit-mode LOLBin sub-packs.
+    lolbin_audit_engine: Engine,
     child_process_engine: Engine,
     child_process_mode: ControlLevel,
     protected_descendants: Vec<ProtectedDescendantConfig>,
-    exemptions: Vec<LolbinPackExemption>,
+    validated_exemptions: Vec<BlocklistExemption>,
     variables: PathVariables,
     volumes: VolumeMap,
 }
@@ -464,12 +609,36 @@ impl LolbinRuntimeGuard {
         protected_descendants: Vec<ProtectedDescendantConfig>,
     ) -> Result<Self, String> {
         let pack = LolbinPack::builtin();
-        let mut mode_strings: BTreeMap<String, ControlLevel> = BTreeMap::new();
-        for (sp, lvl) in &sub_pack_modes {
-            mode_strings.insert(sp.as_str().to_owned(), *lvl);
+
+        // Partition sub-packs strictly by effective mode into Enforce vs Audit engines
+        // so an Audit sub-pack match can NEVER shadow an Enforce sub-pack block.
+        let mut enforce_modes: BTreeMap<String, ControlLevel> = BTreeMap::new();
+        let mut audit_modes: BTreeMap<String, ControlLevel> = BTreeMap::new();
+        for sp in &pack.sub_packs {
+            let eff = sub_pack_modes
+                .get(&sp.id)
+                .copied()
+                .unwrap_or(sp.default_mode);
+            match eff {
+                ControlLevel::Enforce => {
+                    enforce_modes.insert(sp.id.as_str().to_owned(), ControlLevel::Enforce);
+                    audit_modes.insert(sp.id.as_str().to_owned(), ControlLevel::Off);
+                }
+                ControlLevel::Audit => {
+                    enforce_modes.insert(sp.id.as_str().to_owned(), ControlLevel::Off);
+                    audit_modes.insert(sp.id.as_str().to_owned(), ControlLevel::Audit);
+                }
+                ControlLevel::Off => {
+                    enforce_modes.insert(sp.id.as_str().to_owned(), ControlLevel::Off);
+                    audit_modes.insert(sp.id.as_str().to_owned(), ControlLevel::Off);
+                }
+            }
         }
-        let lolbin_rs = pack.to_mandatory_rule_set(&mode_strings);
-        let lolbin_engine = compile_single_ruleset(lolbin_rs, 1)?;
+        let enforce_rs = pack.to_mandatory_rule_set(&enforce_modes);
+        let lolbin_rule_set_id = enforce_rs.id;
+        let lolbin_enforce_engine = compile_single_ruleset(enforce_rs, 1)?;
+        let audit_rs = pack.to_mandatory_rule_set(&audit_modes);
+        let lolbin_audit_engine = compile_single_ruleset(audit_rs, 3)?;
 
         let child_process_templates = builtin_child_process_templates();
         let cp_rs = builtin_child_process_rule_set();
@@ -477,21 +646,73 @@ impl LolbinRuntimeGuard {
 
         Ok(Self {
             pack,
+            lolbin_rule_set_id,
             child_process_templates,
-            sub_pack_modes,
-            lolbin_engine,
+            lolbin_enforce_engine,
+            lolbin_audit_engine,
             child_process_engine,
             child_process_mode,
             protected_descendants,
-            exemptions: Vec::new(),
+            validated_exemptions: Vec::new(),
             variables: PathVariables::new(),
             volumes: VolumeMap::default(),
         })
     }
 
-    /// Registers a scoped, time-limited per-entry pack exemption (#100, #125).
-    pub fn add_exemption(&mut self, exemption: LolbinPackExemption) {
-        self.exemptions.push(exemption);
+    /// Validates and registers a scoped, time-limited, two-person-approved
+    /// per-entry pack exemption (#100, #125).
+    ///
+    /// # Errors
+    /// Returns [`LolbinExemptionError`] if `exemption.entry_id` is unknown or
+    /// fails [`BlocklistExemption::validate`].
+    pub fn add_exemption(
+        &mut self,
+        exemption: LolbinPackExemption,
+    ) -> Result<(), LolbinExemptionError> {
+        let Some(entry) = self
+            .pack
+            .sub_packs
+            .iter()
+            .flat_map(|sp| sp.entries.iter())
+            .find(|e| e.id.eq_ignore_ascii_case(&exemption.entry_id))
+        else {
+            return Err(LolbinExemptionError::UnknownEntry(exemption.entry_id));
+        };
+        let lifetime_ms = exemption
+            .expires_at_ms
+            .checked_sub(exemption.approved_at_ms)
+            .ok_or(LolbinExemptionError::Invalid(
+                BlocklistExemptionError::ExpiryExceeds365Days,
+            ))?;
+        if lifetime_ms <= 0 {
+            return Err(LolbinExemptionError::Invalid(
+                BlocklistExemptionError::ExpiryNotAfterApproval,
+            ));
+        }
+        if lifetime_ms > MAX_EXEMPTION_DURATION_MS {
+            return Err(LolbinExemptionError::Invalid(
+                BlocklistExemptionError::ExpiryExceeds365Days,
+            ));
+        }
+        let blocklist_ex = exemption.to_blocklist_exemption(self.lolbin_rule_set_id, entry.rule_id);
+        blocklist_ex
+            .validate()
+            .map_err(LolbinExemptionError::Invalid)?;
+        self.validated_exemptions.push(blocklist_ex);
+        Ok(())
+    }
+
+    /// Validates and registers a pre-constructed [`BlocklistExemption`] directly (#125).
+    ///
+    /// # Errors
+    /// Returns [`BlocklistExemptionError`] if validation fails.
+    pub fn add_blocklist_exemption(
+        &mut self,
+        exemption: BlocklistExemption,
+    ) -> Result<(), BlocklistExemptionError> {
+        exemption.validate()?;
+        self.validated_exemptions.push(exemption);
+        Ok(())
     }
 
     /// Returns the applied LOLBin pack and sub-pack versions for ISM-1544 reporting (#100).
@@ -501,9 +722,12 @@ impl LolbinRuntimeGuard {
     }
 
     /// Evaluates a newly created process against:
-    /// 1. `palisade.builtin.lolbin` (mandatory blocklist-always-wins),
+    /// 1. `palisade.builtin.lolbin` (Enforce sub-packs via `evaluate_screened`, then Audit sub-packs),
     /// 2. built-in child-process rules (spoof-aware creator & logical-parent lineage), and
     /// 3. `ProtectedDescendantConfig` ("trusted application protection").
+    ///
+    /// Non-blocking outcomes (`Exempted`, `AuditWouldBlock`) are held as candidates
+    /// rather than returning early so every independent enforcement stage still runs.
     #[must_use]
     pub fn evaluate(
         &self,
@@ -552,61 +776,34 @@ impl LolbinRuntimeGuard {
             session: None,
             lockdown: false,
         };
+        let now_ts = Timestamp(event.now_ms.div_euclid(1_000));
 
-        // Stage 1: Mandatory LOLBin pack (blocklist always wins over relaxations!)
-        let lolbin_snap = self.lolbin_engine.snapshot();
-        if let Some(dec) = lolbin_snap
-            .evaluator()
-            .evaluate_in(&subject, &enforce_state, trace_id)
-            && dec.outcome().stops()
-            && let Some(matched) = dec.matched_rule()
-        {
-            let matched_entry = self.find_lolbin_entry(matched.rule_id);
-            let entry_slug =
-                matched_entry.map_or_else(|| matched.rule_id.to_string(), |e| e.id.clone());
-            let entry_name = matched_entry.map_or_else(|| entry_slug.clone(), |e| e.name.clone());
-            let sub_pack = matched_entry.map(|e| e.sub_pack);
-            let sub_pack_mode = sub_pack.map_or(ControlLevel::Enforce, |sp| {
-                self.sub_pack_modes
-                    .get(&sp)
-                    .copied()
-                    .unwrap_or_else(|| self.default_mode_for_subpack(sp))
-            });
+        // Candidate non-blocking verdict (`AuditWouldBlock` outranks `Exempted`).
+        let mut audit_candidate: Option<LolbinGuardVerdict> = None;
+        let mut exempted_candidate: Option<LolbinGuardVerdict> = None;
 
-            // Check scoped, non-expired per-entry exemption (never whole-pack).
-            if let Some(ex) = self.exemptions.iter().find(|ex| {
-                ex.applies_to(
-                    &entry_slug,
-                    event.user_sid.as_deref(),
-                    event.process.sha256.as_deref(),
-                    event.now_ms,
-                )
-            }) {
+        // Stage 1a: Enforce-mode LOLBin sub-packs via `evaluate_screened`, which
+        // filters exempted entries BEFORE choosing the winning block so any
+        // remaining unexempted Enforce entry still blocks!
+        let enforce_snap = self.lolbin_enforce_engine.snapshot();
+        if let Some(screened) = enforce_snap.evaluator().evaluate_screened(
+            &subject,
+            &enforce_state,
+            trace_id,
+            &self.validated_exemptions,
+            Some(now_ts),
+        ) {
+            if screened.decision().outcome().stops()
+                && let Some(matched) = screened.decision().matched_rule()
+            {
+                let matched_entry = self.find_lolbin_entry(matched.rule_id);
+                let entry_slug =
+                    matched_entry.map_or_else(|| matched.rule_id.to_string(), |e| e.id.clone());
+                let entry_name =
+                    matched_entry.map_or_else(|| entry_slug.clone(), |e| e.name.clone());
+                let sub_pack = matched_entry.map(|e| e.sub_pack);
                 return LolbinGuardVerdict {
-                    outcome: LolbinGuardOutcome::Exempted,
-                    blocked_by: Some(format!("lolbin_pack/{entry_slug}")),
-                    reason: format!(
-                        "LOLBin entry `{entry_slug}` exempted by approved register entry `{}`.",
-                        ex.id
-                    ),
-                    pack_version: pack_ver_label,
-                    sub_pack,
-                    mitre_tags: matched_entry.map_or_else(Vec::new, |e| e.mitre.clone()),
-                    ism_refs: vec!["ISM-1544".to_owned()],
-                    lineage,
-                    suppressed_relaxations: Vec::new(),
-                    applied_exemption_id: Some(ex.id.clone()),
-                };
-            }
-
-            let outcome = match sub_pack_mode {
-                ControlLevel::Enforce => LolbinGuardOutcome::Block,
-                ControlLevel::Audit => LolbinGuardOutcome::AuditWouldBlock,
-                ControlLevel::Off => LolbinGuardOutcome::Allow,
-            };
-            if outcome != LolbinGuardOutcome::Allow {
-                return LolbinGuardVerdict {
-                    outcome,
+                    outcome: LolbinGuardOutcome::Block,
                     blocked_by: Some(format!("lolbin_pack/{entry_slug}")),
                     reason: format!("Matched mandatory LOLBin pack rule `{entry_name}`."),
                     pack_version: pack_ver_label,
@@ -617,6 +814,48 @@ impl LolbinRuntimeGuard {
                     suppressed_relaxations: event.active_relaxations.clone(),
                     applied_exemption_id: None,
                 };
+            }
+            if let Some(ex_id) = screened.applied_exemption() {
+                exempted_candidate =
+                    Some(self.build_exemption_verdict(ex_id, &pack_ver_label, &lineage));
+            }
+        }
+
+        // Stage 1b: Audit-mode LOLBin sub-packs (held as candidate so Stage 2 & 3 still run).
+        let audit_snap = self.lolbin_audit_engine.snapshot();
+        if let Some(screened) = audit_snap.evaluator().evaluate_screened(
+            &subject,
+            &enforce_state,
+            trace_id,
+            &self.validated_exemptions,
+            Some(now_ts),
+        ) {
+            if screened.decision().outcome().stops()
+                && let Some(matched) = screened.decision().matched_rule()
+            {
+                let matched_entry = self.find_lolbin_entry(matched.rule_id);
+                let entry_slug =
+                    matched_entry.map_or_else(|| matched.rule_id.to_string(), |e| e.id.clone());
+                let entry_name =
+                    matched_entry.map_or_else(|| entry_slug.clone(), |e| e.name.clone());
+                let sub_pack = matched_entry.map(|e| e.sub_pack);
+                audit_candidate = Some(LolbinGuardVerdict {
+                    outcome: LolbinGuardOutcome::AuditWouldBlock,
+                    blocked_by: Some(format!("lolbin_pack/{entry_slug}")),
+                    reason: format!("Matched audit-mode LOLBin pack rule `{entry_name}`."),
+                    pack_version: pack_ver_label.clone(),
+                    sub_pack,
+                    mitre_tags: matched_entry.map_or_else(Vec::new, |e| e.mitre.clone()),
+                    ism_refs: vec!["ISM-1544".to_owned()],
+                    lineage: lineage.clone(),
+                    suppressed_relaxations: Vec::new(),
+                    applied_exemption_id: None,
+                });
+            } else if exempted_candidate.is_none()
+                && let Some(ex_id) = screened.applied_exemption()
+            {
+                exempted_candidate =
+                    Some(self.build_exemption_verdict(ex_id, &pack_ver_label, &lineage));
             }
         }
 
@@ -629,11 +868,6 @@ impl LolbinRuntimeGuard {
             && dec.outcome().stops()
             && let Some(matched) = dec.matched_rule()
         {
-            let outcome = match self.child_process_mode {
-                ControlLevel::Enforce => LolbinGuardOutcome::Block,
-                ControlLevel::Audit => LolbinGuardOutcome::AuditWouldBlock,
-                ControlLevel::Off => LolbinGuardOutcome::Allow,
-            };
             let tpl = self
                 .child_process_templates
                 .iter()
@@ -644,21 +878,35 @@ impl LolbinRuntimeGuard {
                 || vec!["ISM-1667".to_owned(), "ISM-1670".to_owned()],
                 |t| t.ism_refs.clone(),
             );
-            return LolbinGuardVerdict {
-                outcome,
+            let cp_verdict = LolbinGuardVerdict {
+                outcome: match self.child_process_mode {
+                    ControlLevel::Enforce => LolbinGuardOutcome::Block,
+                    ControlLevel::Audit => LolbinGuardOutcome::AuditWouldBlock,
+                    ControlLevel::Off => LolbinGuardOutcome::Allow,
+                },
                 blocked_by: Some(format!("child_process_rule/{rule_slug}")),
                 reason: format!("Child-process rule matched: {rule_name}"),
-                pack_version: pack_ver_label,
+                pack_version: pack_ver_label.clone(),
                 sub_pack: None,
                 mitre_tags: Vec::new(),
                 ism_refs,
-                lineage,
+                lineage: lineage.clone(),
                 suppressed_relaxations: Vec::new(),
                 applied_exemption_id: None,
             };
+            if cp_verdict.outcome == LolbinGuardOutcome::Block {
+                return cp_verdict;
+            }
+            if cp_verdict.outcome == LolbinGuardOutcome::AuditWouldBlock
+                && audit_candidate.is_none()
+            {
+                audit_candidate = Some(cp_verdict);
+            }
         }
 
-        // Stage 3: Protected-descendant ("trusted application protection") enforcement
+        // Stage 3: Protected-descendant ("trusted application protection") enforcement.
+        // Always runs when no earlier stage blocked, even if an earlier stage was
+        // AuditWouldBlock or Exempted!
         if !event.process.is_trusted {
             for cfg in &self.protected_descendants {
                 if !cfg.enabled {
@@ -676,8 +924,9 @@ impl LolbinRuntimeGuard {
                         })
                         .map(str::to_owned),
                     DescendantFlexibility::AllDescendants => lineage
-                        .ancestor_chain
+                        .logical_parent
                         .iter()
+                        .chain(lineage.ancestor_chain.iter())
                         .find(|ancestor| {
                             cfg.protected_apps
                                 .iter()
@@ -686,16 +935,28 @@ impl LolbinRuntimeGuard {
                         .cloned(),
                 };
                 if let Some(protected_app) = matched_protected_parent {
+                    let mut reason = format!(
+                        "Untrusted descendant `{}` launched under protected application `{protected_app}`.",
+                        event.process.file_name
+                    );
+                    if let Some(ref audit) = audit_candidate
+                        && let Some(ref audit_src) = audit.blocked_by
+                    {
+                        reason.push_str(&format!(" (Also matched audit control `{audit_src}`.)"));
+                    } else if let Some(ref ex) = exempted_candidate
+                        && let Some(ref ex_id) = ex.applied_exemption_id
+                    {
+                        reason.push_str(&format!(
+                            " (Pack exemption `{ex_id}` does not waive protected-descendant enforcement.)"
+                        ));
+                    }
                     return LolbinGuardVerdict {
                         outcome: LolbinGuardOutcome::Block,
                         blocked_by: Some(format!(
                             "protected_descendant/{}",
                             protected_app.to_ascii_lowercase()
                         )),
-                        reason: format!(
-                            "Untrusted descendant `{}` launched under protected application `{protected_app}`.",
-                            event.process.file_name
-                        ),
+                        reason,
                         pack_version: pack_ver_label,
                         sub_pack: None,
                         mitre_tags: vec!["T1204".to_owned()],
@@ -706,6 +967,13 @@ impl LolbinRuntimeGuard {
                     };
                 }
             }
+        }
+
+        if let Some(audit) = audit_candidate {
+            return audit;
+        }
+        if let Some(exempted) = exempted_candidate {
+            return exempted;
         }
 
         LolbinGuardVerdict {
@@ -722,6 +990,34 @@ impl LolbinRuntimeGuard {
         }
     }
 
+    fn build_exemption_verdict(
+        &self,
+        ex_id: &str,
+        pack_ver_label: &str,
+        lineage: &ResolvedLineage,
+    ) -> LolbinGuardVerdict {
+        let ex_entry = self
+            .validated_exemptions
+            .iter()
+            .find(|e| e.id == ex_id)
+            .and_then(|e| self.find_lolbin_entry(e.entry_ref.rule_id));
+        let entry_slug = ex_entry.map_or_else(|| "unknown".to_owned(), |e| e.id.clone());
+        LolbinGuardVerdict {
+            outcome: LolbinGuardOutcome::Exempted,
+            blocked_by: Some(format!("lolbin_pack/{entry_slug}")),
+            reason: format!(
+                "LOLBin entry `{entry_slug}` exempted by approved register entry `{ex_id}`."
+            ),
+            pack_version: pack_ver_label.to_owned(),
+            sub_pack: ex_entry.map(|e| e.sub_pack),
+            mitre_tags: ex_entry.map_or_else(Vec::new, |e| e.mitre.clone()),
+            ism_refs: vec!["ISM-1544".to_owned()],
+            lineage: lineage.clone(),
+            suppressed_relaxations: Vec::new(),
+            applied_exemption_id: Some(ex_id.to_owned()),
+        }
+    }
+
     fn find_lolbin_entry(
         &self,
         rule_id: palisade_policy::model::RuleId,
@@ -731,14 +1027,6 @@ impl LolbinRuntimeGuard {
             .iter()
             .flat_map(|sp| sp.entries.iter())
             .find(|e| e.rule_id == rule_id)
-    }
-
-    fn default_mode_for_subpack(&self, sp_id: LolbinSubPackId) -> ControlLevel {
-        self.pack
-            .sub_packs
-            .iter()
-            .find(|sp| sp.id == sp_id)
-            .map_or(ControlLevel::Enforce, |sp| sp.default_mode)
     }
 }
 
@@ -900,7 +1188,7 @@ mod tests {
         assert_eq!(blocked.outcome, LolbinGuardOutcome::Block);
         assert_eq!(blocked.suppressed_relaxations, vec!["otp_session/sess-42"]);
 
-        // Adding a scoped, non-expired per-entry exemption for rec.msbuild permits it
+        // Adding an invalid exemption (same approver twice or >365d) is rejected!
         let entry_id = blocked
             .blocked_by
             .as_deref()
@@ -908,18 +1196,190 @@ mod tests {
             .strip_prefix("lolbin_pack/")
             .unwrap()
             .to_owned();
-        guard.add_exemption(LolbinPackExemption {
-            id: "ex-dev-1".to_owned(),
-            entry_id,
-            user_sid: Some("S-1-5-21-1001".to_owned()),
-            sha256: None,
-            expires_at_ms: 100_000,
-            approved_by: "sec-admin".to_owned(),
-            justification: "Build workstation".to_owned(),
-        });
+        assert!(
+            guard
+                .add_exemption(LolbinPackExemption {
+                    id: "ex-bad".to_owned(),
+                    register_id: "reg-1".to_owned(),
+                    entry_id: entry_id.clone(),
+                    user_sid: Some("S-1-5-21-1001".to_owned()),
+                    sha256: None,
+                    approved_at_ms: 1_000,
+                    expires_at_ms: 100_000,
+                    approved_by: "sec-admin".to_owned(),
+                    second_approver: "sec-admin".to_owned(),
+                    justification: "Self-approval must fail".to_owned(),
+                })
+                .is_err()
+        );
+
+        // Adding a validated two-person scoped exemption for rec.msbuild permits it
+        guard
+            .add_exemption(LolbinPackExemption {
+                id: "ex-dev-1".to_owned(),
+                register_id: "reg-dev-1".to_owned(),
+                entry_id,
+                user_sid: Some("S-1-5-21-1001".to_owned()),
+                sha256: None,
+                approved_at_ms: 1_000,
+                expires_at_ms: 100_000,
+                approved_by: "sec-admin-1".to_owned(),
+                second_approver: "sec-admin-2".to_owned(),
+                justification: "Build workstation".to_owned(),
+            })
+            .expect("valid two-person exemption");
         let exempted = guard.evaluate(&tracker, &event, TraceId([9; 16]));
         assert_eq!(exempted.outcome, LolbinGuardOutcome::Exempted);
         assert_eq!(exempted.applied_exemption_id.as_deref(), Some("ex-dev-1"));
+    }
+
+    #[test]
+    fn exemption_and_audit_match_do_not_bypass_protected_descendant_enforcement() {
+        let mut tracker = LineageTracker::default();
+        let word = proc_node(510, 1_000, r"C:\Office\winword.exe", None, None, None);
+        let msbuild = proc_node(
+            511,
+            2_000,
+            r"C:\Windows\DotNet\MSBuild.exe",
+            Some("MSBuild.exe"),
+            Some(word.key),
+            Some(word.key),
+        );
+        tracker.record_start(word);
+        tracker.record_start(msbuild.clone());
+
+        let protected = vec![ProtectedDescendantConfig {
+            enabled: true,
+            flexibility: DescendantFlexibility::DirectChildren,
+            protected_apps: vec!["winword.exe".to_owned()],
+            block_untrusted_dll_loads: true,
+        }];
+        let mut modes = BTreeMap::new();
+        modes.insert(LolbinSubPackId::RecommendedBlocklist, ControlLevel::Audit);
+        let mut guard =
+            LolbinRuntimeGuard::new(modes, ControlLevel::Audit, protected).expect("guard compiles");
+        guard
+            .add_exemption(LolbinPackExemption {
+                id: "ex-ms".to_owned(),
+                register_id: "reg-ms".to_owned(),
+                entry_id: "rec.msbuild".to_owned(),
+                user_sid: Some("S-1-5-21-1001".to_owned()),
+                sha256: None,
+                approved_at_ms: 1_000,
+                expires_at_ms: 100_000,
+                approved_by: "admin-a".to_owned(),
+                second_approver: "admin-b".to_owned(),
+                justification: "Dev build".to_owned(),
+            })
+            .expect("valid exemption");
+
+        let verdict = guard.evaluate(
+            &tracker,
+            &ProcessCreationEvent {
+                process: msbuild,
+                command_line: r"MSBuild.exe C:\Temp\evil.csproj".to_owned(),
+                user_sid: Some("S-1-5-21-1001".to_owned()),
+                is_admin: false,
+                now_ms: 5_000,
+                active_relaxations: Vec::new(),
+            },
+            TraceId([11; 16]),
+        );
+        assert_eq!(verdict.outcome, LolbinGuardOutcome::Block);
+        assert_eq!(
+            verdict.blocked_by.as_deref(),
+            Some("protected_descendant/winword.exe")
+        );
+    }
+
+    #[test]
+    fn unresolved_creator_and_direct_logical_parent_and_capacity_are_enforced() {
+        // 1. Unresolved creator must NOT fall back to declared parent.
+        let mut tracker = LineageTracker::new(16, 5_000);
+        let explorer = proc_node(10, 1_000, r"C:\Windows\explorer.exe", None, None, None);
+        let evicted_creator = ProcessLineageKey {
+            pid: 99,
+            start_time_ms: 1_500,
+        };
+        let child = proc_node(
+            20,
+            2_000,
+            r"C:\Temp\child.exe",
+            None,
+            Some(explorer.key),
+            Some(evicted_creator),
+        );
+        assert!(tracker.record_start(explorer));
+        assert!(tracker.record_start(child.clone()));
+        let (_pctx, lineage) = tracker.resolve_process_context(child.key, "child.exe");
+        assert!(lineage.parent_spoof_detected);
+        assert!(lineage.unresolved_creator);
+        assert!(lineage.creator.is_none());
+        assert_eq!(lineage.declared_parent.as_deref(), Some("explorer.exe"));
+
+        // 2. Direct logical_parent on the child is checked by AllDescendants.
+        let word = proc_node(30, 1_100, r"C:\Office\winword.exe", None, None, None);
+        let orphan = proc_node(40, 2_100, r"C:\Temp\payload.exe", None, None, None);
+        assert!(tracker.record_start(word.clone()));
+        assert!(tracker.record_start(orphan.clone()));
+        tracker.attach_logical_parent(orphan.key, word.key);
+
+        let guard = LolbinRuntimeGuard::new(
+            BTreeMap::new(),
+            ControlLevel::Off,
+            vec![ProtectedDescendantConfig {
+                enabled: true,
+                flexibility: DescendantFlexibility::AllDescendants,
+                protected_apps: vec!["winword.exe".to_owned()],
+                block_untrusted_dll_loads: true,
+            }],
+        )
+        .unwrap();
+        let verdict = guard.evaluate(
+            &tracker,
+            &ProcessCreationEvent {
+                process: orphan,
+                command_line: "payload.exe".to_owned(),
+                user_sid: None,
+                is_admin: false,
+                now_ms: 3_000,
+                active_relaxations: Vec::new(),
+            },
+            TraceId([12; 16]),
+        );
+        assert_eq!(verdict.outcome, LolbinGuardOutcome::Block);
+        assert_eq!(
+            verdict.blocked_by.as_deref(),
+            Some("protected_descendant/winword.exe")
+        );
+
+        // 3. Strictly enforces max_nodes when all records are live.
+        let mut full_tracker = LineageTracker::new(16, 5_000);
+        for i in 0..16_u32 {
+            assert!(full_tracker.record_start(proc_node(
+                1000 + i,
+                10_000 + i64::from(i),
+                r"C:\Apps\live.exe",
+                None,
+                None,
+                None,
+            )));
+        }
+        let overflow = proc_node(2000, 20_000, r"C:\Apps\overflow.exe", None, None, None);
+        assert!(!full_tracker.record_start(overflow.clone()));
+        assert_eq!(full_tracker.len(), 16);
+        assert_eq!(full_tracker.rejected_count(), 1);
+        let (_p, lin) = full_tracker.resolve_process_context(overflow.key, "overflow.exe");
+        assert!(lin.untracked);
+
+        // 4. Reusing a live PID retires the previous instance while retaining it for grace period.
+        let mut reuse = LineageTracker::new(16, 5_000);
+        let first = proc_node(500, 1_000, r"C:\Apps\old.exe", None, None, None);
+        let second = proc_node(500, 2_000, r"C:\Apps\new.exe", None, None, None);
+        assert!(reuse.record_start(first.clone()));
+        assert!(reuse.record_start(second.clone()));
+        assert_eq!(reuse.get(first.key).unwrap().exited_at_ms, Some(2_000));
+        assert_eq!(reuse.live_key_for_pid(500), Some(second.key));
     }
 
     #[test]

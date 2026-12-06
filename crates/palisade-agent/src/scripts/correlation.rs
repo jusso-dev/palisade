@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, VecDeque};
 
 use palisade_core::path::VolumeMap;
 use palisade_policy::decision::TraceId;
-use palisade_policy::evaluate::Evaluator;
+use palisade_policy::engine::Snapshot;
 use palisade_policy::facts::PathVariables;
 use palisade_policy::mode::DeviceState;
-use palisade_policy::model::Mode;
+use palisade_policy::model::{Mode, PolicyDocument};
 use palisade_policy::scripts::ScriptSettings;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -71,6 +71,9 @@ pub struct NativeScriptEvent {
     pub event_id: u32,
     /// Event Log record ID, if known.
     pub record_id: Option<u64>,
+    /// Native OS correlation identifier (e.g. Code Integrity `CorrelationId` / `ActivityID`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
     /// Event timestamp in Unix milliseconds.
     pub timestamp_ms: i64,
     /// Host process ID.
@@ -81,7 +84,10 @@ pub struct NativeScriptEvent {
     pub target_sha256: Option<String>,
     /// Signer name (for example from Code Integrity `3089` signature correlation event).
     pub signer_name: Option<String>,
-    /// Short summary or message excerpt.
+    /// Explicitly redacted command line (if already scrubbed by [`super::os_logging::EnhancedScriptRedactor`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline_redacted: Option<String>,
+    /// Unredacted diagnostic summary (retained for local logging only; never copied into `cmdline_redacted`).
     pub summary: Option<String>,
 }
 
@@ -173,6 +179,7 @@ pub struct CorrelatedScriptEvent {
 struct CorrelationSlot {
     record: CorrelatedScriptEvent,
     has_agent_verdict: bool,
+    correlation_id: Option<String>,
     last_updated_ms: i64,
 }
 
@@ -204,19 +211,36 @@ impl ScriptEventCorrelator {
         }
     }
 
-    /// Records a Palisade agent script verdict, merging with any matching pending
-    /// OS-native events within `window_ms`. Returns any evicted records if full.
+    /// Records a Palisade agent script verdict, merging with a replay of the same
+    /// `event_id` or with any matching pending native-only slot within `window_ms`.
+    /// Distinct agent verdicts (different `event_id`) are never overwritten.
+    /// Returns any evicted records if full.
     pub fn ingest_agent_verdict(
         &mut self,
         verdict: AgentScriptVerdictRecord,
     ) -> Vec<CorrelatedScriptEvent> {
         let mut emitted = Vec::new();
-        if let Some(slot) = self.find_matching_slot_mut(
+
+        // 1. Exact replay of an already-buffered agent verdict (same unique `event_id`).
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|s| s.has_agent_verdict && s.record.event_id == verdict.event_id)
+        {
+            merge_agent_into_slot(slot, verdict);
+            return emitted;
+        }
+
+        // 2. Merge into a pending native-only slot (never overwrite another agent verdict).
+        if let Some(idx) = self.find_matching_slot_index(
             verdict.pid,
             verdict.timestamp_ms,
             verdict.target_sha256.as_deref(),
             verdict.target_path.as_deref(),
-        ) {
+            None,
+            false,
+        ) && let Some(slot) = self.slots.get_mut(idx)
+        {
             merge_agent_into_slot(slot, verdict);
             return emitted;
         }
@@ -250,6 +274,7 @@ impl ScriptEventCorrelator {
                 deduplicated_native_count: 0,
             },
             has_agent_verdict: true,
+            correlation_id: None,
             last_updated_ms: ts,
         });
         emitted
@@ -266,16 +291,23 @@ impl ScriptEventCorrelator {
             timestamp_ms: native.timestamp_ms,
         };
 
+        let native_outcome = outcome_for_native(&native);
         let native_sev = severity_for_native(&native);
-        if let Some(slot) = self.find_matching_slot_mut(
+        if let Some(idx) = self.find_matching_slot_index(
             native.pid,
             native.timestamp_ms,
             native.target_sha256.as_deref(),
             native.target_path.as_deref(),
-        ) {
+            native.correlation_id.as_deref(),
+            true,
+        ) && let Some(slot) = self.slots.get_mut(idx)
+        {
             if !slot.record.native_event_ids.contains(&nref) {
                 slot.record.native_event_ids.push(nref);
                 slot.record.deduplicated_native_count += 1;
+            }
+            if slot.correlation_id.is_none() && native.correlation_id.is_some() {
+                slot.correlation_id = native.correlation_id;
             }
             if slot.record.signer_name.is_none() && native.signer_name.is_some() {
                 slot.record.signer_name = native.signer_name;
@@ -285,6 +317,18 @@ impl ScriptEventCorrelator {
             }
             if slot.record.target_path.is_none() && native.target_path.is_some() {
                 slot.record.target_path = native.target_path;
+            }
+            if slot.record.cmdline_redacted.is_none() && native.cmdline_redacted.is_some() {
+                slot.record.cmdline_redacted = native.cmdline_redacted;
+            }
+            // For native-only slots, upgrade outcome & tray notification when
+            // stronger native evidence (e.g. CI 3077 block) arrives after a weaker
+            // sibling (e.g. CI 3089 signer row). Agent verdicts retain precedence.
+            if !slot.has_agent_verdict
+                && native_outcome_rank(native_outcome) > native_outcome_rank(slot.record.outcome)
+            {
+                slot.record.outcome = native_outcome;
+                slot.record.notify_tray = should_notify_tray(native_outcome);
             }
             // Classic PS 400 / CI 3077 upgrades severity when higher.
             if native_sev > slot.record.severity {
@@ -302,8 +346,6 @@ impl ScriptEventCorrelator {
 
         let id = format!("native-{}", self.next_synthetic_id);
         self.next_synthetic_id += 1;
-        let outcome = outcome_for_native(&native);
-        let severity = severity_for_native(&native);
         let ts = native.timestamp_ms;
         self.slots.push_back(CorrelationSlot {
             record: CorrelatedScriptEvent {
@@ -315,16 +357,18 @@ impl ScriptEventCorrelator {
                 target_path: native.target_path,
                 target_sha256: native.target_sha256,
                 signer_name: native.signer_name,
-                outcome,
-                severity,
-                notify_tray: should_notify_tray(outcome),
+                outcome: native_outcome,
+                severity: native_sev,
+                notify_tray: should_notify_tray(native_outcome),
                 rule_id: None,
                 policy_version: None,
-                cmdline_redacted: native.summary,
+                // Never copy unredacted `native.summary` into `cmdline_redacted`.
+                cmdline_redacted: native.cmdline_redacted,
                 native_event_ids: vec![nref],
                 deduplicated_native_count: 0,
             },
             has_agent_verdict: false,
+            correlation_id: native.correlation_id,
             last_updated_ms: ts,
         });
         emitted
@@ -356,35 +400,117 @@ impl ScriptEventCorrelator {
         self.slots.len()
     }
 
-    fn find_matching_slot_mut(
-        &mut self,
+    fn find_matching_slot_index(
+        &self,
         pid: u32,
         timestamp_ms: i64,
         sha256: Option<&str>,
         path: Option<&str>,
-    ) -> Option<&mut CorrelationSlot> {
-        let window = self.window_ms;
-        self.slots.iter_mut().find(|slot| {
-            if slot.record.pid != pid {
-                return false;
+        correlation_id: Option<&str>,
+        allow_agent_slots: bool,
+    ) -> Option<usize> {
+        let window = self.window_ms.unsigned_abs();
+        let eligible: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| {
+                if !allow_agent_slots && slot.has_agent_verdict {
+                    return false;
+                }
+                if slot.record.pid != pid {
+                    return false;
+                }
+                if timestamp_ms.abs_diff(slot.record.timestamp_ms) > window {
+                    return false;
+                }
+                // Reject match whenever both digests are present and disagree, even if paths match.
+                if let (Some(a), Some(b)) = (slot.record.target_sha256.as_deref(), sha256)
+                    && !a.eq_ignore_ascii_case(b)
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
+        if eligible.is_empty() {
+            return None;
+        }
+
+        // 1. Prefer native correlation identifier when present on both sides.
+        if let Some(cid) = correlation_id
+            && let Some(&idx) = eligible.iter().find(|&&i| {
+                self.slots[i]
+                    .correlation_id
+                    .as_deref()
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
+            })
+        {
+            return Some(idx);
+        }
+
+        // 2. Prefer exact SHA-256 digest match.
+        if let Some(digest) = sha256
+            && let Some(&idx) = eligible.iter().find(|&&i| {
+                self.slots[i]
+                    .record
+                    .target_sha256
+                    .as_deref()
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(digest))
+            })
+        {
+            return Some(idx);
+        }
+
+        // 3. Prefer exact normalized path match (with no digest conflict).
+        if let Some(p) = path {
+            let norm_p = normalise_match_path(p);
+            if let Some(&idx) = eligible.iter().find(|&&i| {
+                self.slots[i]
+                    .record
+                    .target_path
+                    .as_deref()
+                    .is_some_and(|existing| normalise_match_path(existing) == norm_p)
+            }) {
+                return Some(idx);
             }
-            if timestamp_ms.abs_diff(slot.record.timestamp_ms) > window.unsigned_abs() {
-                return false;
+        }
+
+        // 4. Targetless PID fallback (e.g. CI 3089 signer row lacking path/hash):
+        // ONLY merge when there is a single unambiguous buffered slot for this PID
+        // within the correlation window (regardless of digest mismatches on sibling slots).
+        let pid_window_count = self
+            .slots
+            .iter()
+            .filter(|slot| {
+                slot.record.pid == pid && timestamp_ms.abs_diff(slot.record.timestamp_ms) <= window
+            })
+            .count();
+        if pid_window_count == 1 && eligible.len() == 1 {
+            let idx = eligible[0];
+            let incoming_targetless = sha256.is_none() && path.is_none();
+            let slot_targetless = self.slots[idx].record.target_sha256.is_none()
+                && self.slots[idx].record.target_path.is_none();
+            if incoming_targetless || slot_targetless {
+                return Some(idx);
             }
-            if let (Some(a), Some(b)) = (slot.record.target_sha256.as_deref(), sha256)
-                && a.eq_ignore_ascii_case(b)
-            {
-                return true;
-            }
-            if let (Some(a), Some(b)) = (slot.record.target_path.as_deref(), path)
-                && normalise_match_path(a) == normalise_match_path(b)
-            {
-                return true;
-            }
-            // Fallback: same PID + within window when one side lacks path/hash (e.g. CI 3089 signer row).
-            (slot.record.target_sha256.is_none() && slot.record.target_path.is_none())
-                || (sha256.is_none() && path.is_none())
-        })
+        }
+        None
+    }
+}
+
+const fn native_outcome_rank(outcome: ScriptDecisionOutcome) -> u8 {
+    match outcome {
+        ScriptDecisionOutcome::Blocked
+        | ScriptDecisionOutcome::TimeoutBlocked
+        | ScriptDecisionOutcome::WeakEnforcement => 4,
+        ScriptDecisionOutcome::WouldBlock => 3,
+        ScriptDecisionOutcome::Constrained | ScriptDecisionOutcome::WouldConstrain => 2,
+        ScriptDecisionOutcome::Allowed
+        | ScriptDecisionOutcome::UncontrolledHost
+        | ScriptDecisionOutcome::TimeoutAllowed => 1,
     }
 }
 
@@ -584,8 +710,9 @@ pub struct ScriptE8SelfTestContext<'a> {
     pub executed_at_ms: i64,
     /// Policy settings under test.
     pub settings: &'a ScriptSettings,
-    /// Compiled policy evaluator under test.
-    pub evaluator: &'a Evaluator<'a>,
+    /// Compiled policy snapshot under test (couples the evaluator and policy document
+    /// so `policy_snapshot_hash` is derived from the exact policy evaluated).
+    pub snapshot: &'a Snapshot,
     /// Effective device state (mode/connectivity).
     pub device_state: &'a DeviceState,
     /// Latest PowerShell hardening compliance report (#94).
@@ -882,8 +1009,11 @@ impl ScriptE8SelfTest {
             .iter()
             .all(|p| p.status == SelfTestProbeStatus::Passed);
 
-        let policy_snapshot_hash =
-            compute_policy_snapshot_hash(ctx.settings, ctx.device_state.mode);
+        let policy_snapshot_hash = compute_policy_snapshot_hash(
+            ctx.snapshot.policy().document(),
+            ctx.settings,
+            ctx.device_state.mode,
+        );
 
         Ok(ScriptE8SelfTestReport {
             executed_at_ms: ctx.executed_at_ms,
@@ -923,7 +1053,7 @@ fn run_adapter_probe(
             &inv,
             &BTreeMap::<String, TargetIdentityOverride>::new(),
             ctx.settings,
-            ctx.evaluator,
+            ctx.snapshot.evaluator(),
             vars,
             vols,
             ctx.device_state,
@@ -1060,8 +1190,12 @@ fn probe_child_block(
     verdict.outcome == LolbinGuardOutcome::Block
 }
 
-fn compute_policy_snapshot_hash(settings: &ScriptSettings, mode: Mode) -> String {
-    let serialized = serde_json::to_vec(&(settings, mode)).unwrap_or_default();
+fn compute_policy_snapshot_hash(
+    document: &PolicyDocument,
+    settings: &ScriptSettings,
+    mode: Mode,
+) -> String {
+    let serialized = serde_json::to_vec(&(document, settings, mode)).unwrap_or_default();
     let digest = Sha256::digest(&serialized);
     let mut out = String::with_capacity(64);
     for b in digest {
@@ -1076,7 +1210,7 @@ mod tests {
     use super::*;
     use crate::scripts::amsi::AmsiTamperProbe;
     use crate::scripts::os_logging::{
-        InMemoryOsLoggingBackend, OsLoggingPlanner, TranscriptionOptions,
+        InMemoryOsLoggingBackend, OsLoggingEvidenceContext, OsLoggingPlanner, TranscriptionOptions,
     };
     use crate::scripts::powershell::{
         EffectiveLanguageMode, InMemorySystemProbe, PowerShellHardeningPlanner, WldpLockdownState,
@@ -1094,7 +1228,7 @@ mod tests {
         ScriptTypeId, ScriptTypeMode, ScriptTypePolicy,
     };
 
-    fn empty_enforce_policy() -> palisade_policy::validate::ValidatedPolicy {
+    fn empty_enforce_policy(revision: u64) -> palisade_policy::validate::ValidatedPolicy {
         let doc = PolicyDocument {
             schema_version: schema::CURRENT,
             policy: Policy {
@@ -1107,7 +1241,7 @@ mod tests {
                 ),
                 name: "Strict Default-Deny E8 Policy".to_owned(),
                 description: None,
-                revision: 1,
+                revision,
                 precedence_model: PrecedenceModel::DenyWins,
                 precedence_options: Default::default(),
                 mode: Mode::Enforce,
@@ -1139,22 +1273,26 @@ mod tests {
             source: NativeEventSource::CodeIntegrity,
             event_id: 3077,
             record_id: Some(101),
+            correlation_id: Some("corr-ci-1".to_owned()),
             timestamp_ms: 10_000,
             pid: 2222,
             target_path: Some(r"C:\Users\bob\Downloads\evil.vbs".to_owned()),
             target_sha256: Some(sha.clone()),
             signer_name: None,
+            cmdline_redacted: None,
             summary: Some("Code Integrity blocked script".to_owned()),
         });
         corr.ingest_native_event(NativeScriptEvent {
             source: NativeEventSource::CodeIntegrity,
             event_id: 3089,
             record_id: Some(102),
+            correlation_id: Some("corr-ci-1".to_owned()),
             timestamp_ms: 10_010,
             pid: 2222,
             target_path: None,
             target_sha256: None,
             signer_name: Some("Unsigned".to_owned()),
+            cmdline_redacted: None,
             summary: None,
         });
         corr.ingest_agent_verdict(AgentScriptVerdictRecord {
@@ -1187,9 +1325,119 @@ mod tests {
     }
 
     #[test]
+    fn correlator_preserves_distinct_agent_verdicts_rejects_digest_mismatch_and_upgrades_native() {
+        let mut corr = ScriptEventCorrelator::default();
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+
+        // 1. Standalone native event NEVER leaks unchecked `summary` into `cmdline_redacted`.
+        //    And when CI 3089 arrives BEFORE CI 3077, outcome upgrades to Blocked + notify_tray!
+        corr.ingest_native_event(NativeScriptEvent {
+            source: NativeEventSource::CodeIntegrity,
+            event_id: 3089,
+            record_id: Some(1),
+            correlation_id: Some("ci-order-1".to_owned()),
+            timestamp_ms: 1_000,
+            pid: 4001,
+            target_path: None,
+            target_sha256: None,
+            signer_name: Some("Unsigned".to_owned()),
+            cmdline_redacted: None,
+            summary: Some("RAW SECRET SUMMARY MUST NOT COPY".to_owned()),
+        });
+        corr.ingest_native_event(NativeScriptEvent {
+            source: NativeEventSource::CodeIntegrity,
+            event_id: 3077,
+            record_id: Some(2),
+            correlation_id: Some("ci-order-1".to_owned()),
+            timestamp_ms: 1_005,
+            pid: 4001,
+            target_path: Some(r"C:\Temp\drop.ps1".to_owned()),
+            target_sha256: Some(sha_a.clone()),
+            signer_name: None,
+            cmdline_redacted: None,
+            summary: None,
+        });
+        let native_only = corr.drain_all();
+        assert_eq!(native_only.len(), 1);
+        assert_eq!(native_only[0].outcome, ScriptDecisionOutcome::Blocked);
+        assert!(native_only[0].notify_tray);
+        assert!(native_only[0].cmdline_redacted.is_none());
+
+        // 2. Two distinct agent verdicts for the same PID & path stay separate.
+        corr.ingest_agent_verdict(AgentScriptVerdictRecord {
+            event_id: "evt-1".to_owned(),
+            timestamp_ms: 5_000,
+            pid: 5000,
+            script_type: "vbscript".to_owned(),
+            processor: "wscript.exe".to_owned(),
+            target_path: Some(r"C:\Temp\same.vbs".to_owned()),
+            target_sha256: Some(sha_a.clone()),
+            outcome: ScriptDecisionOutcome::Blocked,
+            rule_id: None,
+            policy_version: Some(1),
+            cmdline_redacted: None,
+            is_lolbin_pack_hit: false,
+            is_amsi_tamper: false,
+            lineage_summary: None,
+        });
+        corr.ingest_agent_verdict(AgentScriptVerdictRecord {
+            event_id: "evt-2".to_owned(),
+            timestamp_ms: 5_010,
+            pid: 5000,
+            script_type: "vbscript".to_owned(),
+            processor: "wscript.exe".to_owned(),
+            target_path: Some(r"C:\Temp\same.vbs".to_owned()),
+            target_sha256: Some(sha_a.clone()),
+            outcome: ScriptDecisionOutcome::Allowed,
+            rule_id: None,
+            policy_version: Some(1),
+            cmdline_redacted: None,
+            is_lolbin_pack_hit: false,
+            is_amsi_tamper: false,
+            lineage_summary: None,
+        });
+        assert_eq!(corr.buffered_count(), 2);
+
+        // 3. Targetless native event with 2 ambiguous pending slots for PID 5000 stays separate!
+        corr.ingest_native_event(NativeScriptEvent {
+            source: NativeEventSource::CodeIntegrity,
+            event_id: 3089,
+            record_id: Some(99),
+            correlation_id: None,
+            timestamp_ms: 5_020,
+            pid: 5000,
+            target_path: None,
+            target_sha256: None,
+            signer_name: Some("Ambiguous".to_owned()),
+            cmdline_redacted: None,
+            summary: None,
+        });
+        assert_eq!(corr.buffered_count(), 3);
+
+        // 4. Native event with same path but DIFFERENT SHA-256 must NOT merge with sha_a!
+        corr.ingest_native_event(NativeScriptEvent {
+            source: NativeEventSource::CodeIntegrity,
+            event_id: 3077,
+            record_id: Some(100),
+            correlation_id: None,
+            timestamp_ms: 5_030,
+            pid: 5000,
+            target_path: Some(r"C:\Temp\same.vbs".to_owned()),
+            target_sha256: Some(sha_b),
+            signer_name: None,
+            cmdline_redacted: None,
+            summary: None,
+        });
+        assert_eq!(corr.buffered_count(), 4);
+    }
+
+    #[test]
     fn e8_selftest_passes_on_hardened_host_and_fails_when_vbscript_flipped_to_audit() {
-        let pol = empty_enforce_policy();
-        let eval = Evaluator::new(&pol).unwrap();
+        let pol_v1 = empty_enforce_policy(1);
+        let snap_v1 = Snapshot::new(pol_v1, 1).unwrap();
+        let pol_v2 = empty_enforce_policy(2);
+        let snap_v2 = Snapshot::new(pol_v2, 2).unwrap();
         let settings = ScriptSettings {
             mode: ScriptMasterMode::Enforce,
             ..Default::default()
@@ -1203,10 +1451,14 @@ mod tests {
                 .unwrap();
 
         let mut log_backend = InMemoryOsLoggingBackend::new();
-        let log_report = OsLoggingPlanner::apply(
+        let log_report = OsLoggingPlanner::apply_with_evidence(
             &mut log_backend,
             &OsLoggingSettings::default(),
             &TranscriptionOptions::default(),
+            &OsLoggingEvidenceContext {
+                central_ps_log_forwarding_verified: true,
+                process_creation_audit_success_enabled: true,
+            },
         )
         .unwrap();
 
@@ -1241,7 +1493,7 @@ mod tests {
             host_id: "host-01",
             executed_at_ms: 1_700_000_000_000,
             settings: &settings,
-            evaluator: &eval,
+            snapshot: &snap_v1,
             device_state: &state,
             powershell_report: &ps_report,
             os_logging_report: &log_report,
@@ -1256,6 +1508,14 @@ mod tests {
         assert!(!report.non_representative);
         assert_eq!(report.ism_control_pass.get("ISM-1657"), Some(&true));
         assert_eq!(report.ism_control_pass.get("ISM-1622"), Some(&true));
+
+        // Policy snapshot hash distinguishes distinct compiled policies (even with same settings & mode).
+        let ctx_v2 = ScriptE8SelfTestContext {
+            snapshot: &snap_v2,
+            ..ctx
+        };
+        let report_v2 = ScriptE8SelfTest::run(&ctx_v2).unwrap();
+        assert_ne!(report.policy_snapshot_hash, report_v2.policy_snapshot_hash);
 
         // 2. Flipping vbscript to audit causes ISM-1657 to fail!
         let mut weakened = settings.clone();

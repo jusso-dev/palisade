@@ -279,6 +279,32 @@ impl SystemProbeBackend for InMemorySystemProbe {
 pub struct WindowsSystemProbe;
 
 #[cfg(windows)]
+mod win_reg_err {
+    use std::fmt;
+    use std::io;
+
+    /// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`.
+    const NOT_FOUND: i32 = 0x8007_0002_u32.cast_signed();
+    /// `HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)`.
+    const PATH_NOT_FOUND: i32 = 0x8007_0003_u32.cast_signed();
+    /// `HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)`.
+    const ACCESS_DENIED: i32 = 0x8007_0005_u32.cast_signed();
+
+    pub const fn is_not_found(code: i32) -> bool {
+        matches!(code, NOT_FOUND | PATH_NOT_FOUND)
+    }
+
+    pub fn to_io_error(context: &str, code: i32, err: &impl fmt::Display) -> io::Error {
+        let kind = match code {
+            NOT_FOUND | PATH_NOT_FOUND => io::ErrorKind::NotFound,
+            ACCESS_DENIED => io::ErrorKind::PermissionDenied,
+            _ => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, format!("{context}: {err} (HRESULT {code:#010x})"))
+    }
+}
+
+#[cfg(windows)]
 impl SystemProbeBackend for WindowsSystemProbe {
     fn query_optional_feature(&self, feature_name: &str) -> io::Result<OptionalFeatureState> {
         // Inspect well-known registry markers for PS v2 and NetFx3 without shelling out.
@@ -309,39 +335,50 @@ impl SystemProbeBackend for WindowsSystemProbe {
     }
 
     fn read_hklm_string(&self, subkey: &str, value_name: &str) -> io::Result<Option<String>> {
-        let Ok(key) = windows_registry::LOCAL_MACHINE.open(subkey) else {
-            return Ok(None);
+        let key = match windows_registry::LOCAL_MACHINE.open(subkey) {
+            Ok(k) => k,
+            Err(e) if win_reg_err::is_not_found(e.code().0) => return Ok(None),
+            Err(e) => return Err(win_reg_err::to_io_error(subkey, e.code().0, &e)),
         };
         match key.get_string(value_name) {
             Ok(v) => Ok(Some(v)),
-            Err(_) => Ok(None),
+            Err(e) if win_reg_err::is_not_found(e.code().0) => Ok(None),
+            Err(e) => Err(win_reg_err::to_io_error(value_name, e.code().0, &e)),
         }
     }
 
     fn read_hklm_dword(&self, subkey: &str, value_name: &str) -> io::Result<Option<u32>> {
-        let Ok(key) = windows_registry::LOCAL_MACHINE.open(subkey) else {
-            return Ok(None);
+        let key = match windows_registry::LOCAL_MACHINE.open(subkey) {
+            Ok(k) => k,
+            Err(e) if win_reg_err::is_not_found(e.code().0) => return Ok(None),
+            Err(e) => return Err(win_reg_err::to_io_error(subkey, e.code().0, &e)),
         };
         match key.get_u32(value_name) {
             Ok(v) => Ok(Some(v)),
-            Err(_) => Ok(None),
+            Err(e) if win_reg_err::is_not_found(e.code().0) => Ok(None),
+            Err(e) => Err(win_reg_err::to_io_error(value_name, e.code().0, &e)),
         }
     }
 
     fn write_hklm_string(&mut self, subkey: &str, value_name: &str, value: &str) -> io::Result<()> {
         let key = windows_registry::LOCAL_MACHINE
             .create(subkey)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .map_err(|e| win_reg_err::to_io_error(subkey, e.code().0, &e))?;
         key.set_string(value_name, value)
-            .map_err(|e| io::Error::other(e.to_string()))
+            .map_err(|e| win_reg_err::to_io_error(value_name, e.code().0, &e))
     }
 
     fn delete_hklm_value(&mut self, subkey: &str, value_name: &str) -> io::Result<()> {
-        let Ok(key) = windows_registry::LOCAL_MACHINE.create(subkey) else {
-            return Ok(());
+        let key = match windows_registry::LOCAL_MACHINE.create(subkey) {
+            Ok(k) => k,
+            Err(e) if win_reg_err::is_not_found(e.code().0) => return Ok(()),
+            Err(e) => return Err(win_reg_err::to_io_error(subkey, e.code().0, &e)),
         };
-        let _ = key.remove_value(value_name);
-        Ok(())
+        match key.remove_value(value_name) {
+            Ok(()) => Ok(()),
+            Err(e) if win_reg_err::is_not_found(e.code().0) => Ok(()),
+            Err(e) => Err(win_reg_err::to_io_error(value_name, e.code().0, &e)),
+        }
     }
 
     fn query_wldp_state(&self) -> io::Result<WldpLockdownState> {
@@ -355,24 +392,17 @@ impl SystemProbeBackend for WindowsSystemProbe {
     }
 
     fn measure_language_mode(&self) -> io::Result<EffectiveLanguageMode> {
-        if self
-            .read_hklm_string(os_ids::ENVIRONMENT_MACHINE_KEY, PS_LOCKDOWN_ENV_VAR)?
-            .as_deref()
-            == Some(PS_LOCKDOWN_CLM_VALUE)
-        {
-            return Ok(EffectiveLanguageMode::ConstrainedLanguage);
-        }
-        match self.query_wldp_state()? {
-            WldpLockdownState::Enforce | WldpLockdownState::Audit => {
-                Ok(EffectiveLanguageMode::ConstrainedLanguage)
-            }
-            WldpLockdownState::None => Ok(EffectiveLanguageMode::FullLanguage),
-            WldpLockdownState::Unknown => Ok(EffectiveLanguageMode::Unknown),
-        }
+        // Live standard-user session language mode must be measured by an
+        // actual PowerShell session probe (`$ExecutionContext.SessionState.LanguageMode`),
+        // not inferred from HKLM `__PSLockdownPolicy` or WLDP audit state alone.
+        Ok(EffectiveLanguageMode::Unknown)
     }
 
     fn list_process_modules(&self) -> io::Result<Vec<LoadedProcessModules>> {
-        Ok(Vec::new())
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "live Windows process-module enumeration for custom SMA detection is not wired in WindowsSystemProbe",
+        ))
     }
 }
 
@@ -612,11 +642,8 @@ impl PowerShellHardeningPlanner {
             backend.read_hklm_string(os_ids::ENVIRONMENT_MACHINE_KEY, PS_LOCKDOWN_ENV_VAR)?;
         let env_clm_active = ps_lockdown_env.as_deref() == Some(PS_LOCKDOWN_CLM_VALUE);
 
-        let wldp_drives_clm = native_ci_active
-            || matches!(
-                wldp_state,
-                WldpLockdownState::Enforce | WldpLockdownState::Audit
-            );
+        let wldp_drives_clm = wldp_state == WldpLockdownState::Enforce
+            || (native_ci_active && wldp_state == WldpLockdownState::Unknown);
         let clm_effective = measured_language_mode.is_constrained_or_stricter()
             || (measured_language_mode == EffectiveLanguageMode::Unknown
                 && (wldp_drives_clm || env_clm_active));
@@ -640,6 +667,11 @@ impl PowerShellHardeningPlanner {
                 feature_name: os_ids::PS_V2_FEATURE_NAME.to_owned(),
                 requires_approval: true,
             });
+        } else if ps_v2_feature == OptionalFeatureState::Unknown {
+            drift_findings.push(
+                "Windows PowerShell 2.0 optional feature state is unknown (cannot attest ISM-1621)."
+                    .to_owned(),
+            );
         }
         if ps_v2_root_feature == OptionalFeatureState::Enabled
             && planned_features.insert(os_ids::PS_V2_ROOT_FEATURE_NAME)
@@ -651,6 +683,11 @@ impl PowerShellHardeningPlanner {
                 feature_name: os_ids::PS_V2_ROOT_FEATURE_NAME.to_owned(),
                 requires_approval: true,
             });
+        } else if ps_v2_root_feature == OptionalFeatureState::Unknown {
+            drift_findings.push(
+                "Windows PowerShell 2.0 Root optional feature state is unknown (cannot attest ISM-1621)."
+                    .to_owned(),
+            );
         }
         if netfx3_feature == OptionalFeatureState::Enabled || netfx3_registry_installed {
             drift_findings.push(
@@ -665,6 +702,11 @@ impl PowerShellHardeningPlanner {
                     requires_approval: true,
                 });
             }
+        } else if netfx3_feature == OptionalFeatureState::Unknown {
+            drift_findings.push(
+                ".NET Framework 3.5 (NetFx3) optional feature state is unknown (cannot attest ISM-1655)."
+                    .to_owned(),
+            );
         }
 
         let clm_desired = matches!(
@@ -687,7 +729,7 @@ impl PowerShellHardeningPlanner {
                 });
             }
         } else if !settings.legacy_env_lockdown_fallback && env_clm_active && wldp_drives_clm {
-            // Native WLDP already enforces CLM cleanly; remove redundant weak env var.
+            // Native enforcing WLDP already enforces CLM cleanly; remove redundant weak env var.
             remediation_plan.push(PowerShellRemediationAction::ClearLockdownEnvVar);
         }
 
@@ -712,7 +754,11 @@ impl PowerShellHardeningPlanner {
             });
         }
 
-        let ism_1621_compliant = !v2_downgrade_possible && settings.block_v2_downgrade;
+        let ism_1621_compliant = ps_v2_feature == OptionalFeatureState::Disabled
+            && ps_v2_root_feature == OptionalFeatureState::Disabled
+            && !ps_v2_engine_registered
+            && !v2_downgrade_possible
+            && settings.block_v2_downgrade;
         let ism_1622_compliant = if clm_desired {
             measured_language_mode.is_constrained_or_stricter()
                 || (measured_language_mode == EffectiveLanguageMode::Unknown && wldp_drives_clm)
@@ -720,7 +766,7 @@ impl PowerShellHardeningPlanner {
             false
         };
         let ism_1655_compliant =
-            netfx3_feature != OptionalFeatureState::Enabled && !netfx3_registry_installed;
+            netfx3_feature == OptionalFeatureState::Disabled && !netfx3_registry_installed;
 
         Ok(PowerShellHardeningReport {
             wldp_state,
@@ -919,5 +965,49 @@ mod tests {
             evaluate_ps_policy_probe_file(r"C:\Scripts\normal.ps1", &settings, false),
             ProbeFileDecision::NotAProbe
         );
+    }
+
+    #[test]
+    fn wldp_audit_does_not_count_as_enforcement_and_preserves_lockdown_env() {
+        let mut probe = InMemorySystemProbe::new();
+        probe.wldp_state = WldpLockdownState::Audit;
+        probe.measured_language_mode = EffectiveLanguageMode::Unknown;
+        probe.set_string(
+            os_ids::ENVIRONMENT_MACHINE_KEY,
+            PS_LOCKDOWN_ENV_VAR,
+            PS_LOCKDOWN_CLM_VALUE,
+        );
+
+        let settings = PowerShellSettings {
+            legacy_env_lockdown_fallback: false,
+            ..Default::default()
+        };
+        let report = PowerShellHardeningPlanner::assess(&probe, &settings, true).unwrap();
+        assert!(!report.ism_1622_compliant);
+        assert!(report.clm_via_alternate_control_only);
+        assert!(
+            !report
+                .remediation_plan
+                .contains(&PowerShellRemediationAction::ClearLockdownEnvVar),
+            "Audit-only WLDP must not clear __PSLockdownPolicy=4"
+        );
+    }
+
+    #[test]
+    fn unknown_optional_features_do_not_pass_ism_1621_or_1655() {
+        let mut probe = InMemorySystemProbe::new();
+        probe.set_feature(os_ids::PS_V2_FEATURE_NAME, OptionalFeatureState::Unknown);
+        probe.set_feature(os_ids::NETFX3_FEATURE_NAME, OptionalFeatureState::Unknown);
+        probe.wldp_state = WldpLockdownState::Enforce;
+        probe.measured_language_mode = EffectiveLanguageMode::ConstrainedLanguage;
+
+        let report =
+            PowerShellHardeningPlanner::assess(&probe, &PowerShellSettings::default(), true)
+                .unwrap();
+        assert!(!report.ism_1621_compliant);
+        assert!(!report.ism_1655_compliant);
+        assert!(report.ism_1622_compliant);
+        assert!(report.drift_findings.iter().any(|d| d.contains("ISM-1621")));
+        assert!(report.drift_findings.iter().any(|d| d.contains("ISM-1655")));
     }
 }
