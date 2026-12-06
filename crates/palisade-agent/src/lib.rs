@@ -29,6 +29,7 @@ pub mod learning;
 pub mod lifecycle;
 pub mod logfile;
 pub mod mode;
+pub mod origin;
 pub mod override_session;
 #[path = "ffi/passphrase.rs"]
 mod passphrase;
@@ -47,6 +48,7 @@ pub mod subsystem;
 pub mod supervisor;
 pub mod tamper;
 pub mod telemetry;
+pub mod trust;
 pub mod update;
 pub mod watchdog;
 pub mod windows;
