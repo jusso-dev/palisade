@@ -2421,517 +2421,519 @@
 <a href=#2421 id=2421 data-nosnippet>2421</a>        ]
 <a href=#2422 id=2422 data-nosnippet>2422</a>        .concat();
 <a href=#2423 id=2423 data-nosnippet>2423</a>        <span class="kw">let </span>access_key = [<span class="string">"AK"</span>, <span class="string">"IA"</span>, <span class="string">"IOSFODNN7EXAMPLE"</span>].concat();
-<a href=#2424 id=2424 data-nosnippet>2424</a>        <span class="kw">let </span>cloud_api_key = [<span class="string">"AI"</span>, <span class="string">"za"</span>, <span class="string">"SyDaGmWKa4JsXZ-HjGw7ISLn_3xamBGewQe"</span>].concat();
-<a href=#2425 id=2425 data-nosnippet>2425</a>        <span class="kw">let </span>storage_key = [<span class="string">"dGVzdGFj"</span>, <span class="string">"Y291bnRrZXk="</span>].concat();
-<a href=#2426 id=2426 data-nosnippet>2426</a>        <span class="kw">let </span>pem_begin = [<span class="string">"-----BEGIN "</span>, <span class="string">"RSA PRIVATE KEY-----"</span>].concat();
-<a href=#2427 id=2427 data-nosnippet>2427</a>        <span class="kw">let </span>pem_body = [<span class="string">"MIIEowIB"</span>, <span class="string">"AAKCAQEA"</span>].concat();
-<a href=#2428 id=2428 data-nosnippet>2428</a>        <span class="kw">let </span>pem_end = [<span class="string">"-----END "</span>, <span class="string">"RSA PRIVATE KEY-----"</span>].concat();
-<a href=#2429 id=2429 data-nosnippet>2429</a>
-<a href=#2430 id=2430 data-nosnippet>2430</a>        <span class="kw">let </span>sample = <span class="macro">format!</span>(
-<a href=#2431 id=2431 data-nosnippet>2431</a>            <span class="string">"ConvertTo-SecureString 'SuperS3cret!' -AsPlainText -Force; \
-<a href=#2432 id=2432 data-nosnippet>2432</a>             curl -H \"Authorization: Bearer {jwt}\" https://api.example; \
-<a href=#2433 id=2433 data-nosnippet>2433</a>             key={access_key} \
-<a href=#2434 id=2434 data-nosnippet>2434</a>             api={cloud_api_key} \
-<a href=#2435 id=2435 data-nosnippet>2435</a>             Server=db;User Id=sa;Password=DbPass!99;AccountKey={storage_key}; \
-<a href=#2436 id=2436 data-nosnippet>2436</a>             net user alice MyNewPass123 \
-<a href=#2437 id=2437 data-nosnippet>2437</a>             postgres://admin:PgS3cret@db.internal/app \
-<a href=#2438 id=2438 data-nosnippet>2438</a>             {pem_begin}\n{pem_body}\n{pem_end}"
-<a href=#2439 id=2439 data-nosnippet>2439</a>        </span>);
-<a href=#2440 id=2440 data-nosnippet>2440</a>        <span class="kw">let </span>res = redactor.redact(<span class="kw-2">&amp;</span>sample);
-<a href=#2441 id=2441 data-nosnippet>2441</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"SuperS3cret!"</span>));
-<a href=#2442 id=2442 data-nosnippet>2442</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>jwt));
-<a href=#2443 id=2443 data-nosnippet>2443</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>access_key));
-<a href=#2444 id=2444 data-nosnippet>2444</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>cloud_api_key));
-<a href=#2445 id=2445 data-nosnippet>2445</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"DbPass!99"</span>));
-<a href=#2446 id=2446 data-nosnippet>2446</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>storage_key));
-<a href=#2447 id=2447 data-nosnippet>2447</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"MyNewPass123"</span>));
-<a href=#2448 id=2448 data-nosnippet>2448</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"PgS3cret"</span>));
-<a href=#2449 id=2449 data-nosnippet>2449</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>pem_body));
-<a href=#2450 id=2450 data-nosnippet>2450</a>        <span class="macro">assert!</span>(res.redacted_count &gt;= <span class="number">8</span>);
-<a href=#2451 id=2451 data-nosnippet>2451</a>        <span class="macro">assert!</span>(res.text.contains(<span class="string">"[REDACTED:ps_secure_string:"</span>));
-<a href=#2452 id=2452 data-nosnippet>2452</a>        <span class="macro">assert!</span>(res.text.contains(<span class="string">"[REDACTED:private_key_pem:"</span>));
-<a href=#2453 id=2453 data-nosnippet>2453</a>    }
-<a href=#2454 id=2454 data-nosnippet>2454</a>
-<a href=#2455 id=2455 data-nosnippet>2455</a>    <span class="attr">#[test]
-<a href=#2456 id=2456 data-nosnippet>2456</a>    </span><span class="kw">fn </span>redactor_handles_quoted_separators_and_eof_markers_safely() {
-<a href=#2457 id=2457 data-nosnippet>2457</a>        <span class="kw">let </span>redactor = EnhancedScriptRedactor::default();
-<a href=#2458 id=2458 data-nosnippet>2458</a>        <span class="kw">let </span>quoted_sep = <span class="string">"ConvertTo-SecureString 'Pa;ss|word!' -AsPlainText -Force; Write-Host ok"</span>;
-<a href=#2459 id=2459 data-nosnippet>2459</a>        <span class="kw">let </span>res = redactor.redact(quoted_sep);
-<a href=#2460 id=2460 data-nosnippet>2460</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"Pa;ss|word!"</span>));
-<a href=#2461 id=2461 data-nosnippet>2461</a>        <span class="macro">assert!</span>(res.text.contains(<span class="string">"[REDACTED:ps_secure_string:"</span>));
-<a href=#2462 id=2462 data-nosnippet>2462</a>        <span class="macro">assert!</span>(res.text.contains(<span class="string">"Write-Host ok"</span>));
-<a href=#2463 id=2463 data-nosnippet>2463</a>
-<a href=#2464 id=2464 data-nosnippet>2464</a>        <span class="comment">// Trailing empty markers at EOF must never panic.
-<a href=#2465 id=2465 data-nosnippet>2465</a>        </span><span class="kw">let _ </span>= redactor.redact(<span class="string">"Authorization: Bearer "</span>);
-<a href=#2466 id=2466 data-nosnippet>2466</a>        <span class="kw">let _ </span>= redactor.redact(<span class="string">"AccountKey="</span>);
-<a href=#2467 id=2467 data-nosnippet>2467</a>        <span class="kw">let _ </span>= redactor.redact(<span class="string">"val=a=b:c=d:e=f"</span>);
-<a href=#2468 id=2468 data-nosnippet>2468</a>    }
-<a href=#2469 id=2469 data-nosnippet>2469</a>
-<a href=#2470 id=2470 data-nosnippet>2470</a>    <span class="attr">#[test]
-<a href=#2471 id=2471 data-nosnippet>2471</a>    </span><span class="kw">fn </span>parses_classic_ps_400_v2_downgrade_and_403_stop() {
-<a href=#2472 id=2472 data-nosnippet>2472</a>        <span class="kw">let </span>redactor = EnhancedScriptRedactor::default();
-<a href=#2473 id=2473 data-nosnippet>2473</a>        <span class="kw">let </span>payload_v2 = <span class="string">"\
-<a href=#2474 id=2474 data-nosnippet>2474</a>EngineVersion=2.0
-<a href=#2475 id=2475 data-nosnippet>2475</a>HostName=ConsoleHost
-<a href=#2476 id=2476 data-nosnippet>2476</a>HostVersion=2.0
-<a href=#2477 id=2477 data-nosnippet>2477</a>HostApplication=powershell.exe -Version 2 -Command ConvertTo-SecureString 'Sec123' -AsPlainText -Force
-<a href=#2478 id=2478 data-nosnippet>2478</a>NewEngineState=Available
-<a href=#2479 id=2479 data-nosnippet>2479</a>PreviousEngineState=None"</span>;
-<a href=#2480 id=2480 data-nosnippet>2480</a>        <span class="kw">let </span>ev = parse_ps_lifecycle_event(<span class="number">400</span>, payload_v2, <span class="number">3333</span>, <span class="number">1_700_000_000_000</span>, <span class="kw-2">&amp;</span>redactor)
-<a href=#2481 id=2481 data-nosnippet>2481</a>            .expect(<span class="string">"must parse 400"</span>);
-<a href=#2482 id=2482 data-nosnippet>2482</a>        <span class="macro">assert!</span>(ev.is_v2_downgrade);
-<a href=#2483 id=2483 data-nosnippet>2483</a>        <span class="macro">assert_eq!</span>(ev.engine_version.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"2.0"</span>));
-<a href=#2484 id=2484 data-nosnippet>2484</a>        <span class="macro">assert!</span>(
-<a href=#2485 id=2485 data-nosnippet>2485</a>            !ev.host_application_redacted
-<a href=#2486 id=2486 data-nosnippet>2486</a>                .as_deref()
-<a href=#2487 id=2487 data-nosnippet>2487</a>                .unwrap()
-<a href=#2488 id=2488 data-nosnippet>2488</a>                .contains(<span class="string">"Sec123"</span>)
-<a href=#2489 id=2489 data-nosnippet>2489</a>        );
-<a href=#2490 id=2490 data-nosnippet>2490</a>
-<a href=#2491 id=2491 data-nosnippet>2491</a>        <span class="kw">let </span>payload_v5 = <span class="string">"EngineVersion=5.1.22621.2506\nNewEngineState=Stopped"</span>;
-<a href=#2492 id=2492 data-nosnippet>2492</a>        <span class="kw">let </span>ev_stop = parse_ps_lifecycle_event(<span class="number">403</span>, payload_v5, <span class="number">3334</span>, <span class="number">1_700_000_001_000</span>, <span class="kw-2">&amp;</span>redactor)
-<a href=#2493 id=2493 data-nosnippet>2493</a>            .expect(<span class="string">"must parse 403"</span>);
-<a href=#2494 id=2494 data-nosnippet>2494</a>        <span class="macro">assert!</span>(!ev_stop.is_v2_downgrade);
-<a href=#2495 id=2495 data-nosnippet>2495</a>        <span class="macro">assert_eq!</span>(ev_stop.event_id, <span class="number">403</span>);
-<a href=#2496 id=2496 data-nosnippet>2496</a>    }
-<a href=#2497 id=2497 data-nosnippet>2497</a>
-<a href=#2498 id=2498 data-nosnippet>2498</a>    <span class="attr">#[test]
-<a href=#2499 id=2499 data-nosnippet>2499</a>    </span><span class="kw">fn </span>reassembles_out_of_order_4104_blocks_and_never_dedups_blocked() {
-<a href=#2500 id=2500 data-nosnippet>2500</a>        <span class="kw">let </span><span class="kw-2">mut </span>reassembler = ScriptBlockReassembler::default();
-<a href=#2501 id=2501 data-nosnippet>2501</a>        <span class="kw">let </span>part2 = ScriptBlockFragment {
-<a href=#2502 id=2502 data-nosnippet>2502</a>            pid: <span class="number">900</span>,
-<a href=#2503 id=2503 data-nosnippet>2503</a>            script_block_id: <span class="string">"blk-1"</span>.to_owned(),
-<a href=#2504 id=2504 data-nosnippet>2504</a>            message_number: <span class="number">2</span>,
-<a href=#2505 id=2505 data-nosnippet>2505</a>            message_total: <span class="number">2</span>,
-<a href=#2506 id=2506 data-nosnippet>2506</a>            text: <span class="string">"Write-Host 'done'"</span>.to_owned(),
-<a href=#2507 id=2507 data-nosnippet>2507</a>            path: <span class="prelude-val">Some</span>(<span class="string">r"C:\Scripts\big.ps1"</span>.to_owned()),
-<a href=#2508 id=2508 data-nosnippet>2508</a>            user: <span class="prelude-val">Some</span>(<span class="string">"S-1-5-21-1001"</span>.to_owned()),
-<a href=#2509 id=2509 data-nosnippet>2509</a>            timestamp_ms: <span class="number">10_000</span>,
-<a href=#2510 id=2510 data-nosnippet>2510</a>            is_blocked: <span class="bool-val">false</span>,
-<a href=#2511 id=2511 data-nosnippet>2511</a>        };
-<a href=#2512 id=2512 data-nosnippet>2512</a>        <span class="macro">assert!</span>(reassembler.ingest(part2).completed.is_none());
-<a href=#2513 id=2513 data-nosnippet>2513</a>        <span class="macro">assert_eq!</span>(reassembler.inflight_count(), <span class="number">1</span>);
-<a href=#2514 id=2514 data-nosnippet>2514</a>
-<a href=#2515 id=2515 data-nosnippet>2515</a>        <span class="kw">let </span>part1 = ScriptBlockFragment {
-<a href=#2516 id=2516 data-nosnippet>2516</a>            pid: <span class="number">900</span>,
-<a href=#2517 id=2517 data-nosnippet>2517</a>            script_block_id: <span class="string">"blk-1"</span>.to_owned(),
-<a href=#2518 id=2518 data-nosnippet>2518</a>            message_number: <span class="number">1</span>,
-<a href=#2519 id=2519 data-nosnippet>2519</a>            message_total: <span class="number">2</span>,
-<a href=#2520 id=2520 data-nosnippet>2520</a>            text: <span class="string">"ConvertTo-SecureString 'TopSecret' -AsPlainText -Force; "</span>.to_owned(),
-<a href=#2521 id=2521 data-nosnippet>2521</a>            path: <span class="prelude-val">Some</span>(<span class="string">r"C:\Scripts\big.ps1"</span>.to_owned()),
-<a href=#2522 id=2522 data-nosnippet>2522</a>            user: <span class="prelude-val">Some</span>(<span class="string">"S-1-5-21-1001"</span>.to_owned()),
-<a href=#2523 id=2523 data-nosnippet>2523</a>            timestamp_ms: <span class="number">10_100</span>,
-<a href=#2524 id=2524 data-nosnippet>2524</a>            is_blocked: <span class="bool-val">false</span>,
-<a href=#2525 id=2525 data-nosnippet>2525</a>        };
-<a href=#2526 id=2526 data-nosnippet>2526</a>        <span class="kw">let </span>done = reassembler.ingest(part1).completed.expect(<span class="string">"reassembled"</span>);
-<a href=#2527 id=2527 data-nosnippet>2527</a>        <span class="macro">assert!</span>(!done.incomplete);
-<a href=#2528 id=2528 data-nosnippet>2528</a>        <span class="macro">assert!</span>(!done.deduplicated);
-<a href=#2529 id=2529 data-nosnippet>2529</a>        <span class="macro">assert!</span>(done.sha256.is_some());
-<a href=#2530 id=2530 data-nosnippet>2530</a>        <span class="macro">assert_eq!</span>(done.parts_received, <span class="number">2</span>);
-<a href=#2531 id=2531 data-nosnippet>2531</a>        <span class="macro">assert!</span>(!done.text.as_deref().unwrap().contains(<span class="string">"TopSecret"</span>));
-<a href=#2532 id=2532 data-nosnippet>2532</a>
-<a href=#2533 id=2533 data-nosnippet>2533</a>        <span class="comment">// Second identical allowed block within dedup window is marked deduplicated
-<a href=#2534 id=2534 data-nosnippet>2534</a>        </span><span class="kw">let </span>dup_allowed = ScriptBlockFragment {
-<a href=#2535 id=2535 data-nosnippet>2535</a>            pid: <span class="number">901</span>,
-<a href=#2536 id=2536 data-nosnippet>2536</a>            script_block_id: <span class="string">"blk-2"</span>.to_owned(),
-<a href=#2537 id=2537 data-nosnippet>2537</a>            message_number: <span class="number">1</span>,
-<a href=#2538 id=2538 data-nosnippet>2538</a>            message_total: <span class="number">1</span>,
-<a href=#2539 id=2539 data-nosnippet>2539</a>            text: <span class="string">"ConvertTo-SecureString 'TopSecret' -AsPlainText -Force; Write-Host 'done'"
-<a href=#2540 id=2540 data-nosnippet>2540</a>                </span>.to_owned(),
-<a href=#2541 id=2541 data-nosnippet>2541</a>            path: <span class="prelude-val">None</span>,
-<a href=#2542 id=2542 data-nosnippet>2542</a>            user: <span class="prelude-val">Some</span>(<span class="string">"S-1-5-21-1001"</span>.to_owned()),
-<a href=#2543 id=2543 data-nosnippet>2543</a>            timestamp_ms: <span class="number">20_000</span>,
-<a href=#2544 id=2544 data-nosnippet>2544</a>            is_blocked: <span class="bool-val">false</span>,
-<a href=#2545 id=2545 data-nosnippet>2545</a>        };
-<a href=#2546 id=2546 data-nosnippet>2546</a>        <span class="macro">assert!</span>(
-<a href=#2547 id=2547 data-nosnippet>2547</a>            reassembler
-<a href=#2548 id=2548 data-nosnippet>2548</a>                .ingest(dup_allowed)
-<a href=#2549 id=2549 data-nosnippet>2549</a>                .completed
-<a href=#2550 id=2550 data-nosnippet>2550</a>                .unwrap()
-<a href=#2551 id=2551 data-nosnippet>2551</a>                .deduplicated
-<a href=#2552 id=2552 data-nosnippet>2552</a>        );
-<a href=#2553 id=2553 data-nosnippet>2553</a>
-<a href=#2554 id=2554 data-nosnippet>2554</a>        <span class="comment">// Identical BLOCKED block is NEVER deduplicated!
-<a href=#2555 id=2555 data-nosnippet>2555</a>        </span><span class="kw">let </span>dup_blocked = ScriptBlockFragment {
-<a href=#2556 id=2556 data-nosnippet>2556</a>            pid: <span class="number">902</span>,
-<a href=#2557 id=2557 data-nosnippet>2557</a>            script_block_id: <span class="string">"blk-3"</span>.to_owned(),
-<a href=#2558 id=2558 data-nosnippet>2558</a>            message_number: <span class="number">1</span>,
-<a href=#2559 id=2559 data-nosnippet>2559</a>            message_total: <span class="number">1</span>,
-<a href=#2560 id=2560 data-nosnippet>2560</a>            text: <span class="string">"ConvertTo-SecureString 'TopSecret' -AsPlainText -Force; Write-Host 'done'"
-<a href=#2561 id=2561 data-nosnippet>2561</a>                </span>.to_owned(),
-<a href=#2562 id=2562 data-nosnippet>2562</a>            path: <span class="prelude-val">None</span>,
-<a href=#2563 id=2563 data-nosnippet>2563</a>            user: <span class="prelude-val">Some</span>(<span class="string">"S-1-5-21-1001"</span>.to_owned()),
-<a href=#2564 id=2564 data-nosnippet>2564</a>            timestamp_ms: <span class="number">21_000</span>,
-<a href=#2565 id=2565 data-nosnippet>2565</a>            is_blocked: <span class="bool-val">true</span>,
-<a href=#2566 id=2566 data-nosnippet>2566</a>        };
-<a href=#2567 id=2567 data-nosnippet>2567</a>        <span class="macro">assert!</span>(
-<a href=#2568 id=2568 data-nosnippet>2568</a>            !reassembler
-<a href=#2569 id=2569 data-nosnippet>2569</a>                .ingest(dup_blocked)
-<a href=#2570 id=2570 data-nosnippet>2570</a>                .completed
-<a href=#2571 id=2571 data-nosnippet>2571</a>                .unwrap()
-<a href=#2572 id=2572 data-nosnippet>2572</a>                .deduplicated
-<a href=#2573 id=2573 data-nosnippet>2573</a>        );
-<a href=#2574 id=2574 data-nosnippet>2574</a>    }
-<a href=#2575 id=2575 data-nosnippet>2575</a>
-<a href=#2576 id=2576 data-nosnippet>2576</a>    <span class="attr">#[test]
-<a href=#2577 id=2577 data-nosnippet>2577</a>    </span><span class="kw">fn </span>reassembler_emits_evicted_blocked_block_omits_sha_when_off_and_bounds_dedup() {
-<a href=#2578 id=2578 data-nosnippet>2578</a>        <span class="comment">// 1. Capacity eviction of a blocked in-flight block emits it as incomplete.
-<a href=#2579 id=2579 data-nosnippet>2579</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>cap1 = ScriptBlockReassembler::new(
-<a href=#2580 id=2580 data-nosnippet>2580</a>            <span class="number">1</span>,
-<a href=#2581 id=2581 data-nosnippet>2581</a>            <span class="number">30_000</span>,
-<a href=#2582 id=2582 data-nosnippet>2582</a>            <span class="number">60_000</span>,
-<a href=#2583 id=2583 data-nosnippet>2583</a>            ScriptBlockCaptureMode::HashOnly,
-<a href=#2584 id=2584 data-nosnippet>2584</a>            EnhancedScriptRedactor::default(),
-<a href=#2585 id=2585 data-nosnippet>2585</a>        )
-<a href=#2586 id=2586 data-nosnippet>2586</a>        .with_max_recent_allowed(<span class="number">2</span>);
-<a href=#2587 id=2587 data-nosnippet>2587</a>
-<a href=#2588 id=2588 data-nosnippet>2588</a>        <span class="kw">let </span>out1 = cap1.ingest(ScriptBlockFragment {
-<a href=#2589 id=2589 data-nosnippet>2589</a>            pid: <span class="number">1</span>,
-<a href=#2590 id=2590 data-nosnippet>2590</a>            script_block_id: <span class="string">"blocked-evict"</span>.to_owned(),
-<a href=#2591 id=2591 data-nosnippet>2591</a>            message_number: <span class="number">1</span>,
-<a href=#2592 id=2592 data-nosnippet>2592</a>            message_total: <span class="number">2</span>,
-<a href=#2593 id=2593 data-nosnippet>2593</a>            text: <span class="string">"Invoke-Expression $bad"</span>.to_owned(),
-<a href=#2594 id=2594 data-nosnippet>2594</a>            path: <span class="prelude-val">None</span>,
-<a href=#2595 id=2595 data-nosnippet>2595</a>            user: <span class="prelude-val">Some</span>(<span class="string">"u1"</span>.to_owned()),
-<a href=#2596 id=2596 data-nosnippet>2596</a>            timestamp_ms: <span class="number">1_000</span>,
-<a href=#2597 id=2597 data-nosnippet>2597</a>            is_blocked: <span class="bool-val">true</span>,
-<a href=#2598 id=2598 data-nosnippet>2598</a>        });
-<a href=#2599 id=2599 data-nosnippet>2599</a>        <span class="macro">assert!</span>(out1.completed.is_none());
-<a href=#2600 id=2600 data-nosnippet>2600</a>        <span class="macro">assert!</span>(out1.evicted_blocked.is_empty());
-<a href=#2601 id=2601 data-nosnippet>2601</a>
-<a href=#2602 id=2602 data-nosnippet>2602</a>        <span class="kw">let </span>out2 = cap1.ingest(ScriptBlockFragment {
-<a href=#2603 id=2603 data-nosnippet>2603</a>            pid: <span class="number">2</span>,
-<a href=#2604 id=2604 data-nosnippet>2604</a>            script_block_id: <span class="string">"new-block"</span>.to_owned(),
-<a href=#2605 id=2605 data-nosnippet>2605</a>            message_number: <span class="number">1</span>,
-<a href=#2606 id=2606 data-nosnippet>2606</a>            message_total: <span class="number">2</span>,
-<a href=#2607 id=2607 data-nosnippet>2607</a>            text: <span class="string">"Write-Host 'hi'"</span>.to_owned(),
-<a href=#2608 id=2608 data-nosnippet>2608</a>            path: <span class="prelude-val">None</span>,
-<a href=#2609 id=2609 data-nosnippet>2609</a>            user: <span class="prelude-val">Some</span>(<span class="string">"u2"</span>.to_owned()),
-<a href=#2610 id=2610 data-nosnippet>2610</a>            timestamp_ms: <span class="number">2_000</span>,
-<a href=#2611 id=2611 data-nosnippet>2611</a>            is_blocked: <span class="bool-val">false</span>,
-<a href=#2612 id=2612 data-nosnippet>2612</a>        });
-<a href=#2613 id=2613 data-nosnippet>2613</a>        <span class="macro">assert_eq!</span>(out2.evicted_blocked.len(), <span class="number">1</span>);
-<a href=#2614 id=2614 data-nosnippet>2614</a>        <span class="macro">assert_eq!</span>(out2.evicted_blocked[<span class="number">0</span>].script_block_id, <span class="string">"blocked-evict"</span>);
-<a href=#2615 id=2615 data-nosnippet>2615</a>        <span class="macro">assert!</span>(out2.evicted_blocked[<span class="number">0</span>].incomplete);
-<a href=#2616 id=2616 data-nosnippet>2616</a>        <span class="macro">assert!</span>(out2.evicted_blocked[<span class="number">0</span>].sha256.is_some());
-<a href=#2617 id=2617 data-nosnippet>2617</a>
-<a href=#2618 id=2618 data-nosnippet>2618</a>        <span class="comment">// 2. Bounded recent_allowed cache never exceeds configured capacity.
-<a href=#2619 id=2619 data-nosnippet>2619</a>        </span><span class="kw">for </span>idx <span class="kw">in </span><span class="number">0</span>..<span class="number">5 </span>{
-<a href=#2620 id=2620 data-nosnippet>2620</a>            <span class="kw">let _ </span>= cap1.ingest(ScriptBlockFragment {
-<a href=#2621 id=2621 data-nosnippet>2621</a>                pid: <span class="number">10 </span>+ idx,
-<a href=#2622 id=2622 data-nosnippet>2622</a>                script_block_id: <span class="macro">format!</span>(<span class="string">"single-{idx}"</span>),
-<a href=#2623 id=2623 data-nosnippet>2623</a>                message_number: <span class="number">1</span>,
-<a href=#2624 id=2624 data-nosnippet>2624</a>                message_total: <span class="number">1</span>,
-<a href=#2625 id=2625 data-nosnippet>2625</a>                text: <span class="macro">format!</span>(<span class="string">"Write-Output {idx}"</span>),
-<a href=#2626 id=2626 data-nosnippet>2626</a>                path: <span class="prelude-val">None</span>,
-<a href=#2627 id=2627 data-nosnippet>2627</a>                user: <span class="prelude-val">Some</span>(<span class="string">"u1"</span>.to_owned()),
-<a href=#2628 id=2628 data-nosnippet>2628</a>                timestamp_ms: <span class="number">3_000 </span>+ i64::from(idx),
-<a href=#2629 id=2629 data-nosnippet>2629</a>                is_blocked: <span class="bool-val">false</span>,
-<a href=#2630 id=2630 data-nosnippet>2630</a>            });
-<a href=#2631 id=2631 data-nosnippet>2631</a>        }
-<a href=#2632 id=2632 data-nosnippet>2632</a>        <span class="macro">assert!</span>(cap1.recent_allowed_len() &lt;= <span class="number">2</span>);
-<a href=#2633 id=2633 data-nosnippet>2633</a>
-<a href=#2634 id=2634 data-nosnippet>2634</a>        <span class="comment">// 3. ScriptBlockCaptureMode::Off omits sha256 and text.
-<a href=#2635 id=2635 data-nosnippet>2635</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>off_mode = ScriptBlockReassembler::new(
-<a href=#2636 id=2636 data-nosnippet>2636</a>            <span class="number">4</span>,
-<a href=#2637 id=2637 data-nosnippet>2637</a>            <span class="number">30_000</span>,
-<a href=#2638 id=2638 data-nosnippet>2638</a>            <span class="number">0</span>,
-<a href=#2639 id=2639 data-nosnippet>2639</a>            ScriptBlockCaptureMode::Off,
-<a href=#2640 id=2640 data-nosnippet>2640</a>            EnhancedScriptRedactor::default(),
-<a href=#2641 id=2641 data-nosnippet>2641</a>        );
-<a href=#2642 id=2642 data-nosnippet>2642</a>        <span class="kw">let </span>blk = off_mode
-<a href=#2643 id=2643 data-nosnippet>2643</a>            .ingest(ScriptBlockFragment {
-<a href=#2644 id=2644 data-nosnippet>2644</a>                pid: <span class="number">99</span>,
-<a href=#2645 id=2645 data-nosnippet>2645</a>                script_block_id: <span class="string">"off-1"</span>.to_owned(),
-<a href=#2646 id=2646 data-nosnippet>2646</a>                message_number: <span class="number">1</span>,
-<a href=#2647 id=2647 data-nosnippet>2647</a>                message_total: <span class="number">1</span>,
-<a href=#2648 id=2648 data-nosnippet>2648</a>                text: <span class="string">"Get-Date"</span>.to_owned(),
-<a href=#2649 id=2649 data-nosnippet>2649</a>                path: <span class="prelude-val">None</span>,
-<a href=#2650 id=2650 data-nosnippet>2650</a>                user: <span class="prelude-val">None</span>,
-<a href=#2651 id=2651 data-nosnippet>2651</a>                timestamp_ms: <span class="number">1_000</span>,
-<a href=#2652 id=2652 data-nosnippet>2652</a>                is_blocked: <span class="bool-val">false</span>,
-<a href=#2653 id=2653 data-nosnippet>2653</a>            })
-<a href=#2654 id=2654 data-nosnippet>2654</a>            .completed
-<a href=#2655 id=2655 data-nosnippet>2655</a>            .unwrap();
-<a href=#2656 id=2656 data-nosnippet>2656</a>        <span class="macro">assert!</span>(blk.sha256.is_none());
-<a href=#2657 id=2657 data-nosnippet>2657</a>        <span class="macro">assert!</span>(blk.text.is_none());
-<a href=#2658 id=2658 data-nosnippet>2658</a>    }
-<a href=#2659 id=2659 data-nosnippet>2659</a>
-<a href=#2660 id=2660 data-nosnippet>2660</a>    <span class="attr">#[test]
-<a href=#2661 id=2661 data-nosnippet>2661</a>    </span><span class="kw">fn </span>redacts_large_base64_high_entropy_and_custom_patterns_and_flushes_expired_4104() {
-<a href=#2662 id=2662 data-nosnippet>2662</a>        <span class="kw">let </span>redactor = EnhancedScriptRedactor::new(<span class="number">128</span>, <span class="kw-2">&amp;</span>[<span class="string">"CORP-SECRET-[0-9]{6}"</span>]).unwrap();
-<a href=#2663 id=2663 data-nosnippet>2663</a>        <span class="kw">let </span>big_b64 = <span class="string">"A"</span>.repeat(<span class="number">200</span>);
-<a href=#2664 id=2664 data-nosnippet>2664</a>        <span class="kw">let </span>high_ent = [<span class="string">"xK9mP2vQ"</span>, <span class="string">"7nR4wL8z"</span>, <span class="string">"B3cF6jH1"</span>, <span class="string">"tY5dG0sA"</span>].concat();
-<a href=#2665 id=2665 data-nosnippet>2665</a>        <span class="kw">let </span>input = <span class="macro">format!</span>(<span class="string">"blob={big_b64} custom=CORP-SECRET-987654 token={high_ent}"</span>);
-<a href=#2666 id=2666 data-nosnippet>2666</a>        <span class="kw">let </span>res = redactor.redact(<span class="kw-2">&amp;</span>input);
-<a href=#2667 id=2667 data-nosnippet>2667</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>big_b64));
-<a href=#2668 id=2668 data-nosnippet>2668</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"CORP-SECRET-987654"</span>));
-<a href=#2669 id=2669 data-nosnippet>2669</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>high_ent));
-<a href=#2670 id=2670 data-nosnippet>2670</a>        <span class="macro">assert!</span>(res.text.contains(<span class="string">"[REDACTED:large_base64:"</span>));
-<a href=#2671 id=2671 data-nosnippet>2671</a>
-<a href=#2672 id=2672 data-nosnippet>2672</a>        <span class="comment">// Incomplete 4104 flushes after timeout_ms
-<a href=#2673 id=2673 data-nosnippet>2673</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>reassembler = ScriptBlockReassembler::new(
-<a href=#2674 id=2674 data-nosnippet>2674</a>            <span class="number">16</span>,
-<a href=#2675 id=2675 data-nosnippet>2675</a>            <span class="number">5_000</span>,
-<a href=#2676 id=2676 data-nosnippet>2676</a>            <span class="number">0</span>,
-<a href=#2677 id=2677 data-nosnippet>2677</a>            ScriptBlockCaptureMode::Truncated,
-<a href=#2678 id=2678 data-nosnippet>2678</a>            EnhancedScriptRedactor::default(),
-<a href=#2679 id=2679 data-nosnippet>2679</a>        );
-<a href=#2680 id=2680 data-nosnippet>2680</a>        <span class="kw">let _ </span>= reassembler.ingest(ScriptBlockFragment {
-<a href=#2681 id=2681 data-nosnippet>2681</a>            pid: <span class="number">55</span>,
-<a href=#2682 id=2682 data-nosnippet>2682</a>            script_block_id: <span class="string">"incomplete-1"</span>.to_owned(),
-<a href=#2683 id=2683 data-nosnippet>2683</a>            message_number: <span class="number">1</span>,
-<a href=#2684 id=2684 data-nosnippet>2684</a>            message_total: <span class="number">3</span>,
-<a href=#2685 id=2685 data-nosnippet>2685</a>            text: <span class="string">"Write-Output 'part1'"</span>.to_owned(),
-<a href=#2686 id=2686 data-nosnippet>2686</a>            path: <span class="prelude-val">None</span>,
-<a href=#2687 id=2687 data-nosnippet>2687</a>            user: <span class="prelude-val">None</span>,
-<a href=#2688 id=2688 data-nosnippet>2688</a>            timestamp_ms: <span class="number">1_000</span>,
-<a href=#2689 id=2689 data-nosnippet>2689</a>            is_blocked: <span class="bool-val">false</span>,
-<a href=#2690 id=2690 data-nosnippet>2690</a>        });
-<a href=#2691 id=2691 data-nosnippet>2691</a>        <span class="macro">assert!</span>(reassembler.flush_expired(<span class="number">4_000</span>).is_empty());
-<a href=#2692 id=2692 data-nosnippet>2692</a>        <span class="kw">let </span>flushed = reassembler.flush_expired(<span class="number">6_500</span>);
-<a href=#2693 id=2693 data-nosnippet>2693</a>        <span class="macro">assert_eq!</span>(flushed.len(), <span class="number">1</span>);
-<a href=#2694 id=2694 data-nosnippet>2694</a>        <span class="macro">assert!</span>(flushed[<span class="number">0</span>].incomplete);
-<a href=#2695 id=2695 data-nosnippet>2695</a>        <span class="macro">assert_eq!</span>(flushed[<span class="number">0</span>].parts_received, <span class="number">1</span>);
-<a href=#2696 id=2696 data-nosnippet>2696</a>        <span class="macro">assert_eq!</span>(flushed[<span class="number">0</span>].parts_expected, <span class="number">3</span>);
-<a href=#2697 id=2697 data-nosnippet>2697</a>    }
-<a href=#2698 id=2698 data-nosnippet>2698</a>
-<a href=#2699 id=2699 data-nosnippet>2699</a>    <span class="attr">#[test]
-<a href=#2700 id=2700 data-nosnippet>2700</a>    </span><span class="kw">fn </span>regression_ps_comment_apostrophe_nested_url_secret_evicted_text_and_preg() {
-<a href=#2701 id=2701 data-nosnippet>2701</a>        <span class="kw">let </span>redactor = EnhancedScriptRedactor::default();
-<a href=#2702 id=2702 data-nosnippet>2702</a>
-<a href=#2703 id=2703 data-nosnippet>2703</a>        <span class="comment">// 1. Apostrophe inside a PowerShell comment must NOT swallow a following
-<a href=#2704 id=2704 data-nosnippet>2704</a>        //    `ConvertTo-SecureString` secret.
-<a href=#2705 id=2705 data-nosnippet>2705</a>        </span><span class="kw">let </span>ps_comment =
-<a href=#2706 id=2706 data-nosnippet>2706</a>            <span class="string">"# don't skip next line\nConvertTo-SecureString 'AfterCommentSec!' -AsPlainText -Force"</span>;
-<a href=#2707 id=2707 data-nosnippet>2707</a>        <span class="kw">let </span>ps_res = redactor.redact(ps_comment);
-<a href=#2708 id=2708 data-nosnippet>2708</a>        <span class="macro">assert!</span>(!ps_res.text.contains(<span class="string">"AfterCommentSec!"</span>));
-<a href=#2709 id=2709 data-nosnippet>2709</a>        <span class="macro">assert!</span>(ps_res.text.contains(<span class="string">"[REDACTED:ps_secure_string:"</span>));
-<a href=#2710 id=2710 data-nosnippet>2710</a>
-<a href=#2711 id=2711 data-nosnippet>2711</a>        <span class="comment">// 2. High-entropy secret nested inside a URL query param is redacted.
-<a href=#2712 id=2712 data-nosnippet>2712</a>        </span><span class="kw">let </span>nested_tok = [<span class="string">"qW8eR4tY"</span>, <span class="string">"2uI6oP0a"</span>, <span class="string">"S3dF7gH1"</span>, <span class="string">"jK5lZ9xC"</span>].concat();
-<a href=#2713 id=2713 data-nosnippet>2713</a>        <span class="kw">let </span>url_sample = <span class="macro">format!</span>(<span class="string">"url=https://api.example/v1/login?session_id={nested_tok}&amp;mode=1"</span>);
-<a href=#2714 id=2714 data-nosnippet>2714</a>        <span class="kw">let </span>url_res = redactor.redact(<span class="kw-2">&amp;</span>url_sample);
-<a href=#2715 id=2715 data-nosnippet>2715</a>        <span class="macro">assert!</span>(
-<a href=#2716 id=2716 data-nosnippet>2716</a>            !url_res.text.contains(<span class="kw-2">&amp;</span>nested_tok),
-<a href=#2717 id=2717 data-nosnippet>2717</a>            <span class="string">"nested URL query token must be redacted: {}"</span>,
-<a href=#2718 id=2718 data-nosnippet>2718</a>            url_res.text
-<a href=#2719 id=2719 data-nosnippet>2719</a>        );
-<a href=#2720 id=2720 data-nosnippet>2720</a>
-<a href=#2721 id=2721 data-nosnippet>2721</a>        <span class="comment">// 3. Capacity-evicted partial blocked script block omits raw `text` even in `Full` mode.
-<a href=#2722 id=2722 data-nosnippet>2722</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>full_cap1 = ScriptBlockReassembler::new(
-<a href=#2723 id=2723 data-nosnippet>2723</a>            <span class="number">1</span>,
-<a href=#2724 id=2724 data-nosnippet>2724</a>            <span class="number">30_000</span>,
-<a href=#2725 id=2725 data-nosnippet>2725</a>            <span class="number">4</span>,
-<a href=#2726 id=2726 data-nosnippet>2726</a>            ScriptBlockCaptureMode::Full,
-<a href=#2727 id=2727 data-nosnippet>2727</a>            EnhancedScriptRedactor::default(),
-<a href=#2728 id=2728 data-nosnippet>2728</a>        );
-<a href=#2729 id=2729 data-nosnippet>2729</a>        <span class="kw">let _ </span>= full_cap1.ingest(ScriptBlockFragment {
-<a href=#2730 id=2730 data-nosnippet>2730</a>            pid: <span class="number">88</span>,
-<a href=#2731 id=2731 data-nosnippet>2731</a>            script_block_id: <span class="string">"blocked-full-evict"</span>.to_owned(),
-<a href=#2732 id=2732 data-nosnippet>2732</a>            message_number: <span class="number">1</span>,
-<a href=#2733 id=2733 data-nosnippet>2733</a>            message_total: <span class="number">2</span>,
-<a href=#2734 id=2734 data-nosnippet>2734</a>            text: <span class="string">"ConvertTo-SecureString 'PartialHalfOnly"</span>.to_owned(),
-<a href=#2735 id=2735 data-nosnippet>2735</a>            path: <span class="prelude-val">None</span>,
-<a href=#2736 id=2736 data-nosnippet>2736</a>            user: <span class="prelude-val">Some</span>(<span class="string">"u1"</span>.to_owned()),
-<a href=#2737 id=2737 data-nosnippet>2737</a>            timestamp_ms: <span class="number">1_000</span>,
-<a href=#2738 id=2738 data-nosnippet>2738</a>            is_blocked: <span class="bool-val">true</span>,
-<a href=#2739 id=2739 data-nosnippet>2739</a>        });
-<a href=#2740 id=2740 data-nosnippet>2740</a>        <span class="kw">let </span>out = full_cap1.ingest(ScriptBlockFragment {
-<a href=#2741 id=2741 data-nosnippet>2741</a>            pid: <span class="number">89</span>,
-<a href=#2742 id=2742 data-nosnippet>2742</a>            script_block_id: <span class="string">"new-block"</span>.to_owned(),
-<a href=#2743 id=2743 data-nosnippet>2743</a>            message_number: <span class="number">1</span>,
-<a href=#2744 id=2744 data-nosnippet>2744</a>            message_total: <span class="number">2</span>,
-<a href=#2745 id=2745 data-nosnippet>2745</a>            text: <span class="string">"Write-Output 1"</span>.to_owned(),
-<a href=#2746 id=2746 data-nosnippet>2746</a>            path: <span class="prelude-val">None</span>,
-<a href=#2747 id=2747 data-nosnippet>2747</a>            user: <span class="prelude-val">Some</span>(<span class="string">"u2"</span>.to_owned()),
-<a href=#2748 id=2748 data-nosnippet>2748</a>            timestamp_ms: <span class="number">2_000</span>,
-<a href=#2749 id=2749 data-nosnippet>2749</a>            is_blocked: <span class="bool-val">false</span>,
-<a href=#2750 id=2750 data-nosnippet>2750</a>        });
-<a href=#2751 id=2751 data-nosnippet>2751</a>        <span class="macro">assert_eq!</span>(out.evicted_blocked.len(), <span class="number">1</span>);
-<a href=#2752 id=2752 data-nosnippet>2752</a>        <span class="macro">assert!</span>(out.evicted_blocked[<span class="number">0</span>].incomplete);
-<a href=#2753 id=2753 data-nosnippet>2753</a>        <span class="macro">assert!</span>(out.evicted_blocked[<span class="number">0</span>].sha256.is_some());
-<a href=#2754 id=2754 data-nosnippet>2754</a>        <span class="macro">assert!</span>(
-<a href=#2755 id=2755 data-nosnippet>2755</a>            out.evicted_blocked[<span class="number">0</span>].text.is_none(),
-<a href=#2756 id=2756 data-nosnippet>2756</a>            <span class="string">"capacity-evicted partial blocked block must omit text"
-<a href=#2757 id=2757 data-nosnippet>2757</a>        </span>);
-<a href=#2758 id=2758 data-nosnippet>2758</a>
-<a href=#2759 id=2759 data-nosnippet>2759</a>        <span class="comment">// 4. PReg (`Registry.pol`) parser matches exact `(subkey, value_name)` and ignores
-<a href=#2760 id=2760 data-nosnippet>2760</a>        //    unrelated values and `**del.*` deletion entries.
-<a href=#2761 id=2761 data-nosnippet>2761</a>        </span><span class="kw">fn </span>utf16le_nul(s: <span class="kw-2">&amp;</span>str) -&gt; Vec&lt;u8&gt; {
-<a href=#2762 id=2762 data-nosnippet>2762</a>            <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
-<a href=#2763 id=2763 data-nosnippet>2763</a>            <span class="kw">for </span>u <span class="kw">in </span>s.encode_utf16() {
-<a href=#2764 id=2764 data-nosnippet>2764</a>                out.extend_from_slice(<span class="kw-2">&amp;</span>u.to_le_bytes());
-<a href=#2765 id=2765 data-nosnippet>2765</a>            }
-<a href=#2766 id=2766 data-nosnippet>2766</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0u16</span>.to_le_bytes());
-<a href=#2767 id=2767 data-nosnippet>2767</a>            out
-<a href=#2768 id=2768 data-nosnippet>2768</a>        }
-<a href=#2769 id=2769 data-nosnippet>2769</a>        <span class="kw">fn </span>push_preg_entry(buf: <span class="kw-2">&amp;mut </span>Vec&lt;u8&gt;, key: <span class="kw-2">&amp;</span>str, value: <span class="kw-2">&amp;</span>str, data: <span class="kw-2">&amp;</span>[u8]) {
-<a href=#2770 id=2770 data-nosnippet>2770</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>(<span class="string">b'[' </span><span class="kw">as </span>u16).to_le_bytes());
-<a href=#2771 id=2771 data-nosnippet>2771</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>utf16le_nul(key));
-<a href=#2772 id=2772 data-nosnippet>2772</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>(<span class="string">b';' </span><span class="kw">as </span>u16).to_le_bytes());
-<a href=#2773 id=2773 data-nosnippet>2773</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>utf16le_nul(value));
+<a href=#2424 id=2424 data-nosnippet>2424</a>        <span class="comment">// Obvious fake: 36 chars total, long enough for the redactor's
+<a href=#2425 id=2425 data-nosnippet>2425</a>        // `&gt;= 35` rule but not the 39-char shape secret scanners flag.
+<a href=#2426 id=2426 data-nosnippet>2426</a>        </span><span class="kw">let </span>cloud_api_key = [<span class="string">"AI"</span>, <span class="string">"za"</span>, <span class="string">"FAKE_TEST_ONLY_NOT_A_REAL_KEY_00"</span>].concat();
+<a href=#2427 id=2427 data-nosnippet>2427</a>        <span class="kw">let </span>storage_key = [<span class="string">"dGVzdGFj"</span>, <span class="string">"Y291bnRrZXk="</span>].concat();
+<a href=#2428 id=2428 data-nosnippet>2428</a>        <span class="kw">let </span>pem_begin = [<span class="string">"-----BEGIN "</span>, <span class="string">"RSA PRIVATE KEY-----"</span>].concat();
+<a href=#2429 id=2429 data-nosnippet>2429</a>        <span class="kw">let </span>pem_body = [<span class="string">"MIIEowIB"</span>, <span class="string">"AAKCAQEA"</span>].concat();
+<a href=#2430 id=2430 data-nosnippet>2430</a>        <span class="kw">let </span>pem_end = [<span class="string">"-----END "</span>, <span class="string">"RSA PRIVATE KEY-----"</span>].concat();
+<a href=#2431 id=2431 data-nosnippet>2431</a>
+<a href=#2432 id=2432 data-nosnippet>2432</a>        <span class="kw">let </span>sample = <span class="macro">format!</span>(
+<a href=#2433 id=2433 data-nosnippet>2433</a>            <span class="string">"ConvertTo-SecureString 'SuperS3cret!' -AsPlainText -Force; \
+<a href=#2434 id=2434 data-nosnippet>2434</a>             curl -H \"Authorization: Bearer {jwt}\" https://api.example; \
+<a href=#2435 id=2435 data-nosnippet>2435</a>             key={access_key} \
+<a href=#2436 id=2436 data-nosnippet>2436</a>             api={cloud_api_key} \
+<a href=#2437 id=2437 data-nosnippet>2437</a>             Server=db;User Id=sa;Password=DbPass!99;AccountKey={storage_key}; \
+<a href=#2438 id=2438 data-nosnippet>2438</a>             net user alice MyNewPass123 \
+<a href=#2439 id=2439 data-nosnippet>2439</a>             postgres://admin:PgS3cret@db.internal/app \
+<a href=#2440 id=2440 data-nosnippet>2440</a>             {pem_begin}\n{pem_body}\n{pem_end}"
+<a href=#2441 id=2441 data-nosnippet>2441</a>        </span>);
+<a href=#2442 id=2442 data-nosnippet>2442</a>        <span class="kw">let </span>res = redactor.redact(<span class="kw-2">&amp;</span>sample);
+<a href=#2443 id=2443 data-nosnippet>2443</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"SuperS3cret!"</span>));
+<a href=#2444 id=2444 data-nosnippet>2444</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>jwt));
+<a href=#2445 id=2445 data-nosnippet>2445</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>access_key));
+<a href=#2446 id=2446 data-nosnippet>2446</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>cloud_api_key));
+<a href=#2447 id=2447 data-nosnippet>2447</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"DbPass!99"</span>));
+<a href=#2448 id=2448 data-nosnippet>2448</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>storage_key));
+<a href=#2449 id=2449 data-nosnippet>2449</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"MyNewPass123"</span>));
+<a href=#2450 id=2450 data-nosnippet>2450</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"PgS3cret"</span>));
+<a href=#2451 id=2451 data-nosnippet>2451</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>pem_body));
+<a href=#2452 id=2452 data-nosnippet>2452</a>        <span class="macro">assert!</span>(res.redacted_count &gt;= <span class="number">8</span>);
+<a href=#2453 id=2453 data-nosnippet>2453</a>        <span class="macro">assert!</span>(res.text.contains(<span class="string">"[REDACTED:ps_secure_string:"</span>));
+<a href=#2454 id=2454 data-nosnippet>2454</a>        <span class="macro">assert!</span>(res.text.contains(<span class="string">"[REDACTED:private_key_pem:"</span>));
+<a href=#2455 id=2455 data-nosnippet>2455</a>    }
+<a href=#2456 id=2456 data-nosnippet>2456</a>
+<a href=#2457 id=2457 data-nosnippet>2457</a>    <span class="attr">#[test]
+<a href=#2458 id=2458 data-nosnippet>2458</a>    </span><span class="kw">fn </span>redactor_handles_quoted_separators_and_eof_markers_safely() {
+<a href=#2459 id=2459 data-nosnippet>2459</a>        <span class="kw">let </span>redactor = EnhancedScriptRedactor::default();
+<a href=#2460 id=2460 data-nosnippet>2460</a>        <span class="kw">let </span>quoted_sep = <span class="string">"ConvertTo-SecureString 'Pa;ss|word!' -AsPlainText -Force; Write-Host ok"</span>;
+<a href=#2461 id=2461 data-nosnippet>2461</a>        <span class="kw">let </span>res = redactor.redact(quoted_sep);
+<a href=#2462 id=2462 data-nosnippet>2462</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"Pa;ss|word!"</span>));
+<a href=#2463 id=2463 data-nosnippet>2463</a>        <span class="macro">assert!</span>(res.text.contains(<span class="string">"[REDACTED:ps_secure_string:"</span>));
+<a href=#2464 id=2464 data-nosnippet>2464</a>        <span class="macro">assert!</span>(res.text.contains(<span class="string">"Write-Host ok"</span>));
+<a href=#2465 id=2465 data-nosnippet>2465</a>
+<a href=#2466 id=2466 data-nosnippet>2466</a>        <span class="comment">// Trailing empty markers at EOF must never panic.
+<a href=#2467 id=2467 data-nosnippet>2467</a>        </span><span class="kw">let _ </span>= redactor.redact(<span class="string">"Authorization: Bearer "</span>);
+<a href=#2468 id=2468 data-nosnippet>2468</a>        <span class="kw">let _ </span>= redactor.redact(<span class="string">"AccountKey="</span>);
+<a href=#2469 id=2469 data-nosnippet>2469</a>        <span class="kw">let _ </span>= redactor.redact(<span class="string">"val=a=b:c=d:e=f"</span>);
+<a href=#2470 id=2470 data-nosnippet>2470</a>    }
+<a href=#2471 id=2471 data-nosnippet>2471</a>
+<a href=#2472 id=2472 data-nosnippet>2472</a>    <span class="attr">#[test]
+<a href=#2473 id=2473 data-nosnippet>2473</a>    </span><span class="kw">fn </span>parses_classic_ps_400_v2_downgrade_and_403_stop() {
+<a href=#2474 id=2474 data-nosnippet>2474</a>        <span class="kw">let </span>redactor = EnhancedScriptRedactor::default();
+<a href=#2475 id=2475 data-nosnippet>2475</a>        <span class="kw">let </span>payload_v2 = <span class="string">"\
+<a href=#2476 id=2476 data-nosnippet>2476</a>EngineVersion=2.0
+<a href=#2477 id=2477 data-nosnippet>2477</a>HostName=ConsoleHost
+<a href=#2478 id=2478 data-nosnippet>2478</a>HostVersion=2.0
+<a href=#2479 id=2479 data-nosnippet>2479</a>HostApplication=powershell.exe -Version 2 -Command ConvertTo-SecureString 'Sec123' -AsPlainText -Force
+<a href=#2480 id=2480 data-nosnippet>2480</a>NewEngineState=Available
+<a href=#2481 id=2481 data-nosnippet>2481</a>PreviousEngineState=None"</span>;
+<a href=#2482 id=2482 data-nosnippet>2482</a>        <span class="kw">let </span>ev = parse_ps_lifecycle_event(<span class="number">400</span>, payload_v2, <span class="number">3333</span>, <span class="number">1_700_000_000_000</span>, <span class="kw-2">&amp;</span>redactor)
+<a href=#2483 id=2483 data-nosnippet>2483</a>            .expect(<span class="string">"must parse 400"</span>);
+<a href=#2484 id=2484 data-nosnippet>2484</a>        <span class="macro">assert!</span>(ev.is_v2_downgrade);
+<a href=#2485 id=2485 data-nosnippet>2485</a>        <span class="macro">assert_eq!</span>(ev.engine_version.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"2.0"</span>));
+<a href=#2486 id=2486 data-nosnippet>2486</a>        <span class="macro">assert!</span>(
+<a href=#2487 id=2487 data-nosnippet>2487</a>            !ev.host_application_redacted
+<a href=#2488 id=2488 data-nosnippet>2488</a>                .as_deref()
+<a href=#2489 id=2489 data-nosnippet>2489</a>                .unwrap()
+<a href=#2490 id=2490 data-nosnippet>2490</a>                .contains(<span class="string">"Sec123"</span>)
+<a href=#2491 id=2491 data-nosnippet>2491</a>        );
+<a href=#2492 id=2492 data-nosnippet>2492</a>
+<a href=#2493 id=2493 data-nosnippet>2493</a>        <span class="kw">let </span>payload_v5 = <span class="string">"EngineVersion=5.1.22621.2506\nNewEngineState=Stopped"</span>;
+<a href=#2494 id=2494 data-nosnippet>2494</a>        <span class="kw">let </span>ev_stop = parse_ps_lifecycle_event(<span class="number">403</span>, payload_v5, <span class="number">3334</span>, <span class="number">1_700_000_001_000</span>, <span class="kw-2">&amp;</span>redactor)
+<a href=#2495 id=2495 data-nosnippet>2495</a>            .expect(<span class="string">"must parse 403"</span>);
+<a href=#2496 id=2496 data-nosnippet>2496</a>        <span class="macro">assert!</span>(!ev_stop.is_v2_downgrade);
+<a href=#2497 id=2497 data-nosnippet>2497</a>        <span class="macro">assert_eq!</span>(ev_stop.event_id, <span class="number">403</span>);
+<a href=#2498 id=2498 data-nosnippet>2498</a>    }
+<a href=#2499 id=2499 data-nosnippet>2499</a>
+<a href=#2500 id=2500 data-nosnippet>2500</a>    <span class="attr">#[test]
+<a href=#2501 id=2501 data-nosnippet>2501</a>    </span><span class="kw">fn </span>reassembles_out_of_order_4104_blocks_and_never_dedups_blocked() {
+<a href=#2502 id=2502 data-nosnippet>2502</a>        <span class="kw">let </span><span class="kw-2">mut </span>reassembler = ScriptBlockReassembler::default();
+<a href=#2503 id=2503 data-nosnippet>2503</a>        <span class="kw">let </span>part2 = ScriptBlockFragment {
+<a href=#2504 id=2504 data-nosnippet>2504</a>            pid: <span class="number">900</span>,
+<a href=#2505 id=2505 data-nosnippet>2505</a>            script_block_id: <span class="string">"blk-1"</span>.to_owned(),
+<a href=#2506 id=2506 data-nosnippet>2506</a>            message_number: <span class="number">2</span>,
+<a href=#2507 id=2507 data-nosnippet>2507</a>            message_total: <span class="number">2</span>,
+<a href=#2508 id=2508 data-nosnippet>2508</a>            text: <span class="string">"Write-Host 'done'"</span>.to_owned(),
+<a href=#2509 id=2509 data-nosnippet>2509</a>            path: <span class="prelude-val">Some</span>(<span class="string">r"C:\Scripts\big.ps1"</span>.to_owned()),
+<a href=#2510 id=2510 data-nosnippet>2510</a>            user: <span class="prelude-val">Some</span>(<span class="string">"S-1-5-21-1001"</span>.to_owned()),
+<a href=#2511 id=2511 data-nosnippet>2511</a>            timestamp_ms: <span class="number">10_000</span>,
+<a href=#2512 id=2512 data-nosnippet>2512</a>            is_blocked: <span class="bool-val">false</span>,
+<a href=#2513 id=2513 data-nosnippet>2513</a>        };
+<a href=#2514 id=2514 data-nosnippet>2514</a>        <span class="macro">assert!</span>(reassembler.ingest(part2).completed.is_none());
+<a href=#2515 id=2515 data-nosnippet>2515</a>        <span class="macro">assert_eq!</span>(reassembler.inflight_count(), <span class="number">1</span>);
+<a href=#2516 id=2516 data-nosnippet>2516</a>
+<a href=#2517 id=2517 data-nosnippet>2517</a>        <span class="kw">let </span>part1 = ScriptBlockFragment {
+<a href=#2518 id=2518 data-nosnippet>2518</a>            pid: <span class="number">900</span>,
+<a href=#2519 id=2519 data-nosnippet>2519</a>            script_block_id: <span class="string">"blk-1"</span>.to_owned(),
+<a href=#2520 id=2520 data-nosnippet>2520</a>            message_number: <span class="number">1</span>,
+<a href=#2521 id=2521 data-nosnippet>2521</a>            message_total: <span class="number">2</span>,
+<a href=#2522 id=2522 data-nosnippet>2522</a>            text: <span class="string">"ConvertTo-SecureString 'TopSecret' -AsPlainText -Force; "</span>.to_owned(),
+<a href=#2523 id=2523 data-nosnippet>2523</a>            path: <span class="prelude-val">Some</span>(<span class="string">r"C:\Scripts\big.ps1"</span>.to_owned()),
+<a href=#2524 id=2524 data-nosnippet>2524</a>            user: <span class="prelude-val">Some</span>(<span class="string">"S-1-5-21-1001"</span>.to_owned()),
+<a href=#2525 id=2525 data-nosnippet>2525</a>            timestamp_ms: <span class="number">10_100</span>,
+<a href=#2526 id=2526 data-nosnippet>2526</a>            is_blocked: <span class="bool-val">false</span>,
+<a href=#2527 id=2527 data-nosnippet>2527</a>        };
+<a href=#2528 id=2528 data-nosnippet>2528</a>        <span class="kw">let </span>done = reassembler.ingest(part1).completed.expect(<span class="string">"reassembled"</span>);
+<a href=#2529 id=2529 data-nosnippet>2529</a>        <span class="macro">assert!</span>(!done.incomplete);
+<a href=#2530 id=2530 data-nosnippet>2530</a>        <span class="macro">assert!</span>(!done.deduplicated);
+<a href=#2531 id=2531 data-nosnippet>2531</a>        <span class="macro">assert!</span>(done.sha256.is_some());
+<a href=#2532 id=2532 data-nosnippet>2532</a>        <span class="macro">assert_eq!</span>(done.parts_received, <span class="number">2</span>);
+<a href=#2533 id=2533 data-nosnippet>2533</a>        <span class="macro">assert!</span>(!done.text.as_deref().unwrap().contains(<span class="string">"TopSecret"</span>));
+<a href=#2534 id=2534 data-nosnippet>2534</a>
+<a href=#2535 id=2535 data-nosnippet>2535</a>        <span class="comment">// Second identical allowed block within dedup window is marked deduplicated
+<a href=#2536 id=2536 data-nosnippet>2536</a>        </span><span class="kw">let </span>dup_allowed = ScriptBlockFragment {
+<a href=#2537 id=2537 data-nosnippet>2537</a>            pid: <span class="number">901</span>,
+<a href=#2538 id=2538 data-nosnippet>2538</a>            script_block_id: <span class="string">"blk-2"</span>.to_owned(),
+<a href=#2539 id=2539 data-nosnippet>2539</a>            message_number: <span class="number">1</span>,
+<a href=#2540 id=2540 data-nosnippet>2540</a>            message_total: <span class="number">1</span>,
+<a href=#2541 id=2541 data-nosnippet>2541</a>            text: <span class="string">"ConvertTo-SecureString 'TopSecret' -AsPlainText -Force; Write-Host 'done'"
+<a href=#2542 id=2542 data-nosnippet>2542</a>                </span>.to_owned(),
+<a href=#2543 id=2543 data-nosnippet>2543</a>            path: <span class="prelude-val">None</span>,
+<a href=#2544 id=2544 data-nosnippet>2544</a>            user: <span class="prelude-val">Some</span>(<span class="string">"S-1-5-21-1001"</span>.to_owned()),
+<a href=#2545 id=2545 data-nosnippet>2545</a>            timestamp_ms: <span class="number">20_000</span>,
+<a href=#2546 id=2546 data-nosnippet>2546</a>            is_blocked: <span class="bool-val">false</span>,
+<a href=#2547 id=2547 data-nosnippet>2547</a>        };
+<a href=#2548 id=2548 data-nosnippet>2548</a>        <span class="macro">assert!</span>(
+<a href=#2549 id=2549 data-nosnippet>2549</a>            reassembler
+<a href=#2550 id=2550 data-nosnippet>2550</a>                .ingest(dup_allowed)
+<a href=#2551 id=2551 data-nosnippet>2551</a>                .completed
+<a href=#2552 id=2552 data-nosnippet>2552</a>                .unwrap()
+<a href=#2553 id=2553 data-nosnippet>2553</a>                .deduplicated
+<a href=#2554 id=2554 data-nosnippet>2554</a>        );
+<a href=#2555 id=2555 data-nosnippet>2555</a>
+<a href=#2556 id=2556 data-nosnippet>2556</a>        <span class="comment">// Identical BLOCKED block is NEVER deduplicated!
+<a href=#2557 id=2557 data-nosnippet>2557</a>        </span><span class="kw">let </span>dup_blocked = ScriptBlockFragment {
+<a href=#2558 id=2558 data-nosnippet>2558</a>            pid: <span class="number">902</span>,
+<a href=#2559 id=2559 data-nosnippet>2559</a>            script_block_id: <span class="string">"blk-3"</span>.to_owned(),
+<a href=#2560 id=2560 data-nosnippet>2560</a>            message_number: <span class="number">1</span>,
+<a href=#2561 id=2561 data-nosnippet>2561</a>            message_total: <span class="number">1</span>,
+<a href=#2562 id=2562 data-nosnippet>2562</a>            text: <span class="string">"ConvertTo-SecureString 'TopSecret' -AsPlainText -Force; Write-Host 'done'"
+<a href=#2563 id=2563 data-nosnippet>2563</a>                </span>.to_owned(),
+<a href=#2564 id=2564 data-nosnippet>2564</a>            path: <span class="prelude-val">None</span>,
+<a href=#2565 id=2565 data-nosnippet>2565</a>            user: <span class="prelude-val">Some</span>(<span class="string">"S-1-5-21-1001"</span>.to_owned()),
+<a href=#2566 id=2566 data-nosnippet>2566</a>            timestamp_ms: <span class="number">21_000</span>,
+<a href=#2567 id=2567 data-nosnippet>2567</a>            is_blocked: <span class="bool-val">true</span>,
+<a href=#2568 id=2568 data-nosnippet>2568</a>        };
+<a href=#2569 id=2569 data-nosnippet>2569</a>        <span class="macro">assert!</span>(
+<a href=#2570 id=2570 data-nosnippet>2570</a>            !reassembler
+<a href=#2571 id=2571 data-nosnippet>2571</a>                .ingest(dup_blocked)
+<a href=#2572 id=2572 data-nosnippet>2572</a>                .completed
+<a href=#2573 id=2573 data-nosnippet>2573</a>                .unwrap()
+<a href=#2574 id=2574 data-nosnippet>2574</a>                .deduplicated
+<a href=#2575 id=2575 data-nosnippet>2575</a>        );
+<a href=#2576 id=2576 data-nosnippet>2576</a>    }
+<a href=#2577 id=2577 data-nosnippet>2577</a>
+<a href=#2578 id=2578 data-nosnippet>2578</a>    <span class="attr">#[test]
+<a href=#2579 id=2579 data-nosnippet>2579</a>    </span><span class="kw">fn </span>reassembler_emits_evicted_blocked_block_omits_sha_when_off_and_bounds_dedup() {
+<a href=#2580 id=2580 data-nosnippet>2580</a>        <span class="comment">// 1. Capacity eviction of a blocked in-flight block emits it as incomplete.
+<a href=#2581 id=2581 data-nosnippet>2581</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>cap1 = ScriptBlockReassembler::new(
+<a href=#2582 id=2582 data-nosnippet>2582</a>            <span class="number">1</span>,
+<a href=#2583 id=2583 data-nosnippet>2583</a>            <span class="number">30_000</span>,
+<a href=#2584 id=2584 data-nosnippet>2584</a>            <span class="number">60_000</span>,
+<a href=#2585 id=2585 data-nosnippet>2585</a>            ScriptBlockCaptureMode::HashOnly,
+<a href=#2586 id=2586 data-nosnippet>2586</a>            EnhancedScriptRedactor::default(),
+<a href=#2587 id=2587 data-nosnippet>2587</a>        )
+<a href=#2588 id=2588 data-nosnippet>2588</a>        .with_max_recent_allowed(<span class="number">2</span>);
+<a href=#2589 id=2589 data-nosnippet>2589</a>
+<a href=#2590 id=2590 data-nosnippet>2590</a>        <span class="kw">let </span>out1 = cap1.ingest(ScriptBlockFragment {
+<a href=#2591 id=2591 data-nosnippet>2591</a>            pid: <span class="number">1</span>,
+<a href=#2592 id=2592 data-nosnippet>2592</a>            script_block_id: <span class="string">"blocked-evict"</span>.to_owned(),
+<a href=#2593 id=2593 data-nosnippet>2593</a>            message_number: <span class="number">1</span>,
+<a href=#2594 id=2594 data-nosnippet>2594</a>            message_total: <span class="number">2</span>,
+<a href=#2595 id=2595 data-nosnippet>2595</a>            text: <span class="string">"Invoke-Expression $bad"</span>.to_owned(),
+<a href=#2596 id=2596 data-nosnippet>2596</a>            path: <span class="prelude-val">None</span>,
+<a href=#2597 id=2597 data-nosnippet>2597</a>            user: <span class="prelude-val">Some</span>(<span class="string">"u1"</span>.to_owned()),
+<a href=#2598 id=2598 data-nosnippet>2598</a>            timestamp_ms: <span class="number">1_000</span>,
+<a href=#2599 id=2599 data-nosnippet>2599</a>            is_blocked: <span class="bool-val">true</span>,
+<a href=#2600 id=2600 data-nosnippet>2600</a>        });
+<a href=#2601 id=2601 data-nosnippet>2601</a>        <span class="macro">assert!</span>(out1.completed.is_none());
+<a href=#2602 id=2602 data-nosnippet>2602</a>        <span class="macro">assert!</span>(out1.evicted_blocked.is_empty());
+<a href=#2603 id=2603 data-nosnippet>2603</a>
+<a href=#2604 id=2604 data-nosnippet>2604</a>        <span class="kw">let </span>out2 = cap1.ingest(ScriptBlockFragment {
+<a href=#2605 id=2605 data-nosnippet>2605</a>            pid: <span class="number">2</span>,
+<a href=#2606 id=2606 data-nosnippet>2606</a>            script_block_id: <span class="string">"new-block"</span>.to_owned(),
+<a href=#2607 id=2607 data-nosnippet>2607</a>            message_number: <span class="number">1</span>,
+<a href=#2608 id=2608 data-nosnippet>2608</a>            message_total: <span class="number">2</span>,
+<a href=#2609 id=2609 data-nosnippet>2609</a>            text: <span class="string">"Write-Host 'hi'"</span>.to_owned(),
+<a href=#2610 id=2610 data-nosnippet>2610</a>            path: <span class="prelude-val">None</span>,
+<a href=#2611 id=2611 data-nosnippet>2611</a>            user: <span class="prelude-val">Some</span>(<span class="string">"u2"</span>.to_owned()),
+<a href=#2612 id=2612 data-nosnippet>2612</a>            timestamp_ms: <span class="number">2_000</span>,
+<a href=#2613 id=2613 data-nosnippet>2613</a>            is_blocked: <span class="bool-val">false</span>,
+<a href=#2614 id=2614 data-nosnippet>2614</a>        });
+<a href=#2615 id=2615 data-nosnippet>2615</a>        <span class="macro">assert_eq!</span>(out2.evicted_blocked.len(), <span class="number">1</span>);
+<a href=#2616 id=2616 data-nosnippet>2616</a>        <span class="macro">assert_eq!</span>(out2.evicted_blocked[<span class="number">0</span>].script_block_id, <span class="string">"blocked-evict"</span>);
+<a href=#2617 id=2617 data-nosnippet>2617</a>        <span class="macro">assert!</span>(out2.evicted_blocked[<span class="number">0</span>].incomplete);
+<a href=#2618 id=2618 data-nosnippet>2618</a>        <span class="macro">assert!</span>(out2.evicted_blocked[<span class="number">0</span>].sha256.is_some());
+<a href=#2619 id=2619 data-nosnippet>2619</a>
+<a href=#2620 id=2620 data-nosnippet>2620</a>        <span class="comment">// 2. Bounded recent_allowed cache never exceeds configured capacity.
+<a href=#2621 id=2621 data-nosnippet>2621</a>        </span><span class="kw">for </span>idx <span class="kw">in </span><span class="number">0</span>..<span class="number">5 </span>{
+<a href=#2622 id=2622 data-nosnippet>2622</a>            <span class="kw">let _ </span>= cap1.ingest(ScriptBlockFragment {
+<a href=#2623 id=2623 data-nosnippet>2623</a>                pid: <span class="number">10 </span>+ idx,
+<a href=#2624 id=2624 data-nosnippet>2624</a>                script_block_id: <span class="macro">format!</span>(<span class="string">"single-{idx}"</span>),
+<a href=#2625 id=2625 data-nosnippet>2625</a>                message_number: <span class="number">1</span>,
+<a href=#2626 id=2626 data-nosnippet>2626</a>                message_total: <span class="number">1</span>,
+<a href=#2627 id=2627 data-nosnippet>2627</a>                text: <span class="macro">format!</span>(<span class="string">"Write-Output {idx}"</span>),
+<a href=#2628 id=2628 data-nosnippet>2628</a>                path: <span class="prelude-val">None</span>,
+<a href=#2629 id=2629 data-nosnippet>2629</a>                user: <span class="prelude-val">Some</span>(<span class="string">"u1"</span>.to_owned()),
+<a href=#2630 id=2630 data-nosnippet>2630</a>                timestamp_ms: <span class="number">3_000 </span>+ i64::from(idx),
+<a href=#2631 id=2631 data-nosnippet>2631</a>                is_blocked: <span class="bool-val">false</span>,
+<a href=#2632 id=2632 data-nosnippet>2632</a>            });
+<a href=#2633 id=2633 data-nosnippet>2633</a>        }
+<a href=#2634 id=2634 data-nosnippet>2634</a>        <span class="macro">assert!</span>(cap1.recent_allowed_len() &lt;= <span class="number">2</span>);
+<a href=#2635 id=2635 data-nosnippet>2635</a>
+<a href=#2636 id=2636 data-nosnippet>2636</a>        <span class="comment">// 3. ScriptBlockCaptureMode::Off omits sha256 and text.
+<a href=#2637 id=2637 data-nosnippet>2637</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>off_mode = ScriptBlockReassembler::new(
+<a href=#2638 id=2638 data-nosnippet>2638</a>            <span class="number">4</span>,
+<a href=#2639 id=2639 data-nosnippet>2639</a>            <span class="number">30_000</span>,
+<a href=#2640 id=2640 data-nosnippet>2640</a>            <span class="number">0</span>,
+<a href=#2641 id=2641 data-nosnippet>2641</a>            ScriptBlockCaptureMode::Off,
+<a href=#2642 id=2642 data-nosnippet>2642</a>            EnhancedScriptRedactor::default(),
+<a href=#2643 id=2643 data-nosnippet>2643</a>        );
+<a href=#2644 id=2644 data-nosnippet>2644</a>        <span class="kw">let </span>blk = off_mode
+<a href=#2645 id=2645 data-nosnippet>2645</a>            .ingest(ScriptBlockFragment {
+<a href=#2646 id=2646 data-nosnippet>2646</a>                pid: <span class="number">99</span>,
+<a href=#2647 id=2647 data-nosnippet>2647</a>                script_block_id: <span class="string">"off-1"</span>.to_owned(),
+<a href=#2648 id=2648 data-nosnippet>2648</a>                message_number: <span class="number">1</span>,
+<a href=#2649 id=2649 data-nosnippet>2649</a>                message_total: <span class="number">1</span>,
+<a href=#2650 id=2650 data-nosnippet>2650</a>                text: <span class="string">"Get-Date"</span>.to_owned(),
+<a href=#2651 id=2651 data-nosnippet>2651</a>                path: <span class="prelude-val">None</span>,
+<a href=#2652 id=2652 data-nosnippet>2652</a>                user: <span class="prelude-val">None</span>,
+<a href=#2653 id=2653 data-nosnippet>2653</a>                timestamp_ms: <span class="number">1_000</span>,
+<a href=#2654 id=2654 data-nosnippet>2654</a>                is_blocked: <span class="bool-val">false</span>,
+<a href=#2655 id=2655 data-nosnippet>2655</a>            })
+<a href=#2656 id=2656 data-nosnippet>2656</a>            .completed
+<a href=#2657 id=2657 data-nosnippet>2657</a>            .unwrap();
+<a href=#2658 id=2658 data-nosnippet>2658</a>        <span class="macro">assert!</span>(blk.sha256.is_none());
+<a href=#2659 id=2659 data-nosnippet>2659</a>        <span class="macro">assert!</span>(blk.text.is_none());
+<a href=#2660 id=2660 data-nosnippet>2660</a>    }
+<a href=#2661 id=2661 data-nosnippet>2661</a>
+<a href=#2662 id=2662 data-nosnippet>2662</a>    <span class="attr">#[test]
+<a href=#2663 id=2663 data-nosnippet>2663</a>    </span><span class="kw">fn </span>redacts_large_base64_high_entropy_and_custom_patterns_and_flushes_expired_4104() {
+<a href=#2664 id=2664 data-nosnippet>2664</a>        <span class="kw">let </span>redactor = EnhancedScriptRedactor::new(<span class="number">128</span>, <span class="kw-2">&amp;</span>[<span class="string">"CORP-SECRET-[0-9]{6}"</span>]).unwrap();
+<a href=#2665 id=2665 data-nosnippet>2665</a>        <span class="kw">let </span>big_b64 = <span class="string">"A"</span>.repeat(<span class="number">200</span>);
+<a href=#2666 id=2666 data-nosnippet>2666</a>        <span class="kw">let </span>high_ent = [<span class="string">"xK9mP2vQ"</span>, <span class="string">"7nR4wL8z"</span>, <span class="string">"B3cF6jH1"</span>, <span class="string">"tY5dG0sA"</span>].concat();
+<a href=#2667 id=2667 data-nosnippet>2667</a>        <span class="kw">let </span>input = <span class="macro">format!</span>(<span class="string">"blob={big_b64} custom=CORP-SECRET-987654 token={high_ent}"</span>);
+<a href=#2668 id=2668 data-nosnippet>2668</a>        <span class="kw">let </span>res = redactor.redact(<span class="kw-2">&amp;</span>input);
+<a href=#2669 id=2669 data-nosnippet>2669</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>big_b64));
+<a href=#2670 id=2670 data-nosnippet>2670</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="string">"CORP-SECRET-987654"</span>));
+<a href=#2671 id=2671 data-nosnippet>2671</a>        <span class="macro">assert!</span>(!res.text.contains(<span class="kw-2">&amp;</span>high_ent));
+<a href=#2672 id=2672 data-nosnippet>2672</a>        <span class="macro">assert!</span>(res.text.contains(<span class="string">"[REDACTED:large_base64:"</span>));
+<a href=#2673 id=2673 data-nosnippet>2673</a>
+<a href=#2674 id=2674 data-nosnippet>2674</a>        <span class="comment">// Incomplete 4104 flushes after timeout_ms
+<a href=#2675 id=2675 data-nosnippet>2675</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>reassembler = ScriptBlockReassembler::new(
+<a href=#2676 id=2676 data-nosnippet>2676</a>            <span class="number">16</span>,
+<a href=#2677 id=2677 data-nosnippet>2677</a>            <span class="number">5_000</span>,
+<a href=#2678 id=2678 data-nosnippet>2678</a>            <span class="number">0</span>,
+<a href=#2679 id=2679 data-nosnippet>2679</a>            ScriptBlockCaptureMode::Truncated,
+<a href=#2680 id=2680 data-nosnippet>2680</a>            EnhancedScriptRedactor::default(),
+<a href=#2681 id=2681 data-nosnippet>2681</a>        );
+<a href=#2682 id=2682 data-nosnippet>2682</a>        <span class="kw">let _ </span>= reassembler.ingest(ScriptBlockFragment {
+<a href=#2683 id=2683 data-nosnippet>2683</a>            pid: <span class="number">55</span>,
+<a href=#2684 id=2684 data-nosnippet>2684</a>            script_block_id: <span class="string">"incomplete-1"</span>.to_owned(),
+<a href=#2685 id=2685 data-nosnippet>2685</a>            message_number: <span class="number">1</span>,
+<a href=#2686 id=2686 data-nosnippet>2686</a>            message_total: <span class="number">3</span>,
+<a href=#2687 id=2687 data-nosnippet>2687</a>            text: <span class="string">"Write-Output 'part1'"</span>.to_owned(),
+<a href=#2688 id=2688 data-nosnippet>2688</a>            path: <span class="prelude-val">None</span>,
+<a href=#2689 id=2689 data-nosnippet>2689</a>            user: <span class="prelude-val">None</span>,
+<a href=#2690 id=2690 data-nosnippet>2690</a>            timestamp_ms: <span class="number">1_000</span>,
+<a href=#2691 id=2691 data-nosnippet>2691</a>            is_blocked: <span class="bool-val">false</span>,
+<a href=#2692 id=2692 data-nosnippet>2692</a>        });
+<a href=#2693 id=2693 data-nosnippet>2693</a>        <span class="macro">assert!</span>(reassembler.flush_expired(<span class="number">4_000</span>).is_empty());
+<a href=#2694 id=2694 data-nosnippet>2694</a>        <span class="kw">let </span>flushed = reassembler.flush_expired(<span class="number">6_500</span>);
+<a href=#2695 id=2695 data-nosnippet>2695</a>        <span class="macro">assert_eq!</span>(flushed.len(), <span class="number">1</span>);
+<a href=#2696 id=2696 data-nosnippet>2696</a>        <span class="macro">assert!</span>(flushed[<span class="number">0</span>].incomplete);
+<a href=#2697 id=2697 data-nosnippet>2697</a>        <span class="macro">assert_eq!</span>(flushed[<span class="number">0</span>].parts_received, <span class="number">1</span>);
+<a href=#2698 id=2698 data-nosnippet>2698</a>        <span class="macro">assert_eq!</span>(flushed[<span class="number">0</span>].parts_expected, <span class="number">3</span>);
+<a href=#2699 id=2699 data-nosnippet>2699</a>    }
+<a href=#2700 id=2700 data-nosnippet>2700</a>
+<a href=#2701 id=2701 data-nosnippet>2701</a>    <span class="attr">#[test]
+<a href=#2702 id=2702 data-nosnippet>2702</a>    </span><span class="kw">fn </span>regression_ps_comment_apostrophe_nested_url_secret_evicted_text_and_preg() {
+<a href=#2703 id=2703 data-nosnippet>2703</a>        <span class="kw">let </span>redactor = EnhancedScriptRedactor::default();
+<a href=#2704 id=2704 data-nosnippet>2704</a>
+<a href=#2705 id=2705 data-nosnippet>2705</a>        <span class="comment">// 1. Apostrophe inside a PowerShell comment must NOT swallow a following
+<a href=#2706 id=2706 data-nosnippet>2706</a>        //    `ConvertTo-SecureString` secret.
+<a href=#2707 id=2707 data-nosnippet>2707</a>        </span><span class="kw">let </span>ps_comment =
+<a href=#2708 id=2708 data-nosnippet>2708</a>            <span class="string">"# don't skip next line\nConvertTo-SecureString 'AfterCommentSec!' -AsPlainText -Force"</span>;
+<a href=#2709 id=2709 data-nosnippet>2709</a>        <span class="kw">let </span>ps_res = redactor.redact(ps_comment);
+<a href=#2710 id=2710 data-nosnippet>2710</a>        <span class="macro">assert!</span>(!ps_res.text.contains(<span class="string">"AfterCommentSec!"</span>));
+<a href=#2711 id=2711 data-nosnippet>2711</a>        <span class="macro">assert!</span>(ps_res.text.contains(<span class="string">"[REDACTED:ps_secure_string:"</span>));
+<a href=#2712 id=2712 data-nosnippet>2712</a>
+<a href=#2713 id=2713 data-nosnippet>2713</a>        <span class="comment">// 2. High-entropy secret nested inside a URL query param is redacted.
+<a href=#2714 id=2714 data-nosnippet>2714</a>        </span><span class="kw">let </span>nested_tok = [<span class="string">"qW8eR4tY"</span>, <span class="string">"2uI6oP0a"</span>, <span class="string">"S3dF7gH1"</span>, <span class="string">"jK5lZ9xC"</span>].concat();
+<a href=#2715 id=2715 data-nosnippet>2715</a>        <span class="kw">let </span>url_sample = <span class="macro">format!</span>(<span class="string">"url=https://api.example/v1/login?session_id={nested_tok}&amp;mode=1"</span>);
+<a href=#2716 id=2716 data-nosnippet>2716</a>        <span class="kw">let </span>url_res = redactor.redact(<span class="kw-2">&amp;</span>url_sample);
+<a href=#2717 id=2717 data-nosnippet>2717</a>        <span class="macro">assert!</span>(
+<a href=#2718 id=2718 data-nosnippet>2718</a>            !url_res.text.contains(<span class="kw-2">&amp;</span>nested_tok),
+<a href=#2719 id=2719 data-nosnippet>2719</a>            <span class="string">"nested URL query token must be redacted: {}"</span>,
+<a href=#2720 id=2720 data-nosnippet>2720</a>            url_res.text
+<a href=#2721 id=2721 data-nosnippet>2721</a>        );
+<a href=#2722 id=2722 data-nosnippet>2722</a>
+<a href=#2723 id=2723 data-nosnippet>2723</a>        <span class="comment">// 3. Capacity-evicted partial blocked script block omits raw `text` even in `Full` mode.
+<a href=#2724 id=2724 data-nosnippet>2724</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>full_cap1 = ScriptBlockReassembler::new(
+<a href=#2725 id=2725 data-nosnippet>2725</a>            <span class="number">1</span>,
+<a href=#2726 id=2726 data-nosnippet>2726</a>            <span class="number">30_000</span>,
+<a href=#2727 id=2727 data-nosnippet>2727</a>            <span class="number">4</span>,
+<a href=#2728 id=2728 data-nosnippet>2728</a>            ScriptBlockCaptureMode::Full,
+<a href=#2729 id=2729 data-nosnippet>2729</a>            EnhancedScriptRedactor::default(),
+<a href=#2730 id=2730 data-nosnippet>2730</a>        );
+<a href=#2731 id=2731 data-nosnippet>2731</a>        <span class="kw">let _ </span>= full_cap1.ingest(ScriptBlockFragment {
+<a href=#2732 id=2732 data-nosnippet>2732</a>            pid: <span class="number">88</span>,
+<a href=#2733 id=2733 data-nosnippet>2733</a>            script_block_id: <span class="string">"blocked-full-evict"</span>.to_owned(),
+<a href=#2734 id=2734 data-nosnippet>2734</a>            message_number: <span class="number">1</span>,
+<a href=#2735 id=2735 data-nosnippet>2735</a>            message_total: <span class="number">2</span>,
+<a href=#2736 id=2736 data-nosnippet>2736</a>            text: <span class="string">"ConvertTo-SecureString 'PartialHalfOnly"</span>.to_owned(),
+<a href=#2737 id=2737 data-nosnippet>2737</a>            path: <span class="prelude-val">None</span>,
+<a href=#2738 id=2738 data-nosnippet>2738</a>            user: <span class="prelude-val">Some</span>(<span class="string">"u1"</span>.to_owned()),
+<a href=#2739 id=2739 data-nosnippet>2739</a>            timestamp_ms: <span class="number">1_000</span>,
+<a href=#2740 id=2740 data-nosnippet>2740</a>            is_blocked: <span class="bool-val">true</span>,
+<a href=#2741 id=2741 data-nosnippet>2741</a>        });
+<a href=#2742 id=2742 data-nosnippet>2742</a>        <span class="kw">let </span>out = full_cap1.ingest(ScriptBlockFragment {
+<a href=#2743 id=2743 data-nosnippet>2743</a>            pid: <span class="number">89</span>,
+<a href=#2744 id=2744 data-nosnippet>2744</a>            script_block_id: <span class="string">"new-block"</span>.to_owned(),
+<a href=#2745 id=2745 data-nosnippet>2745</a>            message_number: <span class="number">1</span>,
+<a href=#2746 id=2746 data-nosnippet>2746</a>            message_total: <span class="number">2</span>,
+<a href=#2747 id=2747 data-nosnippet>2747</a>            text: <span class="string">"Write-Output 1"</span>.to_owned(),
+<a href=#2748 id=2748 data-nosnippet>2748</a>            path: <span class="prelude-val">None</span>,
+<a href=#2749 id=2749 data-nosnippet>2749</a>            user: <span class="prelude-val">Some</span>(<span class="string">"u2"</span>.to_owned()),
+<a href=#2750 id=2750 data-nosnippet>2750</a>            timestamp_ms: <span class="number">2_000</span>,
+<a href=#2751 id=2751 data-nosnippet>2751</a>            is_blocked: <span class="bool-val">false</span>,
+<a href=#2752 id=2752 data-nosnippet>2752</a>        });
+<a href=#2753 id=2753 data-nosnippet>2753</a>        <span class="macro">assert_eq!</span>(out.evicted_blocked.len(), <span class="number">1</span>);
+<a href=#2754 id=2754 data-nosnippet>2754</a>        <span class="macro">assert!</span>(out.evicted_blocked[<span class="number">0</span>].incomplete);
+<a href=#2755 id=2755 data-nosnippet>2755</a>        <span class="macro">assert!</span>(out.evicted_blocked[<span class="number">0</span>].sha256.is_some());
+<a href=#2756 id=2756 data-nosnippet>2756</a>        <span class="macro">assert!</span>(
+<a href=#2757 id=2757 data-nosnippet>2757</a>            out.evicted_blocked[<span class="number">0</span>].text.is_none(),
+<a href=#2758 id=2758 data-nosnippet>2758</a>            <span class="string">"capacity-evicted partial blocked block must omit text"
+<a href=#2759 id=2759 data-nosnippet>2759</a>        </span>);
+<a href=#2760 id=2760 data-nosnippet>2760</a>
+<a href=#2761 id=2761 data-nosnippet>2761</a>        <span class="comment">// 4. PReg (`Registry.pol`) parser matches exact `(subkey, value_name)` and ignores
+<a href=#2762 id=2762 data-nosnippet>2762</a>        //    unrelated values and `**del.*` deletion entries.
+<a href=#2763 id=2763 data-nosnippet>2763</a>        </span><span class="kw">fn </span>utf16le_nul(s: <span class="kw-2">&amp;</span>str) -&gt; Vec&lt;u8&gt; {
+<a href=#2764 id=2764 data-nosnippet>2764</a>            <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
+<a href=#2765 id=2765 data-nosnippet>2765</a>            <span class="kw">for </span>u <span class="kw">in </span>s.encode_utf16() {
+<a href=#2766 id=2766 data-nosnippet>2766</a>                out.extend_from_slice(<span class="kw-2">&amp;</span>u.to_le_bytes());
+<a href=#2767 id=2767 data-nosnippet>2767</a>            }
+<a href=#2768 id=2768 data-nosnippet>2768</a>            out.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">0u16</span>.to_le_bytes());
+<a href=#2769 id=2769 data-nosnippet>2769</a>            out
+<a href=#2770 id=2770 data-nosnippet>2770</a>        }
+<a href=#2771 id=2771 data-nosnippet>2771</a>        <span class="kw">fn </span>push_preg_entry(buf: <span class="kw-2">&amp;mut </span>Vec&lt;u8&gt;, key: <span class="kw-2">&amp;</span>str, value: <span class="kw-2">&amp;</span>str, data: <span class="kw-2">&amp;</span>[u8]) {
+<a href=#2772 id=2772 data-nosnippet>2772</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>(<span class="string">b'[' </span><span class="kw">as </span>u16).to_le_bytes());
+<a href=#2773 id=2773 data-nosnippet>2773</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>utf16le_nul(key));
 <a href=#2774 id=2774 data-nosnippet>2774</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>(<span class="string">b';' </span><span class="kw">as </span>u16).to_le_bytes());
-<a href=#2775 id=2775 data-nosnippet>2775</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">4u32</span>.to_le_bytes()); <span class="comment">// REG_DWORD
-<a href=#2776 id=2776 data-nosnippet>2776</a>            </span>buf.extend_from_slice(<span class="kw-2">&amp;</span>(<span class="string">b';' </span><span class="kw">as </span>u16).to_le_bytes());
-<a href=#2777 id=2777 data-nosnippet>2777</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>u32::try_from(data.len()).unwrap().to_le_bytes());
-<a href=#2778 id=2778 data-nosnippet>2778</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>(<span class="string">b';' </span><span class="kw">as </span>u16).to_le_bytes());
-<a href=#2779 id=2779 data-nosnippet>2779</a>            buf.extend_from_slice(data);
-<a href=#2780 id=2780 data-nosnippet>2780</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>(<span class="string">b']' </span><span class="kw">as </span>u16).to_le_bytes());
-<a href=#2781 id=2781 data-nosnippet>2781</a>        }
-<a href=#2782 id=2782 data-nosnippet>2782</a>
-<a href=#2783 id=2783 data-nosnippet>2783</a>        <span class="kw">let </span><span class="kw-2">mut </span>pol = Vec::new();
-<a href=#2784 id=2784 data-nosnippet>2784</a>        pol.extend_from_slice(<span class="string">b"PReg"</span>);
-<a href=#2785 id=2785 data-nosnippet>2785</a>        pol.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1u32</span>.to_le_bytes());
-<a href=#2786 id=2786 data-nosnippet>2786</a>        push_preg_entry(
-<a href=#2787 id=2787 data-nosnippet>2787</a>            <span class="kw-2">&amp;mut </span>pol,
-<a href=#2788 id=2788 data-nosnippet>2788</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
-<a href=#2789 id=2789 data-nosnippet>2789</a>            <span class="string">"EnableScriptBlockLogging"</span>,
-<a href=#2790 id=2790 data-nosnippet>2790</a>            <span class="kw-2">&amp;</span><span class="number">1u32</span>.to_le_bytes(),
-<a href=#2791 id=2791 data-nosnippet>2791</a>        );
-<a href=#2792 id=2792 data-nosnippet>2792</a>        push_preg_entry(
-<a href=#2793 id=2793 data-nosnippet>2793</a>            <span class="kw-2">&amp;mut </span>pol,
-<a href=#2794 id=2794 data-nosnippet>2794</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
-<a href=#2795 id=2795 data-nosnippet>2795</a>            <span class="string">"**del.EnableScriptBlockInvocationLogging"</span>,
-<a href=#2796 id=2796 data-nosnippet>2796</a>            <span class="kw-2">&amp;</span>[],
-<a href=#2797 id=2797 data-nosnippet>2797</a>        );
-<a href=#2798 id=2798 data-nosnippet>2798</a>
-<a href=#2799 id=2799 data-nosnippet>2799</a>        <span class="macro">assert!</span>(preg_contains_setting(
-<a href=#2800 id=2800 data-nosnippet>2800</a>            <span class="kw-2">&amp;</span>pol,
-<a href=#2801 id=2801 data-nosnippet>2801</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
-<a href=#2802 id=2802 data-nosnippet>2802</a>            <span class="string">"EnableScriptBlockLogging"
-<a href=#2803 id=2803 data-nosnippet>2803</a>        </span>));
-<a href=#2804 id=2804 data-nosnippet>2804</a>        <span class="macro">assert!</span>(!preg_contains_setting(
-<a href=#2805 id=2805 data-nosnippet>2805</a>            <span class="kw-2">&amp;</span>pol,
-<a href=#2806 id=2806 data-nosnippet>2806</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
-<a href=#2807 id=2807 data-nosnippet>2807</a>            <span class="string">"EnableScriptBlockInvocationLogging"
-<a href=#2808 id=2808 data-nosnippet>2808</a>        </span>));
-<a href=#2809 id=2809 data-nosnippet>2809</a>        <span class="macro">assert!</span>(!preg_contains_setting(
-<a href=#2810 id=2810 data-nosnippet>2810</a>            <span class="kw-2">&amp;</span>pol,
-<a href=#2811 id=2811 data-nosnippet>2811</a>            os_ids::PS_CORE_SCRIPT_BLOCK_LOGGING_POLICY,
-<a href=#2812 id=2812 data-nosnippet>2812</a>            <span class="string">"EnableScriptBlockLogging"
-<a href=#2813 id=2813 data-nosnippet>2813</a>        </span>));
-<a href=#2814 id=2814 data-nosnippet>2814</a>    }
-<a href=#2815 id=2815 data-nosnippet>2815</a>
-<a href=#2816 id=2816 data-nosnippet>2816</a>    <span class="attr">#[test]
-<a href=#2817 id=2817 data-nosnippet>2817</a>    </span><span class="kw">fn </span>regression_indeterminate_gpo_ps_comments_and_timed_out_blocked_text() {
-<a href=#2818 id=2818 data-nosnippet>2818</a>        <span class="comment">// 1. Indeterminate GPO ownership check defers Enforce write without overwriting `0`,
-<a href=#2819 id=2819 data-nosnippet>2819</a>        //    while confirmed Unmanaged keys still enforce normally.
-<a href=#2820 id=2820 data-nosnippet>2820</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>backend = InMemoryOsLoggingBackend::new();
-<a href=#2821 id=2821 data-nosnippet>2821</a>        backend.set(
-<a href=#2822 id=2822 data-nosnippet>2822</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
-<a href=#2823 id=2823 data-nosnippet>2823</a>            <span class="string">"EnableScriptBlockLogging"</span>,
-<a href=#2824 id=2824 data-nosnippet>2824</a>            RegSettingValue::Dword(<span class="number">0</span>),
-<a href=#2825 id=2825 data-nosnippet>2825</a>        );
-<a href=#2826 id=2826 data-nosnippet>2826</a>        backend.mark_gpo_check_indeterminate(
-<a href=#2827 id=2827 data-nosnippet>2827</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
-<a href=#2828 id=2828 data-nosnippet>2828</a>            <span class="string">"EnableScriptBlockLogging"</span>,
-<a href=#2829 id=2829 data-nosnippet>2829</a>            <span class="string">"SYSVOL Registry.pol unreadable"</span>,
-<a href=#2830 id=2830 data-nosnippet>2830</a>        );
-<a href=#2831 id=2831 data-nosnippet>2831</a>        <span class="kw">let </span>settings = OsLoggingSettings {
-<a href=#2832 id=2832 data-nosnippet>2832</a>            mode: OsLoggingMode::Enforce,
-<a href=#2833 id=2833 data-nosnippet>2833</a>            ps_script_block_logging: PsScriptBlockLoggingMode::Standard,
-<a href=#2834 id=2834 data-nosnippet>2834</a>            ps_module_logging: <span class="bool-val">false</span>,
-<a href=#2835 id=2835 data-nosnippet>2835</a>            ps_transcription: <span class="bool-val">false</span>,
-<a href=#2836 id=2836 data-nosnippet>2836</a>            process_creation_cmdline_audit: <span class="bool-val">true</span>,
-<a href=#2837 id=2837 data-nosnippet>2837</a>            ..Default::default()
-<a href=#2838 id=2838 data-nosnippet>2838</a>        };
-<a href=#2839 id=2839 data-nosnippet>2839</a>        <span class="kw">let </span>report =
-<a href=#2840 id=2840 data-nosnippet>2840</a>            OsLoggingPlanner::apply(<span class="kw-2">&amp;mut </span>backend, <span class="kw-2">&amp;</span>settings, <span class="kw-2">&amp;</span>TranscriptionOptions::default())
-<a href=#2841 id=2841 data-nosnippet>2841</a>                .unwrap();
-<a href=#2842 id=2842 data-nosnippet>2842</a>        <span class="macro">assert_eq!</span>(
-<a href=#2843 id=2843 data-nosnippet>2843</a>            report.ps5_script_block_logging,
-<a href=#2844 id=2844 data-nosnippet>2844</a>            OsLoggingOwnership::OwnershipCheckFailed
-<a href=#2845 id=2845 data-nosnippet>2845</a>        );
-<a href=#2846 id=2846 data-nosnippet>2846</a>        <span class="comment">// Existing value `0` MUST NOT be overwritten when GPO ownership check failed!
-<a href=#2847 id=2847 data-nosnippet>2847</a>        </span><span class="macro">assert_eq!</span>(
-<a href=#2848 id=2848 data-nosnippet>2848</a>            backend
-<a href=#2849 id=2849 data-nosnippet>2849</a>                .read_value(
-<a href=#2850 id=2850 data-nosnippet>2850</a>                    os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
-<a href=#2851 id=2851 data-nosnippet>2851</a>                    <span class="string">"EnableScriptBlockLogging"
-<a href=#2852 id=2852 data-nosnippet>2852</a>                </span>)
-<a href=#2853 id=2853 data-nosnippet>2853</a>                .unwrap(),
-<a href=#2854 id=2854 data-nosnippet>2854</a>            <span class="prelude-val">Some</span>(RegSettingValue::Dword(<span class="number">0</span>))
-<a href=#2855 id=2855 data-nosnippet>2855</a>        );
-<a href=#2856 id=2856 data-nosnippet>2856</a>        <span class="macro">assert!</span>(
-<a href=#2857 id=2857 data-nosnippet>2857</a>            report
-<a href=#2858 id=2858 data-nosnippet>2858</a>                .warnings
-<a href=#2859 id=2859 data-nosnippet>2859</a>                .iter()
-<a href=#2860 id=2860 data-nosnippet>2860</a>                .any(|w| w.contains(<span class="string">"ownership check failed"</span>))
-<a href=#2861 id=2861 data-nosnippet>2861</a>        );
-<a href=#2862 id=2862 data-nosnippet>2862</a>        <span class="comment">// Confirmed Unmanaged keys (PS7 SBL, Process Creation cmdline) still enforce normally!
-<a href=#2863 id=2863 data-nosnippet>2863</a>        </span><span class="macro">assert_eq!</span>(
-<a href=#2864 id=2864 data-nosnippet>2864</a>            report.ps7_script_block_logging,
-<a href=#2865 id=2865 data-nosnippet>2865</a>            OsLoggingOwnership::EnabledByPalisade
-<a href=#2866 id=2866 data-nosnippet>2866</a>        );
-<a href=#2867 id=2867 data-nosnippet>2867</a>        <span class="macro">assert_eq!</span>(
-<a href=#2868 id=2868 data-nosnippet>2868</a>            report.process_creation_cmdline_audit,
-<a href=#2869 id=2869 data-nosnippet>2869</a>            OsLoggingOwnership::EnabledByPalisade
-<a href=#2870 id=2870 data-nosnippet>2870</a>        );
-<a href=#2871 id=2871 data-nosnippet>2871</a>
-<a href=#2872 id=2872 data-nosnippet>2872</a>        <span class="kw">let </span>redactor = EnhancedScriptRedactor::default();
+<a href=#2775 id=2775 data-nosnippet>2775</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>utf16le_nul(value));
+<a href=#2776 id=2776 data-nosnippet>2776</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>(<span class="string">b';' </span><span class="kw">as </span>u16).to_le_bytes());
+<a href=#2777 id=2777 data-nosnippet>2777</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">4u32</span>.to_le_bytes()); <span class="comment">// REG_DWORD
+<a href=#2778 id=2778 data-nosnippet>2778</a>            </span>buf.extend_from_slice(<span class="kw-2">&amp;</span>(<span class="string">b';' </span><span class="kw">as </span>u16).to_le_bytes());
+<a href=#2779 id=2779 data-nosnippet>2779</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>u32::try_from(data.len()).unwrap().to_le_bytes());
+<a href=#2780 id=2780 data-nosnippet>2780</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>(<span class="string">b';' </span><span class="kw">as </span>u16).to_le_bytes());
+<a href=#2781 id=2781 data-nosnippet>2781</a>            buf.extend_from_slice(data);
+<a href=#2782 id=2782 data-nosnippet>2782</a>            buf.extend_from_slice(<span class="kw-2">&amp;</span>(<span class="string">b']' </span><span class="kw">as </span>u16).to_le_bytes());
+<a href=#2783 id=2783 data-nosnippet>2783</a>        }
+<a href=#2784 id=2784 data-nosnippet>2784</a>
+<a href=#2785 id=2785 data-nosnippet>2785</a>        <span class="kw">let </span><span class="kw-2">mut </span>pol = Vec::new();
+<a href=#2786 id=2786 data-nosnippet>2786</a>        pol.extend_from_slice(<span class="string">b"PReg"</span>);
+<a href=#2787 id=2787 data-nosnippet>2787</a>        pol.extend_from_slice(<span class="kw-2">&amp;</span><span class="number">1u32</span>.to_le_bytes());
+<a href=#2788 id=2788 data-nosnippet>2788</a>        push_preg_entry(
+<a href=#2789 id=2789 data-nosnippet>2789</a>            <span class="kw-2">&amp;mut </span>pol,
+<a href=#2790 id=2790 data-nosnippet>2790</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+<a href=#2791 id=2791 data-nosnippet>2791</a>            <span class="string">"EnableScriptBlockLogging"</span>,
+<a href=#2792 id=2792 data-nosnippet>2792</a>            <span class="kw-2">&amp;</span><span class="number">1u32</span>.to_le_bytes(),
+<a href=#2793 id=2793 data-nosnippet>2793</a>        );
+<a href=#2794 id=2794 data-nosnippet>2794</a>        push_preg_entry(
+<a href=#2795 id=2795 data-nosnippet>2795</a>            <span class="kw-2">&amp;mut </span>pol,
+<a href=#2796 id=2796 data-nosnippet>2796</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+<a href=#2797 id=2797 data-nosnippet>2797</a>            <span class="string">"**del.EnableScriptBlockInvocationLogging"</span>,
+<a href=#2798 id=2798 data-nosnippet>2798</a>            <span class="kw-2">&amp;</span>[],
+<a href=#2799 id=2799 data-nosnippet>2799</a>        );
+<a href=#2800 id=2800 data-nosnippet>2800</a>
+<a href=#2801 id=2801 data-nosnippet>2801</a>        <span class="macro">assert!</span>(preg_contains_setting(
+<a href=#2802 id=2802 data-nosnippet>2802</a>            <span class="kw-2">&amp;</span>pol,
+<a href=#2803 id=2803 data-nosnippet>2803</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+<a href=#2804 id=2804 data-nosnippet>2804</a>            <span class="string">"EnableScriptBlockLogging"
+<a href=#2805 id=2805 data-nosnippet>2805</a>        </span>));
+<a href=#2806 id=2806 data-nosnippet>2806</a>        <span class="macro">assert!</span>(!preg_contains_setting(
+<a href=#2807 id=2807 data-nosnippet>2807</a>            <span class="kw-2">&amp;</span>pol,
+<a href=#2808 id=2808 data-nosnippet>2808</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+<a href=#2809 id=2809 data-nosnippet>2809</a>            <span class="string">"EnableScriptBlockInvocationLogging"
+<a href=#2810 id=2810 data-nosnippet>2810</a>        </span>));
+<a href=#2811 id=2811 data-nosnippet>2811</a>        <span class="macro">assert!</span>(!preg_contains_setting(
+<a href=#2812 id=2812 data-nosnippet>2812</a>            <span class="kw-2">&amp;</span>pol,
+<a href=#2813 id=2813 data-nosnippet>2813</a>            os_ids::PS_CORE_SCRIPT_BLOCK_LOGGING_POLICY,
+<a href=#2814 id=2814 data-nosnippet>2814</a>            <span class="string">"EnableScriptBlockLogging"
+<a href=#2815 id=2815 data-nosnippet>2815</a>        </span>));
+<a href=#2816 id=2816 data-nosnippet>2816</a>    }
+<a href=#2817 id=2817 data-nosnippet>2817</a>
+<a href=#2818 id=2818 data-nosnippet>2818</a>    <span class="attr">#[test]
+<a href=#2819 id=2819 data-nosnippet>2819</a>    </span><span class="kw">fn </span>regression_indeterminate_gpo_ps_comments_and_timed_out_blocked_text() {
+<a href=#2820 id=2820 data-nosnippet>2820</a>        <span class="comment">// 1. Indeterminate GPO ownership check defers Enforce write without overwriting `0`,
+<a href=#2821 id=2821 data-nosnippet>2821</a>        //    while confirmed Unmanaged keys still enforce normally.
+<a href=#2822 id=2822 data-nosnippet>2822</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>backend = InMemoryOsLoggingBackend::new();
+<a href=#2823 id=2823 data-nosnippet>2823</a>        backend.set(
+<a href=#2824 id=2824 data-nosnippet>2824</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+<a href=#2825 id=2825 data-nosnippet>2825</a>            <span class="string">"EnableScriptBlockLogging"</span>,
+<a href=#2826 id=2826 data-nosnippet>2826</a>            RegSettingValue::Dword(<span class="number">0</span>),
+<a href=#2827 id=2827 data-nosnippet>2827</a>        );
+<a href=#2828 id=2828 data-nosnippet>2828</a>        backend.mark_gpo_check_indeterminate(
+<a href=#2829 id=2829 data-nosnippet>2829</a>            os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+<a href=#2830 id=2830 data-nosnippet>2830</a>            <span class="string">"EnableScriptBlockLogging"</span>,
+<a href=#2831 id=2831 data-nosnippet>2831</a>            <span class="string">"SYSVOL Registry.pol unreadable"</span>,
+<a href=#2832 id=2832 data-nosnippet>2832</a>        );
+<a href=#2833 id=2833 data-nosnippet>2833</a>        <span class="kw">let </span>settings = OsLoggingSettings {
+<a href=#2834 id=2834 data-nosnippet>2834</a>            mode: OsLoggingMode::Enforce,
+<a href=#2835 id=2835 data-nosnippet>2835</a>            ps_script_block_logging: PsScriptBlockLoggingMode::Standard,
+<a href=#2836 id=2836 data-nosnippet>2836</a>            ps_module_logging: <span class="bool-val">false</span>,
+<a href=#2837 id=2837 data-nosnippet>2837</a>            ps_transcription: <span class="bool-val">false</span>,
+<a href=#2838 id=2838 data-nosnippet>2838</a>            process_creation_cmdline_audit: <span class="bool-val">true</span>,
+<a href=#2839 id=2839 data-nosnippet>2839</a>            ..Default::default()
+<a href=#2840 id=2840 data-nosnippet>2840</a>        };
+<a href=#2841 id=2841 data-nosnippet>2841</a>        <span class="kw">let </span>report =
+<a href=#2842 id=2842 data-nosnippet>2842</a>            OsLoggingPlanner::apply(<span class="kw-2">&amp;mut </span>backend, <span class="kw-2">&amp;</span>settings, <span class="kw-2">&amp;</span>TranscriptionOptions::default())
+<a href=#2843 id=2843 data-nosnippet>2843</a>                .unwrap();
+<a href=#2844 id=2844 data-nosnippet>2844</a>        <span class="macro">assert_eq!</span>(
+<a href=#2845 id=2845 data-nosnippet>2845</a>            report.ps5_script_block_logging,
+<a href=#2846 id=2846 data-nosnippet>2846</a>            OsLoggingOwnership::OwnershipCheckFailed
+<a href=#2847 id=2847 data-nosnippet>2847</a>        );
+<a href=#2848 id=2848 data-nosnippet>2848</a>        <span class="comment">// Existing value `0` MUST NOT be overwritten when GPO ownership check failed!
+<a href=#2849 id=2849 data-nosnippet>2849</a>        </span><span class="macro">assert_eq!</span>(
+<a href=#2850 id=2850 data-nosnippet>2850</a>            backend
+<a href=#2851 id=2851 data-nosnippet>2851</a>                .read_value(
+<a href=#2852 id=2852 data-nosnippet>2852</a>                    os_ids::PS_SCRIPT_BLOCK_LOGGING_POLICY,
+<a href=#2853 id=2853 data-nosnippet>2853</a>                    <span class="string">"EnableScriptBlockLogging"
+<a href=#2854 id=2854 data-nosnippet>2854</a>                </span>)
+<a href=#2855 id=2855 data-nosnippet>2855</a>                .unwrap(),
+<a href=#2856 id=2856 data-nosnippet>2856</a>            <span class="prelude-val">Some</span>(RegSettingValue::Dword(<span class="number">0</span>))
+<a href=#2857 id=2857 data-nosnippet>2857</a>        );
+<a href=#2858 id=2858 data-nosnippet>2858</a>        <span class="macro">assert!</span>(
+<a href=#2859 id=2859 data-nosnippet>2859</a>            report
+<a href=#2860 id=2860 data-nosnippet>2860</a>                .warnings
+<a href=#2861 id=2861 data-nosnippet>2861</a>                .iter()
+<a href=#2862 id=2862 data-nosnippet>2862</a>                .any(|w| w.contains(<span class="string">"ownership check failed"</span>))
+<a href=#2863 id=2863 data-nosnippet>2863</a>        );
+<a href=#2864 id=2864 data-nosnippet>2864</a>        <span class="comment">// Confirmed Unmanaged keys (PS7 SBL, Process Creation cmdline) still enforce normally!
+<a href=#2865 id=2865 data-nosnippet>2865</a>        </span><span class="macro">assert_eq!</span>(
+<a href=#2866 id=2866 data-nosnippet>2866</a>            report.ps7_script_block_logging,
+<a href=#2867 id=2867 data-nosnippet>2867</a>            OsLoggingOwnership::EnabledByPalisade
+<a href=#2868 id=2868 data-nosnippet>2868</a>        );
+<a href=#2869 id=2869 data-nosnippet>2869</a>        <span class="macro">assert_eq!</span>(
+<a href=#2870 id=2870 data-nosnippet>2870</a>            report.process_creation_cmdline_audit,
+<a href=#2871 id=2871 data-nosnippet>2871</a>            OsLoggingOwnership::EnabledByPalisade
+<a href=#2872 id=2872 data-nosnippet>2872</a>        );
 <a href=#2873 id=2873 data-nosnippet>2873</a>
-<a href=#2874 id=2874 data-nosnippet>2874</a>        <span class="comment">// 2. Block comment containing `-String decoy` must NOT divert redaction from real literal.
-<a href=#2875 id=2875 data-nosnippet>2875</a>        </span><span class="kw">let </span>block_decoy = <span class="string">"ConvertTo-SecureString 'DemoSecret!' -AsPlainText &lt;# ; -String decoy #&gt;"</span>;
-<a href=#2876 id=2876 data-nosnippet>2876</a>        <span class="kw">let </span>res_decoy = redactor.redact(block_decoy);
-<a href=#2877 id=2877 data-nosnippet>2877</a>        <span class="macro">assert!</span>(
-<a href=#2878 id=2878 data-nosnippet>2878</a>            !res_decoy.text.contains(<span class="string">"DemoSecret!"</span>),
-<a href=#2879 id=2879 data-nosnippet>2879</a>            <span class="string">"real literal must be redacted: {}"</span>,
-<a href=#2880 id=2880 data-nosnippet>2880</a>            res_decoy.text
-<a href=#2881 id=2881 data-nosnippet>2881</a>        );
-<a href=#2882 id=2882 data-nosnippet>2882</a>        <span class="macro">assert!</span>(
-<a href=#2883 id=2883 data-nosnippet>2883</a>            res_decoy.text.contains(<span class="string">"decoy"</span>),
-<a href=#2884 id=2884 data-nosnippet>2884</a>            <span class="string">"block comment content must be untouched: {}"</span>,
-<a href=#2885 id=2885 data-nosnippet>2885</a>            res_decoy.text
-<a href=#2886 id=2886 data-nosnippet>2886</a>        );
-<a href=#2887 id=2887 data-nosnippet>2887</a>
-<a href=#2888 id=2888 data-nosnippet>2888</a>        <span class="comment">// 3. Embedded `#` inside unquoted argument (`demo#only`) is NOT a PowerShell line comment.
-<a href=#2889 id=2889 data-nosnippet>2889</a>        </span><span class="kw">let </span>embedded_hash =
-<a href=#2890 id=2890 data-nosnippet>2890</a>            <span class="string">"Write-Output demo#only; ConvertTo-SecureString 'DemoOnly' -AsPlainText"</span>;
-<a href=#2891 id=2891 data-nosnippet>2891</a>        <span class="kw">let </span>res_hash = redactor.redact(embedded_hash);
-<a href=#2892 id=2892 data-nosnippet>2892</a>        <span class="macro">assert!</span>(
-<a href=#2893 id=2893 data-nosnippet>2893</a>            !res_hash.text.contains(<span class="string">"DemoOnly"</span>),
-<a href=#2894 id=2894 data-nosnippet>2894</a>            <span class="string">"embedded # must not hide later ConvertTo-SecureString: {}"</span>,
-<a href=#2895 id=2895 data-nosnippet>2895</a>            res_hash.text
-<a href=#2896 id=2896 data-nosnippet>2896</a>        );
-<a href=#2897 id=2897 data-nosnippet>2897</a>
-<a href=#2898 id=2898 data-nosnippet>2898</a>        <span class="comment">// 4. Closed block comment on same line resumes immediately after `#&gt;`.
-<a href=#2899 id=2899 data-nosnippet>2899</a>        </span><span class="kw">let </span>same_line_block =
-<a href=#2900 id=2900 data-nosnippet>2900</a>            <span class="string">"&lt;# ConvertTo-SecureString #&gt;; ConvertTo-SecureString 'AfterBlockSec!' -AsPlainText"</span>;
-<a href=#2901 id=2901 data-nosnippet>2901</a>        <span class="kw">let </span>res_block = redactor.redact(same_line_block);
-<a href=#2902 id=2902 data-nosnippet>2902</a>        <span class="macro">assert!</span>(
-<a href=#2903 id=2903 data-nosnippet>2903</a>            !res_block.text.contains(<span class="string">"AfterBlockSec!"</span>),
-<a href=#2904 id=2904 data-nosnippet>2904</a>            <span class="string">"command after closed block comment on same line must be redacted: {}"</span>,
-<a href=#2905 id=2905 data-nosnippet>2905</a>            res_block.text
-<a href=#2906 id=2906 data-nosnippet>2906</a>        );
-<a href=#2907 id=2907 data-nosnippet>2907</a>
-<a href=#2908 id=2908 data-nosnippet>2908</a>        <span class="comment">// 5. Timed-out incomplete blocked script block omits raw text in Full mode.
-<a href=#2909 id=2909 data-nosnippet>2909</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>timeout_full = ScriptBlockReassembler::new(
-<a href=#2910 id=2910 data-nosnippet>2910</a>            <span class="number">16</span>,
-<a href=#2911 id=2911 data-nosnippet>2911</a>            <span class="number">5_000</span>,
-<a href=#2912 id=2912 data-nosnippet>2912</a>            <span class="number">0</span>,
-<a href=#2913 id=2913 data-nosnippet>2913</a>            ScriptBlockCaptureMode::Full,
-<a href=#2914 id=2914 data-nosnippet>2914</a>            EnhancedScriptRedactor::default(),
-<a href=#2915 id=2915 data-nosnippet>2915</a>        );
-<a href=#2916 id=2916 data-nosnippet>2916</a>        <span class="kw">let _ </span>= timeout_full.ingest(ScriptBlockFragment {
-<a href=#2917 id=2917 data-nosnippet>2917</a>            pid: <span class="number">91</span>,
-<a href=#2918 id=2918 data-nosnippet>2918</a>            script_block_id: <span class="string">"blocked-timeout-full"</span>.to_owned(),
-<a href=#2919 id=2919 data-nosnippet>2919</a>            message_number: <span class="number">1</span>,
-<a href=#2920 id=2920 data-nosnippet>2920</a>            message_total: <span class="number">2</span>,
-<a href=#2921 id=2921 data-nosnippet>2921</a>            text: <span class="string">"ConvertTo-SecureString 'PartialHalfOnly"</span>.to_owned(),
-<a href=#2922 id=2922 data-nosnippet>2922</a>            path: <span class="prelude-val">None</span>,
-<a href=#2923 id=2923 data-nosnippet>2923</a>            user: <span class="prelude-val">Some</span>(<span class="string">"u1"</span>.to_owned()),
-<a href=#2924 id=2924 data-nosnippet>2924</a>            timestamp_ms: <span class="number">1_000</span>,
-<a href=#2925 id=2925 data-nosnippet>2925</a>            is_blocked: <span class="bool-val">true</span>,
-<a href=#2926 id=2926 data-nosnippet>2926</a>        });
-<a href=#2927 id=2927 data-nosnippet>2927</a>        <span class="kw">let </span>flushed = timeout_full.flush_expired(<span class="number">7_000</span>);
-<a href=#2928 id=2928 data-nosnippet>2928</a>        <span class="macro">assert_eq!</span>(flushed.len(), <span class="number">1</span>);
-<a href=#2929 id=2929 data-nosnippet>2929</a>        <span class="macro">assert!</span>(flushed[<span class="number">0</span>].incomplete);
-<a href=#2930 id=2930 data-nosnippet>2930</a>        <span class="macro">assert!</span>(flushed[<span class="number">0</span>].sha256.is_some());
-<a href=#2931 id=2931 data-nosnippet>2931</a>        <span class="macro">assert!</span>(
-<a href=#2932 id=2932 data-nosnippet>2932</a>            flushed[<span class="number">0</span>].text.is_none(),
-<a href=#2933 id=2933 data-nosnippet>2933</a>            <span class="string">"timed-out incomplete blocked block must omit text"
-<a href=#2934 id=2934 data-nosnippet>2934</a>        </span>);
-<a href=#2935 id=2935 data-nosnippet>2935</a>    }
-<a href=#2936 id=2936 data-nosnippet>2936</a>}
+<a href=#2874 id=2874 data-nosnippet>2874</a>        <span class="kw">let </span>redactor = EnhancedScriptRedactor::default();
+<a href=#2875 id=2875 data-nosnippet>2875</a>
+<a href=#2876 id=2876 data-nosnippet>2876</a>        <span class="comment">// 2. Block comment containing `-String decoy` must NOT divert redaction from real literal.
+<a href=#2877 id=2877 data-nosnippet>2877</a>        </span><span class="kw">let </span>block_decoy = <span class="string">"ConvertTo-SecureString 'DemoSecret!' -AsPlainText &lt;# ; -String decoy #&gt;"</span>;
+<a href=#2878 id=2878 data-nosnippet>2878</a>        <span class="kw">let </span>res_decoy = redactor.redact(block_decoy);
+<a href=#2879 id=2879 data-nosnippet>2879</a>        <span class="macro">assert!</span>(
+<a href=#2880 id=2880 data-nosnippet>2880</a>            !res_decoy.text.contains(<span class="string">"DemoSecret!"</span>),
+<a href=#2881 id=2881 data-nosnippet>2881</a>            <span class="string">"real literal must be redacted: {}"</span>,
+<a href=#2882 id=2882 data-nosnippet>2882</a>            res_decoy.text
+<a href=#2883 id=2883 data-nosnippet>2883</a>        );
+<a href=#2884 id=2884 data-nosnippet>2884</a>        <span class="macro">assert!</span>(
+<a href=#2885 id=2885 data-nosnippet>2885</a>            res_decoy.text.contains(<span class="string">"decoy"</span>),
+<a href=#2886 id=2886 data-nosnippet>2886</a>            <span class="string">"block comment content must be untouched: {}"</span>,
+<a href=#2887 id=2887 data-nosnippet>2887</a>            res_decoy.text
+<a href=#2888 id=2888 data-nosnippet>2888</a>        );
+<a href=#2889 id=2889 data-nosnippet>2889</a>
+<a href=#2890 id=2890 data-nosnippet>2890</a>        <span class="comment">// 3. Embedded `#` inside unquoted argument (`demo#only`) is NOT a PowerShell line comment.
+<a href=#2891 id=2891 data-nosnippet>2891</a>        </span><span class="kw">let </span>embedded_hash =
+<a href=#2892 id=2892 data-nosnippet>2892</a>            <span class="string">"Write-Output demo#only; ConvertTo-SecureString 'DemoOnly' -AsPlainText"</span>;
+<a href=#2893 id=2893 data-nosnippet>2893</a>        <span class="kw">let </span>res_hash = redactor.redact(embedded_hash);
+<a href=#2894 id=2894 data-nosnippet>2894</a>        <span class="macro">assert!</span>(
+<a href=#2895 id=2895 data-nosnippet>2895</a>            !res_hash.text.contains(<span class="string">"DemoOnly"</span>),
+<a href=#2896 id=2896 data-nosnippet>2896</a>            <span class="string">"embedded # must not hide later ConvertTo-SecureString: {}"</span>,
+<a href=#2897 id=2897 data-nosnippet>2897</a>            res_hash.text
+<a href=#2898 id=2898 data-nosnippet>2898</a>        );
+<a href=#2899 id=2899 data-nosnippet>2899</a>
+<a href=#2900 id=2900 data-nosnippet>2900</a>        <span class="comment">// 4. Closed block comment on same line resumes immediately after `#&gt;`.
+<a href=#2901 id=2901 data-nosnippet>2901</a>        </span><span class="kw">let </span>same_line_block =
+<a href=#2902 id=2902 data-nosnippet>2902</a>            <span class="string">"&lt;# ConvertTo-SecureString #&gt;; ConvertTo-SecureString 'AfterBlockSec!' -AsPlainText"</span>;
+<a href=#2903 id=2903 data-nosnippet>2903</a>        <span class="kw">let </span>res_block = redactor.redact(same_line_block);
+<a href=#2904 id=2904 data-nosnippet>2904</a>        <span class="macro">assert!</span>(
+<a href=#2905 id=2905 data-nosnippet>2905</a>            !res_block.text.contains(<span class="string">"AfterBlockSec!"</span>),
+<a href=#2906 id=2906 data-nosnippet>2906</a>            <span class="string">"command after closed block comment on same line must be redacted: {}"</span>,
+<a href=#2907 id=2907 data-nosnippet>2907</a>            res_block.text
+<a href=#2908 id=2908 data-nosnippet>2908</a>        );
+<a href=#2909 id=2909 data-nosnippet>2909</a>
+<a href=#2910 id=2910 data-nosnippet>2910</a>        <span class="comment">// 5. Timed-out incomplete blocked script block omits raw text in Full mode.
+<a href=#2911 id=2911 data-nosnippet>2911</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>timeout_full = ScriptBlockReassembler::new(
+<a href=#2912 id=2912 data-nosnippet>2912</a>            <span class="number">16</span>,
+<a href=#2913 id=2913 data-nosnippet>2913</a>            <span class="number">5_000</span>,
+<a href=#2914 id=2914 data-nosnippet>2914</a>            <span class="number">0</span>,
+<a href=#2915 id=2915 data-nosnippet>2915</a>            ScriptBlockCaptureMode::Full,
+<a href=#2916 id=2916 data-nosnippet>2916</a>            EnhancedScriptRedactor::default(),
+<a href=#2917 id=2917 data-nosnippet>2917</a>        );
+<a href=#2918 id=2918 data-nosnippet>2918</a>        <span class="kw">let _ </span>= timeout_full.ingest(ScriptBlockFragment {
+<a href=#2919 id=2919 data-nosnippet>2919</a>            pid: <span class="number">91</span>,
+<a href=#2920 id=2920 data-nosnippet>2920</a>            script_block_id: <span class="string">"blocked-timeout-full"</span>.to_owned(),
+<a href=#2921 id=2921 data-nosnippet>2921</a>            message_number: <span class="number">1</span>,
+<a href=#2922 id=2922 data-nosnippet>2922</a>            message_total: <span class="number">2</span>,
+<a href=#2923 id=2923 data-nosnippet>2923</a>            text: <span class="string">"ConvertTo-SecureString 'PartialHalfOnly"</span>.to_owned(),
+<a href=#2924 id=2924 data-nosnippet>2924</a>            path: <span class="prelude-val">None</span>,
+<a href=#2925 id=2925 data-nosnippet>2925</a>            user: <span class="prelude-val">Some</span>(<span class="string">"u1"</span>.to_owned()),
+<a href=#2926 id=2926 data-nosnippet>2926</a>            timestamp_ms: <span class="number">1_000</span>,
+<a href=#2927 id=2927 data-nosnippet>2927</a>            is_blocked: <span class="bool-val">true</span>,
+<a href=#2928 id=2928 data-nosnippet>2928</a>        });
+<a href=#2929 id=2929 data-nosnippet>2929</a>        <span class="kw">let </span>flushed = timeout_full.flush_expired(<span class="number">7_000</span>);
+<a href=#2930 id=2930 data-nosnippet>2930</a>        <span class="macro">assert_eq!</span>(flushed.len(), <span class="number">1</span>);
+<a href=#2931 id=2931 data-nosnippet>2931</a>        <span class="macro">assert!</span>(flushed[<span class="number">0</span>].incomplete);
+<a href=#2932 id=2932 data-nosnippet>2932</a>        <span class="macro">assert!</span>(flushed[<span class="number">0</span>].sha256.is_some());
+<a href=#2933 id=2933 data-nosnippet>2933</a>        <span class="macro">assert!</span>(
+<a href=#2934 id=2934 data-nosnippet>2934</a>            flushed[<span class="number">0</span>].text.is_none(),
+<a href=#2935 id=2935 data-nosnippet>2935</a>            <span class="string">"timed-out incomplete blocked block must omit text"
+<a href=#2936 id=2936 data-nosnippet>2936</a>        </span>);
+<a href=#2937 id=2937 data-nosnippet>2937</a>    }
+<a href=#2938 id=2938 data-nosnippet>2938</a>}
 </code></pre></div></section></main></body></html>
