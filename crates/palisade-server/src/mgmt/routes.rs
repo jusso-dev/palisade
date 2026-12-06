@@ -43,7 +43,7 @@ use super::rbac::{
     BindingSource, PERMISSION_CATALOGUE, RbacError, ResourceRef, RoleBinding, RoleScope, ScopeKind,
 };
 use super::tenants::{
-    SupportAccessLevel, SupportAccessVerdict, TenantError, TenantKind, TenantSettings,
+    SupportAccessLevel, SupportAccessVerdict, Tenant, TenantError, TenantKind, TenantSettings,
     TenantStatus, check_ip_access, evaluate_support_access,
 };
 use crate::problem::Problem;
@@ -858,13 +858,67 @@ fn decode_json_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, B
     })
 }
 
-async fn authorize_request(
+struct AuthContext {
+    principal: Principal,
+    header_pinned: bool,
+    client_ip: String,
+    now_secs: i64,
+    is_write: bool,
+}
+
+fn enforce_tenant_policies(
+    tenant: &Tenant,
+    client_ip: &str,
+    is_write: bool,
+    allow_suspended_write: bool,
+    is_instance_operator: bool,
+    now_secs: i64,
+) -> Result<(), Box<Response>> {
+    if !check_ip_access(&tenant.settings, client_ip) {
+        return Err(Box::new(problem_resp(
+            StatusCode::FORBIDDEN,
+            "ip-restricted",
+            "Forbidden",
+            "source IP is not permitted by tenant network policy",
+        )));
+    }
+    if tenant.status == TenantStatus::Suspended && is_write && !allow_suspended_write {
+        return Err(Box::new(problem_resp(
+            StatusCode::FORBIDDEN,
+            "tenant-suspended",
+            "Forbidden",
+            "tenant is suspended and read-only",
+        )));
+    }
+    if is_instance_operator {
+        match evaluate_support_access(&tenant.settings, is_write, now_secs) {
+            SupportAccessVerdict::Allowed => {}
+            SupportAccessVerdict::NotFound => {
+                return Err(Box::new(problem_resp(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    "Not found",
+                    "resource not found",
+                )));
+            }
+            SupportAccessVerdict::ReadOnlyDenied => {
+                return Err(Box::new(problem_resp(
+                    StatusCode::FORBIDDEN,
+                    "support-access-read-only",
+                    "Forbidden",
+                    "tenant support access is read-only",
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn authenticate_request_context(
     state: &MgmtState,
     headers: &HeaderMap,
     method: &Method,
-    access: RouteAccess,
-    resource: Option<&ResourceRef>,
-) -> Result<Principal, Box<Response>> {
+) -> Result<AuthContext, Box<Response>> {
     let now_secs = state.now_secs();
     let client_ip = client_ip_from_headers(headers);
     let user_agent = user_agent_from_headers(headers);
@@ -961,7 +1015,9 @@ async fn authorize_request(
             "Palisade-Tenant and X-Palisade-Tenant headers disagree",
         )));
     }
+    let mut header_pinned = false;
     if let Some(requested_raw) = header_a.or(header_b) {
+        header_pinned = true;
         let Some(target) = state.tenants.get(requested_raw) else {
             return Err(Box::new(problem_resp(
                 StatusCode::NOT_FOUND,
@@ -995,45 +1051,253 @@ async fn authorize_request(
         }
     }
 
-    // 4. Tenant CIDR allowlist/blocklist & support-access dial (#128, #229).
-    if let Some(tenant) = state.tenants.get(&principal.acting_tenant) {
-        if !check_ip_access(&tenant.settings, &client_ip) {
+    Ok(AuthContext {
+        principal,
+        header_pinned,
+        client_ip,
+        now_secs,
+        is_write,
+    })
+}
+
+/// Resolves `raw_target` (UUID or slug) to a canonical [`Tenant`], authorizes
+/// `ctx.principal` for `perm` on that tenant across session, bearer-token, and
+/// impersonation principals, and enforces the target tenant's network (CIDR),
+/// suspension, and support-access policies.
+fn authorize_target_tenant(
+    state: &MgmtState,
+    ctx: &AuthContext,
+    raw_target: &str,
+    perm: &'static str,
+    is_write: bool,
+    allow_suspended_write: bool,
+) -> Result<(Tenant, bool /* used_impersonation */), Box<Response>> {
+    let Some(target) = state.tenants.get(raw_target) else {
+        if !ctx.principal.permissions.contains(perm) {
+            return Err(Box::new(forbidden_missing_perm(perm)));
+        }
+        return Err(Box::new(problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "tenant not found",
+        )));
+    };
+
+    let target_ancestors = state.tenants.ancestors_of(&target.id);
+    let is_same = target.id == ctx.principal.acting_tenant;
+    let is_descendant = state
+        .tenants
+        .is_descendant(&ctx.principal.acting_tenant, &target.id);
+    let res_ref = ResourceRef {
+        tenant_id: target.id.clone(),
+        ..ResourceRef::default()
+    };
+    let direct_authz = state.rbac.authorize(
+        &ctx.principal.id,
+        perm,
+        &res_ref,
+        &target_ancestors,
+        ctx.now_secs,
+    );
+
+    let mut used_impersonation = ctx.principal.on_behalf_of_tenant.is_some();
+
+    if ctx.principal.on_behalf_of_tenant.is_some() {
+        // Impersonation sessions are strictly confined to the impersonated
+        // acting tenant and its descendants.
+        if !(is_same || is_descendant) {
             return Err(Box::new(problem_resp(
-                StatusCode::FORBIDDEN,
-                "ip-restricted",
-                "Forbidden",
-                "source IP is not permitted by tenant network policy",
+                StatusCode::NOT_FOUND,
+                "not-found",
+                "Not found",
+                "tenant not found",
             )));
         }
-        if tenant.status == TenantStatus::Suspended && is_write {
-            return Err(Box::new(problem_resp(
-                StatusCode::FORBIDDEN,
-                "tenant-suspended",
-                "Forbidden",
-                "tenant is suspended and read-only",
-            )));
+        if !ctx.principal.permissions.contains(perm) {
+            return Err(Box::new(forbidden_missing_perm(perm)));
         }
-        if principal.is_instance_operator {
-            match evaluate_support_access(&tenant.settings, is_write, now_secs) {
-                SupportAccessVerdict::Allowed => {}
-                SupportAccessVerdict::NotFound => {
+    } else if ctx.principal.token_id.is_some() {
+        // Bearer API tokens are scoped to their acting tenant, its descendants
+        // when holding `tenant.impersonate` (or an explicit RBAC binding), or an
+        // explicit RBAC binding when no tenant header pinned the scope.
+        if is_same {
+            if !ctx.principal.permissions.contains(perm) {
+                return Err(Box::new(forbidden_missing_perm(perm)));
+            }
+        } else if is_descendant {
+            let can_descend_impersonate = ctx.principal.permissions.contains("tenant.impersonate");
+            match direct_authz {
+                super::rbac::AuthzDecision::Allowed { .. } => {}
+                super::rbac::AuthzDecision::DeniedMissingPermission { permission } => {
+                    if can_descend_impersonate && ctx.principal.permissions.contains(perm) {
+                        used_impersonation = true;
+                    } else {
+                        return Err(Box::new(forbidden_missing_perm(permission)));
+                    }
+                }
+                super::rbac::AuthzDecision::DeniedOutOfScope => {
+                    if can_descend_impersonate {
+                        if ctx.principal.permissions.contains(perm) {
+                            used_impersonation = true;
+                        } else {
+                            return Err(Box::new(forbidden_missing_perm(perm)));
+                        }
+                    } else {
+                        return Err(Box::new(problem_resp(
+                            StatusCode::NOT_FOUND,
+                            "not-found",
+                            "Not found",
+                            "tenant not found",
+                        )));
+                    }
+                }
+            }
+        } else {
+            if ctx.header_pinned {
+                return Err(Box::new(problem_resp(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    "Not found",
+                    "tenant not found",
+                )));
+            }
+            match direct_authz {
+                super::rbac::AuthzDecision::Allowed { .. } => {}
+                super::rbac::AuthzDecision::DeniedMissingPermission { permission } => {
+                    return Err(Box::new(forbidden_missing_perm(permission)));
+                }
+                super::rbac::AuthzDecision::DeniedOutOfScope => {
                     return Err(Box::new(problem_resp(
                         StatusCode::NOT_FOUND,
                         "not-found",
                         "Not found",
-                        "resource not found",
-                    )));
-                }
-                SupportAccessVerdict::ReadOnlyDenied => {
-                    return Err(Box::new(problem_resp(
-                        StatusCode::FORBIDDEN,
-                        "support-access-read-only",
-                        "Forbidden",
-                        "tenant support access is read-only",
+                        "tenant not found",
                     )));
                 }
             }
         }
+    } else {
+        // Normal session principal: enforce RBAC scope on `target.id`, plus
+        // header-pinning containment and ancestor->descendant impersonation.
+        if ctx.header_pinned && !(is_same || is_descendant) {
+            return Err(Box::new(problem_resp(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                "Not found",
+                "tenant not found",
+            )));
+        }
+        match direct_authz {
+            super::rbac::AuthzDecision::Allowed { .. } => {}
+            super::rbac::AuthzDecision::DeniedMissingPermission { permission } => {
+                return Err(Box::new(forbidden_missing_perm(permission)));
+            }
+            super::rbac::AuthzDecision::DeniedOutOfScope => {
+                if is_descendant && ctx.principal.permissions.contains("tenant.impersonate") {
+                    if ctx.principal.permissions.contains(perm) {
+                        used_impersonation = true;
+                    } else {
+                        return Err(Box::new(forbidden_missing_perm(perm)));
+                    }
+                } else {
+                    return Err(Box::new(problem_resp(
+                        StatusCode::NOT_FOUND,
+                        "not-found",
+                        "Not found",
+                        "tenant not found",
+                    )));
+                }
+            }
+        }
+    }
+
+    // Apply the TARGET tenant's network (CIDR), suspension, and support-access rules.
+    enforce_tenant_policies(
+        &target,
+        &ctx.client_ip,
+        is_write,
+        allow_suspended_write,
+        ctx.principal.is_instance_operator,
+        ctx.now_secs,
+    )?;
+
+    Ok((target, used_impersonation))
+}
+
+async fn authorize_tenant_request(
+    state: &MgmtState,
+    headers: &HeaderMap,
+    method: &Method,
+    access: RouteAccess,
+    raw_target: &str,
+    allow_suspended_write: bool,
+) -> Result<(Principal, Tenant), Box<Response>> {
+    let mut ctx = authenticate_request_context(state, headers, method)?;
+    let (perm, step_up) = match access {
+        RouteAccess::Permission { perm, step_up } => (perm, step_up),
+        RouteAccess::Public | RouteAccess::AuthenticatedSelf => {
+            return Err(Box::new(problem_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal-error",
+                "Internal server error",
+                "tenant route missing explicit permission",
+            )));
+        }
+    };
+
+    let (target, used_impersonation) = authorize_target_tenant(
+        state,
+        &ctx,
+        raw_target,
+        perm,
+        ctx.is_write,
+        allow_suspended_write,
+    )?;
+
+    if step_up
+        && ctx.principal.is_cookie_auth
+        && !ctx
+            .principal
+            .has_recent_step_up(ctx.now_secs, DEFAULT_STEP_UP_WINDOW_SECS)
+    {
+        return Err(Box::new(problem_resp(
+            StatusCode::FORBIDDEN,
+            "step-up-required",
+            "Step-up authentication required",
+            "this sensitive action requires recent re-authentication via /api/v1/auth/step-up",
+        )));
+    }
+
+    // Attribute subsequent audit records to the target tenant.
+    ctx.principal.acting_tenant = target.id.clone();
+    if used_impersonation && target.id != ctx.principal.home_tenant {
+        ctx.principal.on_behalf_of_tenant = Some(target.id.clone());
+    }
+
+    Ok((ctx.principal, target))
+}
+
+async fn authorize_request(
+    state: &MgmtState,
+    headers: &HeaderMap,
+    method: &Method,
+    access: RouteAccess,
+    resource: Option<&ResourceRef>,
+) -> Result<Principal, Box<Response>> {
+    let ctx = authenticate_request_context(state, headers, method)?;
+    let principal = ctx.principal;
+
+    // 4. Tenant CIDR allowlist/blocklist & support-access dial (#128, #229).
+    if let Some(tenant) = state.tenants.get(&principal.acting_tenant) {
+        enforce_tenant_policies(
+            &tenant,
+            &ctx.client_ip,
+            ctx.is_write,
+            false,
+            principal.is_instance_operator,
+            ctx.now_secs,
+        )?;
     }
 
     // 5. Enforce route permission & optional step-up auth_time.
@@ -1046,10 +1310,13 @@ async fn authorize_request(
             if let Some(res_ref) = resource {
                 let ancestors = state.tenants.ancestors_of(&res_ref.tenant_id);
                 if principal.on_behalf_of_tenant.is_none() && principal.token_id.is_none() {
-                    match state
-                        .rbac
-                        .authorize(&principal.id, perm, res_ref, &ancestors, now_secs)
-                    {
+                    match state.rbac.authorize(
+                        &principal.id,
+                        perm,
+                        res_ref,
+                        &ancestors,
+                        ctx.now_secs,
+                    ) {
                         super::rbac::AuthzDecision::Allowed { .. } => {}
                         super::rbac::AuthzDecision::DeniedMissingPermission { permission } => {
                             return Err(Box::new(forbidden_missing_perm(permission)));
@@ -1067,7 +1334,7 @@ async fn authorize_request(
             }
             if step_up
                 && principal.is_cookie_auth
-                && !principal.has_recent_step_up(now_secs, DEFAULT_STEP_UP_WINDOW_SECS)
+                && !principal.has_recent_step_up(ctx.now_secs, DEFAULT_STEP_UP_WINDOW_SECS)
             {
                 return Err(Box::new(problem_resp(
                     StatusCode::FORBIDDEN,
@@ -2470,23 +2737,36 @@ async fn tenants_create(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let principal =
-        match authorize_request(&state, &headers, &Method::POST, perm("tenant.create"), None).await
-        {
-            Ok(p) => p,
-            Err(r) => return *r,
-        };
-    let req: CreateTenantRequest = match decode_json_body(&body) {
-        Ok(v) => v,
+    let mut ctx = match authenticate_request_context(&state, &headers, &Method::POST) {
+        Ok(c) => c,
         Err(r) => return *r,
     };
-    let parent_id = Some(
-        req.parent_id
-            .unwrap_or_else(|| principal.acting_tenant.clone()),
-    );
+    let req: CreateTenantRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => {
+            if !ctx.principal.permissions.contains("tenant.create") {
+                return forbidden_missing_perm("tenant.create");
+            }
+            return *r;
+        }
+    };
+    let parent_raw = req
+        .parent_id
+        .as_deref()
+        .unwrap_or(ctx.principal.acting_tenant.as_str());
+    let (parent, used_impersonation) =
+        match authorize_target_tenant(&state, &ctx, parent_raw, "tenant.create", true, false) {
+            Ok(v) => v,
+            Err(r) => return *r,
+        };
+    ctx.principal.acting_tenant = parent.id.clone();
+    if used_impersonation && parent.id != ctx.principal.home_tenant {
+        ctx.principal.on_behalf_of_tenant = Some(parent.id.clone());
+    }
+    let principal = ctx.principal;
     match state.tenants.create_tenant(
         state.next_id(),
-        parent_id,
+        Some(parent.id),
         req.kind,
         req.slug,
         req.display_name,
@@ -2536,18 +2816,18 @@ async fn tenants_get(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let _principal =
-        match authorize_request(&state, &headers, &Method::GET, perm("tenant.view"), None).await {
-            Ok(p) => p,
-            Err(r) => return *r,
-        };
-    let Some(t) = state.tenants.get(&id) else {
-        return problem_resp(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            "Not found",
-            "tenant not found",
-        );
+    let (_principal, t) = match authorize_tenant_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("tenant.view"),
+        &id,
+        false,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(r) => return *r,
     };
     let mut res = axum::Json(t.clone()).into_response();
     if let Ok(etag) = HeaderValue::from_str(&format_etag(t.revision)) {
@@ -2573,16 +2853,17 @@ async fn tenants_patch(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal = match authorize_request(
+    let (principal, target) = match authorize_tenant_request(
         &state,
         &headers,
         &Method::PATCH,
         perm("tenant.update"),
-        None,
+        &id,
+        false,
     )
     .await
     {
-        Ok(p) => p,
+        Ok(v) => v,
         Err(r) => return *r,
     };
     let req: PatchTenantRequest = match decode_json_body(&body) {
@@ -2595,13 +2876,10 @@ async fn tenants_patch(
             return problem_resp(StatusCode::BAD_REQUEST, "validation", "Invalid If-Match", e);
         }
     };
-    let before = state
-        .tenants
-        .get(&id)
-        .and_then(|t| serde_json::to_value(t).ok());
+    let before = serde_json::to_value(&target).ok();
     match state
         .tenants
-        .update_tenant(&id, req.display_name, req.settings, if_match)
+        .update_tenant(&target.id, req.display_name, req.settings, if_match)
     {
         Ok(t) => {
             audit_action(
@@ -2636,19 +2914,23 @@ async fn tenants_suspend(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authorize_request(
+    let (principal, target) = match authorize_tenant_request(
         &state,
         &headers,
         &Method::POST,
         perm("tenant.suspend"),
-        None,
+        &id,
+        false,
     )
     .await
     {
-        Ok(p) => p,
+        Ok(v) => v,
         Err(r) => return *r,
     };
-    match state.tenants.set_status(&id, TenantStatus::Suspended) {
+    match state
+        .tenants
+        .set_status(&target.id, TenantStatus::Suspended)
+    {
         Ok(t) => {
             audit_action(
                 &state,
@@ -2678,20 +2960,40 @@ async fn tenants_resume(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let _principal = match authorize_request(
+    let (principal, target) = match authorize_tenant_request(
         &state,
         &headers,
         &Method::POST,
         perm("tenant.suspend"),
-        None,
+        &id,
+        true,
     )
     .await
     {
-        Ok(p) => p,
+        Ok(v) => v,
         Err(r) => return *r,
     };
-    match state.tenants.set_status(&id, TenantStatus::Active) {
-        Ok(t) => axum::Json(t).into_response(),
+    match state.tenants.set_status(&target.id, TenantStatus::Active) {
+        Ok(t) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "tenant.resume",
+                AuditCategory::Tenant,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "tenant",
+                &t.id,
+                &t.slug,
+                None,
+                serde_json::to_value(&t).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(t).into_response()
+        }
         Err(e) => tenant_err_response(e),
     }
 }
@@ -2708,23 +3010,24 @@ async fn tenants_delete(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal = match authorize_request(
+    let (principal, target) = match authorize_tenant_request(
         &state,
         &headers,
         &Method::DELETE,
         perm_step_up("tenant.delete"),
-        None,
+        &id,
+        true,
     )
     .await
     {
-        Ok(p) => p,
+        Ok(v) => v,
         Err(r) => return *r,
     };
     let req: DeleteTenantRequest = match decode_json_body(&body) {
         Ok(v) => v,
         Err(r) => return *r,
     };
-    match state.tenants.soft_delete(&id, &req.confirm_slug) {
+    match state.tenants.soft_delete(&target.id, &req.confirm_slug) {
         Ok(t) => {
             audit_action(
                 &state,
@@ -2764,23 +3067,28 @@ async fn tenants_clone_from_template(
     Path(template_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal =
-        match authorize_request(&state, &headers, &Method::POST, perm("tenant.create"), None).await
-        {
-            Ok(p) => p,
+    let mut ctx = match authenticate_request_context(&state, &headers, &Method::POST) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if state.tenants.get(&template_id).is_none()
+        && !ctx.principal.permissions.contains("tenant.create")
+    {
+        return forbidden_missing_perm("tenant.create");
+    }
+    let (tpl, _) =
+        match authorize_target_tenant(&state, &ctx, &template_id, "tenant.view", false, true) {
+            Ok(v) => v,
             Err(r) => return *r,
         };
     let req: CloneTemplateRequest = match decode_json_body(&body) {
         Ok(v) => v,
-        Err(r) => return *r,
-    };
-    let Some(tpl) = state.tenants.get(&template_id) else {
-        return problem_resp(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            "Not found",
-            "template tenant not found",
-        );
+        Err(r) => {
+            if !ctx.principal.permissions.contains("tenant.create") {
+                return forbidden_missing_perm("tenant.create");
+            }
+            return *r;
+        }
     };
     if tpl.kind != TenantKind::Template {
         return problem_resp(
@@ -2790,13 +3098,23 @@ async fn tenants_clone_from_template(
             "source tenant must have kind = template",
         );
     }
-    let parent_id = Some(
-        req.parent_id
-            .unwrap_or_else(|| principal.acting_tenant.clone()),
-    );
+    let parent_raw = req
+        .parent_id
+        .as_deref()
+        .unwrap_or(ctx.principal.acting_tenant.as_str());
+    let (parent, used_impersonation) =
+        match authorize_target_tenant(&state, &ctx, parent_raw, "tenant.create", true, false) {
+            Ok(v) => v,
+            Err(r) => return *r,
+        };
+    ctx.principal.acting_tenant = parent.id.clone();
+    if used_impersonation && parent.id != ctx.principal.home_tenant {
+        ctx.principal.on_behalf_of_tenant = Some(parent.id.clone());
+    }
+    let principal = ctx.principal;
     match state.tenants.create_tenant(
         state.next_id(),
-        parent_id,
+        Some(parent.id),
         TenantKind::Organisation,
         req.slug,
         req.display_name,
@@ -2866,16 +3184,17 @@ async fn tenants_set_support_access(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal = match authorize_request(
+    let (principal, target) = match authorize_tenant_request(
         &state,
         &headers,
         &Method::PUT,
         perm_step_up("tenant.support_access_manage"),
-        None,
+        &id,
+        false,
     )
     .await
     {
-        Ok(p) => p,
+        Ok(v) => v,
         Err(r) => return *r,
     };
     let req: SupportAccessRequest = match decode_json_body(&body) {
@@ -2885,10 +3204,12 @@ async fn tenants_set_support_access(
     let expires = req
         .duration_hours
         .map(|h| state.now_secs().saturating_add(h.clamp(1, 720) * 3600));
-    match state
-        .tenants
-        .set_support_access(&id, req.level, expires, req.support_pin.as_deref())
-    {
+    match state.tenants.set_support_access(
+        &target.id,
+        req.level,
+        expires,
+        req.support_pin.as_deref(),
+    ) {
         Ok(t) => {
             audit_action(
                 &state,
@@ -5891,5 +6212,756 @@ mod tests {
         assert_eq!(st_about, StatusCode::OK);
         assert_eq!(about_body["api_version"], "v1");
         assert!(about_body["schema_version"].as_i64().unwrap() >= 46);
+    }
+
+    fn issue_token_for_tenant(state: &MgmtState, tenant_id: Uuid7, scopes: Vec<&str>) -> String {
+        let issued = state
+            .api_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: TenantId(tenant_id),
+                    env: "test".to_owned(),
+                    scopes: scopes.into_iter().map(str::to_owned).collect(),
+                    description: "test token".to_owned(),
+                    created_by: "tester".to_owned(),
+                    expires_at: None,
+                },
+                state.clock.now(),
+            )
+            .unwrap();
+        format!("Bearer {}", issued.token.expose())
+    }
+
+    async fn login_session(
+        app: &Router,
+        tenant: &str,
+        username: &str,
+        password: &str,
+    ) -> (String, String) {
+        let (st, hdrs, body) = send(
+            app,
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "tenant_id": tenant,
+                        "username": username,
+                        "password": password
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "login failed: {body}");
+        let cookies: Vec<String> = hdrs
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        let sess_pair = cookies[0].split(';').next().unwrap();
+        let csrf_pair = cookies[1].split(';').next().unwrap();
+        let cookie_header = format!("{sess_pair}; {csrf_pair}");
+        let csrf_token = body["csrf_token"].as_str().unwrap().to_owned();
+        (cookie_header, csrf_token)
+    }
+
+    /// Regression test: tenant routes MUST resolve `{id}` / `parent_id` /
+    /// `template_id` to a canonical tenant and authorize that tenant for
+    /// session principals, bearer tokens, AND impersonation sessions.
+    #[tokio::test]
+    async fn tenant_routes_enforce_cross_tenant_authorization_for_sessions_tokens_and_impersonation()
+     {
+        let state = MgmtState::for_tests();
+        let root_id = state.root_tenant_id.to_string();
+
+        // Create two sibling tenants A and B under Root, a child A1 under A,
+        // and template tenants under A and B.
+        let tenant_a_id = state.next_id();
+        let tenant_a = state
+            .tenants
+            .create_tenant(
+                tenant_a_id,
+                Some(root_id.clone()),
+                TenantKind::Organisation,
+                "tenant-a".to_owned(),
+                "Tenant A".to_owned(),
+                TenantSettings::default(),
+                None,
+            )
+            .unwrap();
+        let tenant_b_id = state.next_id();
+        let tenant_b = state
+            .tenants
+            .create_tenant(
+                tenant_b_id,
+                Some(root_id.clone()),
+                TenantKind::Organisation,
+                "tenant-b".to_owned(),
+                "Tenant B".to_owned(),
+                TenantSettings::default(),
+                None,
+            )
+            .unwrap();
+        let child_a1 = state
+            .tenants
+            .create_tenant(
+                state.next_id(),
+                Some(tenant_a.id.clone()),
+                TenantKind::Organisation,
+                "tenant-a1".to_owned(),
+                "Tenant A1".to_owned(),
+                TenantSettings::default(),
+                None,
+            )
+            .unwrap();
+        let tpl_a = state
+            .tenants
+            .create_tenant(
+                state.next_id(),
+                Some(tenant_a.id.clone()),
+                TenantKind::Template,
+                "tpl-a".to_owned(),
+                "Template A".to_owned(),
+                TenantSettings::default(),
+                None,
+            )
+            .unwrap();
+        let tpl_b = state
+            .tenants
+            .create_tenant(
+                state.next_id(),
+                Some(tenant_b.id.clone()),
+                TenantKind::Template,
+                "tpl-b".to_owned(),
+                "Template B".to_owned(),
+                TenantSettings::default(),
+                None,
+            )
+            .unwrap();
+
+        // Session user: Tenant Admin on Tenant A (TenantAndDescendants on A).
+        let admin_a = state
+            .auth
+            .create_user(
+                state.next_id(),
+                tenant_a.id.clone(),
+                "admin-a".to_owned(),
+                "admin-a@palisade.test".to_owned(),
+                "Admin A".to_owned(),
+                "tenant-a-strong-passphrase",
+                false,
+                false,
+            )
+            .unwrap();
+        state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: state.next_id().to_string(),
+                    principal_id: admin_a.id.clone(),
+                    role_id: "Tenant Admin".to_owned(),
+                    scope: RoleScope {
+                        tenant_id: tenant_a.id.clone(),
+                        scope_kind: ScopeKind::TenantAndDescendants,
+                        group_ids: vec![],
+                        policy_ids: vec![],
+                        rule_group_ids: vec![],
+                    },
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    source: BindingSource::Manual,
+                    granted_by: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        // Session user: Root Super Admin (for impersonation test).
+        let root_admin = state
+            .auth
+            .create_user(
+                state.next_id(),
+                root_id.clone(),
+                "root-admin".to_owned(),
+                "root-admin@palisade.test".to_owned(),
+                "Root Admin".to_owned(),
+                "root-admin-strong-passphrase",
+                true,
+                false,
+            )
+            .unwrap();
+        state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: state.next_id().to_string(),
+                    principal_id: root_admin.id.clone(),
+                    role_id: "Super Admin".to_owned(),
+                    scope: RoleScope {
+                        tenant_id: root_id.clone(),
+                        scope_kind: ScopeKind::TenantAndDescendants,
+                        group_ids: vec![],
+                        policy_ids: vec![],
+                        rule_group_ids: vec![],
+                    },
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    source: BindingSource::Manual,
+                    granted_by: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        // Bearer tokens issued to Tenant A:
+        // 1. Full admin:all token on Tenant A
+        // 2. Scoped tenant.update-only token on Tenant A (no tenant.impersonate)
+        let token_a_all = issue_token_for_tenant(&state, tenant_a_id, vec!["admin:all"]);
+        let token_a_update_only =
+            issue_token_for_tenant(&state, tenant_a_id, vec!["tenant.update"]);
+
+        let app = test_app(state.clone());
+        let (cookie_a, csrf_a) =
+            login_session(&app, &tenant_a.id, "admin-a", "tenant-a-strong-passphrase").await;
+        let (cookie_root, csrf_root) =
+            login_session(&app, &root_id, "root-admin", "root-admin-strong-passphrase").await;
+
+        // 1. Session principal in Tenant A CANNOT read/patch/suspend/resume/delete/
+        //    set support-access/create-under/clone unrelated Tenant B (by ID OR slug)
+        //    or ancestor Root.
+        for target_ref in [&tenant_b.id, &tenant_b.slug, &root_id] {
+            let (st_get, _, _) = send(
+                &app,
+                Request::get(format!("/api/v1/tenants/{target_ref}"))
+                    .header(header::COOKIE, &cookie_a)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_get, StatusCode::NOT_FOUND, "GET {target_ref}");
+
+            let (st_patch, _, _) = send(
+                &app,
+                Request::patch(format!("/api/v1/tenants/{target_ref}"))
+                    .header(header::COOKIE, &cookie_a)
+                    .header(CSRF_HEADER_NAME, &csrf_a)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "display_name": "Hijacked" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_patch, StatusCode::NOT_FOUND, "PATCH {target_ref}");
+
+            let (st_sus, _, _) = send(
+                &app,
+                Request::post(format!("/api/v1/tenants/{target_ref}/suspend"))
+                    .header(header::COOKIE, &cookie_a)
+                    .header(CSRF_HEADER_NAME, &csrf_a)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_sus, StatusCode::NOT_FOUND, "suspend {target_ref}");
+
+            let (st_res, _, _) = send(
+                &app,
+                Request::post(format!("/api/v1/tenants/{target_ref}/resume"))
+                    .header(header::COOKIE, &cookie_a)
+                    .header(CSRF_HEADER_NAME, &csrf_a)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_res, StatusCode::NOT_FOUND, "resume {target_ref}");
+
+            let (st_del, _, _) = send(
+                &app,
+                Request::delete(format!("/api/v1/tenants/{target_ref}"))
+                    .header(header::COOKIE, &cookie_a)
+                    .header(CSRF_HEADER_NAME, &csrf_a)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "confirm_slug": tenant_b.slug }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_del, StatusCode::NOT_FOUND, "DELETE {target_ref}");
+
+            let (st_sup, _, _) = send(
+                &app,
+                Request::put(format!("/api/v1/tenants/{target_ref}/support-access"))
+                    .header(header::COOKIE, &cookie_a)
+                    .header(CSRF_HEADER_NAME, &csrf_a)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "level": "full" }).to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_sup, StatusCode::NOT_FOUND, "support-access {target_ref}");
+        }
+
+        // Cross-tenant create under B and cross-tenant template clone MUST fail.
+        let (st_create_b, _, _) = send(
+            &app,
+            Request::post("/api/v1/tenants")
+                .header(header::COOKIE, &cookie_a)
+                .header(CSRF_HEADER_NAME, &csrf_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "parent_id": tenant_b.id,
+                        "slug": "hijack-under-b",
+                        "display_name": "Hijack"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_create_b, StatusCode::NOT_FOUND);
+
+        let (st_clone_tpl_b, _, _) = send(
+            &app,
+            Request::post(format!("/api/v1/tenants/{}/clone-from-template", tpl_b.id))
+                .header(header::COOKIE, &cookie_a)
+                .header(CSRF_HEADER_NAME, &csrf_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "slug": "cloned-from-b", "display_name": "Cloned" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_clone_tpl_b, StatusCode::NOT_FOUND);
+
+        let (st_clone_into_b, _, _) = send(
+            &app,
+            Request::post(format!("/api/v1/tenants/{}/clone-from-template", tpl_a.id))
+                .header(header::COOKIE, &cookie_a)
+                .header(CSRF_HEADER_NAME, &csrf_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "parent_id": tenant_b.id,
+                        "slug": "cloned-into-b",
+                        "display_name": "Cloned Into B"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_clone_into_b, StatusCode::NOT_FOUND);
+
+        // Positive check: Admin A CAN update Tenant A (by slug) and descendant A1.
+        let (st_own, _, own_body) = send(
+            &app,
+            Request::patch("/api/v1/tenants/tenant-a")
+                .header(header::COOKIE, &cookie_a)
+                .header(CSRF_HEADER_NAME, &csrf_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "display_name": "Tenant A Updated" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_own, StatusCode::OK, "{own_body}");
+        assert_eq!(own_body["display_name"], "Tenant A Updated");
+
+        let (st_child, _, _) = send(
+            &app,
+            Request::patch(format!("/api/v1/tenants/{}", child_a1.id))
+                .header(header::COOKIE, &cookie_a)
+                .header(CSRF_HEADER_NAME, &csrf_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "display_name": "Tenant A1 Updated" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_child, StatusCode::OK);
+
+        // 2. Bearer API tokens issued to Tenant A (even with `admin:all`) CANNOT
+        //    access or mutate unrelated Tenant B or ancestor Root.
+        for target_ref in [&tenant_b.id, &tenant_b.slug, &root_id] {
+            let (st_tok_get, _, _) = send(
+                &app,
+                Request::get(format!("/api/v1/tenants/{target_ref}"))
+                    .header(header::AUTHORIZATION, &token_a_all)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_tok_get, StatusCode::NOT_FOUND, "token GET {target_ref}");
+
+            let (st_tok_patch, _, _) = send(
+                &app,
+                Request::patch(format!("/api/v1/tenants/{target_ref}"))
+                    .header(header::AUTHORIZATION, &token_a_all)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "display_name": "Token Hijacked" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                st_tok_patch,
+                StatusCode::NOT_FOUND,
+                "token PATCH {target_ref}"
+            );
+
+            let (st_tok_del, _, _) = send(
+                &app,
+                Request::delete(format!("/api/v1/tenants/{target_ref}"))
+                    .header(header::AUTHORIZATION, &token_a_all)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "confirm_slug": tenant_b.slug }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                st_tok_del,
+                StatusCode::NOT_FOUND,
+                "token DELETE {target_ref}"
+            );
+
+            let (st_tok_sup, _, _) = send(
+                &app,
+                Request::put(format!("/api/v1/tenants/{target_ref}/support-access"))
+                    .header(header::AUTHORIZATION, &token_a_all)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "level": "full" }).to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                st_tok_sup,
+                StatusCode::NOT_FOUND,
+                "token support-access {target_ref}"
+            );
+        }
+
+        // Token on A without `tenant.impersonate` CANNOT update child A1, while
+        // `admin:all` token on A CAN update both A and child A1.
+        let (st_tok_child_denied, _, _) = send(
+            &app,
+            Request::patch(format!("/api/v1/tenants/{}", child_a1.id))
+                .header(header::AUTHORIZATION, &token_a_update_only)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "display_name": "No Impersonate" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_tok_child_denied, StatusCode::NOT_FOUND);
+
+        let (st_tok_child_ok, _, _) = send(
+            &app,
+            Request::patch(format!("/api/v1/tenants/{}", child_a1.id))
+                .header(header::AUTHORIZATION, &token_a_all)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "display_name": "Tenant A1 Token Updated" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_tok_child_ok, StatusCode::OK);
+
+        // 3. Impersonation session (Root admin impersonating Tenant A via
+        //    Palisade-Tenant: A) MUST be confined to A and its descendants — it
+        //    cannot escape to sibling Tenant B or back up to Root.
+        for forbidden_ref in [&tenant_b.id, &root_id] {
+            let (st_imp_get, _, _) = send(
+                &app,
+                Request::get(format!("/api/v1/tenants/{forbidden_ref}"))
+                    .header(header::COOKIE, &cookie_root)
+                    .header("palisade-tenant", &tenant_a.id)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                st_imp_get,
+                StatusCode::NOT_FOUND,
+                "impersonation GET {forbidden_ref}"
+            );
+
+            let (st_imp_patch, _, _) = send(
+                &app,
+                Request::patch(format!("/api/v1/tenants/{forbidden_ref}"))
+                    .header(header::COOKIE, &cookie_root)
+                    .header(CSRF_HEADER_NAME, &csrf_root)
+                    .header("palisade-tenant", &tenant_a.id)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "display_name": "Impersonation Escape" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                st_imp_patch,
+                StatusCode::NOT_FOUND,
+                "impersonation PATCH {forbidden_ref}"
+            );
+        }
+
+        // Impersonation session CAN act on impersonated Tenant A and its child A1.
+        let (st_imp_a_ok, _, _) = send(
+            &app,
+            Request::get(format!("/api/v1/tenants/{}", child_a1.id))
+                .header(header::COOKIE, &cookie_root)
+                .header("palisade-tenant", &tenant_a.id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_imp_a_ok, StatusCode::OK);
+
+        // Confirm Tenant B remained completely untouched throughout every attack.
+        let b_after = state.tenants.get(&tenant_b.id).unwrap();
+        assert_eq!(b_after.display_name, "Tenant B");
+        assert_eq!(b_after.status, TenantStatus::Active);
+        assert_eq!(b_after.settings.support_access, SupportAccessLevel::None);
+    }
+
+    /// Regression test: tenant routes apply the TARGET tenant's network (CIDR),
+    /// support-access, and suspension policies rather than the acting tenant's.
+    #[tokio::test]
+    async fn tenant_routes_apply_target_tenant_network_support_access_and_suspension_rules() {
+        let state = MgmtState::for_tests();
+        let root_id = state.root_tenant_id.to_string();
+
+        // Give Root `support_access = Full` and no IP restrictions.
+        state
+            .tenants
+            .set_support_access(&root_id, SupportAccessLevel::Full, None, None)
+            .unwrap();
+
+        // Child C blocks client IP 127.0.0.1 and has `support_access = None`.
+        let mut settings_ip_blocked = TenantSettings::default();
+        settings_ip_blocked
+            .ip_blocklist
+            .push("127.0.0.1/32".to_owned());
+        let tenant_ip_blocked = state
+            .tenants
+            .create_tenant(
+                state.next_id(),
+                Some(root_id.clone()),
+                TenantKind::Organisation,
+                "ip-blocked".to_owned(),
+                "IP Blocked".to_owned(),
+                settings_ip_blocked,
+                None,
+            )
+            .unwrap();
+
+        // Child D has `support_access = ReadOnly` (allows GET by instance_operator, blocks PATCH).
+        let settings_ro = TenantSettings {
+            support_access: SupportAccessLevel::ReadOnly,
+            ..TenantSettings::default()
+        };
+        let tenant_ro = state
+            .tenants
+            .create_tenant(
+                state.next_id(),
+                Some(root_id.clone()),
+                TenantKind::Organisation,
+                "support-ro".to_owned(),
+                "Support RO".to_owned(),
+                settings_ro,
+                None,
+            )
+            .unwrap();
+
+        // Child E has `support_access = None` (hidden from instance_operator even though Root is Full).
+        let tenant_no_support = state
+            .tenants
+            .create_tenant(
+                state.next_id(),
+                Some(root_id.clone()),
+                TenantKind::Organisation,
+                "support-none".to_owned(),
+                "Support None".to_owned(),
+                TenantSettings::default(),
+                None,
+            )
+            .unwrap();
+
+        // Normal Root Super Admin + Instance Operator on Root.
+        let root_admin = state
+            .auth
+            .create_user(
+                state.next_id(),
+                root_id.clone(),
+                "root-admin".to_owned(),
+                "root@palisade.test".to_owned(),
+                "Root".to_owned(),
+                "root-policy-test-passphrase",
+                true,
+                false,
+            )
+            .unwrap();
+        let inst_op = state
+            .auth
+            .create_user(
+                state.next_id(),
+                root_id.clone(),
+                "inst-op".to_owned(),
+                "op@palisade.test".to_owned(),
+                "Operator".to_owned(),
+                "inst-op-policy-test-passphrase",
+                false,
+                true,
+            )
+            .unwrap();
+        for uid in [&root_admin.id, &inst_op.id] {
+            state
+                .rbac
+                .grant_binding(
+                    RoleBinding {
+                        id: state.next_id().to_string(),
+                        principal_id: uid.clone(),
+                        role_id: "Super Admin".to_owned(),
+                        scope: RoleScope {
+                            tenant_id: root_id.clone(),
+                            scope_kind: ScopeKind::TenantAndDescendants,
+                            group_ids: vec![],
+                            policy_ids: vec![],
+                            rule_group_ids: vec![],
+                        },
+                        valid_from_secs: 0,
+                        valid_until_secs: None,
+                        source: BindingSource::Manual,
+                        granted_by: None,
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+
+        let app = test_app(state.clone());
+        let (cookie_admin, csrf_admin) =
+            login_session(&app, &root_id, "root-admin", "root-policy-test-passphrase").await;
+        let (cookie_op, csrf_op) =
+            login_session(&app, &root_id, "inst-op", "inst-op-policy-test-passphrase").await;
+
+        // 1. Target tenant's IP blocklist blocks Root Super Admin from 127.0.0.1
+        //    even though Root (acting tenant) permits 127.0.0.1.
+        let (st_ip_get, _, ip_body) = send(
+            &app,
+            Request::get(format!("/api/v1/tenants/{}", tenant_ip_blocked.id))
+                .header(header::COOKIE, &cookie_admin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ip_get, StatusCode::FORBIDDEN, "{ip_body}");
+        assert!(ip_body["type"].as_str().unwrap().contains("ip-restricted"));
+
+        // 2. Target tenant's `support_access = None` hides it from instance_operator
+        //    even though Root (acting tenant) has `support_access = Full`.
+        let (st_op_none, _, _) = send(
+            &app,
+            Request::get(format!("/api/v1/tenants/{}", tenant_no_support.id))
+                .header(header::COOKIE, &cookie_op)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_op_none, StatusCode::NOT_FOUND);
+
+        // 3. Target tenant's `support_access = ReadOnly` allows GET and rejects PATCH
+        //    even when Root has `support_access = None` (proving target policy wins).
+        state
+            .tenants
+            .set_support_access(&root_id, SupportAccessLevel::None, None, None)
+            .unwrap();
+
+        let (st_op_ro_get, _, _) = send(
+            &app,
+            Request::get(format!("/api/v1/tenants/{}", tenant_ro.id))
+                .header(header::COOKIE, &cookie_op)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_op_ro_get, StatusCode::OK);
+
+        let (st_op_ro_patch, _, ro_patch_body) = send(
+            &app,
+            Request::patch(format!("/api/v1/tenants/{}", tenant_ro.id))
+                .header(header::COOKIE, &cookie_op)
+                .header(CSRF_HEADER_NAME, &csrf_op)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "display_name": "Blocked Write" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_op_ro_patch, StatusCode::FORBIDDEN, "{ro_patch_body}");
+        assert!(
+            ro_patch_body["type"]
+                .as_str()
+                .unwrap()
+                .contains("support-access-read-only")
+        );
+
+        // 4. Suspended target tenant blocks PATCH (403 tenant-suspended) while
+        //    still allowing explicit resume back to Active.
+        let (st_sus, _, _) = send(
+            &app,
+            Request::post(format!("/api/v1/tenants/{}/suspend", tenant_ro.id))
+                .header(header::COOKIE, &cookie_admin)
+                .header(CSRF_HEADER_NAME, &csrf_admin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_sus, StatusCode::OK);
+
+        let (st_patch_sus, _, sus_body) = send(
+            &app,
+            Request::patch(format!("/api/v1/tenants/{}", tenant_ro.id))
+                .header(header::COOKIE, &cookie_admin)
+                .header(CSRF_HEADER_NAME, &csrf_admin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "display_name": "While Suspended" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_patch_sus, StatusCode::FORBIDDEN, "{sus_body}");
+        assert!(
+            sus_body["type"]
+                .as_str()
+                .unwrap()
+                .contains("tenant-suspended")
+        );
+
+        let (st_resume, _, resumed) = send(
+            &app,
+            Request::post(format!("/api/v1/tenants/{}/resume", tenant_ro.id))
+                .header(header::COOKIE, &cookie_admin)
+                .header(CSRF_HEADER_NAME, &csrf_admin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_resume, StatusCode::OK, "{resumed}");
+        assert_eq!(resumed["status"], "active");
     }
 }
