@@ -16,7 +16,10 @@ pub mod version;
 
 pub use analysis::{compute_checksum, shannon_entropy};
 pub use debug::{CodeViewPdb, DebugEntry, DebugInfo, DebugType, MAX_DEBUG_ENTRIES, MAX_PDB_PATH};
-pub use driver::{DriverClass, DriverSignal, KERNEL_MODULES};
+pub use driver::{
+    DYNAMIC_CODE_IMPORTS, DriverClass, DriverSignal, HVCI_PAGE_ALIGNMENT, HvciIssue,
+    HvciReadinessReport, KERNEL_MODULES, analyze_hvci_readiness,
+};
 pub use imports::{
     Export, ExportInfo, ExportTarget, ImportInfo, ImportedFunction, ImportedModule,
     MAX_EXPORT_SLOTS, MAX_EXPORTS, MAX_IMPORT_DESCRIPTORS, MAX_IMPORT_MODULES,
@@ -439,6 +442,12 @@ impl PeInfo {
     #[must_use]
     pub const fn is_kernel_driver(&self) -> bool {
         self.driver.is_kernel_driver
+    }
+
+    /// Evaluates static HVCI (memory integrity) compatibility for this PE image (#105).
+    #[must_use]
+    pub fn hvci_readiness(&self) -> HvciReadinessReport {
+        driver::analyze_hvci_readiness(self)
     }
 
     /// Evaluates the #45 elevation heuristic from the process manifest (ID 1) and heuristics.

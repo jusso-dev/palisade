@@ -601,6 +601,23 @@ impl Journal {
         envelopes: &mut dyn EnvelopeSource,
         tree: Option<&crate::telemetry::tree::ProcessTree>,
     ) -> io::Result<()> {
+        ingest.begin_projection();
+        let outcome = self.project_inner(group, ingest, envelopes, tree);
+        if outcome.is_ok() {
+            ingest.commit_projection();
+        } else {
+            ingest.abort_projection();
+        }
+        outcome
+    }
+
+    fn project_inner(
+        &mut self,
+        group: Group,
+        ingest: &mut Ingest,
+        envelopes: &mut dyn EnvelopeSource,
+        tree: Option<&crate::telemetry::tree::ProcessTree>,
+    ) -> io::Result<()> {
         #[derive(Default)]
         struct Output(Vec<Event>);
         impl EventSink for Output {

@@ -41,6 +41,7 @@ fn main() -> ExitCode {
         Mode::InventoryStats => inventory_stats(args.json),
         Mode::ShowConfig => show_config(&args),
         Mode::Selftest => selftest_cmd(&args),
+        Mode::SelftestE8 => selftest_e8_cmd(&args),
         Mode::Explain | Mode::ExplainPid(_) => explain_cmd(&args),
         Mode::PolicyImport => policy_import_cmd(&args),
         Mode::SupportBundle => support_bundle(&args),
@@ -612,6 +613,174 @@ fn selftest_cmd(args: &cli::Args) -> ExitCode {
     ExitCode::from(report.exit_code())
 }
 
+/// `--selftest-e8`: runs the Essential Eight coverage self-test (`pal selftest e8`, #103, #230).
+fn selftest_e8_cmd(args: &cli::Args) -> ExitCode {
+    use palisade_agent::{
+        admin, health,
+        health::selftest_e8::{E8SelfTestRunner, ExecutionGuardState},
+        platform::SystemClock,
+    };
+    use palisade_proto::events::Timestamp;
+
+    let config = match admin_config(args) {
+        Ok(loaded) => loaded.config,
+        Err(code) => return code,
+    };
+    let now_micros = admin::now_micros();
+    let now = Timestamp::from_unix_micros(now_micros).unwrap_or(Timestamp::MIN);
+    let data_dir = health::data_dir(|k| std::env::var(k).ok());
+    let cache = match admin::open_configured_policy_cache(data_dir.as_deref(), now, &config) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("palisade-agent: cannot open configured policy cache: {e}");
+            return ExitCode::from(3);
+        }
+    };
+
+    // Load a persistent verifiable signing key from `--signing-key-file` (or stdin `-`)
+    // or `<data_dir>/selftest_e8.key`. Never derive a predictable or discarded key.
+    let key_source = args
+        .signing_key_file
+        .clone()
+        .or_else(|| data_dir.as_ref().map(|d| d.join("selftest_e8.key")));
+    let Some(key_path) = key_source else {
+        eprintln!(
+            "palisade-agent: E8 evidence signing requires a protected persistent key (>= 32 bytes); pass --signing-key-file <path|->"
+        );
+        return ExitCode::from(2);
+    };
+    let raw_key_bytes = if key_path.as_os_str() == "-" {
+        match read_bounded_signing_key(std::io::stdin(), MAX_SELFTEST_SIGNING_KEY_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("palisade-agent: cannot read --signing-key-file from stdin: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        match std::fs::File::open(&key_path)
+            .and_then(|f| read_bounded_signing_key(f, MAX_SELFTEST_SIGNING_KEY_BYTES))
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!(
+                    "palisade-agent: cannot read E8 evidence signing key `{}` ({e}); supply a protected persistent key via --signing-key-file <path|->",
+                    key_path.display()
+                );
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let signing_key = decode_selftest_signing_key(&raw_key_bytes);
+    if signing_key.len() < 32 {
+        eprintln!(
+            "palisade-agent: E8 evidence signing key must be at least 32 bytes (or 64 hex chars)"
+        );
+        return ExitCode::from(2);
+    }
+
+    let host_id = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "localhost".to_owned());
+
+    // Offline CLI execution can inspect the active policy's diagnostic window,
+    // but cannot query the live Windows service's in-memory override session state.
+    // Fail closed (`relaxation_state_unknown: true`) unless `--force-non-representative` is set.
+    let active = cache.current();
+    let maintenance_window_active =
+        active.policy().policy().document().policy.mode != palisade_policy::model::Mode::Enforce;
+    let runner = E8SelfTestRunner::default();
+    let guard = ExecutionGuardState {
+        override_session_active: false,
+        maintenance_window_active,
+        relaxation_state_unknown: true,
+        force_non_representative: args.force_non_representative,
+    };
+    let report = match runner.run_policy_simulation(
+        &cache,
+        &SystemClock,
+        host_id,
+        guard,
+        None,
+        &signing_key,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            return ExitCode::from(3);
+        }
+    };
+    if args.json {
+        match report.to_json_pretty() {
+            Ok(json) => println!("{json}"),
+            Err(e) => {
+                eprintln!("palisade-agent: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!(
+            "E8 self-test ({:?}): policy_version={} representative={} simulation_all_blocked={} overall_pass={} probes={}",
+            report.payload.execution_mode,
+            report.payload.policy_version,
+            report.payload.representative,
+            report.payload.simulation_all_blocked,
+            report.payload.overall_pass,
+            report.payload.results.len(),
+        );
+    }
+    if report.payload.overall_pass || report.payload.simulation_all_blocked {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
+const MAX_SELFTEST_SIGNING_KEY_BYTES: usize = 4096;
+
+/// Reads up to `max_bytes + 1` bytes from `reader` and rejects oversized input
+/// instead of silently truncating a signing key prefix.
+fn read_bounded_signing_key(
+    reader: impl std::io::Read,
+    max_bytes: usize,
+) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::Read as _;
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    reader.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("signing key exceeds maximum length of {max_bytes} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Decodes an E8 evidence HMAC key file: accepts trimmed even-length hex (>= 64 hex chars)
+/// or raw bytes (>= 32 bytes).
+fn decode_selftest_signing_key(raw: &[u8]) -> zeroize::Zeroizing<Vec<u8>> {
+    if let Ok(text) = std::str::from_utf8(raw) {
+        let trimmed = text.trim();
+        if trimmed.len() >= 64
+            && trimmed.len().is_multiple_of(2)
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let mut decoded = Vec::with_capacity(trimmed.len() / 2);
+            let (pairs, _) = trimmed.as_bytes().as_chunks::<2>();
+            for pair in pairs {
+                if let Ok(s) = std::str::from_utf8(pair)
+                    && let Ok(byte) = u8::from_str_radix(s, 16)
+                {
+                    decoded.push(byte);
+                }
+            }
+            return zeroize::Zeroizing::new(decoded);
+        }
+    }
+    zeroize::Zeroizing::new(raw.to_vec())
+}
+
 /// `--support-bundle <path>`: writes an encrypted support bundle (#67).
 fn support_bundle(args: &cli::Args) -> ExitCode {
     use palisade_agent::admin::{
@@ -863,4 +1032,22 @@ fn simulate(_: &cli::Args) -> ExitCode {
          `cargo run -p palisade-agent --features test-util -- --simulate`"
     );
     ExitCode::from(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_signing_key_accepts_exact_limit_and_rejects_oversized() {
+        let exact = vec![0xABu8; MAX_SELFTEST_SIGNING_KEY_BYTES];
+        let got = read_bounded_signing_key(&exact[..], MAX_SELFTEST_SIGNING_KEY_BYTES)
+            .expect("exact limit must succeed");
+        assert_eq!(got.len(), MAX_SELFTEST_SIGNING_KEY_BYTES);
+
+        let oversized = vec![0xABu8; MAX_SELFTEST_SIGNING_KEY_BYTES + 1];
+        let err = read_bounded_signing_key(&oversized[..], MAX_SELFTEST_SIGNING_KEY_BYTES)
+            .expect_err("oversized key must be rejected instead of silently truncated");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
 }

@@ -15,9 +15,10 @@ extend-exclude = [
     "crates/palisade-fileid/tests/fixtures/script/",
 ]
 
-# PDF stream compression filter.
+# PDF stream compression filter and literal Windows DLL names.
 [default.extend-identifiers]
 FlateDecode = "FlateDecode"
+secur32 = "secur32"
 
 [default.extend-words]
 # Accepted spellings.

@@ -14,6 +14,7 @@ pub mod comms;
 pub mod config;
 pub mod context_facts;
 pub mod control;
+pub mod enforce;
 pub mod enforcement;
 pub mod eventlog;
 pub mod facts;

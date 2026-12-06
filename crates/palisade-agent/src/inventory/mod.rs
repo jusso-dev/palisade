@@ -26,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 pub mod consistency;
+pub mod drivers;
 pub mod engine;
 pub mod entry;
 pub mod files;

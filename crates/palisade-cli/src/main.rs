@@ -113,6 +113,31 @@ enum Command {
         #[command(subcommand)]
         command: pki::Command,
     },
+    /// Run compliance and coverage self-tests (e.g. `pal selftest e8`).
+    Selftest {
+        #[command(subcommand)]
+        command: SelftestCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SelftestCommand {
+    /// Run the Essential Eight coverage self-test across all 16 E8 file types (#103, #230).
+    E8 {
+        /// Print the signed E8 evidence report as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Agent install-time configuration file for policy-cache lookup.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Protected persistent HMAC signing key file (>= 32 raw bytes or >= 64 hex chars, or `-` for stdin)
+        /// so saved JSON evidence can be verified with `E8EvidenceReport::verify_signature`.
+        #[arg(long, value_name = "PATH")]
+        signing_key_file: Option<PathBuf>,
+        /// Allow execution when live override/maintenance state is active or unavailable offline (marks report non-representative).
+        #[arg(long)]
+        force_non_representative: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -909,6 +934,35 @@ fn main() -> ExitCode {
         Command::Unlock { command } => unlock::run(command),
         Command::Cr { command } => cr::run(command),
         Command::Pki { command } => pki::run(command),
+        Command::Selftest {
+            command:
+                SelftestCommand::E8 {
+                    json,
+                    config,
+                    signing_key_file,
+                    force_non_representative,
+                },
+        } => {
+            let mut argv = vec![OsString::from("--selftest-e8")];
+            if json {
+                argv.push(OsString::from("--json"));
+            }
+            if force_non_representative {
+                argv.push(OsString::from("--force-non-representative"));
+            }
+            if let Some(path) = signing_key_file {
+                argv.push(OsString::from("--signing-key-file"));
+                argv.push(path.into_os_string());
+            }
+            if let Some(path) = config {
+                argv.push(OsString::from("--config"));
+                argv.push(path.into_os_string());
+            }
+            spawn_agent(&argv).unwrap_or_else(|error| {
+                eprintln!("Cannot run the installed agent: {error}");
+                ExitCode::FAILURE
+            })
+        }
     }
 }
 
@@ -1029,6 +1083,16 @@ mod tests {
             &["pal", "agent", "diag", "collect", "--password-file", "-"],
             &["pal", "agent", "service", "restart"],
             &["pal", "agent", "groups", "refresh"],
+            &["pal", "selftest", "e8", "--json"],
+            &[
+                "pal",
+                "selftest",
+                "e8",
+                "--json",
+                "--signing-key-file",
+                "e8.key",
+                "--force-non-representative",
+            ],
         ];
         for argv in cases {
             Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed for {argv:?}: {e}"));

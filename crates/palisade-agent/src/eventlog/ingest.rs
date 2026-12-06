@@ -82,6 +82,9 @@ pub struct IngestStats {
     /// OS-native decision events suppressed because Palisade's own engine
     /// already produced a decision for the same launch within 2 s (#207).
     pub suppressed_duplicates: u64,
+    /// Isolated OS Code Integrity event 3114 records downgraded from `blocked`
+    /// to `info` as likely false positives (#109).
+    pub isolated_3114_downgraded: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +141,16 @@ struct PendingEmit {
     script_sha256: Option<Sha256Hex>,
 }
 
+#[derive(Clone, Debug)]
+struct Pending3114 {
+    pid: u32,
+    assembly_key: String,
+    ts_micros: i64,
+    record_id: Option<u64>,
+    tag: crate::enforce::dotnet::Event3114Tag,
+    downgraded: bool,
+}
+
 /// The ingest chain.
 pub struct Ingest {
     mappings: MappingSet,
@@ -150,6 +163,9 @@ pub struct Ingest {
     dedup_retain_micros: i64,
     keep_os_duplicates: bool,
     tamper_sink: Option<Arc<dyn crate::tamper::TamperSink>>,
+    dynamic_code_3114: crate::enforce::dotnet::DynamicCode3114Deduplicator,
+    stage_3114_commits: bool,
+    staged_3114: Vec<Pending3114>,
     stats: IngestStats,
 }
 
@@ -206,6 +222,9 @@ impl Ingest {
             dedup_retain_micros,
             keep_os_duplicates: false,
             tamper_sink: None,
+            dynamic_code_3114: crate::enforce::dotnet::DynamicCode3114Deduplicator::new(),
+            stage_3114_commits: false,
+            staged_3114: Vec::new(),
             stats: IngestStats::default(),
         }
     }
@@ -367,6 +386,58 @@ impl Ingest {
         self.emit_all(items, ctx);
     }
 
+    /// Begins staging `3114` correlation commits for a transactional journal projection.
+    ///
+    /// Commits staged during projection take effect only when [`Self::commit_projection`]
+    /// is called after the transaction commits; [`Self::abort_projection`] discards them
+    /// so failed projections remain cleanly retryable.
+    #[cfg(any(windows, test))]
+    pub(super) fn begin_projection(&mut self) {
+        self.stage_3114_commits = true;
+        self.staged_3114.clear();
+    }
+
+    /// Commits all `3114` observations staged during a successful journal projection.
+    #[cfg(any(windows, test))]
+    pub(super) fn commit_projection(&mut self) {
+        let staged = std::mem::take(&mut self.staged_3114);
+        self.stage_3114_commits = false;
+        for pending in staged {
+            self.record_3114_commit(pending);
+        }
+    }
+
+    /// Discards staged `3114` observations after a failed journal projection.
+    #[cfg(any(windows, test))]
+    pub(super) fn abort_projection(&mut self) {
+        self.staged_3114.clear();
+        self.stage_3114_commits = false;
+    }
+
+    fn finalize_3114(&mut self, pending: Pending3114) {
+        if self.stage_3114_commits {
+            self.staged_3114.push(pending);
+        } else {
+            self.record_3114_commit(pending);
+        }
+    }
+
+    fn record_3114_commit(&mut self, pending: Pending3114) {
+        if pending.downgraded {
+            self.stats.isolated_3114_downgraded =
+                self.stats.isolated_3114_downgraded.saturating_add(1);
+        }
+        if !pending.assembly_key.is_empty() {
+            self.dynamic_code_3114.commit_record(
+                pending.pid,
+                &pending.assembly_key,
+                pending.ts_micros,
+                pending.record_id,
+                pending.tag,
+            );
+        }
+    }
+
     /// Releases groups whose correlation wait has ended.
     pub fn tick(&mut self, ctx: &mut Context<'_>) {
         let groups = self.expire(ctx.now);
@@ -517,8 +588,77 @@ impl Ingest {
         if let Some(tree) = ctx.tree {
             enrich(&mut event, tree);
         }
+        // Classify OS Code Integrity dynamic-code event 3114 before publishing a
+        // blocked outcome (#109): an isolated 3114 is downgraded to Info (likely false
+        // positive), while a second distinct 3114 with a non-empty assembly key within
+        // 1 s confirms the block. Correlation commits at the projection success boundary
+        // (including valid observations suppressed as engine duplicates) and is staged
+        // during transactional journal projections so failed projections remain retryable.
+        let pending_3114 =
+            if item.kind == SourceKind::OsCodeIntegrity && item.group.record.event_id == 3114 {
+                let pid = event.process.as_ref().and_then(|p| p.pid).unwrap_or(0);
+                let assembly_key = event
+                    .file
+                    .as_ref()
+                    .and_then(|f| {
+                        f.path_normalised
+                            .as_ref()
+                            .or(f.path.as_ref())
+                            .map(|p| p.as_str())
+                    })
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let ts_micros = event.ts.unix_micros();
+                let record_id = item.group.record.record_id;
+                let tag = if assembly_key.is_empty() {
+                    crate::enforce::dotnet::Event3114Tag::LikelyFalsePositive
+                } else {
+                    self.dynamic_code_3114
+                        .classify_record(pid, &assembly_key, ts_micros, record_id)
+                };
+                match tag {
+                    crate::enforce::dotnet::Event3114Tag::LikelyFalsePositive => {
+                        event.outcome = Outcome::Info;
+                        let updated = format!(
+                            "{} [isolated event 3114; likely false positive]",
+                            event.description.as_str()
+                        );
+                        if let Ok(desc) =
+                            Description::new(updated.chars().take(1024).collect::<String>())
+                        {
+                            event.description = desc;
+                        }
+                    }
+                    crate::enforce::dotnet::Event3114Tag::Confirmed => {
+                        let updated =
+                            format!("{} [event 3114 confirmed pair]", event.description.as_str());
+                        if let Ok(desc) =
+                            Description::new(updated.chars().take(1024).collect::<String>())
+                        {
+                            event.description = desc;
+                        }
+                    }
+                }
+                Some(Pending3114 {
+                    pid,
+                    assembly_key,
+                    ts_micros,
+                    record_id,
+                    tag,
+                    downgraded: tag == crate::enforce::dotnet::Event3114Tag::LikelyFalsePositive,
+                })
+            } else {
+                None
+            };
         if self.is_engine_duplicate(&event) {
             self.stats.suppressed_duplicates = self.stats.suppressed_duplicates.saturating_add(1);
+            // Valid suppressed 3114 observations still participate in pair correlation
+            // at the projection success boundary without being published.
+            if let Some(mut pending) = pending_3114 {
+                pending.downgraded = false;
+                self.finalize_3114(pending);
+            }
             return;
         }
         if item.group.incomplete || mapped.signatures_incomplete.is_some() {
@@ -526,6 +666,9 @@ impl Ingest {
         }
         if ctx.sink.offer(event) {
             self.stats.emitted = self.stats.emitted.saturating_add(1);
+            if let Some(pending) = pending_3114 {
+                self.finalize_3114(pending);
+            }
         } else {
             self.stats.sink_refused = self.stats.sink_refused.saturating_add(1);
         }
@@ -1564,5 +1707,212 @@ mod tests {
         ingest.flush(&mut ctx);
         assert_eq!(ingest.stats().suppressed_duplicates, 1);
         assert!(out.0.is_empty());
+    }
+
+    #[test]
+    fn code_integrity_3114_downgrades_isolated_and_confirms_paired_event_at_sink() {
+        let make_3114 = |record_id: u64, time: &str| {
+            format!(
+                r#"<Event xmlns="{EVENT_NS}"><System><Provider Name="X-Windows-CodeIntegrity" Guid="{{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}}"/><EventID>3114</EventID><EventRecordID>{record_id}</EventRecordID><Channel>X-Windows-CodeIntegrity/Operational</Channel><TimeCreated SystemTime="{time}"/><Execution ProcessID="5150" ThreadID="2"/><Security UserID="S-1-5-21-1111111111-2222222222-3333333333-1001"/></System><EventData><Data Name="FileName">\Device\HarddiskVolume3\Apps\Dynamic.dll</Data><Data Name="ProcessName">\Device\HarddiskVolume3\Apps\host.exe</Data><Data Name="Status">0xC0E90002</Data><Data Name="SHA256FlatHash">{}</Data></EventData></Event>"#,
+                "5".repeat(64),
+            )
+        };
+
+        let mut ingest = Ingest::new().unwrap();
+        let mut env = Envelopes(0);
+        let mut out = Sink(Vec::new(), false);
+
+        // First isolated 3114 -> downgraded to Info (likely false positive).
+        let r1 = make_3114(101, "2026-11-24T03:15:22.0000000Z");
+        // Second distinct 3114 within 1 s -> confirmed Blocked.
+        let r2 = make_3114(102, "2026-11-24T03:15:22.4000000Z");
+        // Third 3114 > 1 s later -> isolated Info again.
+        let r3 = make_3114(103, "2026-11-24T03:15:25.0000000Z");
+
+        // Simulate sink refusal on first attempt of r1 followed by retry: r1 must NOT
+        // confirm itself when re-projected after a refusal.
+        out.1 = true;
+        {
+            let mut refused_ctx = Context {
+                now: 1,
+                tree: None,
+                envelopes: &mut env,
+                sink: &mut out,
+            };
+            ingest.push(Source::CodeIntegrity, r1.as_bytes(), &mut refused_ctx);
+            ingest.flush(&mut refused_ctx);
+        }
+        assert_eq!(ingest.stats().sink_refused, 1);
+        assert!(out.0.is_empty());
+
+        out.1 = false;
+        let mut ctx = Context {
+            now: 2,
+            tree: None,
+            envelopes: &mut env,
+            sink: &mut out,
+        };
+        ingest.push(Source::CodeIntegrity, r1.as_bytes(), &mut ctx);
+        ingest.push(Source::CodeIntegrity, r2.as_bytes(), &mut ctx);
+        ingest.push(Source::CodeIntegrity, r3.as_bytes(), &mut ctx);
+        ingest.flush(&mut ctx);
+
+        assert_eq!(out.0.len(), 3, "stats={:?}", ingest.stats());
+        assert_eq!(out.0[0].outcome, Outcome::Info);
+        assert!(
+            out.0[0]
+                .description
+                .as_str()
+                .contains("likely false positive")
+        );
+        assert_eq!(out.0[1].outcome, Outcome::Blocked);
+        assert!(out.0[1].description.as_str().contains("confirmed pair"));
+        assert_eq!(out.0[2].outcome, Outcome::Info);
+        assert_eq!(ingest.stats().isolated_3114_downgraded, 2);
+    }
+
+    #[test]
+    fn code_integrity_3114_empty_key_suppressed_duplicate_and_staged_projection() {
+        let make_3114 = |record_id: u64, time: &str, file_name: &str, sha_char: &str| {
+            format!(
+                r#"<Event xmlns="{EVENT_NS}"><System><Provider Name="X-Windows-CodeIntegrity" Guid="{{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}}"/><EventID>3114</EventID><EventRecordID>{record_id}</EventRecordID><Channel>X-Windows-CodeIntegrity/Operational</Channel><TimeCreated SystemTime="{time}"/><Execution ProcessID="5150" ThreadID="2"/><Security UserID="S-1-5-21-1111111111-2222222222-3333333333-1001"/></System><EventData><Data Name="FileName">{file_name}</Data><Data Name="ProcessName">\Device\HarddiskVolume3\Apps\host.exe</Data><Data Name="Status">0xC0E90002</Data><Data Name="SHA256FlatHash">{}</Data></EventData></Event>"#,
+                sha_char.repeat(64),
+            )
+        };
+
+        let mut ingest = Ingest::new().unwrap();
+        let mut env = Envelopes(0);
+        let mut out = Sink(Vec::new(), false);
+
+        // 1. Two 3114 events with empty assembly key must NEVER confirm a pair.
+        let empty1 = make_3114(201, "2026-11-24T03:20:00.0000000Z", "", "1");
+        let empty2 = make_3114(202, "2026-11-24T03:20:00.2000000Z", "   ", "2");
+        {
+            let mut ctx = Context {
+                now: 1,
+                tree: None,
+                envelopes: &mut env,
+                sink: &mut out,
+            };
+            ingest.push(Source::CodeIntegrity, empty1.as_bytes(), &mut ctx);
+            ingest.push(Source::CodeIntegrity, empty2.as_bytes(), &mut ctx);
+            ingest.flush(&mut ctx);
+        }
+        assert_eq!(out.0.len(), 2);
+        assert_eq!(out.0[0].outcome, Outcome::Info);
+        assert_eq!(out.0[1].outcome, Outcome::Info);
+        out.0.clear();
+
+        // 2. Engine-duplicate-suppressed first 3114 is NOT published, but still commits
+        //    correlation so a second non-suppressed 3114 within 1 s confirms as Blocked.
+        let sha1: Sha256Hex = "a".repeat(64).parse().unwrap();
+        let at_micros = Timestamp::parse_utc("2026-11-24T03:25:00Z")
+            .unwrap()
+            .unix_micros();
+        let feed = EngineDecisionFeed::default();
+        feed.record(5150, sha1, at_micros);
+        feed.drain_into(&mut ingest);
+
+        let dup1 = make_3114(
+            301,
+            "2026-11-24T03:25:00.0000000Z",
+            r"\Device\HarddiskVolume3\Apps\Suppressed.dll",
+            "a",
+        );
+        let pair2 = make_3114(
+            302,
+            "2026-11-24T03:25:00.3000000Z",
+            r"\Device\HarddiskVolume3\Apps\Suppressed.dll",
+            "b",
+        );
+        {
+            let mut ctx = Context {
+                now: 2,
+                tree: None,
+                envelopes: &mut env,
+                sink: &mut out,
+            };
+            ingest.push(Source::CodeIntegrity, dup1.as_bytes(), &mut ctx);
+            ingest.flush(&mut ctx);
+        }
+        assert_eq!(ingest.stats().suppressed_duplicates, 1);
+        assert!(
+            out.0.is_empty(),
+            "suppressed duplicate must not be published"
+        );
+        {
+            let mut ctx = Context {
+                now: 2,
+                tree: None,
+                envelopes: &mut env,
+                sink: &mut out,
+            };
+            ingest.push(Source::CodeIntegrity, pair2.as_bytes(), &mut ctx);
+            ingest.flush(&mut ctx);
+        }
+        assert_eq!(out.0.len(), 1);
+        assert_eq!(out.0[0].outcome, Outcome::Blocked);
+        assert!(out.0[0].description.as_str().contains("confirmed pair"));
+        out.0.clear();
+
+        // 3. Staged projection that aborts does not commit correlation; retry stays Info
+        //    until committed, after which the next distinct record confirms.
+        let staged1 = make_3114(
+            401,
+            "2026-11-24T03:30:00.0000000Z",
+            r"\Device\HarddiskVolume3\Apps\Staged.dll",
+            "c",
+        );
+        let staged2 = make_3114(
+            402,
+            "2026-11-24T03:30:00.3000000Z",
+            r"\Device\HarddiskVolume3\Apps\Staged.dll",
+            "d",
+        );
+        ingest.begin_projection();
+        {
+            let mut ctx = Context {
+                now: 3,
+                tree: None,
+                envelopes: &mut env,
+                sink: &mut out,
+            };
+            ingest.admitted(Source::CodeIntegrity, staged1.as_bytes(), &mut ctx);
+            ingest.flush(&mut ctx);
+        }
+        ingest.abort_projection();
+        out.0.clear();
+
+        // Retrying staged1 after abort commits on success and remains Info (not self-confirmed).
+        ingest.begin_projection();
+        {
+            let mut ctx = Context {
+                now: 4,
+                tree: None,
+                envelopes: &mut env,
+                sink: &mut out,
+            };
+            ingest.admitted(Source::CodeIntegrity, staged1.as_bytes(), &mut ctx);
+            ingest.flush(&mut ctx);
+        }
+        ingest.commit_projection();
+        assert_eq!(out.0.len(), 1);
+        assert_eq!(out.0[0].outcome, Outcome::Info);
+
+        // Next distinct record within 1 s confirms.
+        ingest.begin_projection();
+        {
+            let mut ctx = Context {
+                now: 5,
+                tree: None,
+                envelopes: &mut env,
+                sink: &mut out,
+            };
+            ingest.admitted(Source::CodeIntegrity, staged2.as_bytes(), &mut ctx);
+            ingest.flush(&mut ctx);
+        }
+        ingest.commit_projection();
+        assert_eq!(out.0.len(), 2);
+        assert_eq!(out.0[1].outcome, Outcome::Blocked);
     }
 }

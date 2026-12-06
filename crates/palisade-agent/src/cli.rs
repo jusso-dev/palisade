@@ -25,6 +25,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --status [--json] | --show-config [--json] [--config <path>]
        palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config <path>]
+       palisade-agent --selftest-e8 [--json] [--signing-key-file <path|->] [--force-non-representative] [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
        palisade-agent --support-bundle <path> [--encrypt-key <path> | --password-file <path>] [--etl] [--duration <secs>] [--include-policy] [--no-redact-pii] [--config <path>]
@@ -143,6 +144,8 @@ pub enum Mode {
     ShowConfig,
     /// Run on-demand agent self-tests (#67).
     Selftest,
+    /// Run Essential Eight coverage self-test (`pal selftest e8`, #103, #230).
+    SelftestE8,
     /// Explain what the policy decides for one file (#61, #67).
     Explain,
     /// Evaluate the image of a running Windows process.
@@ -220,6 +223,10 @@ pub struct Args {
     pub include_policy: bool,
     /// Disable PII pseudonymisation in a support bundle (secrets are still redacted).
     pub no_redact_pii: bool,
+    /// Protected persistent signing key file (or `-` for stdin) for `--selftest-e8`.
+    pub signing_key_file: Option<PathBuf>,
+    /// Allow `--selftest-e8` during active or offline-unknown relaxation windows (marks report non-representative).
+    pub force_non_representative: bool,
 }
 
 /// A command line that could not be parsed.
@@ -312,6 +319,8 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     let mut duration_secs = None;
     let mut include_policy = false;
     let mut no_redact_pii = false;
+    let mut signing_key_file = None;
+    let mut force_non_representative = false;
     let mut args = args.into_iter().peekable();
     if let Some(first) = args.peek() {
         let first = first.to_string_lossy();
@@ -393,6 +402,16 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--inventory-stats") => set_mode(&mut mode, Mode::InventoryStats)?,
             Some("--show-config") => set_mode(&mut mode, Mode::ShowConfig)?,
             Some("--selftest") => set_mode(&mut mode, Mode::Selftest)?,
+            Some("--selftest-e8") => set_mode(&mut mode, Mode::SelftestE8)?,
+            Some("--signing-key-file") => {
+                set_path(&mut signing_key_file, "--signing-key-file", args.next())?;
+            }
+            Some("--force-non-representative") => {
+                if force_non_representative {
+                    return Err(CliError::Duplicate("--force-non-representative"));
+                }
+                force_non_representative = true;
+            }
             Some("--explain") => {
                 let value = args.next().ok_or(CliError::MissingValue("--explain"))?;
                 if let Some(s) = value
@@ -541,6 +560,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             return Err(CliError::WrongMode("--no-redact-pii"));
         }
     }
+    if signing_key_file.is_some() && mode != Mode::SelftestE8 {
+        return Err(CliError::WrongMode("--signing-key-file"));
+    }
+    if force_non_representative && mode != Mode::SelftestE8 {
+        return Err(CliError::WrongMode("--force-non-representative"));
+    }
     if json
         && !matches!(
             mode,
@@ -551,6 +576,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
                 | Mode::Enrol
                 | Mode::ShowConfig
                 | Mode::Selftest
+                | Mode::SelftestE8
         )
     {
         return Err(CliError::WrongMode("--json"));
@@ -615,6 +641,8 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         duration_secs,
         include_policy,
         no_redact_pii,
+        signing_key_file,
+        force_non_representative,
     })
 }
 
@@ -749,6 +777,8 @@ fn only(mode: Mode) -> Args {
         duration_secs: None,
         include_policy: false,
         no_redact_pii: false,
+        signing_key_file: None,
+        force_non_representative: false,
     }
 }
 
@@ -1177,6 +1207,31 @@ mod tests {
         assert_eq!(
             parse_strs(&["--console", "--bind", "127.0.0.1:8443"]),
             Err(CliError::WrongMode("--bind"))
+        );
+    }
+
+    #[test]
+    fn selftest_e8_mode_and_force_flag() {
+        let parsed = parse_strs(&[
+            "--selftest-e8",
+            "--json",
+            "--signing-key-file",
+            "e8.key",
+            "--force-non-representative",
+        ])
+        .unwrap();
+        assert_eq!(parsed.mode, Mode::SelftestE8);
+        assert!(parsed.json);
+        assert_eq!(parsed.signing_key_file, Some(PathBuf::from("e8.key")));
+        assert!(parsed.force_non_representative);
+
+        assert_eq!(
+            parse_strs(&["--selftest", "--force-non-representative"]),
+            Err(CliError::WrongMode("--force-non-representative"))
+        );
+        assert_eq!(
+            parse_strs(&["--selftest", "--signing-key-file", "e8.key"]),
+            Err(CliError::WrongMode("--signing-key-file"))
         );
     }
 }
