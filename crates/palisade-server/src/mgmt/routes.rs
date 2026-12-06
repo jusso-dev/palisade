@@ -1,0 +1,5895 @@
+//! Management plane HTTP router, unified auth + RBAC + CSRF + tenant-scope +
+//! rate-limit enforcement, OpenAPI 3.1 generator, and route-walk coverage
+//! verification (#126-#135, #138, #185, #202, #228, #229).
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use palisade_proto::events::Uuid7;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use super::MgmtState;
+use super::api::{
+    BatchItemResult, BatchResponse, IdempotencyCheck, LegalHoldTargetKind, MAX_BATCH_OPS,
+    evaluate_server_health, format_etag, hash_request_bytes, multi_status_response,
+    paginate_sorted, parse_if_match, security_headers_middleware, validate_display_name,
+};
+use super::audit::{
+    ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
+};
+use super::auth::{
+    AuthError, CSRF_COOKIE_NAME, CSRF_HEADER_NAME, DEFAULT_STEP_UP_WINDOW_SECS, Principal,
+    SESSION_COOKIE_NAME, TotpAlgorithm, clear_cookie, extract_cookie, format_csrf_cookie,
+    format_session_cookie,
+};
+use super::deploy::{DeployError, DeployItem, PendingQueueItem, RingMetrics, RolloutStrategy};
+use super::groups::{AssignmentRule, EnforcementMode, GroupError, GroupKind, Platform};
+use super::policy_lifecycle::{
+    DEFAULT_LOCK_TTL_SECS, OverridePermission, PolicyDocument, PolicyError, PolicyRule,
+    PolicyScopeLevel, ReviewDecision, RuleGroupAction, render_diff_markdown,
+};
+use super::pql::{self, PqlDomain, PqlError, PqlExecResult};
+use super::rbac::{
+    BindingSource, PERMISSION_CATALOGUE, RbacError, ResourceRef, RoleBinding, RoleScope, ScopeKind,
+};
+use super::tenants::{
+    SupportAccessLevel, SupportAccessVerdict, TenantError, TenantKind, TenantSettings,
+    TenantStatus, check_ip_access, evaluate_support_access,
+};
+use crate::problem::Problem;
+
+/// Access policy declared for every management route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAccess {
+    /// Strict public allowlist (`/api/v1/about`, `/api/v1/openapi.json`,
+    /// `/.well-known/security.txt`, `/api/v1/auth/login`).
+    Public,
+    /// Requires an authenticated principal (self-service session / MFA routes).
+    AuthenticatedSelf,
+    /// Requires a specific permission from [`PERMISSION_CATALOGUE`].
+    Permission {
+        /// Dotted permission ID.
+        perm: &'static str,
+        /// Whether recent step-up authentication is also required.
+        step_up: bool,
+    },
+}
+
+/// Declarative entry in the management route table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteSpec {
+    /// HTTP method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`).
+    pub method: &'static str,
+    /// Axum path template.
+    pub path: &'static str,
+    /// Short OpenAPI summary.
+    pub summary: &'static str,
+    /// Required access policy.
+    pub access: RouteAccess,
+}
+
+const fn perm(id: &'static str) -> RouteAccess {
+    RouteAccess::Permission {
+        perm: id,
+        step_up: false,
+    }
+}
+
+const fn perm_step_up(id: &'static str) -> RouteAccess {
+    RouteAccess::Permission {
+        perm: id,
+        step_up: true,
+    }
+}
+
+/// Authoritative management route table. Every route registered in [`router`]
+/// MUST appear here, and the router-walk test verifies 100% coverage and
+/// enforcement.
+pub const ROUTE_SPECS: &[RouteSpec] = &[
+    // Public allowlist
+    RouteSpec {
+        method: "GET",
+        path: "/.well-known/security.txt",
+        summary: "RFC 9116 vulnerability disclosure metadata",
+        access: RouteAccess::Public,
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/about",
+        summary: "Server version, API version, schema version, and features",
+        access: RouteAccess::Public,
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/openapi.json",
+        summary: "Generated OpenAPI 3.1 specification",
+        access: RouteAccess::Public,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/auth/login",
+        summary: "Authenticate with local credentials and optional TOTP/recovery code",
+        access: RouteAccess::Public,
+    },
+    // Self-service Auth / MFA / Sessions
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/auth/logout",
+        summary: "Terminate the current session",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/auth/logout-all",
+        summary: "Revoke all active sessions for the current user",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/auth/step-up",
+        summary: "Re-authenticate to refresh step-up auth_time",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/auth/sessions",
+        summary: "List active sessions for the current user",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/auth/sessions/{id}",
+        summary: "Revoke one active session",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/auth/mfa/enrol",
+        summary: "Start TOTP MFA enrolment (QR + 10 recovery codes)",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/auth/mfa/verify",
+        summary: "Verify a live TOTP code to activate MFA",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    // Users
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/users",
+        summary: "List user accounts in tenant",
+        access: perm("user.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/users",
+        summary: "Create a local user account",
+        access: perm("user.invite"),
+    },
+    // RBAC
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/rbac/permissions",
+        summary: "List the published granular permission catalogue",
+        access: perm("role.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/rbac/roles",
+        summary: "List built-in and custom roles",
+        access: perm("role.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/rbac/roles",
+        summary: "Create a custom or shared role",
+        access: perm("role.manage"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/rbac/roles/{id}",
+        summary: "Update a custom role",
+        access: perm("role.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/rbac/roles/{id}",
+        summary: "Delete a custom role",
+        access: perm("role.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/rbac/bindings",
+        summary: "List scoped RBAC role bindings",
+        access: perm("role_binding.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/rbac/bindings",
+        summary: "Grant a scoped RBAC role binding",
+        access: perm("role_binding.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/rbac/bindings/{id}",
+        summary: "Revoke a scoped RBAC role binding",
+        access: perm("role_binding.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/rbac/explain",
+        summary: "Explain why a principal can or cannot perform an action",
+        access: perm("role.view"),
+    },
+    // Audit
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/audit",
+        summary: "Query or checkpoint-pull the admin audit log",
+        access: perm("audit.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/audit/verify",
+        summary: "Verify the tenant admin audit SHA-256 hash chain",
+        access: perm("audit.verify_chain"),
+    },
+    // Tenants
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/tenants",
+        summary: "List tenants in scope",
+        access: perm("tenant.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/tenants",
+        summary: "Create a child organisation or template tenant",
+        access: perm("tenant.create"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/tenants/{id}",
+        summary: "Get a tenant by ID or slug",
+        access: perm("tenant.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/tenants/{id}",
+        summary: "Update tenant metadata or settings (If-Match ETag)",
+        access: perm("tenant.update"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/tenants/{id}/suspend",
+        summary: "Suspend a tenant",
+        access: perm("tenant.suspend"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/tenants/{id}/resume",
+        summary: "Resume a suspended tenant",
+        access: perm("tenant.suspend"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/tenants/{id}",
+        summary: "Soft-delete a tenant with slug confirmation",
+        access: perm_step_up("tenant.delete"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/tenants/{id}/clone-from-template",
+        summary: "Clone groups and settings from a template tenant",
+        access: perm("tenant.create"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/tenants/{id}/support-access",
+        summary: "Configure hosting operator support access dial",
+        access: perm_step_up("tenant.support_access_manage"),
+    },
+    // Computer Groups, Assignment Rules & Effective Policy
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/groups",
+        summary: "List computer groups (cursor paginated)",
+        access: perm("group.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/groups",
+        summary: "Create a computer group (supports Idempotency-Key)",
+        access: perm("group.create"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/groups/batch",
+        summary: "Batch create computer groups (207 Multi-Status)",
+        access: perm("group.create"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/groups/{group}",
+        summary: "Get a computer group with ETag",
+        access: perm("group.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/groups/{group}",
+        summary: "Update a computer group (If-Match ETag)",
+        access: perm("group.update"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/groups/{group}",
+        summary: "Delete a computer group",
+        access: perm("group.delete"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/assignment-rules",
+        summary: "List ordered dynamic assignment rules",
+        access: perm("assignment_rule.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/assignment-rules",
+        summary: "Replace dynamic assignment rules (preserves catch-all)",
+        access: perm("assignment_rule.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/assignment-rules/preview",
+        summary: "Preview computer moves for proposed assignment rules",
+        access: perm("assignment_rule.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/computers/{id}/effective-policy",
+        summary: "Compute effective policy (RSoP) summary for a computer",
+        access: perm("computer.view_details"),
+    },
+    // Policy Lifecycle & Rule Groups
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/policies",
+        summary: "List managed policies",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/policies",
+        summary: "Create a managed policy",
+        access: perm("policy.create"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/policies/{id}",
+        summary: "Get a managed policy",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/policies/{id}",
+        summary: "Soft-delete a policy into the recycle bin",
+        access: perm("policy.delete"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/policies/{id}/restore",
+        summary: "Restore a policy from the recycle bin (inactive)",
+        access: perm("policy.restore"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/policies/{id}/lock",
+        summary: "Acquire or heartbeat a policy check-out lock",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/policies/{id}/lock",
+        summary: "Release or override a policy check-out lock",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/policies/{id}/draft",
+        summary: "Save a policy draft",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/policies/{id}/draft/submit",
+        summary: "Submit a policy draft for two-person review",
+        access: perm("policy.submit_for_review"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/policies/{id}/draft/review",
+        summary: "Approve, request changes, or reject a submitted draft",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/policies/{id}/publish",
+        summary: "Publish a draft to an immutable content-addressed revision",
+        access: perm("policy.publish"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/policies/{id}/revisions",
+        summary: "List immutable policy revisions",
+        access: perm("policy.view_history"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/policies/{id}/diff",
+        summary: "Semantic rule-ID diff between two revisions (JSON or Markdown)",
+        access: perm("policy.view_history"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/policies/{id}/rollback",
+        summary: "Forward-only rollback to a previous revision",
+        access: perm("policy.rollback"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/rule-groups",
+        summary: "List reusable rule groups",
+        access: perm("rule_group.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/rule-groups",
+        summary: "Create a reusable rule group with cycle detection",
+        access: perm("rule_group.manage_own"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/rule-groups/{id}",
+        summary: "Update a reusable rule group",
+        access: perm("rule_group.manage_own"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/rule-groups/{id}",
+        summary: "Delete an unreferenced reusable rule group",
+        access: perm("rule_group.manage_own"),
+    },
+    // Deployments, Rings & Emergency Lockdown
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/deployments/queue",
+        summary: "List published revisions pending deployment",
+        access: perm("deploy.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/deployments",
+        summary: "List policy deployments",
+        access: perm("deploy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/deployments",
+        summary: "Start an immediate, ring, or canary deployment",
+        access: perm("deploy.execute"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/deployments/{id}",
+        summary: "Get deployment status and ring states",
+        access: perm("deploy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/deployments/{id}/evaluate",
+        summary: "Evaluate active ring gates against metrics",
+        access: perm("deploy.pause_resume"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/deployments/{id}/pause",
+        summary: "Pause an active deployment",
+        access: perm("deploy.pause_resume"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/deployments/{id}/resume",
+        summary: "Resume a paused deployment",
+        access: perm("deploy.pause_resume"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/deployments/{id}/abort",
+        summary: "Abort a deployment",
+        access: perm("deploy.pause_resume"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/deployments/{id}/advance",
+        summary: "Advance active ring immediately",
+        access: perm("deploy.pause_resume"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/emergency-lockdown",
+        summary: "Get current emergency lockdown status",
+        access: perm("deploy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/emergency-lockdown",
+        summary: "Trigger tenant-wide emergency lockdown (step-up MFA)",
+        access: perm_step_up("deploy.emergency_lockdown"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/emergency-lockdown/restore",
+        summary: "Restore exact pre-lockdown modes from snapshot",
+        access: perm_step_up("deploy.restore_from_lockdown"),
+    },
+    // Jobs, Events Search, Saved Searches, Privacy & Health
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/jobs",
+        summary: "List background jobs",
+        access: perm("instance.health_view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/jobs",
+        summary: "Enqueue an async background job (202 Accepted)",
+        access: perm("api.use"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/jobs/{id}",
+        summary: "Poll status of an async background job",
+        access: perm("api.use"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/jobs/{id}",
+        summary: "Cancel a queued or running background job",
+        access: perm("api.use"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/events/search",
+        summary: "Search tamper-evident execution events with PQL",
+        access: perm("event.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/saved-searches",
+        summary: "List saved PQL searches",
+        access: perm("event.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/saved-searches",
+        summary: "Create a saved PQL search",
+        access: perm("event.saved_search_manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/saved-searches/{id}",
+        summary: "Delete a saved PQL search",
+        access: perm("event.saved_search_manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privacy/export",
+        summary: "Export data-subject records (audited)",
+        access: perm_step_up("privacy.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privacy/delete",
+        summary: "Delete data-subject records honoring legal holds",
+        access: perm_step_up("privacy.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privacy/legal-holds",
+        summary: "List legal holds",
+        access: perm("privacy.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privacy/legal-holds",
+        summary: "Create a legal hold",
+        access: perm("privacy.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/privacy/legal-holds/{id}",
+        summary: "Release a legal hold",
+        access: perm("privacy.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/health/server",
+        summary: "Structured server health indicators",
+        access: perm("instance.health_view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/health/server/{id}/mute",
+        summary: "Mute a server health indicator with reason",
+        access: perm("instance.settings_manage"),
+    },
+];
+
+/// Builds the complete M3 management plane [`Router`].
+pub fn router(state: MgmtState) -> Router {
+    Router::new()
+        // Public
+        .route("/.well-known/security.txt", get(security_txt))
+        .route("/api/v1/about", get(about))
+        .route("/api/v1/openapi.json", get(openapi_json))
+        .route("/api/v1/auth/login", post(auth_login))
+        // Auth / MFA / Sessions
+        .route("/api/v1/auth/logout", post(auth_logout))
+        .route("/api/v1/auth/logout-all", post(auth_logout_all))
+        .route("/api/v1/auth/step-up", post(auth_step_up))
+        .route("/api/v1/auth/sessions", get(auth_list_sessions))
+        .route("/api/v1/auth/sessions/{id}", delete(auth_revoke_session))
+        .route("/api/v1/auth/mfa/enrol", post(auth_mfa_enrol))
+        .route("/api/v1/auth/mfa/verify", post(auth_mfa_verify))
+        .route("/api/v1/users", get(users_list).post(users_create))
+        // RBAC
+        .route("/api/v1/rbac/permissions", get(rbac_permissions))
+        .route(
+            "/api/v1/rbac/roles",
+            get(rbac_list_roles).post(rbac_create_role),
+        )
+        .route(
+            "/api/v1/rbac/roles/{id}",
+            put(rbac_update_role).delete(rbac_delete_role),
+        )
+        .route(
+            "/api/v1/rbac/bindings",
+            get(rbac_list_bindings).post(rbac_grant_binding),
+        )
+        .route("/api/v1/rbac/bindings/{id}", delete(rbac_revoke_binding))
+        .route("/api/v1/rbac/explain", get(rbac_explain))
+        // Audit
+        .route("/api/v1/audit", get(audit_list))
+        .route("/api/v1/audit/verify", get(audit_verify))
+        // Tenants
+        .route("/api/v1/tenants", get(tenants_list).post(tenants_create))
+        .route(
+            "/api/v1/tenants/{id}",
+            get(tenants_get).patch(tenants_patch).delete(tenants_delete),
+        )
+        .route("/api/v1/tenants/{id}/suspend", post(tenants_suspend))
+        .route("/api/v1/tenants/{id}/resume", post(tenants_resume))
+        .route(
+            "/api/v1/tenants/{id}/clone-from-template",
+            post(tenants_clone_from_template),
+        )
+        .route(
+            "/api/v1/tenants/{id}/support-access",
+            put(tenants_set_support_access),
+        )
+        // Groups & Assignment Rules & Computers
+        .route("/api/v1/groups", get(groups_list).post(groups_create))
+        .route("/api/v1/groups/batch", post(groups_batch_create))
+        .route(
+            "/api/v1/groups/{group}",
+            get(groups_get).patch(groups_patch).delete(groups_delete),
+        )
+        .route(
+            "/api/v1/assignment-rules",
+            get(assignment_rules_list).put(assignment_rules_replace),
+        )
+        .route(
+            "/api/v1/assignment-rules/preview",
+            post(assignment_rules_preview),
+        )
+        .route(
+            "/api/v1/computers/{id}/effective-policy",
+            get(computer_effective_policy),
+        )
+        // Policies & Rule Groups
+        .route("/api/v1/policies", get(policies_list).post(policies_create))
+        .route(
+            "/api/v1/policies/{id}",
+            get(policies_get).delete(policies_delete),
+        )
+        .route("/api/v1/policies/{id}/restore", post(policies_restore))
+        .route(
+            "/api/v1/policies/{id}/lock",
+            post(policies_lock).delete(policies_unlock),
+        )
+        .route("/api/v1/policies/{id}/draft", put(policies_save_draft))
+        .route(
+            "/api/v1/policies/{id}/draft/submit",
+            post(policies_submit_draft),
+        )
+        .route(
+            "/api/v1/policies/{id}/draft/review",
+            post(policies_review_draft),
+        )
+        .route("/api/v1/policies/{id}/publish", post(policies_publish))
+        .route("/api/v1/policies/{id}/revisions", get(policies_revisions))
+        .route("/api/v1/policies/{id}/diff", get(policies_diff))
+        .route("/api/v1/policies/{id}/rollback", post(policies_rollback))
+        .route(
+            "/api/v1/rule-groups",
+            get(rule_groups_list).post(rule_groups_create),
+        )
+        .route(
+            "/api/v1/rule-groups/{id}",
+            put(rule_groups_update).delete(rule_groups_delete),
+        )
+        // Deployments & Emergency Lockdown
+        .route("/api/v1/deployments/queue", get(deploy_queue))
+        .route("/api/v1/deployments", get(deploy_list).post(deploy_start))
+        .route("/api/v1/deployments/{id}", get(deploy_get))
+        .route("/api/v1/deployments/{id}/evaluate", post(deploy_evaluate))
+        .route("/api/v1/deployments/{id}/pause", post(deploy_pause))
+        .route("/api/v1/deployments/{id}/resume", post(deploy_resume))
+        .route("/api/v1/deployments/{id}/abort", post(deploy_abort))
+        .route("/api/v1/deployments/{id}/advance", post(deploy_advance))
+        .route(
+            "/api/v1/emergency-lockdown",
+            get(lockdown_status).post(lockdown_activate),
+        )
+        .route("/api/v1/emergency-lockdown/restore", post(lockdown_restore))
+        // Jobs, Events Search, Saved Searches, Privacy & Server Health
+        .route("/api/v1/jobs", get(jobs_list).post(jobs_create))
+        .route("/api/v1/jobs/{id}", get(jobs_get).delete(jobs_cancel))
+        .route("/api/v1/events/search", post(events_search))
+        .route(
+            "/api/v1/saved-searches",
+            get(saved_searches_list).post(saved_searches_create),
+        )
+        .route("/api/v1/saved-searches/{id}", delete(saved_searches_delete))
+        .route("/api/v1/privacy/export", post(privacy_export))
+        .route("/api/v1/privacy/delete", post(privacy_delete))
+        .route(
+            "/api/v1/privacy/legal-holds",
+            get(legal_holds_list).post(legal_holds_create),
+        )
+        .route(
+            "/api/v1/privacy/legal-holds/{id}",
+            delete(legal_holds_release),
+        )
+        .route("/api/v1/health/server", get(server_health))
+        .route("/api/v1/health/server/{id}/mute", post(server_health_mute))
+        .layer(middleware::from_fn(security_headers_middleware))
+        .with_state(state)
+}
+
+// ============================================================================
+// Unified Request Authentication, CSRF, Tenant Resolution & Authorization
+// ============================================================================
+
+fn client_ip_from_headers(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1")
+        .to_owned()
+}
+
+fn request_id_from_headers(headers: &HeaderMap) -> String {
+    headers
+        .get(&crate::http::REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("mgmt")
+        .to_owned()
+}
+
+fn user_agent_from_headers(headers: &HeaderMap) -> String {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn problem_resp(
+    status: StatusCode,
+    slug: &'static str,
+    title: &'static str,
+    detail: impl Into<String>,
+) -> Response {
+    Problem {
+        status,
+        slug,
+        title,
+        detail: detail.into(),
+        extensions: Map::new(),
+    }
+    .into_response()
+}
+
+fn forbidden_missing_perm(perm: &'static str) -> Response {
+    Problem {
+        status: StatusCode::FORBIDDEN,
+        slug: "forbidden",
+        title: "Forbidden",
+        detail: format!("missing required permission '{perm}'"),
+        extensions: Map::new(),
+    }
+    .with_extension("missing_permission", json!(perm))
+    .into_response()
+}
+
+fn parse_query_map(raw: Option<&str>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Some(q) = raw {
+        for (k, v) in form_urlencoded::parse(q.as_bytes()) {
+            map.insert(k.into_owned(), v.into_owned());
+        }
+    }
+    map
+}
+
+fn decode_json_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Box<Response>> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        Box::new(problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            format!("invalid JSON body: {e}"),
+        ))
+    })
+}
+
+async fn authorize_request(
+    state: &MgmtState,
+    headers: &HeaderMap,
+    method: &Method,
+    access: RouteAccess,
+    resource: Option<&ResourceRef>,
+) -> Result<Principal, Box<Response>> {
+    let now_secs = state.now_secs();
+    let client_ip = client_ip_from_headers(headers);
+    let user_agent = user_agent_from_headers(headers);
+
+    // Rate limit per IP & route class.
+    if let Err(retry) = state
+        .rate_limiter
+        .check_and_record(&client_ip, "mgmt_api", 600, now_secs)
+    {
+        let mut res = problem_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate-limited",
+            "Too many requests",
+            format!("rate limit exceeded; retry after {retry}s"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&retry.to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return Err(Box::new(res));
+    }
+
+    // 1. Resolve principal from Authorization: Bearer OR __Host-palisade_session cookie.
+    let mut principal = resolve_principal(state, headers, &client_ip, &user_agent, now_secs)?;
+
+    // 2. Enforce CSRF double-submit on cookie-authenticated mutations.
+    let is_write = matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if principal.is_cookie_auth && is_write {
+        let cookie_hdr = headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let csrf_cookie = extract_cookie(cookie_hdr, CSRF_COOKIE_NAME);
+        let csrf_header = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok());
+        // Look up active session for constant-time hash verification.
+        let raw_sess = extract_cookie(cookie_hdr, SESSION_COOKIE_NAME).unwrap_or("");
+        let home_settings = state
+            .tenants
+            .get(&principal.home_tenant)
+            .map(|t| t.settings)
+            .unwrap_or_default();
+        let (_, sess) = state
+            .auth
+            .authenticate_session(
+                raw_sess,
+                &client_ip,
+                &user_agent,
+                home_settings.session_bind_ip,
+                false,
+                home_settings.idle_timeout_mins * 60,
+                now_secs,
+            )
+            .map_err(|_| {
+                Box::new(problem_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthenticated",
+                    "Unauthenticated",
+                    "session is no longer valid",
+                ))
+            })?;
+        if state
+            .auth
+            .verify_csrf(&sess, csrf_cookie, csrf_header)
+            .is_err()
+        {
+            return Err(Box::new(problem_resp(
+                StatusCode::FORBIDDEN,
+                "csrf-invalid",
+                "Forbidden",
+                "missing or invalid double-submit CSRF token",
+            )));
+        }
+    }
+
+    // 3. Resolve requested tenant header (`Palisade-Tenant` or `X-Palisade-Tenant`)
+    //    and validate impersonation if switching into a child tenant (#128, #185).
+    let header_a = headers
+        .get("palisade-tenant")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let header_b = headers
+        .get("x-palisade-tenant")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    if let (Some(a), Some(b)) = (header_a, header_b)
+        && a != b
+    {
+        return Err(Box::new(problem_resp(
+            StatusCode::BAD_REQUEST,
+            "tenant-mismatch",
+            "Bad request",
+            "Palisade-Tenant and X-Palisade-Tenant headers disagree",
+        )));
+    }
+    if let Some(requested_raw) = header_a.or(header_b) {
+        let Some(target) = state.tenants.get(requested_raw) else {
+            return Err(Box::new(problem_resp(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                "Not found",
+                "requested tenant not found",
+            )));
+        };
+        if target.id != principal.home_tenant {
+            let ancestors = state.tenants.ancestors_of(&target.id);
+            let direct_perms =
+                state
+                    .rbac
+                    .effective_permissions(&principal.id, &target.id, &ancestors, now_secs);
+            let can_impersonate = state
+                .tenants
+                .is_descendant(&principal.home_tenant, &target.id)
+                && principal.permissions.contains("tenant.impersonate");
+            if can_impersonate {
+                principal.on_behalf_of_tenant = Some(target.id.clone());
+                principal.acting_tenant = target.id.clone();
+                if !direct_perms.to_names().is_empty() {
+                    principal.permissions = principal.permissions.union(direct_perms);
+                }
+            } else if !direct_perms.to_names().is_empty() {
+                principal.acting_tenant = target.id.clone();
+                principal.permissions = direct_perms;
+            } else {
+                return Err(Box::new(forbidden_missing_perm("tenant.impersonate")));
+            }
+        }
+    }
+
+    // 4. Tenant CIDR allowlist/blocklist & support-access dial (#128, #229).
+    if let Some(tenant) = state.tenants.get(&principal.acting_tenant) {
+        if !check_ip_access(&tenant.settings, &client_ip) {
+            return Err(Box::new(problem_resp(
+                StatusCode::FORBIDDEN,
+                "ip-restricted",
+                "Forbidden",
+                "source IP is not permitted by tenant network policy",
+            )));
+        }
+        if tenant.status == TenantStatus::Suspended && is_write {
+            return Err(Box::new(problem_resp(
+                StatusCode::FORBIDDEN,
+                "tenant-suspended",
+                "Forbidden",
+                "tenant is suspended and read-only",
+            )));
+        }
+        if principal.is_instance_operator {
+            match evaluate_support_access(&tenant.settings, is_write, now_secs) {
+                SupportAccessVerdict::Allowed => {}
+                SupportAccessVerdict::NotFound => {
+                    return Err(Box::new(problem_resp(
+                        StatusCode::NOT_FOUND,
+                        "not-found",
+                        "Not found",
+                        "resource not found",
+                    )));
+                }
+                SupportAccessVerdict::ReadOnlyDenied => {
+                    return Err(Box::new(problem_resp(
+                        StatusCode::FORBIDDEN,
+                        "support-access-read-only",
+                        "Forbidden",
+                        "tenant support access is read-only",
+                    )));
+                }
+            }
+        }
+    }
+
+    // 5. Enforce route permission & optional step-up auth_time.
+    match access {
+        RouteAccess::Public | RouteAccess::AuthenticatedSelf => Ok(principal),
+        RouteAccess::Permission { perm, step_up } => {
+            if !principal.permissions.contains(perm) {
+                return Err(Box::new(forbidden_missing_perm(perm)));
+            }
+            if let Some(res_ref) = resource {
+                let ancestors = state.tenants.ancestors_of(&res_ref.tenant_id);
+                if principal.on_behalf_of_tenant.is_none() && principal.token_id.is_none() {
+                    match state
+                        .rbac
+                        .authorize(&principal.id, perm, res_ref, &ancestors, now_secs)
+                    {
+                        super::rbac::AuthzDecision::Allowed { .. } => {}
+                        super::rbac::AuthzDecision::DeniedMissingPermission { permission } => {
+                            return Err(Box::new(forbidden_missing_perm(permission)));
+                        }
+                        super::rbac::AuthzDecision::DeniedOutOfScope => {
+                            return Err(Box::new(problem_resp(
+                                StatusCode::NOT_FOUND,
+                                "not-found",
+                                "Not found",
+                                "resource not found",
+                            )));
+                        }
+                    }
+                }
+            }
+            if step_up
+                && principal.is_cookie_auth
+                && !principal.has_recent_step_up(now_secs, DEFAULT_STEP_UP_WINDOW_SECS)
+            {
+                return Err(Box::new(problem_resp(
+                    StatusCode::FORBIDDEN,
+                    "step-up-required",
+                    "Step-up authentication required",
+                    "this sensitive action requires recent re-authentication via /api/v1/auth/step-up",
+                )));
+            }
+            Ok(principal)
+        }
+    }
+}
+
+fn resolve_principal(
+    state: &MgmtState,
+    headers: &HeaderMap,
+    client_ip: &str,
+    user_agent: &str,
+    now_secs: i64,
+) -> Result<Principal, Box<Response>> {
+    // Prefer Authorization: Bearer <token> for API calls.
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let now_ts = state.clock.now();
+        let verified = state
+            .api_tokens
+            .verify_authorization_header(auth_hdr, None, now_ts)
+            .map_err(|_| {
+                let mut res = problem_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthenticated",
+                    "Unauthenticated",
+                    "invalid or expired bearer token",
+                );
+                res.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Bearer realm=\"palisade\""),
+                );
+                Box::new(res)
+            })?;
+        let tenant_id = verified.tenant.0.to_string();
+        let ancestors = state.tenants.ancestors_of(&tenant_id);
+        let mut perms =
+            state
+                .rbac
+                .effective_permissions(&verified.id, &tenant_id, &ancestors, now_secs);
+        for scope in &verified.scopes {
+            if scope == "*" || scope == "admin:all" {
+                if let Some(sa) = state.rbac.get_role("Super Admin") {
+                    perms = perms.union(sa.perm_set());
+                }
+            } else {
+                perms.insert(scope);
+            }
+        }
+        return Ok(Principal {
+            id: verified.id.clone(),
+            username: verified.created_by.clone(),
+            display_name: verified.created_by,
+            home_tenant: tenant_id.clone(),
+            acting_tenant: tenant_id,
+            on_behalf_of_tenant: None,
+            auth_method: AuthMethod::Token,
+            actor_kind: ActorKind::ApiClient,
+            channel: AuditChannel::Api,
+            session_id: None,
+            token_id: Some(verified.id),
+            auth_time_secs: now_secs,
+            is_cookie_auth: false,
+            is_instance_operator: false,
+            permissions: perms,
+            source_ip: client_ip.to_owned(),
+            user_agent: user_agent.to_owned(),
+        });
+    }
+
+    // Fall back to __Host-palisade_session cookie.
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+        && let Some(raw_token) = extract_cookie(cookie_hdr, SESSION_COOKIE_NAME)
+    {
+        // Determine tenant settings from session's home tenant after initial lookup.
+        let default_idle = super::auth::DEFAULT_IDLE_TIMEOUT_SECS;
+        let (user, sess) = state
+            .auth
+            .authenticate_session(
+                raw_token,
+                client_ip,
+                user_agent,
+                super::auth::SessionIpBinding::Off,
+                false,
+                default_idle,
+                now_secs,
+            )
+            .map_err(|e| {
+                Box::new(problem_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthenticated",
+                    "Unauthenticated",
+                    e.to_string(),
+                ))
+            })?;
+        // Re-check tenant-specific IP binding if configured.
+        if let Some(tenant) = state.tenants.get(&user.tenant_id)
+            && !super::auth::ip_matches_binding(
+                tenant.settings.session_bind_ip,
+                &sess.client_ip,
+                client_ip,
+            )
+        {
+            state.auth.revoke_session(&sess.id, now_secs);
+            return Err(Box::new(problem_resp(
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+                "Unauthenticated",
+                "session IP binding violated",
+            )));
+        }
+        let ancestors = state.tenants.ancestors_of(&user.tenant_id);
+        let perms =
+            state
+                .rbac
+                .effective_permissions(&user.id, &user.tenant_id, &ancestors, now_secs);
+        return Ok(Principal {
+            id: user.id.clone(),
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            home_tenant: user.tenant_id.clone(),
+            acting_tenant: user.tenant_id.clone(),
+            on_behalf_of_tenant: None,
+            auth_method: sess.auth_method,
+            actor_kind: if user.is_instance_operator {
+                ActorKind::InstanceOperator
+            } else {
+                ActorKind::User
+            },
+            channel: AuditChannel::Console,
+            session_id: Some(sess.id),
+            token_id: None,
+            auth_time_secs: sess.auth_time_secs,
+            is_cookie_auth: true,
+            is_instance_operator: user.is_instance_operator,
+            permissions: perms,
+            source_ip: client_ip.to_owned(),
+            user_agent: user_agent.to_owned(),
+        });
+    }
+
+    let mut res = problem_resp(
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated",
+        "Unauthenticated",
+        "authentication required via session cookie or Bearer token",
+    );
+    res.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"palisade\""),
+    );
+    Err(Box::new(res))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn audit_action(
+    state: &MgmtState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    action: &str,
+    category: AuditCategory,
+    outcome: AuditOutcome,
+    severity: AuditSeverity,
+    target_type: &str,
+    target_id: &str,
+    target_display: &str,
+    before: Option<Value>,
+    after: Option<Value>,
+    reason: Option<String>,
+    ticket_ref: Option<String>,
+) {
+    let tenant_uuid = principal
+        .acting_tenant
+        .parse::<Uuid7>()
+        .unwrap_or(state.root_tenant_id);
+    let obo = principal
+        .on_behalf_of_tenant
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid7>().ok());
+    let _ = state
+        .record_audit(NewAuditRecord {
+            tenant_id: tenant_uuid,
+            on_behalf_of_tenant: obo,
+            actor_id: principal.id.clone(),
+            actor_kind: principal.actor_kind,
+            actor_display: principal.display_name.clone(),
+            auth_method: principal.auth_method,
+            session_id: principal
+                .session_id
+                .clone()
+                .or_else(|| principal.token_id.clone()),
+            source_ip: principal.source_ip.clone(),
+            user_agent: principal.user_agent.clone(),
+            channel: principal.channel,
+            action: action.to_owned(),
+            category,
+            outcome,
+            severity,
+            target_type: target_type.to_owned(),
+            target_id: target_id.to_owned(),
+            target_display: target_display.to_owned(),
+            before,
+            after,
+            reason,
+            ticket_ref,
+            request_id: request_id_from_headers(headers),
+            correlation_id: None,
+        })
+        .await;
+}
+
+// ============================================================================
+// Public Endpoints: security.txt, /api/v1/about, /api/v1/openapi.json
+// ============================================================================
+
+async fn security_txt() -> Response {
+    let body = "\
+Contact: https://github.com/jusso-dev/palisade/security/advisories/new\n\
+Expires: 2028-01-01T00:00:00.000Z\n\
+Preferred-Languages: en\n\
+Policy: https://github.com/jusso-dev/palisade/blob/main/SECURITY.md\n";
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
+}
+
+/// Response for `GET /api/v1/about` (#185).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AboutResponse {
+    /// Server crate version.
+    pub server_version: String,
+    /// REST API major version.
+    pub api_version: String,
+    /// Embedded database schema migration version.
+    pub schema_version: i64,
+    /// Enabled management features.
+    pub features: Vec<String>,
+}
+
+async fn about() -> Response {
+    let schema_version = crate::db::migrator()
+        .iter()
+        .map(|m| m.version)
+        .max()
+        .unwrap_or(0);
+    axum::Json(AboutResponse {
+        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        api_version: "v1".to_owned(),
+        schema_version,
+        features: vec![
+            "auth.argon2id".to_owned(),
+            "auth.totp".to_owned(),
+            "rbac.granular".to_owned(),
+            "audit.hash_chain".to_owned(),
+            "pql".to_owned(),
+            "policy.lifecycle".to_owned(),
+            "deploy.staged_rings".to_owned(),
+            "privacy.legal_hold".to_owned(),
+        ],
+    })
+    .into_response()
+}
+
+/// Generates the OpenAPI 3.1.0 JSON document covering every route in
+/// [`ROUTE_SPECS`] and key DTO schemas via `schemars`.
+#[must_use]
+pub fn generate_openapi_spec() -> Value {
+    let mut paths = Map::new();
+    for spec in ROUTE_SPECS {
+        let entry = paths
+            .entry(spec.path.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(methods) = entry {
+            let mut op = Map::new();
+            op.insert("summary".to_owned(), json!(spec.summary));
+            match spec.access {
+                RouteAccess::Public => {
+                    op.insert("security".to_owned(), json!([]));
+                }
+                RouteAccess::AuthenticatedSelf => {
+                    op.insert(
+                        "security".to_owned(),
+                        json!([{ "bearerAuth": [] }, { "sessionCookie": [] }]),
+                    );
+                }
+                RouteAccess::Permission { perm, step_up } => {
+                    op.insert(
+                        "security".to_owned(),
+                        json!([{ "bearerAuth": [] }, { "sessionCookie": [] }]),
+                    );
+                    op.insert("x-palisade-permission".to_owned(), json!(perm));
+                    if step_up {
+                        op.insert("x-palisade-step-up".to_owned(), json!(true));
+                    }
+                }
+            }
+            op.insert(
+                "responses".to_owned(),
+                json!({
+                    "200": { "description": "Success" },
+                    "400": { "description": "RFC 9457 Problem Details" },
+                    "401": { "description": "Unauthenticated" },
+                    "403": { "description": "Forbidden (names missing_permission)" }
+                }),
+            );
+            methods.insert(spec.method.to_ascii_lowercase(), Value::Object(op));
+        }
+    }
+
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Palisade Management API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Palisade central management REST API (#185)."
+        },
+        "paths": Value::Object(paths),
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer"
+                },
+                "sessionCookie": {
+                    "type": "apiKey",
+                    "in": "cookie",
+                    "name": SESSION_COOKIE_NAME
+                }
+            },
+            "schemas": {
+                "AboutResponse": schemars::schema_for!(AboutResponse).as_value(),
+                "AuditEntry": schemars::schema_for!(super::audit::AuditEntry).as_value(),
+                "Tenant": schemars::schema_for!(super::tenants::Tenant).as_value(),
+                "ComputerGroup": schemars::schema_for!(super::groups::ComputerGroup).as_value(),
+                "ManagedPolicy": schemars::schema_for!(super::policy_lifecycle::ManagedPolicy).as_value(),
+                "PolicyDiff": schemars::schema_for!(super::policy_lifecycle::PolicyDiff).as_value(),
+                "PolicyDeployment": schemars::schema_for!(super::deploy::PolicyDeployment).as_value(),
+                "ServerHealthSnapshot": schemars::schema_for!(super::api::ServerHealthSnapshot).as_value(),
+            }
+        },
+        "x-palisade-permissions": PERMISSION_CATALOGUE.len(),
+        "x-palisade-sensitive-fields": ["command_line", "user_name", "email", "secret"]
+    })
+}
+
+async fn openapi_json() -> Response {
+    axum::Json(generate_openapi_spec()).into_response()
+}
+
+// ============================================================================
+// Auth, MFA, Sessions & Users Handlers (#130, #229)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginRequest {
+    tenant_id: Option<String>,
+    username: String,
+    password: String,
+    #[serde(default)]
+    totp_code: Option<String>,
+}
+
+async fn auth_login(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
+    let req: LoginRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let now_secs = state.now_secs();
+    let client_ip = client_ip_from_headers(&headers);
+    let user_agent = user_agent_from_headers(&headers);
+    let tenant_key = req
+        .tenant_id
+        .as_deref()
+        .unwrap_or(&state.root_tenant_id.to_string())
+        .to_owned();
+    let tenant = match state.tenants.get(&tenant_key) {
+        Some(t) => t,
+        None => {
+            return problem_resp(
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+                "Authentication failed",
+                "invalid credentials",
+            );
+        }
+    };
+    if !check_ip_access(&tenant.settings, &client_ip) {
+        return problem_resp(
+            StatusCode::FORBIDDEN,
+            "ip-restricted",
+            "Forbidden",
+            "source IP is blocked by tenant policy",
+        );
+    }
+
+    let idle_secs = tenant.settings.idle_timeout_mins * 60;
+    let abs_secs = tenant.settings.absolute_timeout_mins * 60;
+    let sess_id = state.next_id();
+
+    match state.auth.login(
+        &tenant.id,
+        &req.username,
+        &req.password,
+        req.totp_code.as_deref(),
+        &client_ip,
+        &user_agent,
+        tenant.settings.sso_only,
+        idle_secs,
+        abs_secs,
+        sess_id,
+        now_secs,
+    ) {
+        Ok((user, issued)) => {
+            let tenant_uuid = tenant.id.parse::<Uuid7>().unwrap_or(state.root_tenant_id);
+            let _ = state
+                .record_audit(NewAuditRecord {
+                    tenant_id: tenant_uuid,
+                    on_behalf_of_tenant: None,
+                    actor_id: user.id.clone(),
+                    actor_kind: ActorKind::User,
+                    actor_display: user.display_name.clone(),
+                    auth_method: if issued.summary.auth_method == "password+totp" {
+                        AuthMethod::PasswordTotp
+                    } else {
+                        AuthMethod::Password
+                    },
+                    session_id: Some(issued.summary.id.clone()),
+                    source_ip: client_ip,
+                    user_agent,
+                    channel: AuditChannel::Console,
+                    action: "admin.login.success".to_owned(),
+                    category: AuditCategory::Auth,
+                    outcome: AuditOutcome::Success,
+                    severity: if user.is_break_glass {
+                        AuditSeverity::Critical
+                    } else {
+                        AuditSeverity::Info
+                    },
+                    target_type: "session".to_owned(),
+                    target_id: issued.summary.id.clone(),
+                    target_display: user.username.clone(),
+                    before: None,
+                    after: None,
+                    reason: None,
+                    ticket_ref: None,
+                    request_id: request_id_from_headers(&headers),
+                    correlation_id: None,
+                })
+                .await;
+
+            let mut res = (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "session": issued.summary,
+                    "csrf_token": issued.raw_csrf_token,
+                })),
+            )
+                .into_response();
+            if let Ok(v) =
+                HeaderValue::from_str(&format_session_cookie(&issued.raw_session_token, abs_secs))
+            {
+                res.headers_mut().append(header::SET_COOKIE, v);
+            }
+            if let Ok(v) =
+                HeaderValue::from_str(&format_csrf_cookie(&issued.raw_csrf_token, abs_secs))
+            {
+                res.headers_mut().append(header::SET_COOKIE, v);
+            }
+            res
+        }
+        Err(AuthError::LockedOut { retry_after_secs }) => {
+            let mut res = problem_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate-limited",
+                "Account temporarily locked",
+                "too many failed login attempts",
+            );
+            if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                res.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            res
+        }
+        Err(AuthError::MfaRequired) => problem_resp(
+            StatusCode::UNAUTHORIZED,
+            "mfa-required",
+            "MFA required",
+            "a TOTP or recovery code is required to complete sign-in",
+        ),
+        Err(AuthError::SsoOnly) => problem_resp(
+            StatusCode::FORBIDDEN,
+            "sso-only",
+            "SSO required",
+            "local login is disabled for this tenant",
+        ),
+        Err(_) => problem_resp(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "Authentication failed",
+            "invalid credentials",
+        ),
+    }
+}
+
+async fn auth_logout(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        RouteAccess::AuthenticatedSelf,
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    if let Some(sid) = &principal.session_id {
+        state.auth.revoke_session(sid, state.now_secs());
+    }
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "admin.logout",
+        AuditCategory::Auth,
+        AuditOutcome::Success,
+        AuditSeverity::Info,
+        "session",
+        principal.session_id.as_deref().unwrap_or(""),
+        &principal.username,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let mut res = axum::Json(json!({ "logged_out": true })).into_response();
+    if let Ok(v) = HeaderValue::from_str(&clear_cookie(SESSION_COOKIE_NAME)) {
+        res.headers_mut().append(header::SET_COOKIE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&clear_cookie(CSRF_COOKIE_NAME)) {
+        res.headers_mut().append(header::SET_COOKIE, v);
+    }
+    res
+}
+
+async fn auth_logout_all(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        RouteAccess::AuthenticatedSelf,
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let count = state
+        .auth
+        .revoke_all_user_sessions(&principal.id, state.now_secs());
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "admin.session.revoked_all",
+        AuditCategory::Auth,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "user",
+        &principal.id,
+        &principal.username,
+        None,
+        Some(json!({ "revoked_count": count })),
+        None,
+        None,
+    )
+    .await;
+    axum::Json(json!({ "revoked_count": count })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepUpRequest {
+    password: String,
+    #[serde(default)]
+    totp_code: Option<String>,
+}
+
+async fn auth_step_up(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        RouteAccess::AuthenticatedSelf,
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: StepUpRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(sid) = &principal.session_id else {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "bad-request",
+            "Bad request",
+            "step-up applies to interactive console sessions",
+        );
+    };
+    match state.auth.step_up_session(
+        sid,
+        &req.password,
+        req.totp_code.as_deref(),
+        state.now_secs(),
+    ) {
+        Ok(()) => {
+            axum::Json(json!({ "stepped_up": true, "auth_time": state.now_secs() })).into_response()
+        }
+        Err(e) => problem_resp(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "Step-up failed",
+            e.to_string(),
+        ),
+    }
+}
+
+async fn auth_list_sessions(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::GET,
+        RouteAccess::AuthenticatedSelf,
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let sessions = state.auth.list_user_sessions(&principal.id);
+    axum::Json(json!({ "items": sessions })).into_response()
+}
+
+async fn auth_revoke_session(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        RouteAccess::AuthenticatedSelf,
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let owns = state
+        .auth
+        .list_user_sessions(&principal.id)
+        .iter()
+        .any(|s| s.id == id);
+    if !owns && !principal.permissions.contains("session.revoke_any") {
+        return forbidden_missing_perm("session.revoke_any");
+    }
+    let revoked = state.auth.revoke_session(&id, state.now_secs());
+    if !revoked {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "active session not found",
+        );
+    }
+    axum::Json(json!({ "revoked": true, "session_id": id })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MfaEnrolRequest {
+    #[serde(default = "default_mfa_label")]
+    label: String,
+    #[serde(default)]
+    algorithm: TotpAlgorithm,
+}
+
+fn default_mfa_label() -> String {
+    "Authenticator".to_owned()
+}
+
+async fn auth_mfa_enrol(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        RouteAccess::AuthenticatedSelf,
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: MfaEnrolRequest = if body.is_empty() {
+        MfaEnrolRequest {
+            label: default_mfa_label(),
+            algorithm: TotpAlgorithm::Sha1,
+        }
+    } else {
+        match decode_json_body(&body) {
+            Ok(v) => v,
+            Err(r) => return *r,
+        }
+    };
+    match state.auth.enrol_totp(
+        state.next_id(),
+        &principal.id,
+        "Palisade",
+        req.label,
+        req.algorithm,
+    ) {
+        Ok(resp) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "auth.mfa.enrolled",
+                AuditCategory::Auth,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "mfa_factor",
+                &resp.factor_id,
+                &principal.username,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            (StatusCode::CREATED, axum::Json(resp)).into_response()
+        }
+        Err(e) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "MFA error",
+            e.to_string(),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MfaVerifyRequest {
+    factor_id: String,
+    code: String,
+}
+
+async fn auth_mfa_verify(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        RouteAccess::AuthenticatedSelf,
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: MfaVerifyRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let now_u64 = u64::try_from(state.now_secs().max(0)).unwrap_or(0);
+    match state
+        .auth
+        .verify_totp_enrolment(&principal.id, &req.factor_id, &req.code, now_u64)
+    {
+        Ok(()) => {
+            axum::Json(json!({ "verified": true, "factor_id": req.factor_id })).into_response()
+        }
+        Err(e) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "MFA verification failed",
+            e.to_string(),
+        ),
+    }
+}
+
+async fn users_list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("user.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let items = state.auth.list_users(&principal.acting_tenant);
+    axum::Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateUserRequest {
+    username: String,
+    email: String,
+    display_name: String,
+    password: String,
+    #[serde(default)]
+    is_break_glass: bool,
+    #[serde(default)]
+    is_instance_operator: bool,
+}
+
+async fn users_create(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::POST, perm("user.invite"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let req: CreateUserRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    match state.auth.create_user(
+        state.next_id(),
+        principal.acting_tenant.clone(),
+        req.username,
+        req.email,
+        req.display_name,
+        &req.password,
+        req.is_break_glass,
+        req.is_instance_operator,
+    ) {
+        Ok(summary) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "user.create",
+                AuditCategory::User,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "user",
+                &summary.id,
+                &summary.username,
+                None,
+                serde_json::to_value(&summary).ok(),
+                None,
+                None,
+            )
+            .await;
+            (StatusCode::CREATED, axum::Json(summary)).into_response()
+        }
+        Err(AuthError::DuplicateUser(u)) => problem_resp(
+            StatusCode::CONFLICT,
+            "conflict",
+            "Conflict",
+            format!("user '{u}' already exists"),
+        ),
+        Err(e) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            e.to_string(),
+        ),
+    }
+}
+
+// ============================================================================
+// RBAC Handlers (#131)
+// ============================================================================
+
+async fn rbac_permissions(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let _principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("role.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    axum::Json(json!({
+        "count": PERMISSION_CATALOGUE.len(),
+        "items": PERMISSION_CATALOGUE,
+    }))
+    .into_response()
+}
+
+async fn rbac_list_roles(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("role.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let items = state.rbac.list_roles(&principal.acting_tenant);
+    axum::Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateRoleRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+    permissions: Vec<String>,
+    #[serde(default)]
+    shareable: bool,
+    #[serde(default)]
+    lock_policy_assignment: bool,
+}
+
+async fn rbac_create_role(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::POST, perm("role.manage"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let req: CreateRoleRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let name = match validate_display_name(&req.name) {
+        Ok(n) => n,
+        Err(e) => {
+            return problem_resp(
+                StatusCode::BAD_REQUEST,
+                "validation",
+                "Validation failed",
+                e,
+            );
+        }
+    };
+    match state.rbac.create_role(
+        state.next_id(),
+        principal.acting_tenant.clone(),
+        name,
+        req.description,
+        req.permissions,
+        req.shareable,
+        req.lock_policy_assignment,
+        Some(&principal.permissions),
+    ) {
+        Ok(role) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "role.create",
+                AuditCategory::Role,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "role",
+                &role.id,
+                &role.name,
+                None,
+                serde_json::to_value(&role).ok(),
+                None,
+                None,
+            )
+            .await;
+            (StatusCode::CREATED, axum::Json(role)).into_response()
+        }
+        Err(e) => rbac_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateRoleRequest {
+    permissions: Vec<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+async fn rbac_update_role(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::PUT, perm("role.manage"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let req: UpdateRoleRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    match state.rbac.update_role(
+        &id,
+        req.permissions,
+        req.description,
+        Some(&principal.permissions),
+    ) {
+        Ok(role) => axum::Json(role).into_response(),
+        Err(e) => rbac_err_response(e),
+    }
+}
+
+async fn rbac_delete_role(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::DELETE, perm("role.manage"), None).await
+        {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    match state.rbac.delete_role(&id) {
+        Ok(()) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "role.delete",
+                AuditCategory::Role,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "role",
+                &id,
+                &id,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => rbac_err_response(e),
+    }
+}
+
+async fn rbac_list_bindings(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("role_binding.view"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let items = state.rbac.list_bindings(&principal.acting_tenant);
+    axum::Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantBindingRequest {
+    principal_id: String,
+    role_id: String,
+    #[serde(default = "default_scope_kind")]
+    scope_kind: ScopeKind,
+    #[serde(default)]
+    group_ids: Vec<String>,
+    #[serde(default)]
+    policy_ids: Vec<String>,
+    #[serde(default)]
+    rule_group_ids: Vec<String>,
+    #[serde(default)]
+    valid_until_secs: Option<i64>,
+}
+
+const fn default_scope_kind() -> ScopeKind {
+    ScopeKind::TenantOnly
+}
+
+async fn rbac_grant_binding(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("role_binding.manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: GrantBindingRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let binding = RoleBinding {
+        id: state.next_id().to_string(),
+        principal_id: req.principal_id,
+        role_id: req.role_id,
+        scope: RoleScope {
+            tenant_id: principal.acting_tenant.clone(),
+            scope_kind: req.scope_kind,
+            group_ids: req.group_ids,
+            policy_ids: req.policy_ids,
+            rule_group_ids: req.rule_group_ids,
+        },
+        valid_from_secs: state.now_secs(),
+        valid_until_secs: req.valid_until_secs,
+        source: BindingSource::Manual,
+        granted_by: Some(principal.id.clone()),
+    };
+    match state
+        .rbac
+        .grant_binding(binding, Some(&principal.permissions))
+    {
+        Ok(granted) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "role_binding.grant",
+                AuditCategory::Role,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "role_binding",
+                &granted.id,
+                &granted.principal_id,
+                None,
+                serde_json::to_value(&granted).ok(),
+                None,
+                None,
+            )
+            .await;
+            (StatusCode::CREATED, axum::Json(granted)).into_response()
+        }
+        Err(e) => rbac_err_response(e),
+    }
+}
+
+async fn rbac_revoke_binding(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        perm("role_binding.manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    if !state.rbac.revoke_binding(&id) {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "role binding not found",
+        );
+    }
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "role_binding.revoke",
+        AuditCategory::Role,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "role_binding",
+        &id,
+        &id,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn rbac_explain(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("role.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let q = parse_query_map(raw.as_deref());
+    let target_principal = q
+        .get("principal_id")
+        .map_or(principal.id.as_str(), String::as_str);
+    let Some(permission) = q.get("permission") else {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            "query parameter 'permission' is required",
+        );
+    };
+    let resource = ResourceRef {
+        tenant_id: q
+            .get("tenant_id")
+            .cloned()
+            .unwrap_or_else(|| principal.acting_tenant.clone()),
+        group_id: q.get("group_id").cloned(),
+        policy_id: q.get("policy_id").cloned(),
+        rule_group_id: q.get("rule_group_id").cloned(),
+    };
+    let ancestors = state.tenants.ancestors_of(&resource.tenant_id);
+    let explanation = state.rbac.explain_permission(
+        target_principal,
+        permission,
+        &resource,
+        &ancestors,
+        state.now_secs(),
+    );
+    axum::Json(explanation).into_response()
+}
+
+fn rbac_err_response(err: RbacError) -> Response {
+    match err {
+        RbacError::NotFound(m) => problem_resp(StatusCode::NOT_FOUND, "not-found", "Not found", m),
+        RbacError::ImmutableBuiltin(m) | RbacError::DuplicateName(m) => {
+            problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", m)
+        }
+        RbacError::UnknownPermissions(p) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            format!("unknown permission(s): {}", p.join(", ")),
+        ),
+        RbacError::GrantCeilingViolated { missing } => Problem {
+            status: StatusCode::FORBIDDEN,
+            slug: "forbidden",
+            title: "Grant ceiling violated",
+            detail: format!("caller lacks permission(s): {}", missing.join(", ")),
+            extensions: Map::new(),
+        }
+        .with_extension("missing_permissions", json!(missing))
+        .into_response(),
+    }
+}
+
+// ============================================================================
+// Admin Audit Handlers (#132)
+// ============================================================================
+
+async fn audit_list(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("audit.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let q = parse_query_map(raw.as_deref());
+    let after_seq = q.get("after").and_then(|v| v.parse::<i64>().ok());
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(100)
+        .min(10_000);
+    let mut entries = state.audit.list(&principal.acting_tenant, after_seq, limit);
+
+    if let Some(filter) = q.get("filter")
+        && !filter.trim().is_empty()
+    {
+        let parsed = match pql::parse_and_validate(filter, PqlDomain::Audit, &principal.permissions)
+        {
+            Ok(p) => p,
+            Err(e) => return pql_err_response(e),
+        };
+        let recs: Vec<Map<String, Value>> = entries
+            .iter()
+            .filter_map(|e| serde_json::to_value(e).ok())
+            .filter_map(|v| match v {
+                Value::Object(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        match pql::execute_in_memory(&parsed, &recs, state.now_secs()) {
+            PqlExecResult::Stats { field, buckets } => {
+                return axum::Json(json!({ "stats_field": field, "stats": buckets }))
+                    .into_response();
+            }
+            PqlExecResult::Records(filtered) => {
+                let ids: BTreeSet<String> = filtered
+                    .iter()
+                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect();
+                entries.retain(|e| ids.contains(&e.id));
+            }
+        }
+    }
+
+    let latest_seq = entries.last().map(|e| e.seq);
+    axum::Json(json!({
+        "items": entries,
+        "checkpoint": latest_seq,
+    }))
+    .into_response()
+}
+
+async fn audit_verify(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("audit.verify_chain"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let verdict = state.audit.verify(&principal.acting_tenant);
+    axum::Json(verdict).into_response()
+}
+
+// ============================================================================
+// Tenant Handlers (#128)
+// ============================================================================
+
+async fn tenants_list(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("tenant.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let q = parse_query_map(raw.as_deref());
+    let include_desc = q
+        .get("include_descendants")
+        .is_some_and(|v| v == "true" || v == "1");
+    let items = state
+        .tenants
+        .list(Some(&principal.acting_tenant), include_desc);
+    axum::Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTenantRequest {
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default = "default_org_kind")]
+    kind: TenantKind,
+    slug: String,
+    display_name: String,
+    #[serde(default)]
+    settings: TenantSettings,
+}
+
+const fn default_org_kind() -> TenantKind {
+    TenantKind::Organisation
+}
+
+async fn tenants_create(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::POST, perm("tenant.create"), None).await
+        {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let req: CreateTenantRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let parent_id = Some(
+        req.parent_id
+            .unwrap_or_else(|| principal.acting_tenant.clone()),
+    );
+    match state.tenants.create_tenant(
+        state.next_id(),
+        parent_id,
+        req.kind,
+        req.slug,
+        req.display_name,
+        req.settings,
+        None,
+    ) {
+        Ok(t) => {
+            state.groups.seed_builtins_for_tenant(
+                &t.id,
+                [
+                    state.next_id(),
+                    state.next_id(),
+                    state.next_id(),
+                    state.next_id(),
+                    state.next_id(),
+                ],
+            );
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "tenant.create",
+                AuditCategory::Tenant,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "tenant",
+                &t.id,
+                &t.slug,
+                None,
+                serde_json::to_value(&t).ok(),
+                None,
+                None,
+            )
+            .await;
+            let mut res = (StatusCode::CREATED, axum::Json(t.clone())).into_response();
+            if let Ok(etag) = HeaderValue::from_str(&format_etag(t.revision)) {
+                res.headers_mut().insert(header::ETAG, etag);
+            }
+            res
+        }
+        Err(e) => tenant_err_response(e),
+    }
+}
+
+async fn tenants_get(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let _principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("tenant.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let Some(t) = state.tenants.get(&id) else {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "tenant not found",
+        );
+    };
+    let mut res = axum::Json(t.clone()).into_response();
+    if let Ok(etag) = HeaderValue::from_str(&format_etag(t.revision)) {
+        res.headers_mut().insert(header::ETAG, etag);
+    }
+    res
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchTenantRequest {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    settings: Option<TenantSettings>,
+    #[serde(default)]
+    revision: Option<i64>,
+}
+
+async fn tenants_patch(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::PATCH,
+        perm("tenant.update"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: PatchTenantRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let if_match = match parse_if_match(&headers) {
+        Ok(v) => v.or(req.revision),
+        Err(e) => {
+            return problem_resp(StatusCode::BAD_REQUEST, "validation", "Invalid If-Match", e);
+        }
+    };
+    let before = state
+        .tenants
+        .get(&id)
+        .and_then(|t| serde_json::to_value(t).ok());
+    match state
+        .tenants
+        .update_tenant(&id, req.display_name, req.settings, if_match)
+    {
+        Ok(t) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "tenant.update",
+                AuditCategory::Tenant,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "tenant",
+                &t.id,
+                &t.slug,
+                before,
+                serde_json::to_value(&t).ok(),
+                None,
+                None,
+            )
+            .await;
+            let mut res = axum::Json(t.clone()).into_response();
+            if let Ok(etag) = HeaderValue::from_str(&format_etag(t.revision)) {
+                res.headers_mut().insert(header::ETAG, etag);
+            }
+            res
+        }
+        Err(e) => tenant_err_response(e),
+    }
+}
+
+async fn tenants_suspend(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("tenant.suspend"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    match state.tenants.set_status(&id, TenantStatus::Suspended) {
+        Ok(t) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "tenant.suspend",
+                AuditCategory::Tenant,
+                AuditOutcome::Success,
+                AuditSeverity::Warning,
+                "tenant",
+                &t.id,
+                &t.slug,
+                None,
+                serde_json::to_value(&t).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(t).into_response()
+        }
+        Err(e) => tenant_err_response(e),
+    }
+}
+
+async fn tenants_resume(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let _principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("tenant.suspend"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    match state.tenants.set_status(&id, TenantStatus::Active) {
+        Ok(t) => axum::Json(t).into_response(),
+        Err(e) => tenant_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteTenantRequest {
+    confirm_slug: String,
+}
+
+async fn tenants_delete(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        perm_step_up("tenant.delete"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: DeleteTenantRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    match state.tenants.soft_delete(&id, &req.confirm_slug) {
+        Ok(t) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "tenant.delete",
+                AuditCategory::Tenant,
+                AuditOutcome::Success,
+                AuditSeverity::Critical,
+                "tenant",
+                &t.id,
+                &t.slug,
+                None,
+                serde_json::to_value(&t).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(t).into_response()
+        }
+        Err(e) => tenant_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloneTemplateRequest {
+    slug: String,
+    display_name: String,
+    #[serde(default)]
+    parent_id: Option<String>,
+}
+
+async fn tenants_clone_from_template(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(template_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::POST, perm("tenant.create"), None).await
+        {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let req: CloneTemplateRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(tpl) = state.tenants.get(&template_id) else {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "template tenant not found",
+        );
+    };
+    if tpl.kind != TenantKind::Template {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            "source tenant must have kind = template",
+        );
+    }
+    let parent_id = Some(
+        req.parent_id
+            .unwrap_or_else(|| principal.acting_tenant.clone()),
+    );
+    match state.tenants.create_tenant(
+        state.next_id(),
+        parent_id,
+        TenantKind::Organisation,
+        req.slug,
+        req.display_name,
+        tpl.settings.clone(),
+        Some(tpl.id.clone()),
+    ) {
+        Ok(created) => {
+            state.groups.seed_builtins_for_tenant(
+                &created.id,
+                [
+                    state.next_id(),
+                    state.next_id(),
+                    state.next_id(),
+                    state.next_id(),
+                    state.next_id(),
+                ],
+            );
+            let cloned_groups = state
+                .groups
+                .clone_template_groups(&tpl.id, &created.id, || state.next_id());
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "tenant.clone_from_template",
+                AuditCategory::Tenant,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "tenant",
+                &created.id,
+                &created.slug,
+                None,
+                Some(json!({
+                    "template_id": tpl.id,
+                    "cloned_groups": cloned_groups.len(),
+                })),
+                None,
+                None,
+            )
+            .await;
+            (
+                StatusCode::CREATED,
+                axum::Json(json!({
+                    "tenant": created,
+                    "cloned_groups": cloned_groups,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => tenant_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SupportAccessRequest {
+    level: SupportAccessLevel,
+    #[serde(default)]
+    duration_hours: Option<i64>,
+    #[serde(default)]
+    support_pin: Option<String>,
+}
+
+async fn tenants_set_support_access(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::PUT,
+        perm_step_up("tenant.support_access_manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: SupportAccessRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let expires = req
+        .duration_hours
+        .map(|h| state.now_secs().saturating_add(h.clamp(1, 720) * 3600));
+    match state
+        .tenants
+        .set_support_access(&id, req.level, expires, req.support_pin.as_deref())
+    {
+        Ok(t) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "tenant.support_access.updated",
+                AuditCategory::Tenant,
+                AuditOutcome::Success,
+                AuditSeverity::Critical,
+                "tenant",
+                &t.id,
+                &t.slug,
+                None,
+                Some(json!({ "level": req.level, "expires_secs": expires })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(t).into_response()
+        }
+        Err(e) => tenant_err_response(e),
+    }
+}
+
+fn tenant_err_response(err: TenantError) -> Response {
+    match err {
+        TenantError::Validation(m) | TenantError::Hierarchy(m) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            m,
+        ),
+        TenantError::NotFound(m) => {
+            problem_resp(StatusCode::NOT_FOUND, "not-found", "Not found", m)
+        }
+        TenantError::Conflict(m) => problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", m),
+        TenantError::PreconditionFailed { current_revision } => Problem {
+            status: StatusCode::PRECONDITION_FAILED,
+            slug: "precondition-failed",
+            title: "Precondition failed",
+            detail: format!("stale ETag/revision; current revision is {current_revision}"),
+            extensions: Map::new(),
+        }
+        .with_extension("current_revision", json!(current_revision))
+        .into_response(),
+    }
+}
+
+// ============================================================================
+// Computer Groups, Assignment Rules & Effective Policy (#129, #185)
+// ============================================================================
+
+async fn groups_list(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("group.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let q = parse_query_map(raw.as_deref());
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(100)
+        .min(1000);
+    let include_count = q
+        .get("count")
+        .is_some_and(|v| v == "exact" || v == "estimate");
+    let cursor = q.get("cursor").map(String::as_str);
+
+    let mut groups = state.groups.list_groups(&principal.acting_tenant);
+    groups.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    match paginate_sorted(
+        &groups,
+        |g| (g.name.to_ascii_lowercase(), g.id.clone()),
+        cursor,
+        limit,
+        include_count,
+        &state.cursor_signer,
+    ) {
+        Ok(page) => {
+            let total = page.total;
+            let mut res = axum::Json(page).into_response();
+            if let Some(t) = total
+                && let Ok(v) = HeaderValue::from_str(&t.to_string())
+            {
+                res.headers_mut()
+                    .insert(HeaderName::from_static("palisade-total-count"), v);
+            }
+            res
+        }
+        Err(e) => problem_resp(StatusCode::BAD_REQUEST, "validation", "Invalid cursor", e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateGroupRequest {
+    #[serde(default)]
+    parent_id: Option<String>,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    kind: GroupKind,
+    #[serde(default)]
+    platform: Platform,
+    #[serde(default)]
+    mode: EnforcementMode,
+    #[serde(default)]
+    membership_query: Option<String>,
+}
+
+async fn groups_create(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("group.create"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let idem_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let body_hash = hash_request_bytes(&body);
+
+    if let Some(ref key) = idem_key {
+        match state.idempotency.check(
+            &principal.acting_tenant,
+            &principal.id,
+            key,
+            &body_hash,
+            state.now_secs(),
+        ) {
+            IdempotencyCheck::Fresh => {}
+            IdempotencyCheck::Replay { status, body } => {
+                let code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                return (code, axum::Json(body)).into_response();
+            }
+            IdempotencyCheck::BodyMismatch => {
+                return problem_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "idempotency-mismatch",
+                    "Idempotency key conflict",
+                    "Idempotency-Key was already used with a different request body",
+                );
+            }
+        }
+    }
+
+    let req: CreateGroupRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    match state.groups.create_group(
+        state.next_id(),
+        principal.acting_tenant.clone(),
+        req.parent_id,
+        req.name,
+        req.description,
+        req.kind,
+        req.platform,
+        req.mode,
+        req.membership_query,
+    ) {
+        Ok(group) => {
+            let val = serde_json::to_value(&group).unwrap_or(Value::Null);
+            if let Some(key) = idem_key {
+                state.idempotency.record(
+                    &principal.acting_tenant,
+                    &principal.id,
+                    &key,
+                    body_hash,
+                    StatusCode::CREATED.as_u16(),
+                    val.clone(),
+                    state.now_secs(),
+                );
+            }
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "group.create",
+                AuditCategory::Group,
+                AuditOutcome::Success,
+                AuditSeverity::Info,
+                "computer_group",
+                &group.id,
+                &group.name,
+                None,
+                Some(val),
+                None,
+                None,
+            )
+            .await;
+            let mut res = (StatusCode::CREATED, axum::Json(group.clone())).into_response();
+            if let Ok(etag) = HeaderValue::from_str(&format_etag(group.revision)) {
+                res.headers_mut().insert(header::ETAG, etag);
+            }
+            res
+        }
+        Err(e) => group_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchCreateGroupsRequest {
+    #[serde(default)]
+    atomic: bool,
+    items: Vec<CreateGroupRequest>,
+}
+
+async fn groups_batch_create(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("group.create"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: BatchCreateGroupsRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if req.items.len() > MAX_BATCH_OPS {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Batch limit exceeded",
+            format!("batch accepts at most {MAX_BATCH_OPS} operations"),
+        );
+    }
+
+    // In atomic mode, pre-validate all items before writing any.
+    if req.atomic {
+        let mut names = BTreeSet::new();
+        let existing: BTreeSet<String> = state
+            .groups
+            .list_groups(&principal.acting_tenant)
+            .into_iter()
+            .map(|g| g.name.to_ascii_lowercase())
+            .collect();
+        let mut results = Vec::with_capacity(req.items.len());
+        let mut any_invalid = false;
+        for (idx, item) in req.items.iter().enumerate() {
+            let trimmed = item.name.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 100 {
+                any_invalid = true;
+                results.push(BatchItemResult {
+                    index: idx,
+                    status: 400,
+                    id: None,
+                    problem: Some("group name must be 1..=100 characters".to_owned()),
+                });
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if existing.contains(&lower) || !names.insert(lower) {
+                    any_invalid = true;
+                    results.push(BatchItemResult {
+                        index: idx,
+                        status: 409,
+                        id: None,
+                        problem: Some(format!("duplicate group name '{trimmed}'")),
+                    });
+                } else {
+                    results.push(BatchItemResult {
+                        index: idx,
+                        status: 424,
+                        id: None,
+                        problem: Some("rolled back due to atomic batch failure".to_owned()),
+                    });
+                }
+            }
+        }
+        if any_invalid {
+            return multi_status_response(&BatchResponse::from_results(true, results))
+                .into_response();
+        }
+    }
+
+    let mut results = Vec::with_capacity(req.items.len());
+    for (idx, item) in req.items.into_iter().enumerate() {
+        match state.groups.create_group(
+            state.next_id(),
+            principal.acting_tenant.clone(),
+            item.parent_id,
+            item.name,
+            item.description,
+            item.kind,
+            item.platform,
+            item.mode,
+            item.membership_query,
+        ) {
+            Ok(g) => results.push(BatchItemResult {
+                index: idx,
+                status: 201,
+                id: Some(g.id),
+                problem: None,
+            }),
+            Err(GroupError::Conflict(m)) => results.push(BatchItemResult {
+                index: idx,
+                status: 409,
+                id: None,
+                problem: Some(m),
+            }),
+            Err(e) => results.push(BatchItemResult {
+                index: idx,
+                status: 400,
+                id: None,
+                problem: Some(e.to_string()),
+            }),
+        }
+    }
+
+    multi_status_response(&BatchResponse::from_results(req.atomic, results)).into_response()
+}
+
+async fn groups_get(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(group_id): Path<String>,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("group.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let Some(g) = state.groups.get_group(&principal.acting_tenant, &group_id) else {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "group not found",
+        );
+    };
+    let mut res = axum::Json(g.clone()).into_response();
+    if let Ok(etag) = HeaderValue::from_str(&format_etag(g.revision)) {
+        res.headers_mut().insert(header::ETAG, etag);
+    }
+    res
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchGroupRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    mode: Option<EnforcementMode>,
+    #[serde(default)]
+    assigned_policy_ids: Option<Vec<String>>,
+    #[serde(default)]
+    allow_auto_in: Option<bool>,
+    #[serde(default)]
+    allow_auto_out: Option<bool>,
+    #[serde(default)]
+    revision: Option<i64>,
+}
+
+async fn groups_patch(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(group_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::PATCH, perm("group.update"), None).await
+        {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let req: PatchGroupRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if req.assigned_policy_ids.is_some() && !principal.permissions.contains("group.assign_policy") {
+        return forbidden_missing_perm("group.assign_policy");
+    }
+    if req.mode == Some(EnforcementMode::Enforce)
+        && !principal.permissions.contains("policy.set_mode_enforce")
+    {
+        return forbidden_missing_perm("policy.set_mode_enforce");
+    }
+    let if_match = match parse_if_match(&headers) {
+        Ok(v) => v.or(req.revision),
+        Err(e) => {
+            return problem_resp(StatusCode::BAD_REQUEST, "validation", "Invalid If-Match", e);
+        }
+    };
+    match state.groups.update_group(
+        &principal.acting_tenant,
+        &group_id,
+        req.name,
+        req.description,
+        req.mode,
+        req.assigned_policy_ids,
+        req.allow_auto_in,
+        req.allow_auto_out,
+        if_match,
+    ) {
+        Ok(g) => {
+            let mut res = axum::Json(g.clone()).into_response();
+            if let Ok(etag) = HeaderValue::from_str(&format_etag(g.revision)) {
+                res.headers_mut().insert(header::ETAG, etag);
+            }
+            res
+        }
+        Err(e) => group_err_response(e),
+    }
+}
+
+async fn groups_delete(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(group_id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        perm("group.delete"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let q = parse_query_map(raw.as_deref());
+    let force = q.get("force").is_some_and(|v| v == "true" || v == "1");
+    match state
+        .groups
+        .delete_group(&principal.acting_tenant, &group_id, force)
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => group_err_response(e),
+    }
+}
+
+async fn assignment_rules_list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("assignment_rule.view"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let rules = state.groups.list_assignment_rules(&principal.acting_tenant);
+    axum::Json(json!({ "items": rules })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssignmentRuleInput {
+    priority: i32,
+    name: String,
+    condition_expr: String,
+    target_group_id: String,
+    #[serde(default = "default_true_bool")]
+    enabled: bool,
+}
+
+const fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceAssignmentRulesRequest {
+    rules: Vec<AssignmentRuleInput>,
+}
+
+async fn assignment_rules_replace(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::PUT,
+        perm("assignment_rule.manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: ReplaceAssignmentRulesRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let rules: Vec<AssignmentRule> = req
+        .rules
+        .into_iter()
+        .map(|r| AssignmentRule {
+            id: state.next_id().to_string(),
+            tenant_id: principal.acting_tenant.clone(),
+            priority: r.priority,
+            name: r.name,
+            condition_expr: r.condition_expr,
+            target_group_id: r.target_group_id,
+            enabled: r.enabled,
+            is_catchall: false,
+        })
+        .collect();
+    match state
+        .groups
+        .replace_assignment_rules(&principal.acting_tenant, rules)
+    {
+        Ok(saved) => axum::Json(json!({ "items": saved })).into_response(),
+        Err(e) => group_err_response(e),
+    }
+}
+
+async fn assignment_rules_preview(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("assignment_rule.view"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: ReplaceAssignmentRulesRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let mut rules: Vec<AssignmentRule> = req
+        .rules
+        .into_iter()
+        .map(|r| AssignmentRule {
+            id: "preview".to_owned(),
+            tenant_id: principal.acting_tenant.clone(),
+            priority: r.priority,
+            name: r.name,
+            condition_expr: r.condition_expr,
+            target_group_id: r.target_group_id,
+            enabled: r.enabled,
+            is_catchall: false,
+        })
+        .collect();
+    // Append tenant's catch-all rule for accurate simulation.
+    if let Some(catchall) = state
+        .groups
+        .list_assignment_rules(&principal.acting_tenant)
+        .into_iter()
+        .find(|r| r.is_catchall)
+    {
+        rules.push(catchall);
+    }
+    match state
+        .groups
+        .preview_assignment_rules(&principal.acting_tenant, &rules, state.now_secs())
+    {
+        Ok(moves) => {
+            axum::Json(json!({ "moves_count": moves.len(), "moves": moves })).into_response()
+        }
+        Err(e) => group_err_response(e),
+    }
+}
+
+async fn computer_effective_policy(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(computer_id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("computer.view_details"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let ancestors = state.tenants.ancestors_of(&principal.acting_tenant);
+    let globals = state.policies.global_policies_for_ancestors(&ancestors);
+    match state
+        .groups
+        .effective_policy(&principal.acting_tenant, &computer_id, &globals)
+    {
+        Ok(summary) => axum::Json(summary).into_response(),
+        Err(e) => group_err_response(e),
+    }
+}
+
+fn group_err_response(err: GroupError) -> Response {
+    match err {
+        GroupError::Validation(m) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            m,
+        ),
+        GroupError::NotFound(m) => problem_resp(StatusCode::NOT_FOUND, "not-found", "Not found", m),
+        GroupError::Conflict(m) => problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", m),
+        GroupError::PreconditionFailed { current_revision } => Problem {
+            status: StatusCode::PRECONDITION_FAILED,
+            slug: "precondition-failed",
+            title: "Precondition failed",
+            detail: format!("stale ETag/revision; current revision is {current_revision}"),
+            extensions: Map::new(),
+        }
+        .with_extension("current_revision", json!(current_revision))
+        .into_response(),
+    }
+}
+
+// ============================================================================
+// Policy Lifecycle & Rule Group Handlers (#133, #134)
+// ============================================================================
+
+async fn policies_list(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("policy.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let q = parse_query_map(raw.as_deref());
+    let include_deleted = q.get("recycle_bin").is_some_and(|v| v == "true");
+    let items = state
+        .policies
+        .list_policies(&principal.acting_tenant, include_deleted);
+    axum::Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatePolicyRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    platform: Platform,
+    #[serde(default)]
+    scope_level: PolicyScopeLevel,
+    #[serde(default)]
+    group_name_prefix: Option<String>,
+    #[serde(default)]
+    overridable: OverridePermission,
+    #[serde(default)]
+    require_review: bool,
+    #[serde(default = "default_reviewers")]
+    required_reviewers: u8,
+}
+
+const fn default_reviewers() -> u8 {
+    1
+}
+
+async fn policies_create(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::POST, perm("policy.create"), None).await
+        {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let req: CreatePolicyRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    match state.policies.create_policy(
+        state.next_id(),
+        principal.acting_tenant.clone(),
+        req.name,
+        req.description,
+        req.platform,
+        req.scope_level,
+        req.group_name_prefix,
+        req.overridable,
+        req.require_review,
+        req.required_reviewers,
+    ) {
+        Ok(pol) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "policy.create",
+                AuditCategory::Policy,
+                AuditOutcome::Success,
+                AuditSeverity::Info,
+                "policy",
+                &pol.id,
+                &pol.name,
+                None,
+                serde_json::to_value(&pol).ok(),
+                None,
+                None,
+            )
+            .await;
+            (StatusCode::CREATED, axum::Json(pol)).into_response()
+        }
+        Err(e) => policy_err_response(e),
+    }
+}
+
+async fn policies_get(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("policy.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let Some(p) = state.policies.get_policy(&principal.acting_tenant, &id) else {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "policy not found",
+        );
+    };
+    axum::Json(p).into_response()
+}
+
+async fn policies_delete(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        perm("policy.delete"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    match state
+        .policies
+        .soft_delete_policy(&principal.acting_tenant, &id, state.now_secs())
+    {
+        Ok(p) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "policy.delete",
+                AuditCategory::Policy,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "policy",
+                &p.id,
+                &p.name,
+                None,
+                serde_json::to_value(&p).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(p).into_response()
+        }
+        Err(e) => policy_err_response(e),
+    }
+}
+
+async fn policies_restore(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("policy.restore"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    match state.policies.restore_policy(&principal.acting_tenant, &id) {
+        Ok(p) => axum::Json(p).into_response(),
+        Err(e) => policy_err_response(e),
+    }
+}
+
+async fn policies_lock(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("policy.edit_draft"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    match state.policies.acquire_lock(
+        &principal.acting_tenant,
+        &id,
+        &principal.id,
+        &principal.display_name,
+        state.now_secs(),
+        DEFAULT_LOCK_TTL_SECS,
+    ) {
+        Ok(lock) => axum::Json(lock).into_response(),
+        Err(e) => policy_err_response(e),
+    }
+}
+
+async fn policies_unlock(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        perm("policy.edit_draft"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let q = parse_query_map(raw.as_deref());
+    let force = q.get("override").is_some_and(|v| v == "true" || v == "1");
+    if force && !principal.permissions.contains("policy.lock_override") {
+        return forbidden_missing_perm("policy.lock_override");
+    }
+    match state.policies.release_lock(
+        &principal.acting_tenant,
+        &id,
+        &principal.id,
+        force,
+        state.now_secs(),
+    ) {
+        Ok(prev) => {
+            if force {
+                audit_action(
+                    &state,
+                    &principal,
+                    &headers,
+                    "policy.lock_override",
+                    AuditCategory::Policy,
+                    AuditOutcome::Success,
+                    AuditSeverity::Warning,
+                    "policy",
+                    &id,
+                    &id,
+                    prev.and_then(|l| serde_json::to_value(l).ok()),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => policy_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveDraftRequest {
+    document: PolicyDocument,
+    #[serde(default)]
+    keep_lock: bool,
+}
+
+async fn policies_save_draft(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::PUT,
+        perm("policy.edit_draft"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: SaveDraftRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    match state.policies.upsert_draft(
+        state.next_id(),
+        &principal.acting_tenant,
+        &id,
+        &principal.id,
+        req.document,
+        req.keep_lock,
+        state.now_secs(),
+    ) {
+        Ok(draft) => axum::Json(draft).into_response(),
+        Err(e) => policy_err_response(e),
+    }
+}
+
+async fn policies_submit_draft(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("policy.submit_for_review"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    match state
+        .policies
+        .submit_draft_for_review(&principal.acting_tenant, &id, state.now_secs())
+    {
+        Ok(draft) => axum::Json(draft).into_response(),
+        Err(e) => policy_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewDraftRequest {
+    decision: ReviewDecision,
+    #[serde(default)]
+    comment: String,
+    #[serde(default)]
+    rule_comments: BTreeMap<String, String>,
+}
+
+async fn policies_review_draft(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("policy.approve_change"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: ReviewDraftRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    match state.policies.review_draft(
+        state.next_id(),
+        &principal.acting_tenant,
+        &id,
+        &principal.id,
+        req.decision,
+        req.comment,
+        req.rule_comments,
+        state.now_secs(),
+    ) {
+        Ok((draft, review)) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "policy.review",
+                AuditCategory::Policy,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "policy",
+                &id,
+                &id,
+                None,
+                serde_json::to_value(&review).ok(),
+                Some(review.comment.clone()),
+                None,
+            )
+            .await;
+            axum::Json(json!({ "draft": draft, "review": review })).into_response()
+        }
+        Err(e) => policy_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishPolicyRequest {
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    ticket_ref: Option<String>,
+    #[serde(default = "default_source")]
+    source: String,
+}
+
+fn default_source() -> String {
+    "api".to_owned()
+}
+
+async fn policies_publish(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("policy.publish"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: PublishPolicyRequest = if body.is_empty() {
+        PublishPolicyRequest {
+            reason: String::new(),
+            ticket_ref: None,
+            source: default_source(),
+        }
+    } else {
+        match decode_json_body(&body) {
+            Ok(v) => v,
+            Err(r) => return *r,
+        }
+    };
+    match state.policies.publish_draft(
+        state.next_id(),
+        &principal.acting_tenant,
+        &id,
+        &principal.id,
+        req.reason.clone(),
+        req.ticket_ref.clone(),
+        req.source,
+        state.now_secs(),
+    ) {
+        Ok(rev) => {
+            // Queue into tenant pending deploy queue (#135).
+            state.deploy.enqueue_pending(
+                &principal.acting_tenant,
+                PendingQueueItem {
+                    policy_id: rev.policy_id.clone(),
+                    revision_no: rev.revision_no,
+                    published_by: principal.id.clone(),
+                    published_at_secs: rev.published_at_secs,
+                    diff_summary: format!("revision {}", rev.revision_no),
+                },
+            );
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "policy.publish",
+                AuditCategory::Policy,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "policy_revision",
+                &rev.id,
+                &format!("{}:r{}", rev.policy_id, rev.revision_no),
+                None,
+                Some(json!({
+                    "revision_no": rev.revision_no,
+                    "content_sha256": rev.content_sha256,
+                })),
+                Some(req.reason),
+                req.ticket_ref,
+            )
+            .await;
+            (StatusCode::CREATED, axum::Json(rev)).into_response()
+        }
+        Err(e) => policy_err_response(e),
+    }
+}
+
+async fn policies_revisions(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("policy.view_history"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let items = state.policies.list_revisions(&principal.acting_tenant, &id);
+    axum::Json(json!({ "items": items })).into_response()
+}
+
+async fn policies_diff(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("policy.view_history"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let q = parse_query_map(raw.as_deref());
+    let (Some(from_rev), Some(to_rev)) = (
+        q.get("from").and_then(|v| v.parse::<i64>().ok()),
+        q.get("to").and_then(|v| v.parse::<i64>().ok()),
+    ) else {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            "query parameters 'from' and 'to' revision numbers are required",
+        );
+    };
+    match state
+        .policies
+        .diff_revisions(&principal.acting_tenant, &id, from_rev, to_rev)
+    {
+        Ok(diff) => {
+            if q.get("format")
+                .is_some_and(|f| f == "markdown" || f == "md")
+            {
+                (
+                    [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+                    render_diff_markdown(&diff),
+                )
+                    .into_response()
+            } else {
+                let mut res = axum::Json(diff).into_response();
+                res.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/vnd.palisade.diff+json"),
+                );
+                res
+            }
+        }
+        Err(e) => policy_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RollbackPolicyRequest {
+    target_revision: i64,
+    reason: String,
+    #[serde(default)]
+    ticket_ref: Option<String>,
+}
+
+async fn policies_rollback(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("policy.rollback"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: RollbackPolicyRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    match state.policies.rollback_to_revision(
+        state.next_id(),
+        &principal.acting_tenant,
+        &id,
+        req.target_revision,
+        &principal.id,
+        req.reason.clone(),
+        req.ticket_ref.clone(),
+        state.now_secs(),
+    ) {
+        Ok(rev) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "policy.rollback",
+                AuditCategory::Policy,
+                AuditOutcome::Success,
+                AuditSeverity::Warning,
+                "policy_revision",
+                &rev.id,
+                &format!("{}:r{}", rev.policy_id, rev.revision_no),
+                None,
+                Some(json!({
+                    "new_revision_no": rev.revision_no,
+                    "rolled_back_from": rev.rolled_back_from,
+                    "content_sha256": rev.content_sha256,
+                })),
+                Some(req.reason),
+                req.ticket_ref,
+            )
+            .await;
+            (StatusCode::CREATED, axum::Json(rev)).into_response()
+        }
+        Err(e) => policy_err_response(e),
+    }
+}
+
+async fn rule_groups_list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("rule_group.view"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let items = state.policies.list_rule_groups(&principal.acting_tenant);
+    axum::Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateRuleGroupRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    action: RuleGroupAction,
+    #[serde(default)]
+    platform: Platform,
+    #[serde(default)]
+    entries: Vec<PolicyRule>,
+    #[serde(default)]
+    child_group_ids: Vec<String>,
+}
+
+async fn rule_groups_create(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("rule_group.manage_own"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: CreateRuleGroupRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    match state.policies.create_rule_group(
+        state.next_id(),
+        principal.acting_tenant.clone(),
+        req.name,
+        req.description,
+        req.action,
+        req.platform,
+        principal.id.clone(),
+        false,
+        req.entries,
+        req.child_group_ids,
+    ) {
+        Ok(rg) => (StatusCode::CREATED, axum::Json(rg)).into_response(),
+        Err(e) => policy_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateRuleGroupRequest {
+    entries: Vec<PolicyRule>,
+    #[serde(default)]
+    child_group_ids: Vec<String>,
+}
+
+async fn rule_groups_update(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::PUT,
+        perm("rule_group.manage_own"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: UpdateRuleGroupRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let can_any = principal.permissions.contains("rule_group.manage_any");
+    match state.policies.update_rule_group(
+        &principal.acting_tenant,
+        &id,
+        &principal.id,
+        can_any,
+        req.entries,
+        req.child_group_ids,
+    ) {
+        Ok(rg) => axum::Json(rg).into_response(),
+        Err(e) => policy_err_response(e),
+    }
+}
+
+async fn rule_groups_delete(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        perm("rule_group.manage_own"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let can_any = principal.permissions.contains("rule_group.manage_any");
+    match state
+        .policies
+        .delete_rule_group(&principal.acting_tenant, &id, &principal.id, can_any)
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => policy_err_response(e),
+    }
+}
+
+fn policy_err_response(err: PolicyError) -> Response {
+    match err {
+        PolicyError::Validation(m) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            m,
+        ),
+        PolicyError::NotFound(m) => {
+            problem_resp(StatusCode::NOT_FOUND, "not-found", "Not found", m)
+        }
+        PolicyError::Locked {
+            holder_id,
+            holder_display,
+            expires_at_secs,
+        } => Problem {
+            status: StatusCode::LOCKED,
+            slug: "locked",
+            title: "Policy locked",
+            detail: format!("policy is checked out by {holder_display}"),
+            extensions: Map::new(),
+        }
+        .with_extension("holder_id", json!(holder_id))
+        .with_extension("expires_at_secs", json!(expires_at_secs))
+        .into_response(),
+        PolicyError::ReviewRequired(m) => problem_resp(
+            StatusCode::CONFLICT,
+            "review-required",
+            "Review required",
+            m,
+        ),
+        PolicyError::Conflict {
+            message,
+            references,
+        } => Problem {
+            status: StatusCode::CONFLICT,
+            slug: "in-use",
+            title: "Conflict",
+            detail: message,
+            extensions: Map::new(),
+        }
+        .with_extension("references", json!(references))
+        .into_response(),
+        PolicyError::OwnershipDenied(m) => {
+            problem_resp(StatusCode::FORBIDDEN, "forbidden", "Forbidden", m)
+        }
+    }
+}
+
+// ============================================================================
+// Deployments, Rings & Emergency Lockdown (#135)
+// ============================================================================
+
+async fn deploy_queue(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("deploy.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let items = state.deploy.list_pending(&principal.acting_tenant);
+    axum::Json(json!({ "pending_count": items.len(), "items": items })).into_response()
+}
+
+async fn deploy_list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("deploy.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let items = state.deploy.list_deployments(&principal.acting_tenant);
+    axum::Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartDeployRequest {
+    items: Vec<DeployItem>,
+    strategy: RolloutStrategy,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    ticket_ref: Option<String>,
+}
+
+async fn deploy_start(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("deploy.execute"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: StartDeployRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let corr_id = state.next_id().to_string();
+    match state.deploy.start_deployment(
+        state.next_id(),
+        principal.acting_tenant.clone(),
+        req.items,
+        req.strategy,
+        principal.id.clone(),
+        req.reason.clone(),
+        req.ticket_ref.clone(),
+        corr_id,
+        state.now_secs(),
+    ) {
+        Ok(dep) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "deploy.start",
+                AuditCategory::Deploy,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "deployment",
+                &dep.id,
+                &dep.id,
+                None,
+                serde_json::to_value(&dep).ok(),
+                Some(req.reason),
+                req.ticket_ref,
+            )
+            .await;
+            (StatusCode::CREATED, axum::Json(dep)).into_response()
+        }
+        Err(e) => deploy_err_response(e),
+    }
+}
+
+async fn deploy_get(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("deploy.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let Some(dep) = state.deploy.get_deployment(&principal.acting_tenant, &id) else {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "deployment not found",
+        );
+    };
+    axum::Json(dep).into_response()
+}
+
+async fn deploy_evaluate(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("deploy.pause_resume"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let metrics: RingMetrics = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    match state.deploy.evaluate_active_ring(
+        &principal.acting_tenant,
+        &id,
+        metrics,
+        state.now_secs(),
+    ) {
+        Ok((dep, eval)) => {
+            axum::Json(json!({ "deployment": dep, "evaluation": eval })).into_response()
+        }
+        Err(e) => deploy_err_response(e),
+    }
+}
+
+async fn deploy_pause(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("deploy.pause_resume"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    match state.deploy.pause(&principal.acting_tenant, &id) {
+        Ok(dep) => axum::Json(dep).into_response(),
+        Err(e) => deploy_err_response(e),
+    }
+}
+
+async fn deploy_resume(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("deploy.pause_resume"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    match state.deploy.resume(&principal.acting_tenant, &id) {
+        Ok(dep) => axum::Json(dep).into_response(),
+        Err(e) => deploy_err_response(e),
+    }
+}
+
+async fn deploy_abort(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("deploy.pause_resume"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    match state
+        .deploy
+        .abort(&principal.acting_tenant, &id, state.now_secs())
+    {
+        Ok(dep) => axum::Json(dep).into_response(),
+        Err(e) => deploy_err_response(e),
+    }
+}
+
+async fn deploy_advance(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("deploy.pause_resume"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    match state
+        .deploy
+        .advance_now(&principal.acting_tenant, &id, state.now_secs())
+    {
+        Ok(dep) => axum::Json(dep).into_response(),
+        Err(e) => deploy_err_response(e),
+    }
+}
+
+async fn lockdown_status(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("deploy.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let status = state.deploy.lockdown_status(&principal.acting_tenant);
+    axum::Json(json!({
+        "active": status.as_ref().is_some_and(|l| l.active),
+        "lockdown": status,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActivateLockdownRequest {
+    reason: String,
+    confirm: String,
+    #[serde(default = "default_true_bool")]
+    suspend_windows: bool,
+    #[serde(default = "default_true_bool")]
+    disable_self_approval: bool,
+}
+
+async fn lockdown_activate(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm_step_up("deploy.emergency_lockdown"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: ActivateLockdownRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if req.confirm != "LOCKDOWN" {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Confirmation required",
+            "typed confirmation must equal \"LOCKDOWN\"",
+        );
+    }
+    let (group_snap, computer_snap) = state
+        .groups
+        .apply_lockdown_snapshot(&principal.acting_tenant);
+    match state.deploy.activate_lockdown(
+        state.next_id(),
+        principal.acting_tenant.clone(),
+        req.reason.clone(),
+        principal.id.clone(),
+        req.suspend_windows,
+        req.disable_self_approval,
+        group_snap,
+        computer_snap,
+        state.now_secs(),
+    ) {
+        Ok(ld) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "deploy.emergency_lockdown",
+                AuditCategory::Deploy,
+                AuditOutcome::Success,
+                AuditSeverity::Critical,
+                "emergency_lockdown",
+                &ld.id,
+                &principal.acting_tenant,
+                None,
+                serde_json::to_value(&ld).ok(),
+                Some(req.reason),
+                None,
+            )
+            .await;
+            (StatusCode::CREATED, axum::Json(ld)).into_response()
+        }
+        Err(e) => deploy_err_response(e),
+    }
+}
+
+async fn lockdown_restore(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm_step_up("deploy.restore_from_lockdown"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    match state.deploy.restore_lockdown(
+        &principal.acting_tenant,
+        principal.id.clone(),
+        state.now_secs(),
+    ) {
+        Ok(ld) => {
+            state.groups.restore_lockdown_snapshot(
+                &principal.acting_tenant,
+                &ld.group_modes_snapshot,
+                &ld.computer_modes_snapshot,
+            );
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "deploy.restore_from_lockdown",
+                AuditCategory::Deploy,
+                AuditOutcome::Success,
+                AuditSeverity::Critical,
+                "emergency_lockdown",
+                &ld.id,
+                &principal.acting_tenant,
+                None,
+                serde_json::to_value(&ld).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(ld).into_response()
+        }
+        Err(e) => deploy_err_response(e),
+    }
+}
+
+fn deploy_err_response(err: DeployError) -> Response {
+    match err {
+        DeployError::Validation(m) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            m,
+        ),
+        DeployError::NotFound(m) => {
+            problem_resp(StatusCode::NOT_FOUND, "not-found", "Not found", m)
+        }
+        DeployError::Conflict(m) => problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", m),
+    }
+}
+
+// ============================================================================
+// Jobs, Events Search, Saved Searches, Privacy & Server Health
+// ============================================================================
+
+async fn jobs_list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("instance.health_view"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let items = state.jobs.list(&principal.acting_tenant);
+    axum::Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnqueueJobRequest {
+    job_type: String,
+}
+
+async fn jobs_create(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::POST, perm("api.use"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let req: EnqueueJobRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let job = state.jobs.enqueue(
+        state.next_id(),
+        principal.acting_tenant.clone(),
+        req.job_type,
+        principal.id.clone(),
+        state.now_secs(),
+    );
+    let loc = format!("/api/v1/jobs/{}", job.id);
+    let mut res = (StatusCode::ACCEPTED, axum::Json(job)).into_response();
+    if let Ok(v) = HeaderValue::from_str(&loc) {
+        res.headers_mut().insert(header::LOCATION, v);
+    }
+    res
+}
+
+async fn jobs_get(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("api.use"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let Some(job) = state.jobs.get(&principal.acting_tenant, &id) else {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "job not found",
+        );
+    };
+    axum::Json(job).into_response()
+}
+
+async fn jobs_cancel(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::DELETE, perm("api.use"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let Some(job) = state
+        .jobs
+        .cancel(&principal.acting_tenant, &id, state.now_secs())
+    else {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "job not found",
+        );
+    };
+    axum::Json(job).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventSearchRequest {
+    #[serde(default)]
+    query: String,
+}
+
+async fn events_search(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::POST, perm("event.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let req: EventSearchRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    match state.events.search(
+        &principal.acting_tenant,
+        &req.query,
+        &principal.permissions,
+        state.now_secs(),
+    ) {
+        Ok(resp) => {
+            // Every event search is audited (#202).
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "admin.events.searched",
+                AuditCategory::Audit,
+                AuditOutcome::Success,
+                AuditSeverity::Info,
+                "events",
+                &principal.acting_tenant,
+                "event_search",
+                None,
+                Some(json!({ "query": req.query, "total": resp.total })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(resp).into_response()
+        }
+        Err(e) => pql_err_response(e),
+    }
+}
+
+async fn saved_searches_list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("event.view"), None).await {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let items = state
+        .events
+        .list_saved_searches(&principal.acting_tenant, &principal.id);
+    axum::Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSavedSearchRequest {
+    domain: PqlDomain,
+    name: String,
+    #[serde(default)]
+    description: String,
+    query_text: String,
+    #[serde(default)]
+    shared: bool,
+    #[serde(default)]
+    pinned: bool,
+}
+
+async fn saved_searches_create(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("event.saved_search_manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: CreateSavedSearchRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if let Err(e) = pql::parse_and_validate(&req.query_text, req.domain, &principal.permissions) {
+        return pql_err_response(e);
+    }
+    let saved = state.events.save_search(super::api::SavedSearch {
+        id: state.next_id().to_string(),
+        tenant_id: principal.acting_tenant.clone(),
+        domain: req.domain,
+        name: req.name,
+        description: req.description,
+        query_text: req.query_text,
+        owner_id: principal.id.clone(),
+        shared: req.shared,
+        pinned: req.pinned,
+    });
+    (StatusCode::CREATED, axum::Json(saved)).into_response()
+}
+
+async fn saved_searches_delete(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        perm("event.saved_search_manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    if !state
+        .events
+        .delete_saved_search(&principal.acting_tenant, &id)
+    {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "saved search not found",
+        );
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivacySubjectRequest {
+    subject_kind: String,
+    subject_id: String,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn privacy_export(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm_step_up("privacy.manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: PrivacySubjectRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if !matches!(req.subject_kind.as_str(), "user" | "device") {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            "subject_kind must be 'user' or 'device'",
+        );
+    }
+    let records =
+        state
+            .events
+            .export_subject(&principal.acting_tenant, &req.subject_kind, &req.subject_id);
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "privacy.export",
+        AuditCategory::Export,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        &req.subject_kind,
+        &req.subject_id,
+        &req.subject_id,
+        None,
+        Some(json!({ "exported_events": records.len() })),
+        Some(req.reason),
+        None,
+    )
+    .await;
+    axum::Json(json!({
+        "tenant_id": principal.acting_tenant,
+        "subject_kind": req.subject_kind,
+        "subject_id": req.subject_id,
+        "events": records,
+    }))
+    .into_response()
+}
+
+async fn privacy_delete(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm_step_up("privacy.manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: PrivacySubjectRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let hold_kind = match req.subject_kind.as_str() {
+        "user" => LegalHoldTargetKind::User,
+        "device" => LegalHoldTargetKind::Device,
+        _ => {
+            return problem_resp(
+                StatusCode::BAD_REQUEST,
+                "validation",
+                "Validation failed",
+                "subject_kind must be 'user' or 'device'",
+            );
+        }
+    };
+    if let Some(hold) =
+        state
+            .legal_holds
+            .active_hold_for(&principal.acting_tenant, hold_kind, &req.subject_id)
+    {
+        return Problem {
+            status: StatusCode::CONFLICT,
+            slug: "legal-hold-active",
+            title: "Legal hold active",
+            detail: format!("deletion blocked by active legal hold {}", hold.id),
+            extensions: Map::new(),
+        }
+        .with_extension("legal_hold_id", json!(hold.id))
+        .into_response();
+    }
+
+    let removed =
+        state
+            .events
+            .delete_subject(&principal.acting_tenant, &req.subject_kind, &req.subject_id);
+    let cert = super::api::DeletionCertificate {
+        certificate_id: state.next_id().to_string(),
+        tenant_id: principal.acting_tenant.clone(),
+        subject_kind: req.subject_kind.clone(),
+        subject_id: req.subject_id.clone(),
+        events_removed: removed,
+        admin_audit_preserved: true,
+        completed_at_secs: state.now_secs(),
+    };
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "privacy.delete",
+        AuditCategory::Audit,
+        AuditOutcome::Success,
+        AuditSeverity::Critical,
+        &req.subject_kind,
+        &req.subject_id,
+        &req.subject_id,
+        None,
+        serde_json::to_value(&cert).ok(),
+        Some(req.reason),
+        None,
+    )
+    .await;
+    axum::Json(cert).into_response()
+}
+
+async fn legal_holds_list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal =
+        match authorize_request(&state, &headers, &Method::GET, perm("privacy.manage"), None).await
+        {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let items = state.legal_holds.list(&principal.acting_tenant);
+    axum::Json(json!({ "items": items })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateLegalHoldRequest {
+    target_kind: LegalHoldTargetKind,
+    target_id: String,
+    reason: String,
+}
+
+async fn legal_holds_create(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("privacy.manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: CreateLegalHoldRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let hold = state.legal_holds.create(
+        state.next_id(),
+        principal.acting_tenant.clone(),
+        req.target_kind,
+        req.target_id,
+        req.reason.clone(),
+        principal.id.clone(),
+        state.now_secs(),
+    );
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "privacy.legal_hold.create",
+        AuditCategory::Audit,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "legal_hold",
+        &hold.id,
+        &hold.target_id,
+        None,
+        serde_json::to_value(&hold).ok(),
+        Some(req.reason),
+        None,
+    )
+    .await;
+    (StatusCode::CREATED, axum::Json(hold)).into_response()
+}
+
+async fn legal_holds_release(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::DELETE,
+        perm("privacy.manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let Some(hold) = state
+        .legal_holds
+        .release(&principal.acting_tenant, &id, &principal.id)
+    else {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "legal hold not found",
+        );
+    };
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "privacy.legal_hold.release",
+        AuditCategory::Audit,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "legal_hold",
+        &hold.id,
+        &hold.target_id,
+        None,
+        serde_json::to_value(&hold).ok(),
+        None,
+        None,
+    )
+    .await;
+    axum::Json(hold).into_response()
+}
+
+async fn server_health(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("instance.health_view"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let chain = state.audit.verify(&principal.acting_tenant);
+    let muted = state
+        .muted_health
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let snap = evaluate_server_health(state.process_health.as_deref(), &state.jobs, &chain, &muted);
+    axum::Json(snap).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MuteHealthRequest {
+    reason: String,
+}
+
+async fn server_health_mute(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(indicator_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_request(
+        &state,
+        &headers,
+        &Method::POST,
+        perm("instance.settings_manage"),
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: MuteHealthRequest = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if req.reason.trim().is_empty() {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            "mute reason must not be empty",
+        );
+    }
+    state
+        .muted_health
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(indicator_id.clone(), req.reason.clone());
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "health.indicator.muted",
+        AuditCategory::System,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "health_indicator",
+        &indicator_id,
+        &indicator_id,
+        None,
+        Some(json!({ "reason": req.reason })),
+        Some(req.reason),
+        None,
+    )
+    .await;
+    axum::Json(json!({ "muted": true, "indicator_id": indicator_id })).into_response()
+}
+
+fn pql_err_response(err: PqlError) -> Response {
+    match err {
+        PqlError::ForbiddenField { field, permission } => Problem {
+            status: StatusCode::FORBIDDEN,
+            slug: "forbidden",
+            title: "Forbidden",
+            detail: format!("filtering on '{field}' requires permission '{permission}'"),
+            extensions: Map::new(),
+        }
+        .with_extension("missing_permission", json!(permission))
+        .into_response(),
+        other => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Invalid PQL query",
+            other.to_string(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mgmt::rbac::lookup_permission;
+    use axum::body::Body;
+    use axum::http::Request;
+    use palisade_proto::events::TenantId;
+    use tower::ServiceExt;
+
+    use crate::config::{BindTarget, ListenerKind, ListenerSettings};
+    use crate::http::{AppState, apply_stack};
+    use crate::token::CreateTokenRequest;
+
+    fn test_app(state: MgmtState) -> Router {
+        let settings = ListenerSettings {
+            kind: ListenerKind::Admin,
+            bind: BindTarget::Ip([127, 0, 0, 1].into()),
+            port: 8443,
+            public_url: None,
+            body_limit: 16 * 1024 * 1024,
+            request_timeout: std::time::Duration::from_secs(30),
+            max_connections: 16,
+            client_ca_file: None,
+        };
+        let health = std::sync::Arc::new(crate::health::Health::new([ListenerKind::Admin]));
+        let base = crate::http::routes(AppState {
+            health,
+            detailed_health: false,
+        });
+        apply_stack(base.merge(router(state)), &settings)
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Value) {
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = axum::body::to_bytes(res.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, headers, body)
+    }
+
+    fn issue_token(state: &MgmtState, scopes: Vec<&str>) -> String {
+        let issued = state
+            .api_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: TenantId(state.root_tenant_id),
+                    env: "test".to_owned(),
+                    scopes: scopes.into_iter().map(str::to_owned).collect(),
+                    description: "test token".to_owned(),
+                    created_by: "tester".to_owned(),
+                    expires_at: None,
+                },
+                state.clock.now(),
+            )
+            .unwrap();
+        format!("Bearer {}", issued.token.expose())
+    }
+
+    /// Router-walk test (#131, #185, #229):
+    /// 1. Every route in `ROUTE_SPECS` declares a valid catalogue permission (or
+    ///    belongs to the strict public/self-auth allowlist) and appears in
+    ///    `/api/v1/openapi.json`.
+    /// 2. Every non-public route rejects unauthenticated callers with 401.
+    /// 3. Every permission-gated route rejects an unprivileged caller with 403
+    ///    naming the exact `missing_permission`.
+    #[tokio::test]
+    async fn router_walk_enforces_explicit_permissions_and_openapi_coverage() {
+        let state = MgmtState::for_tests();
+        let no_perms_token = issue_token(&state, vec![]);
+        let app = test_app(state);
+
+        // Fetch generated OpenAPI 3.1 document.
+        let (st, hdrs, spec) = send(
+            &app,
+            Request::get("/api/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(spec["openapi"], "3.1.0");
+        // Security headers must be present on management responses (#229).
+        assert!(hdrs.contains_key(header::CONTENT_SECURITY_POLICY));
+        assert!(hdrs.contains_key(header::STRICT_TRANSPORT_SECURITY));
+        assert_eq!(hdrs[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(hdrs["cross-origin-opener-policy"], "same-origin");
+        assert!(hdrs.contains_key("permissions-policy"));
+
+        let paths = spec["paths"].as_object().unwrap();
+
+        for route in ROUTE_SPECS {
+            let method_lower = route.method.to_ascii_lowercase();
+            assert!(
+                paths
+                    .get(route.path)
+                    .and_then(|v| v.get(&method_lower))
+                    .is_some(),
+                "route {} {} missing from /api/v1/openapi.json",
+                route.method,
+                route.path
+            );
+
+            let sample_uri = route
+                .path
+                .replace("{id}", "00000000-0000-7000-8000-000000000001")
+                .replace("{group}", "00000000-0000-7000-8000-000000000001");
+
+            match route.access {
+                RouteAccess::Public => {
+                    assert!(
+                        matches!(
+                            route.path,
+                            "/.well-known/security.txt"
+                                | "/api/v1/about"
+                                | "/api/v1/openapi.json"
+                                | "/api/v1/auth/login"
+                        ),
+                        "unexpected public route {}",
+                        route.path
+                    );
+                }
+                RouteAccess::AuthenticatedSelf => {
+                    let req = Request::builder()
+                        .method(route.method)
+                        .uri(&sample_uri)
+                        .body(Body::empty())
+                        .unwrap();
+                    let (status, _, _) = send(&app, req).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::UNAUTHORIZED,
+                        "route {} {} must reject unauthenticated requests",
+                        route.method,
+                        route.path
+                    );
+                }
+                RouteAccess::Permission { perm, .. } => {
+                    assert!(
+                        lookup_permission(perm).is_some(),
+                        "route {} {} declares unknown permission '{perm}'",
+                        route.method,
+                        route.path
+                    );
+
+                    // Unauthenticated -> 401.
+                    let req_unauth = Request::builder()
+                        .method(route.method)
+                        .uri(&sample_uri)
+                        .body(Body::empty())
+                        .unwrap();
+                    let (st_unauth, _, _) = send(&app, req_unauth).await;
+                    assert_eq!(
+                        st_unauth,
+                        StatusCode::UNAUTHORIZED,
+                        "route {} {} must return 401 without credentials",
+                        route.method,
+                        route.path
+                    );
+
+                    // Authenticated with zero permissions -> 403 naming exact missing_permission.
+                    let req_forbid = Request::builder()
+                        .method(route.method)
+                        .uri(&sample_uri)
+                        .header(header::AUTHORIZATION, &no_perms_token)
+                        .body(Body::empty())
+                        .unwrap();
+                    let (st_forbid, _, body) = send(&app, req_forbid).await;
+                    assert_eq!(
+                        st_forbid,
+                        StatusCode::FORBIDDEN,
+                        "route {} {} must return 403 for unprivileged user, got {body}",
+                        route.method,
+                        route.path
+                    );
+                    assert_eq!(
+                        body["missing_permission"], perm,
+                        "route {} {} 403 body must name missing permission",
+                        route.method, route.path
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_session_csrf_etag_idempotency_batch_jobs_privacy_and_audit() {
+        let state = MgmtState::for_tests();
+        // Bootstrap a Super Admin user.
+        let user = state
+            .auth
+            .create_user(
+                state.next_id(),
+                state.root_tenant_id.to_string(),
+                "admin".to_owned(),
+                "admin@palisade.test".to_owned(),
+                "Admin".to_owned(),
+                "palisade-super-strong-passphrase",
+                true,
+                false,
+            )
+            .unwrap();
+        state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: state.next_id().to_string(),
+                    principal_id: user.id.clone(),
+                    role_id: "Super Admin".to_owned(),
+                    scope: RoleScope {
+                        tenant_id: state.root_tenant_id.to_string(),
+                        scope_kind: ScopeKind::TenantAndDescendants,
+                        group_ids: vec![],
+                        policy_ids: vec![],
+                        rule_group_ids: vec![],
+                    },
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    source: BindingSource::Manual,
+                    granted_by: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let app = test_app(state.clone());
+
+        // 1. Login receives __Host-palisade_session & __Host-palisade_csrf cookies.
+        let (st, hdrs, body) = send(
+            &app,
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "admin",
+                        "password": "palisade-super-strong-passphrase"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let cookies: Vec<String> = hdrs
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("__Host-palisade_session=")
+                    && c.contains("HttpOnly")
+                    && c.contains("SameSite=Strict"))
+        );
+        let sess_pair = cookies[0].split(';').next().unwrap();
+        let csrf_pair = cookies[1].split(';').next().unwrap();
+        let cookie_header = format!("{sess_pair}; {csrf_pair}");
+        let csrf_token = body["csrf_token"].as_str().unwrap().to_owned();
+
+        // 2. Cookie mutation without CSRF header is blocked (403).
+        let (st, _, _) = send(
+            &app,
+            Request::post("/api/v1/groups")
+                .header(header::COOKIE, &cookie_header)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "Engineering" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 3. Create group with CSRF + Idempotency-Key succeeds, replays identically, and returns 422 on mismatch.
+        let payload = json!({ "name": "Engineering" }).to_string();
+        let (st, g_hdrs, g_body) = send(
+            &app,
+            Request::post("/api/v1/groups")
+                .header(header::COOKIE, &cookie_header)
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .header("idempotency-key", "idem-1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.clone()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{g_body}");
+        assert_eq!(g_hdrs[header::ETAG], "\"1\"");
+        let group_id = g_body["id"].as_str().unwrap().to_owned();
+
+        // Replay returns same ID.
+        let (st_rep, _, rep_body) = send(
+            &app,
+            Request::post("/api/v1/groups")
+                .header(header::COOKIE, &cookie_header)
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .header("idempotency-key", "idem-1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rep, StatusCode::CREATED);
+        assert_eq!(rep_body["id"], group_id);
+
+        // Different body with same Idempotency-Key -> 422.
+        let (st_mis, _, _) = send(
+            &app,
+            Request::post("/api/v1/groups")
+                .header(header::COOKIE, &cookie_header)
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .header("idempotency-key", "idem-1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "Different" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_mis, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 4. Stale If-Match ETag returns 412 with current_revision.
+        let (st_stale, _, stale_body) = send(
+            &app,
+            Request::patch(format!("/api/v1/groups/{group_id}"))
+                .header(header::COOKIE, &cookie_header)
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .header(header::IF_MATCH, "\"99\"")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "description": "updated" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_stale, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(stale_body["current_revision"], 1);
+
+        // 5. Batch endpoint returns 207 Multi-Status.
+        let (st_batch, _, batch_body) = send(
+            &app,
+            Request::post("/api/v1/groups/batch")
+                .header(header::COOKIE, &cookie_header)
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "atomic": false,
+                        "items": [
+                            { "name": "Sales" },
+                            { "name": "" }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_batch, StatusCode::MULTI_STATUS);
+        assert_eq!(batch_body["succeeded"], 1);
+        assert_eq!(batch_body["failed"], 1);
+
+        // 6. Async job returns 202 Accepted + Location header.
+        let (st_job, job_hdrs, job_body) = send(
+            &app,
+            Request::post("/api/v1/jobs")
+                .header(header::COOKIE, &cookie_header)
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "job_type": "export" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_job, StatusCode::ACCEPTED);
+        assert!(
+            job_hdrs[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .starts_with("/api/v1/jobs/")
+        );
+        assert_eq!(job_body["status"], "queued");
+
+        // 7. Legal hold blocks privacy deletion with 409; releasing allows deletion.
+        let (_, _, hold_body) = send(
+            &app,
+            Request::post("/api/v1/privacy/legal-holds")
+                .header(header::COOKIE, &cookie_header)
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "target_kind": "user",
+                        "target_id": "alice",
+                        "reason": "litigation hold"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        let hold_id = hold_body["id"].as_str().unwrap().to_owned();
+
+        let (st_blocked, _, _) = send(
+            &app,
+            Request::post("/api/v1/privacy/delete")
+                .header(header::COOKIE, &cookie_header)
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "subject_kind": "user",
+                        "subject_id": "alice",
+                        "reason": "GDPR erasure"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_blocked, StatusCode::CONFLICT);
+
+        let (st_rel, _, _) = send(
+            &app,
+            Request::delete(format!("/api/v1/privacy/legal-holds/{hold_id}"))
+                .header(header::COOKIE, &cookie_header)
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rel, StatusCode::OK);
+
+        let (st_del, _, cert) = send(
+            &app,
+            Request::post("/api/v1/privacy/delete")
+                .header(header::COOKIE, &cookie_header)
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "subject_kind": "user",
+                        "subject_id": "alice",
+                        "reason": "GDPR erasure"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::OK, "{cert}");
+        assert_eq!(cert["admin_audit_preserved"], true);
+
+        // 8. Admin audit chain verifies cleanly and server health reports OK.
+        let (st_ver, _, ver_body) = send(
+            &app,
+            Request::get("/api/v1/audit/verify")
+                .header(header::COOKIE, &cookie_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ver, StatusCode::OK);
+        assert_eq!(ver_body["valid"], true);
+        assert!(ver_body["checked_count"].as_u64().unwrap() >= 4);
+
+        let (st_hlth, _, hlth_body) = send(
+            &app,
+            Request::get("/api/v1/health/server")
+                .header(header::COOKIE, &cookie_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_hlth, StatusCode::OK);
+        assert_eq!(hlth_body["overall"], "ok");
+
+        // 9. Public endpoints /.well-known/security.txt and /api/v1/about work unauthenticated.
+        let (st_sec, _, sec_body) = send(
+            &app,
+            Request::get("/.well-known/security.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_sec, StatusCode::OK);
+        assert!(sec_body.as_str().unwrap().contains("Contact:"));
+
+        let (st_about, _, about_body) = send(
+            &app,
+            Request::get("/api/v1/about").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st_about, StatusCode::OK);
+        assert_eq!(about_body["api_version"], "v1");
+        assert!(about_body["schema_version"].as_i64().unwrap() >= 46);
+    }
+}

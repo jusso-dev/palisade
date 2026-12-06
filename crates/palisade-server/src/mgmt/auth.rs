@@ -1,0 +1,1831 @@
+//! Console authentication, Argon2id password hashing, RFC 6238 TOTP MFA,
+//! 256-bit hashed sessions, CSRF double-submit protection, lockout throttling,
+//! and unified principal resolution (#130, #229).
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::IpAddr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use hmac::{Hmac, KeyInit, Mac};
+use palisade_proto::events::Uuid7;
+use palisade_proto::pki::qr::QrCode;
+use ring::rand::{SecureRandom as _, SystemRandom};
+
+/// Constant-time byte-slice equality check without early exit.
+#[must_use]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+
+use super::audit::{ActorKind, AuditChannel, AuthMethod, hex_encode};
+use super::rbac::PermSet;
+
+/// Cookie name for the HttpOnly session token (`__Host-` prefix per #229).
+pub const SESSION_COOKIE_NAME: &str = "__Host-palisade_session";
+/// Cookie name for the double-submit CSRF token.
+pub const CSRF_COOKIE_NAME: &str = "__Host-palisade_csrf";
+/// Request header carrying the double-submit CSRF token.
+pub const CSRF_HEADER_NAME: &str = "x-palisade-csrf";
+
+/// Minimum password length per NIST SP 800-63B and #130 / #229.
+pub const MIN_PASSWORD_LEN: usize = 14;
+/// Maximum password length per #229.
+pub const MAX_PASSWORD_LEN: usize = 128;
+
+/// Default per-username failure threshold inside [`LOCKOUT_WINDOW_SECS`].
+pub const MAX_USER_FAILURES: usize = 10;
+/// Default per-IP failure threshold inside [`LOCKOUT_WINDOW_SECS`].
+pub const MAX_IP_FAILURES: usize = 30;
+/// Failure tracking sliding window in seconds (3 minutes).
+pub const LOCKOUT_WINDOW_SECS: i64 = 180;
+/// Base lockout duration in seconds (15 minutes).
+pub const BASE_LOCKOUT_SECS: i64 = 900;
+/// Maximum exponential lockout cap in seconds (4 hours).
+pub const MAX_LOCKOUT_SECS: i64 = 14_400;
+
+/// Default session idle timeout (30 minutes).
+pub const DEFAULT_IDLE_TIMEOUT_SECS: i64 = 30 * 60;
+/// Default session absolute timeout (12 hours).
+pub const DEFAULT_ABSOLUTE_TIMEOUT_SECS: i64 = 12 * 3600;
+/// Default step-up re-authentication window (5 minutes).
+pub const DEFAULT_STEP_UP_WINDOW_SECS: i64 = 5 * 60;
+
+/// Offline breached-password SHA-256 prefix check list (lowercase passwords).
+const BREACHED_PASSWORDS: &[&str] = &[
+    "password123456",
+    "12345678901234",
+    "qwertyuiopasdf",
+    "correcthorsebatterystaple",
+    "letmeinletmein",
+    "adminadminadmin",
+    "palisadepassword",
+    "changemechangeme",
+    "welcome1234567",
+    "iloveyouiloveyou",
+];
+
+/// Argon2id parameters (#130: defaults `m=64 MiB, t=3, p=1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Argon2Params {
+    /// Memory cost in KiB (default 65,536 = 64 MiB).
+    pub memory_kib: u32,
+    /// Time cost / iterations (default 3).
+    pub iterations: u32,
+    /// Parallelism lanes (default 1).
+    pub parallelism: u32,
+}
+
+impl Default for Argon2Params {
+    fn default() -> Self {
+        Self {
+            memory_kib: 65_536,
+            iterations: 3,
+            parallelism: 1,
+        }
+    }
+}
+
+impl Argon2Params {
+    /// Lightweight Argon2id parameters for unit and HTTP integration tests.
+    #[must_use]
+    pub const fn for_tests() -> Self {
+        Self {
+            memory_kib: 1024,
+            iterations: 1,
+            parallelism: 1,
+        }
+    }
+}
+
+/// Password policy validation errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordPolicyError {
+    /// Password is shorter than the configured minimum.
+    TooShort {
+        /// Minimum required length.
+        min: usize,
+    },
+    /// Password exceeds the 128-character upper bound.
+    TooLong {
+        /// Maximum allowed length.
+        max: usize,
+    },
+    /// Password appears in the offline breached-password list.
+    Breached,
+    /// Password matches one of the user's recent passwords.
+    Reused,
+}
+
+impl std::fmt::Display for PasswordPolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooShort { min } => write!(f, "password must be at least {min} characters long"),
+            Self::TooLong { max } => write!(f, "password must be at most {max} characters long"),
+            Self::Breached => f.write_str("password appears in a known breach list"),
+            Self::Reused => f.write_str("password was used recently; choose a new one"),
+        }
+    }
+}
+
+/// Validates a candidate password against NIST SP 800-63B / #130 / #229 rules.
+pub fn validate_password_policy(password: &str, min_len: usize) -> Result<(), PasswordPolicyError> {
+    let min = min_len.max(MIN_PASSWORD_LEN);
+    let len = password.chars().count();
+    if len < min {
+        return Err(PasswordPolicyError::TooShort { min });
+    }
+    if len > MAX_PASSWORD_LEN {
+        return Err(PasswordPolicyError::TooLong {
+            max: MAX_PASSWORD_LEN,
+        });
+    }
+    let lowered = password.to_ascii_lowercase();
+    if BREACHED_PASSWORDS.iter().any(|b| *b == lowered) {
+        return Err(PasswordPolicyError::Breached);
+    }
+    Ok(())
+}
+
+/// Generates `N` cryptographically secure random bytes.
+pub fn random_bytes<const N: usize>() -> Result<[u8; N], &'static str> {
+    let mut out = [0u8; N];
+    SystemRandom::new()
+        .fill(&mut out)
+        .map_err(|_| "system CSPRNG failed")?;
+    Ok(out)
+}
+
+/// Generates a 256-bit URL-safe random token (base64url no-pad, 43 chars).
+pub fn random_token_256() -> Result<String, &'static str> {
+    let bytes = random_bytes::<32>()?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Computes lowercase hex SHA-256 digest of a UTF-8 string.
+#[must_use]
+pub fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    hex_encode(&digest)
+}
+
+/// Hashes `password` with Argon2id and encodes it as a PHC string:
+/// `$argon2id$v=19$m=<kib>,t=<iters>,p=<lanes>$<salt_b64>$<hash_b64>`.
+pub fn hash_password(password: &str, params: Argon2Params) -> Result<String, &'static str> {
+    let salt = random_bytes::<16>()?;
+    hash_password_with_salt(password, &salt, params)
+}
+
+fn hash_password_with_salt(
+    password: &str,
+    salt: &[u8],
+    params: Argon2Params,
+) -> Result<String, &'static str> {
+    let a2_params = Params::new(
+        params.memory_kib,
+        params.iterations,
+        params.parallelism,
+        Some(32),
+    )
+    .map_err(|_| "invalid argon2id parameters")?;
+    let mut out = [0u8; 32];
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, a2_params)
+        .hash_password_into(password.as_bytes(), salt, &mut out)
+        .map_err(|_| "argon2id hashing failed")?;
+    let salt_b64 = STANDARD_NO_PAD.encode(salt);
+    let hash_b64 = STANDARD_NO_PAD.encode(out);
+    Ok(format!(
+        "$argon2id$v=19$m={},t={},p={}${salt_b64}${hash_b64}",
+        params.memory_kib, params.iterations, params.parallelism
+    ))
+}
+
+struct ParsedPhc {
+    params: Argon2Params,
+    salt: Vec<u8>,
+    hash: Vec<u8>,
+}
+
+fn parse_phc(encoded: &str) -> Option<ParsedPhc> {
+    let parts: Vec<&str> = encoded.split('$').collect();
+    // "", "argon2id", "v=19", "m=...,t=...,p=...", salt, hash
+    if parts.len() != 6 || parts[1] != "argon2id" || parts[2] != "v=19" {
+        return None;
+    }
+    let mut m = None;
+    let mut t = None;
+    let mut p = None;
+    for kv in parts[3].split(',') {
+        let (k, v) = kv.split_once('=')?;
+        let val = v.parse::<u32>().ok()?;
+        match k {
+            "m" => m = Some(val),
+            "t" => t = Some(val),
+            "p" => p = Some(val),
+            _ => return None,
+        }
+    }
+    let salt = STANDARD_NO_PAD.decode(parts[4]).ok()?;
+    let hash = STANDARD_NO_PAD.decode(parts[5]).ok()?;
+    Some(ParsedPhc {
+        params: Argon2Params {
+            memory_kib: m?,
+            iterations: t?,
+            parallelism: p?,
+        },
+        salt,
+        hash,
+    })
+}
+
+/// Verifies `password` against a PHC-encoded Argon2id hash in constant time.
+#[must_use]
+pub fn verify_password(password: &str, encoded: &str) -> bool {
+    let Some(parsed) = parse_phc(encoded) else {
+        return false;
+    };
+    let Ok(a2_params) = Params::new(
+        parsed.params.memory_kib,
+        parsed.params.iterations,
+        parsed.params.parallelism,
+        Some(parsed.hash.len()),
+    ) else {
+        return false;
+    };
+    let mut derived = vec![0u8; parsed.hash.len()];
+    if Argon2::new(Algorithm::Argon2id, Version::V0x13, a2_params)
+        .hash_password_into(password.as_bytes(), &parsed.salt, &mut derived)
+        .is_err()
+    {
+        return false;
+    }
+    ct_eq(&derived, &parsed.hash)
+}
+
+/// Returns `true` if `encoded` was computed with weaker or different parameters
+/// than `target` and should be upgraded on successful login (#130).
+#[must_use]
+pub fn needs_rehash(encoded: &str, target: Argon2Params) -> bool {
+    parse_phc(encoded).is_none_or(|p| p.params != target)
+}
+
+// ============================================================================
+// Pure-Rust RFC 6238 TOTP & Base32 (#130, #229)
+// ============================================================================
+
+/// HMAC algorithm used for RFC 6238 TOTP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TotpAlgorithm {
+    /// RFC 6238 default HMAC-SHA1 (universal authenticator compatibility).
+    #[default]
+    Sha1,
+    /// Optional HMAC-SHA256.
+    Sha256,
+}
+
+impl TotpAlgorithm {
+    /// Label used in `otpauth://` URIs.
+    #[must_use]
+    pub const fn uri_name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "SHA1",
+            Self::Sha256 => "SHA256",
+        }
+    }
+}
+
+/// Computes an RFC 6238 TOTP numeric code (6 or 8 digits) for `secret` at
+/// `unix_secs`.
+#[must_use]
+pub fn totp_code(
+    secret: &[u8],
+    unix_secs: u64,
+    period: u64,
+    digits: u32,
+    alg: TotpAlgorithm,
+) -> u32 {
+    let step = unix_secs / period.max(1);
+    hotp_code(secret, step, digits, alg)
+}
+
+/// Computes an RFC 4226 HOTP code for `counter`.
+#[must_use]
+pub fn hotp_code(secret: &[u8], counter: u64, digits: u32, alg: TotpAlgorithm) -> u32 {
+    let msg = counter.to_be_bytes();
+    let digest: Vec<u8> = match alg {
+        TotpAlgorithm::Sha1 => {
+            type HmacSha1 = Hmac<Sha1>;
+            let Ok(mut mac) = HmacSha1::new_from_slice(secret) else {
+                return 0;
+            };
+            mac.update(&msg);
+            mac.finalize().into_bytes().to_vec()
+        }
+        TotpAlgorithm::Sha256 => {
+            type HmacSha256 = Hmac<Sha256>;
+            let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
+                return 0;
+            };
+            mac.update(&msg);
+            mac.finalize().into_bytes().to_vec()
+        }
+    };
+    let Some(&last) = digest.last() else {
+        return 0;
+    };
+    let offset = usize::from(last & 0x0f);
+    let Some(slice) = digest.get(offset..offset + 4) else {
+        return 0;
+    };
+    let bin_code = (u32::from(slice[0] & 0x7f) << 24)
+        | (u32::from(slice[1]) << 16)
+        | (u32::from(slice[2]) << 8)
+        | u32::from(slice[3]);
+    let modulo = 10_u32.saturating_pow(digits.min(9));
+    if modulo == 0 { 0 } else { bin_code % modulo }
+}
+
+/// Verifies a 6-digit TOTP code with ±`skew_steps` (default ±1) and replay
+/// rejection against `last_used_step`. Returns the accepted time step on
+/// success.
+#[must_use]
+pub fn verify_totp(
+    secret: &[u8],
+    code: &str,
+    now_secs: u64,
+    period: u64,
+    skew_steps: u64,
+    last_used_step: Option<u64>,
+    alg: TotpAlgorithm,
+) -> Option<u64> {
+    let trimmed = code.trim();
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let current_step = now_secs / period.max(1);
+    let min_step = current_step.saturating_sub(skew_steps);
+    let max_step = current_step.saturating_add(skew_steps);
+    for step in min_step..=max_step {
+        if last_used_step.is_some_and(|prev| step <= prev) {
+            continue;
+        }
+        let expected = format!("{:06}", hotp_code(secret, step, 6, alg));
+        if ct_eq(expected.as_bytes(), trimmed.as_bytes()) {
+            return Some(step);
+        }
+    }
+    None
+}
+
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// RFC 4648 unpadded Base32 encoding for TOTP secrets.
+#[must_use]
+pub fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in data {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = usize::try_from((buffer >> bits) & 0x1f).unwrap_or(0);
+            if let Some(&ch) = BASE32_ALPHABET.get(idx) {
+                out.push(char::from(ch));
+            }
+        }
+    }
+    if bits > 0 {
+        let idx = usize::try_from((buffer << (5 - bits)) & 0x1f).unwrap_or(0);
+        if let Some(&ch) = BASE32_ALPHABET.get(idx) {
+            out.push(char::from(ch));
+        }
+    }
+    out
+}
+
+/// RFC 4648 Base32 decoding (case-insensitive, ignores spaces/hyphens/`=`).
+#[must_use]
+pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 5 / 8);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for ch in input.bytes() {
+        if matches!(ch, b' ' | b'-' | b'=') {
+            continue;
+        }
+        let val = match ch.to_ascii_uppercase() {
+            b'A'..=b'Z' => ch.to_ascii_uppercase() - b'A',
+            b'2'..=b'7' => ch - b'2' + 26,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | u32::from(val);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buffer >> bits) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// Builds a standard `otpauth://totp/` enrolment URI.
+#[must_use]
+pub fn build_otpauth_uri(
+    issuer: &str,
+    account: &str,
+    secret_base32: &str,
+    alg: TotpAlgorithm,
+) -> String {
+    let enc_issuer: String = form_urlencoded::byte_serialize(issuer.as_bytes()).collect();
+    let enc_account: String = form_urlencoded::byte_serialize(account.as_bytes()).collect();
+    format!(
+        "otpauth://totp/{enc_issuer}:{enc_account}?secret={secret_base32}&issuer={enc_issuer}&algorithm={}&digits=6&period=30",
+        alg.uri_name()
+    )
+}
+
+/// Renders a Unicode QR code for an `otpauth://` URI via
+/// [`palisade_proto::pki::qr::QrCode`].
+pub fn render_totp_qr(otpauth_uri: &str) -> Result<String, String> {
+    let qr = QrCode::encode_text(otpauth_uri).map_err(|e| e.to_string())?;
+    Ok(qr.render_unicode(false))
+}
+
+/// Generates 10 single-use recovery codes (`XXXX-XXXX-XXXX`) and their SHA-256
+/// hashes.
+pub fn generate_recovery_codes() -> Result<(Vec<String>, Vec<String>), &'static str> {
+    const CHARS: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut plain = Vec::with_capacity(10);
+    let mut hashes = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let raw = random_bytes::<12>()?;
+        let mut code = String::with_capacity(14);
+        for (i, &b) in raw.iter().enumerate() {
+            if i == 4 || i == 8 {
+                code.push('-');
+            }
+            let idx = usize::from(b & 0x1f);
+            code.push(char::from(CHARS[idx]));
+        }
+        hashes.push(sha256_hex(&code));
+        plain.push(code);
+    }
+    Ok((plain, hashes))
+}
+
+// ============================================================================
+// Session IP Binding & Cookies (#130, #229)
+// ============================================================================
+
+/// How tightly a session is bound to the client IP address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionIpBinding {
+    /// Do not reject session on IP changes.
+    #[default]
+    Off,
+    /// Client IP must match the session's original IP exactly.
+    Exact,
+    /// Client IP must stay within the same IPv4 `/24` or IPv6 `/64`.
+    Subnet,
+}
+
+/// Checks whether `current_ip` satisfies `mode` against `bound_ip`.
+#[must_use]
+pub fn ip_matches_binding(mode: SessionIpBinding, bound_ip: &str, current_ip: &str) -> bool {
+    match mode {
+        SessionIpBinding::Off => true,
+        SessionIpBinding::Exact => bound_ip == current_ip,
+        SessionIpBinding::Subnet => {
+            match (bound_ip.parse::<IpAddr>(), current_ip.parse::<IpAddr>()) {
+                (Ok(IpAddr::V4(a)), Ok(IpAddr::V4(b))) => a.octets()[..3] == b.octets()[..3],
+                (Ok(IpAddr::V6(a)), Ok(IpAddr::V6(b))) => a.octets()[..8] == b.octets()[..8],
+                _ => bound_ip == current_ip,
+            }
+        }
+    }
+}
+
+/// Formats the `Set-Cookie` header value for the `__Host-palisade_session`
+/// cookie (`Secure; HttpOnly; SameSite=Strict; Path=/`).
+#[must_use]
+pub fn format_session_cookie(raw_token: &str, max_age_secs: i64) -> String {
+    format!(
+        "{SESSION_COOKIE_NAME}={raw_token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}",
+        max_age_secs.max(0)
+    )
+}
+
+/// Formats the `Set-Cookie` header value for the `__Host-palisade_csrf`
+/// double-submit cookie (readable by JS on same origin, `Secure; SameSite=Strict`).
+#[must_use]
+pub fn format_csrf_cookie(raw_csrf: &str, max_age_secs: i64) -> String {
+    format!(
+        "{CSRF_COOKIE_NAME}={raw_csrf}; Path=/; Secure; SameSite=Strict; Max-Age={}",
+        max_age_secs.max(0)
+    )
+}
+
+/// Formats a clearing `Set-Cookie` header for logout.
+#[must_use]
+pub fn clear_cookie(name: &str) -> String {
+    format!("{name}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0")
+}
+
+/// Extracts a named cookie value from an HTTP `Cookie` header.
+#[must_use]
+pub fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Accounts, MFA, Sessions, Lockout & Principal (#130, #229)
+// ============================================================================
+
+/// Status of a local console user account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountStatus {
+    /// Active account.
+    Active,
+    /// Disabled by admin or 45-day inactivity policy (ISM-1648).
+    Disabled,
+    /// Temporarily locked.
+    Locked,
+}
+
+/// Stored local user account (password hash is never serialized to API DTOs).
+#[derive(Debug, Clone)]
+pub struct UserAccount {
+    /// User UUIDv7.
+    pub id: String,
+    /// Home tenant ID.
+    pub tenant_id: String,
+    /// Display username.
+    pub username: String,
+    /// Lowercased username for case-insensitive uniqueness.
+    pub username_norm: String,
+    /// Email address.
+    pub email: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// PHC Argon2id password hash.
+    pub password_hash: String,
+    /// Account status.
+    pub status: AccountStatus,
+    /// Designated break-glass account (allowed in `sso_only` mode).
+    pub is_break_glass: bool,
+    /// Hosting instance operator subject to tenant `support_access` dial.
+    pub is_instance_operator: bool,
+    /// Whether the user must rotate password on next login.
+    pub force_password_change: bool,
+    /// Recent password hashes for password history enforcement.
+    pub password_history: Vec<String>,
+    /// Last successful login time (epoch seconds).
+    pub last_login_secs: Option<i64>,
+    /// Optional account expiry time (epoch seconds).
+    pub expires_at_secs: Option<i64>,
+    /// Revision counter.
+    pub revision: i64,
+}
+
+/// Public summary of a user account (never exposes `password_hash`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UserSummary {
+    /// User UUIDv7.
+    pub id: String,
+    /// Home tenant ID.
+    pub tenant_id: String,
+    /// Username.
+    pub username: String,
+    /// Email address.
+    pub email: String,
+    /// Display name.
+    pub display_name: String,
+    /// Status.
+    pub status: AccountStatus,
+    /// Break-glass flag.
+    pub is_break_glass: bool,
+    /// Instance operator flag.
+    pub is_instance_operator: bool,
+    /// Whether TOTP MFA is enabled and verified.
+    pub mfa_enabled: bool,
+    /// Last login timestamp (epoch seconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_login_secs: Option<i64>,
+    /// Revision.
+    pub revision: i64,
+}
+
+/// Stored TOTP MFA factor.
+#[derive(Debug, Clone)]
+pub struct MfaFactor {
+    /// Factor UUIDv7.
+    pub id: String,
+    /// Owning user ID.
+    pub user_id: String,
+    /// Owning tenant ID.
+    pub tenant_id: String,
+    /// Label.
+    pub label: String,
+    /// HMAC algorithm.
+    pub algorithm: TotpAlgorithm,
+    /// Raw secret bytes.
+    pub secret_bytes: Vec<u8>,
+    /// SHA-256 hashes of remaining single-use recovery codes.
+    pub recovery_code_hashes: Vec<String>,
+    /// Verified by confirming a live TOTP code.
+    pub verified: bool,
+    /// Active flag.
+    pub enabled: bool,
+    /// Highest consumed TOTP step to prevent replay.
+    pub last_used_step: Option<u64>,
+}
+
+/// Response returned once on MFA enrolment (`POST /api/v1/auth/mfa/enrol`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MfaEnrolResponse {
+    /// Factor ID.
+    pub factor_id: String,
+    /// Base32-encoded TOTP secret (shown once).
+    pub secret_base32: String,
+    /// `otpauth://` provisioning URI.
+    pub otpauth_uri: String,
+    /// Deterministic Unicode QR code rendered by `palisade_proto::pki::qr`.
+    pub qr_unicode: String,
+    /// 10 single-use recovery codes (shown once).
+    pub recovery_codes: Vec<String>,
+}
+
+/// Server-side session record (only SHA-256 hashes of tokens are stored).
+#[derive(Debug, Clone)]
+pub struct SessionRecord {
+    /// Session UUIDv7.
+    pub id: String,
+    /// Tenant ID.
+    pub tenant_id: String,
+    /// Authenticated user ID.
+    pub user_id: String,
+    /// SHA-256 hex digest of the raw `__Host-palisade_session` cookie value.
+    pub token_hash: String,
+    /// SHA-256 hex digest of the raw `__Host-palisade_csrf` cookie value.
+    pub csrf_token_hash: String,
+    /// Authentication method (`password`, `password+totp`, etc.).
+    pub auth_method: AuthMethod,
+    /// Time of last primary/step-up authentication (epoch seconds).
+    pub auth_time_secs: i64,
+    /// Last activity time (epoch seconds).
+    pub last_active_secs: i64,
+    /// Idle expiry timestamp (epoch seconds).
+    pub idle_expires_secs: i64,
+    /// Absolute expiry timestamp (epoch seconds).
+    pub absolute_expires_secs: i64,
+    /// Client IP bound at creation.
+    pub client_ip: String,
+    /// SHA-256 digest of User-Agent header.
+    pub user_agent_hash: String,
+    /// Revocation timestamp, if revoked.
+    pub revoked_at_secs: Option<i64>,
+}
+
+/// Non-secret session summary for the Active Sessions view.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionSummary {
+    /// Session ID.
+    pub id: String,
+    /// User ID.
+    pub user_id: String,
+    /// Auth method.
+    pub auth_method: String,
+    /// Last primary auth time (epoch seconds).
+    pub auth_time_secs: i64,
+    /// Last activity time (epoch seconds).
+    pub last_active_secs: i64,
+    /// Idle expiry time (epoch seconds).
+    pub idle_expires_secs: i64,
+    /// Absolute expiry time (epoch seconds).
+    pub absolute_expires_secs: i64,
+    /// Bound client IP.
+    pub client_ip: String,
+    /// Whether revoked.
+    pub revoked: bool,
+}
+
+/// Issued session returned on login (raw cookies shown once).
+#[derive(Debug, Clone)]
+pub struct IssuedSession {
+    /// Session summary.
+    pub summary: SessionSummary,
+    /// Raw 256-bit session cookie token.
+    pub raw_session_token: String,
+    /// Raw 256-bit CSRF token.
+    pub raw_csrf_token: String,
+}
+
+/// Unified authenticated principal produced by cookie OR bearer-token auth.
+#[derive(Debug, Clone)]
+pub struct Principal {
+    /// Principal identifier (user UUIDv7 or API token ID).
+    pub id: String,
+    /// Human-readable username / label.
+    pub username: String,
+    /// Display name.
+    pub display_name: String,
+    /// Home tenant ID.
+    pub home_tenant: String,
+    /// Currently selected acting tenant ID (may be child via impersonation).
+    pub acting_tenant: String,
+    /// Impersonated tenant ID when acting on behalf of a child tenant.
+    pub on_behalf_of_tenant: Option<String>,
+    /// Authentication method used.
+    pub auth_method: AuthMethod,
+    /// Actor kind.
+    pub actor_kind: ActorKind,
+    /// Request channel (`Console` for cookie, `Api` for bearer).
+    pub channel: AuditChannel,
+    /// Session ID (if cookie-authenticated).
+    pub session_id: Option<String>,
+    /// API token ID (if bearer-authenticated).
+    pub token_id: Option<String>,
+    /// Time of last primary/step-up auth (epoch seconds).
+    pub auth_time_secs: i64,
+    /// Whether authenticated via browser cookie (triggers CSRF check).
+    pub is_cookie_auth: bool,
+    /// Whether this principal is an instance operator.
+    pub is_instance_operator: bool,
+    /// Effective permissions in `acting_tenant`.
+    pub permissions: PermSet,
+    /// Source IP of this request.
+    pub source_ip: String,
+    /// User-Agent header of this request.
+    pub user_agent: String,
+}
+
+impl Principal {
+    /// Checks whether the principal has authenticated recently enough for a
+    /// step-up protected action.
+    #[must_use]
+    pub const fn has_recent_step_up(&self, now_secs: i64, window_secs: i64) -> bool {
+        now_secs.saturating_sub(self.auth_time_secs) <= window_secs
+    }
+}
+
+/// Login failure reason (generic HTTP messages avoid user enumeration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthError {
+    /// Generic invalid credentials (same error for unknown user, bad password,
+    /// disabled account, or invalid TOTP to prevent enumeration).
+    InvalidCredentials,
+    /// Per-user or per-IP lockout active.
+    LockedOut {
+        /// Seconds remaining until lockout clears.
+        retry_after_secs: i64,
+    },
+    /// User has verified TOTP and must supply a `totp_code` or recovery code.
+    MfaRequired,
+    /// Local password login disabled because tenant is in `sso_only` mode.
+    SsoOnly,
+    /// Session expired, revoked, or IP/UA mismatch.
+    SessionInvalid(&'static str),
+    /// Missing or mismatched CSRF token on a cookie-authenticated mutation.
+    CsrfInvalid,
+    /// Password policy rejection.
+    PasswordPolicy(PasswordPolicyError),
+    /// Duplicate username.
+    DuplicateUser(String),
+    /// User or factor not found.
+    NotFound(String),
+    /// Internal crypto/CSPRNG failure.
+    Internal(&'static str),
+}
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCredentials => f.write_str("invalid credentials"),
+            Self::LockedOut { retry_after_secs } => {
+                write!(
+                    f,
+                    "too many failed login attempts; retry after {retry_after_secs}s"
+                )
+            }
+            Self::MfaRequired => f.write_str("multi-factor authentication code required"),
+            Self::SsoOnly => f.write_str("local login is disabled for this tenant (SSO only)"),
+            Self::SessionInvalid(msg) => f.write_str(msg),
+            Self::CsrfInvalid => f.write_str("missing or invalid CSRF token"),
+            Self::PasswordPolicy(e) => write!(f, "{e}"),
+            Self::DuplicateUser(u) => write!(f, "user '{u}' already exists"),
+            Self::NotFound(m) => f.write_str(m),
+            Self::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LockoutBucket {
+    failures: VecDeque<i64>,
+    lockout_count: u32,
+    locked_until_secs: i64,
+}
+
+impl LockoutBucket {
+    fn prune(&mut self, now_secs: i64) {
+        let cutoff = now_secs - LOCKOUT_WINDOW_SECS;
+        while self.failures.front().is_some_and(|&ts| ts < cutoff) {
+            self.failures.pop_front();
+        }
+    }
+
+    fn remaining_lockout(&self, now_secs: i64) -> Option<i64> {
+        if self.locked_until_secs > now_secs {
+            Some(self.locked_until_secs - now_secs)
+        } else {
+            None
+        }
+    }
+
+    fn record_failure(&mut self, now_secs: i64, threshold: usize) -> Option<i64> {
+        self.prune(now_secs);
+        self.failures.push_back(now_secs);
+        if self.failures.len() >= threshold {
+            let shift = self.lockout_count.min(4);
+            let duration = BASE_LOCKOUT_SECS
+                .saturating_mul(1_i64 << shift)
+                .min(MAX_LOCKOUT_SECS);
+            self.lockout_count = self.lockout_count.saturating_add(1);
+            self.locked_until_secs = now_secs.saturating_add(duration);
+            self.failures.clear();
+            Some(duration)
+        } else {
+            None
+        }
+    }
+
+    fn reset(&mut self) {
+        self.failures.clear();
+        self.lockout_count = 0;
+        self.locked_until_secs = 0;
+    }
+}
+
+#[derive(Debug)]
+struct AuthInner {
+    users: BTreeMap<String, UserAccount>,
+    mfa_factors: BTreeMap<String, MfaFactor>,
+    sessions: BTreeMap<String, SessionRecord>,
+    sessions_by_hash: BTreeMap<String, String>,
+    user_lockouts: BTreeMap<String, LockoutBucket>,
+    ip_lockouts: BTreeMap<String, LockoutBucket>,
+}
+
+/// Thread-safe authentication, MFA, session, and lockout store.
+#[derive(Debug)]
+pub struct AuthStore {
+    params: Argon2Params,
+    dummy_hash: String,
+    inner: Mutex<AuthInner>,
+}
+
+impl AuthStore {
+    /// Creates an [`AuthStore`] with explicit Argon2id parameters and a
+    /// precomputed dummy hash for timing-equalised unknown-user verification.
+    #[must_use]
+    pub fn with_params(params: Argon2Params) -> Self {
+        // Precompute a valid dummy hash with the exact same Argon2id parameters
+        // so unknown-user lookups perform identical cryptographic work.
+        let dummy_hash = hash_password_with_salt(
+            "palisade-dummy-timing-equaliser-secret",
+            b"0123456789abcdef",
+            params,
+        )
+        .unwrap_or_default();
+        Self {
+            params,
+            dummy_hash,
+            inner: Mutex::new(AuthInner {
+                users: BTreeMap::new(),
+                mfa_factors: BTreeMap::new(),
+                sessions: BTreeMap::new(),
+                sessions_by_hash: BTreeMap::new(),
+                user_lockouts: BTreeMap::new(),
+                ip_lockouts: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AuthInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Configured Argon2id parameters.
+    #[must_use]
+    pub const fn params(&self) -> Argon2Params {
+        self.params
+    }
+
+    /// Creates a local user account after enforcing the ≥14-char password policy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_user(
+        &self,
+        id: Uuid7,
+        tenant_id: String,
+        username: String,
+        email: String,
+        display_name: String,
+        password: &str,
+        is_break_glass: bool,
+        is_instance_operator: bool,
+    ) -> Result<UserSummary, AuthError> {
+        validate_password_policy(password, MIN_PASSWORD_LEN).map_err(AuthError::PasswordPolicy)?;
+        let hash = hash_password(password, self.params).map_err(AuthError::Internal)?;
+        let username_norm = username.trim().to_ascii_lowercase();
+        let mut guard = self.lock();
+        if guard
+            .users
+            .values()
+            .any(|u| u.tenant_id == tenant_id && u.username_norm == username_norm)
+        {
+            return Err(AuthError::DuplicateUser(username));
+        }
+        let account = UserAccount {
+            id: id.to_string(),
+            tenant_id,
+            username: username.trim().to_owned(),
+            username_norm,
+            email: email.trim().to_owned(),
+            display_name: display_name.trim().to_owned(),
+            password_hash: hash.clone(),
+            status: AccountStatus::Active,
+            is_break_glass,
+            is_instance_operator,
+            force_password_change: false,
+            password_history: vec![hash],
+            last_login_secs: None,
+            expires_at_secs: None,
+            revision: 1,
+        };
+        let summary = summarize_user(&account, false);
+        guard.users.insert(account.id.clone(), account);
+        Ok(summary)
+    }
+
+    /// Lists all users in `tenant_id`.
+    #[must_use]
+    pub fn list_users(&self, tenant_id: &str) -> Vec<UserSummary> {
+        let guard = self.lock();
+        guard
+            .users
+            .values()
+            .filter(|u| u.tenant_id == tenant_id)
+            .map(|u| {
+                let mfa = guard
+                    .mfa_factors
+                    .values()
+                    .any(|f| f.user_id == u.id && f.enabled && f.verified);
+                summarize_user(u, mfa)
+            })
+            .collect()
+    }
+
+    /// Looks up one user by ID.
+    #[must_use]
+    pub fn get_user(&self, user_id: &str) -> Option<UserAccount> {
+        self.lock().users.get(user_id).cloned()
+    }
+
+    /// Starts TOTP enrolment for `user_id`, returning secret, `otpauth://` URI,
+    /// Unicode QR code, and 10 single-use recovery codes (shown once).
+    pub fn enrol_totp(
+        &self,
+        factor_id: Uuid7,
+        user_id: &str,
+        issuer: &str,
+        label: String,
+        alg: TotpAlgorithm,
+    ) -> Result<MfaEnrolResponse, AuthError> {
+        let secret_bytes = random_bytes::<20>().map_err(AuthError::Internal)?.to_vec();
+        let secret_base32 = base32_encode(&secret_bytes);
+        let (recovery_codes, recovery_hashes) =
+            generate_recovery_codes().map_err(AuthError::Internal)?;
+
+        let mut guard = self.lock();
+        let user = guard
+            .users
+            .get(user_id)
+            .ok_or_else(|| AuthError::NotFound(format!("user {user_id} not found")))?;
+        let uri = build_otpauth_uri(issuer, &user.username, &secret_base32, alg);
+        let qr = render_totp_qr(&uri).map_err(|_| AuthError::Internal("QR encoding failed"))?;
+        let factor = MfaFactor {
+            id: factor_id.to_string(),
+            user_id: user.id.clone(),
+            tenant_id: user.tenant_id.clone(),
+            label,
+            algorithm: alg,
+            secret_bytes,
+            recovery_code_hashes: recovery_hashes,
+            verified: false,
+            enabled: true,
+            last_used_step: None,
+        };
+        guard.mfa_factors.insert(factor.id.clone(), factor);
+        Ok(MfaEnrolResponse {
+            factor_id: factor_id.to_string(),
+            secret_base32,
+            otpauth_uri: uri,
+            qr_unicode: qr,
+            recovery_codes,
+        })
+    }
+
+    /// Confirms a pending TOTP factor with a live 6-digit code.
+    pub fn verify_totp_enrolment(
+        &self,
+        user_id: &str,
+        factor_id: &str,
+        code: &str,
+        now_secs: u64,
+    ) -> Result<(), AuthError> {
+        let mut guard = self.lock();
+        let factor = guard
+            .mfa_factors
+            .get_mut(factor_id)
+            .filter(|f| f.user_id == user_id)
+            .ok_or_else(|| AuthError::NotFound("MFA factor not found".to_owned()))?;
+        let step = verify_totp(
+            &factor.secret_bytes,
+            code,
+            now_secs,
+            30,
+            1,
+            factor.last_used_step,
+            factor.algorithm,
+        )
+        .ok_or(AuthError::InvalidCredentials)?;
+        factor.verified = true;
+        factor.last_used_step = Some(step);
+        Ok(())
+    }
+
+    /// Authenticates a local user with password (+ optional TOTP or recovery
+    /// code), enforcing timing equalisation, per-IP and per-user lockouts, and
+    /// SSO-only break-glass policy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn login(
+        &self,
+        tenant_id: &str,
+        username: &str,
+        password: &str,
+        totp_or_recovery: Option<&str>,
+        client_ip: &str,
+        user_agent: &str,
+        sso_only: bool,
+        idle_timeout_secs: i64,
+        absolute_timeout_secs: i64,
+        session_id: Uuid7,
+        now_secs: i64,
+    ) -> Result<(UserAccount, IssuedSession), AuthError> {
+        let uname = username.trim().to_ascii_lowercase();
+        let user_bucket_key = format!("{tenant_id}:{uname}");
+
+        // Check active lockouts before hashing.
+        {
+            let guard = self.lock();
+            if let Some(b) = guard.ip_lockouts.get(client_ip)
+                && let Some(rem) = b.remaining_lockout(now_secs)
+            {
+                return Err(AuthError::LockedOut {
+                    retry_after_secs: rem,
+                });
+            }
+            if let Some(b) = guard.user_lockouts.get(&user_bucket_key)
+                && let Some(rem) = b.remaining_lockout(now_secs)
+            {
+                return Err(AuthError::LockedOut {
+                    retry_after_secs: rem,
+                });
+            }
+        }
+
+        // Snapshot account without holding the mutex across Argon2id hashing.
+        let maybe_user = {
+            let guard = self.lock();
+            guard
+                .users
+                .values()
+                .find(|u| u.tenant_id == tenant_id && u.username_norm == uname)
+                .cloned()
+        };
+
+        // Timing-equalised verification: always run Argon2id even when the
+        // account does not exist.
+        let (pw_ok, needs_upgrade) = match &maybe_user {
+            Some(user) => (
+                verify_password(password, &user.password_hash),
+                needs_rehash(&user.password_hash, self.params),
+            ),
+            None => {
+                let _ = verify_password(password, &self.dummy_hash);
+                (false, false)
+            }
+        };
+
+        let Some(user) = maybe_user else {
+            return Err(self.record_login_failure(&user_bucket_key, client_ip, now_secs));
+        };
+
+        if !pw_ok
+            || user.status != AccountStatus::Active
+            || user.expires_at_secs.is_some_and(|exp| now_secs >= exp)
+        {
+            return Err(self.record_login_failure(&user_bucket_key, client_ip, now_secs));
+        }
+
+        if sso_only && !user.is_break_glass {
+            return Err(AuthError::SsoOnly);
+        }
+
+        // Check verified TOTP factors.
+        let mut auth_method = AuthMethod::Password;
+        {
+            let mut guard = self.lock();
+            let factor_id = guard
+                .mfa_factors
+                .values()
+                .find(|f| f.user_id == user.id && f.enabled && f.verified)
+                .map(|f| f.id.clone());
+
+            if let Some(fid) = factor_id {
+                let Some(code) = totp_or_recovery else {
+                    return Err(AuthError::MfaRequired);
+                };
+                let now_u64 = u64::try_from(now_secs.max(0)).unwrap_or(0);
+                let factor = guard
+                    .mfa_factors
+                    .get_mut(&fid)
+                    .ok_or(AuthError::InvalidCredentials)?;
+                let totp_step = verify_totp(
+                    &factor.secret_bytes,
+                    code,
+                    now_u64,
+                    30,
+                    1,
+                    factor.last_used_step,
+                    factor.algorithm,
+                );
+                if let Some(step) = totp_step {
+                    factor.last_used_step = Some(step);
+                    auth_method = AuthMethod::PasswordTotp;
+                } else {
+                    // Try single-use recovery code.
+                    let code_hash = sha256_hex(&code.trim().to_ascii_uppercase());
+                    let pos = factor
+                        .recovery_code_hashes
+                        .iter()
+                        .position(|h| ct_eq(h.as_bytes(), code_hash.as_bytes()));
+                    if let Some(idx) = pos {
+                        factor.recovery_code_hashes.remove(idx);
+                        auth_method = AuthMethod::PasswordTotp;
+                    } else {
+                        drop(guard);
+                        return Err(self.record_login_failure(
+                            &user_bucket_key,
+                            client_ip,
+                            now_secs,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Upgrade hash if Argon2id parameters changed.
+        let upgraded_hash = if needs_upgrade {
+            hash_password(password, self.params).ok()
+        } else {
+            None
+        };
+
+        let raw_session_token = random_token_256().map_err(AuthError::Internal)?;
+        let raw_csrf_token = random_token_256().map_err(AuthError::Internal)?;
+        let token_hash = sha256_hex(&raw_session_token);
+        let csrf_token_hash = sha256_hex(&raw_csrf_token);
+
+        let record = SessionRecord {
+            id: session_id.to_string(),
+            tenant_id: user.tenant_id.clone(),
+            user_id: user.id.clone(),
+            token_hash: token_hash.clone(),
+            csrf_token_hash,
+            auth_method,
+            auth_time_secs: now_secs,
+            last_active_secs: now_secs,
+            idle_expires_secs: now_secs.saturating_add(idle_timeout_secs),
+            absolute_expires_secs: now_secs.saturating_add(absolute_timeout_secs),
+            client_ip: client_ip.to_owned(),
+            user_agent_hash: sha256_hex(user_agent),
+            revoked_at_secs: None,
+        };
+        let summary = summarize_session(&record);
+
+        let updated_user = {
+            let mut guard = self.lock();
+            if let Some(b) = guard.user_lockouts.get_mut(&user_bucket_key) {
+                b.reset();
+            }
+            if let Some(u) = guard.users.get_mut(&user.id) {
+                u.last_login_secs = Some(now_secs);
+                if let Some(h) = upgraded_hash {
+                    u.password_hash = h;
+                }
+            }
+            guard.sessions_by_hash.insert(token_hash, record.id.clone());
+            guard.sessions.insert(record.id.clone(), record);
+            guard.users.get(&user.id).cloned().unwrap_or(user)
+        };
+
+        Ok((
+            updated_user,
+            IssuedSession {
+                summary,
+                raw_session_token,
+                raw_csrf_token,
+            },
+        ))
+    }
+
+    fn record_login_failure(
+        &self,
+        user_bucket_key: &str,
+        client_ip: &str,
+        now_secs: i64,
+    ) -> AuthError {
+        let mut guard = self.lock();
+        let ip_lock = guard
+            .ip_lockouts
+            .entry(client_ip.to_owned())
+            .or_default()
+            .record_failure(now_secs, MAX_IP_FAILURES);
+        let user_lock = guard
+            .user_lockouts
+            .entry(user_bucket_key.to_owned())
+            .or_default()
+            .record_failure(now_secs, MAX_USER_FAILURES);
+        if let Some(rem) = ip_lock.or(user_lock) {
+            AuthError::LockedOut {
+                retry_after_secs: rem,
+            }
+        } else {
+            AuthError::InvalidCredentials
+        }
+    }
+
+    /// Validates a session cookie token, checks idle/absolute expiry, IP
+    /// binding, and User-Agent binding, and refreshes the idle expiry sliding
+    /// window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authenticate_session(
+        &self,
+        raw_session_token: &str,
+        client_ip: &str,
+        user_agent: &str,
+        ip_binding: SessionIpBinding,
+        check_ua: bool,
+        idle_timeout_secs: i64,
+        now_secs: i64,
+    ) -> Result<(UserAccount, SessionRecord), AuthError> {
+        let hash = sha256_hex(raw_session_token);
+        let mut guard = self.lock();
+        let Some(sess_id) = guard.sessions_by_hash.get(&hash).cloned() else {
+            return Err(AuthError::SessionInvalid("invalid session"));
+        };
+        let Some(sess) = guard.sessions.get_mut(&sess_id) else {
+            return Err(AuthError::SessionInvalid("invalid session"));
+        };
+        if sess.revoked_at_secs.is_some() {
+            return Err(AuthError::SessionInvalid("session revoked"));
+        }
+        if now_secs >= sess.absolute_expires_secs {
+            sess.revoked_at_secs = Some(now_secs);
+            return Err(AuthError::SessionInvalid(
+                "session absolute lifetime expired",
+            ));
+        }
+        if now_secs >= sess.idle_expires_secs {
+            sess.revoked_at_secs = Some(now_secs);
+            return Err(AuthError::SessionInvalid("session idle timeout expired"));
+        }
+        if !ip_matches_binding(ip_binding, &sess.client_ip, client_ip) {
+            sess.revoked_at_secs = Some(now_secs);
+            return Err(AuthError::SessionInvalid("session IP address changed"));
+        }
+        if check_ua && !sess.user_agent_hash.is_empty() {
+            let ua_hash = sha256_hex(user_agent);
+            if !ct_eq(sess.user_agent_hash.as_bytes(), ua_hash.as_bytes()) {
+                sess.revoked_at_secs = Some(now_secs);
+                return Err(AuthError::SessionInvalid("session user agent changed"));
+            }
+        }
+        sess.last_active_secs = now_secs;
+        sess.idle_expires_secs = now_secs
+            .saturating_add(idle_timeout_secs)
+            .min(sess.absolute_expires_secs);
+        let session_snapshot = sess.clone();
+        let user = guard
+            .users
+            .get(&session_snapshot.user_id)
+            .filter(|u| u.status == AccountStatus::Active)
+            .cloned()
+            .ok_or(AuthError::SessionInvalid("account disabled"))?;
+        Ok((user, session_snapshot))
+    }
+
+    /// Verifies double-submit CSRF token for cookie-authenticated mutations.
+    pub fn verify_csrf(
+        &self,
+        session: &SessionRecord,
+        csrf_cookie: Option<&str>,
+        csrf_header: Option<&str>,
+    ) -> Result<(), AuthError> {
+        let (Some(cookie_val), Some(header_val)) = (csrf_cookie, csrf_header) else {
+            return Err(AuthError::CsrfInvalid);
+        };
+        if cookie_val.is_empty() || !ct_eq(cookie_val.as_bytes(), header_val.as_bytes()) {
+            return Err(AuthError::CsrfInvalid);
+        }
+        let hashed = sha256_hex(header_val);
+        if !ct_eq(hashed.as_bytes(), session.csrf_token_hash.as_bytes()) {
+            return Err(AuthError::CsrfInvalid);
+        }
+        Ok(())
+    }
+
+    /// Refreshes `auth_time_secs` on an active session after verifying the
+    /// user's password (and TOTP if enrolled) for step-up authentication (#130).
+    pub fn step_up_session(
+        &self,
+        session_id: &str,
+        password: &str,
+        totp_code_opt: Option<&str>,
+        now_secs: i64,
+    ) -> Result<(), AuthError> {
+        let (user_id, password_hash) = {
+            let guard = self.lock();
+            let sess = guard
+                .sessions
+                .get(session_id)
+                .ok_or(AuthError::SessionInvalid("invalid session"))?;
+            let user = guard
+                .users
+                .get(&sess.user_id)
+                .ok_or(AuthError::InvalidCredentials)?;
+            (user.id.clone(), user.password_hash.clone())
+        };
+
+        if !verify_password(password, &password_hash) {
+            return Err(AuthError::InvalidCredentials);
+        }
+
+        let mut guard = self.lock();
+        let factor_id = guard
+            .mfa_factors
+            .values()
+            .find(|f| f.user_id == user_id && f.enabled && f.verified)
+            .map(|f| f.id.clone());
+        if let Some(fid) = factor_id {
+            let code = totp_code_opt.ok_or(AuthError::MfaRequired)?;
+            let now_u64 = u64::try_from(now_secs.max(0)).unwrap_or(0);
+            let factor = guard
+                .mfa_factors
+                .get_mut(&fid)
+                .ok_or(AuthError::InvalidCredentials)?;
+            let step = verify_totp(
+                &factor.secret_bytes,
+                code,
+                now_u64,
+                30,
+                1,
+                factor.last_used_step,
+                factor.algorithm,
+            )
+            .ok_or(AuthError::InvalidCredentials)?;
+            factor.last_used_step = Some(step);
+        }
+        let sess = guard
+            .sessions
+            .get_mut(session_id)
+            .ok_or(AuthError::SessionInvalid("invalid session"))?;
+        sess.auth_time_secs = now_secs;
+        Ok(())
+    }
+
+    /// Revokes one session by ID.
+    pub fn revoke_session(&self, session_id: &str, now_secs: i64) -> bool {
+        let mut guard = self.lock();
+        if let Some(s) = guard.sessions.get_mut(session_id)
+            && s.revoked_at_secs.is_none()
+        {
+            s.revoked_at_secs = Some(now_secs);
+            return true;
+        }
+        false
+    }
+
+    /// Revokes every active session belonging to `user_id` ("logout everywhere").
+    pub fn revoke_all_user_sessions(&self, user_id: &str, now_secs: i64) -> usize {
+        let mut guard = self.lock();
+        let mut count = 0usize;
+        for s in guard.sessions.values_mut() {
+            if s.user_id == user_id && s.revoked_at_secs.is_none() {
+                s.revoked_at_secs = Some(now_secs);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Lists all sessions belonging to `user_id`.
+    #[must_use]
+    pub fn list_user_sessions(&self, user_id: &str) -> Vec<SessionSummary> {
+        self.lock()
+            .sessions
+            .values()
+            .filter(|s| s.user_id == user_id)
+            .map(summarize_session)
+            .collect()
+    }
+
+    /// Disables accounts inactive for at least `inactive_days` (default 45,
+    /// ISM-1648) and revokes their active sessions. Returns disabled user IDs.
+    pub fn disable_inactive_accounts(&self, inactive_days: i64, now_secs: i64) -> Vec<String> {
+        let threshold = inactive_days.saturating_mul(86_400);
+        let mut guard = self.lock();
+        let mut disabled = Vec::new();
+        for user in guard.users.values_mut() {
+            if user.status != AccountStatus::Active || user.is_break_glass {
+                continue;
+            }
+            if let Some(last) = user.last_login_secs
+                && now_secs.saturating_sub(last) >= threshold
+            {
+                user.status = AccountStatus::Disabled;
+                disabled.push(user.id.clone());
+            }
+        }
+        for uid in &disabled {
+            for s in guard.sessions.values_mut() {
+                if &s.user_id == uid && s.revoked_at_secs.is_none() {
+                    s.revoked_at_secs = Some(now_secs);
+                }
+            }
+        }
+        disabled
+    }
+}
+
+fn summarize_user(u: &UserAccount, mfa_enabled: bool) -> UserSummary {
+    UserSummary {
+        id: u.id.clone(),
+        tenant_id: u.tenant_id.clone(),
+        username: u.username.clone(),
+        email: u.email.clone(),
+        display_name: u.display_name.clone(),
+        status: u.status,
+        is_break_glass: u.is_break_glass,
+        is_instance_operator: u.is_instance_operator,
+        mfa_enabled,
+        last_login_secs: u.last_login_secs,
+        revision: u.revision,
+    }
+}
+
+fn summarize_session(s: &SessionRecord) -> SessionSummary {
+    SessionSummary {
+        id: s.id.clone(),
+        user_id: s.user_id.clone(),
+        auth_method: s.auth_method.as_str().to_owned(),
+        auth_time_secs: s.auth_time_secs,
+        last_active_secs: s.last_active_secs,
+        idle_expires_secs: s.idle_expires_secs,
+        absolute_expires_secs: s.absolute_expires_secs,
+        client_ip: s.client_ip.clone(),
+        revoked: s.revoked_at_secs.is_some(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_uuid(n: u8) -> Uuid7 {
+        let mut bytes = [n; 16];
+        bytes[6] = 0x70 | (n & 0x0f);
+        bytes[8] = 0x80 | (n & 0x3f);
+        Uuid7::from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn password_policy_and_argon2id_upgrade() {
+        assert_eq!(
+            validate_password_policy("short123", 14),
+            Err(PasswordPolicyError::TooShort { min: 14 })
+        );
+        assert_eq!(
+            validate_password_policy("password123456", 14),
+            Err(PasswordPolicyError::Breached)
+        );
+        let good = "a-strong-passphrase-for-palisade";
+        assert!(validate_password_policy(good, 14).is_ok());
+
+        let old_params = Argon2Params {
+            memory_kib: 512,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let new_params = Argon2Params::for_tests();
+        let hash = hash_password(good, old_params).unwrap();
+        assert!(verify_password(good, &hash));
+        assert!(!verify_password("wrong-passphrase-for-palisade", &hash));
+        assert!(needs_rehash(&hash, new_params));
+        assert!(!needs_rehash(&hash, old_params));
+    }
+
+    #[test]
+    fn rfc_6238_totp_test_vectors() {
+        // RFC 6238 Appendix B test vector for SHA-1 (8 digits) & SHA-256 (8 digits).
+        let secret_sha1 = b"12345678901234567890";
+        assert_eq!(
+            totp_code(secret_sha1, 59, 30, 8, TotpAlgorithm::Sha1),
+            94_287_082
+        );
+        assert_eq!(
+            totp_code(secret_sha1, 1_111_111_109, 30, 8, TotpAlgorithm::Sha1),
+            7_081_804
+        );
+        assert_eq!(
+            totp_code(secret_sha1, 1_234_567_890, 30, 8, TotpAlgorithm::Sha1),
+            89_005_924
+        );
+
+        let secret_sha256 = b"12345678901234567890123456789012";
+        assert_eq!(
+            totp_code(secret_sha256, 59, 30, 8, TotpAlgorithm::Sha256),
+            46_119_246
+        );
+
+        // Base32 round-trip.
+        let encoded = base32_encode(secret_sha1);
+        assert_eq!(base32_decode(&encoded).unwrap(), secret_sha1);
+    }
+
+    #[test]
+    fn totp_enrolment_qr_recovery_and_replay_protection() {
+        let store = AuthStore::with_params(Argon2Params::for_tests());
+        let user = store
+            .create_user(
+                test_uuid(1),
+                "t1".to_owned(),
+                "alice".to_owned(),
+                "alice@example.test".to_owned(),
+                "Alice".to_owned(),
+                "correct-palisade-passphrase-1",
+                false,
+                false,
+            )
+            .unwrap();
+
+        let enrol = store
+            .enrol_totp(
+                test_uuid(2),
+                &user.id,
+                "Palisade",
+                "Phone".to_owned(),
+                TotpAlgorithm::Sha1,
+            )
+            .unwrap();
+        assert_eq!(enrol.recovery_codes.len(), 10);
+        assert!(
+            enrol
+                .otpauth_uri
+                .starts_with("otpauth://totp/Palisade:alice")
+        );
+        assert!(!enrol.qr_unicode.is_empty());
+
+        let secret = base32_decode(&enrol.secret_base32).unwrap();
+        let now = 1_700_000_000_u64;
+        let code = format!("{:06}", totp_code(&secret, now, 30, 6, TotpAlgorithm::Sha1));
+        store
+            .verify_totp_enrolment(&user.id, &enrol.factor_id, &code, now)
+            .unwrap();
+
+        // Login without TOTP fails with MfaRequired.
+        let err = store
+            .login(
+                "t1",
+                "alice",
+                "correct-palisade-passphrase-1",
+                None,
+                "198.51.100.5",
+                "ua",
+                false,
+                1800,
+                43200,
+                test_uuid(3),
+                i64::try_from(now).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err, AuthError::MfaRequired);
+
+        // Replaying the exact same step fails.
+        let replay = store
+            .login(
+                "t1",
+                "alice",
+                "correct-palisade-passphrase-1",
+                Some(&code),
+                "198.51.100.5",
+                "ua",
+                false,
+                1800,
+                43200,
+                test_uuid(4),
+                i64::try_from(now).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(replay, AuthError::InvalidCredentials);
+
+        // Recovery code works once, then fails on second use.
+        let (_, issued) = store
+            .login(
+                "t1",
+                "alice",
+                "correct-palisade-passphrase-1",
+                Some(&enrol.recovery_codes[0]),
+                "198.51.100.5",
+                "ua",
+                false,
+                1800,
+                43200,
+                test_uuid(5),
+                i64::try_from(now + 30).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(issued.summary.auth_method, "password+totp");
+
+        let reused = store
+            .login(
+                "t1",
+                "alice",
+                "correct-palisade-passphrase-1",
+                Some(&enrol.recovery_codes[0]),
+                "198.51.100.5",
+                "ua",
+                false,
+                1800,
+                43200,
+                test_uuid(6),
+                i64::try_from(now + 60).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(reused, AuthError::InvalidCredentials);
+    }
+
+    #[test]
+    fn lockout_thresholds_and_ip_binding_and_csrf() {
+        let store = AuthStore::with_params(Argon2Params::for_tests());
+        let user = store
+            .create_user(
+                test_uuid(10),
+                "t1".to_owned(),
+                "bob".to_owned(),
+                "bob@example.test".to_owned(),
+                "Bob".to_owned(),
+                "another-strong-palisade-pass",
+                false,
+                false,
+            )
+            .unwrap();
+
+        // 10 failed logins trigger lockout; unknown user returns identical InvalidCredentials.
+        let unknown_err = store
+            .login(
+                "t1",
+                "nobody",
+                "wrong-password-123456",
+                None,
+                "203.0.113.1",
+                "ua",
+                false,
+                1800,
+                43200,
+                test_uuid(11),
+                1000,
+            )
+            .unwrap_err();
+        assert_eq!(unknown_err, AuthError::InvalidCredentials);
+
+        for i in 0..MAX_USER_FAILURES {
+            let err = store
+                .login(
+                    "t1",
+                    "bob",
+                    "wrong-password-123456",
+                    None,
+                    "203.0.113.2",
+                    "ua",
+                    false,
+                    1800,
+                    43200,
+                    test_uuid(12),
+                    1000 + i64::try_from(i).unwrap(),
+                )
+                .unwrap_err();
+            if i + 1 == MAX_USER_FAILURES {
+                assert!(matches!(err, AuthError::LockedOut { .. }));
+            } else {
+                assert_eq!(err, AuthError::InvalidCredentials);
+            }
+        }
+
+        // After lockout expires, login succeeds.
+        let (_, issued) = store
+            .login(
+                "t1",
+                "bob",
+                "another-strong-palisade-pass",
+                None,
+                "203.0.113.2",
+                "agent-v1",
+                false,
+                1800,
+                43200,
+                test_uuid(13),
+                2000,
+            )
+            .unwrap();
+
+        let (_, sess) = store
+            .authenticate_session(
+                &issued.raw_session_token,
+                "203.0.113.2",
+                "agent-v1",
+                SessionIpBinding::Exact,
+                true,
+                1800,
+                2100,
+            )
+            .unwrap();
+        assert!(
+            store
+                .verify_csrf(
+                    &sess,
+                    Some(&issued.raw_csrf_token),
+                    Some(&issued.raw_csrf_token),
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            store.verify_csrf(&sess, Some(&issued.raw_csrf_token), Some("wrong")),
+            Err(AuthError::CsrfInvalid)
+        );
+
+        // Changing IP ends the session under Exact binding.
+        let ip_err = store
+            .authenticate_session(
+                &issued.raw_session_token,
+                "203.0.113.99",
+                "agent-v1",
+                SessionIpBinding::Exact,
+                true,
+                1800,
+                2101,
+            )
+            .unwrap_err();
+        assert!(matches!(ip_err, AuthError::SessionInvalid(_)));
+        assert!(store.list_user_sessions(&user.id)[0].revoked);
+    }
+}
