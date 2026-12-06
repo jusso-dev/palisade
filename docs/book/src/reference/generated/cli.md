@@ -315,6 +315,7 @@ Commands:
   explain       Explain the active policy decision for a file and record its redacted trace
   agent         Inspect and administer the installed endpoint agent (#67)
   policy        Manage or test policies
+  native        Compile, validate, merge, and inspect OS-native code integrity and legacy rule-collection policies
   inbox         List, inspect and triage applications on the admin listener
   recommend     Run, list, inspect, accept and dismiss rule recommendations on the admin listener
   verify        Verify a release MSI or inspect and verify a script offline (`pal verify script`)
@@ -1134,6 +1135,304 @@ Options:
       --var <NAME=VALUE>           Path variable binding as `NAME=VALUE` (repeatable, for example `--var PROGRAMFILES=C:\Program Files`)
       --json                       Print structured JSON with per-item decisions, full decision traces, and `unsimulatable` rule warnings
   -h, --help                       Print help
+```
+
+## `pal native`
+
+```text
+Compile, validate, merge, and inspect OS-native code integrity and legacy rule-collection policies
+
+Usage: pal native <COMMAND>
+
+Commands:
+  ci        OS code integrity policy translation, XML, merge, and binary `.cip` tools
+  rulecoll  Legacy rule-collection XML emission and validation tools
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal native ci`
+
+```text
+OS code integrity policy translation, XML, merge, and binary `.cip` tools
+
+Usage: pal native ci <COMMAND>
+
+Commands:
+  emit      Translate a Palisade YAML/JSON policy into a deterministic code integrity XML policy
+  validate  Parse and validate a code integrity XML policy (schema and referential integrity)
+  parse     Parse a code integrity XML policy into Palisade's canonical IR
+  merge     Deterministically merge two or more code integrity XML policies
+  compile   Compile a code integrity XML policy into a binary `.cip` file using the pure-Rust codec
+  inspect   Inspect a compiled `.cip` or PKCS#7-wrapped `.p7b` binary policy
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal native ci emit`
+
+```text
+Translate a Palisade YAML/JSON policy into a deterministic code integrity XML policy
+
+Usage: pal native ci emit [OPTIONS] <POLICY>
+
+Arguments:
+  <POLICY>
+          Palisade YAML or JSON policy source file
+
+Options:
+      --target <TARGET>
+          Target OS capability profile (`win11-24h2`, `win10-22h2`, `server-2022`, `server-2025`, `server-2019`)
+          
+          [default: win11-24h2]
+
+  -o, --out <PATH>
+          Write emitted XML to this path (writes to stdout if omitted)
+
+      --mode <MODE>
+          Override policy enforcement mode (`audit` or `enforce`)
+
+          Possible values:
+          - audit:   Audit only (log without blocking)
+          - enforce: Enforcing allowlist
+
+      --profile <PROFILE>
+          Translation fallback profile preset
+
+          Possible values:
+          - standard: Standard fallback ladder (`FilePublisher -> Publisher -> Hash`)
+          - strict:   Strict Essential Eight ladder (`FilePublisher -> Hash`)
+          - drivers:  Kernel driver ladder (`CertifiedDriverFilePublisher -> FilePublisher -> Hash`)
+          
+          [default: standard]
+
+      --encoding <ENCODING>
+          Output XML character encoding
+
+          Possible values:
+          - utf8:  UTF-8 without BOM
+          - utf16: UTF-16LE with BOM
+          
+          [default: utf8]
+
+      --line-ending <LINE_ENDING>
+          Output XML line ending style
+
+          Possible values:
+          - lf:   Unix LF (`\n`)
+          - crlf: Windows CRLF (`\r\n`)
+          
+          [default: lf]
+
+      --annotate
+          Emit `<!-- palisade: rule=<id> ... -->` attribution comments in XML
+
+      --on-untranslatable <ON_UNTRANSLATABLE>
+          Action when encountering rules that cannot be represented natively
+
+          Possible values:
+          - error:         Fail compilation with an error
+          - skip-and-warn: Skip the rule and record a warning in the compile report
+          - require-agent: Skip from native policy and mark the policy as requiring agent enforcement
+          
+          [default: skip-and-warn]
+
+      --report-out <PATH>
+          Write the JSON compile report to this path
+
+      --json
+          Emit the compile report summary as JSON to stdout (when `-o` is used)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `pal native ci validate`
+
+```text
+Parse and validate a code integrity XML policy (schema and referential integrity)
+
+Usage: pal native ci validate [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  Code integrity XML policy file
+
+Options:
+      --json  Emit machine-readable JSON findings
+  -h, --help  Print help
+```
+
+## `pal native ci parse`
+
+```text
+Parse a code integrity XML policy into Palisade's canonical IR
+
+Usage: pal native ci parse [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  Code integrity XML policy file
+
+Options:
+      --json  Emit the full IR as JSON
+  -h, --help  Print help
+```
+
+## `pal native ci merge`
+
+```text
+Deterministically merge two or more code integrity XML policies
+
+Usage: pal native ci merge [OPTIONS] <FILES>...
+
+Arguments:
+  <FILES>...
+          Two or more code integrity XML policy files to merge (first supplies base identity)
+
+Options:
+  -o, --out <PATH>
+          Write merged XML to this path (writes to stdout if omitted)
+
+      --encoding <ENCODING>
+          Output XML character encoding
+
+          Possible values:
+          - utf8:  UTF-8 without BOM
+          - utf16: UTF-16LE with BOM
+          
+          [default: utf8]
+
+      --line-ending <LINE_ENDING>
+          Output XML line ending style
+
+          Possible values:
+          - lf:   Unix LF (`\n`)
+          - crlf: Windows CRLF (`\r\n`)
+          
+          [default: lf]
+
+      --annotate
+          Emit attribution comments in the merged XML
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `pal native ci compile`
+
+```text
+Compile a code integrity XML policy into a binary `.cip` file using the pure-Rust codec
+
+Usage: pal native ci compile [OPTIONS] --out <PATH> <FILE>
+
+Arguments:
+  <FILE>  Input code integrity XML policy file
+
+Options:
+  -o, --out <PATH>
+          Output binary `.cip` file path
+      --format-version <FORMAT_VERSION>
+          Explicit `.cip` binary format version (`1..=8`; auto-selected if omitted)
+      --json
+          Print the compiled policy fingerprint as JSON
+  -h, --help
+          Print help
+```
+
+## `pal native ci inspect`
+
+```text
+Inspect a compiled `.cip` or PKCS#7-wrapped `.p7b` binary policy
+
+Usage: pal native ci inspect [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  Binary policy file (`.cip` or `.p7b`)
+
+Options:
+      --json  Emit the decoded fingerprint as JSON
+  -h, --help  Print help
+```
+
+## `pal native rulecoll`
+
+```text
+Legacy rule-collection XML emission and validation tools
+
+Usage: pal native rulecoll <COMMAND>
+
+Commands:
+  emit      Emit a hardened OS baseline or translated legacy rule-collection XML policy
+  validate  Parse and lint a legacy rule-collection XML policy
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal native rulecoll emit`
+
+```text
+Emit a hardened OS baseline or translated legacy rule-collection XML policy
+
+Usage: pal native rulecoll emit [OPTIONS]
+
+Options:
+      --baseline
+          Emit the hardened OS baseline policy (with writable-folder exclusions)
+
+      --policy <PATH>
+          Translate a Palisade YAML/JSON policy into a legacy rule-collection policy
+
+      --mode <MODE>
+          Enforcement mode (`audit` or `enforce`)
+
+          Possible values:
+          - audit:   Audit only (log without blocking)
+          - enforce: Enforcing allowlist
+          
+          [default: audit]
+
+      --no-dll
+          Exclude the DLL collection from the hardened baseline
+
+      --include-admin-wildcard
+          Include the default Administrators wildcard allow rule (not recommended for Essential Eight)
+
+      --fragment <FRAGMENT>
+          Emit only a single `<RuleCollection>` XML fragment suitable for MDM CSP delivery
+
+          Possible values:
+          - exe:               Executable collection (`Exe`)
+          - dll:               Dynamic library collection (`Dll`)
+          - script:            Script collection (`Script`)
+          - msi:               Installer package collection (`Msi`)
+          - appx:              Packaged application collection (`Appx`)
+          - managed-installer: Managed installer collection (`ManagedInstaller`)
+
+  -o, --out <PATH>
+          Write emitted XML to this path (writes to stdout if omitted)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `pal native rulecoll validate`
+
+```text
+Parse and lint a legacy rule-collection XML policy
+
+Usage: pal native rulecoll validate [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  Legacy rule-collection XML policy file
+
+Options:
+      --json  Emit machine-readable JSON findings
+  -h, --help  Print help
 ```
 
 ## `pal inbox`
