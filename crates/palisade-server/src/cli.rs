@@ -961,7 +961,10 @@ async fn serve_async(config: Config) -> ExitCode {
         .map(|s| std::sync::Arc::clone(&s.tokens) as std::sync::Arc<dyn crate::token::TokenStore>)
         .unwrap_or_else(|| std::sync::Arc::new(crate::token::MemoryTokenStore::default()));
     let mgmt_state = crate::mgmt::MgmtState::production(mgmt_tokens, database.clone(), None);
-    server = server.with_routes(ListenerKind::Admin, crate::mgmt::routes::router(mgmt_state));
+    server = server.with_routes(
+        ListenerKind::Admin,
+        crate::mgmt::routes::router(mgmt_state.clone()),
+    );
     let syslog_runtime = match &syslog_settings {
         Some(syslog_cfg) => {
             let store: std::sync::Arc<dyn crate::enrol::EventStore> =
@@ -1005,6 +1008,7 @@ async fn serve_async(config: Config) -> ExitCode {
         None => None,
     };
     let running = server.start();
+    mgmt_state.attach_process_health(running.health().clone());
     let watcher = database
         .clone()
         .map(|db| tokio::spawn(db::watch(db, running.health().clone(), DB_CHECK_INTERVAL)));

@@ -809,6 +809,9 @@ pub enum AuthError {
     },
     /// User has verified TOTP and must supply a `totp_code` or recovery code.
     MfaRequired,
+    /// Tenant requires MFA (`mfa_required = true`), but the user has no
+    /// verified MFA factor enrolled yet.
+    MfaEnrollmentRequired,
     /// Local password login disabled because tenant is in `sso_only` mode.
     SsoOnly,
     /// Session expired, revoked, or IP/UA mismatch.
@@ -836,6 +839,9 @@ impl std::fmt::Display for AuthError {
                 )
             }
             Self::MfaRequired => f.write_str("multi-factor authentication code required"),
+            Self::MfaEnrollmentRequired => {
+                f.write_str("multi-factor authentication enrollment is required for this tenant")
+            }
             Self::SsoOnly => f.write_str("local login is disabled for this tenant (SSO only)"),
             Self::SessionInvalid(msg) => f.write_str(msg),
             Self::CsrfInvalid => f.write_str("missing or invalid CSRF token"),
@@ -843,6 +849,40 @@ impl std::fmt::Display for AuthError {
             Self::DuplicateUser(u) => write!(f, "user '{u}' already exists"),
             Self::NotFound(m) => f.write_str(m),
             Self::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+const MAX_LOCKOUT_BUCKETS: usize = 10_000;
+const LOCKOUT_IDLE_TTL_SECS: i64 = 3600;
+
+fn prune_lockout_map(map: &mut BTreeMap<String, LockoutBucket>, now_secs: i64) {
+    if map.len() < 256 {
+        return;
+    }
+    let idle_cutoff = now_secs - LOCKOUT_IDLE_TTL_SECS;
+    map.retain(|_, b| {
+        if b.remaining_lockout(now_secs).is_some() {
+            return true;
+        }
+        b.prune(now_secs);
+        if !b.failures.is_empty() {
+            return true;
+        }
+        // Keep recent post-lockout backoff state until idle TTL elapses.
+        b.locked_until_secs > idle_cutoff
+    });
+    if map.len() > MAX_LOCKOUT_BUCKETS {
+        // Evict oldest inactive buckets first while preserving active lockouts.
+        let excess = map.len() - MAX_LOCKOUT_BUCKETS;
+        let evict_keys: Vec<String> = map
+            .iter()
+            .filter(|(_, b)| b.remaining_lockout(now_secs).is_none())
+            .take(excess)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in evict_keys {
+            map.remove(&k);
         }
     }
 }
@@ -902,6 +942,69 @@ struct AuthInner {
     sessions_by_hash: BTreeMap<String, String>,
     user_lockouts: BTreeMap<String, LockoutBucket>,
     ip_lockouts: BTreeMap<String, LockoutBucket>,
+}
+
+fn active_lockout_remaining(
+    guard: &AuthInner,
+    user_bucket_key: &str,
+    client_ip: &str,
+    now_secs: i64,
+) -> Option<i64> {
+    let ip_rem = guard
+        .ip_lockouts
+        .get(client_ip)
+        .and_then(|b| b.remaining_lockout(now_secs));
+    let user_rem = guard
+        .user_lockouts
+        .get(user_bucket_key)
+        .and_then(|b| b.remaining_lockout(now_secs));
+    match (ip_rem, user_rem) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Checks all eligible verified MFA factors for a user and consumes the
+/// matching TOTP step or single-use recovery code on that exact factor.
+fn verify_any_factor(
+    guard: &mut AuthInner,
+    eligible_ids: &[String],
+    code: &str,
+    now_secs: i64,
+    allow_recovery: bool,
+) -> bool {
+    let now_u64 = u64::try_from(now_secs.max(0)).unwrap_or(0);
+    for fid in eligible_ids {
+        if let Some(factor) = guard.mfa_factors.get_mut(fid)
+            && let Some(step) = verify_totp(
+                &factor.secret_bytes,
+                code,
+                now_u64,
+                30,
+                1,
+                factor.last_used_step,
+                factor.algorithm,
+            )
+        {
+            factor.last_used_step = Some(step);
+            return true;
+        }
+    }
+    if allow_recovery {
+        let code_hash = sha256_hex(&code.trim().to_ascii_uppercase());
+        for fid in eligible_ids {
+            if let Some(factor) = guard.mfa_factors.get_mut(fid)
+                && let Some(idx) = factor
+                    .recovery_code_hashes
+                    .iter()
+                    .position(|h| ct_eq(h.as_bytes(), code_hash.as_bytes()))
+            {
+                factor.recovery_code_hashes.remove(idx);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Thread-safe authentication, MFA, session, and lockout store.
@@ -1110,21 +1213,49 @@ impl AuthStore {
         session_id: Uuid7,
         now_secs: i64,
     ) -> Result<(UserAccount, IssuedSession), AuthError> {
+        self.login_with_policy(
+            tenant_id,
+            username,
+            password,
+            totp_or_recovery,
+            client_ip,
+            user_agent,
+            sso_only,
+            false,
+            idle_timeout_secs,
+            absolute_timeout_secs,
+            session_id,
+            now_secs,
+        )
+    }
+
+    /// Authenticates a local user enforcing tenant `sso_only` and `mfa_required`
+    /// policies, checking all verified authenticators, and preserving any
+    /// concurrent lockout established during password verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn login_with_policy(
+        &self,
+        tenant_id: &str,
+        username: &str,
+        password: &str,
+        totp_or_recovery: Option<&str>,
+        client_ip: &str,
+        user_agent: &str,
+        sso_only: bool,
+        mfa_required: bool,
+        idle_timeout_secs: i64,
+        absolute_timeout_secs: i64,
+        session_id: Uuid7,
+        now_secs: i64,
+    ) -> Result<(UserAccount, IssuedSession), AuthError> {
         let uname = username.trim().to_ascii_lowercase();
         let user_bucket_key = format!("{tenant_id}:{uname}");
 
         // Check active lockouts before hashing.
         {
             let guard = self.lock();
-            if let Some(b) = guard.ip_lockouts.get(client_ip)
-                && let Some(rem) = b.remaining_lockout(now_secs)
-            {
-                return Err(AuthError::LockedOut {
-                    retry_after_secs: rem,
-                });
-            }
-            if let Some(b) = guard.user_lockouts.get(&user_bucket_key)
-                && let Some(rem) = b.remaining_lockout(now_secs)
+            if let Some(rem) =
+                active_lockout_remaining(&guard, &user_bucket_key, client_ip, now_secs)
             {
                 return Err(AuthError::LockedOut {
                     retry_after_secs: rem,
@@ -1170,60 +1301,7 @@ impl AuthStore {
             return Err(AuthError::SsoOnly);
         }
 
-        // Check verified TOTP factors.
-        let mut auth_method = AuthMethod::Password;
-        {
-            let mut guard = self.lock();
-            let factor_id = guard
-                .mfa_factors
-                .values()
-                .find(|f| f.user_id == user.id && f.enabled && f.verified)
-                .map(|f| f.id.clone());
-
-            if let Some(fid) = factor_id {
-                let Some(code) = totp_or_recovery else {
-                    return Err(AuthError::MfaRequired);
-                };
-                let now_u64 = u64::try_from(now_secs.max(0)).unwrap_or(0);
-                let factor = guard
-                    .mfa_factors
-                    .get_mut(&fid)
-                    .ok_or(AuthError::InvalidCredentials)?;
-                let totp_step = verify_totp(
-                    &factor.secret_bytes,
-                    code,
-                    now_u64,
-                    30,
-                    1,
-                    factor.last_used_step,
-                    factor.algorithm,
-                );
-                if let Some(step) = totp_step {
-                    factor.last_used_step = Some(step);
-                    auth_method = AuthMethod::PasswordTotp;
-                } else {
-                    // Try single-use recovery code.
-                    let code_hash = sha256_hex(&code.trim().to_ascii_uppercase());
-                    let pos = factor
-                        .recovery_code_hashes
-                        .iter()
-                        .position(|h| ct_eq(h.as_bytes(), code_hash.as_bytes()));
-                    if let Some(idx) = pos {
-                        factor.recovery_code_hashes.remove(idx);
-                        auth_method = AuthMethod::PasswordTotp;
-                    } else {
-                        drop(guard);
-                        return Err(self.record_login_failure(
-                            &user_bucket_key,
-                            client_ip,
-                            now_secs,
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Upgrade hash if Argon2id parameters changed.
+        // Upgrade hash if Argon2id parameters changed (before acquiring lock).
         let upgraded_hash = if needs_upgrade {
             hash_password(password, self.params).ok()
         } else {
@@ -1235,25 +1313,58 @@ impl AuthStore {
         let token_hash = sha256_hex(&raw_session_token);
         let csrf_token_hash = sha256_hex(&raw_csrf_token);
 
-        let record = SessionRecord {
-            id: session_id.to_string(),
-            tenant_id: user.tenant_id.clone(),
-            user_id: user.id.clone(),
-            token_hash: token_hash.clone(),
-            csrf_token_hash,
-            auth_method,
-            auth_time_secs: now_secs,
-            last_active_secs: now_secs,
-            idle_expires_secs: now_secs.saturating_add(idle_timeout_secs),
-            absolute_expires_secs: now_secs.saturating_add(absolute_timeout_secs),
-            client_ip: client_ip.to_owned(),
-            user_agent_hash: sha256_hex(user_agent),
-            revoked_at_secs: None,
-        };
-        let summary = summarize_session(&record);
-
-        let updated_user = {
+        // Atomically re-check lockouts, verify any eligible MFA factor, reset
+        // user lockout, and commit the session under one lock so a concurrent
+        // lockout established during Argon2id verification is never bypassed
+        // and no factor is consumed when locked out.
+        let (updated_user, summary) = {
             let mut guard = self.lock();
+            if let Some(rem) =
+                active_lockout_remaining(&guard, &user_bucket_key, client_ip, now_secs)
+            {
+                return Err(AuthError::LockedOut {
+                    retry_after_secs: rem,
+                });
+            }
+
+            let eligible_ids: Vec<String> = guard
+                .mfa_factors
+                .values()
+                .filter(|f| f.user_id == user.id && f.enabled && f.verified)
+                .map(|f| f.id.clone())
+                .collect();
+
+            let mut auth_method = AuthMethod::Password;
+            if !eligible_ids.is_empty() {
+                let Some(code) = totp_or_recovery else {
+                    return Err(AuthError::MfaRequired);
+                };
+                if !verify_any_factor(&mut guard, &eligible_ids, code, now_secs, true) {
+                    drop(guard);
+                    return Err(self.record_login_failure(&user_bucket_key, client_ip, now_secs));
+                }
+                auth_method = AuthMethod::PasswordTotp;
+            } else if mfa_required {
+                return Err(AuthError::MfaEnrollmentRequired);
+            }
+
+            let record = SessionRecord {
+                id: session_id.to_string(),
+                tenant_id: user.tenant_id.clone(),
+                user_id: user.id.clone(),
+                token_hash: token_hash.clone(),
+                csrf_token_hash,
+                auth_method,
+                auth_time_secs: now_secs,
+                last_active_secs: now_secs,
+                idle_expires_secs: now_secs.saturating_add(idle_timeout_secs),
+                absolute_expires_secs: now_secs.saturating_add(absolute_timeout_secs),
+                client_ip: client_ip.to_owned(),
+                user_agent_hash: sha256_hex(user_agent),
+                revoked_at_secs: None,
+            };
+            let summary = summarize_session(&record);
+
             if let Some(b) = guard.user_lockouts.get_mut(&user_bucket_key) {
                 b.reset();
             }
@@ -1265,7 +1376,8 @@ impl AuthStore {
             }
             guard.sessions_by_hash.insert(token_hash, record.id.clone());
             guard.sessions.insert(record.id.clone(), record);
-            guard.users.get(&user.id).cloned().unwrap_or(user)
+            let updated_user = guard.users.get(&user.id).cloned().unwrap_or(user);
+            (updated_user, summary)
         };
 
         Ok((
@@ -1285,6 +1397,8 @@ impl AuthStore {
         now_secs: i64,
     ) -> AuthError {
         let mut guard = self.lock();
+        prune_lockout_map(&mut guard.ip_lockouts, now_secs);
+        prune_lockout_map(&mut guard.user_lockouts, now_secs);
         let ip_lock = guard
             .ip_lockouts
             .entry(client_ip.to_owned())
@@ -1302,6 +1416,27 @@ impl AuthStore {
         } else {
             AuthError::InvalidCredentials
         }
+    }
+
+    /// Returns the home tenant ID for a raw session token without mutating
+    /// sliding expiry state, so callers can load tenant-specific idle/binding
+    /// settings before calling [`Self::authenticate_session`].
+    #[must_use]
+    pub fn session_tenant_for_token(&self, raw_session_token: &str) -> Option<String> {
+        let hash = sha256_hex(raw_session_token);
+        let guard = self.lock();
+        let sess_id = guard.sessions_by_hash.get(&hash)?;
+        guard.sessions.get(sess_id).map(|s| s.tenant_id.clone())
+    }
+
+    /// Returns `(user_id, tenant_id)` for a stored session ID, if it exists.
+    #[must_use]
+    pub fn session_owner(&self, session_id: &str) -> Option<(String, String)> {
+        let guard = self.lock();
+        guard
+            .sessions
+            .get(session_id)
+            .map(|s| (s.user_id.clone(), s.tenant_id.clone()))
     }
 
     /// Validates a session cookie token, checks idle/absolute expiry, IP
@@ -1411,35 +1546,26 @@ impl AuthStore {
         }
 
         let mut guard = self.lock();
-        let factor_id = guard
+        let eligible_ids: Vec<String> = guard
             .mfa_factors
             .values()
-            .find(|f| f.user_id == user_id && f.enabled && f.verified)
-            .map(|f| f.id.clone());
-        if let Some(fid) = factor_id {
+            .filter(|f| f.user_id == user_id && f.enabled && f.verified)
+            .map(|f| f.id.clone())
+            .collect();
+        if !eligible_ids.is_empty() {
             let code = totp_code_opt.ok_or(AuthError::MfaRequired)?;
-            let now_u64 = u64::try_from(now_secs.max(0)).unwrap_or(0);
-            let factor = guard
-                .mfa_factors
-                .get_mut(&fid)
-                .ok_or(AuthError::InvalidCredentials)?;
-            let step = verify_totp(
-                &factor.secret_bytes,
-                code,
-                now_u64,
-                30,
-                1,
-                factor.last_used_step,
-                factor.algorithm,
-            )
-            .ok_or(AuthError::InvalidCredentials)?;
-            factor.last_used_step = Some(step);
+            if !verify_any_factor(&mut guard, &eligible_ids, code, now_secs, true) {
+                return Err(AuthError::InvalidCredentials);
+            }
         }
         let sess = guard
             .sessions
             .get_mut(session_id)
             .ok_or(AuthError::SessionInvalid("invalid session"))?;
         sess.auth_time_secs = now_secs;
+        if !eligible_ids.is_empty() {
+            sess.auth_method = AuthMethod::PasswordTotp;
+        }
         Ok(())
     }
 
@@ -1827,5 +1953,104 @@ mod tests {
             .unwrap_err();
         assert!(matches!(ip_err, AuthError::SessionInvalid(_)));
         assert!(store.list_user_sessions(&user.id)[0].revoked);
+    }
+
+    #[test]
+    fn mfa_required_enforced_and_multiple_verified_totp_factors_supported() {
+        let store = AuthStore::with_params(Argon2Params::for_tests());
+        let user = store
+            .create_user(
+                test_uuid(20),
+                "t1".to_owned(),
+                "mfa-user".to_owned(),
+                "mfa@palisade.test".to_owned(),
+                "MFA User".to_owned(),
+                "super-long-mfa-test-passphrase",
+                false,
+                false,
+            )
+            .unwrap();
+
+        // Tenant with mfa_required=true rejects unenrolled user.
+        let err = store
+            .login_with_policy(
+                "t1",
+                "mfa-user",
+                "super-long-mfa-test-passphrase",
+                None,
+                "198.51.100.10",
+                "browser",
+                false,
+                true,
+                1800,
+                3600,
+                test_uuid(21),
+                1_700_000_000,
+            )
+            .unwrap_err();
+        assert_eq!(err, AuthError::MfaEnrollmentRequired);
+
+        // Enrol and verify TWO separate TOTP factors.
+        let f1 = store
+            .enrol_totp(
+                test_uuid(22),
+                &user.id,
+                "Palisade",
+                "Primary".to_owned(),
+                TotpAlgorithm::Sha1,
+            )
+            .unwrap();
+        let f2 = store
+            .enrol_totp(
+                test_uuid(23),
+                &user.id,
+                "Palisade",
+                "Backup Key".to_owned(),
+                TotpAlgorithm::Sha1,
+            )
+            .unwrap();
+        let s1 = base32_decode(&f1.secret_base32).unwrap();
+        let s2 = base32_decode(&f2.secret_base32).unwrap();
+        let t0 = 1_700_000_000_u64;
+        let c1 = format!("{:06}", totp_code(&s1, t0, 30, 6, TotpAlgorithm::Sha1));
+        let c2 = format!("{:06}", totp_code(&s2, t0, 30, 6, TotpAlgorithm::Sha1));
+        store
+            .verify_totp_enrolment(&user.id, &f1.factor_id, &c1, t0)
+            .unwrap();
+        store
+            .verify_totp_enrolment(&user.id, &f2.factor_id, &c2, t0)
+            .unwrap();
+
+        // Login using the SECOND verified TOTP factor succeeds!
+        let t1 = t0 + 60;
+        let code_f2_login = format!("{:06}", totp_code(&s2, t1, 30, 6, TotpAlgorithm::Sha1));
+        let (_, issued) = store
+            .login_with_policy(
+                "t1",
+                "mfa-user",
+                "super-long-mfa-test-passphrase",
+                Some(&code_f2_login),
+                "198.51.100.10",
+                "browser",
+                false,
+                true,
+                1800,
+                3600,
+                test_uuid(24),
+                i64::try_from(t1).unwrap(),
+            )
+            .unwrap();
+
+        // Step-up using the SECOND verified TOTP factor on the next step succeeds!
+        let t2 = t1 + 60;
+        let code_f2_step = format!("{:06}", totp_code(&s2, t2, 30, 6, TotpAlgorithm::Sha1));
+        store
+            .step_up_session(
+                &issued.summary.id,
+                "super-long-mfa-test-passphrase",
+                Some(&code_f2_step),
+                i64::try_from(t2).unwrap(),
+            )
+            .unwrap();
     }
 }

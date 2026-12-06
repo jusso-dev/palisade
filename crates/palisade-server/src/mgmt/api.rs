@@ -37,10 +37,11 @@ pub const MAX_BATCH_OPS: usize = 500;
 /// Maximum detailed per-item entries returned in a batch response (#185).
 pub const MAX_BATCH_DETAILS: usize = 100;
 
-/// Generates a fresh RFC 9562 UUIDv7 using `now_ms` and the OS CSPRNG.
-#[must_use]
-pub fn new_uuid7(now_ms: u64) -> Uuid7 {
-    let mut bytes = random_bytes::<16>().unwrap_or([0x42; 16]);
+/// Generates a fresh RFC 9562 UUIDv7 using `now_ms` and the OS CSPRNG,
+/// returning an error if the OS CSPRNG fails (never falling back to a fixed
+/// deterministic seed).
+pub fn try_new_uuid7(now_ms: u64) -> Result<Uuid7, &'static str> {
+    let mut bytes = random_bytes::<16>()?;
     let ts = now_ms.to_be_bytes();
     bytes[0] = ts[2];
     bytes[1] = ts[3];
@@ -50,22 +51,18 @@ pub fn new_uuid7(now_ms: u64) -> Uuid7 {
     bytes[5] = ts[7];
     bytes[6] = (bytes[6] & 0x0f) | 0x70;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    // Version and variant bits were set above, so `from_bytes` always succeeds.
-    Uuid7::from_bytes(bytes).unwrap_or_else(|| {
-        let mut fallback = [0u8; 16];
-        fallback[6] = 0x70;
-        fallback[8] = 0x80;
-        // Safety fallback: never reachable.
-        Uuid7::from_bytes(fallback).unwrap_or(bytes_to_fixed_v7())
-    })
+    Uuid7::from_bytes(bytes).ok_or("invalid UUIDv7 bytes")
 }
 
-const fn bytes_to_fixed_v7() -> Uuid7 {
-    let bytes = [0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1];
-    match Uuid7::from_bytes(bytes) {
-        Some(u) => u,
-        None => unreachable!(),
-    }
+/// Generates a fresh RFC 9562 UUIDv7 using `now_ms` and the OS CSPRNG.
+///
+/// # Panics
+/// Panics only if the operating system CSPRNG fails. Request handlers should
+/// prefer [`try_new_uuid7`] / `MgmtState::try_next_id` to propagate errors.
+#[must_use]
+#[allow(clippy::expect_used)]
+pub fn new_uuid7(now_ms: u64) -> Uuid7 {
+    try_new_uuid7(now_ms).expect("OS CSPRNG unavailable for UUIDv7 generation")
 }
 
 /// Validates a human-readable display name (1..=100 chars, no ASCII control
@@ -274,20 +271,86 @@ pub enum IdempotencyCheck {
     },
     /// Same key reused with a different request body -> return `422`.
     BodyMismatch,
+    /// Same key is currently in flight in another concurrent request -> return `409`.
+    InFlight,
+}
+
+#[derive(Debug, Clone)]
+enum StoredIdempotencyState {
+    InFlight {
+        request_hash: String,
+        expires_at_secs: i64,
+    },
+    Completed(StoredIdempotency),
 }
 
 /// Thread-safe 24-hour `Idempotency-Key` store scoped by `(tenant, principal, key)`.
 #[derive(Debug, Default)]
 pub struct IdempotencyStore {
-    entries: Mutex<BTreeMap<(String, String, String), StoredIdempotency>>,
+    entries: Mutex<BTreeMap<(String, String, String), StoredIdempotencyState>>,
 }
 
 impl IdempotencyStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<(String, String, String), StoredIdempotency>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<(String, String, String), StoredIdempotencyState>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Checks whether `(tenant_id, principal_id, key)` was already executed.
+    /// Atomically checks whether `(tenant_id, principal_id, key)` was already
+    /// executed or is in flight, claiming a fresh key under the same lock so
+    /// concurrent duplicates cannot both execute.
+    #[must_use]
+    pub fn check_and_claim(
+        &self,
+        tenant_id: &str,
+        principal_id: &str,
+        key: &str,
+        request_body_hash: &str,
+        now_secs: i64,
+    ) -> IdempotencyCheck {
+        let mut guard = self.lock();
+        guard.retain(|_, v| match v {
+            StoredIdempotencyState::InFlight {
+                expires_at_secs, ..
+            } => *expires_at_secs > now_secs,
+            StoredIdempotencyState::Completed(c) => c.expires_at_secs > now_secs,
+        });
+        let k = (
+            tenant_id.to_owned(),
+            principal_id.to_owned(),
+            key.to_owned(),
+        );
+        match guard.get(&k) {
+            None => {
+                guard.insert(
+                    k,
+                    StoredIdempotencyState::InFlight {
+                        request_hash: request_body_hash.to_owned(),
+                        expires_at_secs: now_secs.saturating_add(300),
+                    },
+                );
+                IdempotencyCheck::Fresh
+            }
+            Some(StoredIdempotencyState::InFlight { request_hash, .. }) => {
+                if request_hash == request_body_hash {
+                    IdempotencyCheck::InFlight
+                } else {
+                    IdempotencyCheck::BodyMismatch
+                }
+            }
+            Some(StoredIdempotencyState::Completed(entry))
+                if entry.request_hash == request_body_hash =>
+            {
+                IdempotencyCheck::Replay {
+                    status: entry.status,
+                    body: entry.body.clone(),
+                }
+            }
+            Some(StoredIdempotencyState::Completed(_)) => IdempotencyCheck::BodyMismatch,
+        }
+    }
+
+    /// Checks whether `(tenant_id, principal_id, key)` was already executed
+    /// without mutating state.
     #[must_use]
     pub fn check(
         &self,
@@ -298,7 +361,12 @@ impl IdempotencyStore {
         now_secs: i64,
     ) -> IdempotencyCheck {
         let mut guard = self.lock();
-        guard.retain(|_, v| v.expires_at_secs > now_secs);
+        guard.retain(|_, v| match v {
+            StoredIdempotencyState::InFlight {
+                expires_at_secs, ..
+            } => *expires_at_secs > now_secs,
+            StoredIdempotencyState::Completed(c) => c.expires_at_secs > now_secs,
+        });
         let k = (
             tenant_id.to_owned(),
             principal_id.to_owned(),
@@ -306,11 +374,36 @@ impl IdempotencyStore {
         );
         match guard.get(&k) {
             None => IdempotencyCheck::Fresh,
-            Some(entry) if entry.request_hash == request_body_hash => IdempotencyCheck::Replay {
-                status: entry.status,
-                body: entry.body.clone(),
-            },
-            Some(_) => IdempotencyCheck::BodyMismatch,
+            Some(StoredIdempotencyState::InFlight { request_hash, .. }) => {
+                if request_hash == request_body_hash {
+                    IdempotencyCheck::InFlight
+                } else {
+                    IdempotencyCheck::BodyMismatch
+                }
+            }
+            Some(StoredIdempotencyState::Completed(entry))
+                if entry.request_hash == request_body_hash =>
+            {
+                IdempotencyCheck::Replay {
+                    status: entry.status,
+                    body: entry.body.clone(),
+                }
+            }
+            Some(StoredIdempotencyState::Completed(_)) => IdempotencyCheck::BodyMismatch,
+        }
+    }
+
+    /// Releases an in-flight claim when the operation fails before completing,
+    /// allowing a safe retry with the same key.
+    pub fn release(&self, tenant_id: &str, principal_id: &str, key: &str) {
+        let mut guard = self.lock();
+        let k = (
+            tenant_id.to_owned(),
+            principal_id.to_owned(),
+            key.to_owned(),
+        );
+        if matches!(guard.get(&k), Some(StoredIdempotencyState::InFlight { .. })) {
+            guard.remove(&k);
         }
     }
 
@@ -333,12 +426,12 @@ impl IdempotencyStore {
                 principal_id.to_owned(),
                 key.to_owned(),
             ),
-            StoredIdempotency {
+            StoredIdempotencyState::Completed(StoredIdempotency {
                 request_hash: request_body_hash,
                 status,
                 body,
                 expires_at_secs: now_secs.saturating_add(IDEMPOTENCY_TTL_SECS),
-            },
+            }),
         );
     }
 }
@@ -488,13 +581,44 @@ impl JobStore {
         job
     }
 
-    /// Marks a job succeeded with its result payload.
+    /// Marks a queued job as running. Returns `None` if the job was already
+    /// cancelled or finalized.
+    pub fn mark_running(&self, job_id: &str, progress: u8) -> Option<BackgroundJob> {
+        let mut guard = self.lock();
+        let job = guard.get_mut(job_id)?;
+        if job.status != JobStatus::Queued {
+            return None;
+        }
+        job.status = JobStatus::Running;
+        job.progress = progress.min(99);
+        Some(job.clone())
+    }
+
+    /// Marks an active (`Queued` or `Running`) job succeeded with its result
+    /// payload. Never overwrites a `Cancelled` or already-finalized job.
     pub fn complete(&self, job_id: &str, result: Value, now_secs: i64) -> Option<BackgroundJob> {
         let mut guard = self.lock();
         let job = guard.get_mut(job_id)?;
+        if !matches!(job.status, JobStatus::Queued | JobStatus::Running) {
+            return None;
+        }
         job.status = JobStatus::Succeeded;
         job.progress = 100;
         job.result = Some(result);
+        job.finished_at_secs = Some(now_secs);
+        Some(job.clone())
+    }
+
+    /// Marks an active (`Queued` or `Running`) job failed with a problem detail.
+    /// Never overwrites a `Cancelled` or already-finalized job.
+    pub fn fail(&self, job_id: &str, problem: String, now_secs: i64) -> Option<BackgroundJob> {
+        let mut guard = self.lock();
+        let job = guard.get_mut(job_id)?;
+        if !matches!(job.status, JobStatus::Queued | JobStatus::Running) {
+            return None;
+        }
+        job.status = JobStatus::Failed;
+        job.problem = Some(problem);
         job.finished_at_secs = Some(now_secs);
         Some(job.clone())
     }
@@ -609,6 +733,8 @@ impl RateLimiter {
 
     /// Records a request for `(client_ip, route_class)` against `max_requests`.
     /// Returns `Ok(())` if permitted or `Err(retry_after_secs)` when limited.
+    /// Reclaims inactive expired buckets in bounded passes so one-off clients
+    /// cannot leak memory across the lifetime of the process.
     pub fn check_and_record(
         &self,
         client_ip: &str,
@@ -616,11 +742,35 @@ impl RateLimiter {
         max_requests: usize,
         now_secs: i64,
     ) -> Result<(), i64> {
+        const CLEANUP_THRESHOLD: usize = 256;
+        const MAX_BUCKETS: usize = 10_000;
+
         let mut guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let cutoff = now_secs - self.window_secs;
+        if guard.len() >= CLEANUP_THRESHOLD {
+            guard.retain(|_, q| {
+                while q.front().is_some_and(|&ts| ts <= cutoff) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if guard.len() > MAX_BUCKETS {
+                // Evict oldest inactive/low-activity buckets beyond cap.
+                let excess = guard.len() - MAX_BUCKETS;
+                let keys: Vec<(String, String)> = guard
+                    .iter()
+                    .filter(|(_, q)| q.back().is_none_or(|&ts| ts <= cutoff))
+                    .take(excess)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in keys {
+                    guard.remove(&k);
+                }
+            }
+        }
         let q = guard
             .entry((client_ip.to_owned(), route_class.to_owned()))
             .or_default();
-        let cutoff = now_secs - self.window_secs;
         while q.front().is_some_and(|&ts| ts <= cutoff) {
             q.pop_front();
         }
@@ -871,7 +1021,8 @@ impl LegalHoldStore {
     }
 
     /// Returns an active legal hold blocking deletion of `(kind, target_id)` or
-    /// the entire tenant, if any exists.
+    /// the entire tenant, using the same ASCII case-insensitive comparison as
+    /// privacy deletion.
     #[must_use]
     pub fn active_hold_for(
         &self,
@@ -885,7 +1036,42 @@ impl LegalHoldStore {
                 h.tenant_id == tenant_id
                     && h.active
                     && (h.target_kind == LegalHoldTargetKind::Tenant
-                        || (h.target_kind == kind && h.target_id == target_id))
+                        || (h.target_kind == kind && h.target_id.eq_ignore_ascii_case(target_id)))
+            })
+            .cloned()
+    }
+
+    /// Returns an active legal hold blocking deletion of `(kind, target_id)`
+    /// across the tenant, equivalent subject identifiers found on matching
+    /// event rows, and any groups those rows or the subject belong to.
+    #[must_use]
+    pub fn active_hold_for_subject_and_rows(
+        &self,
+        tenant_id: &str,
+        kind: LegalHoldTargetKind,
+        target_id: &str,
+        equivalent_subject_ids: &[String],
+        group_ids: &[String],
+    ) -> Option<LegalHold> {
+        self.lock()
+            .values()
+            .find(|h| {
+                if h.tenant_id != tenant_id || !h.active {
+                    return false;
+                }
+                match h.target_kind {
+                    LegalHoldTargetKind::Tenant => true,
+                    LegalHoldTargetKind::Group => group_ids
+                        .iter()
+                        .any(|gid| h.target_id.eq_ignore_ascii_case(gid)),
+                    other if other == kind => {
+                        h.target_id.eq_ignore_ascii_case(target_id)
+                            || equivalent_subject_ids
+                                .iter()
+                                .any(|alt| h.target_id.eq_ignore_ascii_case(alt))
+                    }
+                    _ => false,
+                }
             })
             .cloned()
     }
@@ -1017,6 +1203,49 @@ impl EventSearchStore {
             .collect()
     }
 
+    /// Collects equivalent subject identifiers and group IDs from stored rows
+    /// matching `(subject_kind, subject_id)` so legal-hold checks evaluate
+    /// every identifier and group covered by the rows about to be deleted.
+    #[must_use]
+    pub fn subject_hold_identifiers(
+        &self,
+        tenant_id: &str,
+        subject_kind: &str,
+        subject_id: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let guard = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(rows) = guard.get(tenant_id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut alt_ids = Vec::new();
+        let mut group_ids = Vec::new();
+        let subject_keys: &[&str] = match subject_kind {
+            "user" => &["user_name", "user_sid", "user", "email"],
+            "device" => &["computer_id", "device_id", "computer", "hostname"],
+            _ => &[],
+        };
+        for row in rows {
+            if !match_subject(row, subject_kind, subject_id) {
+                continue;
+            }
+            for k in subject_keys {
+                if let Some(s) = row.get(*k).and_then(Value::as_str)
+                    && !alt_ids.iter().any(|x: &String| x.eq_ignore_ascii_case(s))
+                {
+                    alt_ids.push(s.to_owned());
+                }
+            }
+            for gk in ["group", "group_id", "primary_group_id"] {
+                if let Some(g) = row.get(gk).and_then(Value::as_str)
+                    && !group_ids.iter().any(|x: &String| x.eq_ignore_ascii_case(g))
+                {
+                    group_ids.push(g.to_owned());
+                }
+            }
+        }
+        (alt_ids, group_ids)
+    }
+
     /// Deletes stored events matching a user or device identifier and returns
     /// the count removed (#228).
     pub fn delete_subject(&self, tenant_id: &str, subject_kind: &str, subject_id: &str) -> u64 {
@@ -1048,6 +1277,29 @@ impl EventSearchStore {
             .filter(|s| s.tenant_id == tenant_id && (s.shared || s.owner_id == principal_id))
             .cloned()
             .collect()
+    }
+
+    /// Deletes a saved search by ID, requiring ownership for private searches
+    /// so non-owners cannot delete another principal's private search.
+    pub fn delete_saved_search_for_principal(
+        &self,
+        tenant_id: &str,
+        principal_id: &str,
+        id: &str,
+    ) -> bool {
+        let mut guard = self
+            .saved_searches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .get(id)
+            .is_some_and(|s| s.tenant_id == tenant_id && (s.shared || s.owner_id == principal_id))
+        {
+            guard.remove(id);
+            true
+        } else {
+            false
+        }
     }
 
     /// Deletes a saved search by ID.
@@ -1416,5 +1668,81 @@ mod tests {
             .unwrap_err();
         assert_eq!(retry, 58);
         assert!(rl.check_and_record("198.51.100.1", "auth", 2, 1061).is_ok());
+    }
+
+    #[test]
+    fn idempotency_in_flight_job_cancel_race_and_case_insensitive_legal_holds() {
+        // 1. Atomic check_and_claim detects concurrent in-flight key and release frees it.
+        let idem = IdempotencyStore::default();
+        assert_eq!(
+            idem.check_and_claim("t1", "u1", "k-fly", "h1", 1000),
+            IdempotencyCheck::Fresh
+        );
+        assert_eq!(
+            idem.check_and_claim("t1", "u1", "k-fly", "h1", 1001),
+            IdempotencyCheck::InFlight
+        );
+        assert_eq!(
+            idem.check_and_claim("t1", "u1", "k-fly", "h2", 1001),
+            IdempotencyCheck::BodyMismatch
+        );
+        idem.release("t1", "u1", "k-fly");
+        assert_eq!(
+            idem.check_and_claim("t1", "u1", "k-fly", "h1", 1002),
+            IdempotencyCheck::Fresh
+        );
+
+        // 2. Cancelled job is never overwritten by a late complete() call.
+        let jobs = JobStore::default();
+        let job = jobs.enqueue(
+            new_uuid7(1_700_000_000_000),
+            "t1".to_owned(),
+            "export".to_owned(),
+            "u1".to_owned(),
+            1000,
+        );
+        assert!(jobs.cancel("t1", &job.id, 1005).is_some());
+        assert!(jobs.complete(&job.id, json!({"ok": true}), 1010).is_none());
+        assert_eq!(
+            jobs.get("t1", &job.id).unwrap().status,
+            JobStatus::Cancelled
+        );
+
+        // 3. Legal holds match case-insensitively and across group membership.
+        let holds = LegalHoldStore::default();
+        holds.create(
+            new_uuid7(1_700_000_000_000),
+            "t1".to_owned(),
+            LegalHoldTargetKind::User,
+            "Alice@Example.com".to_owned(),
+            "litigation".to_owned(),
+            "admin".to_owned(),
+            1000,
+        );
+        assert!(
+            holds
+                .active_hold_for("t1", LegalHoldTargetKind::User, "alice@example.com")
+                .is_some()
+        );
+        holds.create(
+            new_uuid7(1_700_000_000_000),
+            "t1".to_owned(),
+            LegalHoldTargetKind::Group,
+            "grp-finance".to_owned(),
+            "audit".to_owned(),
+            "admin".to_owned(),
+            1000,
+        );
+        assert!(
+            holds
+                .active_hold_for_subject_and_rows(
+                    "t1",
+                    LegalHoldTargetKind::Device,
+                    "dev-1",
+                    &["dev-1".to_owned()],
+                    &["GRP-FINANCE".to_owned()],
+                )
+                .is_some()
+        );
     }
 }

@@ -144,6 +144,12 @@ pub struct ManagedComputer {
     pub machine_type: String,
     /// OS build number.
     pub os_build: i64,
+    /// OS edition (e.g. `"Windows 11 Enterprise"`, `"Windows Server 2022"`).
+    #[serde(default)]
+    pub os_edition: String,
+    /// Installed Palisade agent version string.
+    #[serde(default)]
+    pub agent_version: String,
     /// IP address.
     pub ip_address: String,
     /// Arbitrary tags.
@@ -169,6 +175,11 @@ impl ManagedComputer {
     /// Converts this computer's attributes into a JSON map for PQL evaluation.
     #[must_use]
     pub fn to_pql_map(&self) -> Map<String, Value> {
+        let mode_str = match self.mode {
+            EnforcementMode::PassThrough => "pass_through",
+            EnforcementMode::Audit => "audit",
+            EnforcementMode::Enforce => "enforce",
+        };
         let val = json!({
             "hostname": self.hostname,
             "name": self.hostname,
@@ -177,11 +188,13 @@ impl ManagedComputer {
             "group": self.primary_group_id,
             "tenant_id": self.tenant_id,
             "os_build": self.os_build,
+            "os_edition": self.os_edition,
+            "agent_version": self.agent_version,
             "machine_type": self.machine_type,
             "source_ip": self.ip_address,
             "ip_address": self.ip_address,
             "tags": self.tags,
-            "mode": format!("{:?}", self.mode).to_ascii_lowercase(),
+            "mode": mode_str,
         });
         match val {
             Value::Object(m) => m,
@@ -290,6 +303,27 @@ impl std::fmt::Display for GroupError {
             }
         }
     }
+}
+
+/// Specification for creating one computer group in an atomic batch.
+#[derive(Debug, Clone)]
+pub struct NewGroupSpec {
+    /// New group UUIDv7.
+    pub id: Uuid7,
+    /// Optional parent group ID within the tenant.
+    pub parent_id: Option<String>,
+    /// Display name (unique among siblings).
+    pub name: String,
+    /// Optional description.
+    pub description: String,
+    /// Group kind (`static`, `dynamic`, `directory`).
+    pub kind: GroupKind,
+    /// Target platform.
+    pub platform: Platform,
+    /// Enforcement mode.
+    pub mode: EnforcementMode,
+    /// Optional PQL membership query.
+    pub membership_query: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -482,6 +516,114 @@ impl GroupStore {
         Ok(group)
     }
 
+    /// Validates and creates all groups in `items` atomically under one lock.
+    /// If any item fails validation or conflicts, zero groups are committed and
+    /// per-index errors are returned.
+    pub fn create_groups_batch_atomic(
+        &self,
+        tenant_id: &str,
+        items: Vec<NewGroupSpec>,
+    ) -> Result<Vec<ComputerGroup>, Vec<Option<GroupError>>> {
+        let mut guard = self.lock();
+        let mut staged = guard.groups.clone();
+        let mut created = Vec::with_capacity(items.len());
+        let mut errors: Vec<Option<GroupError>> = vec![None; items.len()];
+        let mut any_error = false;
+
+        for (idx, spec) in items.into_iter().enumerate() {
+            let NewGroupSpec {
+                id,
+                parent_id,
+                name,
+                description,
+                kind,
+                platform,
+                mode,
+                membership_query,
+            } = spec;
+            let trimmed = name.trim().to_owned();
+            if trimmed.is_empty() || trimmed.chars().count() > 100 {
+                errors[idx] = Some(GroupError::Validation(
+                    "group name must be 1..=100 characters".to_owned(),
+                ));
+                any_error = true;
+                continue;
+            }
+            if let Some(ref q) = membership_query
+                && let Err(e) = pql::parse_and_validate(q, PqlDomain::Computer, &PermSet::all())
+            {
+                errors[idx] = Some(GroupError::Validation(format!(
+                    "invalid dynamic query: {e}"
+                )));
+                any_error = true;
+                continue;
+            }
+            if let Some(ref pid) = parent_id {
+                let Some(parent) = staged.get(pid).filter(|g| g.tenant_id == tenant_id) else {
+                    errors[idx] = Some(GroupError::NotFound(format!(
+                        "parent group '{pid}' not found"
+                    )));
+                    any_error = true;
+                    continue;
+                };
+                if parent.staging_only {
+                    errors[idx] = Some(GroupError::Validation(
+                        "cannot create child group under Staging".to_owned(),
+                    ));
+                    any_error = true;
+                    continue;
+                }
+                let depth = group_depth(&staged, pid) + 1;
+                if depth >= MAX_GROUP_DEPTH {
+                    errors[idx] = Some(GroupError::Validation(format!(
+                        "group hierarchy depth exceeds maximum of {MAX_GROUP_DEPTH}"
+                    )));
+                    any_error = true;
+                    continue;
+                }
+            }
+            if staged.values().any(|g| {
+                g.tenant_id == tenant_id
+                    && g.parent_id == parent_id
+                    && g.name.eq_ignore_ascii_case(&trimmed)
+            }) {
+                errors[idx] = Some(GroupError::Conflict(format!(
+                    "sibling group '{trimmed}' already exists"
+                )));
+                any_error = true;
+                continue;
+            }
+            let auto_deploy = mode == EnforcementMode::Audit;
+            let group = ComputerGroup {
+                id: id.to_string(),
+                tenant_id: tenant_id.to_owned(),
+                parent_id,
+                name: trimmed,
+                description,
+                kind,
+                platform,
+                built_in: false,
+                staging_only: false,
+                mode,
+                poll_interval_secs: 300,
+                allow_auto_in: true,
+                allow_auto_out: true,
+                auto_deploy_on_publish: auto_deploy,
+                assigned_policy_ids: Vec::new(),
+                membership_query,
+                revision: 1,
+            };
+            staged.insert(group.id.clone(), group.clone());
+            created.push(group);
+        }
+
+        if any_error {
+            return Err(errors);
+        }
+        guard.groups = staged;
+        Ok(created)
+    }
+
     /// Lists all groups in `tenant_id`.
     #[must_use]
     pub fn list_groups(&self, tenant_id: &str) -> Vec<ComputerGroup> {
@@ -531,7 +673,15 @@ impl GroupStore {
             });
         }
         if let Some(n) = name {
-            if g.built_in {
+            let (is_built_in, parent_id) = {
+                let g = guard
+                    .groups
+                    .get(group_id)
+                    .filter(|g| g.tenant_id == tenant_id)
+                    .ok_or_else(|| GroupError::NotFound(format!("group '{group_id}' not found")))?;
+                (g.built_in, g.parent_id.clone())
+            };
+            if is_built_in {
                 return Err(GroupError::Conflict(
                     "built-in group cannot be renamed".to_owned(),
                 ));
@@ -542,8 +692,26 @@ impl GroupStore {
                     "group name must be 1..=100 characters".to_owned(),
                 ));
             }
-            g.name = trimmed;
+            let collision = guard.groups.values().any(|other| {
+                other.id != group_id
+                    && other.tenant_id == tenant_id
+                    && other.parent_id == parent_id
+                    && other.name.eq_ignore_ascii_case(&trimmed)
+            });
+            if collision {
+                return Err(GroupError::Conflict(format!(
+                    "sibling group '{trimmed}' already exists"
+                )));
+            }
+            if let Some(g) = guard.groups.get_mut(group_id) {
+                g.name = trimmed;
+            }
         }
+        let g = guard
+            .groups
+            .get_mut(group_id)
+            .filter(|g| g.tenant_id == tenant_id)
+            .ok_or_else(|| GroupError::NotFound(format!("group '{group_id}' not found")))?;
         if let Some(d) = description {
             g.description = d;
         }
@@ -596,6 +764,16 @@ impl GroupStore {
                 "group has child groups; delete or re-parent children first".to_owned(),
             ));
         }
+        let referenced_by_rule = guard
+            .assignment_rules
+            .get(tenant_id)
+            .is_some_and(|rules| rules.iter().any(|r| r.target_group_id == group_id));
+        if referenced_by_rule {
+            return Err(GroupError::Conflict(
+                "group is targeted by an assignment rule; remove or retarget the rule first"
+                    .to_owned(),
+            ));
+        }
         let member_ids: Vec<String> = guard
             .computers
             .values()
@@ -625,8 +803,8 @@ impl GroupStore {
         Ok(())
     }
 
-    /// Clones a template tenant's groups into `dest_tenant_id`, stripping the
-    /// `Template-` prefix per #128.
+    /// Clones a template tenant's groups into `dest_tenant_id`, preserving
+    /// parent hierarchy and stripping the `Template-` prefix per #128.
     pub fn clone_template_groups(
         &self,
         template_tenant_id: &str,
@@ -640,17 +818,42 @@ impl GroupStore {
             .filter(|g| g.tenant_id == template_tenant_id && !g.built_in)
             .cloned()
             .collect();
+        // Pre-allocate destination IDs for every source group so parent links
+        // remain intact regardless of iteration order.
+        let id_map: BTreeMap<String, String> = source
+            .iter()
+            .map(|src| (src.id.clone(), next_id().to_string()))
+            .collect();
         let mut cloned = Vec::with_capacity(source.len());
         for src in source {
-            let new_name = src
+            let new_id = id_map
+                .get(&src.id)
+                .cloned()
+                .unwrap_or_else(|| next_id().to_string());
+            let new_parent = src
+                .parent_id
+                .as_ref()
+                .and_then(|pid| id_map.get(pid).cloned());
+            let base_name = src
                 .name
                 .strip_prefix("Template-")
                 .unwrap_or(&src.name)
                 .to_owned();
+            // Ensure unique sibling name under the mapped parent.
+            let mut new_name = base_name.clone();
+            let mut suffix = 2_u32;
+            while guard.groups.values().any(|g| {
+                g.tenant_id == dest_tenant_id
+                    && g.parent_id == new_parent
+                    && g.name.eq_ignore_ascii_case(&new_name)
+            }) {
+                new_name = format!("{base_name}-{suffix}");
+                suffix = suffix.saturating_add(1);
+            }
             let g = ComputerGroup {
-                id: next_id().to_string(),
+                id: new_id,
                 tenant_id: dest_tenant_id.to_owned(),
-                parent_id: None,
+                parent_id: new_parent,
                 name: new_name,
                 description: src.description,
                 kind: src.kind,
@@ -855,6 +1058,20 @@ impl GroupStore {
         }
 
         let guard = self.lock();
+        // Validate every proposed rule's target group exists in `tenant_id`
+        // (matching `replace_assignment_rules` validation).
+        for (rule, _) in &compiled {
+            let target_ok = guard
+                .groups
+                .get(&rule.target_group_id)
+                .is_some_and(|g| g.tenant_id == tenant_id);
+            if !target_ok {
+                return Err(GroupError::NotFound(format!(
+                    "target group '{}' not found in tenant",
+                    rule.target_group_id
+                )));
+            }
+        }
         let mut moves = Vec::new();
         for computer in guard
             .computers
@@ -1116,6 +1333,8 @@ mod tests {
             ou: "OU=Finance,OU=Workstations,DC=corp,DC=example".to_owned(),
             machine_type: "workstation".to_owned(),
             os_build: 26100,
+            os_edition: "Windows 11 Enterprise".to_owned(),
+            agent_version: "1.0.0".to_owned(),
             ip_address: "10.0.1.5".to_owned(),
             tags: vec!["finance".to_owned()],
             assignment_locked: false,
@@ -1147,5 +1366,121 @@ mod tests {
         let rsop = store.effective_policy("t1", "c1", &[]).unwrap();
         assert_eq!(rsop.effective_mode, EnforcementMode::Enforce);
         assert_eq!(rsop.sync_state, PolicySyncState::AwaitingLatest);
+    }
+
+    #[test]
+    fn group_atomic_batch_rollback_rename_collision_and_assignment_rule_delete_guard() {
+        let store = GroupStore::default();
+        store.seed_builtins_for_tenant(
+            "t1",
+            [
+                test_uuid(1),
+                test_uuid(2),
+                test_uuid(3),
+                test_uuid(4),
+                test_uuid(5),
+            ],
+        );
+
+        // Atomic batch with one invalid parent rolls back ALL items.
+        let err = store
+            .create_groups_batch_atomic(
+                "t1",
+                vec![
+                    NewGroupSpec {
+                        id: test_uuid(10),
+                        parent_id: None,
+                        name: "ValidFirst".to_owned(),
+                        description: String::new(),
+                        kind: GroupKind::Static,
+                        platform: Platform::Windows,
+                        mode: EnforcementMode::Audit,
+                        membership_query: None,
+                    },
+                    NewGroupSpec {
+                        id: test_uuid(11),
+                        parent_id: Some("missing-parent".to_owned()),
+                        name: "BadSecond".to_owned(),
+                        description: String::new(),
+                        kind: GroupKind::Static,
+                        platform: Platform::Windows,
+                        mode: EnforcementMode::Audit,
+                        membership_query: None,
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert!(err[0].is_none());
+        assert!(matches!(err[1], Some(GroupError::NotFound(_))));
+        assert!(
+            !store
+                .list_groups("t1")
+                .iter()
+                .any(|g| g.name == "ValidFirst"),
+            "atomic batch must not partially commit"
+        );
+
+        // Rename collision among siblings is rejected case-insensitively.
+        let g1 = store
+            .create_group(
+                test_uuid(12),
+                "t1".to_owned(),
+                None,
+                "Alpha".to_owned(),
+                String::new(),
+                GroupKind::Static,
+                Platform::Windows,
+                EnforcementMode::Audit,
+                None,
+            )
+            .unwrap();
+        let g2 = store
+            .create_group(
+                test_uuid(13),
+                "t1".to_owned(),
+                None,
+                "Beta".to_owned(),
+                String::new(),
+                GroupKind::Static,
+                Platform::Windows,
+                EnforcementMode::Audit,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            store.update_group(
+                "t1",
+                &g2.id,
+                Some("alpha".to_owned()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            Err(GroupError::Conflict(_))
+        ));
+
+        // Assignment rule referencing g1 blocks deletion of g1.
+        store
+            .replace_assignment_rules(
+                "t1",
+                vec![AssignmentRule {
+                    id: test_uuid(14).to_string(),
+                    tenant_id: "t1".to_owned(),
+                    priority: 10,
+                    name: "Route to Alpha".to_owned(),
+                    condition_expr: r#"computer.name = "PC1""#.to_owned(),
+                    target_group_id: g1.id.clone(),
+                    enabled: true,
+                    is_catchall: false,
+                }],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.delete_group("t1", &g1.id, false),
+            Err(GroupError::Conflict(_))
+        ));
     }
 }

@@ -950,14 +950,17 @@ fn tokenize(input: &str) -> Result<Vec<Token>, PqlError> {
                     let c = bytes[i];
                     if c == b'\\' && i + 1 < bytes.len() {
                         i += 1;
-                        let esc = bytes[i];
-                        match esc {
-                            b'n' => val.push('\n'),
-                            b't' => val.push('\t'),
-                            b'r' => val.push('\r'),
-                            other => val.push(char::from(other)),
+                        let ch = input[i..].chars().next().ok_or_else(|| PqlError::Syntax {
+                            pos: i,
+                            message: "invalid UTF-8 after escape".to_owned(),
+                        })?;
+                        match ch {
+                            'n' => val.push('\n'),
+                            't' => val.push('\t'),
+                            'r' => val.push('\r'),
+                            other => val.push(other),
                         }
-                        i += 1;
+                        i += ch.len_utf8();
                     } else if c == quote {
                         closed = true;
                         i += 1;
@@ -991,6 +994,12 @@ fn tokenize(input: &str) -> Result<Vec<Token>, PqlError> {
                     )
                 {
                     i += 1;
+                }
+                if i == start {
+                    return Err(PqlError::Syntax {
+                        pos: start,
+                        message: format!("unexpected token '{}'", char::from(bytes[start])),
+                    });
                 }
                 let word = input[start..i].to_owned();
                 if word.eq_ignore_ascii_case("now")
@@ -1531,6 +1540,7 @@ fn validate_expr(expr: &Expr, domain: PqlDomain, perms: &PermSet) -> Result<(), 
         }
         Expr::Compare { field, op, value } => {
             let spec = resolve_field(field, domain, perms)?;
+            validate_operator_for_type(spec, *op)?;
             if *op == CompareOp::Matches {
                 let pattern = literal_as_str(value).ok_or_else(|| {
                     PqlError::TypeMismatch("MATCHES / ~ requires a string regex pattern".to_owned())
@@ -1552,6 +1562,29 @@ fn validate_expr(expr: &Expr, domain: PqlDomain, perms: &PermSet) -> Result<(), 
             validate_literal_for_type(spec, high)
         }
     }
+}
+
+fn validate_operator_for_type(spec: &FieldSpec, op: CompareOp) -> Result<(), PqlError> {
+    let ok = match spec.field_type {
+        FieldType::String => true,
+        FieldType::Int | FieldType::Timestamp => matches!(
+            op,
+            CompareOp::Eq
+                | CompareOp::Ne
+                | CompareOp::Lt
+                | CompareOp::Le
+                | CompareOp::Gt
+                | CompareOp::Ge
+        ),
+        FieldType::Bool => matches!(op, CompareOp::Eq | CompareOp::Ne),
+    };
+    if !ok {
+        return Err(PqlError::TypeMismatch(format!(
+            "operator '{op:?}' is not supported for field '{}' of type {:?}",
+            spec.name, spec.field_type
+        )));
+    }
+    Ok(())
 }
 
 fn validate_literal_for_type(spec: &FieldSpec, lit: &Literal) -> Result<(), PqlError> {
@@ -1576,14 +1609,27 @@ fn validate_literal_for_type(spec: &FieldSpec, lit: &Literal) -> Result<(), PqlE
     }
 }
 
+/// Returns `true` only when every match path in `expr` enforces a qualifying
+/// lower time bound (e.g. `time >= -24h`, `time > ...`, `time = ...`,
+/// `time BETWEEN ...`, or non-empty `time IN [...]`). Negated conditions and
+/// upper-only comparisons (`<`, `<=`, `!=`) do NOT establish a lower bound.
 fn has_time_predicate(expr: &Expr) -> bool {
+    fn is_time_field(field: &str) -> bool {
+        field.eq_ignore_ascii_case("time") || field.eq_ignore_ascii_case("occurred_at")
+    }
     match expr {
-        Expr::And(a, b) | Expr::Or(a, b) => has_time_predicate(a) || has_time_predicate(b),
-        Expr::Not(inner) => has_time_predicate(inner),
-        Expr::Compare { field, .. } | Expr::Between { field, .. } | Expr::In { field, .. } => {
-            field.eq_ignore_ascii_case("time") || field.eq_ignore_ascii_case("occurred_at")
+        Expr::And(a, b) => has_time_predicate(a) || has_time_predicate(b),
+        Expr::Or(a, b) => has_time_predicate(a) && has_time_predicate(b),
+        Expr::Not(_) | Expr::Exists { .. } => false,
+        Expr::Compare { field, op, value } => {
+            is_time_field(field)
+                && *value != Literal::Null
+                && matches!(op, CompareOp::Eq | CompareOp::Gt | CompareOp::Ge)
         }
-        Expr::Exists { .. } => false,
+        Expr::Between { field, low, .. } => is_time_field(field) && *low != Literal::Null,
+        Expr::In { field, values } => {
+            is_time_field(field) && !values.is_empty() && values.iter().all(|v| *v != Literal::Null)
+        }
     }
 }
 
@@ -1818,11 +1864,12 @@ fn compile_expr_sql(
                 })?;
             let mut phs = Vec::with_capacity(values.len());
             for v in values {
-                phs.push(push_param(
-                    params,
-                    start_idx,
-                    literal_to_sql_param(spec, v, now_secs)?,
-                ));
+                let ph = push_param(params, start_idx, literal_to_sql_param(spec, v, now_secs)?);
+                if spec.field_type == FieldType::Timestamp {
+                    phs.push(format!("to_timestamp({ph})"));
+                } else {
+                    phs.push(ph);
+                }
             }
             Ok(format!("({} IN ({}))", spec.sql_column, phs.join(", ")))
         }
@@ -1887,28 +1934,69 @@ fn glob_to_sql_like(glob: &str) -> String {
 // ============================================================================
 
 /// Evaluates `expr` against a JSON object record (supports dotted keys and
+fn collect_compiled_regexes(expr: &Expr, cache: &mut BTreeMap<String, Regex>) {
+    match expr {
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            collect_compiled_regexes(a, cache);
+            collect_compiled_regexes(b, cache);
+        }
+        Expr::Not(inner) => collect_compiled_regexes(inner, cache),
+        Expr::Compare {
+            op: CompareOp::Matches,
+            value,
+            ..
+        } => {
+            if let Some(pat) = literal_as_str(value)
+                && !cache.contains_key(&pat)
+                && let Ok(re) = compile_bounded_regex(&pat)
+            {
+                cache.insert(pat, re);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Evaluates `expr` against an in-memory JSON object (supporting flat keys and
 /// nested objects).
 #[must_use]
 pub fn eval_expr(expr: &Expr, record: &Map<String, Value>, now_secs: i64) -> bool {
+    let mut regexes = BTreeMap::new();
+    collect_compiled_regexes(expr, &mut regexes);
+    eval_expr_with_regexes(expr, record, now_secs, &regexes)
+}
+
+fn eval_expr_with_regexes(
+    expr: &Expr,
+    record: &Map<String, Value>,
+    now_secs: i64,
+    regexes: &BTreeMap<String, Regex>,
+) -> bool {
     match expr {
-        Expr::And(a, b) => eval_expr(a, record, now_secs) && eval_expr(b, record, now_secs),
-        Expr::Or(a, b) => eval_expr(a, record, now_secs) || eval_expr(b, record, now_secs),
-        Expr::Not(inner) => !eval_expr(inner, record, now_secs),
+        Expr::And(a, b) => {
+            eval_expr_with_regexes(a, record, now_secs, regexes)
+                && eval_expr_with_regexes(b, record, now_secs, regexes)
+        }
+        Expr::Or(a, b) => {
+            eval_expr_with_regexes(a, record, now_secs, regexes)
+                || eval_expr_with_regexes(b, record, now_secs, regexes)
+        }
+        Expr::Not(inner) => !eval_expr_with_regexes(inner, record, now_secs, regexes),
         Expr::Exists { field } => lookup_record_value(record, field).is_some_and(|v| !v.is_null()),
         Expr::Compare { field, op, value } => {
             let actual = lookup_record_value(record, field);
-            eval_compare(actual, *op, value, now_secs)
+            eval_compare(actual, *op, value, now_secs, regexes)
         }
         Expr::In { field, values } => {
             let actual = lookup_record_value(record, field);
             values
                 .iter()
-                .any(|v| eval_compare(actual, CompareOp::Eq, v, now_secs))
+                .any(|v| eval_compare(actual, CompareOp::Eq, v, now_secs, regexes))
         }
         Expr::Between { field, low, high } => {
             let actual = lookup_record_value(record, field);
-            eval_compare(actual, CompareOp::Ge, low, now_secs)
-                && eval_compare(actual, CompareOp::Le, high, now_secs)
+            eval_compare(actual, CompareOp::Ge, low, now_secs, regexes)
+                && eval_compare(actual, CompareOp::Le, high, now_secs, regexes)
         }
     }
 }
@@ -1927,82 +2015,107 @@ pub enum PqlExecResult {
     },
 }
 
-/// Executes a full [`PqlQuery`] (filter + pipe stages) over `records`.
+/// Executes a full [`PqlQuery`] (filter + pipe stages in pipeline order) over
+/// `records`, reusing pre-compiled bounded regexes across every record.
 #[must_use]
 pub fn execute_in_memory(
     query: &PqlQuery,
     records: &[Map<String, Value>],
     now_secs: i64,
 ) -> PqlExecResult {
+    let mut regexes = BTreeMap::new();
+    if let Some(filter) = &query.filter {
+        collect_compiled_regexes(filter, &mut regexes);
+    }
+
     let mut matched: Vec<Map<String, Value>> = records
         .iter()
         .filter(|r| {
             query
                 .filter
                 .as_ref()
-                .is_none_or(|e| eval_expr(e, r, now_secs))
+                .is_none_or(|e| eval_expr_with_regexes(e, r, now_secs, &regexes))
         })
         .cloned()
         .collect();
 
-    let mut stats_field: Option<(String, Option<usize>)> = None;
-    let mut limit_override: Option<usize> = None;
+    let mut stats_result: Option<(String, Vec<StatsBucket>)> = None;
 
     for stage in &query.pipes {
         match stage {
             PipeStage::StatsCountBy { field } => {
-                stats_field = Some((field.clone(), None));
+                let buckets = aggregate_buckets(&matched, field);
+                stats_result = Some((field.clone(), buckets));
             }
             PipeStage::Top { limit, field } => {
-                stats_field = Some((field.clone(), Some(*limit)));
+                let mut buckets = aggregate_buckets(&matched, field);
+                buckets.truncate(*limit);
+                stats_result = Some((field.clone(), buckets));
             }
             PipeStage::Sort { field, desc } => {
-                matched.sort_by(|a, b| {
-                    let av = lookup_record_value(a, field)
-                        .map(value_to_sort_key)
-                        .unwrap_or_default();
-                    let bv = lookup_record_value(b, field)
-                        .map(value_to_sort_key)
-                        .unwrap_or_default();
-                    if *desc { bv.cmp(&av) } else { av.cmp(&bv) }
-                });
+                if let Some((_, buckets)) = &mut stats_result {
+                    buckets.sort_by(|a, b| {
+                        let ord = if field.eq_ignore_ascii_case("count") {
+                            a.count.cmp(&b.count)
+                        } else {
+                            a.key.cmp(&b.key)
+                        };
+                        if *desc { ord.reverse() } else { ord }
+                    });
+                } else {
+                    matched.sort_by(|a, b| {
+                        let av = lookup_record_value(a, field)
+                            .map(value_to_sort_key)
+                            .unwrap_or(SortKey::Null);
+                        let bv = lookup_record_value(b, field)
+                            .map(value_to_sort_key)
+                            .unwrap_or(SortKey::Null);
+                        if *desc { bv.cmp(&av) } else { av.cmp(&bv) }
+                    });
+                }
             }
             PipeStage::Limit(n) => {
-                limit_override = Some(*n);
+                if let Some((_, buckets)) = &mut stats_result {
+                    buckets.truncate(*n);
+                } else {
+                    matched.truncate(*n);
+                }
             }
         }
     }
 
-    if let Some((field, top_n)) = stats_field {
-        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-        for rec in &matched {
-            let key = lookup_record_value(rec, &field)
-                .map_or_else(|| "<null>".to_owned(), value_to_display_string);
-            *counts.entry(key).or_insert(0) += 1;
-        }
-        let mut buckets: Vec<StatsBucket> = counts
-            .into_iter()
-            .map(|(key, count)| StatsBucket { key, count })
-            .collect();
-        buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
-        if let Some(n) = top_n.or(limit_override) {
-            buckets.truncate(n);
-        }
+    if let Some((field, buckets)) = stats_result {
         return PqlExecResult::Stats { field, buckets };
     }
 
-    if let Some(n) = limit_override {
-        matched.truncate(n);
-    }
     PqlExecResult::Records(matched)
+}
+
+fn aggregate_buckets(matched: &[Map<String, Value>], field: &str) -> Vec<StatsBucket> {
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for rec in matched {
+        let key = lookup_record_value(rec, field)
+            .map_or_else(|| "<null>".to_owned(), value_to_display_string);
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    let mut buckets: Vec<StatsBucket> = counts
+        .into_iter()
+        .map(|(key, count)| StatsBucket { key, count })
+        .collect();
+    buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
+    buckets
 }
 
 fn lookup_record_value<'a>(record: &'a Map<String, Value>, field: &str) -> Option<&'a Value> {
     if let Some(v) = record.get(field) {
         return Some(v);
     }
+    let lower = field.to_ascii_lowercase();
+    if let Some(v) = record.get(&lower) {
+        return Some(v);
+    }
     // Check common aliases (e.g., `time` <-> `occurred_at`, `actor` <-> `actor_id`, `ip` <-> `source_ip`).
-    let alias = match field.to_ascii_lowercase().as_str() {
+    let alias = match lower.as_str() {
         "time" => Some("occurred_at"),
         "actor" => Some("actor_id"),
         "ip" | "computer.ip" => Some("source_ip"),
@@ -2023,26 +2136,46 @@ fn lookup_record_value<'a>(record: &'a Map<String, Value>, field: &str) -> Optio
         return Some(v);
     }
     // Support underscore form of dotted paths (e.g., `file.name` -> `file_name`).
-    if field.contains('.') {
-        let flat = field.replace('.', "_");
+    if lower.contains('.') {
+        let flat = lower.replace('.', "_");
         if let Some(v) = record.get(&flat) {
             return Some(v);
         }
-        // Traverse nested JSON object.
+        // Traverse nested JSON object (case-insensitive key match fallback).
         let mut cur: Option<&Value> = None;
-        for (idx, seg) in field.split('.').enumerate() {
+        for (idx, seg) in lower.split('.').enumerate() {
             cur = if idx == 0 {
-                record.get(seg)
+                record.get(seg).or_else(|| {
+                    record
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(seg))
+                        .map(|(_, v)| v)
+                })
             } else {
-                cur.and_then(Value::as_object).and_then(|o| o.get(seg))
+                cur.and_then(Value::as_object).and_then(|o| {
+                    o.get(seg).or_else(|| {
+                        o.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(seg))
+                            .map(|(_, v)| v)
+                    })
+                })
             };
         }
         return cur;
     }
-    None
+    record
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(&lower))
+        .map(|(_, v)| v)
 }
 
-fn eval_compare(actual: Option<&Value>, op: CompareOp, expected: &Literal, now_secs: i64) -> bool {
+fn eval_compare(
+    actual: Option<&Value>,
+    op: CompareOp,
+    expected: &Literal,
+    now_secs: i64,
+    regexes: &BTreeMap<String, Regex>,
+) -> bool {
     if *expected == Literal::Null {
         let is_null = actual.is_none_or(Value::is_null);
         return match op {
@@ -2060,10 +2193,10 @@ fn eval_compare(actual: Option<&Value>, op: CompareOp, expected: &Literal, now_s
         return match op {
             CompareOp::Ne => items
                 .iter()
-                .all(|item| eval_compare(Some(item), CompareOp::Ne, expected, now_secs)),
+                .all(|item| eval_compare(Some(item), CompareOp::Ne, expected, now_secs, regexes)),
             _ => items
                 .iter()
-                .any(|item| eval_compare(Some(item), op, expected, now_secs)),
+                .any(|item| eval_compare(Some(item), op, expected, now_secs, regexes)),
         };
     }
 
@@ -2099,6 +2232,9 @@ fn eval_compare(actual: Option<&Value>, op: CompareOp, expected: &Literal, now_s
     let a_str = normalize_path_slashes(&value_to_display_string(val));
     let raw_e = literal_as_str(expected).unwrap_or_default();
     if op == CompareOp::Matches {
+        if let Some(re) = regexes.get(&raw_e) {
+            return re.is_match(&a_str);
+        }
         return compile_bounded_regex(&raw_e)
             .map(|re| re.is_match(&a_str))
             .unwrap_or(false);
@@ -2213,8 +2349,25 @@ fn value_to_display_string(v: &Value) -> String {
     }
 }
 
-fn value_to_sort_key(v: &Value) -> String {
-    value_to_display_string(v).to_ascii_lowercase()
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Null,
+    Int(i64),
+    Str(String),
+}
+
+fn value_to_sort_key(v: &Value) -> SortKey {
+    match v {
+        Value::Null => SortKey::Null,
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                SortKey::Int(i)
+            } else {
+                SortKey::Str(n.to_string())
+            }
+        }
+        other => SortKey::Str(value_to_display_string(other).to_ascii_lowercase()),
+    }
 }
 
 #[cfg(test)]
@@ -2336,6 +2489,83 @@ mod tests {
             vec![StatsBucket {
                 key: "evil.exe".to_owned(),
                 count: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn pql_regression_utf8_escapes_delimiters_types_time_bounds_and_pipeline_order() {
+        let now = 1_700_000_000_i64;
+        // 1. Multi-byte UTF-8 after backslash escape does not panic.
+        let utf8_q = parse_and_validate(r#"file.path = "C:\é""#, PqlDomain::Event, &all_perms())
+            .expect("utf-8 escape should parse");
+        assert!(utf8_q.default_time_bound_applied);
+
+        // 2. Unrecognized operator delimiter returns a Syntax error without looping.
+        let err = parse_and_validate("decision ! block", PqlDomain::Event, &all_perms())
+            .expect_err("bare '!' should fail");
+        assert!(matches!(err, PqlError::Syntax { .. }));
+
+        // 3. Type-invalid operator on integer column is rejected.
+        let bad_op = parse_and_validate("seq CONTAINS 1", PqlDomain::Audit, &all_perms())
+            .expect_err("CONTAINS on integer must fail");
+        assert!(matches!(bad_op, PqlError::TypeMismatch(_)));
+
+        // 4. OR with only one time-bounded branch still injects a mandatory lower time bound.
+        let or_q = parse_and_validate(
+            "time >= -24h OR decision = block",
+            PqlDomain::Event,
+            &all_perms(),
+        )
+        .unwrap();
+        assert!(or_q.default_time_bound_applied);
+
+        // 5. SQL IN on timestamp column casts params with to_timestamp().
+        let ts_in = parse_and_validate(
+            "time IN [-24h, -1h] AND time >= -7d",
+            PqlDomain::Event,
+            &all_perms(),
+        )
+        .unwrap();
+        let sql = compile_sql(&ts_in, PqlDomain::Event, now, 1).unwrap();
+        assert!(
+            sql.where_clause.contains("to_timestamp($"),
+            "timestamp IN must use to_timestamp: {}",
+            sql.where_clause
+        );
+
+        // 6. Pipeline order (`| limit 1 | stats count by`), integer sort, and uppercase field names.
+        let recs: Vec<Map<String, Value>> = vec![
+            serde_json::from_value(json!({ "seq": 10, "action": "a", "occurred_at": now - 10 }))
+                .unwrap(),
+            serde_json::from_value(json!({ "seq": 2, "action": "b", "occurred_at": now - 20 }))
+                .unwrap(),
+            serde_json::from_value(json!({ "seq": 3, "action": "a", "occurred_at": now - 30 }))
+                .unwrap(),
+        ];
+        let q_sort =
+            parse_and_validate("ACTION = a | sort seq", PqlDomain::Audit, &all_perms()).unwrap();
+        let PqlExecResult::Records(sorted) = execute_in_memory(&q_sort, &recs, now) else {
+            panic!("expected records");
+        };
+        assert_eq!(sorted.len(), 2);
+        assert_eq!(sorted[0]["seq"], 3);
+        assert_eq!(sorted[1]["seq"], 10);
+
+        let q_pipe = parse_and_validate(
+            "| sort seq | limit 1 | stats count by action",
+            PqlDomain::Audit,
+            &all_perms(),
+        )
+        .unwrap();
+        let PqlExecResult::Stats { buckets, .. } = execute_in_memory(&q_pipe, &recs, now) else {
+            panic!("expected stats");
+        };
+        assert_eq!(
+            buckets,
+            vec![StatsBucket {
+                key: "b".to_owned(),
+                count: 1
             }]
         );
     }

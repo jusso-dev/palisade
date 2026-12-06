@@ -504,6 +504,7 @@ CREATE TABLE palisade.policy_draft (
     revision bigint NOT NULL DEFAULT 1,
     CONSTRAINT policy_draft_pkey PRIMARY KEY (id),
     CONSTRAINT policy_draft_tenant_id_id_key UNIQUE (tenant_id, id),
+    CONSTRAINT policy_draft_tenant_policy_id_key UNIQUE (tenant_id, policy_id, id),
     CONSTRAINT policy_draft_tenant_fkey FOREIGN KEY (tenant_id) REFERENCES palisade.tenant (id),
     CONSTRAINT policy_draft_policy_fkey FOREIGN KEY (tenant_id, policy_id)
         REFERENCES palisade.managed_policy (tenant_id, id) ON DELETE CASCADE,
@@ -561,10 +562,38 @@ CREATE TABLE palisade.policy_revision (
 CREATE INDEX policy_revision_tenant_policy_idx
     ON palisade.policy_revision (tenant_id, policy_id, revision_no DESC);
 
+CREATE FUNCTION palisade.policy_revision_immutable_content() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog
+    AS $$
+BEGIN
+    IF NEW.policy_id IS DISTINCT FROM OLD.policy_id
+       OR NEW.revision_no IS DISTINCT FROM OLD.revision_no
+       OR NEW.content_sha256 IS DISTINCT FROM OLD.content_sha256
+       OR NEW.parent_revision_no IS DISTINCT FROM OLD.parent_revision_no
+       OR NEW.rolled_back_from IS DISTINCT FROM OLD.rolled_back_from
+       OR NEW.document IS DISTINCT FROM OLD.document
+       OR NEW.typed_changes IS DISTINCT FROM OLD.typed_changes
+       OR NEW.author_id IS DISTINCT FROM OLD.author_id
+       OR NEW.approvers IS DISTINCT FROM OLD.approvers
+       OR NEW.published_by IS DISTINCT FROM OLD.published_by
+       OR NEW.published_at IS DISTINCT FROM OLD.published_at
+       OR NEW.reason IS DISTINCT FROM OLD.reason
+       OR NEW.ticket_ref IS DISTINCT FROM OLD.ticket_ref
+       OR NEW.source IS DISTINCT FROM OLD.source THEN
+        RAISE EXCEPTION 'palisade.policy_revision content is immutable; only rollout state may be updated'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
 CREATE TRIGGER policy_revision_touch BEFORE INSERT OR UPDATE ON palisade.policy_revision
     FOR EACH ROW EXECUTE FUNCTION palisade.touch_row();
 CREATE TRIGGER policy_revision_keep_tenant BEFORE UPDATE ON palisade.policy_revision
     FOR EACH ROW EXECUTE FUNCTION palisade.keep_tenant();
+CREATE TRIGGER policy_revision_keep_content BEFORE UPDATE ON palisade.policy_revision
+    FOR EACH ROW EXECUTE FUNCTION palisade.policy_revision_immutable_content();
 
 ALTER TABLE palisade.policy_revision ENABLE ROW LEVEL SECURITY;
 ALTER TABLE palisade.policy_revision FORCE ROW LEVEL SECURITY;
@@ -572,7 +601,9 @@ CREATE POLICY tenant_scope ON palisade.policy_revision
     USING (tenant_id = ANY (palisade.current_tenant_ids()))
     WITH CHECK (tenant_id = ANY (palisade.current_tenant_ids()));
 
-GRANT SELECT, INSERT, UPDATE ON palisade.policy_revision TO palisade_runtime;
+-- Revision content and digest are insert-only; runtime may update rollout state only.
+GRANT SELECT, INSERT ON palisade.policy_revision TO palisade_runtime;
+GRANT UPDATE (state, updated_at, revision) ON palisade.policy_revision TO palisade_runtime;
 
 CREATE TABLE palisade.policy_lock (
     id uuid NOT NULL,
@@ -622,8 +653,8 @@ CREATE TABLE palisade.policy_review (
     CONSTRAINT policy_review_pkey PRIMARY KEY (id),
     CONSTRAINT policy_review_tenant_id_id_key UNIQUE (tenant_id, id),
     CONSTRAINT policy_review_tenant_fkey FOREIGN KEY (tenant_id) REFERENCES palisade.tenant (id),
-    CONSTRAINT policy_review_draft_fkey FOREIGN KEY (tenant_id, draft_id)
-        REFERENCES palisade.policy_draft (tenant_id, id) ON DELETE CASCADE,
+    CONSTRAINT policy_review_draft_fkey FOREIGN KEY (tenant_id, policy_id, draft_id)
+        REFERENCES palisade.policy_draft (tenant_id, policy_id, id) ON DELETE CASCADE,
     CONSTRAINT policy_review_policy_fkey FOREIGN KEY (tenant_id, policy_id)
         REFERENCES palisade.managed_policy (tenant_id, id) ON DELETE CASCADE,
     CONSTRAINT policy_review_decision_check

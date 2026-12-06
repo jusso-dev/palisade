@@ -1965,8 +1965,10 @@ pub fn redact_record_fields(record: &mut Map<String, Value>, perms: &PermSet) {
     for (k, v) in record.iter_mut() {
         let lower = k.to_ascii_lowercase();
         if (lower == "command_line" && !can_cmdline)
-            || (matches!(lower.as_str(), "user_name" | "username" | "user" | "email")
-                && !can_identity)
+            || (matches!(
+                lower.as_str(),
+                "user_name" | "username" | "user" | "user_sid" | "email"
+            ) && !can_identity)
         {
             *v = Value::String("[redacted]".to_owned());
         } else if lower.contains("secret") || lower.contains("password") || lower == "override_code"
@@ -2049,15 +2051,26 @@ impl RbacStore {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Lists all visible roles (built-ins + roles for `tenant_id`).
+    /// Lists all visible roles (built-ins + roles owned by `tenant_id` +
+    /// shareable roles owned by an ancestor of `tenant_id`).
     #[must_use]
-    pub fn list_roles(&self, tenant_id: &str) -> Vec<Role> {
+    pub fn list_roles_in_scope(
+        &self,
+        tenant_id: &str,
+        tenant_ancestors: &BTreeSet<String>,
+    ) -> Vec<Role> {
         self.lock()
             .roles
             .values()
-            .filter(|r| r.kind == RoleKind::Builtin || r.tenant_id == tenant_id || r.shareable)
+            .filter(|r| role_visible_to_tenant(r, tenant_id, tenant_ancestors))
             .cloned()
             .collect()
+    }
+
+    /// Lists visible roles for `tenant_id` (built-ins + tenant-owned roles).
+    #[must_use]
+    pub fn list_roles(&self, tenant_id: &str) -> Vec<Role> {
+        self.list_roles_in_scope(tenant_id, &BTreeSet::new())
     }
 
     /// Looks up a role by ID or built-in name.
@@ -2128,9 +2141,11 @@ impl RbacStore {
         Ok(role)
     }
 
-    /// Updates a custom role; built-in roles cannot be edited.
-    pub fn update_role(
+    /// Updates a custom role owned by `acting_tenant`; built-in roles cannot
+    /// be edited, and roles owned by another tenant return `NotFound`.
+    pub fn update_role_for_tenant(
         &self,
+        acting_tenant: &str,
         role_id: &str,
         permissions: Vec<String>,
         description: Option<String>,
@@ -2156,6 +2171,9 @@ impl RbacStore {
         if role.kind == RoleKind::Builtin {
             return Err(RbacError::ImmutableBuiltin(role.name.clone()));
         }
+        if role.tenant_id != acting_tenant {
+            return Err(RbacError::NotFound(format!("role {role_id} not found")));
+        }
         role.permissions = perm_set.to_names().into_iter().map(str::to_owned).collect();
         if let Some(desc) = description {
             role.description = desc;
@@ -2164,8 +2182,39 @@ impl RbacStore {
         Ok(role.clone())
     }
 
-    /// Deletes a custom role; built-in roles cannot be deleted.
-    pub fn delete_role(&self, role_id: &str) -> Result<(), RbacError> {
+    /// Updates a custom role; built-in roles cannot be edited.
+    pub fn update_role(
+        &self,
+        role_id: &str,
+        permissions: Vec<String>,
+        description: Option<String>,
+        granter_perms: Option<&PermSet>,
+    ) -> Result<Role, RbacError> {
+        let owner = self
+            .lock()
+            .roles
+            .get(role_id)
+            .map(|r| (r.kind, r.tenant_id.clone(), r.name.clone()));
+        match owner {
+            None => Err(RbacError::NotFound(format!("role {role_id} not found"))),
+            Some((RoleKind::Builtin, _, name)) => Err(RbacError::ImmutableBuiltin(name)),
+            Some((_, tenant_id, _)) => self.update_role_for_tenant(
+                &tenant_id,
+                role_id,
+                permissions,
+                description,
+                granter_perms,
+            ),
+        }
+    }
+
+    /// Deletes a custom role owned by `acting_tenant`; built-in roles cannot be
+    /// deleted, and roles owned by another tenant return `NotFound`.
+    pub fn delete_role_for_tenant(
+        &self,
+        acting_tenant: &str,
+        role_id: &str,
+    ) -> Result<(), RbacError> {
         let mut guard = self.lock();
         let Some(role) = guard.roles.get(role_id) else {
             return Err(RbacError::NotFound(format!("role {role_id} not found")));
@@ -2173,26 +2222,55 @@ impl RbacStore {
         if role.kind == RoleKind::Builtin {
             return Err(RbacError::ImmutableBuiltin(role.name.clone()));
         }
+        if role.tenant_id != acting_tenant {
+            return Err(RbacError::NotFound(format!("role {role_id} not found")));
+        }
         guard.roles.remove(role_id);
         Ok(())
     }
 
-    /// Grants a scoped role binding, enforcing grant ceiling against
-    /// `granter_perms` when provided.
-    pub fn grant_binding(
+    /// Deletes a custom role; built-in roles cannot be deleted.
+    pub fn delete_role(&self, role_id: &str) -> Result<(), RbacError> {
+        let owner = self
+            .lock()
+            .roles
+            .get(role_id)
+            .map(|r| (r.kind, r.tenant_id.clone(), r.name.clone()));
+        match owner {
+            None => Err(RbacError::NotFound(format!("role {role_id} not found"))),
+            Some((RoleKind::Builtin, _, name)) => Err(RbacError::ImmutableBuiltin(name)),
+            Some((_, tenant_id, _)) => self.delete_role_for_tenant(&tenant_id, role_id),
+        }
+    }
+
+    /// Grants a scoped role binding, enforcing:
+    /// 1. Role visibility: only built-ins, roles owned by `binding.scope.tenant_id`,
+    ///    or shareable roles owned by an ancestor of `binding.scope.tenant_id`
+    ///    may be bound (name resolution searches only this eligible set).
+    /// 2. Permission grant ceiling against `granter_perms`.
+    /// 3. Scope grant ceiling against `granter_id`'s active delegable bindings
+    ///    when `granter_id` is provided (so a `TenantOnly` or object-restricted
+    ///    caller cannot delegate wider tenant or object scopes).
+    pub fn grant_binding_in_scope(
         &self,
         binding: RoleBinding,
+        binding_tenant_ancestors: &BTreeSet<String>,
         granter_perms: Option<&PermSet>,
+        granter_id: Option<&str>,
+        now_secs: i64,
     ) -> Result<RoleBinding, RbacError> {
         let mut guard = self.lock();
         let role = guard
             .roles
             .get(&binding.role_id)
+            .filter(|r| {
+                role_visible_to_tenant(r, &binding.scope.tenant_id, binding_tenant_ancestors)
+            })
             .or_else(|| {
-                guard
-                    .roles
-                    .values()
-                    .find(|r| r.name.eq_ignore_ascii_case(&binding.role_id))
+                guard.roles.values().find(|r| {
+                    role_visible_to_tenant(r, &binding.scope.tenant_id, binding_tenant_ancestors)
+                        && r.name.eq_ignore_ascii_case(&binding.role_id)
+                })
             })
             .cloned()
             .ok_or_else(|| RbacError::NotFound(format!("role {} not found", binding.role_id)))?;
@@ -2209,10 +2287,60 @@ impl RbacStore {
             return Err(RbacError::GrantCeilingViolated { missing });
         }
 
+        if let Some(caller_id) = granter_id {
+            // Check scope ceiling against the granter's active bindings in this
+            // tenant (when the caller is a session user with RBAC bindings).
+            let caller_bindings: Vec<&RoleBinding> = guard
+                .bindings
+                .values()
+                .filter(|b| {
+                    b.principal_id == caller_id
+                        && binding_is_active(b, now_secs)
+                        && scope_matches_tenant(
+                            &b.scope,
+                            &binding.scope.tenant_id,
+                            binding_tenant_ancestors,
+                        )
+                })
+                .collect();
+            if !caller_bindings.is_empty()
+                && !scope_within_caller_bindings(&binding.scope, &caller_bindings)
+            {
+                return Err(RbacError::GrantCeilingViolated {
+                    missing: vec!["scope_exceeds_granter_bindings".to_owned()],
+                });
+            }
+        }
+
         let mut stored = binding;
         stored.role_id = role.id;
         guard.bindings.insert(stored.id.clone(), stored.clone());
         Ok(stored)
+    }
+
+    /// Grants a scoped role binding, enforcing grant ceiling against
+    /// `granter_perms` when provided.
+    pub fn grant_binding(
+        &self,
+        binding: RoleBinding,
+        granter_perms: Option<&PermSet>,
+    ) -> Result<RoleBinding, RbacError> {
+        self.grant_binding_in_scope(binding, &BTreeSet::new(), granter_perms, None, 0)
+    }
+
+    /// Revokes a role binding only if it belongs to `acting_tenant`.
+    pub fn revoke_binding_for_tenant(&self, acting_tenant: &str, binding_id: &str) -> bool {
+        let mut guard = self.lock();
+        if guard
+            .bindings
+            .get(binding_id)
+            .is_some_and(|b| b.scope.tenant_id == acting_tenant)
+        {
+            guard.bindings.remove(binding_id);
+            true
+        } else {
+            false
+        }
     }
 
     /// Revokes a role binding by ID.
@@ -2231,9 +2359,64 @@ impl RbacStore {
             .collect()
     }
 
+    /// Returns `true` if `principal_id` holds at least one active binding
+    /// covering `tenant_id` (via `tenant_ancestors`) at `now_secs`.
+    #[must_use]
+    pub fn principal_has_binding_in_tenant(
+        &self,
+        principal_id: &str,
+        tenant_id: &str,
+        tenant_ancestors: &BTreeSet<String>,
+        now_secs: i64,
+    ) -> bool {
+        self.lock().bindings.values().any(|b| {
+            b.principal_id == principal_id
+                && binding_is_active(b, now_secs)
+                && scope_matches_tenant(&b.scope, tenant_id, tenant_ancestors)
+        })
+    }
+
+    /// Computes effective tenant-wide permissions for `principal_id` acting on
+    /// `tenant_id` (excluding object-restricted bindings that only apply to
+    /// specific group/policy/rule-group IDs).
+    #[must_use]
+    pub fn effective_tenant_permissions(
+        &self,
+        principal_id: &str,
+        tenant_id: &str,
+        tenant_ancestors: &BTreeSet<String>,
+        now_secs: i64,
+    ) -> PermSet {
+        let guard = self.lock();
+        let mut total = PermSet::empty();
+        for binding in guard.bindings.values() {
+            if binding.principal_id != principal_id || !binding_is_active(binding, now_secs) {
+                continue;
+            }
+            if is_object_scoped(&binding.scope) {
+                continue;
+            }
+            if !scope_matches_tenant(&binding.scope, tenant_id, tenant_ancestors) {
+                continue;
+            }
+            if let Some(role) = guard.roles.get(&binding.role_id)
+                && role.enabled
+                && role_visible_to_tenant(role, tenant_id, tenant_ancestors)
+            {
+                let mut rp = role.perm_set();
+                if role.lock_policy_assignment {
+                    rp.remove("group.assign_policy");
+                }
+                total = total.union(rp);
+            }
+        }
+        total
+    }
+
     /// Computes effective permissions for `principal_id` acting on `tenant_id`
-    /// given the ancestor chain of `tenant_id` (from root down to `tenant_id`)
-    /// at `now_secs`.
+    /// given the ancestor chain of `tenant_id` at `now_secs` (including
+    /// object-scoped bindings — use [`Self::authorize`] with an explicit
+    /// [`ResourceRef`] for object-level access decisions).
     #[must_use]
     pub fn effective_permissions(
         &self,
@@ -2256,6 +2439,7 @@ impl RbacStore {
             }
             if let Some(role) = guard.roles.get(&binding.role_id)
                 && role.enabled
+                && role_visible_to_tenant(role, tenant_id, tenant_ancestors)
             {
                 let mut rp = role.perm_set();
                 if role.lock_policy_assignment {
@@ -2295,6 +2479,7 @@ impl RbacStore {
             }
             if let Some(role) = guard.roles.get(&binding.role_id)
                 && role.enabled
+                && role_visible_to_tenant(role, &resource.tenant_id, tenant_ancestors)
             {
                 if role.lock_policy_assignment && permission == "group.assign_policy" {
                     continue;
@@ -2447,24 +2632,72 @@ fn scope_matches_tenant(
     }
 }
 
+fn role_visible_to_tenant(
+    role: &Role,
+    tenant_id: &str,
+    tenant_ancestors: &BTreeSet<String>,
+) -> bool {
+    role.kind == RoleKind::Builtin
+        || role.tenant_id == tenant_id
+        || (role.shareable && tenant_ancestors.contains(&role.tenant_id))
+}
+
+fn is_object_scoped(scope: &RoleScope) -> bool {
+    !scope.group_ids.is_empty() || !scope.policy_ids.is_empty() || !scope.rule_group_ids.is_empty()
+}
+
+fn scope_within_caller_bindings(requested: &RoleScope, caller_bindings: &[&RoleBinding]) -> bool {
+    // At least one active caller binding must cover the requested ScopeKind
+    // and every requested object dimension (tenant-only caller cannot grant
+    // descendant scopes; object-restricted caller cannot grant unrestricted
+    // or out-of-scope object IDs).
+    caller_bindings.iter().any(|cb| {
+        let kind_ok = matches!(
+            (cb.scope.scope_kind, requested.scope_kind),
+            (ScopeKind::TenantAndDescendants, _)
+                | (ScopeKind::DescendantsOnly, ScopeKind::DescendantsOnly)
+                | (ScopeKind::TenantOnly, ScopeKind::TenantOnly)
+        );
+        if !kind_ok {
+            return false;
+        }
+        let dim_ok = |caller_ids: &[String], req_ids: &[String]| -> bool {
+            if caller_ids.is_empty() {
+                true
+            } else {
+                !req_ids.is_empty() && req_ids.iter().all(|id| caller_ids.contains(id))
+            }
+        };
+        dim_ok(&cb.scope.group_ids, &requested.group_ids)
+            && dim_ok(&cb.scope.policy_ids, &requested.policy_ids)
+            && dim_ok(&cb.scope.rule_group_ids, &requested.rule_group_ids)
+    })
+}
+
 fn scope_matches_object(scope: &RoleScope, resource: &ResourceRef) -> bool {
-    if !scope.group_ids.is_empty()
-        && let Some(gid) = &resource.group_id
-        && !scope.group_ids.iter().any(|g| g == gid)
-    {
-        return false;
+    if !scope.group_ids.is_empty() {
+        let Some(gid) = &resource.group_id else {
+            return false;
+        };
+        if !scope.group_ids.iter().any(|g| g == gid) {
+            return false;
+        }
     }
-    if !scope.policy_ids.is_empty()
-        && let Some(pid) = &resource.policy_id
-        && !scope.policy_ids.iter().any(|p| p == pid)
-    {
-        return false;
+    if !scope.policy_ids.is_empty() {
+        let Some(pid) = &resource.policy_id else {
+            return false;
+        };
+        if !scope.policy_ids.iter().any(|p| p == pid) {
+            return false;
+        }
     }
-    if !scope.rule_group_ids.is_empty()
-        && let Some(rgid) = &resource.rule_group_id
-        && !scope.rule_group_ids.iter().any(|rg| rg == rgid)
-    {
-        return false;
+    if !scope.rule_group_ids.is_empty() {
+        let Some(rgid) = &resource.rule_group_id else {
+            return false;
+        };
+        if !scope.rule_group_ids.iter().any(|rg| rg == rgid) {
+            return false;
+        }
     }
     true
 }
@@ -2675,5 +2908,160 @@ mod tests {
             store.delete_role("builtin:super_admin"),
             Err(RbacError::ImmutableBuiltin(_))
         ));
+    }
+
+    #[test]
+    fn rbac_tenant_isolation_shared_role_visibility_scope_ceiling_and_user_sid_redaction() {
+        let store = RbacStore::default();
+        let sa = store.get_role("Super Admin").unwrap().perm_set();
+
+        // Shareable role created in tenant A is visible in A and child A1, NOT sibling B.
+        let shared_a = store
+            .create_role(
+                test_uuid(10),
+                "tenant-a".to_owned(),
+                "Shared Ops".to_owned(),
+                "desc".to_owned(),
+                vec!["group.view".to_owned()],
+                true,
+                false,
+                Some(&sa),
+            )
+            .unwrap();
+        let anc_a = BTreeSet::from(["tenant-a".to_owned()]);
+        let anc_root = BTreeSet::from(["root".to_owned()]);
+        let anc_empty = BTreeSet::new();
+
+        let visible_a1 = store.list_roles_in_scope("tenant-a1", &anc_a);
+        assert!(visible_a1.iter().any(|r| r.id == shared_a.id));
+        let visible_b = store.list_roles_in_scope("tenant-b", &anc_root);
+        assert!(!visible_b.iter().any(|r| r.id == shared_a.id));
+
+        // Cross-tenant role update/delete is rejected.
+        assert!(matches!(
+            store.update_role_for_tenant("tenant-b", &shared_a.id, vec![], None, Some(&sa)),
+            Err(RbacError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.delete_role_for_tenant("tenant-b", &shared_a.id),
+            Err(RbacError::NotFound(_))
+        ));
+
+        // Binding a foreign tenant's role in tenant B fails.
+        let foreign_bind = store.grant_binding_in_scope(
+            RoleBinding {
+                id: test_uuid(11).to_string(),
+                principal_id: "u-b".to_owned(),
+                role_id: shared_a.id.clone(),
+                scope: RoleScope {
+                    tenant_id: "tenant-b".to_owned(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: Some("admin-b".to_owned()),
+            },
+            &anc_root,
+            Some(&sa),
+            None,
+            100,
+        );
+        assert!(matches!(foreign_bind, Err(RbacError::NotFound(_))));
+
+        // Scope grant ceiling: a TenantOnly caller cannot grant TenantAndDescendants.
+        let caller_binding = store
+            .grant_binding(
+                RoleBinding {
+                    id: test_uuid(12).to_string(),
+                    principal_id: "caller-a".to_owned(),
+                    role_id: "Tenant Admin".to_owned(),
+                    scope: RoleScope {
+                        tenant_id: "tenant-a".to_owned(),
+                        scope_kind: ScopeKind::TenantOnly,
+                        group_ids: vec![],
+                        policy_ids: vec![],
+                        rule_group_ids: vec![],
+                    },
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    source: BindingSource::Manual,
+                    granted_by: None,
+                },
+                None,
+            )
+            .unwrap();
+        let caller_perms = store.effective_permissions("caller-a", "tenant-a", &anc_empty, 100);
+        let wider = store.grant_binding_in_scope(
+            RoleBinding {
+                id: test_uuid(13).to_string(),
+                principal_id: "target-a".to_owned(),
+                role_id: "Read Only".to_owned(),
+                scope: RoleScope {
+                    tenant_id: "tenant-a".to_owned(),
+                    scope_kind: ScopeKind::TenantAndDescendants,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: Some("caller-a".to_owned()),
+            },
+            &anc_empty,
+            Some(&caller_perms),
+            Some("caller-a"),
+            100,
+        );
+        assert!(matches!(wider, Err(RbacError::GrantCeilingViolated { .. })));
+
+        // Cross-tenant binding revoke fails.
+        assert!(!store.revoke_binding_for_tenant("tenant-b", &caller_binding.id));
+
+        // Object-scoped binding does NOT match a tenant-wide ResourceRef with group_id=None.
+        store
+            .grant_binding(
+                RoleBinding {
+                    id: test_uuid(14).to_string(),
+                    principal_id: "scoped-u".to_owned(),
+                    role_id: shared_a.id,
+                    scope: RoleScope {
+                        tenant_id: "tenant-a".to_owned(),
+                        scope_kind: ScopeKind::TenantOnly,
+                        group_ids: vec!["g1".to_owned()],
+                        policy_ids: vec![],
+                        rule_group_ids: vec![],
+                    },
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    source: BindingSource::Manual,
+                    granted_by: None,
+                },
+                None,
+            )
+            .unwrap();
+        let tenant_wide = ResourceRef {
+            tenant_id: "tenant-a".to_owned(),
+            ..ResourceRef::default()
+        };
+        assert!(matches!(
+            store.authorize("scoped-u", "group.view", &tenant_wide, &anc_empty, 100),
+            AuthzDecision::DeniedMissingPermission { .. } | AuthzDecision::DeniedOutOfScope
+        ));
+
+        // `user_sid` is redacted when `event.view_user_identity` is absent.
+        let ro = store.get_role("Read Only").unwrap().perm_set();
+        let mut row: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "user_sid": "S-1-5-21-1001",
+            "user_name": "alice"
+        }))
+        .unwrap();
+        redact_record_fields(&mut row, &ro);
+        assert_eq!(row["user_sid"], "[redacted]");
+        assert_eq!(row["user_name"], "[redacted]");
     }
 }

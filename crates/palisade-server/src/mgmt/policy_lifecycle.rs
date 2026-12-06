@@ -219,7 +219,11 @@ pub struct PolicyDraft {
     pub status: DraftStatus,
     /// Full editable document.
     pub document: PolicyDocument,
-    /// Distinct reviewer IDs who have approved this draft.
+    /// Stable content digest of `document` (changes only when document changes,
+    /// staying stable while independent reviewers approve the same content).
+    #[serde(default)]
+    pub content_sha256: String,
+    /// Distinct reviewer IDs who have approved this draft's current `content_sha256`.
     #[serde(default)]
     pub approvals: Vec<String>,
     /// Submitted timestamp (epoch seconds).
@@ -269,6 +273,9 @@ pub struct PolicyReview {
     pub draft_id: String,
     /// Policy ID.
     pub policy_id: String,
+    /// Content digest of the draft document at the time of review.
+    #[serde(default)]
+    pub reviewed_content_sha256: String,
     /// Reviewer principal ID (must differ from draft author).
     pub reviewer_id: String,
     /// Decision.
@@ -282,6 +289,28 @@ pub struct PolicyReview {
     pub reviewed_at_secs: i64,
 }
 
+/// Immutable snapshot of a referenced [`RuleGroup`] captured at publish time so
+/// rolling back a policy restores the exact effective rules that were published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuleGroupSnapshot {
+    /// Rule group ID.
+    pub id: String,
+    /// Rule group name at publish time.
+    pub name: String,
+    /// Rule group action at publish time.
+    pub action: RuleGroupAction,
+    /// Rule group revision number at publish time.
+    pub group_revision_no: i64,
+    /// Content digest of the rule group at publish time.
+    pub content_sha256: String,
+    /// Immutable rule entries at publish time.
+    #[serde(default)]
+    pub entries: Vec<PolicyRule>,
+    /// Nested child rule group IDs at publish time.
+    #[serde(default)]
+    pub child_group_ids: Vec<String>,
+}
+
 /// Immutable, content-addressed policy revision (#133).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PolicyRevision {
@@ -293,7 +322,8 @@ pub struct PolicyRevision {
     pub policy_id: String,
     /// Monotonic revision number starting at 1.
     pub revision_no: i64,
-    /// RFC 8785 canonical JSON SHA-256 digest of `document`.
+    /// RFC 8785 canonical JSON SHA-256 digest of `document` and
+    /// `resolved_rule_groups`.
     pub content_sha256: String,
     /// Parent revision number.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -303,6 +333,10 @@ pub struct PolicyRevision {
     pub rolled_back_from: Option<i64>,
     /// Immutable document snapshot.
     pub document: PolicyDocument,
+    /// Immutable snapshots of every referenced rule group (transitively) at
+    /// publish time so rollback always restores the exact effective rules.
+    #[serde(default)]
+    pub resolved_rule_groups: BTreeMap<String, RuleGroupSnapshot>,
     /// Author principal ID.
     pub author_id: String,
     /// Approver principal IDs.
@@ -418,6 +452,13 @@ pub fn diff_policies(old: &PolicyDocument, new: &PolicyDocument) -> PolicyDiff {
                         new_value: json!(rule.name),
                     });
                 }
+                if old_rule.rule_type != rule.rule_type {
+                    changes.push(FieldDiff {
+                        field: "rule_type".to_owned(),
+                        old_value: json!(old_rule.rule_type),
+                        new_value: json!(rule.rule_type),
+                    });
+                }
                 if old_rule.action != rule.action {
                     changes.push(FieldDiff {
                         field: "action".to_owned(),
@@ -503,6 +544,21 @@ pub fn diff_policies(old: &PolicyDocument, new: &PolicyDocument) -> PolicyDiff {
             old_value: json!(old.rule_group_ids),
             new_value: json!(new.rule_group_ids),
         });
+    }
+
+    let mut all_setting_keys: BTreeSet<&String> = BTreeSet::new();
+    all_setting_keys.extend(old.settings.keys());
+    all_setting_keys.extend(new.settings.keys());
+    for key in all_setting_keys {
+        let ov = old.settings.get(key);
+        let nv = new.settings.get(key);
+        if ov != nv {
+            setting_changes.push(FieldDiff {
+                field: format!("settings.{key}"),
+                old_value: ov.cloned().unwrap_or(Value::Null),
+                new_value: nv.cloned().unwrap_or(Value::Null),
+            });
+        }
     }
 
     let summary = format!(
@@ -933,10 +989,12 @@ impl PolicyStore {
             })
             .map(|d| d.id.clone());
 
+        let content_sha256 = document.content_sha256();
         let draft = if let Some(did) = existing_id
             && let Some(d) = guard.drafts.get_mut(&did)
         {
             d.document = document;
+            d.content_sha256 = content_sha256;
             d.editor_id = editor_id.to_owned();
             d.status = DraftStatus::Editing;
             d.approvals.clear();
@@ -951,6 +1009,7 @@ impl PolicyStore {
                 base_revision_no: policy.active_revision_no.unwrap_or(0),
                 status: DraftStatus::Editing,
                 document,
+                content_sha256,
                 approvals: Vec::new(),
                 submitted_at_secs: None,
                 revision: 1,
@@ -1008,6 +1067,37 @@ impl PolicyStore {
         rule_comments: BTreeMap<String, String>,
         now_secs: i64,
     ) -> Result<(PolicyDraft, PolicyReview), PolicyError> {
+        self.review_draft_bound(
+            review_id,
+            tenant_id,
+            policy_id,
+            None,
+            None,
+            reviewer_id,
+            decision,
+            comment,
+            rule_comments,
+            now_secs,
+        )
+    }
+
+    /// Records a review decision bound to `expected_draft_id` and
+    /// `expected_content_sha256` under the store lock so a stale review cannot
+    /// approve modified draft content.
+    #[allow(clippy::too_many_arguments)]
+    pub fn review_draft_bound(
+        &self,
+        review_id: Uuid7,
+        tenant_id: &str,
+        policy_id: &str,
+        expected_draft_id: Option<&str>,
+        expected_content_sha256: Option<&str>,
+        reviewer_id: &str,
+        decision: ReviewDecision,
+        comment: String,
+        rule_comments: BTreeMap<String, String>,
+        now_secs: i64,
+    ) -> Result<(PolicyDraft, PolicyReview), PolicyError> {
         let mut guard = self.lock();
         let required = guard
             .policies
@@ -1016,7 +1106,7 @@ impl PolicyStore {
             .map(|p| usize::from(p.required_reviewers.max(1)))
             .ok_or_else(|| PolicyError::NotFound(format!("policy '{policy_id}' not found")))?;
 
-        let draft_id = guard
+        let (draft_id, author_id, current_sha) = guard
             .drafts
             .values()
             .find(|d| {
@@ -1024,16 +1114,29 @@ impl PolicyStore {
                     && d.policy_id == policy_id
                     && matches!(d.status, DraftStatus::InReview | DraftStatus::Approved)
             })
-            .map(|d| d.id.clone())
+            .map(|d| (d.id.clone(), d.editor_id.clone(), d.content_sha256.clone()))
             .ok_or_else(|| {
                 PolicyError::Validation("no draft currently submitted for review".to_owned())
             })?;
 
-        let author_id = guard
-            .drafts
-            .get(&draft_id)
-            .map(|d| d.editor_id.clone())
-            .unwrap_or_default();
+        if let Some(exp_id) = expected_draft_id
+            && exp_id != draft_id
+        {
+            return Err(PolicyError::Conflict {
+                message: format!(
+                    "stale review: expected draft '{exp_id}', current draft is '{draft_id}'"
+                ),
+                references: Vec::new(),
+            });
+        }
+        if let Some(exp_sha) = expected_content_sha256
+            && exp_sha != current_sha
+        {
+            return Err(PolicyError::Conflict {
+                message: "stale review: draft content has changed since it was fetched".to_owned(),
+                references: Vec::new(),
+            });
+        }
 
         if !check_separation_of_duties(&author_id, reviewer_id, false) {
             return Err(PolicyError::ReviewRequired(
@@ -1046,6 +1149,7 @@ impl PolicyStore {
             id: review_id.to_string(),
             draft_id: draft_id.clone(),
             policy_id: policy_id.to_owned(),
+            reviewed_content_sha256: current_sha,
             reviewer_id: reviewer_id.to_owned(),
             decision,
             comment,
@@ -1085,7 +1189,9 @@ impl PolicyStore {
     }
 
     /// Publishes the active draft of `policy_id` into an immutable,
-    /// content-addressed [`PolicyRevision`]. Enforces review approval when
+    /// content-addressed [`PolicyRevision`]. Captures transitive snapshots of
+    /// all referenced rule groups so rollback always restores exact published
+    /// rules. Enforces review approval bound to `draft.content_sha256` when
     /// `policy.require_review == true`.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_draft(
@@ -1124,20 +1230,41 @@ impl PolicyStore {
             .cloned()
             .ok_or_else(|| PolicyError::NotFound("draft not found".to_owned()))?;
 
-        if policy.require_review
-            && (draft.status != DraftStatus::Approved
-                || draft.approvals.len() < usize::from(policy.required_reviewers))
-        {
-            return Err(PolicyError::ReviewRequired(format!(
-                "policy requires {} distinct reviewer approval(s) before publishing",
-                policy.required_reviewers
-            )));
+        if policy.require_review {
+            let matching_approvers: BTreeSet<String> = guard
+                .reviews
+                .get(&draft.id)
+                .into_iter()
+                .flatten()
+                .filter(|r| {
+                    r.decision == ReviewDecision::Approved
+                        && r.reviewed_content_sha256 == draft.content_sha256
+                        && r.reviewer_id != draft.editor_id
+                })
+                .map(|r| r.reviewer_id.clone())
+                .collect();
+            if draft.status != DraftStatus::Approved
+                || matching_approvers.len() < usize::from(policy.required_reviewers)
+            {
+                return Err(PolicyError::ReviewRequired(format!(
+                    "policy requires {} distinct reviewer approval(s) for current draft content before publishing",
+                    policy.required_reviewers
+                )));
+            }
         }
+
+        // Snapshot all referenced rule groups (recursively) so this revision's
+        // effective rules and content_sha256 are completely immutable.
+        let resolved_rule_groups = snapshot_rule_groups(
+            &guard.rule_groups,
+            tenant_id,
+            &draft.document.rule_group_ids,
+        )?;
+        let content_sha256 = compute_revision_digest(&draft.document, &resolved_rule_groups);
 
         let revs = guard.revisions.entry(policy_id.to_owned()).or_default();
         let next_rev_no = revs.last().map_or(1, |r| r.revision_no + 1);
         let parent_rev_no = revs.last().map(|r| r.revision_no);
-        let content_sha256 = draft.document.content_sha256();
 
         let revision = PolicyRevision {
             id: rev_id.to_string(),
@@ -1148,6 +1275,7 @@ impl PolicyStore {
             parent_revision_no: parent_rev_no,
             rolled_back_from: None,
             document: draft.document.clone(),
+            resolved_rule_groups,
             author_id: draft.editor_id.clone(),
             approvers: draft.approvals.clone(),
             published_by: publisher_id.to_owned(),
@@ -1172,7 +1300,8 @@ impl PolicyStore {
     }
 
     /// Forward-only rollback (#133): publishes a brand new revision `M+1`
-    /// whose content and `content_sha256` match target revision `target_rev_no`.
+    /// whose content, snapshotted rule groups, and `content_sha256` match
+    /// target revision `target_rev_no`.
     #[allow(clippy::too_many_arguments)]
     pub fn rollback_to_revision(
         &self,
@@ -1220,6 +1349,7 @@ impl PolicyStore {
             parent_revision_no: Some(current_no),
             rolled_back_from: Some(current_no),
             document: target.document,
+            resolved_rule_groups: target.resolved_rule_groups,
             author_id: actor_id.to_owned(),
             approvers: Vec::new(),
             published_by: actor_id.to_owned(),
@@ -1235,6 +1365,30 @@ impl PolicyStore {
             p.revision += 1;
         }
         Ok(new_rev)
+    }
+
+    /// Returns one published revision of `policy_id` inside `tenant_id`.
+    #[must_use]
+    pub fn get_revision(
+        &self,
+        tenant_id: &str,
+        policy_id: &str,
+        revision_no: i64,
+    ) -> Option<PolicyRevision> {
+        let guard = self.lock();
+        if !guard
+            .policies
+            .get(policy_id)
+            .is_some_and(|p| p.tenant_id == tenant_id && p.deleted_at_secs.is_none())
+        {
+            return None;
+        }
+        guard
+            .revisions
+            .get(policy_id)?
+            .iter()
+            .find(|r| r.revision_no == revision_no)
+            .cloned()
     }
 
     /// Lists all immutable revisions of `policy_id`.
@@ -1314,6 +1468,11 @@ impl PolicyStore {
             .get_mut(policy_id)
             .filter(|p| p.tenant_id == tenant_id)
             .ok_or_else(|| PolicyError::NotFound(format!("policy '{policy_id}' not found")))?;
+        if p.deleted_at_secs.is_none() {
+            return Err(PolicyError::Validation(
+                "policy is not in the recycle bin".to_owned(),
+            ));
+        }
         p.deleted_at_secs = None;
         p.active_revision_no = None;
         p.revision += 1;
@@ -1500,9 +1659,59 @@ impl PolicyStore {
     }
 }
 
+fn snapshot_rule_groups(
+    all: &BTreeMap<String, RuleGroup>,
+    tenant_id: &str,
+    root_ids: &[String],
+) -> Result<BTreeMap<String, RuleGroupSnapshot>, PolicyError> {
+    let mut out = BTreeMap::new();
+    let mut stack: Vec<String> = root_ids.to_vec();
+    while let Some(id) = stack.pop() {
+        if out.contains_key(&id) {
+            continue;
+        }
+        let rg = all
+            .get(&id)
+            .filter(|g| g.tenant_id == tenant_id)
+            .ok_or_else(|| PolicyError::NotFound(format!("rule group '{id}' not found")))?;
+        for cid in &rg.child_group_ids {
+            if !out.contains_key(cid) {
+                stack.push(cid.clone());
+            }
+        }
+        out.insert(
+            id,
+            RuleGroupSnapshot {
+                id: rg.id.clone(),
+                name: rg.name.clone(),
+                action: rg.action,
+                group_revision_no: rg.group_revision_no,
+                content_sha256: rg.content_sha256.clone(),
+                entries: rg.entries.clone(),
+                child_group_ids: rg.child_group_ids.clone(),
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn compute_revision_digest(
+    doc: &PolicyDocument,
+    resolved_rule_groups: &BTreeMap<String, RuleGroupSnapshot>,
+) -> String {
+    if resolved_rule_groups.is_empty() {
+        doc.content_sha256()
+    } else {
+        canonical_sha256(&json!({
+            "document": doc,
+            "resolved_rule_groups": resolved_rule_groups,
+        }))
+    }
+}
+
 /// Validates that adding `proposed_children` to `node_id` creates no cycle
 /// (returning the full cycle path `A -> B -> A` on violation) and respects
-/// [`MAX_RULE_GROUP_DEPTH`].
+/// [`MAX_RULE_GROUP_DEPTH`] across all ancestor chains reaching `node_id`.
 fn validate_rule_group_graph(
     all: &BTreeMap<String, RuleGroup>,
     tenant_id: &str,
@@ -1522,14 +1731,42 @@ fn validate_rule_group_graph(
         }
     }
 
+    // Compute maximum ancestor chain length above `node_id` (0 if root).
+    fn max_ancestor_depth(
+        all: &BTreeMap<String, RuleGroup>,
+        tenant_id: &str,
+        target: &str,
+        visited: &mut BTreeSet<String>,
+    ) -> usize {
+        let mut best = 0usize;
+        for rg in all.values() {
+            if rg.tenant_id == tenant_id
+                && rg.child_group_ids.iter().any(|c| c == target)
+                && visited.insert(rg.id.clone())
+            {
+                let d = 1 + max_ancestor_depth(all, tenant_id, &rg.id, visited);
+                best = best.max(d);
+                visited.remove(&rg.id);
+            }
+        }
+        best
+    }
+    let ancestor_depth = max_ancestor_depth(
+        all,
+        tenant_id,
+        node_id,
+        &mut BTreeSet::from([node_id.to_owned()]),
+    );
+
     // DFS from each proposed child checking for cycles back to `node_id` and max depth.
     fn dfs(
         all: &BTreeMap<String, RuleGroup>,
         target_root: &str,
         current: &str,
+        ancestor_depth: usize,
         path: &mut Vec<String>,
     ) -> Result<(), PolicyError> {
-        if path.len() > MAX_RULE_GROUP_DEPTH {
+        if ancestor_depth + path.len() > MAX_RULE_GROUP_DEPTH {
             return Err(PolicyError::Validation(format!(
                 "rule group nesting exceeds maximum depth of {MAX_RULE_GROUP_DEPTH}"
             )));
@@ -1545,7 +1782,7 @@ fn validate_rule_group_graph(
                     )));
                 }
                 path.push(child.clone());
-                dfs(all, target_root, child, path)?;
+                dfs(all, target_root, child, ancestor_depth, path)?;
                 path.pop();
             }
         }
@@ -1554,7 +1791,7 @@ fn validate_rule_group_graph(
 
     for cid in proposed_children {
         let mut path = vec![node_id.to_owned(), cid.clone()];
-        dfs(all, node_id, cid, &mut path)?;
+        dfs(all, node_id, cid, ancestor_depth, &mut path)?;
     }
     Ok(())
 }
@@ -1805,5 +2042,154 @@ mod tests {
         assert!(
             matches!(del_err, PolicyError::Conflict { ref references, .. } if !references.is_empty())
         );
+    }
+
+    #[test]
+    fn semantic_diff_settings_rule_type_rollback_rule_group_snapshot_and_restore_guard() {
+        let store = PolicyStore::default();
+        // 1. Live policy cannot be restored from recycle bin.
+        let pol = store
+            .create_policy(
+                test_uuid(30),
+                "t1".to_owned(),
+                "Workstations".to_owned(),
+                String::new(),
+                Platform::Windows,
+                PolicyScopeLevel::Group,
+                None,
+                OverridePermission::Full,
+                false,
+                1,
+            )
+            .unwrap();
+        assert!(matches!(
+            store.restore_policy("t1", &pol.id),
+            Err(PolicyError::Validation(_))
+        ));
+
+        // 2. Semantic diff detects rule_type and PolicyDocument.settings changes.
+        let mut r1_v1 = rule("r1", "allow", "C:\\App\\tool.exe");
+        r1_v1.rule_type = "path".to_owned();
+        let mut r1_v2 = rule("r1", "allow", "C:\\App\\tool.exe");
+        r1_v2.rule_type = "publisher".to_owned();
+        let doc1 = PolicyDocument {
+            mode: EnforcementMode::Audit,
+            self_approval_enabled: false,
+            rules: vec![r1_v1],
+            rule_group_ids: vec![],
+            settings: BTreeMap::from([("mode_hint".to_owned(), serde_json::json!("audit"))]),
+        };
+        let doc2 = PolicyDocument {
+            mode: EnforcementMode::Audit,
+            self_approval_enabled: false,
+            rules: vec![r1_v2],
+            rule_group_ids: vec![],
+            settings: BTreeMap::from([("mode_hint".to_owned(), serde_json::json!("enforce"))]),
+        };
+        let diff = diff_policies(&doc1, &doc2);
+        assert!(
+            diff.modified_rules
+                .iter()
+                .any(|m| m.rule_id == "r1" && m.changes.iter().any(|c| c.field == "rule_type"))
+        );
+        assert!(
+            diff.setting_changes
+                .iter()
+                .any(|c| c.field == "settings.mode_hint")
+        );
+
+        // 3. Rollback preserves snapshotted rule-group content even after live edit.
+        let rg = store
+            .create_rule_group(
+                test_uuid(31),
+                "t1".to_owned(),
+                "Tools".to_owned(),
+                String::new(),
+                RuleGroupAction::Allow,
+                Platform::Windows,
+                "alice".to_owned(),
+                false,
+                vec![rule("rg-r1", "allow", "C:\\Old\\a.exe")],
+                vec![],
+            )
+            .unwrap();
+        let doc_rg = PolicyDocument {
+            mode: EnforcementMode::Audit,
+            self_approval_enabled: false,
+            rules: vec![],
+            rule_group_ids: vec![rg.id.clone()],
+            settings: BTreeMap::new(),
+        };
+        store
+            .upsert_draft(test_uuid(32), "t1", &pol.id, "alice", doc_rg, false, 1000)
+            .unwrap();
+        let rev1 = store
+            .publish_draft(
+                test_uuid(33),
+                "t1",
+                &pol.id,
+                "alice",
+                "v1".to_owned(),
+                None,
+                "api".to_owned(),
+                1010,
+            )
+            .unwrap();
+        // Edit live rule group AFTER rev1 was published.
+        store
+            .update_rule_group(
+                "t1",
+                &rg.id,
+                "alice",
+                false,
+                vec![rule("rg-r1", "allow", "C:\\New\\b.exe")],
+                vec![],
+            )
+            .unwrap();
+        // Rollback to rev1 preserves the EXACT snapshotted rule-group content and digest!
+        let rev2 = store
+            .rollback_to_revision(
+                test_uuid(34),
+                "t1",
+                &pol.id,
+                1,
+                "alice",
+                "rollback".to_owned(),
+                None,
+                1020,
+            )
+            .unwrap();
+        assert_eq!(rev2.content_sha256, rev1.content_sha256);
+        assert_eq!(
+            rev2.resolved_rule_groups[&rg.id].entries[0].match_value,
+            "C:\\Old\\a.exe"
+        );
+
+        // 4. Ancestor depth check prevents exceeding MAX_RULE_GROUP_DEPTH from the top.
+        let mut chain: Vec<String> = Vec::new();
+        for i in 0..=MAX_RULE_GROUP_DEPTH {
+            let child = if i == 0 {
+                vec![]
+            } else {
+                vec![chain[i - 1].clone()]
+            };
+            let res = store.create_rule_group(
+                test_uuid(40 + u8::try_from(i).unwrap()),
+                "t1".to_owned(),
+                format!("Depth-{i}"),
+                String::new(),
+                RuleGroupAction::Allow,
+                Platform::Any,
+                "alice".to_owned(),
+                false,
+                vec![],
+                child,
+            );
+            if i < MAX_RULE_GROUP_DEPTH {
+                chain.push(res.unwrap().id);
+            } else {
+                assert!(matches!(res, Err(PolicyError::Validation(_))));
+            }
+        }
     }
 }

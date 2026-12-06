@@ -457,11 +457,100 @@ pub fn canonical_json(value: &Value) -> String {
     out
 }
 
+fn write_canonical_number(n: &serde_json::Number, out: &mut String) {
+    if let Some(i) = n.as_i64() {
+        out.push_str(&i.to_string());
+        return;
+    }
+    if let Some(u) = n.as_u64() {
+        out.push_str(&u.to_string());
+        return;
+    }
+    if let Some(f) = n.as_f64() {
+        if !f.is_finite() {
+            out.push_str("null");
+            return;
+        }
+        // RFC 8785 Section 3.2.2.3 (ECMAScript Number::toString):
+        // -0.0 and +0.0 both serialize as "0".
+        if f == 0.0 {
+            out.push('0');
+            return;
+        }
+        let abs = f.abs();
+        // Integral floats inside exact IEEE-754 integer range [-(2^53), 2^53]
+        // (and within fixed-point range < 1e21) serialize without `.0`.
+        if f.fract() == 0.0 && abs < 9_007_199_254_740_992.0 {
+            #[allow(clippy::cast_possible_truncation)]
+            let i = f as i64;
+            out.push_str(&i.to_string());
+            return;
+        }
+        // ECMAScript fixed notation for 1e-6 <= |f| < 1e21; scientific otherwise.
+        if (1e-6..1e21).contains(&abs) {
+            let s = f.to_string();
+            if let Some(stripped) = s.strip_suffix(".0") {
+                out.push_str(stripped);
+            } else {
+                out.push_str(&s);
+            }
+        } else {
+            let raw = format!("{f:e}");
+            if let Some((mantissa, exp_str)) = raw.split_once('e') {
+                let exp: i32 = exp_str.parse().unwrap_or(0);
+                let trimmed_mantissa = if mantissa.contains('.') {
+                    let m = mantissa.trim_end_matches('0');
+                    m.strip_suffix('.').unwrap_or(m)
+                } else {
+                    mantissa
+                };
+                out.push_str(trimmed_mantissa);
+                if exp >= 0 {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "e+{exp}");
+                } else {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "e{exp}");
+                }
+            } else {
+                out.push_str(&raw);
+            }
+        }
+        return;
+    }
+    out.push_str(&n.to_string());
+}
+
+/// Normalizes an RFC 3339 timestamp into canonical UTC with microsecond
+/// precision (matching Postgres `timestamptz` resolution) and trimmed trailing
+/// fractional zeros, so whole-second timestamps stay `YYYY-MM-DDTHH:MM:SSZ`
+/// and sub-second timestamps round-trip identically through Postgres.
+#[must_use]
+pub fn normalize_canonical_utc(raw: &str) -> String {
+    let Ok(ts) = raw.trim().parse::<jiff::Timestamp>() else {
+        return raw.to_owned();
+    };
+    let secs = ts.as_second();
+    // Truncate sub-second nanoseconds to Postgres microsecond precision.
+    let micros = ts.subsec_nanosecond().div_euclid(1_000);
+    let Ok(base) = jiff::Timestamp::from_second(secs) else {
+        return raw.to_owned();
+    };
+    let base_str = base.to_string(); // e.g. "2026-12-01T00:00:00Z"
+    if micros == 0 {
+        return base_str;
+    }
+    let frac = format!("{micros:06}");
+    let trimmed = frac.trim_end_matches('0');
+    let prefix = base_str.strip_suffix('Z').unwrap_or(&base_str);
+    format!("{prefix}.{trimmed}Z")
+}
+
 fn write_canonical(value: &Value, out: &mut String) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::Number(n) => write_canonical_number(n, out),
         Value::String(s) => {
             if let Ok(escaped) = serde_json::to_string(s) {
                 out.push_str(&escaped);
@@ -781,6 +870,18 @@ impl AuditLog {
         verify_chain(tenant_id, &entries)
     }
 
+    /// Mirrors an already-committed Postgres audit entry into the in-memory
+    /// cache preserving its authoritative sequence number and hash.
+    pub fn mirror_committed(&self, entry: AuditEntry) {
+        let mut guard = self.lock();
+        let chain = guard.entry(entry.tenant_id.clone()).or_default();
+        if chain.iter().any(|e| e.seq == entry.seq) {
+            return;
+        }
+        chain.push(entry);
+        chain.sort_by_key(|e| e.seq);
+    }
+
     /// Test-only helper to tamper with an entry in memory and verify detection.
     #[cfg(test)]
     pub(crate) fn tamper_action_for_test(&self, tenant_id: &str, seq: i64, new_action: &str) {
@@ -837,6 +938,7 @@ pub async fn pg_append_audit(
         _ => None,
     };
 
+    let occurred_at = normalize_canonical_utc(&occurred_at);
     let mut entry = AuditEntry {
         id: id.to_string(),
         seq,
@@ -961,16 +1063,66 @@ struct PgAuditRow {
     entry_hash: String,
 }
 
-/// Verifies a tenant's `palisade.admin_audit` hash chain directly in Postgres.
-pub async fn pg_verify_tenant_chain(
+impl PgAuditRow {
+    fn into_entry(self) -> AuditEntry {
+        AuditEntry {
+            id: self.id.to_string(),
+            seq: self.seq,
+            occurred_at: normalize_canonical_utc(&self.occurred_at),
+            tenant_id: self.tenant_id.to_string(),
+            on_behalf_of_tenant: self.on_behalf_of_tenant.map(|u| u.to_string()),
+            actor_id: self.actor_id,
+            actor_kind: self.actor_kind,
+            actor_display: self.actor_display,
+            auth_method: self.auth_method,
+            session_id: self.session_id,
+            source_ip: self.source_ip,
+            user_agent: self.user_agent,
+            channel: self.channel,
+            action: self.action,
+            category: self.category,
+            outcome: self.outcome,
+            severity: self.severity,
+            target_type: self.target_type,
+            target_id: self.target_id,
+            target_display: self.target_display,
+            before: self
+                .before_doc
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
+            after: self
+                .after_doc
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
+            diff: self
+                .diff_doc
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
+            reason: self.reason,
+            ticket_ref: self.ticket_ref,
+            request_id: self.request_id,
+            correlation_id: self.correlation_id,
+            prev_hash: self.prev_hash,
+            entry_hash: self.entry_hash,
+        }
+    }
+}
+
+/// Lists durable `palisade.admin_audit` entries for `tenant_id` directly from
+/// Postgres, resuming strictly after `after_seq` and capped at `limit`.
+pub async fn pg_list_audit(
     db: &Database,
     tenant_id: Uuid7,
-) -> Result<ChainVerification, DbError> {
+    after_seq: Option<i64>,
+    limit: usize,
+) -> Result<Vec<AuditEntry>, DbError> {
     let tenant_uuid = Uuid::from_bytes(*tenant_id.as_bytes());
     let mut tx = db.tenant_snapshot(&TenantScope::one(tenant_uuid)).await?;
+    let after = after_seq.unwrap_or(0);
+    let cap = i64::try_from(limit.min(10_000)).unwrap_or(10_000);
     let rows: Vec<PgAuditRow> = sqlx::query_as(
         "SELECT id, seq,
-                to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS occurred_at,
+                to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at,
                 tenant_id, on_behalf_of_tenant,
                 actor_id, actor_kind, actor_display, auth_method, session_id,
                 source_ip, user_agent, channel, action, category, outcome, severity,
@@ -981,59 +1133,145 @@ pub async fn pg_verify_tenant_chain(
                 reason, ticket_ref, request_id, correlation_id,
                 prev_hash, entry_hash
          FROM palisade.admin_audit
-         WHERE tenant_id = $1
-         ORDER BY seq ASC",
+         WHERE tenant_id = $1 AND seq > $2
+         ORDER BY seq ASC
+         LIMIT $3",
     )
     .bind(tenant_uuid)
+    .bind(after)
+    .bind(cap)
     .fetch_all(tx.conn())
     .await?;
     tx.commit().await?;
+    Ok(rows.into_iter().map(PgAuditRow::into_entry).collect())
+}
 
-    let entries: Vec<AuditEntry> = rows
-        .into_iter()
-        .map(|r| AuditEntry {
-            id: r.id.to_string(),
-            seq: r.seq,
-            occurred_at: r.occurred_at,
-            tenant_id: r.tenant_id.to_string(),
-            on_behalf_of_tenant: r.on_behalf_of_tenant.map(|u| u.to_string()),
-            actor_id: r.actor_id,
-            actor_kind: r.actor_kind,
-            actor_display: r.actor_display,
-            auth_method: r.auth_method,
-            session_id: r.session_id,
-            source_ip: r.source_ip,
-            user_agent: r.user_agent,
-            channel: r.channel,
-            action: r.action,
-            category: r.category,
-            outcome: r.outcome,
-            severity: r.severity,
-            target_type: r.target_type,
-            target_id: r.target_id,
-            target_display: r.target_display,
-            before: r
-                .before_doc
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok()),
-            after: r
-                .after_doc
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok()),
-            diff: r
-                .diff_doc
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok()),
-            reason: r.reason,
-            ticket_ref: r.ticket_ref,
-            request_id: r.request_id,
-            correlation_id: r.correlation_id,
-            prev_hash: r.prev_hash,
-            entry_hash: r.entry_hash,
-        })
-        .collect();
+/// Verifies a tenant's `palisade.admin_audit` hash chain directly in Postgres
+/// using bounded keyset batches inside one consistent snapshot transaction.
+/// Returns an error if the tenant does not exist.
+pub async fn pg_verify_tenant_chain(
+    db: &Database,
+    tenant_id: Uuid7,
+) -> Result<ChainVerification, DbError> {
+    const BATCH_SIZE: i64 = 500;
+    let tenant_uuid = Uuid::from_bytes(*tenant_id.as_bytes());
+    let mut tx = db.tenant_snapshot(&TenantScope::one(tenant_uuid)).await?;
 
-    Ok(verify_chain(&tenant_id.to_string(), &entries))
+    let tenant_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM palisade.tenant WHERE id = $1)")
+            .bind(tenant_uuid)
+            .fetch_one(tx.conn())
+            .await?;
+    if !tenant_exists {
+        tx.commit().await?;
+        return Err(DbError(format!("tenant '{tenant_id}' not found")));
+    }
+
+    let mut expected_seq: i64 = 1;
+    let mut expected_prev = GENESIS_PREV_HASH.to_owned();
+    let mut checked: u64 = 0;
+    let mut latest_seq: i64 = 0;
+    let mut latest_hash: Option<String> = None;
+    let mut cursor_seq: i64 = 0;
+
+    loop {
+        let rows: Vec<PgAuditRow> = sqlx::query_as(
+            "SELECT id, seq,
+                    to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at,
+                    tenant_id, on_behalf_of_tenant,
+                    actor_id, actor_kind, actor_display, auth_method, session_id,
+                    source_ip, user_agent, channel, action, category, outcome, severity,
+                    target_type, target_id, target_display,
+                    before_doc::text AS before_doc,
+                    after_doc::text AS after_doc,
+                    diff_doc::text AS diff_doc,
+                    reason, ticket_ref, request_id, correlation_id,
+                    prev_hash, entry_hash
+             FROM palisade.admin_audit
+             WHERE tenant_id = $1 AND seq > $2
+             ORDER BY seq ASC
+             LIMIT $3",
+        )
+        .bind(tenant_uuid)
+        .bind(cursor_seq)
+        .bind(BATCH_SIZE)
+        .fetch_all(tx.conn())
+        .await?;
+
+        if rows.is_empty() {
+            break;
+        }
+        let batch_len = rows.len();
+        for row in rows {
+            cursor_seq = row.seq;
+            let entry = row.into_entry();
+            if entry.seq != expected_seq {
+                tx.commit().await?;
+                return Ok(ChainVerification {
+                    tenant_id: tenant_id.to_string(),
+                    valid: false,
+                    checked_count: checked,
+                    latest_seq,
+                    latest_hash,
+                    first_broken_seq: Some(expected_seq),
+                    error: Some(format!(
+                        "sequence gap: expected seq {expected_seq}, found {}",
+                        entry.seq
+                    )),
+                });
+            }
+            if entry.prev_hash != expected_prev {
+                tx.commit().await?;
+                return Ok(ChainVerification {
+                    tenant_id: tenant_id.to_string(),
+                    valid: false,
+                    checked_count: checked,
+                    latest_seq,
+                    latest_hash,
+                    first_broken_seq: Some(entry.seq),
+                    error: Some(format!(
+                        "prev_hash mismatch at seq {}: expected {}, found {}",
+                        entry.seq, expected_prev, entry.prev_hash
+                    )),
+                });
+            }
+            let recomputed = entry.recompute_hash();
+            if entry.entry_hash != recomputed {
+                tx.commit().await?;
+                return Ok(ChainVerification {
+                    tenant_id: tenant_id.to_string(),
+                    valid: false,
+                    checked_count: checked,
+                    latest_seq,
+                    latest_hash,
+                    first_broken_seq: Some(entry.seq),
+                    error: Some(format!(
+                        "entry_hash mismatch at seq {}: expected {}, found {}",
+                        entry.seq, recomputed, entry.entry_hash
+                    )),
+                });
+            }
+            expected_prev = entry.entry_hash.clone();
+            latest_seq = entry.seq;
+            latest_hash = Some(entry.entry_hash);
+            expected_seq += 1;
+            checked += 1;
+        }
+        if i64::try_from(batch_len).unwrap_or(i64::MAX) < BATCH_SIZE {
+            break;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(ChainVerification {
+        tenant_id: tenant_id.to_string(),
+        valid: true,
+        checked_count: checked,
+        latest_seq,
+        latest_hash,
+        first_broken_seq: None,
+        error: None,
+    })
 }
 
 #[cfg(test)]
@@ -1122,5 +1360,31 @@ mod tests {
         let gap = verify_chain(&tenant_str, std::slice::from_ref(&e2));
         assert!(!gap.valid);
         assert_eq!(gap.first_broken_seq, Some(1));
+    }
+
+    #[test]
+    fn canonical_json_normalizes_numbers_and_utc_timestamps() {
+        let val = json!({
+            "neg_zero": -0.0,
+            "whole_float": 1.0,
+            "frac": 1.5,
+            "big": 1e21_f64
+        });
+        assert_eq!(
+            canonical_json(&val),
+            r#"{"big":1e+21,"frac":1.5,"neg_zero":0,"whole_float":1}"#
+        );
+        assert_eq!(
+            normalize_canonical_utc("2026-12-01T00:00:00.000000Z"),
+            "2026-12-01T00:00:00Z"
+        );
+        assert_eq!(
+            normalize_canonical_utc("2026-12-01T00:00:00.123456789Z"),
+            "2026-12-01T00:00:00.123456Z"
+        );
+        assert_eq!(
+            normalize_canonical_utc("2026-12-01T00:00:00.500000Z"),
+            "2026-12-01T00:00:00.5Z"
+        );
     }
 }

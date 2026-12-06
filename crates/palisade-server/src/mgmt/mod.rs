@@ -29,8 +29,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use palisade_proto::events::Uuid7;
 use palisade_proto::pki::{Clock, SystemClock};
@@ -84,10 +84,17 @@ pub struct MgmtState {
     pub api_tokens: Arc<dyn TokenStore>,
     /// Muted server health indicators (`indicator_id -> reason`).
     pub muted_health: Arc<Mutex<BTreeMap<String, String>>>,
-    /// Optional process health handle for `/api/v1/health/server`.
-    pub process_health: Option<Arc<Health>>,
+    /// Process health handle for `/api/v1/health/server` (attachable once
+    /// `Server::start()` returns `running.health()`).
+    pub process_health: Arc<OnceLock<Arc<Health>>>,
     /// Optional Postgres runtime database pool for persistent writes.
     pub database: Option<Database>,
+    /// Serializes emergency lockdown activation/restore across `deploy` + `groups`.
+    pub lockdown_lock: Arc<Mutex<()>>,
+    /// Serializes legal-hold creation and privacy deletion checks atomically.
+    pub privacy_lock: Arc<Mutex<()>>,
+    /// Explicitly trusted reverse-proxy CIDRs allowed to supply `X-Forwarded-For`.
+    pub trusted_proxies: Arc<Vec<String>>,
     /// Root tenant ID.
     pub root_tenant_id: Uuid7,
     /// Injectable clock for deterministic time in tests.
@@ -130,6 +137,11 @@ impl MgmtState {
             ],
         );
 
+        let health_cell = Arc::new(OnceLock::new());
+        if let Some(h) = process_health {
+            let _ = health_cell.set(h);
+        }
+
         Self {
             auth: Arc::new(auth::AuthStore::with_params(argon2_params)),
             rbac: Arc::new(rbac::RbacStore::default()),
@@ -146,11 +158,27 @@ impl MgmtState {
             rate_limiter: Arc::new(api::RateLimiter::default()),
             api_tokens,
             muted_health: Arc::new(Mutex::new(BTreeMap::new())),
-            process_health,
+            process_health: health_cell,
             database,
+            lockdown_lock: Arc::new(Mutex::new(())),
+            privacy_lock: Arc::new(Mutex::new(())),
+            trusted_proxies: Arc::new(Vec::new()),
             root_tenant_id: root_id,
             clock,
         }
+    }
+
+    /// Attaches the live process [`Health`] handle (returned by
+    /// `RunningServer::health()`) so `/api/v1/health/server` reports live
+    /// database and NTP clock status.
+    pub fn attach_process_health(&self, health: Arc<Health>) {
+        let _ = self.process_health.set(health);
+    }
+
+    /// Returns the attached live process [`Health`] handle, if any.
+    #[must_use]
+    pub fn process_health(&self) -> Option<&Arc<Health>> {
+        self.process_health.get()
     }
 
     /// Creates a default production management state using system clock and
@@ -197,29 +225,37 @@ impl MgmtState {
             .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
     }
 
+    /// Generates a fresh UUIDv7 from `self.clock`, propagating CSPRNG errors.
+    pub fn try_next_id(&self) -> Result<Uuid7, &'static str> {
+        api::try_new_uuid7(clock_millis(self.clock.as_ref()))
+    }
+
     /// Generates a fresh UUIDv7 from `self.clock`.
     #[must_use]
     pub fn next_id(&self) -> Uuid7 {
         api::new_uuid7(clock_millis(self.clock.as_ref()))
     }
 
-    /// Appends an entry to the in-memory audit log (and mirrors to Postgres
-    /// when a database pool is attached).
-    pub async fn record_audit(&self, record: audit::NewAuditRecord) -> audit::AuditEntry {
-        let id = self.next_id();
+    /// Appends an entry to the authoritative audit log. When Postgres is
+    /// attached, commits to Postgres first and propagates persistence errors
+    /// (mirroring the committed entry's authoritative sequence and hash into
+    /// memory); otherwise appends to the in-memory log.
+    pub async fn record_audit(
+        &self,
+        record: audit::NewAuditRecord,
+    ) -> Result<audit::AuditEntry, DbError> {
+        let id = self.try_next_id().map_err(|e| DbError(e.to_owned()))?;
         let occurred_at = self.now_rfc3339();
-        let entry = self.audit.append(record.clone(), id, occurred_at.clone());
         if let Some(db) = &self.database {
             let tenant_uuid = Uuid::from_bytes(*record.tenant_id.as_bytes());
-            if let Ok(mut tx) = db.tenant_tx(&TenantScope::one(tenant_uuid)).await
-                && audit::pg_append_audit(&mut tx, record, id, occurred_at)
-                    .await
-                    .is_ok()
-            {
-                let _ = tx.commit().await;
-            }
+            let mut tx = db.tenant_tx(&TenantScope::one(tenant_uuid)).await?;
+            let committed = audit::pg_append_audit(&mut tx, record, id, occurred_at).await?;
+            tx.commit().await?;
+            self.audit.mirror_committed(committed.clone());
+            Ok(committed)
+        } else {
+            Ok(self.audit.append(record, id, occurred_at))
         }
-        entry
     }
 }
 
@@ -247,10 +283,10 @@ pub async fn pg_create_break_glass_admin(
     let now_ms = u64::try_from(now_secs.max(0))
         .unwrap_or(0)
         .saturating_mul(1000);
-    let user_id = api::new_uuid7(now_ms);
-    let role_id = api::new_uuid7(now_ms + 1);
-    let binding_id = api::new_uuid7(now_ms + 2);
-    let audit_id = api::new_uuid7(now_ms + 3);
+    let user_id = api::try_new_uuid7(now_ms).map_err(|e| DbError(e.to_owned()))?;
+    let role_id = api::try_new_uuid7(now_ms + 1).map_err(|e| DbError(e.to_owned()))?;
+    let binding_id = api::try_new_uuid7(now_ms + 2).map_err(|e| DbError(e.to_owned()))?;
+    let audit_id = api::try_new_uuid7(now_ms + 3).map_err(|e| DbError(e.to_owned()))?;
     let occurred_at = jiff::Timestamp::from_second(now_secs)
         .map(|t| t.to_string())
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
@@ -285,15 +321,38 @@ pub async fn pg_create_break_glass_admin(
         .unwrap_or_default();
     let perms_json = serde_json::to_string(&sa_perms).unwrap_or_else(|_| "[]".to_owned());
 
-    let existing_role: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM palisade.rbac_role WHERE tenant_id = $1 AND name = 'Super Admin'",
+    let existing_role: Option<(Uuid, String, bool, bool, String)> = sqlx::query_as(
+        "SELECT id, kind, enabled, deleted_at IS NOT NULL, permissions::text
+         FROM palisade.rbac_role
+         WHERE tenant_id = $1 AND name = 'Super Admin'",
     )
     .bind(tenant_uuid)
     .fetch_optional(tx.conn())
     .await?;
 
     let final_role_uuid = match existing_role {
-        Some(r) => r,
+        Some((r, kind, enabled, is_deleted, perms_text)) => {
+            if kind != "builtin" || !enabled || is_deleted {
+                return Err(DbError(
+                    "existing 'Super Admin' role is disabled, deleted, or not built-in; refusing bootstrap"
+                        .to_owned(),
+                ));
+            }
+            let existing_perms: BTreeSet<String> = serde_json::from_str::<Vec<String>>(&perms_text)
+                .map(|v| v.into_iter().collect())
+                .map_err(|e| {
+                    DbError(format!(
+                        "invalid permissions on existing Super Admin role: {e}"
+                    ))
+                })?;
+            if !sa_perms.iter().all(|p| existing_perms.contains(p)) {
+                return Err(DbError(
+                    "existing 'Super Admin' role is missing required Super Admin permissions; refusing bootstrap"
+                        .to_owned(),
+                ));
+            }
+            r
+        }
         None => {
             sqlx::query(
                 "INSERT INTO palisade.rbac_role (id, tenant_id, name, description, kind, permissions, shareable)

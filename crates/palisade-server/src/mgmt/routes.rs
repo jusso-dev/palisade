@@ -5,12 +5,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{Path, RawQuery, Request as AxumRequest, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use axum::middleware;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use palisade_proto::events::Uuid7;
@@ -29,22 +30,25 @@ use super::audit::{
 };
 use super::auth::{
     AuthError, CSRF_COOKIE_NAME, CSRF_HEADER_NAME, DEFAULT_STEP_UP_WINDOW_SECS, Principal,
-    SESSION_COOKIE_NAME, TotpAlgorithm, clear_cookie, extract_cookie, format_csrf_cookie,
-    format_session_cookie,
+    SESSION_COOKIE_NAME, SessionIpBinding, TotpAlgorithm, clear_cookie, extract_cookie,
+    format_csrf_cookie, format_session_cookie,
 };
 use super::deploy::{DeployError, DeployItem, PendingQueueItem, RingMetrics, RolloutStrategy};
-use super::groups::{AssignmentRule, EnforcementMode, GroupError, GroupKind, Platform};
+use super::groups::{
+    AssignmentRule, EnforcementMode, GroupError, GroupKind, NewGroupSpec, Platform,
+};
 use super::policy_lifecycle::{
     DEFAULT_LOCK_TTL_SECS, OverridePermission, PolicyDocument, PolicyError, PolicyRule,
     PolicyScopeLevel, ReviewDecision, RuleGroupAction, render_diff_markdown,
 };
 use super::pql::{self, PqlDomain, PqlError, PqlExecResult};
 use super::rbac::{
-    BindingSource, PERMISSION_CATALOGUE, RbacError, ResourceRef, RoleBinding, RoleScope, ScopeKind,
+    AuthzDecision, BindingSource, PERMISSION_CATALOGUE, RbacError, ResourceRef, RoleBinding,
+    RoleScope, ScopeKind,
 };
 use super::tenants::{
     SupportAccessLevel, SupportAccessVerdict, Tenant, TenantError, TenantKind, TenantSettings,
-    TenantStatus, check_ip_access, evaluate_support_access,
+    TenantStatus, TenantTypeHint, check_ip_access, evaluate_support_access, ip_in_cidr,
 };
 use crate::problem::Problem;
 
@@ -774,6 +778,10 @@ pub fn router(state: MgmtState) -> Router {
         )
         .route("/api/v1/health/server", get(server_health))
         .route("/api/v1/health/server/{id}/mute", post(server_health_mute))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            resolve_client_ip_middleware,
+        ))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
@@ -782,15 +790,87 @@ pub fn router(state: MgmtState) -> Router {
 // Unified Request Authentication, CSRF, Tenant Resolution & Authorization
 // ============================================================================
 
+/// Internal request header written by [`resolve_client_ip_middleware`] after
+/// stripping any client-supplied value. Handlers read the authenticated client
+/// IP from here instead of trusting `X-Forwarded-For` directly.
+const RESOLVED_CLIENT_IP_HEADER: HeaderName =
+    HeaderName::from_static("x-palisade-internal-client-ip");
+
+/// Optional header quoted by hosting instance operators when accessing a tenant
+/// whose support-access dial requires a support PIN (#128).
+const SUPPORT_PIN_HEADER: HeaderName = HeaderName::from_static("x-palisade-support-pin");
+
+async fn resolve_client_ip_middleware(
+    State(state): State<MgmtState>,
+    mut req: AxumRequest,
+    next: Next,
+) -> Response {
+    // Never trust a caller-injected copy of the internal resolved-IP header.
+    req.headers_mut().remove(&RESOLVED_CLIENT_IP_HEADER);
+
+    let peer_ip: IpAddr = req
+        .extensions()
+        .get::<crate::http::Peer>()
+        .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |p| p.0.ip());
+
+    let peer_is_trusted_proxy = state
+        .trusted_proxies
+        .iter()
+        .any(|cidr| ip_in_cidr(peer_ip, cidr));
+
+    let resolved_ip = if peer_is_trusted_proxy {
+        req.headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| {
+                let parsed: Vec<IpAddr> = raw
+                    .split(',')
+                    .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+                    .collect();
+                // Walk right-to-left and pick the first hop outside trusted proxies.
+                parsed
+                    .iter()
+                    .rev()
+                    .find(|ip| {
+                        !state
+                            .trusted_proxies
+                            .iter()
+                            .any(|cidr| ip_in_cidr(**ip, cidr))
+                    })
+                    .or_else(|| parsed.first())
+                    .copied()
+            })
+            .unwrap_or(peer_ip)
+    } else {
+        peer_ip
+    };
+
+    if let Ok(val) = HeaderValue::from_str(&resolved_ip.to_string()) {
+        req.headers_mut().insert(RESOLVED_CLIENT_IP_HEADER, val);
+    }
+
+    next.run(req).await
+}
+
 fn client_ip_from_headers(headers: &HeaderMap) -> String {
     headers
-        .get("x-forwarded-for")
+        .get(&RESOLVED_CLIENT_IP_HEADER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("127.0.0.1")
         .to_owned()
+}
+
+fn next_id_or_500(state: &MgmtState) -> Result<Uuid7, Box<Response>> {
+    state.try_next_id().map_err(|msg| {
+        Box::new(problem_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal-error",
+            "Internal server error",
+            msg,
+        ))
+    })
 }
 
 fn request_id_from_headers(headers: &HeaderMap) -> String {
@@ -866,7 +946,10 @@ struct AuthContext {
     is_write: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enforce_tenant_policies(
+    state: &MgmtState,
+    headers: &HeaderMap,
     tenant: &Tenant,
     client_ip: &str,
     is_write: bool,
@@ -892,7 +975,25 @@ fn enforce_tenant_policies(
     }
     if is_instance_operator {
         match evaluate_support_access(&tenant.settings, is_write, now_secs) {
-            SupportAccessVerdict::Allowed => {}
+            SupportAccessVerdict::Allowed => {
+                if tenant.settings.support_pin_hash.is_some() {
+                    let supplied = headers
+                        .get(&SUPPORT_PIN_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if supplied.is_empty()
+                        || !state.tenants.verify_support_pin(&tenant.id, supplied)
+                    {
+                        return Err(Box::new(problem_resp(
+                            StatusCode::FORBIDDEN,
+                            "support-pin-required",
+                            "Support PIN required",
+                            "a valid X-Palisade-Support-Pin header is required for support access to this tenant",
+                        )));
+                    }
+                }
+            }
             SupportAccessVerdict::NotFound => {
                 return Err(Box::new(problem_resp(
                     StatusCode::NOT_FOUND,
@@ -1066,6 +1167,7 @@ fn authenticate_request_context(
 /// suspension, and support-access policies.
 fn authorize_target_tenant(
     state: &MgmtState,
+    headers: &HeaderMap,
     ctx: &AuthContext,
     raw_target: &str,
     perm: &'static str,
@@ -1128,15 +1230,15 @@ fn authorize_target_tenant(
         } else if is_descendant {
             let can_descend_impersonate = ctx.principal.permissions.contains("tenant.impersonate");
             match direct_authz {
-                super::rbac::AuthzDecision::Allowed { .. } => {}
-                super::rbac::AuthzDecision::DeniedMissingPermission { permission } => {
+                AuthzDecision::Allowed { .. } => {}
+                AuthzDecision::DeniedMissingPermission { permission } => {
                     if can_descend_impersonate && ctx.principal.permissions.contains(perm) {
                         used_impersonation = true;
                     } else {
                         return Err(Box::new(forbidden_missing_perm(permission)));
                     }
                 }
-                super::rbac::AuthzDecision::DeniedOutOfScope => {
+                AuthzDecision::DeniedOutOfScope => {
                     if can_descend_impersonate {
                         if ctx.principal.permissions.contains(perm) {
                             used_impersonation = true;
@@ -1163,11 +1265,11 @@ fn authorize_target_tenant(
                 )));
             }
             match direct_authz {
-                super::rbac::AuthzDecision::Allowed { .. } => {}
-                super::rbac::AuthzDecision::DeniedMissingPermission { permission } => {
+                AuthzDecision::Allowed { .. } => {}
+                AuthzDecision::DeniedMissingPermission { permission } => {
                     return Err(Box::new(forbidden_missing_perm(permission)));
                 }
-                super::rbac::AuthzDecision::DeniedOutOfScope => {
+                AuthzDecision::DeniedOutOfScope => {
                     return Err(Box::new(problem_resp(
                         StatusCode::NOT_FOUND,
                         "not-found",
@@ -1189,11 +1291,11 @@ fn authorize_target_tenant(
             )));
         }
         match direct_authz {
-            super::rbac::AuthzDecision::Allowed { .. } => {}
-            super::rbac::AuthzDecision::DeniedMissingPermission { permission } => {
+            AuthzDecision::Allowed { .. } => {}
+            AuthzDecision::DeniedMissingPermission { permission } => {
                 return Err(Box::new(forbidden_missing_perm(permission)));
             }
-            super::rbac::AuthzDecision::DeniedOutOfScope => {
+            AuthzDecision::DeniedOutOfScope => {
                 if is_descendant && ctx.principal.permissions.contains("tenant.impersonate") {
                     if ctx.principal.permissions.contains(perm) {
                         used_impersonation = true;
@@ -1214,6 +1316,8 @@ fn authorize_target_tenant(
 
     // Apply the TARGET tenant's network (CIDR), suspension, and support-access rules.
     enforce_tenant_policies(
+        state,
+        headers,
         &target,
         &ctx.client_ip,
         is_write,
@@ -1248,6 +1352,7 @@ async fn authorize_tenant_request(
 
     let (target, used_impersonation) = authorize_target_tenant(
         state,
+        headers,
         &ctx,
         raw_target,
         perm,
@@ -1278,12 +1383,38 @@ async fn authorize_tenant_request(
     Ok((ctx.principal, target))
 }
 
-async fn authorize_request(
+/// Checks whether `principal` holds `perm` for the concrete `resource`
+/// (enforcing object-scoped `group_ids` / `policy_ids` / `rule_group_ids`
+/// bindings for session principals).
+fn principal_can_on_resource(
+    state: &MgmtState,
+    principal: &Principal,
+    perm: &'static str,
+    resource: &ResourceRef,
+    now_secs: i64,
+) -> bool {
+    if !principal.permissions.contains(perm) {
+        return false;
+    }
+    if principal.on_behalf_of_tenant.is_some() || principal.token_id.is_some() {
+        return true;
+    }
+    let ancestors = state.tenants.ancestors_of(&resource.tenant_id);
+    matches!(
+        state
+            .rbac
+            .authorize(&principal.id, perm, resource, &ancestors, now_secs),
+        AuthzDecision::Allowed { .. }
+    )
+}
+
+async fn authorize_request_inner(
     state: &MgmtState,
     headers: &HeaderMap,
     method: &Method,
     access: RouteAccess,
     resource: Option<&ResourceRef>,
+    allow_object_scoped_listing: bool,
 ) -> Result<Principal, Box<Response>> {
     let ctx = authenticate_request_context(state, headers, method)?;
     let principal = ctx.principal;
@@ -1291,6 +1422,8 @@ async fn authorize_request(
     // 4. Tenant CIDR allowlist/blocklist & support-access dial (#128, #229).
     if let Some(tenant) = state.tenants.get(&principal.acting_tenant) {
         enforce_tenant_policies(
+            state,
+            headers,
             &tenant,
             &ctx.client_ip,
             ctx.is_write,
@@ -1300,16 +1433,16 @@ async fn authorize_request(
         )?;
     }
 
-    // 5. Enforce route permission & optional step-up auth_time.
+    // 5. Enforce route permission, object-scope bindings, & optional step-up auth_time.
     match access {
         RouteAccess::Public | RouteAccess::AuthenticatedSelf => Ok(principal),
         RouteAccess::Permission { perm, step_up } => {
             if !principal.permissions.contains(perm) {
                 return Err(Box::new(forbidden_missing_perm(perm)));
             }
-            if let Some(res_ref) = resource {
-                let ancestors = state.tenants.ancestors_of(&res_ref.tenant_id);
-                if principal.on_behalf_of_tenant.is_none() && principal.token_id.is_none() {
+            if principal.on_behalf_of_tenant.is_none() && principal.token_id.is_none() {
+                if let Some(res_ref) = resource {
+                    let ancestors = state.tenants.ancestors_of(&res_ref.tenant_id);
                     match state.rbac.authorize(
                         &principal.id,
                         perm,
@@ -1317,17 +1450,39 @@ async fn authorize_request(
                         &ancestors,
                         ctx.now_secs,
                     ) {
-                        super::rbac::AuthzDecision::Allowed { .. } => {}
-                        super::rbac::AuthzDecision::DeniedMissingPermission { permission } => {
+                        AuthzDecision::Allowed { .. } => {}
+                        AuthzDecision::DeniedMissingPermission { permission } => {
                             return Err(Box::new(forbidden_missing_perm(permission)));
                         }
-                        super::rbac::AuthzDecision::DeniedOutOfScope => {
+                        AuthzDecision::DeniedOutOfScope => {
                             return Err(Box::new(problem_resp(
                                 StatusCode::NOT_FOUND,
                                 "not-found",
                                 "Not found",
                                 "resource not found",
                             )));
+                        }
+                    }
+                } else if !allow_object_scoped_listing {
+                    // Tenant-wide route: verify a non-object-scoped binding grants `perm`.
+                    let tenant_ref = ResourceRef {
+                        tenant_id: principal.acting_tenant.clone(),
+                        ..ResourceRef::default()
+                    };
+                    let ancestors = state.tenants.ancestors_of(&tenant_ref.tenant_id);
+                    match state.rbac.authorize(
+                        &principal.id,
+                        perm,
+                        &tenant_ref,
+                        &ancestors,
+                        ctx.now_secs,
+                    ) {
+                        AuthzDecision::Allowed { .. } => {}
+                        AuthzDecision::DeniedMissingPermission { permission } => {
+                            return Err(Box::new(forbidden_missing_perm(permission)));
+                        }
+                        AuthzDecision::DeniedOutOfScope => {
+                            return Err(Box::new(forbidden_missing_perm(perm)));
                         }
                     }
                 }
@@ -1346,6 +1501,43 @@ async fn authorize_request(
             Ok(principal)
         }
     }
+}
+
+async fn authorize_request(
+    state: &MgmtState,
+    headers: &HeaderMap,
+    method: &Method,
+    access: RouteAccess,
+    resource: Option<&ResourceRef>,
+) -> Result<Principal, Box<Response>> {
+    authorize_request_inner(state, headers, method, access, resource, false).await
+}
+
+/// Authorizes a collection listing endpoint whose results will be filtered
+/// per-object via [`principal_can_on_resource`], allowing principals that hold
+/// object-scoped bindings (`group_ids`, `policy_ids`, `rule_group_ids`) to
+/// list only the objects inside their scope.
+async fn authorize_list_request(
+    state: &MgmtState,
+    headers: &HeaderMap,
+    method: &Method,
+    access: RouteAccess,
+) -> Result<Principal, Box<Response>> {
+    authorize_request_inner(state, headers, method, access, None, true).await
+}
+
+/// Authorizes an object-scoped endpoint where the target object's ID is in the
+/// URL path (`group_id`, `policy_id`, or `rule_group_id`).
+async fn authorize_object_request(
+    state: &MgmtState,
+    headers: &HeaderMap,
+    method: &Method,
+    access: RouteAccess,
+    build_resource: impl FnOnce(&str) -> ResourceRef,
+) -> Result<Principal, Box<Response>> {
+    let ctx = authenticate_request_context(state, headers, method)?;
+    let res_ref = build_resource(&ctx.principal.acting_tenant);
+    authorize_request_inner(state, headers, method, access, Some(&res_ref), false).await
 }
 
 fn resolve_principal(
@@ -1417,17 +1609,24 @@ fn resolve_principal(
     if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
         && let Some(raw_token) = extract_cookie(cookie_hdr, SESSION_COOKIE_NAME)
     {
-        // Determine tenant settings from session's home tenant after initial lookup.
-        let default_idle = super::auth::DEFAULT_IDLE_TIMEOUT_SECS;
+        // Resolve the session's home tenant first so we apply its configured
+        // idle timeout and IP binding policy atomically during authentication.
+        let home_settings = state
+            .auth
+            .session_tenant_for_token(raw_token)
+            .and_then(|tid| state.tenants.get(&tid))
+            .map(|t| t.settings)
+            .unwrap_or_default();
+        let idle_secs = home_settings.idle_timeout_mins * 60;
         let (user, sess) = state
             .auth
             .authenticate_session(
                 raw_token,
                 client_ip,
                 user_agent,
-                super::auth::SessionIpBinding::Off,
+                home_settings.session_bind_ip,
                 false,
-                default_idle,
+                idle_secs,
                 now_secs,
             )
             .map_err(|e| {
@@ -1438,22 +1637,6 @@ fn resolve_principal(
                     e.to_string(),
                 ))
             })?;
-        // Re-check tenant-specific IP binding if configured.
-        if let Some(tenant) = state.tenants.get(&user.tenant_id)
-            && !super::auth::ip_matches_binding(
-                tenant.settings.session_bind_ip,
-                &sess.client_ip,
-                client_ip,
-            )
-        {
-            state.auth.revoke_session(&sess.id, now_secs);
-            return Err(Box::new(problem_resp(
-                StatusCode::UNAUTHORIZED,
-                "unauthenticated",
-                "Unauthenticated",
-                "session IP binding violated",
-            )));
-        }
         let ancestors = state.tenants.ancestors_of(&user.tenant_id);
         let perms =
             state
@@ -1498,7 +1681,7 @@ fn resolve_principal(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn audit_action(
+async fn audit_action_required(
     state: &MgmtState,
     principal: &Principal,
     headers: &HeaderMap,
@@ -1513,7 +1696,7 @@ async fn audit_action(
     after: Option<Value>,
     reason: Option<String>,
     ticket_ref: Option<String>,
-) {
+) -> Result<(), Box<Response>> {
     let tenant_uuid = principal
         .acting_tenant
         .parse::<Uuid7>()
@@ -1522,7 +1705,7 @@ async fn audit_action(
         .on_behalf_of_tenant
         .as_deref()
         .and_then(|s| s.parse::<Uuid7>().ok());
-    let _ = state
+    state
         .record_audit(NewAuditRecord {
             tenant_id: tenant_uuid,
             on_behalf_of_tenant: obo,
@@ -1551,7 +1734,52 @@ async fn audit_action(
             request_id: request_id_from_headers(headers),
             correlation_id: None,
         })
-        .await;
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            Box::new(problem_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "audit-persistence-failed",
+                "Audit persistence failed",
+                format!("failed to persist admin audit record: {e}"),
+            ))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn audit_action(
+    state: &MgmtState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    action: &str,
+    category: AuditCategory,
+    outcome: AuditOutcome,
+    severity: AuditSeverity,
+    target_type: &str,
+    target_id: &str,
+    target_display: &str,
+    before: Option<Value>,
+    after: Option<Value>,
+    reason: Option<String>,
+    ticket_ref: Option<String>,
+) {
+    let _ = audit_action_required(
+        state,
+        principal,
+        headers,
+        action,
+        category,
+        outcome,
+        severity,
+        target_type,
+        target_id,
+        target_display,
+        before,
+        after,
+        reason,
+        ticket_ref,
+    )
+    .await;
 }
 
 // ============================================================================
@@ -1604,6 +1832,58 @@ async fn about() -> Response {
     .into_response()
 }
 
+fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
+    match (spec.method, spec.path) {
+        ("POST", "/api/v1/jobs") => ("202", "Accepted"),
+        ("POST", "/api/v1/groups/batch") => ("207", "Multi-Status"),
+        (
+            "POST",
+            "/api/v1/auth/mfa/enrol"
+            | "/api/v1/users"
+            | "/api/v1/rbac/roles"
+            | "/api/v1/rbac/bindings"
+            | "/api/v1/tenants"
+            | "/api/v1/tenants/{id}/clone-from-template"
+            | "/api/v1/groups"
+            | "/api/v1/policies"
+            | "/api/v1/policies/{id}/publish"
+            | "/api/v1/policies/{id}/rollback"
+            | "/api/v1/rule-groups"
+            | "/api/v1/deployments"
+            | "/api/v1/emergency-lockdown"
+            | "/api/v1/saved-searches"
+            | "/api/v1/privacy/legal-holds",
+        ) => ("201", "Created"),
+        (
+            "DELETE",
+            "/api/v1/rbac/roles/{id}"
+            | "/api/v1/rbac/bindings/{id}"
+            | "/api/v1/groups/{group}"
+            | "/api/v1/policies/{id}/lock"
+            | "/api/v1/rule-groups/{id}"
+            | "/api/v1/saved-searches/{id}",
+        ) => ("204", "No Content"),
+        _ => ("200", "Success"),
+    }
+}
+
+fn openapi_path_parameters(path: &str) -> Vec<Value> {
+    let mut params = Vec::new();
+    for segment in path.split('/') {
+        if let Some(name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+            && !name.is_empty()
+        {
+            params.push(json!({
+                "name": name,
+                "in": "path",
+                "required": true,
+                "schema": { "type": "string" }
+            }));
+        }
+    }
+    params
+}
+
 /// Generates the OpenAPI 3.1.0 JSON document covering every route in
 /// [`ROUTE_SPECS`] and key DTO schemas via `schemars`.
 #[must_use]
@@ -1616,6 +1896,10 @@ pub fn generate_openapi_spec() -> Value {
         if let Value::Object(methods) = entry {
             let mut op = Map::new();
             op.insert("summary".to_owned(), json!(spec.summary));
+            let path_params = openapi_path_parameters(spec.path);
+            if !path_params.is_empty() {
+                op.insert("parameters".to_owned(), Value::Array(path_params));
+            }
             match spec.access {
                 RouteAccess::Public => {
                     op.insert("security".to_owned(), json!([]));
@@ -1637,15 +1921,22 @@ pub fn generate_openapi_spec() -> Value {
                     }
                 }
             }
-            op.insert(
-                "responses".to_owned(),
-                json!({
-                    "200": { "description": "Success" },
-                    "400": { "description": "RFC 9457 Problem Details" },
-                    "401": { "description": "Unauthenticated" },
-                    "403": { "description": "Forbidden (names missing_permission)" }
-                }),
+            let (ok_code, ok_desc) = openapi_success_status(spec);
+            let mut responses = Map::new();
+            responses.insert(ok_code.to_owned(), json!({ "description": ok_desc }));
+            responses.insert(
+                "400".to_owned(),
+                json!({ "description": "RFC 9457 Problem Details" }),
             );
+            responses.insert(
+                "401".to_owned(),
+                json!({ "description": "Unauthenticated" }),
+            );
+            responses.insert(
+                "403".to_owned(),
+                json!({ "description": "Forbidden (names missing_permission)" }),
+            );
+            op.insert("responses".to_owned(), Value::Object(responses));
             methods.insert(spec.method.to_ascii_lowercase(), Value::Object(op));
         }
     }
@@ -1739,9 +2030,12 @@ async fn auth_login(State(state): State<MgmtState>, headers: HeaderMap, body: By
 
     let idle_secs = tenant.settings.idle_timeout_mins * 60;
     let abs_secs = tenant.settings.absolute_timeout_mins * 60;
-    let sess_id = state.next_id();
+    let sess_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
 
-    match state.auth.login(
+    match state.auth.login_with_policy(
         &tenant.id,
         &req.username,
         &req.password,
@@ -1749,6 +2043,7 @@ async fn auth_login(State(state): State<MgmtState>, headers: HeaderMap, body: By
         &client_ip,
         &user_agent,
         tenant.settings.sso_only,
+        tenant.settings.mfa_required,
         idle_secs,
         abs_secs,
         sess_id,
@@ -1829,6 +2124,12 @@ async fn auth_login(State(state): State<MgmtState>, headers: HeaderMap, body: By
             "mfa-required",
             "MFA required",
             "a TOTP or recovery code is required to complete sign-in",
+        ),
+        Err(AuthError::MfaEnrollmentRequired) => problem_resp(
+            StatusCode::FORBIDDEN,
+            "mfa-enrollment-required",
+            "MFA enrolment required",
+            "this tenant requires MFA; enrol a verified TOTP factor before signing in",
         ),
         Err(AuthError::SsoOnly) => problem_resp(
             StatusCode::FORBIDDEN,
@@ -1997,26 +2298,52 @@ async fn auth_revoke_session(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authorize_request(
-        &state,
-        &headers,
-        &Method::DELETE,
-        RouteAccess::AuthenticatedSelf,
-        None,
-    )
-    .await
-    {
-        Ok(p) => p,
+    let ctx = match authenticate_request_context(&state, &headers, &Method::DELETE) {
+        Ok(c) => c,
         Err(r) => return *r,
     };
-    let owns = state
-        .auth
-        .list_user_sessions(&principal.id)
-        .iter()
-        .any(|s| s.id == id);
-    if !owns && !principal.permissions.contains("session.revoke_any") {
-        return forbidden_missing_perm("session.revoke_any");
-    }
+    let Some((owner_user_id, owner_tenant_id)) = state.auth.session_owner(&id) else {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "active session not found",
+        );
+    };
+    let principal = if owner_user_id == ctx.principal.id {
+        if let Some(tenant) = state.tenants.get(&ctx.principal.acting_tenant)
+            && let Err(r) = enforce_tenant_policies(
+                &state,
+                &headers,
+                &tenant,
+                &ctx.client_ip,
+                true,
+                false,
+                ctx.principal.is_instance_operator,
+                ctx.now_secs,
+            )
+        {
+            return *r;
+        }
+        ctx.principal
+    } else {
+        // Revoking another user's session requires `session.revoke_any` authorized
+        // on the session owner's tenant (preventing cross-tenant session revocation).
+        if let Err(r) = authorize_target_tenant(
+            &state,
+            &headers,
+            &ctx,
+            &owner_tenant_id,
+            "session.revoke_any",
+            true,
+            false,
+        ) {
+            return *r;
+        }
+        let mut p = ctx.principal;
+        p.acting_tenant = owner_tenant_id;
+        p
+    };
     let revoked = state.auth.revoke_session(&id, state.now_secs());
     if !revoked {
         return problem_resp(
@@ -2026,6 +2353,23 @@ async fn auth_revoke_session(
             "active session not found",
         );
     }
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "admin.session.revoked",
+        AuditCategory::Auth,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "session",
+        &id,
+        &owner_user_id,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
     axum::Json(json!({ "revoked": true, "session_id": id })).into_response()
 }
 
@@ -2168,10 +2512,6 @@ struct CreateUserRequest {
     email: String,
     display_name: String,
     password: String,
-    #[serde(default)]
-    is_break_glass: bool,
-    #[serde(default)]
-    is_instance_operator: bool,
 }
 
 async fn users_create(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -2184,15 +2524,21 @@ async fn users_create(State(state): State<MgmtState>, headers: HeaderMap, body: 
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let user_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
+    // Break-glass and instance-operator flags cannot be provisioned via the
+    // ordinary user-invite endpoint (break-glass accounts are CLI-bootstrapped).
     match state.auth.create_user(
-        state.next_id(),
+        user_id,
         principal.acting_tenant.clone(),
         req.username,
         req.email,
         req.display_name,
         &req.password,
-        req.is_break_glass,
-        req.is_instance_operator,
+        false,
+        false,
     ) {
         Ok(summary) => {
             audit_action(
@@ -2252,7 +2598,10 @@ async fn rbac_list_roles(State(state): State<MgmtState>, headers: HeaderMap) -> 
             Ok(p) => p,
             Err(r) => return *r,
         };
-    let items = state.rbac.list_roles(&principal.acting_tenant);
+    let ancestors = state.tenants.ancestors_of(&principal.acting_tenant);
+    let items = state
+        .rbac
+        .list_roles_in_scope(&principal.acting_tenant, &ancestors);
     axum::Json(json!({ "items": items })).into_response()
 }
 
@@ -2294,8 +2643,12 @@ async fn rbac_create_role(
             );
         }
     };
+    let role_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
     match state.rbac.create_role(
-        state.next_id(),
+        role_id,
         principal.acting_tenant.clone(),
         name,
         req.description,
@@ -2351,7 +2704,8 @@ async fn rbac_update_role(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    match state.rbac.update_role(
+    match state.rbac.update_role_for_tenant(
+        &principal.acting_tenant,
         &id,
         req.permissions,
         req.description,
@@ -2373,7 +2727,10 @@ async fn rbac_delete_role(
             Ok(p) => p,
             Err(r) => return *r,
         };
-    match state.rbac.delete_role(&id) {
+    match state
+        .rbac
+        .delete_role_for_tenant(&principal.acting_tenant, &id)
+    {
         Ok(()) => {
             audit_action(
                 &state,
@@ -2457,8 +2814,14 @@ async fn rbac_grant_binding(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let binding_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
+    let now_secs = state.now_secs();
+    let ancestors = state.tenants.ancestors_of(&principal.acting_tenant);
     let binding = RoleBinding {
-        id: state.next_id().to_string(),
+        id: binding_id.to_string(),
         principal_id: req.principal_id,
         role_id: req.role_id,
         scope: RoleScope {
@@ -2468,15 +2831,24 @@ async fn rbac_grant_binding(
             policy_ids: req.policy_ids,
             rule_group_ids: req.rule_group_ids,
         },
-        valid_from_secs: state.now_secs(),
+        valid_from_secs: now_secs,
         valid_until_secs: req.valid_until_secs,
         source: BindingSource::Manual,
         granted_by: Some(principal.id.clone()),
     };
-    match state
-        .rbac
-        .grant_binding(binding, Some(&principal.permissions))
-    {
+    let caller_for_scope_ceiling =
+        if principal.on_behalf_of_tenant.is_none() && principal.token_id.is_none() {
+            Some(principal.id.as_str())
+        } else {
+            None
+        };
+    match state.rbac.grant_binding_in_scope(
+        binding,
+        &ancestors,
+        Some(&principal.permissions),
+        caller_for_scope_ceiling,
+        now_secs,
+    ) {
         Ok(granted) => {
             audit_action(
                 &state,
@@ -2518,7 +2890,10 @@ async fn rbac_revoke_binding(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    if !state.rbac.revoke_binding(&id) {
+    if !state
+        .rbac
+        .revoke_binding_for_tenant(&principal.acting_tenant, &id)
+    {
         return problem_resp(
             StatusCode::NOT_FOUND,
             "not-found",
@@ -2551,12 +2926,27 @@ async fn rbac_explain(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let principal =
-        match authorize_request(&state, &headers, &Method::GET, perm("role.view"), None).await {
-            Ok(p) => p,
-            Err(r) => return *r,
-        };
+    let ctx = match authenticate_request_context(&state, &headers, &Method::GET) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
     let q = parse_query_map(raw.as_deref());
+    let requested_tenant = q
+        .get("tenant_id")
+        .map_or(ctx.principal.acting_tenant.as_str(), String::as_str);
+    let (target_tenant, _) = match authorize_target_tenant(
+        &state,
+        &headers,
+        &ctx,
+        requested_tenant,
+        "role.view",
+        false,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let principal = ctx.principal;
     let target_principal = q
         .get("principal_id")
         .map_or(principal.id.as_str(), String::as_str);
@@ -2568,16 +2958,34 @@ async fn rbac_explain(
             "query parameter 'permission' is required",
         );
     };
+    let ancestors = state.tenants.ancestors_of(&target_tenant.id);
+    if target_principal != principal.id {
+        let user_in_tenant = state
+            .auth
+            .list_users(&target_tenant.id)
+            .iter()
+            .any(|u| u.id == target_principal);
+        let binding_in_tenant = state.rbac.principal_has_binding_in_tenant(
+            target_principal,
+            &target_tenant.id,
+            &ancestors,
+            state.now_secs(),
+        );
+        if !user_in_tenant && !binding_in_tenant {
+            return problem_resp(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                "Not found",
+                "principal not found in tenant scope",
+            );
+        }
+    }
     let resource = ResourceRef {
-        tenant_id: q
-            .get("tenant_id")
-            .cloned()
-            .unwrap_or_else(|| principal.acting_tenant.clone()),
+        tenant_id: target_tenant.id,
         group_id: q.get("group_id").cloned(),
         policy_id: q.get("policy_id").cloned(),
         rule_group_id: q.get("rule_group_id").cloned(),
     };
-    let ancestors = state.tenants.ancestors_of(&resource.tenant_id);
     let explanation = state.rbac.explain_permission(
         target_principal,
         permission,
@@ -2633,7 +3041,29 @@ async fn audit_list(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(100)
         .min(10_000);
-    let mut entries = state.audit.list(&principal.acting_tenant, after_seq, limit);
+    let mut entries = if let Some(db) = &state.database {
+        let tenant_uuid = principal
+            .acting_tenant
+            .parse::<Uuid7>()
+            .unwrap_or(state.root_tenant_id);
+        match super::audit::pg_list_audit(db, tenant_uuid, after_seq, limit).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                return problem_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal-error",
+                    "Audit query failed",
+                    e.to_string(),
+                );
+            }
+        }
+    } else {
+        state.audit.list(&principal.acting_tenant, after_seq, limit)
+    };
+
+    // Capture the scanned high-water sequence number BEFORE applying any PQL
+    // filter so empty filtered pages still advance the caller's checkpoint.
+    let scanned_checkpoint = entries.last().map(|e| e.seq).or(after_seq);
 
     if let Some(filter) = q.get("filter")
         && !filter.trim().is_empty()
@@ -2653,8 +3083,12 @@ async fn audit_list(
             .collect();
         match pql::execute_in_memory(&parsed, &recs, state.now_secs()) {
             PqlExecResult::Stats { field, buckets } => {
-                return axum::Json(json!({ "stats_field": field, "stats": buckets }))
-                    .into_response();
+                return axum::Json(json!({
+                    "stats_field": field,
+                    "stats": buckets,
+                    "checkpoint": scanned_checkpoint,
+                }))
+                .into_response();
             }
             PqlExecResult::Records(filtered) => {
                 let ids: BTreeSet<String> = filtered
@@ -2666,10 +3100,9 @@ async fn audit_list(
         }
     }
 
-    let latest_seq = entries.last().map(|e| e.seq);
     axum::Json(json!({
         "items": entries,
-        "checkpoint": latest_seq,
+        "checkpoint": scanned_checkpoint,
     }))
     .into_response()
 }
@@ -2687,7 +3120,25 @@ async fn audit_verify(State(state): State<MgmtState>, headers: HeaderMap) -> Res
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let verdict = state.audit.verify(&principal.acting_tenant);
+    let verdict = if let Some(db) = &state.database {
+        let tenant_uuid = principal
+            .acting_tenant
+            .parse::<Uuid7>()
+            .unwrap_or(state.root_tenant_id);
+        match super::audit::pg_verify_tenant_chain(db, tenant_uuid).await {
+            Ok(v) => v,
+            Err(e) => {
+                return problem_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal-error",
+                    "Audit verification failed",
+                    e.to_string(),
+                );
+            }
+        }
+    } else {
+        state.audit.verify(&principal.acting_tenant)
+    };
     axum::Json(verdict).into_response()
 }
 
@@ -2754,11 +3205,18 @@ async fn tenants_create(
         .parent_id
         .as_deref()
         .unwrap_or(ctx.principal.acting_tenant.as_str());
-    let (parent, used_impersonation) =
-        match authorize_target_tenant(&state, &ctx, parent_raw, "tenant.create", true, false) {
-            Ok(v) => v,
-            Err(r) => return *r,
-        };
+    let (parent, used_impersonation) = match authorize_target_tenant(
+        &state,
+        &headers,
+        &ctx,
+        parent_raw,
+        "tenant.create",
+        true,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
     ctx.principal.acting_tenant = parent.id.clone();
     if used_impersonation && parent.id != ctx.principal.home_tenant {
         ctx.principal.on_behalf_of_tenant = Some(parent.id.clone());
@@ -2836,13 +3294,108 @@ async fn tenants_get(
     res
 }
 
+/// Settings fields editable via `PATCH /api/v1/tenants/{id}`.
+/// Support-access dial settings (`support_access`, `support_expires_secs`,
+/// `support_pin_hash`) are intentionally excluded and can only be changed via
+/// `PUT /api/v1/tenants/{id}/support-access` with step-up auth.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchTenantSettings {
+    #[serde(default)]
+    timezone: Option<String>,
+    #[serde(default)]
+    default_language: Option<String>,
+    #[serde(default)]
+    domains: Option<Vec<String>>,
+    #[serde(default)]
+    idle_timeout_mins: Option<i64>,
+    #[serde(default)]
+    absolute_timeout_mins: Option<i64>,
+    #[serde(default)]
+    mfa_required: Option<bool>,
+    #[serde(default)]
+    sso_only: Option<bool>,
+    #[serde(default)]
+    session_bind_ip: Option<SessionIpBinding>,
+    #[serde(default)]
+    ip_allowlist: Option<Vec<String>>,
+    #[serde(default)]
+    ip_blocklist: Option<Vec<String>>,
+    #[serde(default)]
+    data_label: Option<String>,
+    #[serde(default)]
+    tenant_type: Option<TenantTypeHint>,
+    #[serde(default)]
+    retention_days_events: Option<u32>,
+    #[serde(default)]
+    retention_days_audit: Option<u32>,
+    #[serde(default)]
+    require_review: Option<bool>,
+    #[serde(default)]
+    required_reviewers: Option<u8>,
+}
+
+impl PatchTenantSettings {
+    fn apply_onto(self, mut base: TenantSettings) -> TenantSettings {
+        if let Some(v) = self.timezone {
+            base.timezone = v;
+        }
+        if let Some(v) = self.default_language {
+            base.default_language = v;
+        }
+        if let Some(v) = self.domains {
+            base.domains = v;
+        }
+        if let Some(v) = self.idle_timeout_mins {
+            base.idle_timeout_mins = v;
+        }
+        if let Some(v) = self.absolute_timeout_mins {
+            base.absolute_timeout_mins = v;
+        }
+        if let Some(v) = self.mfa_required {
+            base.mfa_required = v;
+        }
+        if let Some(v) = self.sso_only {
+            base.sso_only = v;
+        }
+        if let Some(v) = self.session_bind_ip {
+            base.session_bind_ip = v;
+        }
+        if let Some(v) = self.ip_allowlist {
+            base.ip_allowlist = v;
+        }
+        if let Some(v) = self.ip_blocklist {
+            base.ip_blocklist = v;
+        }
+        if let Some(v) = self.data_label {
+            base.data_label = v;
+        }
+        if let Some(v) = self.tenant_type {
+            base.tenant_type = v;
+        }
+        if let Some(v) = self.retention_days_events {
+            base.retention_days_events = v;
+        }
+        if let Some(v) = self.retention_days_audit {
+            base.retention_days_audit = v;
+        }
+        if let Some(v) = self.require_review {
+            base.require_review = v;
+        }
+        if let Some(v) = self.required_reviewers {
+            base.required_reviewers = v;
+        }
+        base
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchTenantRequest {
     #[serde(default)]
     display_name: Option<String>,
     #[serde(default)]
-    settings: Option<TenantSettings>,
+    settings: Option<PatchTenantSettings>,
     #[serde(default)]
     revision: Option<i64>,
 }
@@ -2877,9 +3430,12 @@ async fn tenants_patch(
         }
     };
     let before = serde_json::to_value(&target).ok();
+    let merged_settings = req
+        .settings
+        .map(|patch| patch.apply_onto(target.settings.clone()));
     match state
         .tenants
-        .update_tenant(&target.id, req.display_name, req.settings, if_match)
+        .update_tenant(&target.id, req.display_name, merged_settings, if_match)
     {
         Ok(t) => {
             audit_action(
@@ -3076,11 +3632,18 @@ async fn tenants_clone_from_template(
     {
         return forbidden_missing_perm("tenant.create");
     }
-    let (tpl, _) =
-        match authorize_target_tenant(&state, &ctx, &template_id, "tenant.view", false, true) {
-            Ok(v) => v,
-            Err(r) => return *r,
-        };
+    let (tpl, _) = match authorize_target_tenant(
+        &state,
+        &headers,
+        &ctx,
+        &template_id,
+        "tenant.view",
+        false,
+        true,
+    ) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
     let req: CloneTemplateRequest = match decode_json_body(&body) {
         Ok(v) => v,
         Err(r) => {
@@ -3102,11 +3665,18 @@ async fn tenants_clone_from_template(
         .parent_id
         .as_deref()
         .unwrap_or(ctx.principal.acting_tenant.as_str());
-    let (parent, used_impersonation) =
-        match authorize_target_tenant(&state, &ctx, parent_raw, "tenant.create", true, false) {
-            Ok(v) => v,
-            Err(r) => return *r,
-        };
+    let (parent, used_impersonation) = match authorize_target_tenant(
+        &state,
+        &headers,
+        &ctx,
+        parent_raw,
+        "tenant.create",
+        true,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
     ctx.principal.acting_tenant = parent.id.clone();
     if used_impersonation && parent.id != ctx.principal.home_tenant {
         ctx.principal.on_behalf_of_tenant = Some(parent.id.clone());
@@ -3268,7 +3838,7 @@ async fn groups_list(
     RawQuery(raw): RawQuery,
 ) -> Response {
     let principal =
-        match authorize_request(&state, &headers, &Method::GET, perm("group.view"), None).await {
+        match authorize_list_request(&state, &headers, &Method::GET, perm("group.view")).await {
             Ok(p) => p,
             Err(r) => return *r,
         };
@@ -3283,7 +3853,25 @@ async fn groups_list(
         .is_some_and(|v| v == "exact" || v == "estimate");
     let cursor = q.get("cursor").map(String::as_str);
 
-    let mut groups = state.groups.list_groups(&principal.acting_tenant);
+    let now_secs = state.now_secs();
+    let mut groups: Vec<_> = state
+        .groups
+        .list_groups(&principal.acting_tenant)
+        .into_iter()
+        .filter(|g| {
+            principal_can_on_resource(
+                &state,
+                &principal,
+                "group.view",
+                &ResourceRef {
+                    tenant_id: principal.acting_tenant.clone(),
+                    group_id: Some(g.id.clone()),
+                    ..ResourceRef::default()
+                },
+                now_secs,
+            )
+        })
+        .collect();
     groups.sort_by(|a, b| {
         a.name
             .to_ascii_lowercase()
@@ -3356,14 +3944,15 @@ async fn groups_create(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let body_hash = hash_request_bytes(&body);
+    let now_secs = state.now_secs();
 
     if let Some(ref key) = idem_key {
-        match state.idempotency.check(
+        match state.idempotency.check_and_claim(
             &principal.acting_tenant,
             &principal.id,
             key,
             &body_hash,
-            state.now_secs(),
+            now_secs,
         ) {
             IdempotencyCheck::Fresh => {}
             IdempotencyCheck::Replay { status, body } => {
@@ -3378,15 +3967,56 @@ async fn groups_create(
                     "Idempotency-Key was already used with a different request body",
                 );
             }
+            IdempotencyCheck::InFlight => {
+                return problem_resp(
+                    StatusCode::CONFLICT,
+                    "idempotency-in-flight",
+                    "Request already in flight",
+                    "a request with this Idempotency-Key is currently being processed",
+                );
+            }
         }
     }
 
+    let release_claim = |state: &MgmtState, key: &Option<String>| {
+        if let Some(k) = key {
+            state
+                .idempotency
+                .release(&principal.acting_tenant, &principal.id, k);
+        }
+    };
+
     let req: CreateGroupRequest = match decode_json_body(&body) {
         Ok(v) => v,
-        Err(r) => return *r,
+        Err(r) => {
+            release_claim(&state, &idem_key);
+            return *r;
+        }
+    };
+    if req.mode == EnforcementMode::Enforce
+        && !principal_can_on_resource(
+            &state,
+            &principal,
+            "policy.set_mode_enforce",
+            &ResourceRef {
+                tenant_id: principal.acting_tenant.clone(),
+                ..ResourceRef::default()
+            },
+            now_secs,
+        )
+    {
+        release_claim(&state, &idem_key);
+        return forbidden_missing_perm("policy.set_mode_enforce");
+    }
+    let group_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => {
+            release_claim(&state, &idem_key);
+            return *r;
+        }
     };
     match state.groups.create_group(
-        state.next_id(),
+        group_id,
         principal.acting_tenant.clone(),
         req.parent_id,
         req.name,
@@ -3432,7 +4062,10 @@ async fn groups_create(
             }
             res
         }
-        Err(e) => group_err_response(e),
+        Err(e) => {
+            release_claim(&state, &idem_key);
+            group_err_response(e)
+        }
     }
 }
 
@@ -3474,57 +4107,105 @@ async fn groups_batch_create(
         );
     }
 
-    // In atomic mode, pre-validate all items before writing any.
+    let now_secs = state.now_secs();
+    if req
+        .items
+        .iter()
+        .any(|item| item.mode == EnforcementMode::Enforce)
+        && !principal_can_on_resource(
+            &state,
+            &principal,
+            "policy.set_mode_enforce",
+            &ResourceRef {
+                tenant_id: principal.acting_tenant.clone(),
+                ..ResourceRef::default()
+            },
+            now_secs,
+        )
+    {
+        return forbidden_missing_perm("policy.set_mode_enforce");
+    }
+
     if req.atomic {
-        let mut names = BTreeSet::new();
-        let existing: BTreeSet<String> = state
+        let mut specs = Vec::with_capacity(req.items.len());
+        for item in req.items {
+            let id = match next_id_or_500(&state) {
+                Ok(id) => id,
+                Err(r) => return *r,
+            };
+            specs.push(NewGroupSpec {
+                id,
+                parent_id: item.parent_id,
+                name: item.name,
+                description: item.description,
+                kind: item.kind,
+                platform: item.platform,
+                mode: item.mode,
+                membership_query: item.membership_query,
+            });
+        }
+        let item_count = specs.len();
+        return match state
             .groups
-            .list_groups(&principal.acting_tenant)
-            .into_iter()
-            .map(|g| g.name.to_ascii_lowercase())
-            .collect();
-        let mut results = Vec::with_capacity(req.items.len());
-        let mut any_invalid = false;
-        for (idx, item) in req.items.iter().enumerate() {
-            let trimmed = item.name.trim();
-            if trimmed.is_empty() || trimmed.chars().count() > 100 {
-                any_invalid = true;
-                results.push(BatchItemResult {
-                    index: idx,
-                    status: 400,
-                    id: None,
-                    problem: Some("group name must be 1..=100 characters".to_owned()),
-                });
-            } else {
-                let lower = trimmed.to_ascii_lowercase();
-                if existing.contains(&lower) || !names.insert(lower) {
-                    any_invalid = true;
-                    results.push(BatchItemResult {
+            .create_groups_batch_atomic(&principal.acting_tenant, specs)
+        {
+            Ok(created) => {
+                let results = created
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, g)| BatchItemResult {
                         index: idx,
-                        status: 409,
-                        id: None,
-                        problem: Some(format!("duplicate group name '{trimmed}'")),
-                    });
-                } else {
-                    results.push(BatchItemResult {
-                        index: idx,
-                        status: 424,
-                        id: None,
-                        problem: Some("rolled back due to atomic batch failure".to_owned()),
-                    });
-                }
+                        status: 201,
+                        id: Some(g.id),
+                        problem: None,
+                    })
+                    .collect();
+                multi_status_response(&BatchResponse::from_results(true, results)).into_response()
             }
-        }
-        if any_invalid {
-            return multi_status_response(&BatchResponse::from_results(true, results))
-                .into_response();
-        }
+            Err(errors) => {
+                let mut err_map = BTreeMap::new();
+                for (idx, opt_err) in errors.into_iter().enumerate() {
+                    if let Some(err) = opt_err {
+                        let (code, msg) = match err {
+                            GroupError::Conflict(m) => (409, m),
+                            GroupError::NotFound(m) => (404, m),
+                            other => (400, other.to_string()),
+                        };
+                        err_map.insert(idx, (code, msg));
+                    }
+                }
+                let results = (0..item_count)
+                    .map(|idx| {
+                        if let Some((status, msg)) = err_map.remove(&idx) {
+                            BatchItemResult {
+                                index: idx,
+                                status,
+                                id: None,
+                                problem: Some(msg),
+                            }
+                        } else {
+                            BatchItemResult {
+                                index: idx,
+                                status: 424,
+                                id: None,
+                                problem: Some("rolled back due to atomic batch failure".to_owned()),
+                            }
+                        }
+                    })
+                    .collect();
+                multi_status_response(&BatchResponse::from_results(true, results)).into_response()
+            }
+        };
     }
 
     let mut results = Vec::with_capacity(req.items.len());
     for (idx, item) in req.items.into_iter().enumerate() {
+        let id = match next_id_or_500(&state) {
+            Ok(id) => id,
+            Err(r) => return *r,
+        };
         match state.groups.create_group(
-            state.next_id(),
+            id,
             principal.acting_tenant.clone(),
             item.parent_id,
             item.name,
@@ -3563,11 +4244,22 @@ async fn groups_get(
     headers: HeaderMap,
     Path(group_id): Path<String>,
 ) -> Response {
-    let principal =
-        match authorize_request(&state, &headers, &Method::GET, perm("group.view"), None).await {
-            Ok(p) => p,
-            Err(r) => return *r,
-        };
+    let principal = match authorize_object_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("group.view"),
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            group_id: Some(group_id.clone()),
+            ..ResourceRef::default()
+        },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
     let Some(g) = state.groups.get_group(&principal.acting_tenant, &group_id) else {
         return problem_resp(
             StatusCode::NOT_FOUND,
@@ -3608,23 +4300,78 @@ async fn groups_patch(
     Path(group_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal =
-        match authorize_request(&state, &headers, &Method::PATCH, perm("group.update"), None).await
-        {
-            Ok(p) => p,
-            Err(r) => return *r,
-        };
+    let principal = match authorize_object_request(
+        &state,
+        &headers,
+        &Method::PATCH,
+        perm("group.update"),
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            group_id: Some(group_id.clone()),
+            ..ResourceRef::default()
+        },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
     let req: PatchGroupRequest = match decode_json_body(&body) {
         Ok(v) => v,
         Err(r) => return *r,
     };
-    if req.assigned_policy_ids.is_some() && !principal.permissions.contains("group.assign_policy") {
+    let now_secs = state.now_secs();
+    let group_res = ResourceRef {
+        tenant_id: principal.acting_tenant.clone(),
+        group_id: Some(group_id.clone()),
+        ..ResourceRef::default()
+    };
+    if req.assigned_policy_ids.is_some()
+        && !principal_can_on_resource(
+            &state,
+            &principal,
+            "group.assign_policy",
+            &group_res,
+            now_secs,
+        )
+    {
         return forbidden_missing_perm("group.assign_policy");
     }
     if req.mode == Some(EnforcementMode::Enforce)
-        && !principal.permissions.contains("policy.set_mode_enforce")
+        && !principal_can_on_resource(
+            &state,
+            &principal,
+            "policy.set_mode_enforce",
+            &group_res,
+            now_secs,
+        )
     {
         return forbidden_missing_perm("policy.set_mode_enforce");
+    }
+    if let Some(ref policy_ids) = req.assigned_policy_ids {
+        let ancestors = state.tenants.ancestors_of(&principal.acting_tenant);
+        let global_ancestor_ids: BTreeSet<String> = state
+            .policies
+            .global_policies_for_ancestors(&ancestors)
+            .into_iter()
+            .map(|(_, id, ..)| id)
+            .collect();
+        for pid in policy_ids {
+            let valid_local = state
+                .policies
+                .get_policy(&principal.acting_tenant, pid)
+                .is_some_and(|p| p.deleted_at_secs.is_none());
+            if !valid_local && !global_ancestor_ids.contains(pid) {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!(
+                        "assigned policy '{pid}' does not exist in tenant scope or is soft-deleted"
+                    ),
+                );
+            }
+        }
     }
     let if_match = match parse_if_match(&headers) {
         Ok(v) => v.or(req.revision),
@@ -3660,12 +4407,16 @@ async fn groups_delete(
     Path(group_id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::DELETE,
         perm("group.delete"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            group_id: Some(group_id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -3880,15 +4631,31 @@ async fn policies_list(
     RawQuery(raw): RawQuery,
 ) -> Response {
     let principal =
-        match authorize_request(&state, &headers, &Method::GET, perm("policy.view"), None).await {
+        match authorize_list_request(&state, &headers, &Method::GET, perm("policy.view")).await {
             Ok(p) => p,
             Err(r) => return *r,
         };
     let q = parse_query_map(raw.as_deref());
     let include_deleted = q.get("recycle_bin").is_some_and(|v| v == "true");
-    let items = state
+    let now_secs = state.now_secs();
+    let items: Vec<_> = state
         .policies
-        .list_policies(&principal.acting_tenant, include_deleted);
+        .list_policies(&principal.acting_tenant, include_deleted)
+        .into_iter()
+        .filter(|p| {
+            principal_can_on_resource(
+                &state,
+                &principal,
+                "policy.view",
+                &ResourceRef {
+                    tenant_id: principal.acting_tenant.clone(),
+                    policy_id: Some(p.id.clone()),
+                    ..ResourceRef::default()
+                },
+                now_secs,
+            )
+        })
+        .collect();
     axum::Json(json!({ "items": items })).into_response()
 }
 
@@ -3931,8 +4698,12 @@ async fn policies_create(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let pol_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
     match state.policies.create_policy(
-        state.next_id(),
+        pol_id,
         principal.acting_tenant.clone(),
         req.name,
         req.description,
@@ -3972,11 +4743,22 @@ async fn policies_get(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal =
-        match authorize_request(&state, &headers, &Method::GET, perm("policy.view"), None).await {
-            Ok(p) => p,
-            Err(r) => return *r,
-        };
+    let principal = match authorize_object_request(
+        &state,
+        &headers,
+        &Method::GET,
+        perm("policy.view"),
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
     let Some(p) = state.policies.get_policy(&principal.acting_tenant, &id) else {
         return problem_resp(
             StatusCode::NOT_FOUND,
@@ -3993,12 +4775,16 @@ async fn policies_delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::DELETE,
         perm("policy.delete"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4038,12 +4824,16 @@ async fn policies_restore(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::POST,
         perm("policy.restore"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4061,12 +4851,16 @@ async fn policies_lock(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::POST,
         perm("policy.edit_draft"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4092,12 +4886,16 @@ async fn policies_unlock(
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::DELETE,
         perm("policy.edit_draft"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4106,7 +4904,20 @@ async fn policies_unlock(
     };
     let q = parse_query_map(raw.as_deref());
     let force = q.get("override").is_some_and(|v| v == "true" || v == "1");
-    if force && !principal.permissions.contains("policy.lock_override") {
+    let now_secs = state.now_secs();
+    if force
+        && !principal_can_on_resource(
+            &state,
+            &principal,
+            "policy.lock_override",
+            &ResourceRef {
+                tenant_id: principal.acting_tenant.clone(),
+                policy_id: Some(id.clone()),
+                ..ResourceRef::default()
+            },
+            now_secs,
+        )
+    {
         return forbidden_missing_perm("policy.lock_override");
     }
     match state.policies.release_lock(
@@ -4114,7 +4925,7 @@ async fn policies_unlock(
         &id,
         &principal.id,
         force,
-        state.now_secs(),
+        now_secs,
     ) {
         Ok(prev) => {
             if force {
@@ -4156,12 +4967,16 @@ async fn policies_save_draft(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::PUT,
         perm("policy.edit_draft"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4172,8 +4987,12 @@ async fn policies_save_draft(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let draft_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
     match state.policies.upsert_draft(
-        state.next_id(),
+        draft_id,
         &principal.acting_tenant,
         &id,
         &principal.id,
@@ -4191,12 +5010,16 @@ async fn policies_submit_draft(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::POST,
         perm("policy.submit_for_review"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4220,6 +5043,10 @@ struct ReviewDraftRequest {
     comment: String,
     #[serde(default)]
     rule_comments: BTreeMap<String, String>,
+    #[serde(default)]
+    draft_id: Option<String>,
+    #[serde(default)]
+    content_sha256: Option<String>,
 }
 
 async fn policies_review_draft(
@@ -4228,12 +5055,16 @@ async fn policies_review_draft(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::POST,
         perm("policy.approve_change"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4244,10 +5075,16 @@ async fn policies_review_draft(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    match state.policies.review_draft(
-        state.next_id(),
+    let review_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
+    match state.policies.review_draft_bound(
+        review_id,
         &principal.acting_tenant,
         &id,
+        req.draft_id.as_deref(),
+        req.content_sha256.as_deref(),
         &principal.id,
         req.decision,
         req.comment,
@@ -4299,12 +5136,16 @@ async fn policies_publish(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::POST,
         perm("policy.publish"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4323,8 +5164,12 @@ async fn policies_publish(
             Err(r) => return *r,
         }
     };
+    let rev_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
     match state.policies.publish_draft(
-        state.next_id(),
+        rev_id,
         &principal.acting_tenant,
         &id,
         &principal.id,
@@ -4376,12 +5221,16 @@ async fn policies_revisions(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::GET,
         perm("policy.view_history"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4398,12 +5247,16 @@ async fn policies_diff(
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::GET,
         perm("policy.view_history"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4463,12 +5316,16 @@ async fn policies_rollback(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::POST,
         perm("policy.rollback"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            policy_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4479,8 +5336,12 @@ async fn policies_rollback(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let rev_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
     match state.policies.rollback_to_revision(
-        state.next_id(),
+        rev_id,
         &principal.acting_tenant,
         &id,
         req.target_revision,
@@ -4518,19 +5379,31 @@ async fn policies_rollback(
 }
 
 async fn rule_groups_list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
-    let principal = match authorize_request(
-        &state,
-        &headers,
-        &Method::GET,
-        perm("rule_group.view"),
-        None,
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(r) => return *r,
-    };
-    let items = state.policies.list_rule_groups(&principal.acting_tenant);
+    let principal =
+        match authorize_list_request(&state, &headers, &Method::GET, perm("rule_group.view")).await
+        {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+    let now_secs = state.now_secs();
+    let items: Vec<_> = state
+        .policies
+        .list_rule_groups(&principal.acting_tenant)
+        .into_iter()
+        .filter(|rg| {
+            principal_can_on_resource(
+                &state,
+                &principal,
+                "rule_group.view",
+                &ResourceRef {
+                    tenant_id: principal.acting_tenant.clone(),
+                    rule_group_id: Some(rg.id.clone()),
+                    ..ResourceRef::default()
+                },
+                now_secs,
+            )
+        })
+        .collect();
     axum::Json(json!({ "items": items })).into_response()
 }
 
@@ -4571,8 +5444,12 @@ async fn rule_groups_create(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let rg_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
     match state.policies.create_rule_group(
-        state.next_id(),
+        rg_id,
         principal.acting_tenant.clone(),
         req.name,
         req.description,
@@ -4602,12 +5479,16 @@ async fn rule_groups_update(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::PUT,
         perm("rule_group.manage_own"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            rule_group_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
@@ -4618,7 +5499,17 @@ async fn rule_groups_update(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let can_any = principal.permissions.contains("rule_group.manage_any");
+    let can_any = principal_can_on_resource(
+        &state,
+        &principal,
+        "rule_group.manage_any",
+        &ResourceRef {
+            tenant_id: principal.acting_tenant.clone(),
+            rule_group_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
+        state.now_secs(),
+    );
     match state.policies.update_rule_group(
         &principal.acting_tenant,
         &id,
@@ -4637,19 +5528,33 @@ async fn rule_groups_delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::DELETE,
         perm("rule_group.manage_own"),
-        None,
+        |tenant_id| ResourceRef {
+            tenant_id: tenant_id.to_owned(),
+            rule_group_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
     )
     .await
     {
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let can_any = principal.permissions.contains("rule_group.manage_any");
+    let can_any = principal_can_on_resource(
+        &state,
+        &principal,
+        "rule_group.manage_any",
+        &ResourceRef {
+            tenant_id: principal.acting_tenant.clone(),
+            rule_group_id: Some(id.clone()),
+            ..ResourceRef::default()
+        },
+        state.now_secs(),
+    );
     match state
         .policies
         .delete_rule_group(&principal.acting_tenant, &id, &principal.id, can_any)
@@ -4760,9 +5665,77 @@ async fn deploy_start(State(state): State<MgmtState>, headers: HeaderMap, body: 
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let corr_id = state.next_id().to_string();
+
+    // Verify every deployment item references a live policy in this tenant,
+    // an already-published revision, and the policy's real active revision as
+    // its rollback baseline.
+    let mut seen_policies = BTreeSet::new();
+    for item in &req.items {
+        if !seen_policies.insert(item.policy_id.as_str()) {
+            return problem_resp(
+                StatusCode::BAD_REQUEST,
+                "validation",
+                "Validation failed",
+                format!("duplicate policy '{}' in deployment items", item.policy_id),
+            );
+        }
+        let Some(policy) = state
+            .policies
+            .get_policy(&principal.acting_tenant, &item.policy_id)
+        else {
+            return problem_resp(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                "Not found",
+                format!("policy '{}' not found in tenant", item.policy_id),
+            );
+        };
+        if policy.deleted_at_secs.is_some() {
+            return problem_resp(
+                StatusCode::CONFLICT,
+                "conflict",
+                "Conflict",
+                format!("cannot deploy soft-deleted policy '{}'", item.policy_id),
+            );
+        }
+        if state
+            .policies
+            .get_revision(&principal.acting_tenant, &item.policy_id, item.revision_no)
+            .is_none()
+        {
+            return problem_resp(
+                StatusCode::BAD_REQUEST,
+                "validation",
+                "Validation failed",
+                format!(
+                    "policy '{}' revision {} is not published",
+                    item.policy_id, item.revision_no
+                ),
+            );
+        }
+        if item.previous_revision_no != policy.active_revision_no {
+            return problem_resp(
+                StatusCode::CONFLICT,
+                "conflict",
+                "Conflict",
+                format!(
+                    "previous_revision_no {:?} does not match policy '{}' active revision {:?}",
+                    item.previous_revision_no, item.policy_id, policy.active_revision_no
+                ),
+            );
+        }
+    }
+
+    let dep_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
+    let corr_id = match next_id_or_500(&state) {
+        Ok(id) => id.to_string(),
+        Err(r) => return *r,
+    };
     match state.deploy.start_deployment(
-        state.next_id(),
+        dep_id,
         principal.acting_tenant.clone(),
         req.items,
         req.strategy,
@@ -4817,6 +5790,14 @@ async fn deploy_get(
     axum::Json(dep).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct EvaluateRingRequest {
+    #[serde(default)]
+    ring_index: Option<usize>,
+    #[serde(flatten)]
+    metrics: RingMetrics,
+}
+
 async fn deploy_evaluate(
     State(state): State<MgmtState>,
     headers: HeaderMap,
@@ -4835,14 +5816,15 @@ async fn deploy_evaluate(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let metrics: RingMetrics = match decode_json_body(&body) {
+    let req: EvaluateRingRequest = match decode_json_body(&body) {
         Ok(v) => v,
         Err(r) => return *r,
     };
-    match state.deploy.evaluate_active_ring(
+    match state.deploy.evaluate_ring_checked(
         &principal.acting_tenant,
         &id,
-        metrics,
+        req.ring_index,
+        req.metrics,
         state.now_secs(),
     ) {
         Ok((dep, eval)) => {
@@ -4975,6 +5957,26 @@ struct ActivateLockdownRequest {
     disable_self_approval: bool,
 }
 
+fn require_interactive_mfa_step_up(principal: &Principal) -> Result<(), Box<Response>> {
+    if !principal.is_cookie_auth {
+        return Err(Box::new(problem_resp(
+            StatusCode::FORBIDDEN,
+            "step-up-required",
+            "Step-up MFA required",
+            "emergency lockdown operations require an interactive session with recent MFA step-up; bearer tokens cannot bypass MFA",
+        )));
+    }
+    if principal.auth_method != AuthMethod::PasswordTotp {
+        return Err(Box::new(problem_resp(
+            StatusCode::FORBIDDEN,
+            "mfa-required",
+            "MFA required",
+            "emergency lockdown operations require a verified MFA (TOTP) step-up authentication",
+        )));
+    }
+    Ok(())
+}
+
 async fn lockdown_activate(
     State(state): State<MgmtState>,
     headers: HeaderMap,
@@ -4992,6 +5994,9 @@ async fn lockdown_activate(
         Ok(p) => p,
         Err(r) => return *r,
     };
+    if let Err(r) = require_interactive_mfa_step_up(&principal) {
+        return *r;
+    }
     let req: ActivateLockdownRequest = match decode_json_body(&body) {
         Ok(v) => v,
         Err(r) => return *r,
@@ -5004,20 +6009,64 @@ async fn lockdown_activate(
             "typed confirmation must equal \"LOCKDOWN\"",
         );
     }
-    let (group_snap, computer_snap) = state
-        .groups
-        .apply_lockdown_snapshot(&principal.acting_tenant);
-    match state.deploy.activate_lockdown(
-        state.next_id(),
-        principal.acting_tenant.clone(),
-        req.reason.clone(),
-        principal.id.clone(),
-        req.suspend_windows,
-        req.disable_self_approval,
-        group_snap,
-        computer_snap,
-        state.now_secs(),
-    ) {
+    if req.reason.trim().is_empty() {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            "lockdown reason must not be empty",
+        );
+    }
+    let ld_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
+
+    // Serialize activation and restoration so mode snapshotting and lockdown
+    // state transitions never race or leave partially switched modes on error.
+    let activation = {
+        let _guard = state
+            .lockdown_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .deploy
+            .lockdown_status(&principal.acting_tenant)
+            .is_some_and(|l| l.active)
+        {
+            Err(DeployError::Conflict(
+                "emergency lockdown is already active for this tenant".to_owned(),
+            ))
+        } else {
+            let (group_snap, computer_snap) = state
+                .groups
+                .apply_lockdown_snapshot(&principal.acting_tenant);
+            match state.deploy.activate_lockdown(
+                ld_id,
+                principal.acting_tenant.clone(),
+                req.reason.clone(),
+                principal.id.clone(),
+                req.suspend_windows,
+                req.disable_self_approval,
+                group_snap.clone(),
+                computer_snap.clone(),
+                state.now_secs(),
+            ) {
+                Ok(ld) => Ok(ld),
+                Err(e) => {
+                    // Roll back the mode switches if activation failed.
+                    state.groups.restore_lockdown_snapshot(
+                        &principal.acting_tenant,
+                        &group_snap,
+                        &computer_snap,
+                    );
+                    Err(e)
+                }
+            }
+        }
+    };
+
+    match activation {
         Ok(ld) => {
             audit_action(
                 &state,
@@ -5055,17 +6104,32 @@ async fn lockdown_restore(State(state): State<MgmtState>, headers: HeaderMap) ->
         Ok(p) => p,
         Err(r) => return *r,
     };
-    match state.deploy.restore_lockdown(
-        &principal.acting_tenant,
-        principal.id.clone(),
-        state.now_secs(),
-    ) {
+    if let Err(r) = require_interactive_mfa_step_up(&principal) {
+        return *r;
+    }
+    let restored = {
+        let _guard = state
+            .lockdown_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state.deploy.restore_lockdown(
+            &principal.acting_tenant,
+            principal.id.clone(),
+            state.now_secs(),
+        ) {
+            Ok(ld) => {
+                state.groups.restore_lockdown_snapshot(
+                    &principal.acting_tenant,
+                    &ld.group_modes_snapshot,
+                    &ld.computer_modes_snapshot,
+                );
+                Ok(ld)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match restored {
         Ok(ld) => {
-            state.groups.restore_lockdown_snapshot(
-                &principal.acting_tenant,
-                &ld.group_modes_snapshot,
-                &ld.computer_modes_snapshot,
-            );
             audit_action(
                 &state,
                 &principal,
@@ -5131,6 +6195,13 @@ struct EnqueueJobRequest {
     job_type: String,
 }
 
+const ALLOWED_JOB_TYPES: &[&str] = &[
+    "export",
+    "audit_verify",
+    "policy_diff",
+    "deployment_reconcile",
+];
+
 async fn jobs_create(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
     let principal =
         match authorize_request(&state, &headers, &Method::POST, perm("api.use"), None).await {
@@ -5141,13 +6212,57 @@ async fn jobs_create(State(state): State<MgmtState>, headers: HeaderMap, body: B
         Ok(v) => v,
         Err(r) => return *r,
     };
+    if !ALLOWED_JOB_TYPES.contains(&req.job_type.as_str()) {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            format!(
+                "unsupported job_type '{}'; allowed values: {}",
+                req.job_type,
+                ALLOWED_JOB_TYPES.join(", ")
+            ),
+        );
+    }
+    let job_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
     let job = state.jobs.enqueue(
-        state.next_id(),
+        job_id,
         principal.acting_tenant.clone(),
-        req.job_type,
+        req.job_type.clone(),
         principal.id.clone(),
         state.now_secs(),
     );
+
+    // Execute the queued job asynchronously while respecting cancellation.
+    let bg_state = state.clone();
+    let bg_tenant = principal.acting_tenant.clone();
+    let bg_job_id = job.id.clone();
+    let bg_job_type = req.job_type;
+    tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        if bg_state.jobs.mark_running(&bg_job_id, 10).is_none() {
+            return;
+        }
+        let result = match bg_job_type.as_str() {
+            "audit_verify" => {
+                let verdict = bg_state.audit.verify(&bg_tenant);
+                serde_json::to_value(verdict).unwrap_or(Value::Null)
+            }
+            "deployment_reconcile" => {
+                let active = bg_state.deploy.list_deployments(&bg_tenant).len();
+                let pending = bg_state.deploy.list_pending(&bg_tenant).len();
+                json!({ "deployments": active, "pending_queue": pending })
+            }
+            _ => json!({ "job_type": bg_job_type, "completed": true }),
+        };
+        bg_state
+            .jobs
+            .complete(&bg_job_id, result, bg_state.now_secs());
+    });
+
     let loc = format!("/api/v1/jobs/{}", job.id);
     let mut res = (StatusCode::ACCEPTED, axum::Json(job)).into_response();
     if let Ok(v) = HeaderValue::from_str(&loc) {
@@ -5303,8 +6418,12 @@ async fn saved_searches_create(
     if let Err(e) = pql::parse_and_validate(&req.query_text, req.domain, &principal.permissions) {
         return pql_err_response(e);
     }
+    let search_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
     let saved = state.events.save_search(super::api::SavedSearch {
-        id: state.next_id().to_string(),
+        id: search_id.to_string(),
         tenant_id: principal.acting_tenant.clone(),
         domain: req.domain,
         name: req.name,
@@ -5336,7 +6455,7 @@ async fn saved_searches_delete(
     };
     if !state
         .events
-        .delete_saved_search(&principal.acting_tenant, &id)
+        .delete_saved_search_for_principal(&principal.acting_tenant, &principal.id, &id)
     {
         return problem_resp(
             StatusCode::NOT_FOUND,
@@ -5390,7 +6509,7 @@ async fn privacy_export(
         state
             .events
             .export_subject(&principal.acting_tenant, &req.subject_kind, &req.subject_id);
-    audit_action(
+    if let Err(r) = audit_action_required(
         &state,
         &principal,
         &headers,
@@ -5406,7 +6525,10 @@ async fn privacy_export(
         Some(req.reason),
         None,
     )
-    .await;
+    .await
+    {
+        return *r;
+    }
     axum::Json(json!({
         "tenant_id": principal.acting_tenant,
         "subject_kind": req.subject_kind,
@@ -5449,28 +6571,58 @@ async fn privacy_delete(
             );
         }
     };
-    if let Some(hold) =
-        state
-            .legal_holds
-            .active_hold_for(&principal.acting_tenant, hold_kind, &req.subject_id)
-    {
-        return Problem {
-            status: StatusCode::CONFLICT,
-            slug: "legal-hold-active",
-            title: "Legal hold active",
-            detail: format!("deletion blocked by active legal hold {}", hold.id),
-            extensions: Map::new(),
-        }
-        .with_extension("legal_hold_id", json!(hold.id))
-        .into_response();
-    }
+    let cert_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
 
-    let removed =
-        state
-            .events
-            .delete_subject(&principal.acting_tenant, &req.subject_kind, &req.subject_id);
+    // Serialize legal-hold evaluation and erasure so a concurrently created
+    // hold cannot be bypassed mid-delete.
+    let deletion = {
+        let _guard = state
+            .privacy_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (equivalent_ids, group_ids) = state.events.subject_hold_identifiers(
+            &principal.acting_tenant,
+            &req.subject_kind,
+            &req.subject_id,
+        );
+        if let Some(hold) = state.legal_holds.active_hold_for_subject_and_rows(
+            &principal.acting_tenant,
+            hold_kind,
+            &req.subject_id,
+            &equivalent_ids,
+            &group_ids,
+        ) {
+            Err(hold)
+        } else {
+            let removed = state.events.delete_subject(
+                &principal.acting_tenant,
+                &req.subject_kind,
+                &req.subject_id,
+            );
+            Ok(removed)
+        }
+    };
+
+    let removed = match deletion {
+        Ok(n) => n,
+        Err(hold) => {
+            return Problem {
+                status: StatusCode::CONFLICT,
+                slug: "legal-hold-active",
+                title: "Legal hold active",
+                detail: format!("deletion blocked by active legal hold {}", hold.id),
+                extensions: Map::new(),
+            }
+            .with_extension("legal_hold_id", json!(hold.id))
+            .into_response();
+        }
+    };
+
     let cert = super::api::DeletionCertificate {
-        certificate_id: state.next_id().to_string(),
+        certificate_id: cert_id.to_string(),
         tenant_id: principal.acting_tenant.clone(),
         subject_kind: req.subject_kind.clone(),
         subject_id: req.subject_id.clone(),
@@ -5478,7 +6630,7 @@ async fn privacy_delete(
         admin_audit_preserved: true,
         completed_at_secs: state.now_secs(),
     };
-    audit_action(
+    if let Err(r) = audit_action_required(
         &state,
         &principal,
         &headers,
@@ -5494,7 +6646,10 @@ async fn privacy_delete(
         Some(req.reason),
         None,
     )
-    .await;
+    .await
+    {
+        return *r;
+    }
     axum::Json(cert).into_response()
 }
 
@@ -5538,15 +6693,25 @@ async fn legal_holds_create(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let hold = state.legal_holds.create(
-        state.next_id(),
-        principal.acting_tenant.clone(),
-        req.target_kind,
-        req.target_id,
-        req.reason.clone(),
-        principal.id.clone(),
-        state.now_secs(),
-    );
+    let hold_id = match next_id_or_500(&state) {
+        Ok(id) => id,
+        Err(r) => return *r,
+    };
+    let hold = {
+        let _guard = state
+            .privacy_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.legal_holds.create(
+            hold_id,
+            principal.acting_tenant.clone(),
+            req.target_kind,
+            req.target_id,
+            req.reason.clone(),
+            principal.id.clone(),
+            state.now_secs(),
+        )
+    };
     audit_action(
         &state,
         &principal,
@@ -5628,13 +6793,36 @@ async fn server_health(State(state): State<MgmtState>, headers: HeaderMap) -> Re
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let chain = state.audit.verify(&principal.acting_tenant);
+    let chain = if let Some(db) = &state.database {
+        let tenant_uuid = principal
+            .acting_tenant
+            .parse::<Uuid7>()
+            .unwrap_or(state.root_tenant_id);
+        match super::audit::pg_verify_tenant_chain(db, tenant_uuid).await {
+            Ok(v) => v,
+            Err(e) => {
+                return problem_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal-error",
+                    "Health check failed",
+                    e.to_string(),
+                );
+            }
+        }
+    } else {
+        state.audit.verify(&principal.acting_tenant)
+    };
     let muted = state
         .muted_health
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let snap = evaluate_server_health(state.process_health.as_deref(), &state.jobs, &chain, &muted);
+    let snap = evaluate_server_health(
+        state.process_health().map(std::sync::Arc::as_ref),
+        &state.jobs,
+        &chain,
+        &muted,
+    );
     axum::Json(snap).into_response()
 }
 
@@ -6963,5 +8151,862 @@ mod tests {
         .await;
         assert_eq!(st_resume, StatusCode::OK, "{resumed}");
         assert_eq!(resumed["status"], "active");
+    }
+
+    #[tokio::test]
+    async fn overflow_security_regressions_ip_spoofing_support_pin_users_sessions_rbac_and_lockdown()
+     {
+        use crate::mgmt::auth::{base32_decode, totp_code};
+
+        let state = MgmtState::for_tests();
+        let root_id = state.root_tenant_id.to_string();
+
+        // Create two sibling tenants A and B.
+        let tenant_a = state
+            .tenants
+            .create_tenant(
+                state.next_id(),
+                Some(root_id.clone()),
+                TenantKind::Organisation,
+                "sec-a".to_owned(),
+                "Sec A".to_owned(),
+                TenantSettings::default(),
+                None,
+            )
+            .unwrap();
+        let tenant_b = state
+            .tenants
+            .create_tenant(
+                state.next_id(),
+                Some(root_id.clone()),
+                TenantKind::Organisation,
+                "sec-b".to_owned(),
+                "Sec B".to_owned(),
+                TenantSettings::default(),
+                None,
+            )
+            .unwrap();
+        state.groups.seed_builtins_for_tenant(
+            &tenant_a.id,
+            [
+                state.next_id(),
+                state.next_id(),
+                state.next_id(),
+                state.next_id(),
+                state.next_id(),
+            ],
+        );
+
+        // Users: admin in A (with TOTP), admin in B, instance operator in Root,
+        // and object-scoped user in A.
+        let admin_a = state
+            .auth
+            .create_user(
+                state.next_id(),
+                tenant_a.id.clone(),
+                "admin-a".to_owned(),
+                "a@palisade.test".to_owned(),
+                "Admin A".to_owned(),
+                "admin-a-very-strong-passphrase",
+                false,
+                false,
+            )
+            .unwrap();
+        let admin_b = state
+            .auth
+            .create_user(
+                state.next_id(),
+                tenant_b.id.clone(),
+                "admin-b".to_owned(),
+                "b@palisade.test".to_owned(),
+                "Admin B".to_owned(),
+                "admin-b-very-strong-passphrase",
+                false,
+                false,
+            )
+            .unwrap();
+        let inst_op = state
+            .auth
+            .create_user(
+                state.next_id(),
+                root_id.clone(),
+                "inst-op".to_owned(),
+                "op@palisade.test".to_owned(),
+                "Operator".to_owned(),
+                "inst-op-very-strong-passphrase",
+                false,
+                true,
+            )
+            .unwrap();
+        let scoped_user = state
+            .auth
+            .create_user(
+                state.next_id(),
+                tenant_a.id.clone(),
+                "scoped-a".to_owned(),
+                "scoped@palisade.test".to_owned(),
+                "Scoped".to_owned(),
+                "scoped-a-very-strong-passphrase",
+                false,
+                false,
+            )
+            .unwrap();
+
+        for (uid, tid, role) in [
+            (&admin_a.id, &tenant_a.id, "Super Admin"),
+            (&admin_b.id, &tenant_b.id, "Super Admin"),
+            (&inst_op.id, &root_id, "Super Admin"),
+        ] {
+            state
+                .rbac
+                .grant_binding(
+                    RoleBinding {
+                        id: state.next_id().to_string(),
+                        principal_id: uid.clone(),
+                        role_id: role.to_owned(),
+                        scope: RoleScope {
+                            tenant_id: tid.clone(),
+                            scope_kind: ScopeKind::TenantAndDescendants,
+                            group_ids: vec![],
+                            policy_ids: vec![],
+                            rule_group_ids: vec![],
+                        },
+                        valid_from_secs: 0,
+                        valid_until_secs: None,
+                        source: BindingSource::Manual,
+                        granted_by: None,
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Create two groups in A and grant `scoped_user` access ONLY to g1.
+        let g1 = state
+            .groups
+            .create_group(
+                state.next_id(),
+                tenant_a.id.clone(),
+                None,
+                "AllowedGroup".to_owned(),
+                String::new(),
+                GroupKind::Static,
+                Platform::Windows,
+                EnforcementMode::Audit,
+                None,
+            )
+            .unwrap();
+        let g2 = state
+            .groups
+            .create_group(
+                state.next_id(),
+                tenant_a.id.clone(),
+                None,
+                "HiddenGroup".to_owned(),
+                String::new(),
+                GroupKind::Static,
+                Platform::Windows,
+                EnforcementMode::Audit,
+                None,
+            )
+            .unwrap();
+        state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: state.next_id().to_string(),
+                    principal_id: scoped_user.id.clone(),
+                    role_id: "Computer Manager".to_owned(),
+                    scope: RoleScope {
+                        tenant_id: tenant_a.id.clone(),
+                        scope_kind: ScopeKind::TenantOnly,
+                        group_ids: vec![g1.id.clone()],
+                        policy_ids: vec![],
+                        rule_group_ids: vec![],
+                    },
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    source: BindingSource::Manual,
+                    granted_by: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let token_root = issue_token(&state, vec!["admin:all"]);
+        let app = test_app(state.clone());
+
+        let (cookie_a, csrf_a) = login_session(
+            &app,
+            &tenant_a.id,
+            "admin-a",
+            "admin-a-very-strong-passphrase",
+        )
+        .await;
+        let (cookie_b, _) = login_session(
+            &app,
+            &tenant_b.id,
+            "admin-b",
+            "admin-b-very-strong-passphrase",
+        )
+        .await;
+        let (cookie_op, _) =
+            login_session(&app, &root_id, "inst-op", "inst-op-very-strong-passphrase").await;
+        let (cookie_scoped, csrf_scoped) = login_session(
+            &app,
+            &tenant_a.id,
+            "scoped-a",
+            "scoped-a-very-strong-passphrase",
+        )
+        .await;
+
+        // 1. Spoofed X-Forwarded-For cannot bypass tenant IP blocklist on direct connection.
+        state
+            .tenants
+            .update_tenant(
+                &tenant_b.id,
+                None,
+                Some(TenantSettings {
+                    ip_blocklist: vec!["127.0.0.1/32".to_owned()],
+                    ..TenantSettings::default()
+                }),
+                None,
+            )
+            .unwrap();
+        let (st_xff, _, xff_body) = send(
+            &app,
+            Request::get(format!("/api/v1/tenants/{}", tenant_b.id))
+                .header(header::COOKIE, &cookie_b)
+                .header("x-forwarded-for", "198.51.100.77")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_xff, StatusCode::FORBIDDEN, "{xff_body}");
+        assert!(xff_body["type"].as_str().unwrap().contains("ip-restricted"));
+
+        // Clear blocklist on B for subsequent tests.
+        state
+            .tenants
+            .update_tenant(&tenant_b.id, None, Some(TenantSettings::default()), None)
+            .unwrap();
+
+        // 2. Support PIN enforced for instance operator AND tenant PATCH rejects support_access.
+        state
+            .tenants
+            .set_support_access(
+                &tenant_a.id,
+                SupportAccessLevel::ReadOnly,
+                None,
+                Some("PIN-9942"),
+            )
+            .unwrap();
+        let (st_no_pin, _, no_pin_body) = send(
+            &app,
+            Request::get(format!("/api/v1/tenants/{}", tenant_a.id))
+                .header(header::COOKIE, &cookie_op)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_no_pin, StatusCode::FORBIDDEN, "{no_pin_body}");
+        assert!(
+            no_pin_body["type"]
+                .as_str()
+                .unwrap()
+                .contains("support-pin-required")
+        );
+
+        let (st_ok_pin, _, _) = send(
+            &app,
+            Request::get(format!("/api/v1/tenants/{}", tenant_a.id))
+                .header(header::COOKIE, &cookie_op)
+                .header("x-palisade-support-pin", "PIN-9942")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ok_pin, StatusCode::OK);
+
+        // PATCH /api/v1/tenants/{id} rejects support_access field (400) and preserves PIN on normal PATCH.
+        let (st_patch_sup, _, _) = send(
+            &app,
+            Request::patch(format!("/api/v1/tenants/{}", tenant_a.id))
+                .header(header::COOKIE, &cookie_a)
+                .header(CSRF_HEADER_NAME, &csrf_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "settings": { "support_access": "full" } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_patch_sup, StatusCode::BAD_REQUEST);
+
+        let (st_patch_ok, _, _) = send(
+            &app,
+            Request::patch(format!("/api/v1/tenants/{}", tenant_a.id))
+                .header(header::COOKIE, &cookie_a)
+                .header(CSRF_HEADER_NAME, &csrf_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "settings": { "timezone": "Australia/Sydney" } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_patch_ok, StatusCode::OK);
+        assert!(state.tenants.verify_support_pin(&tenant_a.id, "PIN-9942"));
+
+        // 3. POST /api/v1/users rejects `is_break_glass: true`.
+        let (st_bg, _, _) = send(
+            &app,
+            Request::post("/api/v1/users")
+                .header(header::COOKIE, &cookie_a)
+                .header(CSRF_HEADER_NAME, &csrf_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "sneaky",
+                        "email": "s@palisade.test",
+                        "display_name": "Sneaky",
+                        "password": "very-long-sneaky-passphrase",
+                        "is_break_glass": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bg, StatusCode::BAD_REQUEST);
+
+        // 4. Cross-tenant session revocation is blocked even with `session.revoke_any`.
+        let b_sess_id = state.auth.list_user_sessions(&admin_b.id)[0].id.clone();
+        let (st_cross_rev, _, _) = send(
+            &app,
+            Request::delete(format!("/api/v1/auth/sessions/{b_sess_id}"))
+                .header(header::COOKIE, &cookie_a)
+                .header(CSRF_HEADER_NAME, &csrf_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_cross_rev, StatusCode::NOT_FOUND);
+        assert!(!state.auth.list_user_sessions(&admin_b.id)[0].revoked);
+
+        // 5. RBAC explain blocks cross-tenant queries and foreign principal IDs.
+        let (st_exp_t, _, _) = send(
+            &app,
+            Request::get(format!(
+                "/api/v1/rbac/explain?tenant_id={}&permission=group.view",
+                tenant_b.id
+            ))
+            .header(header::COOKIE, &cookie_a)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st_exp_t, StatusCode::NOT_FOUND);
+        let (st_exp_p, _, _) = send(
+            &app,
+            Request::get(format!(
+                "/api/v1/rbac/explain?principal_id={}&permission=group.view",
+                admin_b.id
+            ))
+            .header(header::COOKIE, &cookie_a)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st_exp_p, StatusCode::NOT_FOUND);
+
+        // 6. Object-scoped RBAC filters list, allows g1, denies g2, denies tenant-wide create.
+        let (st_list, _, list_body) = send(
+            &app,
+            Request::get("/api/v1/groups")
+                .header(header::COOKIE, &cookie_scoped)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "{list_body}");
+        let ids: Vec<&str> = list_body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![g1.id.as_str()]);
+
+        let (st_g1, _, _) = send(
+            &app,
+            Request::get(format!("/api/v1/groups/{}", g1.id))
+                .header(header::COOKIE, &cookie_scoped)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_g1, StatusCode::OK);
+
+        let (st_g2, _, _) = send(
+            &app,
+            Request::get(format!("/api/v1/groups/{}", g2.id))
+                .header(header::COOKIE, &cookie_scoped)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_g2, StatusCode::FORBIDDEN);
+
+        let (st_create_scoped, _, _) = send(
+            &app,
+            Request::post("/api/v1/groups")
+                .header(header::COOKIE, &cookie_scoped)
+                .header(CSRF_HEADER_NAME, &csrf_scoped)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "TenantWide" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_create_scoped, StatusCode::FORBIDDEN);
+
+        // 7. Emergency lockdown requires interactive MFA step-up (rejects bearer token & password-only)
+        //    and never mutates group modes on rejected requests.
+        let (st_ld_tok, _, ld_tok_body) = send(
+            &app,
+            Request::post("/api/v1/emergency-lockdown")
+                .header(header::AUTHORIZATION, &token_root)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "confirm": "LOCKDOWN", "reason": "incident" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ld_tok, StatusCode::FORBIDDEN, "{ld_tok_body}");
+
+        let (st_ld_pw, _, ld_pw_body) = send(
+            &app,
+            Request::post("/api/v1/emergency-lockdown")
+                .header(header::COOKIE, &cookie_a)
+                .header(CSRF_HEADER_NAME, &csrf_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "confirm": "LOCKDOWN", "reason": "incident" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ld_pw, StatusCode::FORBIDDEN, "{ld_pw_body}");
+
+        // Enrol TOTP for admin_a and login with TOTP.
+        let enrol = state
+            .auth
+            .enrol_totp(
+                state.next_id(),
+                &admin_a.id,
+                "Palisade",
+                "Key".to_owned(),
+                TotpAlgorithm::Sha1,
+            )
+            .unwrap();
+        let secret = base32_decode(&enrol.secret_base32).unwrap();
+        let now_u64 = u64::try_from(state.now_secs().max(0)).unwrap_or(0);
+        let code = format!(
+            "{:06}",
+            totp_code(&secret, now_u64, 30, 6, TotpAlgorithm::Sha1)
+        );
+        state
+            .auth
+            .verify_totp_enrolment(&admin_a.id, &enrol.factor_id, &code, now_u64)
+            .unwrap();
+        // Login using a recovery code (verifies MFA and sets AuthMethod::PasswordTotp).
+        let login_code = enrol.recovery_codes[0].clone();
+        let (st_mfa_login, mfa_hdrs, mfa_body) = send(
+            &app,
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "tenant_id": tenant_a.id,
+                        "username": "admin-a",
+                        "password": "admin-a-very-strong-passphrase",
+                        "totp_code": login_code
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_mfa_login, StatusCode::OK, "{mfa_body}");
+        let mfa_cookies: Vec<String> = mfa_hdrs
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        let mfa_cookie = format!(
+            "{}; {}",
+            mfa_cookies[0].split(';').next().unwrap(),
+            mfa_cookies[1].split(';').next().unwrap()
+        );
+        let mfa_csrf = mfa_body["csrf_token"].as_str().unwrap().to_owned();
+
+        // Empty reason is rejected WITHOUT changing g1's Audit mode.
+        let (st_ld_bad, _, _) = send(
+            &app,
+            Request::post("/api/v1/emergency-lockdown")
+                .header(header::COOKIE, &mfa_cookie)
+                .header(CSRF_HEADER_NAME, &mfa_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "confirm": "LOCKDOWN", "reason": "   " }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ld_bad, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state.groups.get_group(&tenant_a.id, &g1.id).unwrap().mode,
+            EnforcementMode::Audit
+        );
+
+        // Valid MFA lockdown succeeds, switches g1 to Enforce, and restore puts it back to Audit.
+        let (st_ld_ok, _, _) = send(
+            &app,
+            Request::post("/api/v1/emergency-lockdown")
+                .header(header::COOKIE, &mfa_cookie)
+                .header(CSRF_HEADER_NAME, &mfa_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "confirm": "LOCKDOWN", "reason": "active incident" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ld_ok, StatusCode::CREATED);
+        assert_eq!(
+            state.groups.get_group(&tenant_a.id, &g1.id).unwrap().mode,
+            EnforcementMode::Enforce
+        );
+
+        let (st_ld_restore, _, _) = send(
+            &app,
+            Request::post("/api/v1/emergency-lockdown/restore")
+                .header(header::COOKIE, &mfa_cookie)
+                .header(CSRF_HEADER_NAME, &mfa_csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ld_restore, StatusCode::OK);
+        assert_eq!(
+            state.groups.get_group(&tenant_a.id, &g1.id).unwrap().mode,
+            EnforcementMode::Audit
+        );
+    }
+
+    #[tokio::test]
+    async fn overflow_functional_regressions_groups_deploy_audit_jobs_saved_searches_and_openapi() {
+        let state = MgmtState::for_tests();
+        let root_id = state.root_tenant_id.to_string();
+        let admin_tok = issue_token(&state, vec!["admin:all"]);
+        let no_enforce_tok = issue_token(&state, vec!["group.create", "group.update"]);
+        let user_a_tok = issue_token(&state, vec!["event.saved_search_manage", "event.view"]);
+        let user_b_tok = issue_token(&state, vec!["event.saved_search_manage", "event.view"]);
+        let app = test_app(state.clone());
+
+        // 1. `policy.set_mode_enforce` required on BOTH single and batch group create.
+        let (st_enf_single, _, body_enf) = send(
+            &app,
+            Request::post("/api/v1/groups")
+                .header(header::AUTHORIZATION, &no_enforce_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "StrictOne", "mode": "enforce" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_enf_single, StatusCode::FORBIDDEN);
+        assert_eq!(body_enf["missing_permission"], "policy.set_mode_enforce");
+
+        let (st_enf_batch, _, body_enf_b) = send(
+            &app,
+            Request::post("/api/v1/groups/batch")
+                .header(header::AUTHORIZATION, &no_enforce_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "atomic": false,
+                        "items": [{ "name": "StrictBatch", "mode": "enforce" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_enf_batch, StatusCode::FORBIDDEN);
+        assert_eq!(body_enf_b["missing_permission"], "policy.set_mode_enforce");
+
+        // 2. Atomic group batch with missing parent_id rolls back ALL items.
+        let (st_atomic, _, atomic_body) = send(
+            &app,
+            Request::post("/api/v1/groups/batch")
+                .header(header::AUTHORIZATION, &admin_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "atomic": true,
+                        "items": [
+                            { "name": "ShouldRollBack" },
+                            { "name": "BadParent", "parent_id": "nonexistent-parent" }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_atomic, StatusCode::MULTI_STATUS);
+        assert_eq!(atomic_body["succeeded"], 0);
+        assert_eq!(atomic_body["results"][0]["status"], 424);
+        assert_eq!(atomic_body["results"][1]["status"], 404);
+        assert!(
+            !state
+                .groups
+                .list_groups(&root_id)
+                .iter()
+                .any(|g| g.name == "ShouldRollBack")
+        );
+
+        // 3. Group PATCH validates assigned_policy_ids exist and are not soft-deleted.
+        let g = state
+            .groups
+            .create_group(
+                state.next_id(),
+                root_id.clone(),
+                None,
+                "TargetGroup".to_owned(),
+                String::new(),
+                GroupKind::Static,
+                Platform::Windows,
+                EnforcementMode::Audit,
+                None,
+            )
+            .unwrap();
+        let (st_bad_pol, _, _) = send(
+            &app,
+            Request::patch(format!("/api/v1/groups/{}", g.id))
+                .header(header::AUTHORIZATION, &admin_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "assigned_policy_ids": ["nonexistent-policy-id"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad_pol, StatusCode::BAD_REQUEST);
+
+        // 4. Deployment rejects unpublished revisions and mismatched previous_revision_no.
+        let pol = state
+            .policies
+            .create_policy(
+                state.next_id(),
+                root_id.clone(),
+                "DeployPol".to_owned(),
+                String::new(),
+                Platform::Windows,
+                PolicyScopeLevel::Group,
+                None,
+                OverridePermission::Full,
+                false,
+                1,
+            )
+            .unwrap();
+        let (st_unpub, _, _) = send(
+            &app,
+            Request::post("/api/v1/deployments")
+                .header(header::AUTHORIZATION, &admin_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "items": [{ "policy_id": pol.id, "revision_no": 1 }],
+                        "strategy": { "type": "immediate" },
+                        "reason": "unpublished"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_unpub, StatusCode::BAD_REQUEST);
+
+        // Publish rev 1, then reject fabricated previous_revision_no=99.
+        state
+            .policies
+            .upsert_draft(
+                state.next_id(),
+                &root_id,
+                &pol.id,
+                "alice",
+                PolicyDocument::default(),
+                false,
+                state.now_secs(),
+            )
+            .unwrap();
+        state
+            .policies
+            .publish_draft(
+                state.next_id(),
+                &root_id,
+                &pol.id,
+                "alice",
+                "v1".to_owned(),
+                None,
+                "api".to_owned(),
+                state.now_secs(),
+            )
+            .unwrap();
+        let (st_bad_prev, _, _) = send(
+            &app,
+            Request::post("/api/v1/deployments")
+                .header(header::AUTHORIZATION, &admin_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "items": [{ "policy_id": pol.id, "revision_no": 1, "previous_revision_no": 99 }],
+                        "strategy": { "type": "immediate" },
+                        "reason": "bad baseline"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad_prev, StatusCode::CONFLICT);
+
+        // 5. Filtered audit pagination advances checkpoint even when 0 entries match filter.
+        let (st_aud, _, aud_body) = send(
+            &app,
+            Request::get("/api/v1/audit?filter=action%20%3D%20never.happens")
+                .header(header::AUTHORIZATION, &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_aud, StatusCode::OK, "{aud_body}");
+        assert!(aud_body["items"].as_array().unwrap().is_empty());
+        // Record at least one audit entry via group create and verify checkpoint advances.
+        let _ = send(
+            &app,
+            Request::post("/api/v1/groups")
+                .header(header::AUTHORIZATION, &admin_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "AuditSeed" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        let (st_aud2, _, aud_body2) = send(
+            &app,
+            Request::get("/api/v1/audit?filter=action%20%3D%20never.happens")
+                .header(header::AUTHORIZATION, &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_aud2, StatusCode::OK);
+        assert!(aud_body2["items"].as_array().unwrap().is_empty());
+        assert!(aud_body2["checkpoint"].as_i64().unwrap() >= 1);
+
+        // 6. Private saved search cannot be deleted by another principal.
+        let (st_ss, _, ss_body) = send(
+            &app,
+            Request::post("/api/v1/saved-searches")
+                .header(header::AUTHORIZATION, &user_a_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "domain": "event",
+                        "name": "Private Search",
+                        "query_text": "decision = block",
+                        "shared": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ss, StatusCode::CREATED, "{ss_body}");
+        let ss_id = ss_body["id"].as_str().unwrap();
+        let (st_del_other, _, _) = send(
+            &app,
+            Request::delete(format!("/api/v1/saved-searches/{ss_id}"))
+                .header(header::AUTHORIZATION, &user_b_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_del_other, StatusCode::NOT_FOUND);
+
+        // 7. Jobs reject unknown job_type and execute allowed `audit_verify` job asynchronously.
+        let (st_bad_job, _, _) = send(
+            &app,
+            Request::post("/api/v1/jobs")
+                .header(header::AUTHORIZATION, &admin_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "job_type": "arbitrary_cmd" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad_job, StatusCode::BAD_REQUEST);
+
+        let (st_good_job, _, good_job) = send(
+            &app,
+            Request::post("/api/v1/jobs")
+                .header(header::AUTHORIZATION, &admin_tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "job_type": "audit_verify" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_good_job, StatusCode::ACCEPTED);
+        let jid = good_job["id"].as_str().unwrap();
+        // Give spawned worker a few yields to complete.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let (st_poll, _, polled) = send(
+            &app,
+            Request::get(format!("/api/v1/jobs/{jid}"))
+                .header(header::AUTHORIZATION, &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK);
+        assert_eq!(polled["status"], "succeeded");
+
+        // 8. OpenAPI documents required path parameters and actual success status codes.
+        let (_, _, spec) = send(
+            &app,
+            Request::get("/api/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let tenant_get_params = spec["paths"]["/api/v1/tenants/{id}"]["get"]["parameters"]
+            .as_array()
+            .expect("path parameters must be documented");
+        assert_eq!(tenant_get_params[0]["name"], "id");
+        assert_eq!(tenant_get_params[0]["in"], "path");
+        assert_eq!(tenant_get_params[0]["required"], true);
+        assert!(spec["paths"]["/api/v1/jobs"]["post"]["responses"]["202"].is_object());
+        assert!(spec["paths"]["/api/v1/groups/batch"]["post"]["responses"]["207"].is_object());
+        assert!(spec["paths"]["/api/v1/groups"]["post"]["responses"]["201"].is_object());
+        assert!(spec["paths"]["/api/v1/groups/{group}"]["delete"]["responses"]["204"].is_object());
     }
 }

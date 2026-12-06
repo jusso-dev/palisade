@@ -199,11 +199,11 @@ impl std::fmt::Display for TenantError {
     }
 }
 
-/// Validates a tenant slug (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`).
+/// Validates a tenant slug (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`, 1..=63 chars).
 pub fn validate_slug(slug: &str) -> Result<(), TenantError> {
-    if slug.is_empty() || slug.len() > 64 {
+    if slug.is_empty() || slug.len() > 63 {
         return Err(TenantError::Validation(
-            "tenant slug must be 1..=64 ASCII characters".to_owned(),
+            "tenant slug must be 1..=63 ASCII characters".to_owned(),
         ));
     }
     let bytes = slug.as_bytes();
@@ -229,11 +229,30 @@ pub fn validate_slug(slug: &str) -> Result<(), TenantError> {
     Ok(())
 }
 
+/// Validates session timeout bounds and related settings before persisting.
+pub fn validate_tenant_settings(settings: &TenantSettings) -> Result<(), TenantError> {
+    if !(5..=480).contains(&settings.idle_timeout_mins) {
+        return Err(TenantError::Validation(
+            "idle_timeout_mins must be between 5 and 480 minutes".to_owned(),
+        ));
+    }
+    if settings.absolute_timeout_mins < settings.idle_timeout_mins
+        || settings.absolute_timeout_mins > 43_200
+    {
+        return Err(TenantError::Validation(
+            "absolute_timeout_mins must be between idle_timeout_mins and 43200 (30 days)"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Checks if `client_ip` is permitted by a tenant's CIDR allowlist/blocklist.
+/// Rejects unknown or malformed client addresses whenever either list is configured.
 #[must_use]
 pub fn check_ip_access(settings: &TenantSettings, client_ip: &str) -> bool {
     let Ok(ip) = client_ip.parse::<IpAddr>() else {
-        return settings.ip_allowlist.is_empty();
+        return settings.ip_allowlist.is_empty() && settings.ip_blocklist.is_empty();
     };
     if settings
         .ip_blocklist
@@ -367,6 +386,7 @@ impl TenantStore {
         cloned_from_template: Option<String>,
     ) -> Result<Tenant, TenantError> {
         validate_slug(&slug)?;
+        validate_tenant_settings(&settings)?;
         let display_name = display_name.trim().to_owned();
         if display_name.is_empty() || display_name.chars().count() > 100 {
             return Err(TenantError::Validation(
@@ -502,7 +522,16 @@ impl TenantStore {
             t.display_name = trimmed;
         }
         if let Some(s) = settings {
+            validate_tenant_settings(&s)?;
+            // Preserve support-access dial, expiry, and PIN hash; those may
+            // change only via `set_support_access` (dedicated step-up endpoint).
+            let support_access = t.settings.support_access;
+            let support_expires_secs = t.settings.support_expires_secs;
+            let support_pin_hash = t.settings.support_pin_hash.take();
             t.settings = s;
+            t.settings.support_access = support_access;
+            t.settings.support_expires_secs = support_expires_secs;
+            t.settings.support_pin_hash = support_pin_hash;
         }
         t.revision += 1;
         Ok(t.clone())
