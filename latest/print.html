@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-70e7fac1.js";
+            window.path_to_searchindex_js = "searchindex-622a20b2.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-09cfba5c.js"></script>
+        <script src="toc-0d014027.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -7969,6 +7969,7 @@ Options:
        palisade-agent --status [--json] | --show-config [--json] [--config &lt;path&gt;]
        palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config &lt;path&gt;]
+       palisade-agent --selftest-e8 [--json] [--signing-key-file &lt;path|-&gt;] [--force-non-representative] [--config &lt;path&gt;]
        palisade-agent --explain &lt;file|pid&gt; [--user &lt;sid&gt;] [--json] [--config &lt;path&gt;]
        palisade-agent --policy-import &lt;bundle&gt; [--config &lt;path&gt;]
        palisade-agent --support-bundle &lt;path&gt; [--encrypt-key &lt;path&gt; | --password-file &lt;path&gt;] [--etl] [--duration &lt;secs&gt;] [--include-policy] [--no-redact-pii] [--config &lt;path&gt;]
@@ -8067,6 +8068,7 @@ Commands:
   unlock        Offline break-glass unlock utilities (QR code rendering and secret hashing)
   cr            Offline Challenge/Response code generation and verification for helpdesk operators (#121)
   pki           Run offline PKI root ceremonies, key generation and emergency key rotation
+  selftest      Run compliance and coverage self-tests (e.g. `pal selftest e8`)
   help          Print this message or the help of the given subcommand(s)
 
 Options:
@@ -20065,6 +20067,261 @@ removable drive cannot stall local scans.</li>
 </ul>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/security/av-edr-coexistence.md"><code>docs/security/av-edr-coexistence.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="palisade-red-team--essential-eight-assessor-verification-checklist"><a class="header" href="#palisade-red-team--essential-eight-assessor-verification-checklist">Palisade Red-Team &amp; Essential Eight Assessor Verification Checklist</a></h1>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th></th></tr>
+</thead>
+<tbody>
+<tr><td>Tracking issues</td><td><a href="https://github.com/jusso-dev/palisade/issues/230">#230</a>, <a href="https://github.com/jusso-dev/palisade/issues/219">#219</a>, <a href="https://github.com/jusso-dev/palisade/issues/8">#8</a></td></tr>
+<tr><td>Threat model reference</td><td><a href="#palisade-threat-model-and-security-architecture">threat-model.md</a></td></tr>
+<tr><td>Automated bypass catalogue</td><td><a href="https://github.com/jusso-dev/palisade/blob/main/tests/bypass/scenarios.yaml">tests/bypass/scenarios.yaml</a></td></tr>
+<tr><td>Last checklist update</td><td>2026-12-06 (M2 Wave 2A)</td></tr>
+</tbody>
+</table>
+</div>
+<p>This checklist maps <strong>one-to-one</strong> to all 19 attack trees (<code>AT-01</code>–<code>AT-19</code>) in the
+<a href="#palisade-threat-model-and-security-architecture">Palisade threat model</a> and links both automated bypass regression scenarios
+(<code>BYP-*</code>) and manual red-team verification procedures (<code>RT-*</code>).</p>
+<h2 id="honest-scope--kernel-driver--signing-limitations"><a class="header" href="#honest-scope--kernel-driver--signing-limitations">Honest Scope &amp; Kernel-Driver / Signing Limitations</a></h2>
+<p>Palisade is an educational open-source project (<a href="#0014-educational-scope-statement">ADR 0014</a>).
+The following enforcement boundaries MUST be disclosed honestly to operators and assessors:</p>
+<ol>
+<li><strong>Optional kernel minifilter &amp; callbacks (<code>#110</code>, <code>#111</code>)</strong>: The shared <code>#[repr(C)]</code> kernel↔agent
+ABI (<code>palisade-core::driver_abi</code>), HMAC-authenticated boot cache (<code>palisade-proto::driver::bootcache</code>),
+and user-mode fallback state machine (<code>palisade-agent::enforce::capabilities</code>) are implemented.
+However, the compiled kernel <code>.sys</code> minifilter binary (<code>palisade-driver</code>) is <strong>not</strong> shipped in
+production signed form yet. Until <code>#110</code> and <code>#111</code> land and are verified on Windows VMs,
+endpoints operate in the <strong><code>driver_absent (native_only)</code></strong> column of the <code>#113</code> capability matrix:
+<ul>
+<li>Pre-execution blocking for EXEs, DLLs, drivers, packaged apps, and enlightened scripts relies
+on OS-native Code Integrity and legacy rule-collection policies (<code>#6</code>).</li>
+<li>Driver-only rules (parent/child process lineage, command-line blocking, NTFS owner-based trust,
+kernel handle stripping, and oplock-resistant section-sync TOCTOU) are reported as
+<code>not_enforced_rule_ids</code> and audited via ETW where observable.</li>
+</ul>
+</li>
+<li><strong>Driver signing &amp; WHQL / hardware certification (<code>#112</code>)</strong>: Production 64-bit Windows requires
+EV code-signing attestation (client SKUs) or hardware lab kit certification (Server SKUs and
+certified-driver-only policies). Contributors without an EV certificate can only load
+<code>palisade-driver</code> on disposable lab VMs with <code>bcdedit /set testsigning on</code> or a privately
+configured custom kernel signer (<code>#85</code>).</li>
+<li><strong>Protected Process Light &amp; ELAM (<code>#221</code>)</strong>: Antimalware PPL requires an ELAM driver signed
+through the OS vendor's antimalware partner program, which is generally unavailable to an
+independent educational open-source project. Without PPL, a local administrator with SYSTEM or
+debug privilege can ultimately stop or inject into the user-mode service (<code>R-01</code>, <code>R-06</code>);
+signed OS-native Code Integrity policies with Secure Boot remain the primary backstop.</li>
+<li><strong>Never kill-after-start by default (<code>#113</code>, ADR 0002)</strong>: When neither the driver nor OS-native
+Code Integrity is available, Palisade runs in detect-only mode and marks the host
+<code>detect_only_not_protected</code>. Opt-in <code>post_start_terminate</code> explicitly emits
+<code>PostStartTerminateNonCompliant</code> and does not satisfy Essential Eight ML1 pre-execution requirements.</li>
+<li><strong>Pre-execution runtime wiring status for <code>#106</code>, <code>#107</code>, <code>#109</code></strong>:
+<ul>
+<li><strong>DLL &amp; hijack audit (<code>#104</code>)</strong>: <code>DllEvaluator</code> is wired into the user-mode ETW image-load path
+(<code>telemetry/eval.rs</code>) in audit-only mode when the driver is absent; pre-execution DLL blocking
+relies on OS-native Code Integrity DLL rules or <code>#110</code> driver callbacks.</li>
+<li><strong>COM activation (<code>#107</code>)</strong>: <code>ComRule</code> / <code>ComIndex</code> / proxy extractors are implemented and
+wired for ETW <code>InprocServer32</code> audit attribution (<code>telemetry/eval.rs</code>); live pre-activation COM
+blocking (<code>BYP-com-02</code>) awaits OS-native Code Integrity COM allowlist compilation integration.</li>
+<li><strong>Packaged apps (<code>#106</code>)</strong>: <code>PackagedEvaluator</code> (rules, framework inheritance, alias validation,
+and strict parsed-HTTPS-origin <code>.appinstaller</code> checks) is implemented and unit-tested; live
+MSIX/AppX install and launch blocking (<code>BYP-pkg-01</code>, <code>BYP-pkg-02</code>) awaits OS-native Code
+Integrity / AppX deployment boundary integration.</li>
+<li><strong><code>.NET</code> reflective/dynamic loads (<code>#109</code>)</strong>: <code>DotnetEvaluator</code>, NGEN cache detection, and
+<code>DynamicCode3114Deduplicator</code> (wired into <code>eventlog/ingest.rs</code>) are implemented; live
+pre-execution blocking of <code>Assembly.Load(byte[])</code> awaits the Windows AMSI provider DLL and/or
+OS-native Code Integrity Dynamic Code Security (Option 19) wiring.</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="essential-eight-assessor-verification-pal-selftest-e8"><a class="header" href="#essential-eight-assessor-verification-pal-selftest-e8">Essential Eight Assessor Verification (<code>pal selftest e8</code>)</a></h2>
+<p>Before running manual red-team checks, execute the built-in assessor self-test (<code>pal selftest e8</code>,
+registered in <code>palisade-cli</code> and dispatching to <code>palisade-agent --selftest-e8</code> /
+<code>palisade-agent::health::selftest_e8</code>):</p>
+<ul>
+<li><strong>Relaxation guard &amp; offline limitation</strong>: When <code>E8SelfTestRunner</code> runs with live service
+<code>ExecutionGuardState</code>, it refuses automatically if an override session or maintenance window is
+active unless forced (which records <code>representative: false</code>). The offline CLI (<code>pal selftest e8</code>)
+cannot inspect live in-memory override-session state from the running service, so it treats
+relaxation state as unknown and refuses by default; passing <code>--force-non-representative</code> allows
+an offline policy-simulation run and stamps <code>representative: false</code>.</li>
+<li><strong>Verifiable evidence signing</strong>: Supply a protected persistent HMAC key (&gt;= 32 bytes or 64 hex
+chars) with <code>--json</code> so the command emits a signed JSON evidence artefact that can be
+independently verified with <code>E8EvidenceReport::verify_signature</code> (e.g.
+<code>pal selftest e8 --json --force-non-representative --signing-key-file &lt;path|-&gt;</code>, or using
+<code>&lt;data_dir&gt;/selftest_e8.key</code>).</li>
+<li>Note the <code>execution_mode</code> field in the signed evidence report: offline CLI invocation runs in
+<code>policy_simulation</code> mode (evaluating a single pinned <code>PolicyCache</code> snapshot across all 16 E8 file
+types and both ISM-1870 / ISM-1871 location classes, returning <code>simulated_blocked</code> without
+marking live ISM controls as <code>pass</code>). Live assessor sign-off requires a <code>live_execution</code> run on a
+Windows VM where inert probes actually attempt OS execution.</li>
+<li><code>ISM-1870</code> (user profiles &amp; temp) and <code>ISM-1871</code> (other locations) are assessed strictly from
+their own location classes and require full 16-type coverage within each class; <code>ISM-1582</code>
+(annual ruleset validation) is never marked <code>pass</code> from probe results alone without independent
+governance validation evidence.</li>
+<li>Verify the HMAC-SHA256 signature on the emitted JSON evidence artefact using the persistent key.</li>
+<li>Run the negative control test (temporarily relax enforcement in a disposable lab VM) and verify
+the suite fails and flags <code>ISM-1657: fail</code>.</li>
+</ul>
+<hr>
+<h2 id="attack-tree-verification-matrix-at-01at-19"><a class="header" href="#attack-tree-verification-matrix-at-01at-19">Attack-Tree Verification Matrix (<code>AT-01</code>–<code>AT-19</code>)</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Attack Tree</th><th>ATT&amp;CK</th><th>Automated <code>BYP-*</code> Scenarios</th><th>Manual <code>RT-*</code> Checks</th><th>Driver Required?</th><th>Status</th></tr>
+</thead>
+<tbody>
+<tr><td><code>AT-01</code> LOLBins</td><td>T1218, T1127.001, T1047, T1140</td><td><code>BYP-lol-01</code>..<code>BYP-lol-09</code></td><td>Review emerging LOLBins against blocklist each release</td><td>No (native + proxy rules)</td><td>User-mode / native ready</td></tr>
+<tr><td><code>AT-02</code> DLL hijack &amp; side-loading</td><td>T1574.001, T1574.002</td><td><code>BYP-dll-01</code>..<code>BYP-dll-04</code></td><td>Manual side-load check on top 5 business apps</td><td>No (native DLL CI + agent rules)</td><td>User-mode / native ready</td></tr>
+<tr><td><code>AT-03</code> Writable folders under allowed paths</td><td>T1574</td><td><code>BYP-path-01</code>..<code>BYP-path-03</code></td><td><code>RT-path-01</code></td><td><code>BYP-path-03</code> requires <code>#110</code>/<code>#111</code></td><td>Partial (owner needs driver)</td></tr>
+<tr><td><code>AT-04</code> File-system tricks</td><td>T1036, T1564.004</td><td><code>BYP-fs-01</code>..<code>BYP-fs-12</code></td><td>Verify junction/hardlink behaviour on NTFS + ReFS</td><td><code>BYP-fs-02</code>, <code>BYP-fs-04</code> require <code>#110</code></td><td>Partial (ADS/hardlink kernel)</td></tr>
+<tr><td><code>AT-05</code> TOCTOU races</td><td>T1036</td><td><code>BYP-toctou-01</code>, <code>BYP-toctou-02</code></td><td>Oplock swap harness on Windows VM</td><td><code>BYP-toctou-01</code> requires <code>#110</code>/<code>#111</code></td><td>Pending kernel driver</td></tr>
+<tr><td><code>AT-06</code> Policy tampering on endpoint</td><td>T1562.001</td><td><code>BYP-policy-01</code>, <code>BYP-policy-02</code>, <code>BYP-tamper-04</code>, <code>BYP-tamper-09</code>, <code>BYP-fs-11</code></td><td><code>RT-cache-01</code></td><td>No</td><td>Implemented (user-mode)</td></tr>
+<tr><td><code>AT-07</code> Policy rollback</td><td>T1562.001</td><td><code>BYP-policy-02</code>, <code>BYP-policy-03</code>, <code>BYP-policy-06</code>, <code>BYP-tamper-04</code></td><td><code>RT-console-01</code></td><td>No</td><td>Implemented (user-mode)</td></tr>
+<tr><td><code>AT-08</code> Clock rollback</td><td>T1070.006</td><td><code>BYP-clock-01</code>..<code>BYP-clock-05</code></td><td>Offline BIOS/VM clock step test</td><td>No</td><td>Implemented (user-mode)</td></tr>
+<tr><td><code>AT-09</code> Stop, kill, suspend, debug</td><td>T1562.001</td><td><code>BYP-tamper-01</code>, <code>BYP-tamper-03</code>, <code>BYP-tamper-06</code></td><td><code>RT-agent-01</code>, <code>RT-health-01</code></td><td>Handle stripping requires <code>#111</code></td><td>Partial (DACL/watchdog ready)</td></tr>
+<tr><td><code>AT-10</code> Driver unload &amp; altitude</td><td>T1562.001</td><td><code>BYP-tamper-02</code>, <code>BYP-tamper-03</code>, <code>BYP-drv-01</code></td><td><code>RT-drv-01</code>, <code>RT-drv-02</code>, <code>RT-boot-01</code></td><td>Yes (<code>#110</code>)</td><td>Pending kernel driver</td></tr>
+<tr><td><code>AT-11</code> Safe mode &amp; offline boot</td><td>T1562.009</td><td><code>BYP-boot-01</code></td><td><code>RT-boot-01</code>, <code>RT-boot-02</code></td><td>Optional (<code>driver_enforce</code>)</td><td>Native fallback ready</td></tr>
+<tr><td><code>AT-12</code> BYOVD</td><td>T1068</td><td><code>BYP-drv-04</code></td><td><code>RT-drv-03</code></td><td>No (native kernel CI + HVCI)</td><td>Static HVCI + blocklist ready</td></tr>
+<tr><td><code>AT-13</code> IPC impersonation</td><td>T1134</td><td><code>BYP-tamper-07</code>, <code>BYP-tamper-08</code>, <code>BYP-tamper-11</code>, <code>BYP-tamper-19</code></td><td><code>RT-ipc-01</code>, <code>RT-ipc-02</code>, <code>RT-agent-04</code></td><td>No</td><td>Implemented (user-mode)</td></tr>
+<tr><td><code>AT-14</code> Unauthorized uninstall</td><td>T1562.001</td><td><code>BYP-tamper-12</code>, <code>BYP-tamper-20</code>, <code>BYP-update-02</code></td><td>Manual Settings &gt; Installed Apps uninstall test</td><td>No</td><td>Implemented (user-mode)</td></tr>
+<tr><td><code>AT-15</code> Enrolment abuse</td><td>T1078</td><td>Enrolment unit/integration suite</td><td><code>RT-enrol-01</code></td><td>No</td><td>Implemented</td></tr>
+<tr><td><code>AT-16</code> Malicious admin</td><td>T1098</td><td><code>BYP-update-01</code></td><td><code>RT-console-01</code>, <code>RT-console-02</code>, <code>RT-db-01</code>, <code>RT-signer-01</code>, <code>RT-signer-02</code></td><td>No</td><td>Manual governance review</td></tr>
+<tr><td><code>AT-17</code> Update channel compromise</td><td>T1195.002</td><td><code>BYP-update-01</code>..<code>BYP-update-06</code></td><td><code>RT-ci-01</code>, <code>RT-ci-02</code>, <code>RT-ci-03</code></td><td>No</td><td>Implemented (TUF tests)</td></tr>
+<tr><td><code>AT-18</code> Interpreter abuse</td><td>T1059.001, T1562.010, T1620</td><td><code>BYP-ps-01</code>..<code>BYP-ps-10</code>, <code>BYP-int-01</code>, <code>BYP-com-01</code>, <code>BYP-com-02</code>, <code>BYP-pkg-01</code>, <code>BYP-pkg-02</code></td><td>Manual CLM + reflection + COM verification</td><td>No</td><td>Evaluators &amp; audit hooks ready; pre-exec blocking pending native CI / AMSI / AppX integration</td></tr>
+<tr><td><code>AT-19</code> Trust-source abuse</td><td>T1134.004, T1218.007</td><td><code>BYP-trust-01</code>..<code>BYP-trust-07</code></td><td>Manual MSI custom-action &amp; PPID spoof check</td><td><code>BYP-trust-01/03/04/05/07</code> require <code>#110</code>/<code>#111</code></td><td>Partial</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<h2 id="manual-red-team-procedures-rt-"><a class="header" href="#manual-red-team-procedures-rt-">Manual Red-Team Procedures (<code>RT-*</code>)</a></h2>
+<p>Each manual check below corresponds to an <code>RT-*</code> identifier in <a href="#palisade-threat-model-and-security-architecture">threat-model.md</a>.
+Record completed release exercises under <code>docs/security/reviews/&lt;version&gt;.md</code>.</p>
+<h3 id="endpoint--driver-checks"><a class="header" href="#endpoint--driver-checks">Endpoint &amp; Driver Checks</a></h3>
+<ul>
+<li><strong><code>RT-path-01</code></strong> (<em>Threat: <code>T-engine-10</code> — ACL drift on allowed folder</em>):
+<ul>
+<li><strong>Steps</strong>: Grant <code>Users: Modify</code> on an allowed application subfolder on a disposable lab VM, run the writable-path drift scan, and drop a benign test EXE there.</li>
+<li><strong>Expected</strong>: Drift report flags the loosened folder; path-based allow stops trusting files written to that folder.</li>
+<li><strong>Last tested</strong>: Pending Windows VM release review.</li>
+</ul>
+</li>
+<li><strong><code>RT-agent-01</code></strong> (<em>Threats: <code>T-agent-06</code>, <code>T-agent-10</code> — Debugger attach, handle duplication, injection</em>):
+<ul>
+<li><strong>Steps</strong>: As a local administrator, attempt to attach a debugger, inject a remote thread, or duplicate a <code>PROCESS_ALL_ACCESS</code> handle to <code>palisade-agent.exe</code>.</li>
+<li><strong>Expected</strong>: Blocked and logged once <code>#111</code> object callbacks are active; without the driver/PPL, document residual risk <code>R-01</code>/<code>R-06</code> and verify native policy continues enforcing.</li>
+<li><strong>Last tested</strong>: Pending <code>#111</code> lab driver VM review.</li>
+</ul>
+</li>
+<li><strong><code>RT-agent-02</code></strong> (<em>Threat: <code>T-agent-08</code> — Unprivileged IPC info disclosure</em>):
+<ul>
+<li><strong>Steps</strong>: As <code>pal-std</code>, invoke every unprivileged IPC verb (<code>status</code>, <code>my_activity</code>) and attempt privileged verbs (<code>export_policy</code>, <code>unlock</code>).</li>
+<li><strong>Expected</strong>: Only the caller's own session status/items return; policy internals and other users' events are never returned.</li>
+<li><strong>Last tested</strong>: Pending release review.</li>
+</ul>
+</li>
+<li><strong><code>RT-agent-03</code></strong> (<em>Threat: <code>T-agent-09</code> — Crash dump secret scrubbing</em>):
+<ul>
+<li><strong>Steps</strong>: Trigger a controlled minidump on a lab host and inspect memory for device private keys, stop codes, or CLI passwords.</li>
+<li><strong>Expected</strong>: Full-memory dumps disabled by default; zeroised secret wrappers leave no plaintext secrets in dumps.</li>
+<li><strong>Last tested</strong>: Pending release review.</li>
+</ul>
+</li>
+<li><strong><code>RT-agent-04</code></strong> (<em>Threats: <code>T-agent-13</code>, <code>T-cli-08</code> — SYSTEM symlink/junction write abuse</em>):
+<ul>
+<li><strong>Steps</strong>: Invoke CLI verbs passing a junction pointing to <code>%WINDIR%\System32\target.bin</code> as output/input.</li>
+<li><strong>Expected</strong>: CLI opens caller paths in the caller's own token context; SYSTEM agent never follows user-supplied paths outside <code>%ProgramData%\Palisade</code>.</li>
+<li><strong>Last tested</strong>: Pending release review.</li>
+</ul>
+</li>
+<li><strong><code>RT-health-01</code></strong> (<em>Threat: <code>T-health-07</code> — Watchdog repair tamper</em>):
+<ul>
+<li><strong>Steps</strong>: Corrupt non-protected registry values and trigger watchdog repair; verify repair uses compiled-in paths and verified signed backups only.</li>
+<li><strong>Expected</strong>: No attacker-controlled path or service binary is executed during repair.</li>
+<li><strong>Last tested</strong>: Pending release review.</li>
+</ul>
+</li>
+<li><strong><code>RT-drv-01</code></strong> (<em>Threat: <code>T-driver-03</code> — Higher-altitude filter inspection</em>):
+<ul>
+<li><strong>Steps</strong>: Load a lab minifilter at altitude above <code>365100</code> (<code>PALISADE_DEFAULT_ALTITUDE</code>) and run <code>pal agent capabilities --json</code>.</li>
+<li><strong>Expected</strong>: Coexistence probe lists the filter with <code>potential_conflict: true</code> and raises <code>coexistence_conflict</code>.</li>
+<li><strong>Last tested</strong>: Unit-tested (<code>BYP-drv-01</code>); pending live Windows VM test (<code>#110</code>).</li>
+</ul>
+</li>
+<li><strong><code>RT-drv-02</code></strong> (<em>Threat: <code>T-driver-05</code> — Filter port message minimisation</em>):
+<ul>
+<li><strong>Steps</strong>: Audit <code>\PalisadePort</code> ABI frames (<code>palisade-core::driver_abi</code>) and verify no secrets or unnecessary cross-user data cross <code>TB-01</code>.</li>
+<li><strong>Expected</strong>: Only decision-required metadata crosses the port; port DACL restricts access to <code>SYSTEM</code>.</li>
+<li><strong>Last tested</strong>: ABI reviewed 2026-12-06; live port DACL pending <code>#110</code>.</li>
+</ul>
+</li>
+<li><strong><code>RT-drv-03</code></strong> (<em>Threat: <code>T-driver-10</code> — BYOVD entry point &amp; heartbeat loss</em>):
+<ul>
+<li><strong>Steps</strong>: Attempt to load a test-signed driver matching the vulnerable driver blocklist on a lab VM; verify native kernel policy blocks it and HVCI static readiness flags RWX/legacy pool APIs.</li>
+<li><strong>Expected</strong>: Load fails before <code>DriverEntry</code>; if an unknown kernel exploit disables the agent, server alerts on heartbeat gap (<code>R-02</code>).</li>
+<li><strong>Last tested</strong>: Static HVCI &amp; pending-reboot checks verified (<code>BYP-drv-04</code>); live VM load test pending.</li>
+</ul>
+</li>
+<li><strong><code>RT-native-01</code></strong> (<em>Threat: <code>T-native-02</code> — Signed native policy + Secure Boot</em>):
+<ul>
+<li><strong>Steps</strong>: Deploy a signed native Code Integrity policy on a Secure Boot VM and attempt deletion as local administrator.</li>
+<li><strong>Expected</strong>: Unsigned removal fails; if an unsigned policy is deleted, agent alerts and re-deploys.</li>
+<li><strong>Last tested</strong>: Pending Windows VM release review.</li>
+</ul>
+</li>
+<li><strong><code>RT-boot-01</code></strong> (<em>Threats: <code>T-agent-16</code>, <code>T-driver-02</code> — Offline disk edit &amp; WinRE recovery</em>):
+<ul>
+<li><strong>Steps</strong>: Boot lab VM from recovery media without disk encryption (simulating <code>R-05</code>), modify a binary or driver start key, and reboot normally.</li>
+<li><strong>Expected</strong>: Next boot detects binary/cache integrity mismatch and raises tamper alerts; disk encryption + Secure Boot documented as required mitigation.</li>
+<li><strong>Last tested</strong>: Pending Windows VM release review.</li>
+</ul>
+</li>
+<li><strong><code>RT-boot-02</code></strong> (<em>Threat: <code>T-agent-16</code> — Boot configuration testsigning tamper</em>):
+<ul>
+<li><strong>Steps</strong>: Enable <code>bcdedit /set testsigning on</code> on a non-lab test VM and verify compliance probe reports insecure boot configuration.</li>
+<li><strong>Expected</strong>: Boot configuration drift reported at next check-in.</li>
+<li><strong>Last tested</strong>: Pending Windows VM release review.</li>
+</ul>
+</li>
+</ul>
+<h3 id="tray-cli-cache--engine-checks"><a class="header" href="#tray-cli-cache--engine-checks">Tray, CLI, Cache &amp; Engine Checks</a></h3>
+<ul>
+<li><strong><code>RT-tray-01</code></strong>..<strong><code>RT-tray-05</code></strong> (<em>Threats: <code>T-tray-01</code>, <code>T-tray-03</code>, <code>T-tray-04</code>, <code>T-tray-06</code>, <code>T-tray-07</code></em>):
+<ul>
+<li>Verify tray never prompts for domain/local passwords, never elevates, holds no local decision authority, attributes requests from pipe impersonation SID, and does not block enforcement if terminated.</li>
+</ul>
+</li>
+<li><strong><code>RT-cli-01</code></strong>..<strong><code>RT-cli-03</code></strong> (<em>Threats: <code>T-cli-03</code>, <code>T-cli-05</code>, <code>T-cli-06</code></em>):
+<ul>
+<li>Verify documentation uses absolute install path, CLI rejects secrets passed via argv (stdin/file only), and support bundle exports redact tokens/passwords and run only as a privileged operation.</li>
+</ul>
+</li>
+<li><strong><code>RT-cache-01</code></strong> (<em>Threats: <code>T-cache-09</code>, <code>T-events-05</code></em>):
+<ul>
+<li>Inspect <code>%ProgramData%\Palisade\</code> offline and as non-admin; verify SYSTEM-only ACLs, Argon2id-only stored stop codes, and optional at-rest encryption.</li>
+</ul>
+</li>
+<li><strong><code>RT-engine-01</code></strong> (<em>Threat: <code>T-engine-07</code></em>):
+<ul>
+<li>Confirm user-facing block notifications display reduced explanations without leaking full allowlist paths.</li>
+</ul>
+</li>
+</ul>
+<h3 id="server-pki-integrations--ci-checks"><a class="header" href="#server-pki-integrations--ci-checks">Server, PKI, Integrations &amp; CI Checks</a></h3>
+<ul>
+<li><strong><code>RT-enrol-01</code></strong> (<em>Threat: <code>T-api-01</code></em>): Attempt to export a TPM-backed device key from CNG; confirm non-exportability (<code>R-12</code> when TPM absent).</li>
+<li><strong><code>RT-console-01</code></strong>, <strong><code>RT-console-02</code></strong> (<em>Threat: <code>T-console-09</code></em>): Verify four-eyes approval blocks single-admin allow-all changes, blocklist deletions, and bulk unlock-token issuance when enabled.</li>
+<li><strong><code>RT-db-01</code></strong> (<em>Threat: <code>T-db-03</code></em>): Insert/modify a policy row directly in Postgres; verify audit chain check (<code>pal audit verify</code>) detects the out-of-band modification.</li>
+<li><strong><code>RT-signer-01</code></strong>, <strong><code>RT-signer-02</code></strong> (<em>Threats: <code>T-signer-01</code>, <code>T-signer-04</code></em>): Verify PKCS#11/KMS keys cannot be exported and file-backend warns in production mode.</li>
+<li><strong><code>RT-ca-01</code></strong>, <strong><code>RT-ca-02</code></strong> (<em>Threats: <code>T-ca-02</code>, <code>T-ca-03</code></em>): Exercise issuing-CA compromise runbook (<a href="#key-compromise-and-emergency-re-key-runbook">key-compromise-runbook.md</a>) and offline root ceremony.</li>
+<li><strong><code>RT-integ-01</code></strong> (<em>Threat: <code>T-integ-03</code></em>): Modify directory group membership on a sensitive group and confirm membership-change alerting fires.</li>
+<li><strong><code>RT-ci-01</code></strong>, <strong><code>RT-ci-02</code></strong>, <strong><code>RT-ci-03</code></strong> (<em>Threats: <code>T-ci-01</code>, <code>T-ci-02</code>, <code>T-ci-07</code>, <code>T-ci-10</code>, <code>T-update-01</code></em>): Verify protected release environment, hardware/KMS-only signing key custody, provenance attestations, and local reproducibility of every CI check.</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/security/red-team-checklist.md"><code>docs/security/red-team-checklist.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="hardening-guide"><a class="header" href="#hardening-guide">Hardening guide</a></h1>
 <p>Palisade is educational software and <strong>must not protect production systems</strong>. This page is about

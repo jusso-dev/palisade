@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["PALISADE_DEFAULT_ALTITUDE"],"enum":["FallbackCondition","FallbackPhase"],"fn":["compute_capabilities"],"struct":["CapabilityPolicyConfig","FallbackDecision","FallbackStateMachine","FilterInstance","ImageTrustContext","InteropEntry","InteropTable","NullCoexistenceProbe","RuntimeProbeInput"],"trait":["CoexistenceProbe"]};

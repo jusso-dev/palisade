@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ALLOW_DEDUP_WINDOW_SECS","DEFAULT_SHADOW_TARGETS"],"enum":["DllAuditFinding","DllDecisionReason","HostMatcher","LibraryInheritanceMode","LibraryMatcher"],"struct":["DllAllowDeduplicator","DllCounters","DllDecision","DllEvaluator","DllPolicyConfig","HostProcessInfo","HostScopedDllRule","LibraryLoadRequest"]};

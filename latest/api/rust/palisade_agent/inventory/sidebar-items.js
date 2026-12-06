@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["changes_from_journal"],"mod":["consistency","engine","entry","files","scope","software","store","subsystem","track","watch"]};
+window.SIDEBAR_ITEMS = {"fn":["changes_from_journal"],"mod":["consistency","drivers","engine","entry","files","scope","software","store","subsystem","track","watch"]};

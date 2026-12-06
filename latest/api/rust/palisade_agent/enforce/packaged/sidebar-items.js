@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AppInstallerMode","PackagedAppliesTo","PackagedDecisionReason","PackagedOperation","PackagedRuleKind","VersionOperator"],"struct":["AppInstallerRequest","PackagedDecision","PackagedEvaluator","PackagedPolicyConfig","PackagedRequest","PackagedRule"]};

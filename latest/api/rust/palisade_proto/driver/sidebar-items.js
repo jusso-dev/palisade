@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ABI_VERSION"],"enum":["CapabilityAlert","CapabilityLevel","CoexistingProductKind","DriverFailureMode","EnforcementStrategy","ProtectionLabel","SafeModeBehaviour","VerdictAction"],"mod":["bootcache"],"struct":["CapabilityTransitionEvent","CoexistingProduct","EnforcementCapabilities"]};

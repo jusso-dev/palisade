@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BOOT_CACHE_FORMAT_VERSION","BOOT_CACHE_MAC_DOMAIN","BOOT_CACHE_MAGIC","MAX_BOOT_CACHE_BYTES","MAX_BOOT_CACHE_ENTRIES","MIN_BOOT_CACHE_KEY_LEN"],"enum":["BootCacheError"],"fn":["decode","encode"],"struct":["BootCacheEntry","BootCacheSnapshot"]};

@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-70e7fac1.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-622a20b2.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../toc-09cfba5c.js"></script>
+        <script src="../../../../../toc-0d014027.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -375,6 +375,7 @@ Options:
        palisade-agent --status [--json] | --show-config [--json] [--config &lt;path&gt;]
        palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config &lt;path&gt;]
+       palisade-agent --selftest-e8 [--json] [--signing-key-file &lt;path|-&gt;] [--force-non-representative] [--config &lt;path&gt;]
        palisade-agent --explain &lt;file|pid&gt; [--user &lt;sid&gt;] [--json] [--config &lt;path&gt;]
        palisade-agent --policy-import &lt;bundle&gt; [--config &lt;path&gt;]
        palisade-agent --support-bundle &lt;path&gt; [--encrypt-key &lt;path&gt; | --password-file &lt;path&gt;] [--etl] [--duration &lt;secs&gt;] [--include-policy] [--no-redact-pii] [--config &lt;path&gt;]
@@ -473,6 +474,7 @@ Commands:
   unlock        Offline break-glass unlock utilities (QR code rendering and secret hashing)
   cr            Offline Challenge/Response code generation and verification for helpdesk operators (#121)
   pki           Run offline PKI root ceremonies, key generation and emergency key rotation
+  selftest      Run compliance and coverage self-tests (e.g. `pal selftest e8`)
   help          Print this message or the help of the given subcommand(s)
 
 Options:
