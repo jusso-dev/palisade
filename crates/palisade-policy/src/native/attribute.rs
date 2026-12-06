@@ -643,4 +643,287 @@ mod tests {
         );
         assert_eq!(attr_unknown.reason, AttributionReason::UnknownPolicy);
     }
+
+    #[test]
+    fn attributes_rulecoll_guid_hash_allow_inferred_signer_and_path_name_pfn() {
+        let pid = deterministic_guid("attr-policy-2");
+        let mut policy = CiPolicy::new_base(pid, "Attr Full");
+
+        let allow_hash_rid = rid(10);
+        let mut allow_hash = FileRule::new("ID_ALLOW_A_HASH", FileRuleKind::Allow);
+        allow_hash.hash = Some("11".repeat(32));
+        allow_hash.backref = Some(RuleBackref {
+            palisade_rule_id: allow_hash_rid,
+            source_policy: None,
+        });
+
+        let pfn_rid = rid(11);
+        let mut pfn_rule = FileRule::new("ID_ALLOW_A_PFN", FileRuleKind::Allow);
+        pfn_rule.package_family_name = Some("Contoso.App_8wekyb3d8bbwe".into());
+        pfn_rule.backref = Some(RuleBackref {
+            palisade_rule_id: pfn_rid,
+            source_policy: None,
+        });
+
+        let name_rid = rid(12);
+        let mut name_rule = FileRule::new("ID_DENY_D_NAME", FileRuleKind::Deny);
+        name_rule.file_name = Some("evil.exe".into());
+        name_rule.backref = Some(RuleBackref {
+            palisade_rule_id: name_rid,
+            source_policy: None,
+        });
+
+        let path_rid = rid(13);
+        let mut path_rule = FileRule::new("ID_ALLOW_A_PATH", FileRuleKind::Allow);
+        path_rule.file_path = Some("C:\\Program Files\\Corp\\*".into());
+        path_rule.backref = Some(RuleBackref {
+            palisade_rule_id: path_rid,
+            source_policy: None,
+        });
+
+        let fa_rid = rid(14);
+        let mut fa = FileRule::new("ID_FILEATTRIB_F_2", FileRuleKind::FileAttrib);
+        fa.file_name = Some("suite.exe".into());
+        fa.internal_name = Some("suite".into());
+        fa.product_name = Some("CorpSuite".into());
+        fa.backref = Some(RuleBackref {
+            palisade_rule_id: fa_rid,
+            source_policy: None,
+        });
+
+        policy
+            .file_rules
+            .extend([allow_hash, pfn_rule, name_rule, path_rule, fa]);
+
+        let pub_rid = rid(15);
+        policy.signers.push(Signer {
+            id: "ID_SIGNER_S_WELLKNOWN".into(),
+            name: "Wellknown".into(),
+            cert_root: CertRoot::Wellknown(0x03),
+            cert_publisher: None,
+            cert_ekus: Vec::new(),
+            cert_issuer: None,
+            cert_oem_id: None,
+            file_attrib_refs: Vec::new(),
+            sign_time_after: None,
+            comment: None,
+            origin: Origin::Palisade,
+            backref: None,
+        });
+        policy.signers.push(Signer {
+            id: "ID_SIGNER_S_PUB".into(),
+            name: "Pub".into(),
+            cert_root: CertRoot::Tbs("22".repeat(32)),
+            cert_publisher: Some("Corp Inc".into()),
+            cert_ekus: Vec::new(),
+            cert_issuer: None,
+            cert_oem_id: None,
+            file_attrib_refs: Vec::new(),
+            sign_time_after: None,
+            comment: None,
+            origin: Origin::Palisade,
+            backref: Some(RuleBackref {
+                palisade_rule_id: pub_rid,
+                source_policy: None,
+            }),
+        });
+        policy.signers.push(Signer {
+            id: "ID_SIGNER_S_FP".into(),
+            name: "FilePub".into(),
+            cert_root: CertRoot::Tbs("33".repeat(32)),
+            cert_publisher: Some("Suite Corp".into()),
+            cert_ekus: Vec::new(),
+            cert_issuer: None,
+            cert_oem_id: None,
+            file_attrib_refs: vec!["ID_FILEATTRIB_F_2".into(), "ID_MISSING_FA".into()],
+            sign_time_after: None,
+            comment: None,
+            origin: Origin::Palisade,
+            backref: Some(RuleBackref {
+                palisade_rule_id: fa_rid,
+                source_policy: None,
+            }),
+        });
+
+        let mut index = CompiledRuleIndex::new();
+        index.index_ci_policy(&policy);
+        assert!(index.contains_policy(pid));
+        assert!(!index.contains_policy(deterministic_guid("missing-policy")));
+
+        let rc_allow_id = deterministic_guid("rc-allow");
+        let rc_deny_id = deterministic_guid("rc-deny");
+        let rc_rid_allow = rid(20);
+        let rc_rid_deny = rid(21);
+        let rc_policy = crate::native::rulecoll::RuleCollectionPolicy {
+            version: 1,
+            collections: vec![crate::native::rulecoll::RuleCollection {
+                collection_type: crate::native::rulecoll::CollectionType::Exe,
+                enforcement_mode: crate::native::rulecoll::EnforcementMode::Enabled,
+                rules: vec![
+                    crate::native::rulecoll::RuleCollectionRule {
+                        id: rc_allow_id,
+                        name: "RC Allow".into(),
+                        description: String::new(),
+                        user_or_group_sid: "S-1-1-0".into(),
+                        action: RuleAction::Allow,
+                        condition: RuleCondition::Path {
+                            path: "%PROGRAMFILES%\\*".into(),
+                        },
+                        exceptions: Vec::new(),
+                        backref: Some(rc_rid_allow),
+                    },
+                    crate::native::rulecoll::RuleCollectionRule {
+                        id: rc_deny_id,
+                        name: "RC Deny Hash".into(),
+                        description: String::new(),
+                        user_or_group_sid: "S-1-1-0".into(),
+                        action: RuleAction::Deny,
+                        condition: RuleCondition::Hash {
+                            hashes: vec![crate::native::rulecoll::FileHashEntry {
+                                algorithm: crate::native::rulecoll::HashAlgorithm::Sha256,
+                                data: format!("0x{}", "44".repeat(32)),
+                                source_file_name: None,
+                                source_file_length: None,
+                            }],
+                        },
+                        exceptions: Vec::new(),
+                        backref: Some(rc_rid_deny),
+                    },
+                ],
+                extensions: None,
+            }],
+            policy_extensions: Vec::new(),
+        };
+        index.index_rulecoll_policy(&rc_policy);
+
+        let a_rc_allow = attribute_native_event(
+            &index,
+            &NativeEventContext {
+                rule_guid: Some(rc_allow_id),
+                ..Default::default()
+            },
+        );
+        assert_eq!(a_rc_allow.confidence, MatchConfidence::Exact);
+        assert_eq!(a_rc_allow.reason, AttributionReason::MatchedRule);
+        assert_eq!(a_rc_allow.palisade_rule_id, Some(rc_rid_allow));
+
+        let a_rc_deny = attribute_native_event(
+            &index,
+            &NativeEventContext {
+                rule_guid: Some(rc_deny_id),
+                ..Default::default()
+            },
+        );
+        assert_eq!(a_rc_deny.reason, AttributionReason::ExplicitDeny);
+        assert_eq!(a_rc_deny.palisade_rule_id, Some(rc_rid_deny));
+
+        let a_hash = attribute_native_event(
+            &index,
+            &NativeEventContext {
+                hashes: vec![format!("0x{}", "11".repeat(32))],
+                ..Default::default()
+            },
+        );
+        assert_eq!(a_hash.confidence, MatchConfidence::Exact);
+        assert_eq!(a_hash.reason, AttributionReason::MatchedRule);
+        assert_eq!(a_hash.palisade_rule_id, Some(allow_hash_rid));
+
+        let a_pub_mismatch = attribute_native_event(
+            &index,
+            &NativeEventContext {
+                policy_guid: Some(pid),
+                signer_tbs_hashes: vec!["22".repeat(32), "99".repeat(32)],
+                publisher_cn: Some("Other Vendor".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(a_pub_mismatch.reason, AttributionReason::ImplicitDeny);
+
+        let a_pub_ok = attribute_native_event(
+            &index,
+            &NativeEventContext {
+                policy_guid: Some(pid),
+                signer_tbs_hashes: vec!["22".repeat(32)],
+                publisher_cn: Some("corp inc".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(a_pub_ok.confidence, MatchConfidence::Inferred);
+        assert_eq!(a_pub_ok.reason, AttributionReason::MatchedRule);
+        assert_eq!(a_pub_ok.palisade_rule_id, Some(pub_rid));
+
+        for (fname, iname, pname, expected_reason) in [
+            (
+                "wrong.exe",
+                "suite",
+                "CorpSuite",
+                AttributionReason::ImplicitDeny,
+            ),
+            (
+                "suite.exe",
+                "wrong",
+                "CorpSuite",
+                AttributionReason::ImplicitDeny,
+            ),
+            (
+                "suite.exe",
+                "suite",
+                "WrongProd",
+                AttributionReason::ImplicitDeny,
+            ),
+            (
+                "suite.exe",
+                "suite",
+                "CorpSuite",
+                AttributionReason::MatchedRule,
+            ),
+        ] {
+            let attr = attribute_native_event(
+                &index,
+                &NativeEventContext {
+                    policy_guid: Some(pid),
+                    signer_tbs_hashes: vec!["33".repeat(32)],
+                    publisher_cn: Some("Suite Corp".into()),
+                    original_filename: Some(fname.into()),
+                    internal_name: Some(iname.into()),
+                    product_name: Some(pname.into()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(attr.reason, expected_reason);
+        }
+
+        let a_pfn = attribute_native_event(
+            &index,
+            &NativeEventContext {
+                policy_guid: Some(pid),
+                package_family_name: Some("contoso.app_8wekyb3d8bbwe".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(a_pfn.confidence, MatchConfidence::Inferred);
+        assert_eq!(a_pfn.palisade_rule_id, Some(pfn_rid));
+
+        let a_name = attribute_native_event(
+            &index,
+            &NativeEventContext {
+                policy_guid: Some(pid),
+                original_filename: Some("EVIL.EXE".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(a_name.reason, AttributionReason::ExplicitDeny);
+        assert_eq!(a_name.palisade_rule_id, Some(name_rid));
+
+        let a_path = attribute_native_event(
+            &index,
+            &NativeEventContext {
+                policy_guid: Some(pid),
+                file_path: Some("c:\\program files\\corp\\app.exe".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(a_path.reason, AttributionReason::MatchedRule);
+        assert_eq!(a_path.palisade_rule_id, Some(path_rid));
+    }
 }

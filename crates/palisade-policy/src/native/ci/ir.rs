@@ -973,4 +973,76 @@ mod tests {
             serde_json::to_string_pretty(&p2).unwrap()
         );
     }
+
+    #[test]
+    fn ir_helpers_legacy_single_and_validation_edges() {
+        assert_eq!(PolicyType::Base.as_xml_attr(), "Base Policy");
+        assert_eq!(
+            PolicyType::Supplemental.as_xml_attr(),
+            "Supplemental Policy"
+        );
+        assert_eq!(
+            PolicyType::AppIdTagging.as_xml_attr(),
+            "AppID Tagging Policy"
+        );
+        assert_eq!(
+            PolicyType::from_xml_attr("Base Policy"),
+            Some(PolicyType::Base)
+        );
+        assert_eq!(
+            PolicyType::from_xml_attr("Supplemental Policy"),
+            Some(PolicyType::Supplemental)
+        );
+        assert_eq!(
+            PolicyType::from_xml_attr("AppID Tagging Policy"),
+            Some(PolicyType::AppIdTagging)
+        );
+        assert_eq!(PolicyType::from_xml_attr("Unknown"), None);
+
+        let mut legacy = CiPolicy::new_single_legacy("Legacy");
+        assert_eq!(legacy.format, PolicyFormat::SingleLegacy);
+        assert_eq!(
+            legacy.effective_policy_type_id(),
+            LEGACY_ENTERPRISE_POLICY_TYPE_ID
+        );
+        legacy.set_policy_info("Updated", "id-2");
+        legacy.set_policy_info("UpdatedAgain", "id-3");
+        assert!(legacy.settings.iter().any(|s| s.value_name == "Name"));
+
+        let mut bad_base = CiPolicy::new_base(deterministic_guid("ir-b1"), "BadBase");
+        bad_base.base_policy_id = deterministic_guid("ir-b2");
+        bad_base.hvci_options = HvciOptions::from_bits_retain(0xFF);
+        let errs = bad_base
+            .validate_metadata_and_options(None, false)
+            .unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("base_policy_id")));
+        assert!(errs.iter().any(|e| e.contains("HvciOptions")));
+
+        let mut bad_supp = CiPolicy::new_supplemental(
+            deterministic_guid("ir-s1"),
+            deterministic_guid("ir-s1"),
+            "BadSupp",
+        );
+        let errs2 = bad_supp
+            .validate_metadata_and_options(None, false)
+            .unwrap_err();
+        assert!(errs2.iter().any(|e| e.contains("must differ")));
+
+        bad_supp.base_policy_id = deterministic_guid("ir-s2");
+        assert_eq!(bad_supp.effective_policy_type_id(), bad_supp.policy_id);
+
+        let mut ids = IdGenerator::new();
+        let a1 = ids.allow_id("k1");
+        ids.reserve(&a1);
+        assert!(a1.starts_with("ID_ALLOW_A_"));
+        assert!(ids.allow_id("k1").ends_with("_0"));
+        assert!(ids.deny_id("k2").starts_with("ID_DENY_D_"));
+        assert!(ids.file_attrib_id("k3").starts_with("ID_FILEATTRIB_F_"));
+        assert!(ids.signer_id("k4").starts_with("ID_SIGNER_S_"));
+        assert!(ids.eku_id("k5").starts_with("ID_EKU_E_"));
+        assert_eq!(FileRuleKind::Allow.xml_tag(), "Allow");
+        assert_eq!(FileRuleKind::Deny.xml_tag(), "Deny");
+        assert_eq!(FileRuleKind::FileAttrib.xml_tag(), "FileAttrib");
+        assert_eq!(FileRuleKind::from_binary_type(99), None);
+    }
 }

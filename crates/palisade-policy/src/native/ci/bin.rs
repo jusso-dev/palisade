@@ -395,8 +395,9 @@ pub fn compile_cip_with_version(
     // Scenarios
     for sc in &policy.scenarios {
         w.write_u32(sc.value);
-        let inh = resolve_indices(&sc.inherited_scenarios, &scenario_idx, "InheritedScenario")?;
-        w.write_index_list(&inh)?;
+        let inherited =
+            resolve_indices(&sc.inherited_scenarios, &scenario_idx, "InheritedScenario")?;
+        w.write_index_list(&inherited)?;
         w.write_u32(sc.minimum_hash_algorithm.unwrap_or(MIN_HASH_ALG_NONE));
         for set in [
             &sc.product_signers,
@@ -726,8 +727,8 @@ fn decompile_with_fingerprint(bytes: &[u8]) -> Result<(CiPolicy, PolicyFingerpri
     }
     let sc_ids: Vec<String> = raw_scenarios.iter().map(|(s, _)| s.id.clone()).collect();
     let mut scenarios = Vec::with_capacity(raw_scenarios.len());
-    for (mut sc, inh_idxs) in raw_scenarios {
-        for idx in inh_idxs {
+    for (mut sc, inherited_idxs) in raw_scenarios {
+        for idx in inherited_idxs {
             let target = sc_ids.get(idx as usize).ok_or_else(|| {
                 BinaryError::IndexOutOfRange(format!("InheritedScenario index {idx}"))
             })?;
@@ -1696,6 +1697,239 @@ mod tests {
             &[0x30, 0x05, 0x06, 0x01, 0x00],
         ] {
             let _ = decompile_cip(bad);
+        }
+    }
+
+    #[test]
+    fn bin_covers_format_versions_legacy_features_errors_and_display() {
+        // FormatVersion conversions
+        for v in 1..=8 {
+            let fv = FormatVersion::from_i32(v).unwrap();
+            assert_eq!(fv.as_i32(), v);
+            assert_eq!(fv.as_u32(), u32::try_from(v).unwrap());
+        }
+        assert_eq!(FormatVersion::from_i32(0), None);
+        assert_eq!(FormatVersion::from_i32(9), None);
+
+        // select_format_version across V2..=V8
+        let mut p = CiPolicy::new_single_legacy("SelTest");
+        assert_eq!(select_format_version(&p), FormatVersion::V2);
+        let mut fr = FileRule::new("ID_ALLOW_A_1", FileRuleKind::Allow);
+        fr.maximum_file_version = Some(VersionEx::new(2, 0, 0, 0));
+        p.file_rules.push(fr);
+        assert_eq!(select_format_version(&p), FormatVersion::V3);
+        p.file_rules[0].internal_name = Some("in".into());
+        assert_eq!(select_format_version(&p), FormatVersion::V4);
+        p.file_rules[0].package_family_name = Some("Contoso.App_8wekyb3d8bbwe".into());
+        assert_eq!(select_format_version(&p), FormatVersion::V5);
+        p.format = PolicyFormat::Multiple;
+        assert_eq!(select_format_version(&p), FormatVersion::V6);
+        p.file_rules[0].file_path = Some("%WINDIR%\\a.exe".into());
+        assert_eq!(select_format_version(&p), FormatVersion::V7);
+        p.app_settings.push(AppSetting {
+            app_manifest: "Contoso.Host".into(),
+            name: "Mode".into(),
+            values: vec!["Restricted".into()],
+        });
+        assert_eq!(select_format_version(&p), FormatVersion::V8);
+
+        // Rich policy with inherited scenarios, Update/Supplemental/CiSigners,
+        // ExceptAllow/ExceptDeny, Wellknown cert root, SignTimeAfter, all SettingValue kinds
+        let mut rich = rich_policy("bin-rich-full");
+        rich.signers.push(Signer {
+            id: "ID_SIGNER_S_WK".into(),
+            name: "WK".into(),
+            cert_root: CertRoot::Wellknown(0x03),
+            cert_ekus: Vec::new(),
+            cert_issuer: None,
+            cert_publisher: None,
+            cert_oem_id: None,
+            file_attrib_refs: Vec::new(),
+            sign_time_after: Some("2025-06-15T12:30:00Z".into()),
+            comment: None,
+            origin: Origin::Palisade,
+            backref: None,
+        });
+        rich.scenarios[0]
+            .product_signers
+            .denied_signers
+            .push(DeniedSigner {
+                signer_id: "ID_SIGNER_S_WK".into(),
+                except_allow_rules: vec!["ID_ALLOW_A_1".into()],
+            });
+        let mut sc2 = SigningScenario::kernel_default();
+        sc2.inherited_scenarios = vec![rich.scenarios[0].id.clone()];
+        rich.scenarios.push(sc2);
+        rich.update_policy_signers.push("ID_SIGNER_S_1".into());
+        rich.supplemental_policy_signers
+            .push("ID_SIGNER_S_WK".into());
+        rich.ci_signers.push("ID_SIGNER_S_1".into());
+        rich.settings.push(Setting {
+            provider: "A".into(),
+            key: "K".into(),
+            value_name: "Bool".into(),
+            value: SettingValue::Boolean(false),
+            comment: None,
+            origin: Origin::Palisade,
+        });
+        rich.settings.push(Setting {
+            provider: "A".into(),
+            key: "K".into(),
+            value_name: "DWord".into(),
+            value: SettingValue::DWord(99),
+            comment: None,
+            origin: Origin::Palisade,
+        });
+        rich.settings.push(Setting {
+            provider: "A".into(),
+            key: "K".into(),
+            value_name: "Bin".into(),
+            value: SettingValue::Binary(vec![1, 2, 3]),
+            comment: None,
+            origin: Origin::Palisade,
+        });
+
+        // Round-trip at V8 (and verify downgrade error when V8 sections present)
+        let compiled_v8 = compile_cip_with_version(&rich, FormatVersion::V8).unwrap();
+        let dec_v8 = decompile_cip(&compiled_v8).unwrap();
+        assert_eq!(dec_v8.scenarios.len(), 3);
+        assert!(compile_cip_with_version(&rich, FormatVersion::V7).is_err());
+
+        // Strip version-gated sections progressively to round-trip V7..=V2
+        let mut stripped = rich.clone();
+        stripped.app_settings.clear();
+        assert_eq!(
+            decompile_cip(&compile_cip_with_version(&stripped, FormatVersion::V7).unwrap())
+                .unwrap()
+                .scenarios
+                .len(),
+            3
+        );
+        for fr in &mut stripped.file_rules {
+            fr.file_path = None;
+        }
+        assert_eq!(
+            decompile_cip(&compile_cip_with_version(&stripped, FormatVersion::V6).unwrap())
+                .unwrap()
+                .scenarios
+                .len(),
+            3
+        );
+        stripped.format = PolicyFormat::SingleLegacy;
+        stripped.supplemental_policy_signers.clear();
+        assert!(compile_cip_with_version(&stripped, FormatVersion::V5).is_ok());
+        for fr in &mut stripped.file_rules {
+            fr.package_family_name = None;
+            fr.package_version = None;
+        }
+        assert!(compile_cip_with_version(&stripped, FormatVersion::V4).is_ok());
+        for fr in &mut stripped.file_rules {
+            fr.internal_name = None;
+            fr.file_description = None;
+            fr.product_name = None;
+        }
+        assert!(compile_cip_with_version(&stripped, FormatVersion::V3).is_ok());
+        for fr in &mut stripped.file_rules {
+            fr.maximum_file_version = None;
+            fr.app_ids = None;
+        }
+        for s in &mut stripped.signers {
+            s.sign_time_after = None;
+        }
+        assert!(compile_cip_with_version(&stripped, FormatVersion::V2).is_ok());
+
+        // SingleLegacy roundtrip at V2
+        let legacy = CiPolicy::new_single_legacy("LegacyBin");
+        let legacy_bytes = compile_cip(&legacy).unwrap();
+        let legacy_dec = decompile_cip(&legacy_bytes).unwrap();
+        assert_eq!(legacy_dec.format, PolicyFormat::SingleLegacy);
+
+        // Compile error paths: bad EKU hex, bad hash hex, bad TBS hex, dangling signer/EKU/scenario
+        let mut bad_eku = rich.clone();
+        bad_eku.ekus[0].value_hex = "ZZ".into();
+        assert!(compile_cip(&bad_eku).is_err());
+
+        let mut bad_hash = rich.clone();
+        bad_hash.file_rules[1].hash = Some("ZZ".into());
+        assert!(compile_cip(&bad_hash).is_err());
+
+        let mut bad_tbs = rich.clone();
+        bad_tbs.signers[0].cert_root = CertRoot::Tbs("ZZ".into());
+        assert!(compile_cip(&bad_tbs).is_err());
+
+        let mut bad_ref = rich.clone();
+        bad_ref
+            .update_policy_signers
+            .push("ID_SIGNER_MISSING".into());
+        assert!(compile_cip(&bad_ref).is_err());
+
+        let mut bad_ts = rich.clone();
+        bad_ts.signers[1].sign_time_after = Some("not-a-date".into());
+        assert!(compile_cip(&bad_ts).is_err());
+
+        // Unsupported constructs gated by UnsupportedForRustCompiler
+        let mut app_id_pol = rich.clone();
+        app_id_pol.policy_type = PolicyType::AppIdTagging;
+        assert!(matches!(
+            compile_cip(&app_id_pol),
+            Err(BinaryError::UnsupportedForRustCompiler { .. })
+        ));
+        let mut extra_attr_pol = rich.clone();
+        extra_attr_pol.file_rules[0]
+            .extra_attrs
+            .insert("Type".into(), "ManagedInstaller".into());
+        assert!(matches!(
+            compile_cip(&extra_attr_pol),
+            Err(BinaryError::UnsupportedForRustCompiler { .. })
+        ));
+        let mut ext_pol = rich.clone();
+        ext_pol
+            .extensions
+            .push(crate::native::ci::ir::OpaqueXmlElement {
+                name: "Future".into(),
+                raw_xml: "<Future/>".into(),
+            });
+        assert!(matches!(
+            compile_cip(&ext_pol),
+            Err(BinaryError::UnsupportedForRustCompiler { .. })
+        ));
+
+        // Corrupt header fields & tags to cover BinaryError variants in decompiler
+        let valid_v8 = compile_cip_with_version(&rich, FormatVersion::V8).unwrap();
+        let mut bad_ver = valid_v8.clone();
+        bad_ver[0..4].copy_from_slice(&99_i32.to_le_bytes());
+        assert!(matches!(
+            decompile_cip(&bad_ver),
+            Err(BinaryError::UnsupportedFormatVersion(99))
+        ));
+
+        let mut bad_hlen = valid_v8.clone();
+        bad_hlen[0x40..0x44].copy_from_slice(&0x20_i32.to_le_bytes());
+        assert!(matches!(
+            decompile_cip(&bad_hlen),
+            Err(BinaryError::InvalidHeaderLength(0x20))
+        ));
+
+        // Display impls for every BinaryError variant
+        for err in [
+            BinaryError::UnsupportedForRustCompiler {
+                feature: "f",
+                reason: "r".into(),
+            },
+            BinaryError::Truncated,
+            BinaryError::LimitExceeded("lim"),
+            BinaryError::UnsupportedFormatVersion(99),
+            BinaryError::InvalidHeaderLength(0x10),
+            BinaryError::InvalidString("s".into()),
+            BinaryError::IndexOutOfRange("i".into()),
+            BinaryError::InvalidTag {
+                expected: 3,
+                found: 9,
+            },
+            BinaryError::InvalidValue("v".into()),
+            BinaryError::Pkcs7("p".into()),
+        ] {
+            assert!(!err.to_string().is_empty());
         }
     }
 

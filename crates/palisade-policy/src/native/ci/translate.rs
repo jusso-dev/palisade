@@ -2775,6 +2775,932 @@ mod tests {
         ));
     }
 
+    fn rsa_record(path: &str, orig_name: &str) -> FileIdentityRecord {
+        FileIdentityRecord {
+            path: Some(path.into()),
+            authenticode_sha256: Some("aa".repeat(32)),
+            is_user_mode: true,
+            key_algorithm: Some(SignatureKeyAlgorithm::Rsa { bits: 2048 }),
+            digest_algorithm: Some(SignatureDigestAlgorithm::Sha256),
+            leaf_cn: Some("Acme Corp".into()),
+            issuer_cn: Some("Acme PCA".into()),
+            pca_tbs_hash: Some("bb".repeat(32)),
+            original_filename: (!orig_name.is_empty()).then(|| orig_name.into()),
+            file_version: Some(VersionEx::new(2, 1, 0, 0)),
+            ..Default::default()
+        }
+    }
+
+    fn crit(field: Field, op: Operator, vals: &[&str]) -> Match {
+        Match::Criterion(Criterion::new(
+            field,
+            op,
+            vals.iter().map(|s| (*s).to_owned()),
+        ))
+    }
+
+    #[test]
+    fn profiles_targets_store_validators_version_edges_and_errors() {
+        assert!(NativeLevel::FilePublisher.forbidden_in_exception());
+        assert!(NativeLevel::Publisher.forbidden_in_exception());
+        assert!(NativeLevel::SignedVersion.forbidden_in_exception());
+        assert!(NativeLevel::PcaCertificate.forbidden_in_exception());
+        assert!(!NativeLevel::Hash.forbidden_in_exception());
+
+        assert_eq!(
+            TranslationProfile::drivers().primary,
+            NativeLevel::CertifiedDriverFilePublisher
+        );
+        assert_eq!(
+            TranslationProfile::strict_essential_eight().fallbacks,
+            vec![NativeLevel::Hash]
+        );
+
+        for name in [
+            "win11-24h2",
+            "win10-22h2",
+            "server-2022",
+            "server-2025",
+            "server-2019",
+        ] {
+            assert!(TargetProfile::from_name(name).is_some(), "missing {name}");
+        }
+        assert!(TargetProfile::from_name("unknown-os").is_none());
+
+        let empty = EmptyFileIdentityStore;
+        assert!(empty.lookup_by_sha256("aa").is_none());
+        assert!(empty.lookup_by_rule_id(RuleId(id(1))).is_empty());
+        assert!(empty.lookup_by_path_prefix("C:\\").is_empty());
+
+        let mut mem = InMemoryFileIdentityStore::default();
+        let mut rec = rsa_record("C:\\Corp\\app.exe", "app.exe");
+        rec.flat_sha256 = Some("55".repeat(32));
+        let rid = RuleId(id(5));
+        mem.insert_for_rule(rid, rec);
+        assert!(mem.lookup_by_sha256(&"55".repeat(32)).is_some());
+        assert_eq!(mem.lookup_by_rule_id(rid).len(), 1);
+        assert!(!mem.lookup_by_path_prefix("C:\\Corp\\*").is_empty());
+
+        assert_eq!(
+            parse_flexible_version("10"),
+            Some(VersionEx::new(10, 0, 0, 0))
+        );
+        assert_eq!(
+            parse_flexible_version("10.2"),
+            Some(VersionEx::new(10, 2, 0, 0))
+        );
+        assert_eq!(
+            parse_flexible_version("10.2.3"),
+            Some(VersionEx::new(10, 2, 3, 0))
+        );
+        assert_eq!(
+            parse_flexible_version("10.2.3.4"),
+            Some(VersionEx::new(10, 2, 3, 4))
+        );
+        assert_eq!(parse_flexible_version("1.2.3.4.5"), None);
+        assert_eq!(parse_flexible_version("nope"), None);
+
+        assert_eq!(map_version_constraint(None, &[], false).unwrap().min, None);
+        assert_eq!(
+            map_version_constraint(None, &[], true).unwrap().min,
+            Some(VersionEx::MAX)
+        );
+        assert!(map_version_constraint(Some(Operator::VersionEq), &["bad".into()], false).is_err());
+        assert!(
+            map_version_constraint(
+                Some(Operator::VersionGt),
+                &[VersionEx::MAX.to_string()],
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            map_version_constraint(
+                Some(Operator::VersionLt),
+                &[VersionEx::ZERO.to_string()],
+                false
+            )
+            .is_err()
+        );
+        let between = map_version_constraint(
+            Some(Operator::VersionBetween),
+            &["1.0.0.0".into(), "2.0.0.0".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(between.min, Some(VersionEx::new(1, 0, 0, 0)));
+        assert_eq!(between.max, Some(VersionEx::new(2, 0, 0, 0)));
+        assert!(
+            map_version_constraint(Some(Operator::VersionBetween), &["1.0.0.0".into()], false)
+                .is_err()
+        );
+        assert!(
+            map_version_constraint(Some(Operator::Contains), &["1.0.0.0".into()], false).is_err()
+        );
+
+        let w10 = TargetProfile::win10_22h2();
+        let w11 = TargetProfile::win11_24h2();
+        assert!(validate_native_file_path("%WINDIR%\\System32\\*", &w10).is_ok());
+        assert!(validate_native_file_path("%APPDATA%\\foo.exe", &w11).is_err());
+        assert!(validate_native_file_path("%WINDIR%\\foo?.exe", &w10).is_err());
+        assert!(validate_native_file_path("%WINDIR%\\foo?.exe", &w11).is_ok());
+        assert!(validate_native_file_path("%OSDRIVE%\\Apps\\*\\bin.exe", &w10).is_err());
+        assert!(validate_native_file_path("%OSDRIVE%\\Apps\\*\\bin.exe", &w11).is_ok());
+        assert!(validate_native_file_path("%OSDRIVE%\\*\\*\\bin.exe", &w11).is_ok());
+        assert!(validate_pfn_pattern("Contoso.*_8wekyb3d8bbwe", &w10).is_err());
+        assert!(validate_pfn_pattern("Contoso.*_8wekyb3d8bbwe", &w11).is_ok());
+
+        for err in [
+            TranslateError::Untranslatable(vec![UntranslatableRule {
+                palisade_rule_id: rid,
+                reason: "r".into(),
+                suggestion: "s".into(),
+            }]),
+            TranslateError::UnsupportedExclusion {
+                rule_id: rid,
+                detail: "d".into(),
+            },
+            TranslateError::UnsupportedRootCertificate("rc".into()),
+            TranslateError::InvalidVersion("v".into()),
+            TranslateError::PfnExclusivityViolation("pfn".into()),
+            TranslateError::UserModeWithoutUmci,
+            TranslateError::InvalidMetadata(vec!["m".into()]),
+        ] {
+            assert!(!err.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn translate_file_record_covers_all_native_levels_and_fallbacks() {
+        let target = TargetProfile::win11_24h2();
+        let mut policy = CiPolicy::new_base(deterministic_guid("levels-test"), "Levels");
+        let mut ids = IdGenerator::new();
+
+        for (lvl, is_deny) in [
+            (SpecificFileNameLevel::InternalName, true),
+            (SpecificFileNameLevel::FileDescription, false),
+            (SpecificFileNameLevel::ProductName, false),
+            (SpecificFileNameLevel::PackageFamilyName, false),
+            (SpecificFileNameLevel::FilePath, false),
+        ] {
+            let mut rec = rsa_record("%OSDRIVE%\\Corp\\t.exe", "");
+            rec.original_filename = None;
+            rec.internal_name = Some("t_int".into());
+            rec.file_description = Some("t_desc".into());
+            rec.product_name = Some("t_prod".into());
+            rec.package_family_name = Some("Contoso.Pkg_8wekyb3d8bbwe".into());
+            let prof = TranslationProfile {
+                primary: NativeLevel::FileName,
+                fallbacks: vec![],
+                specific_file_name_level: lvl,
+                allow_file_name_fallbacks: false,
+                hash_warning_threshold: 100,
+            };
+            let out =
+                translate_file_record(&mut policy, &mut ids, &rec, is_deny, &prof, &target, None)
+                    .unwrap();
+            assert_eq!(out.selected_level, NativeLevel::FileName);
+            assert!(!out.warnings.is_empty());
+        }
+
+        let mut rec_fb = rsa_record("%WINDIR%\\fb.exe", "");
+        rec_fb.original_filename = None;
+        rec_fb.product_name = Some("FallbackProd".into());
+        let fn_prof = TranslationProfile {
+            primary: NativeLevel::FileName,
+            fallbacks: vec![NativeLevel::Hash],
+            specific_file_name_level: SpecificFileNameLevel::OriginalFileName,
+            allow_file_name_fallbacks: true,
+            hash_warning_threshold: 100,
+        };
+        let out_fb = translate_file_record(
+            &mut policy,
+            &mut ids,
+            &rec_fb,
+            false,
+            &fn_prof,
+            &target,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out_fb.selected_level, NativeLevel::FileName);
+
+        rec_fb.product_name = None;
+        let out_fb2 = translate_file_record(
+            &mut policy,
+            &mut ids,
+            &rec_fb,
+            false,
+            &fn_prof,
+            &target,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out_fb2.selected_level, NativeLevel::Hash);
+
+        let fp_prof = TranslationProfile {
+            primary: NativeLevel::FilePath,
+            fallbacks: vec![NativeLevel::Hash],
+            ..Default::default()
+        };
+        let mut fp_rec = rsa_record("%WINDIR%\\System32\\ok.exe", "ok.exe");
+        assert_eq!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &fp_rec,
+                false,
+                &fp_prof,
+                &target,
+                None
+            )
+            .unwrap()
+            .selected_level,
+            NativeLevel::FilePath
+        );
+        assert_eq!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &fp_rec,
+                true,
+                &fp_prof,
+                &target,
+                None
+            )
+            .unwrap()
+            .selected_level,
+            NativeLevel::FilePath
+        );
+        fp_rec.is_kernel_mode = true;
+        fp_rec.is_user_mode = false;
+        assert_eq!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &fp_rec,
+                false,
+                &fp_prof,
+                &target,
+                None
+            )
+            .unwrap()
+            .selected_level,
+            NativeLevel::Hash
+        );
+        fp_rec.is_kernel_mode = false;
+        fp_rec.is_user_mode = true;
+        fp_rec.path = None;
+        assert_eq!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &fp_rec,
+                false,
+                &fp_prof,
+                &target,
+                None
+            )
+            .unwrap()
+            .selected_level,
+            NativeLevel::Hash
+        );
+        fp_rec.path = Some("%APPDATA%\\bad.exe".into());
+        assert_eq!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &fp_rec,
+                false,
+                &fp_prof,
+                &target,
+                None
+            )
+            .unwrap()
+            .selected_level,
+            NativeLevel::Hash
+        );
+
+        let root_prof = TranslationProfile {
+            primary: NativeLevel::RootCertificate,
+            fallbacks: vec![],
+            ..Default::default()
+        };
+        let mut root_rec = rsa_record("%WINDIR%\\r.exe", "r.exe");
+        root_rec.wellknown_root_id = Some(0x03);
+        assert_eq!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &root_rec,
+                false,
+                &root_prof,
+                &target,
+                None
+            )
+            .unwrap()
+            .selected_level,
+            NativeLevel::RootCertificate
+        );
+        root_rec.wellknown_root_id = None;
+        assert!(matches!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &root_rec,
+                false,
+                &root_prof,
+                &target,
+                None
+            ),
+            Err(TranslateError::UnsupportedRootCertificate(_))
+        ));
+        root_rec.wellknown_root_id = Some(0x99);
+        assert!(matches!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &root_rec,
+                false,
+                &root_prof,
+                &target,
+                None
+            ),
+            Err(TranslateError::UnsupportedRootCertificate(_))
+        ));
+
+        let mut cert_rec = rsa_record("%WINDIR%\\c.exe", "c.exe");
+        cert_rec.leaf_tbs_hash = Some("AA".repeat(32));
+        cert_rec.digest_algorithm = Some(SignatureDigestAlgorithm::Sha1);
+        for lvl in [
+            NativeLevel::LeafCertificate,
+            NativeLevel::PcaCertificate,
+            NativeLevel::SignedVersion,
+        ] {
+            let prof = TranslationProfile {
+                primary: lvl,
+                fallbacks: vec![],
+                ..Default::default()
+            };
+            let out = translate_file_record(
+                &mut policy,
+                &mut ids,
+                &cert_rec,
+                lvl == NativeLevel::PcaCertificate,
+                &prof,
+                &target,
+                None,
+            )
+            .unwrap();
+            assert_eq!(out.selected_level, lvl);
+            assert!(out.warnings.iter().any(|w| w.contains("SHA-1")));
+        }
+
+        let mut big_rsa = rsa_record("%WINDIR%\\big.exe", "big.exe");
+        big_rsa.key_algorithm = Some(SignatureKeyAlgorithm::Rsa { bits: 8192 });
+        assert_eq!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &big_rsa,
+                false,
+                &TranslationProfile::strict_essential_eight(),
+                &target,
+                None
+            )
+            .unwrap()
+            .selected_level,
+            NativeLevel::Hash
+        );
+        big_rsa.key_algorithm = Some(SignatureKeyAlgorithm::Other);
+        assert_eq!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &big_rsa,
+                false,
+                &TranslationProfile::strict_essential_eight(),
+                &target,
+                None
+            )
+            .unwrap()
+            .selected_level,
+            NativeLevel::Hash
+        );
+
+        let mut drv = rsa_record("%SYSTEM32%\\drivers\\my.sys", "my.sys");
+        drv.is_kernel_mode = true;
+        drv.is_user_mode = false;
+        drv.eku_oids.push(CERTIFIED_DRIVER_EKU_OID.to_owned());
+        for lvl in [
+            NativeLevel::CertifiedDriverFilePublisher,
+            NativeLevel::CertifiedDriverPublisher,
+            NativeLevel::CertifiedDriver,
+        ] {
+            let prof = TranslationProfile {
+                primary: lvl,
+                fallbacks: vec![],
+                ..Default::default()
+            };
+            assert_eq!(
+                translate_file_record(&mut policy, &mut ids, &drv, false, &prof, &target, None)
+                    .unwrap()
+                    .selected_level,
+                lvl
+            );
+        }
+        drv.eku_oids.clear();
+        drv.is_user_mode = true;
+        assert_eq!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &drv,
+                false,
+                &TranslationProfile::drivers(),
+                &target,
+                None
+            )
+            .unwrap()
+            .selected_level,
+            NativeLevel::FilePublisher
+        );
+
+        let hash_prof = TranslationProfile {
+            primary: NativeLevel::Hash,
+            fallbacks: vec![],
+            ..Default::default()
+        };
+        let mut script_rec = FileIdentityRecord {
+            is_script_or_non_pe: true,
+            sip_sha256: Some("11".repeat(32)),
+            flat_sha256: Some("22".repeat(32)),
+            is_user_mode: true,
+            ..Default::default()
+        };
+        assert!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &script_rec,
+                false,
+                &hash_prof,
+                &target,
+                None
+            )
+            .is_ok()
+        );
+        script_rec.sip_sha256 = None;
+        assert!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &script_rec,
+                false,
+                &hash_prof,
+                &target,
+                None
+            )
+            .is_ok()
+        );
+
+        let nonconf = FileIdentityRecord {
+            non_conformant_pe: true,
+            flat_sha256: Some("33".repeat(32)),
+            ..Default::default()
+        };
+        assert!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &nonconf,
+                false,
+                &hash_prof,
+                &target,
+                None
+            )
+            .is_ok()
+        );
+
+        let full_pe_hashes = FileIdentityRecord {
+            authenticode_sha256: Some("44".repeat(32)),
+            authenticode_sha1: Some("55".repeat(20)),
+            page_sha256: Some("66".repeat(32)),
+            page_sha1: Some("77".repeat(20)),
+            is_user_mode: true,
+            ..Default::default()
+        };
+        assert!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &full_pe_hashes,
+                true,
+                &hash_prof,
+                &target,
+                None
+            )
+            .is_ok()
+        );
+
+        let flat_only = FileIdentityRecord {
+            flat_sha256: Some("88".repeat(32)),
+            is_kernel_mode: true,
+            is_user_mode: true,
+            ..Default::default()
+        };
+        assert!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &flat_only,
+                false,
+                &hash_prof,
+                &target,
+                None
+            )
+            .is_ok()
+        );
+
+        let empty_rec = FileIdentityRecord::default();
+        assert!(matches!(
+            translate_file_record(
+                &mut policy,
+                &mut ids,
+                &empty_rec,
+                false,
+                &hash_prof,
+                &target,
+                None
+            ),
+            Err(TranslateError::InvalidMetadata(_))
+        ));
+    }
+
+    #[test]
+    fn translate_policy_covers_all_rule_kinds_modes_exclusions_and_errors() {
+        use crate::model::DenyOptions;
+        use crate::scope::{Scope, SetRef};
+
+        let mut store = InMemoryFileIdentityStore::default();
+        let store_rid = RuleId(id(30));
+        let mut store_rec = rsa_record("%OSDRIVE%\\Corp\\from_store.exe", "from_store.exe");
+        store_rec.flat_sha256 = Some("a1".repeat(32));
+        store_rec.authenticode_sha256 = Some("a2".repeat(32));
+        store.insert_for_rule(store_rid, store_rec);
+
+        let expand_rec = FileIdentityRecord {
+            path: Some("%OSDRIVE%\\Tools\\good.exe".into()),
+            flat_sha256: Some("b1".repeat(32)),
+            authenticode_sha256: Some("b2".repeat(32)),
+            is_user_mode: true,
+            ..Default::default()
+        };
+        store.insert(expand_rec);
+
+        let mut disabled = make_rule(
+            1,
+            Action::Allow {},
+            crit(Field::HashSha256, Operator::Equals, &[&"00".repeat(32)]),
+            vec![ObjectType::Executable],
+        );
+        disabled.enabled = false;
+
+        let mut scoped = make_rule(
+            2,
+            Action::Allow {},
+            crit(Field::HashSha256, Operator::Equals, &[&"01".repeat(32)]),
+            vec![ObjectType::Executable],
+        );
+        scoped.scope = Some(Box::new(Scope::default()));
+
+        let rules = vec![
+            disabled,
+            scoped,
+            make_rule(
+                3,
+                Action::Audit {},
+                crit(Field::HashSha256, Operator::Equals, &[&"02".repeat(32)]),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                4,
+                Action::Allow {},
+                Match::Not(Box::new(Match::All(vec![crit(
+                    Field::PathFull,
+                    Operator::Equals,
+                    &["%WINDIR%\\a.exe"],
+                )]))),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                5,
+                Action::Allow {},
+                Match::Any(vec![
+                    crit(Field::HashSha256, Operator::Equals, &[&"03".repeat(32)]),
+                    crit(Field::HashSha256, Operator::Equals, &[&"04".repeat(32)]),
+                ]),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                6,
+                Action::Allow {},
+                Match::Ref(SetRef {
+                    id: crate::library::LibraryId(id(99)),
+                    pin: Default::default(),
+                }),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                7,
+                Action::Allow {},
+                Match::Any(vec![crit(Field::TimeWeekday, Operator::Equals, &["Mon"])]),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                8,
+                Action::Allow {},
+                crit(Field::NetIp, Operator::Equals, &["10.0.0.1"]),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                9,
+                Action::Allow {},
+                crit(Field::RegKey, Operator::Equals, &["HKLM\\Software\\Test"]),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                10,
+                Action::Allow {},
+                crit(Field::ParentFileName, Operator::Equals, &["cmd.exe"]),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                30,
+                Action::Allow {},
+                crit(
+                    Field::PathFull,
+                    Operator::Equals,
+                    &["%OSDRIVE%\\Corp\\from_store.exe"],
+                ),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                31,
+                Action::Allow {},
+                crit(Field::HashSha256, Operator::Equals, &[&"a1".repeat(32)]),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                32,
+                Action::Deny(DenyOptions::default()),
+                Match::All(vec![
+                    crit(Field::HashSha256, Operator::Equals, &[&"c1".repeat(32)]),
+                    crit(Field::ParentFileName, Operator::Equals, &["host.exe"]),
+                ]),
+                vec![ObjectType::Library],
+            ),
+            make_rule(
+                33,
+                Action::Allow {},
+                Match::All(vec![
+                    crit(Field::SignerTbsHash, Operator::Equals, &[&"d1".repeat(32)]),
+                    crit(Field::SignerPublisher, Operator::Equals, &["Driver Corp"]),
+                    crit(Field::SignerIssuer, Operator::Equals, &["Driver CA"]),
+                    crit(
+                        Field::SignerEku,
+                        Operator::Equals,
+                        &[CERTIFIED_DRIVER_EKU_OID],
+                    ),
+                    crit(Field::MetaFileVersion, Operator::VersionGe, &["1.0.0.0"]),
+                    crit(Field::MetaOriginalFilename, Operator::Equals, &["drv.sys"]),
+                ]),
+                vec![ObjectType::Driver],
+            ),
+            make_rule(
+                34,
+                Action::Allow {},
+                crit(Field::SignerPublisher, Operator::Equals, &["NoTbs Corp"]),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                35,
+                Action::Allow {},
+                crit(
+                    Field::PathFull,
+                    Operator::Equals,
+                    &["%SYSTEM32%\\drivers\\a.sys"],
+                ),
+                vec![ObjectType::Driver],
+            ),
+            make_rule(
+                36,
+                Action::Allow {},
+                crit(
+                    Field::PathDirectory,
+                    Operator::Equals,
+                    &["%OSDRIVE%\\Dir1", "%OSDRIVE%\\Dir2\\"],
+                ),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                37,
+                Action::Deny(DenyOptions::default()),
+                crit(Field::PathFull, Operator::Equals, &["%APPDATA%\\bad.exe"]),
+                vec![],
+            ),
+            make_rule(
+                38,
+                Action::Allow {},
+                crit(Field::MetaInternalName, Operator::Equals, &["tool_int"]),
+                vec![],
+            ),
+            make_rule(
+                39,
+                Action::Deny(DenyOptions::default()),
+                crit(Field::MetaFileDescription, Operator::Equals, &["BadTool"]),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                40,
+                Action::Allow {},
+                crit(Field::MetaProductName, Operator::Equals, &["SomeProd"]),
+                vec![ObjectType::Executable],
+            ),
+            make_rule(
+                41,
+                Action::Allow {},
+                crit(Field::MetaCompanyName, Operator::Equals, &["OnlyCompany"]),
+                vec![ObjectType::Executable],
+            ),
+        ];
+
+        let doc = base_doc(rules);
+        let opts = TranslateOptions {
+            mode: Mode::Enforce,
+            allow_supplemental: true,
+            update_no_reboot: true,
+            unsigned_policy: true,
+            on_untranslatable: OnUntranslatable::RequireAgentEnforcement,
+            profile: TranslationProfile {
+                hash_warning_threshold: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (ci, report) = translate_policy(&doc, &store, &opts).unwrap();
+        assert!(report.requires_agent_enforcement);
+        assert!(report.translated_rules >= 7);
+        assert!(!report.untranslatable.is_empty());
+        assert!(report.warnings.iter().any(|w| w.contains("hash rules")));
+        assert!(ci.options.contains(&RuleOption::EnabledUnsignedPolicy));
+        assert!(
+            ci.options
+                .contains(&RuleOption::EnabledAllowSupplementalPolicies)
+        );
+        assert!(!ci.macros.is_empty());
+
+        let err_opts = TranslateOptions {
+            on_untranslatable: OnUntranslatable::Error,
+            ..Default::default()
+        };
+        assert!(matches!(
+            translate_policy(&doc, &store, &err_opts),
+            Err(TranslateError::Untranslatable(_))
+        ));
+
+        let excl_doc = base_doc(vec![make_rule(
+            50,
+            Action::Allow {},
+            Match::All(vec![
+                crit(
+                    Field::PathDirectory,
+                    Operator::Equals,
+                    &["%OSDRIVE%\\Tools"],
+                ),
+                Match::Not(Box::new(crit(
+                    Field::PathFull,
+                    Operator::Equals,
+                    &["%OSDRIVE%\\Tools\\bad.exe"],
+                ))),
+            ]),
+            vec![ObjectType::Executable],
+        )]);
+        assert!(matches!(
+            translate_policy(&excl_doc, &store, &TranslateOptions::default()),
+            Err(TranslateError::UnsupportedExclusion { .. })
+        ));
+        let (_, rep_exp) = translate_policy(
+            &excl_doc,
+            &store,
+            &TranslateOptions {
+                on_unsupported_exclusion: OnUnsupportedExclusion::ExpandToHashes,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            rep_exp
+                .warnings
+                .iter()
+                .any(|w| w.contains("expanded path rule"))
+        );
+        let (_, rep_drop) = translate_policy(
+            &excl_doc,
+            &store,
+            &TranslateOptions {
+                on_unsupported_exclusion: OnUnsupportedExclusion::DropExclusionAndWarn,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            rep_drop
+                .warnings
+                .iter()
+                .any(|w| w.contains("dropped unsupported path exclusion"))
+        );
+
+        let simple_doc = base_doc(vec![make_rule(
+            60,
+            Action::Deny(DenyOptions::default()),
+            crit(
+                Field::PackageFamilyName,
+                Operator::Equals,
+                &["Contoso.Bad_8wekyb3d8bbwe"],
+            ),
+            vec![ObjectType::PackagedApp],
+        )]);
+        let (supp, _) = translate_policy(
+            &simple_doc,
+            &EmptyFileIdentityStore,
+            &TranslateOptions {
+                policy_type: PolicyType::Supplemental,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(supp.policy_type, PolicyType::Supplemental);
+
+        let (app_tag, _) = translate_policy(
+            &simple_doc,
+            &EmptyFileIdentityStore,
+            &TranslateOptions {
+                policy_type: PolicyType::AppIdTagging,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(app_tag.policy_type, PolicyType::AppIdTagging);
+
+        let (legacy, _) = translate_policy(
+            &simple_doc,
+            &EmptyFileIdentityStore,
+            &TranslateOptions {
+                target: TargetProfile::server_2019_legacy(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.format,
+            crate::native::ci::ir::PolicyFormat::SingleLegacy
+        );
+
+        assert!(matches!(
+            translate_policy(
+                &simple_doc,
+                &EmptyFileIdentityStore,
+                &TranslateOptions {
+                    enable_umci: false,
+                    ..Default::default()
+                },
+            ),
+            Err(TranslateError::UserModeWithoutUmci)
+        ));
+
+        let wild_pfn = base_doc(vec![make_rule(
+            61,
+            Action::Allow {},
+            crit(
+                Field::PackageFamilyName,
+                Operator::Equals,
+                &["Contoso.*_8wekyb3d8bbwe"],
+            ),
+            vec![ObjectType::PackagedApp],
+        )]);
+        let (_, rep_pfn) = translate_policy(
+            &wild_pfn,
+            &EmptyFileIdentityStore,
+            &TranslateOptions {
+                target: TargetProfile::win10_22h2(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_pfn.untranslatable.len(), 1);
+    }
+
     proptest! {
         #[test]
         fn proptest_version_operator_semantics_match_palisade(

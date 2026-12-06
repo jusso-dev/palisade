@@ -502,6 +502,11 @@ fn is_valid_utc_datetime(s: &str) -> bool {
             .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16) || c.is_ascii_digit())
 }
 
+fn write_ev(w: &mut Writer<&mut Vec<u8>>, ev: Event<'_>) -> Result<(), XmlError> {
+    w.write_event(ev)
+        .map_err(|e| XmlError::Syntax(e.to_string()))
+}
+
 /// Emits a deterministic, schema-ordered OS code integrity XML document (#82).
 pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, XmlError> {
     let mut policy = policy.clone();
@@ -537,8 +542,10 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
         XmlEncoding::Utf8 => "utf-8",
         XmlEncoding::Utf16Le => "utf-16",
     };
-    w.write_event(Event::Decl(BytesDecl::new("1.0", Some(enc_label), None)))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(
+        &mut w,
+        Event::Decl(BytesDecl::new("1.0", Some(enc_label), None)),
+    )?;
 
     let mut root = BytesStart::new("SiPolicy");
     root.push_attribute(("xmlns", SIPOLICY_XML_NS));
@@ -548,8 +555,7 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
     if !policy.friendly_name.is_empty() {
         root.push_attribute(("FriendlyName", policy.friendly_name.as_str()));
     }
-    w.write_event(Event::Start(root))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::Start(root))?;
 
     // 1. VersionEx
     write_text_elem(&mut w, "VersionEx", &policy.version.to_string())?;
@@ -576,8 +582,7 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
     write_text_elem(&mut w, "PlatformID", &policy.platform_id.to_braced_upper())?;
 
     // 4. Rules/Rule/Option (deterministic order by option number, then XML literal)
-    w.write_event(Event::Start(BytesStart::new("Rules")))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::Start(BytesStart::new("Rules")))?;
     let mut ordered_opts: Vec<(u16, &str)> = policy
         .options
         .iter()
@@ -589,18 +594,14 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
         .collect();
     ordered_opts.sort();
     for (_, lit) in ordered_opts {
-        w.write_event(Event::Start(BytesStart::new("Rule")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::Start(BytesStart::new("Rule")))?;
         write_text_elem(&mut w, "Option", lit)?;
-        w.write_event(Event::End(BytesEnd::new("Rule")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::End(BytesEnd::new("Rule")))?;
     }
-    w.write_event(Event::End(BytesEnd::new("Rules")))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::End(BytesEnd::new("Rules")))?;
 
     // 5. EKUs
-    w.write_event(Event::Start(BytesStart::new("EKUs")))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::Start(BytesStart::new("EKUs")))?;
     for eku in &policy.ekus {
         if opts.annotate
             && let Some(br) = &eku.backref
@@ -614,15 +615,12 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
         }
         let upper = eku.value_hex.to_ascii_uppercase();
         elem.push_attribute(("Value", upper.as_str()));
-        w.write_event(Event::Empty(elem))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::Empty(elem))?;
     }
-    w.write_event(Event::End(BytesEnd::new("EKUs")))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::End(BytesEnd::new("EKUs")))?;
 
     // 6. FileRules
-    w.write_event(Event::Start(BytesStart::new("FileRules")))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::Start(BytesStart::new("FileRules")))?;
     for fr in &policy.file_rules {
         if opts.annotate
             && let Some(br) = &fr.backref
@@ -676,15 +674,12 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
                 elem.push_attribute((k.as_str(), v.as_str()));
             }
         }
-        w.write_event(Event::Empty(elem))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::Empty(elem))?;
     }
-    w.write_event(Event::End(BytesEnd::new("FileRules")))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::End(BytesEnd::new("FileRules")))?;
 
     // 7. Signers
-    w.write_event(Event::Start(BytesStart::new("Signers")))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::Start(BytesStart::new("Signers")))?;
     for signer in &policy.signers {
         if opts.annotate
             && let Some(br) = &signer.backref
@@ -697,8 +692,7 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
         if let Some(ts) = non_empty(signer.sign_time_after.as_deref()) {
             elem.push_attribute(("SignTimeAfter", ts));
         }
-        w.write_event(Event::Start(elem))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::Start(elem))?;
 
         // CertRoot (required)
         let mut root_el = BytesStart::new("CertRoot");
@@ -716,48 +710,39 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
                 root_el.push_attribute(("Value", wk_hex.as_str()));
             }
         }
-        w.write_event(Event::Empty(root_el))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::Empty(root_el))?;
 
         for eku_id in &signer.cert_ekus {
             let mut el = BytesStart::new("CertEKU");
             el.push_attribute(("ID", eku_id.as_str()));
-            w.write_event(Event::Empty(el))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::Empty(el))?;
         }
         if let Some(v) = non_empty(signer.cert_issuer.as_deref()) {
             let mut el = BytesStart::new("CertIssuer");
             el.push_attribute(("Value", v));
-            w.write_event(Event::Empty(el))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::Empty(el))?;
         }
         if let Some(v) = non_empty(signer.cert_publisher.as_deref()) {
             let mut el = BytesStart::new("CertPublisher");
             el.push_attribute(("Value", v));
-            w.write_event(Event::Empty(el))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::Empty(el))?;
         }
         if let Some(v) = non_empty(signer.cert_oem_id.as_deref()) {
             let mut el = BytesStart::new("CertOemID");
             el.push_attribute(("Value", v));
-            w.write_event(Event::Empty(el))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::Empty(el))?;
         }
         for fa in &signer.file_attrib_refs {
             let mut el = BytesStart::new("FileAttribRef");
             el.push_attribute(("RuleID", fa.as_str()));
-            w.write_event(Event::Empty(el))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::Empty(el))?;
         }
-        w.write_event(Event::End(BytesEnd::new("Signer")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::End(BytesEnd::new("Signer")))?;
     }
-    w.write_event(Event::End(BytesEnd::new("Signers")))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::End(BytesEnd::new("Signers")))?;
 
     // 8. SigningScenarios
-    w.write_event(Event::Start(BytesStart::new("SigningScenarios")))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::Start(BytesStart::new("SigningScenarios")))?;
     for sc in &policy.scenarios {
         let mut el = BytesStart::new("SigningScenario");
         let val_s = sc.value.to_string();
@@ -775,8 +760,7 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
         if let Some(v) = inherited.as_deref() {
             el.push_attribute(("InheritedScenarios", v));
         }
-        w.write_event(Event::Start(el))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::Start(el))?;
 
         write_signer_set(&mut w, "ProductSigners", &sc.product_signers)?;
         if !sc.test_signers.is_empty() {
@@ -795,23 +779,18 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
                     "false"
                 },
             ));
-            w.write_event(Event::Start(tags_el))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::Start(tags_el))?;
             for tag in &app_tags.tags {
                 let mut t = BytesStart::new("AppIDTag");
                 t.push_attribute(("Key", tag.key.as_str()));
                 t.push_attribute(("Value", tag.value.as_str()));
-                w.write_event(Event::Empty(t))
-                    .map_err(|e| XmlError::Syntax(e.to_string()))?;
+                write_ev(&mut w, Event::Empty(t))?;
             }
-            w.write_event(Event::End(BytesEnd::new("AppIDTags")))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::End(BytesEnd::new("AppIDTags")))?;
         }
-        w.write_event(Event::End(BytesEnd::new("SigningScenario")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::End(BytesEnd::new("SigningScenario")))?;
     }
-    w.write_event(Event::End(BytesEnd::new("SigningScenarios")))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::End(BytesEnd::new("SigningScenarios")))?;
 
     // 9. UpdatePolicySigners
     write_signer_ref_list(
@@ -833,17 +812,14 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
 
     // 12. Settings (already ASCII sorted)
     if !policy.settings.is_empty() {
-        w.write_event(Event::Start(BytesStart::new("Settings")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::Start(BytesStart::new("Settings")))?;
         for setting in &policy.settings {
             let mut el = BytesStart::new("Setting");
             el.push_attribute(("Provider", setting.provider.as_str()));
             el.push_attribute(("Key", setting.key.as_str()));
             el.push_attribute(("ValueName", setting.value_name.as_str()));
-            w.write_event(Event::Start(el))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
-            w.write_event(Event::Start(BytesStart::new("Value")))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::Start(el))?;
+            write_ev(&mut w, Event::Start(BytesStart::new("Value")))?;
             match &setting.value {
                 SettingValue::Boolean(b) => {
                     write_text_elem(&mut w, "Boolean", if *b { "true" } else { "false" })?;
@@ -858,28 +834,22 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
                     write_text_elem(&mut w, "String", s)?;
                 }
             }
-            w.write_event(Event::End(BytesEnd::new("Value")))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
-            w.write_event(Event::End(BytesEnd::new("Setting")))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::End(BytesEnd::new("Value")))?;
+            write_ev(&mut w, Event::End(BytesEnd::new("Setting")))?;
         }
-        w.write_event(Event::End(BytesEnd::new("Settings")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::End(BytesEnd::new("Settings")))?;
     }
 
     // 13. Macros
     if !policy.macros.is_empty() {
-        w.write_event(Event::Start(BytesStart::new("Macros")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::Start(BytesStart::new("Macros")))?;
         for m in &policy.macros {
             let mut el = BytesStart::new("Macro");
             el.push_attribute(("Id", m.id.as_str()));
             el.push_attribute(("Value", m.value.as_str()));
-            w.write_event(Event::Empty(el))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::Empty(el))?;
         }
-        w.write_event(Event::End(BytesEnd::new("Macros")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::End(BytesEnd::new("Macros")))?;
     }
 
     // 14. SupplementalPolicySigners
@@ -894,31 +864,24 @@ pub fn emit_xml(policy: &CiPolicy, opts: &XmlEmitOptions) -> Result<Vec<u8>, Xml
 
     // 15. AppSettings
     if !policy.app_settings.is_empty() {
-        w.write_event(Event::Start(BytesStart::new("AppSettings")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::Start(BytesStart::new("AppSettings")))?;
         for app in &policy.app_settings {
             let mut region = BytesStart::new("App");
             region.push_attribute(("Manifest", app.app_manifest.as_str()));
-            w.write_event(Event::Start(region))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::Start(region))?;
             let mut setting_el = BytesStart::new("Setting");
             setting_el.push_attribute(("Name", app.name.as_str()));
-            w.write_event(Event::Start(setting_el))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::Start(setting_el))?;
             for val in &app.values {
                 write_text_elem(&mut w, "Value", val)?;
             }
-            w.write_event(Event::End(BytesEnd::new("Setting")))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
-            w.write_event(Event::End(BytesEnd::new("App")))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(&mut w, Event::End(BytesEnd::new("Setting")))?;
+            write_ev(&mut w, Event::End(BytesEnd::new("App")))?;
         }
-        w.write_event(Event::End(BytesEnd::new("AppSettings")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(&mut w, Event::End(BytesEnd::new("AppSettings")))?;
     }
 
-    w.write_event(Event::End(BytesEnd::new("SiPolicy")))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(&mut w, Event::End(BytesEnd::new("SiPolicy")))?;
 
     let mut utf8 = String::from_utf8(buf).map_err(|e| XmlError::Syntax(e.to_string()))?;
     if !utf8.ends_with('\n') {
@@ -946,13 +909,9 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
 }
 
 fn write_text_elem(w: &mut Writer<&mut Vec<u8>>, tag: &str, text: &str) -> Result<(), XmlError> {
-    w.write_event(Event::Start(BytesStart::new(tag)))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
-    w.write_event(Event::Text(BytesText::new(text)))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
-    w.write_event(Event::End(BytesEnd::new(tag)))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
-    Ok(())
+    write_ev(w, Event::Start(BytesStart::new(tag)))?;
+    write_ev(w, Event::Text(BytesText::new(text)))?;
+    write_ev(w, Event::End(BytesEnd::new(tag)))
 }
 
 fn write_backref_comment(
@@ -963,9 +922,7 @@ fn write_backref_comment(
         Some(src) => format!(" palisade: rule={} source={src} ", br.palisade_rule_id),
         None => format!(" palisade: rule={} ", br.palisade_rule_id),
     };
-    w.write_event(Event::Comment(BytesText::new(&text)))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
-    Ok(())
+    write_ev(w, Event::Comment(BytesText::new(&text)))
 }
 
 fn write_signer_ref_list(
@@ -974,17 +931,13 @@ fn write_signer_ref_list(
     inner: &str,
     refs: &[String],
 ) -> Result<(), XmlError> {
-    w.write_event(Event::Start(BytesStart::new(outer)))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(w, Event::Start(BytesStart::new(outer)))?;
     for sref in refs {
         let mut el = BytesStart::new(inner);
         el.push_attribute(("SignerId", sref.as_str()));
-        w.write_event(Event::Empty(el))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(w, Event::Empty(el))?;
     }
-    w.write_event(Event::End(BytesEnd::new(outer)))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
-    Ok(())
+    write_ev(w, Event::End(BytesEnd::new(outer)))
 }
 
 fn write_signer_set(
@@ -992,77 +945,59 @@ fn write_signer_set(
     tag: &str,
     set: &SignerSet,
 ) -> Result<(), XmlError> {
-    w.write_event(Event::Start(BytesStart::new(tag)))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+    write_ev(w, Event::Start(BytesStart::new(tag)))?;
 
     if !set.allowed_signers.is_empty() {
-        w.write_event(Event::Start(BytesStart::new("AllowedSigners")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(w, Event::Start(BytesStart::new("AllowedSigners")))?;
         for allowed in &set.allowed_signers {
             let mut el = BytesStart::new("AllowedSigner");
             el.push_attribute(("SignerId", allowed.signer_id.as_str()));
             if allowed.except_deny_rules.is_empty() {
-                w.write_event(Event::Empty(el))
-                    .map_err(|e| XmlError::Syntax(e.to_string()))?;
+                write_ev(w, Event::Empty(el))?;
             } else {
-                w.write_event(Event::Start(el))
-                    .map_err(|e| XmlError::Syntax(e.to_string()))?;
+                write_ev(w, Event::Start(el))?;
                 for ex in &allowed.except_deny_rules {
                     let mut ex_el = BytesStart::new("ExceptDenyRule");
                     ex_el.push_attribute(("DenyRuleID", ex.as_str()));
-                    w.write_event(Event::Empty(ex_el))
-                        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+                    write_ev(w, Event::Empty(ex_el))?;
                 }
-                w.write_event(Event::End(BytesEnd::new("AllowedSigner")))
-                    .map_err(|e| XmlError::Syntax(e.to_string()))?;
+                write_ev(w, Event::End(BytesEnd::new("AllowedSigner")))?;
             }
         }
-        w.write_event(Event::End(BytesEnd::new("AllowedSigners")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(w, Event::End(BytesEnd::new("AllowedSigners")))?;
     }
 
     if !set.denied_signers.is_empty() {
-        w.write_event(Event::Start(BytesStart::new("DeniedSigners")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(w, Event::Start(BytesStart::new("DeniedSigners")))?;
         for denied in &set.denied_signers {
             let mut el = BytesStart::new("DeniedSigner");
             el.push_attribute(("SignerId", denied.signer_id.as_str()));
             if denied.except_allow_rules.is_empty() {
-                w.write_event(Event::Empty(el))
-                    .map_err(|e| XmlError::Syntax(e.to_string()))?;
+                write_ev(w, Event::Empty(el))?;
             } else {
-                w.write_event(Event::Start(el))
-                    .map_err(|e| XmlError::Syntax(e.to_string()))?;
+                write_ev(w, Event::Start(el))?;
                 for ex in &denied.except_allow_rules {
                     let mut ex_el = BytesStart::new("ExceptAllowRule");
                     ex_el.push_attribute(("AllowRuleID", ex.as_str()));
-                    w.write_event(Event::Empty(ex_el))
-                        .map_err(|e| XmlError::Syntax(e.to_string()))?;
+                    write_ev(w, Event::Empty(ex_el))?;
                 }
-                w.write_event(Event::End(BytesEnd::new("DeniedSigner")))
-                    .map_err(|e| XmlError::Syntax(e.to_string()))?;
+                write_ev(w, Event::End(BytesEnd::new("DeniedSigner")))?;
             }
         }
-        w.write_event(Event::End(BytesEnd::new("DeniedSigners")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(w, Event::End(BytesEnd::new("DeniedSigners")))?;
     }
 
     if !set.file_rules_ref.is_empty() {
-        w.write_event(Event::Start(BytesStart::new("FileRulesRef")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(w, Event::Start(BytesStart::new("FileRulesRef")))?;
         for fr in &set.file_rules_ref {
             let mut el = BytesStart::new("FileRuleRef");
             el.push_attribute(("RuleID", fr.as_str()));
-            w.write_event(Event::Empty(el))
-                .map_err(|e| XmlError::Syntax(e.to_string()))?;
+            write_ev(w, Event::Empty(el))?;
         }
-        w.write_event(Event::End(BytesEnd::new("FileRulesRef")))
-            .map_err(|e| XmlError::Syntax(e.to_string()))?;
+        write_ev(w, Event::End(BytesEnd::new("FileRulesRef")))?;
     }
 
-    w.write_event(Event::End(BytesEnd::new(tag)))
-        .map_err(|e| XmlError::Syntax(e.to_string()))?;
-    Ok(())
+    write_ev(w, Event::End(BytesEnd::new(tag)))
 }
 
 fn prune_unused_entities(policy: &mut CiPolicy) {
@@ -2282,6 +2217,376 @@ mod tests {
                 .iter()
                 .all(|i| i.severity != ValidationSeverity::Error)
         );
+    }
+
+    #[test]
+    fn xml_full_feature_roundtrip_legacy_prune_annotations_and_merge() {
+        use palisade_core::{RuleId, Uuid7};
+
+        use crate::native::ci::ir::RuleBackref;
+
+        let rid = RuleId(
+            Uuid7::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 7]).unwrap(),
+        );
+        let mut p = sample_policy("xml-full");
+        p.ekus.push(Eku {
+            id: "ID_EKU_E_UNUSED".into(),
+            friendly_name: Some("Unused".into()),
+            value_hex: "010A2B0601040182370A0306".into(),
+            comment: None,
+            origin: Origin::Palisade,
+            backref: Some(RuleBackref {
+                palisade_rule_id: rid,
+                source_policy: Some("corp@1".into()),
+            }),
+        });
+        p.ekus[0].backref = Some(RuleBackref {
+            palisade_rule_id: rid,
+            source_policy: None,
+        });
+
+        let mut deny_rule = FileRule::new("ID_DENY_D_2", FileRuleKind::Deny);
+        deny_rule.friendly_name = Some("DenyBad".into());
+        deny_rule.file_name = Some("bad.exe".into());
+        deny_rule.internal_name = Some("bad".into());
+        deny_rule.file_description = Some("Bad tool".into());
+        deny_rule.product_name = Some("BadSuite".into());
+        deny_rule.package_family_name = Some("Bad.App_8wekyb3d8bbwe".into());
+        deny_rule.package_version = Some(VersionEx::new(1, 0, 0, 0));
+        deny_rule.minimum_file_version = Some(VersionEx::new(1, 0, 0, 0));
+        deny_rule.maximum_file_version = Some(VersionEx::new(2, 0, 0, 0));
+        deny_rule.app_ids = Some("$(AppMacro)".into());
+        deny_rule.file_path = Some("%OSDRIVE%\\Corp\\bad.exe".into());
+        deny_rule
+            .extra_attrs
+            .insert("CustomAttr".into(), "Val".into());
+        deny_rule.backref = Some(RuleBackref {
+            palisade_rule_id: rid,
+            source_policy: Some("corp@2".into()),
+        });
+        p.file_rules.push(deny_rule);
+
+        p.macros.push(Macro {
+            id: "AppMacro".into(),
+            value: "MyApp".into(),
+        });
+
+        p.signers.push(Signer {
+            id: "ID_SIGNER_S_WELLKNOWN".into(),
+            name: "Wellknown".into(),
+            cert_root: CertRoot::Wellknown(0x03),
+            cert_ekus: vec!["ID_EKU_E_1".into()],
+            cert_issuer: Some("Root Issuer".into()),
+            cert_publisher: Some("Publisher CN".into()),
+            cert_oem_id: Some("OEM1".into()),
+            file_attrib_refs: Vec::new(),
+            sign_time_after: Some("2025-01-01T00:00:00Z".into()),
+            comment: None,
+            origin: Origin::Palisade,
+            backref: Some(RuleBackref {
+                palisade_rule_id: rid,
+                source_policy: None,
+            }),
+        });
+        p.signers.push(Signer {
+            id: "ID_SIGNER_S_UNUSED".into(),
+            name: "UnusedSigner".into(),
+            cert_root: CertRoot::Tbs("CC".repeat(32)),
+            cert_ekus: Vec::new(),
+            cert_issuer: None,
+            cert_publisher: None,
+            cert_oem_id: None,
+            file_attrib_refs: Vec::new(),
+            sign_time_after: None,
+            comment: None,
+            origin: Origin::Palisade,
+            backref: None,
+        });
+
+        // Exercise kernel + user scenarios, test_signers, test_signing_signers, AppIDTags,
+        // ExceptDenyRule, ExceptAllowRule, InheritedScenarios, and Update/Supplemental/CiSigners.
+        p.scenarios[1].minimum_hash_algorithm = Some(32780);
+        p.scenarios[1].product_signers.allowed_signers[0]
+            .except_deny_rules
+            .push("ID_DENY_D_2".into());
+        p.scenarios[1]
+            .product_signers
+            .denied_signers
+            .push(DeniedSigner {
+                signer_id: "ID_SIGNER_S_WELLKNOWN".into(),
+                except_allow_rules: vec!["ID_ALLOW_A_1".into()],
+            });
+        p.scenarios[1]
+            .test_signers
+            .allowed_signers
+            .push(AllowedSigner {
+                signer_id: "ID_SIGNER_S_1".into(),
+                except_deny_rules: Vec::new(),
+            });
+        p.scenarios[1]
+            .test_signing_signers
+            .denied_signers
+            .push(DeniedSigner {
+                signer_id: "ID_SIGNER_S_WELLKNOWN".into(),
+                except_allow_rules: Vec::new(),
+            });
+        p.scenarios[1].app_id_tags = Some(AppIdTags {
+            enforce_dll: true,
+            tags: vec![AppIdTag {
+                key: "Env".into(),
+                value: "Prod".into(),
+            }],
+        });
+
+        p.scenarios[0].friendly_name = Some("Kernel".into());
+        p.scenarios[0].inherited_scenarios = vec![p.scenarios[1].id.clone()];
+
+        p.update_policy_signers.push("ID_SIGNER_S_1".into());
+        p.supplemental_policy_signers
+            .push("ID_SIGNER_S_WELLKNOWN".into());
+        p.ci_signers.push("ID_SIGNER_S_1".into());
+
+        p.settings.push(Setting {
+            provider: "A".into(),
+            key: "K".into(),
+            value_name: "Bool".into(),
+            value: SettingValue::Boolean(true),
+            comment: None,
+            origin: Origin::Palisade,
+        });
+        p.settings.push(Setting {
+            provider: "A".into(),
+            key: "K".into(),
+            value_name: "Bin".into(),
+            value: SettingValue::Binary(vec![0xDE, 0xAD]),
+            comment: None,
+            origin: Origin::Palisade,
+        });
+        p.settings.push(Setting {
+            provider: "A".into(),
+            key: "K".into(),
+            value_name: "DWord".into(),
+            value: SettingValue::DWord(42),
+            comment: None,
+            origin: Origin::Palisade,
+        });
+        p.app_settings.push(AppSetting {
+            app_manifest: "Contoso.Host".into(),
+            name: "Mode".into(),
+            values: vec!["Restricted".into(), "Audit".into()],
+        });
+
+        // Warnings for unused signer/EKU before pruning
+        let pre_issues = validate_xml_ir(&p);
+        assert!(pre_issues.iter().any(|i| i.code == "unused_signer"));
+        assert!(pre_issues.iter().any(|i| i.code == "unused_eku"));
+
+        // Emit with CRLF + annotate + prune_unused
+        let crlf_bytes = emit_xml(
+            &p,
+            &XmlEmitOptions {
+                encoding: XmlEncoding::Utf8,
+                line_ending: LineEnding::Crlf,
+                annotate: true,
+                prune_unused: true,
+                allow_unsupported_options: false,
+            },
+        )
+        .unwrap();
+        let crlf_text = String::from_utf8(crlf_bytes.clone()).unwrap();
+        assert!(crlf_text.contains("\r\n"));
+        assert!(crlf_text.contains("<!-- palisade: rule="));
+        assert!(!crlf_text.contains("ID_SIGNER_S_UNUSED"));
+        assert!(!crlf_text.contains("ID_EKU_E_UNUSED"));
+
+        let parsed = parse_xml(&crlf_bytes).unwrap();
+        assert_eq!(parsed.scenarios.len(), 2);
+        assert_eq!(parsed.app_settings.len(), 2);
+        assert_eq!(parsed.macros.len(), 2);
+        assert_eq!(parsed.update_policy_signers.len(), 1);
+        assert_eq!(parsed.supplemental_policy_signers.len(), 1);
+        assert_eq!(parsed.ci_signers.len(), 1);
+        assert!(parsed.scenarios[1].app_id_tags.is_some());
+
+        // SingleLegacy roundtrip
+        let legacy = CiPolicy::new_single_legacy("LegacyOne");
+        let legacy_bytes = emit_xml(&legacy, &XmlEmitOptions::default()).unwrap();
+        let parsed_legacy = parse_xml(&legacy_bytes).unwrap();
+        assert_eq!(parsed_legacy.format, PolicyFormat::SingleLegacy);
+
+        // UTF-16BE + UTF-8 BOM parsing
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(&legacy_bytes);
+        assert!(parse_xml(&utf8_bom).is_ok());
+
+        let legacy_str = String::from_utf8(legacy_bytes).unwrap();
+        let mut utf16be = vec![0xFE, 0xFF];
+        for u in legacy_str.encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert!(parse_xml(&utf16be).is_ok());
+
+        // Merge with macro/EKU/signer/app_setting collisions + empty merge error
+        assert_eq!(merge_policies(&[]), Err(XmlError::EmptyMerge));
+        let mut p_other = p.clone();
+        p_other.macros[0].value = "OtherApp".into();
+        p_other.ekus[0].value_hex = "010A2B0601040182370A0309".into();
+        p_other.signers[0].name = "DifferentSigner".into();
+        p_other.app_settings[0].values = vec!["ExtraVal".into()];
+        let merged = merge_policies(&[p.clone(), p_other]).unwrap();
+        assert!(merged.macros.len() >= 2);
+        assert!(merged.ekus.len() >= 2);
+        assert!(merged.signers.len() >= 2);
+    }
+
+    #[test]
+    fn xml_validation_errors_parse_errors_and_display_variants() {
+        // XmlError::Display variants
+        assert!(
+            XmlError::Validation(vec![
+                XmlValidationIssue::error("c1", "m1"),
+                XmlValidationIssue::error("c2", "m2"),
+            ])
+            .to_string()
+            .contains("[c2]")
+        );
+        assert!(XmlError::LimitExceeded("big").to_string().contains("big"));
+        assert!(XmlError::Syntax("syn".into()).to_string().contains("syn"));
+        assert!(
+            XmlError::InvalidValue("inv".into())
+                .to_string()
+                .contains("inv")
+        );
+        assert!(XmlError::EmptyMerge.to_string().contains("zero"));
+
+        // Comprehensive validate_xml_ir error injection
+        let mut bad = sample_policy("bad-all");
+        bad.policy_id = palisade_core::codeintegrity::INBOX_POLICY_GUIDS[0].0;
+        bad.hvci_options = HvciOptions::from_bits_retain(0xFF);
+        let dup_eku = bad.ekus[0].clone();
+        bad.ekus.push(dup_eku);
+        bad.ekus.push(Eku {
+            id: "ID_EKU_BAD".into(),
+            friendly_name: None,
+            value_hex: "NOTHEX".into(),
+            comment: None,
+            origin: Origin::Palisade,
+            backref: None,
+        });
+        bad.macros.push(Macro {
+            id: "M1".into(),
+            value: "v1".into(),
+        });
+        bad.macros.push(Macro {
+            id: "M1".into(),
+            value: "v2".into(),
+        });
+        let dup_fr = bad.file_rules[0].clone();
+        bad.file_rules.push(dup_fr);
+        let mut bad_len = FileRule::new("ID_ALLOW_BADLEN", FileRuleKind::Allow);
+        bad_len.hash = Some("AA".repeat(10));
+        bad.file_rules.push(bad_len);
+        let dup_signer = bad.signers[0].clone();
+        bad.signers.push(dup_signer);
+        bad.signers[0].sign_time_after = Some("not-a-timestamp".into());
+        bad.signers[0].cert_root = CertRoot::Tbs("1234".into());
+        bad.signers[0].cert_ekus.push("ID_EKU_MISSING".into());
+        bad.signers[0].file_attrib_refs.push("ID_ALLOW_A_1".into()); // wrong kind
+        bad.signers[0].file_attrib_refs.push("ID_FA_MISSING".into());
+        let mut dup_sc = bad.scenarios[0].clone();
+        dup_sc.value = 99;
+        dup_sc.product_signers.allowed_signers.push(AllowedSigner {
+            signer_id: "ID_SIGNER_MISSING".into(),
+            except_deny_rules: vec!["ID_ALLOW_A_1".into()],
+        });
+        dup_sc.product_signers.denied_signers.push(DeniedSigner {
+            signer_id: "ID_SIGNER_MISSING_2".into(),
+            except_allow_rules: vec!["ID_FILEATTRIB_F_1".into()],
+        });
+        bad.scenarios.push(dup_sc);
+        bad.update_policy_signers.push("ID_SIGNER_MISSING_3".into());
+
+        let issues = validate_xml_ir(&bad);
+        let codes: BTreeSet<&str> = issues.iter().map(|i| i.code).collect();
+        for expected in [
+            "reserved_policy_guid",
+            "invalid_hvci_options",
+            "duplicate_id",
+            "invalid_eku_hex",
+            "invalid_hash_length",
+            "invalid_sign_time_after",
+            "invalid_cert_root",
+            "dangling_eku_ref",
+            "wrong_file_attrib_ref",
+            "dangling_file_attrib_ref",
+            "invalid_scenario_value",
+            "dangling_signer_ref",
+            "dangling_except_deny",
+            "dangling_except_allow",
+        ] {
+            assert!(
+                codes.contains(expected),
+                "missing xml validation code `{expected}`"
+            );
+        }
+        assert!(emit_xml(&bad, &XmlEmitOptions::default()).is_err());
+
+        // Emit fails on hard validation error even when metadata is ok
+        let mut bad_val_only = sample_policy("bad-val");
+        bad_val_only.scenarios[0].value = 99;
+        assert!(matches!(
+            emit_xml(&bad_val_only, &XmlEmitOptions::default()),
+            Err(XmlError::Validation(_))
+        ));
+
+        // Decode & parse error branches
+        assert!(parse_xml(&[0xFF, 0xFE, 0x00]).is_err());
+        assert!(parse_xml(&[0xFE, 0xFF, 0x00]).is_err());
+        assert!(parse_xml(&[0xFF, 0x80]).is_err());
+        assert!(parse_xml(b"<!DOCTYPE x><SiPolicy/>").is_err());
+        assert!(parse_xml(b"<NotSiPolicy/>").is_err());
+        let deep = format!(
+            "<SiPolicy>{}{}</SiPolicy>",
+            "<a>".repeat(35),
+            "</a>".repeat(35)
+        );
+        assert!(parse_xml(deep.as_bytes()).is_err());
+
+        // Unknown top-level element preserved as OpaqueXmlElement + various parse errors
+        let with_ext = format!(
+            "<SiPolicy xmlns=\"{SIPOLICY_XML_NS}\" PolicyType=\"AppID Tagging Policy\">\
+             <VersionEx>1.0.0.0</VersionEx>\
+             <PolicyID>{{11111111-1111-1111-1111-111111111111}}</PolicyID>\
+             <BasePolicyID>{{11111111-1111-1111-1111-111111111111}}</BasePolicyID>\
+             <PlatformID>{{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}}</PlatformID>\
+             <FutureExtension/>\
+             </SiPolicy>"
+        );
+        let parsed_ext = parse_xml(with_ext.as_bytes()).unwrap();
+        assert_eq!(parsed_ext.policy_type, PolicyType::AppIdTagging);
+        assert_eq!(parsed_ext.extensions.len(), 1);
+
+        for bad_xml in [
+            "<SiPolicy><VersionEx>bad</VersionEx></SiPolicy>",
+            "<SiPolicy><PolicyID>bad-guid</PolicyID></SiPolicy>",
+            "<SiPolicy><BasePolicyID>bad-guid</BasePolicyID></SiPolicy>",
+            "<SiPolicy><PolicyTypeID>bad-guid</PolicyTypeID></SiPolicy>",
+            "<SiPolicy><PlatformID>bad-guid</PlatformID></SiPolicy>",
+            "<SiPolicy><HvciOptions>bad</HvciOptions></SiPolicy>",
+            "<SiPolicy><Rules><Rule><Option>Not An Option</Option></Rule></Rules></SiPolicy>",
+            "<SiPolicy><Signers><Signer ID=\"S1\" Name=\"N\"><CertRoot Type=\"Bad\" Value=\"00\"/></Signer></Signers></SiPolicy>",
+            "<SiPolicy><Signers><Signer ID=\"S1\" Name=\"N\"><CertRoot Type=\"Wellknown\" Value=\"ZZ\"/></Signer></Signers></SiPolicy>",
+            "<SiPolicy><SigningScenarios><SigningScenario Value=\"abc\" ID=\"SC1\"/></SigningScenarios></SiPolicy>",
+            "<SiPolicy><Settings><Setting Provider=\"P\" Key=\"K\" ValueName=\"V\"><Value><DWord>abc</DWord></Value></Setting></Settings></SiPolicy>",
+            "<SiPolicy><Settings><Setting Provider=\"P\" Key=\"K\" ValueName=\"V\"><Value><Binary>ZZ</Binary></Value></Setting></Settings></SiPolicy>",
+            "<SiPolicy><FileRules><Allow ID=\"A1\" MinimumFileVersion=\"bad\"/></FileRules></SiPolicy>",
+            "<SiPolicy><a></b></SiPolicy>",
+        ] {
+            assert!(
+                parse_xml(bad_xml.as_bytes()).is_err(),
+                "expected error for {bad_xml}"
+            );
+        }
     }
 
     proptest! {

@@ -11,6 +11,11 @@ use crate::native::rulecoll::ir::{
     RuleCollError, RuleCollection, RuleCollectionPolicy, RuleCollectionRule, RuleCondition,
 };
 
+fn write_ev(w: &mut Writer<&mut Vec<u8>>, ev: Event<'_>) -> Result<(), RuleCollError> {
+    w.write_event(ev)
+        .map_err(|e| RuleCollError::Xml(e.to_string()))
+}
+
 /// Emits a full legacy rule-collection XML document (`Version="1"`).
 pub fn emit_xml(policy: &RuleCollectionPolicy) -> Result<String, RuleCollError> {
     let mut buf = Vec::new();
@@ -19,15 +24,13 @@ pub fn emit_xml(policy: &RuleCollectionPolicy) -> Result<String, RuleCollError> 
     let mut root = BytesStart::new(RULECOLL_ROOT_ELEMENT);
     let ver = policy.version.to_string();
     root.push_attribute(("Version", ver.as_str()));
-    w.write_event(Event::Start(root))
-        .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+    write_ev(&mut w, Event::Start(root))?;
 
     for col in &policy.collections {
         write_collection(&mut w, col)?;
     }
 
-    w.write_event(Event::End(BytesEnd::new(RULECOLL_ROOT_ELEMENT)))
-        .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+    write_ev(&mut w, Event::End(BytesEnd::new(RULECOLL_ROOT_ELEMENT)))?;
 
     let mut out = String::from_utf8(buf).map_err(|e| RuleCollError::Xml(e.to_string()))?;
     if !out.ends_with('\n') {
@@ -56,8 +59,7 @@ fn write_collection(
     let mut el = BytesStart::new("RuleCollection");
     el.push_attribute(("Type", col.collection_type.as_xml()));
     el.push_attribute(("EnforcementMode", col.enforcement_mode.as_xml()));
-    w.write_event(Event::Start(el))
-        .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+    write_ev(w, Event::Start(el))?;
 
     for rule in &col.rules {
         write_rule(w, rule)?;
@@ -71,33 +73,24 @@ fn write_collection(
                 col.collection_type.as_xml()
             )));
         }
-        w.write_event(Event::Start(BytesStart::new("RuleCollectionExtensions")))
-            .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+        write_ev(w, Event::Start(BytesStart::new("RuleCollectionExtensions")))?;
 
-        w.write_event(Event::Start(BytesStart::new("ThresholdExtensions")))
-            .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+        write_ev(w, Event::Start(BytesStart::new("ThresholdExtensions")))?;
         let mut svc = BytesStart::new("Services");
         svc.push_attribute(("EnforcementMode", ext.services.as_xml()));
-        w.write_event(Event::Empty(svc))
-            .map_err(|e| RuleCollError::Xml(e.to_string()))?;
-        w.write_event(Event::End(BytesEnd::new("ThresholdExtensions")))
-            .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+        write_ev(w, Event::Empty(svc))?;
+        write_ev(w, Event::End(BytesEnd::new("ThresholdExtensions")))?;
 
-        w.write_event(Event::Start(BytesStart::new("RedstoneExtensions")))
-            .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+        write_ev(w, Event::Start(BytesStart::new("RedstoneExtensions")))?;
         let mut sys = BytesStart::new("SystemApps");
         sys.push_attribute(("Allow", ext.system_apps.as_xml()));
-        w.write_event(Event::Empty(sys))
-            .map_err(|e| RuleCollError::Xml(e.to_string()))?;
-        w.write_event(Event::End(BytesEnd::new("RedstoneExtensions")))
-            .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+        write_ev(w, Event::Empty(sys))?;
+        write_ev(w, Event::End(BytesEnd::new("RedstoneExtensions")))?;
 
-        w.write_event(Event::End(BytesEnd::new("RuleCollectionExtensions")))
-            .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+        write_ev(w, Event::End(BytesEnd::new("RuleCollectionExtensions")))?;
     }
 
-    w.write_event(Event::End(BytesEnd::new("RuleCollection")))
-        .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+    write_ev(w, Event::End(BytesEnd::new("RuleCollection")))?;
     Ok(())
 }
 
@@ -117,27 +110,21 @@ fn write_rule(
     el.push_attribute(("Description", rule.description.as_str()));
     el.push_attribute(("UserOrGroupSid", rule.user_or_group_sid.as_str()));
     el.push_attribute(("Action", rule.action.as_xml()));
-    w.write_event(Event::Start(el))
-        .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+    write_ev(w, Event::Start(el))?;
 
-    w.write_event(Event::Start(BytesStart::new("Conditions")))
-        .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+    write_ev(w, Event::Start(BytesStart::new("Conditions")))?;
     write_condition(w, &rule.condition)?;
-    w.write_event(Event::End(BytesEnd::new("Conditions")))
-        .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+    write_ev(w, Event::End(BytesEnd::new("Conditions")))?;
 
     if !rule.exceptions.is_empty() {
-        w.write_event(Event::Start(BytesStart::new("Exceptions")))
-            .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+        write_ev(w, Event::Start(BytesStart::new("Exceptions")))?;
         for ex in &rule.exceptions {
             write_condition(w, ex)?;
         }
-        w.write_event(Event::End(BytesEnd::new("Exceptions")))
-            .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+        write_ev(w, Event::End(BytesEnd::new("Exceptions")))?;
     }
 
-    w.write_event(Event::End(BytesEnd::new(tag)))
-        .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+    write_ev(w, Event::End(BytesEnd::new(tag)))?;
     Ok(())
 }
 
@@ -157,27 +144,22 @@ fn write_condition(
             el.push_attribute(("PublisherName", publisher_name.as_str()));
             el.push_attribute(("ProductName", product_name.as_str()));
             el.push_attribute(("BinaryName", binary_name.as_str()));
-            w.write_event(Event::Start(el))
-                .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+            write_ev(w, Event::Start(el))?;
 
             let mut ver = BytesStart::new("BinaryVersionRange");
             ver.push_attribute(("LowSection", low_section.as_str()));
             ver.push_attribute(("HighSection", high_section.as_str()));
-            w.write_event(Event::Empty(ver))
-                .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+            write_ev(w, Event::Empty(ver))?;
 
-            w.write_event(Event::End(BytesEnd::new("FilePublisherCondition")))
-                .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+            write_ev(w, Event::End(BytesEnd::new("FilePublisherCondition")))?;
         }
         RuleCondition::Path { path } => {
             let mut el = BytesStart::new("FilePathCondition");
             el.push_attribute(("Path", path.as_str()));
-            w.write_event(Event::Empty(el))
-                .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+            write_ev(w, Event::Empty(el))?;
         }
         RuleCondition::Hash { hashes } => {
-            w.write_event(Event::Start(BytesStart::new("FileHashCondition")))
-                .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+            write_ev(w, Event::Start(BytesStart::new("FileHashCondition")))?;
             for h in hashes {
                 let mut el = BytesStart::new("FileHash");
                 el.push_attribute(("Type", h.algorithm.as_xml()));
@@ -189,11 +171,9 @@ fn write_condition(
                 if let Some(len_str) = len_s.as_deref() {
                     el.push_attribute(("SourceFileLength", len_str));
                 }
-                w.write_event(Event::Empty(el))
-                    .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+                write_ev(w, Event::Empty(el))?;
             }
-            w.write_event(Event::End(BytesEnd::new("FileHashCondition")))
-                .map_err(|e| RuleCollError::Xml(e.to_string()))?;
+            write_ev(w, Event::End(BytesEnd::new("FileHashCondition")))?;
         }
     }
     Ok(())

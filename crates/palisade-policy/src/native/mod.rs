@@ -58,3 +58,17 @@ const fn decode_nibble(b: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_helpers_cover_case_and_errors() {
+        assert_eq!(hex_encode_upper(&[0x0a, 0xff]), "0AFF");
+        assert_eq!(hex_encode_lower(&[0x0a, 0xff]), "0aff");
+        assert_eq!(hex_decode("0aFf").unwrap(), vec![0x0a, 0xff]);
+        assert!(hex_decode("abc").is_err());
+        assert!(hex_decode("zz").is_err());
+    }
+}
