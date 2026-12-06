@@ -325,6 +325,7 @@ Commands:
   rule          Test command-line normalisation, script target extraction, and argument/LOLBin rules (#99)
   update        Sign and verify the signed update manifest of a release
   unlock        Offline break-glass unlock utilities (QR code rendering and secret hashing)
+  cr            Offline Challenge/Response code generation and verification for helpdesk operators (#121)
   pki           Run offline PKI root ceremonies, key generation and emergency key rotation
   help          Print this message or the help of the given subcommand(s)
 

@@ -825,7 +825,7 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
             .with_routes(ListenerKind::Admin, dev.learning_routes())
             .with_routes(
                 ListenerKind::Admin,
-                crate::mgmt::routes::router(crate::mgmt::MgmtState::new(
+                crate::console::full_admin_router(crate::mgmt::MgmtState::new(
                     crate::mgmt::auth::Argon2Params::default(),
                     dev.unlock_tokens.clone(),
                     None,
@@ -963,7 +963,7 @@ async fn serve_async(config: Config) -> ExitCode {
     let mgmt_state = crate::mgmt::MgmtState::production(mgmt_tokens, database.clone(), None);
     server = server.with_routes(
         ListenerKind::Admin,
-        crate::mgmt::routes::router(mgmt_state.clone()),
+        crate::console::full_admin_router(mgmt_state.clone()),
     );
     let syslog_runtime = match &syslog_settings {
         Some(syslog_cfg) => {

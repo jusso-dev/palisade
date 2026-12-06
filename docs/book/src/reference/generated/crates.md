@@ -10,7 +10,7 @@ flowchart RL
     policy --> fileid
     proto --> policy
     agent --> proto
-    server --> proto
+    server --> console
     cli --> proto
     tray --> proto
     console --> proto
@@ -26,7 +26,7 @@ flowchart RL
 | [`palisade-policy`](../../../../../crates/palisade-policy/README.md) | The policy model, conditions, precedence and evaluation, with a decision trace. Evaluation is pure and deterministic: no network or filesystem access. | `palisade-core`, `palisade-fileid` |
 | [`palisade-proto`](../../../../../crates/palisade-proto/README.md) | Wire types between agent and server: messages, the event schema and schema versioning. | `palisade-core`, `palisade-fileid`, `palisade-policy` |
 | [`palisade-agent`](../../../../../crates/palisade-agent/README.md) | The Windows endpoint agent: a Windows service that collects execution events, caches policy locally and drives enforcement. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto` |
-| [`palisade-server`](../../../../../crates/palisade-server/README.md) | The central management server: policy distribution, approvals, inventory and event storage. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto` |
+| [`palisade-server`](../../../../../crates/palisade-server/README.md) | The central management server: policy distribution, approvals, inventory and event storage. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`, `palisade-console` |
 | [`palisade-cli`](../../../../../crates/palisade-cli/README.md) | The `pal` command-line tool for policy-as-code and administration. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto` |
 | [`palisade-tray`](../../../../../crates/palisade-tray/README.md) | The per-session user notifier and request UI that runs in each Windows user session. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto` |
 | [`palisade-console`](../../../../../crates/palisade-console/README.md) | The web console frontend and the code that embeds its assets. | `palisade-proto` |

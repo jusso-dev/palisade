@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use palisade_proto::local::Request;
 
 mod capture;
+mod cr;
 mod diagnostics;
 mod discover;
 mod enrol;
@@ -100,6 +101,11 @@ enum Command {
     Unlock {
         #[command(subcommand)]
         command: unlock::Command,
+    },
+    /// Offline Challenge/Response code generation and verification for helpdesk operators (#121).
+    Cr {
+        #[command(subcommand)]
+        command: cr::Command,
     },
     /// Run offline PKI root ceremonies, key generation and emergency key
     /// rotation.
@@ -901,6 +907,7 @@ fn main() -> ExitCode {
         Command::Rule { command } => scripts::run_rule(command),
         Command::Update { command } => update::run(command),
         Command::Unlock { command } => unlock::run(command),
+        Command::Cr { command } => cr::run(command),
         Command::Pki { command } => pki::run(command),
     }
 }

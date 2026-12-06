@@ -187,8 +187,8 @@ fn criterion_spec(c: &Criterion) -> Option<Spec> {
         | Field::HashSha1
         | Field::HashMd5 => Tier::Hash,
         _ if is_signer_identity(c) => Tier::Signer,
-        Field::PathFull if c.operator == Operator::Equals => Tier::PathFile,
-        Field::PathFull | Field::PathDirectory
+        Field::PathFull | Field::PathRequested if c.operator == Operator::Equals => Tier::PathFile,
+        Field::PathFull | Field::PathRequested | Field::PathDirectory
             if matches!(
                 c.operator,
                 Operator::Equals | Operator::StartsWith | Operator::Wildcard | Operator::Regex

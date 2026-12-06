@@ -113,6 +113,9 @@ fn run_case(file: &str, case: &toml::Table) {
             .get("drive_type")
             .map(|v| v.as_str().unwrap().to_owned());
         p.bus = case.get("bus").map(|v| v.as_str().unwrap().to_owned());
+        p.requested = case
+            .get("requested")
+            .map(|v| v.as_str().unwrap().to_owned());
         p.fold_unknown = case
             .get("fold_unknown")
             .is_some_and(|w| w.as_bool().unwrap());

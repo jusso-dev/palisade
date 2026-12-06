@@ -37,6 +37,7 @@ palisade-core = { path = "crates/palisade-core", default-features = false }
 palisade-fileid = { path = "crates/palisade-fileid" }
 palisade-policy = { path = "crates/palisade-policy" }
 palisade-proto = { path = "crates/palisade-proto" }
+palisade-console = { path = "crates/palisade-console" }
 palisade-vmtest = { path = "crates/palisade-vmtest" }
 #
 # Third-party crates. Justify every new entry in the PR description.
