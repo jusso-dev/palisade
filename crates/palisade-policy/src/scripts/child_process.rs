@@ -116,7 +116,7 @@ pub struct ChildProcessRule {
     pub applies_to_descendants: bool,
     /// Action (`deny`, `audit`, `allow`).
     pub action: ChildProcessAction,
-    /// Optional extra command-line / path / exception match ANDed into the rule.
+    /// Optional extra command-line / path / exception match combined into the rule via logical AND.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmdline_condition: Option<Match>,
     /// User-facing block message.

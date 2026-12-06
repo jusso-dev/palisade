@@ -119,7 +119,7 @@ pub struct LolbinEntry {
     pub name: String,
     /// Target binary identity specification.
     pub binary: LolbinBinary,
-    /// Optional additional command-line / context match condition ANDed with `binary`.
+    /// Optional additional command-line / context match condition combined with `binary` via logical AND.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_match: Option<Match>,
     /// Default enforcement mode (`Enforce` or `Audit`).

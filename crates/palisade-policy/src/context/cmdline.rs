@@ -153,7 +153,7 @@ pub enum PowerShellEdition {
 }
 
 impl PowerShellEdition {
-    /// Detects the PowerShell edition from an image path or argv[0], if it is a PowerShell host.
+    /// Detects the PowerShell edition from an image path or `argv[0]`, if it is a PowerShell host.
     #[must_use]
     pub fn from_image(image: &str) -> Option<Self> {
         let base = image
@@ -358,12 +358,11 @@ pub fn canonicalize_powershell_param(
             return Some("NonInteractive");
         }
         "nol" | "nolo" | "nolog" | "nologo" => return Some("NoLogo"),
-        "noe" | "noex" | "noexi" | "noexit" => return Some("NoExit"),
-        "w" | "wi" | "win" | "wind" | "windo" | "window" | "windows" | "windowst" | "windowsty"
-        | "windowstyl" | "windowstyle" => return Some("WindowStyle"),
-        "c" | "co" | "com" | "comm" | "comma" | "comman" | "command" => return Some("Command"),
+        s if s.len() >= 3 && "noexit".starts_with(s) => return Some("NoExit"),
+        s if !s.is_empty() && "windowstyle".starts_with(s) => return Some("WindowStyle"),
+        s if !s.is_empty() && "command".starts_with(s) => return Some("Command"),
         "f" | "fi" | "fil" | "file" => return Some("File"),
-        "v" | "ve" | "ver" | "vers" | "versi" | "versio" | "version" => return Some("Version"),
+        s if !s.is_empty() && "version".starts_with(s) => return Some("Version"),
         "sta" => return Some("Sta"),
         "mta" => return Some("Mta"),
         _ => {}
@@ -500,11 +499,11 @@ pub struct NormalizedCommandLine {
     /// Normalised command line (Unicode dashes normalised, cmd obfuscation
     /// stripped for `cmd.exe`, whitespace collapsed).
     pub normalized: String,
-    /// Tokenised arguments (argv[0] is program name).
+    /// Tokenised arguments (`argv[0]` is program name).
     pub args: Vec<String>,
     /// Number of arguments after the program name (`args.len().saturating_sub(1)`).
     pub arg_count: u64,
-    /// Detected PowerShell edition, if the image or argv[0] is PowerShell.
+    /// Detected PowerShell edition, if the image or `argv[0]` is PowerShell.
     pub powershell_edition: Option<PowerShellEdition>,
     /// Canonicalised named parameters (PowerShell or generic switch flags).
     pub params: Vec<CanonicalParam>,

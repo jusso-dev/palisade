@@ -70,7 +70,7 @@ pub enum ArgExtractorKind {
     PosixShell,
     /// Admin-defined generic interpreter: positional script argument plus optional inline-code flags (#98).
     Generic {
-        /// Zero-based argument index after argv[0] holding the script path (default 0 = first positional arg).
+        /// Zero-based argument index after `argv[0]` holding the script path (default 0 = first positional arg).
         #[serde(default)]
         positional_index: usize,
         /// Flags that pass inline code rather than a script file (for example `-e`, `-c`).
