@@ -261,14 +261,31 @@ pub struct PackagedDecision {
 /// Request describing a shell-launched `.appinstaller` update/install document (#106).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppInstallerRequest {
-    /// URI of the `.appinstaller` descriptor itself (if remote) or local path.
+    /// URI of the `.appinstaller` descriptor itself (`AppInstaller@Uri`) or local path.
     pub descriptor_uri: String,
     /// `MainPackage@Uri` or `MainBundle@Uri` declared inside the `.appinstaller` XML.
     pub main_package_uri: String,
     /// Optional automatic update check URI (`UpdateSettings`).
     pub update_uri: Option<String>,
+    /// Additional App Installer endpoints declared in the manifest (`Dependencies`,
+    /// `OptionalPackages`, `RelatedPackages`, `RepairUris`, or secondary update URIs).
+    pub additional_uris: Vec<String>,
     /// Target package identity extracted from the `.appinstaller` descriptor.
     pub target_package: InstalledPackage,
+}
+
+impl AppInstallerRequest {
+    /// Iterates over every declared endpoint URI in this `.appinstaller` request.
+    pub fn all_uris(&self) -> impl Iterator<Item = &str> {
+        [
+            Some(self.descriptor_uri.as_str()),
+            Some(self.main_package_uri.as_str()),
+            self.update_uri.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.additional_uris.iter().map(String::as_str))
+    }
 }
 
 /// Evaluator for MSIX/AppX packages, execution aliases, and `.appinstaller` flows (#106).
@@ -405,9 +422,22 @@ impl PackagedEvaluator {
         Ok(decision)
     }
 
-    /// Evaluates a `.appinstaller` file launch and its remote download/update URIs (#106).
+    /// Evaluates a `.appinstaller` file launch and every declared download/update URI (#106).
     #[must_use]
     pub fn evaluate_app_installer(&self, req: &AppInstallerRequest) -> PackagedDecision {
+        // Mandatory install blocklist rules ALWAYS win (`VerdictAction::Deny`), even
+        // when `enforce_mode` is false (audit mode) or a remote URI check only audits.
+        let mut target_decision = self.evaluate(&PackagedRequest {
+            operation: PackagedOperation::Install,
+            package: req.target_package.clone(),
+            is_development_mode_loose_folder: false,
+            parent_app_allowed: false,
+        });
+        if target_decision.reason == PackagedDecisionReason::BlocklistDeny {
+            target_decision.resolved_target = Some(req.main_package_uri.clone());
+            return target_decision;
+        }
+
         match self.config.app_installer_mode {
             AppInstallerMode::Block => PackagedDecision {
                 verdict: self.deny_action(),
@@ -422,15 +452,9 @@ impl PackagedEvaluator {
                 resolved_target: Some(req.main_package_uri.clone()),
             },
             AppInstallerMode::EvaluateTarget => {
-                // Reject untrusted remote URIs on descriptor, main package, or update endpoint.
-                for uri in [
-                    Some(req.descriptor_uri.as_str()),
-                    Some(req.main_package_uri.as_str()),
-                    req.update_uri.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                {
+                // Reject untrusted remote URIs on descriptor, main package, update, or
+                // any additional dependency/optional/related/repair endpoint.
+                for uri in req.all_uris() {
                     if is_remote_uri(uri) && !self.is_allowed_remote_origin(uri) {
                         return PackagedDecision {
                             verdict: self.deny_action(),
@@ -440,14 +464,8 @@ impl PackagedEvaluator {
                         };
                     }
                 }
-                let mut decision = self.evaluate(&PackagedRequest {
-                    operation: PackagedOperation::Install,
-                    package: req.target_package.clone(),
-                    is_development_mode_loose_folder: false,
-                    parent_app_allowed: false,
-                });
-                decision.resolved_target = Some(req.main_package_uri.clone());
-                decision
+                target_decision.resolved_target = Some(req.main_package_uri.clone());
+                target_decision
             }
         }
     }
@@ -461,24 +479,94 @@ impl PackagedEvaluator {
     }
 
     fn is_allowed_remote_origin(&self, uri: &str) -> bool {
-        let lower = uri.trim().to_ascii_lowercase();
-        // Plain HTTP is never trusted for remote package installation.
-        if !lower.starts_with("https://") {
+        let Some(target_origin) = parse_https_origin(uri, false) else {
             return false;
-        }
-        self.config.allowed_remote_origins.iter().any(|prefix| {
-            let p = prefix.trim().to_ascii_lowercase();
-            !p.is_empty() && lower.starts_with(&p)
-        })
+        };
+        self.config
+            .allowed_remote_origins
+            .iter()
+            .filter_map(|origin| parse_https_origin(origin, true))
+            .any(|allowed| allowed == target_origin)
     }
 }
 
+/// Parses an HTTPS URI into its canonical `(lowercase_host, effective_port)` origin.
+///
+/// Rejects non-HTTPS schemes, userinfo (`@`), backslashes, whitespace/control characters,
+/// malformed ports, and (when `require_origin_only` is true) non-root paths or query/fragment
+/// suffixes on configured origin allowlist entries.
+fn parse_https_origin(uri: &str, require_origin_only: bool) -> Option<(String, u16)> {
+    let trimmed = uri.trim();
+    let rest = if trimmed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        trimmed.get(8..)?
+    } else {
+        return None;
+    };
+
+    let (authority, suffix) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (rest.get(..idx)?, rest.get(idx..)?),
+        None => (rest, ""),
+    };
+
+    if require_origin_only && !suffix.is_empty() && suffix != "/" {
+        return None;
+    }
+
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let host_part = after_open.get(..close)?;
+        if host_part.is_empty() {
+            return None;
+        }
+        let remainder = after_open.get(close + 1..)?;
+        let port = if remainder.is_empty() {
+            443u16
+        } else {
+            let port_str = remainder.strip_prefix(':')?;
+            parse_port(port_str)?
+        };
+        (format!("[{}]", host_part.to_ascii_lowercase()), port)
+    } else if let Some((host_part, port_str)) = authority.rsplit_once(':') {
+        if host_part.is_empty() || host_part.contains(':') {
+            return None;
+        }
+        (host_part.to_ascii_lowercase(), parse_port(port_str)?)
+    } else {
+        (authority.to_ascii_lowercase(), 443u16)
+    };
+
+    Some((host, port))
+}
+
+fn parse_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    (port > 0).then_some(port)
+}
+
 fn is_remote_uri(uri: &str) -> bool {
-    let lower = uri.trim().to_ascii_lowercase();
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
     lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("ftp://")
-        || lower.starts_with(r"\\")
+        || lower.starts_with("ms-appinstaller:")
+        || trimmed.starts_with(r"\\")
 }
 
 #[cfg(test)]
@@ -708,6 +796,7 @@ mod tests {
             descriptor_uri: r"C:\Users\alice\Downloads\app.appinstaller".into(),
             main_package_uri: "https://evil.example/payload.msix".into(),
             update_uri: None,
+            additional_uris: Vec::new(),
             target_package: pkg.clone(),
         };
         let d_untrusted = eval.evaluate_app_installer(&untrusted_ai);
@@ -717,13 +806,98 @@ mod tests {
             PackagedDecisionReason::AppInstallerUntrustedRemoteUri
         );
 
-        let trusted_ai = AppInstallerRequest {
+        // Origin confusion attacks (lookalike host suffix, userinfo, non-default port) are rejected.
+        for spoofed in [
+            "https://packages.corp.example.evil.com/Example.Tool.msix",
+            "https://packages.corp.example@evil.com/Example.Tool.msix",
+            "https://packages.corp.example:8443/Example.Tool.msix",
+        ] {
+            let spoof_req = AppInstallerRequest {
+                descriptor_uri: r"C:\Users\alice\Downloads\app.appinstaller".into(),
+                main_package_uri: spoofed.into(),
+                update_uri: None,
+                additional_uris: Vec::new(),
+                target_package: pkg.clone(),
+            };
+            assert_eq!(
+                eval.evaluate_app_installer(&spoof_req).verdict,
+                VerdictAction::Deny,
+                "spoofed origin {spoofed} must be denied"
+            );
+        }
+
+        // Untrusted additional endpoint (e.g. Dependencies/RepairUris) is also rejected.
+        let bad_dep = AppInstallerRequest {
             descriptor_uri: r"C:\Users\alice\Downloads\app.appinstaller".into(),
             main_package_uri: "https://packages.corp.example/Example.Tool.msix".into(),
             update_uri: Some("https://packages.corp.example/tool.appinstaller".into()),
-            target_package: pkg,
+            additional_uris: vec!["https://untrusted-mirror.example/dep.msix".into()],
+            target_package: pkg.clone(),
+        };
+        assert_eq!(
+            eval.evaluate_app_installer(&bad_dep).reason,
+            PackagedDecisionReason::AppInstallerUntrustedRemoteUri
+        );
+
+        // Same origin with explicit default port :443 and configured origin without trailing slash passes.
+        let eval_no_slash = PackagedEvaluator::new(PackagedPolicyConfig {
+            allowed_remote_origins: vec!["https://packages.corp.example".into()],
+            rules: vec![PackagedRule {
+                id: "allow-corp-tool".into(),
+                action: VerdictAction::Allow,
+                is_blocklist: false,
+                applies_to: PackagedAppliesTo::Install,
+                kind: PackagedRuleKind::ByPublisher {
+                    publisher_dn: PUB_STORE.into(),
+                    package_name: Some("Example.Tool".into()),
+                },
+            }],
+            ..Default::default()
+        });
+        let trusted_ai = AppInstallerRequest {
+            descriptor_uri: r"C:\Users\alice\Downloads\app.appinstaller".into(),
+            main_package_uri: "https://PACKAGES.CORP.EXAMPLE:443/Example.Tool.msix".into(),
+            update_uri: Some("https://packages.corp.example/tool.appinstaller".into()),
+            additional_uris: vec!["https://packages.corp.example/dep.msix".into()],
+            target_package: pkg.clone(),
         };
         let d_trusted = eval.evaluate_app_installer(&trusted_ai);
         assert_eq!(d_trusted.verdict, VerdictAction::Allow);
+        assert_eq!(
+            eval_no_slash.evaluate_app_installer(&trusted_ai).verdict,
+            VerdictAction::Allow
+        );
+
+        // Mandatory blocklist MUST stay Deny even in audit mode when URI is untrusted (#13).
+        let audit_with_blocklist = PackagedEvaluator::new(PackagedPolicyConfig {
+            enforce_mode: false,
+            allowed_remote_origins: vec!["https://packages.corp.example".into()],
+            rules: vec![PackagedRule {
+                id: "ban-corp-tool".into(),
+                action: VerdictAction::Deny,
+                is_blocklist: true,
+                applies_to: PackagedAppliesTo::Install,
+                kind: PackagedRuleKind::ByPfn {
+                    pattern: "Example.Tool_*".into(),
+                },
+            }],
+            ..Default::default()
+        });
+        let d_blocklisted = audit_with_blocklist.evaluate_app_installer(&untrusted_ai);
+        assert_eq!(d_blocklisted.verdict, VerdictAction::Deny);
+        assert_eq!(d_blocklisted.reason, PackagedDecisionReason::BlocklistDeny);
+
+        // Non-blocklisted target with untrusted URI in audit mode still returns AuditAllow.
+        let audit_no_blocklist = PackagedEvaluator::new(PackagedPolicyConfig {
+            enforce_mode: false,
+            allowed_remote_origins: vec!["https://packages.corp.example".into()],
+            ..Default::default()
+        });
+        let d_audit_uri = audit_no_blocklist.evaluate_app_installer(&untrusted_ai);
+        assert_eq!(d_audit_uri.verdict, VerdictAction::AuditAllow);
+        assert_eq!(
+            d_audit_uri.reason,
+            PackagedDecisionReason::AppInstallerUntrustedRemoteUri
+        );
     }
 }

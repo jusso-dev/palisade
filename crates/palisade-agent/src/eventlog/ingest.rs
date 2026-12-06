@@ -82,6 +82,9 @@ pub struct IngestStats {
     /// OS-native decision events suppressed because Palisade's own engine
     /// already produced a decision for the same launch within 2 s (#207).
     pub suppressed_duplicates: u64,
+    /// Isolated OS Code Integrity event 3114 records downgraded from `blocked`
+    /// to `info` as likely false positives (#109).
+    pub isolated_3114_downgraded: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +153,7 @@ pub struct Ingest {
     dedup_retain_micros: i64,
     keep_os_duplicates: bool,
     tamper_sink: Option<Arc<dyn crate::tamper::TamperSink>>,
+    dynamic_code_3114: crate::enforce::dotnet::DynamicCode3114Deduplicator,
     stats: IngestStats,
 }
 
@@ -206,6 +210,7 @@ impl Ingest {
             dedup_retain_micros,
             keep_os_duplicates: false,
             tamper_sink: None,
+            dynamic_code_3114: crate::enforce::dotnet::DynamicCode3114Deduplicator::new(),
             stats: IngestStats::default(),
         }
     }
@@ -516,6 +521,50 @@ impl Ingest {
         }
         if let Some(tree) = ctx.tree {
             enrich(&mut event, tree);
+        }
+        // Classify OS Code Integrity dynamic-code event 3114 before publishing a
+        // blocked outcome (#109): an isolated 3114 is downgraded to Info (likely false
+        // positive), while a second matching 3114 within 1 s confirms the block.
+        if item.kind == SourceKind::OsCodeIntegrity && item.group.record.event_id == 3114 {
+            let pid = event.process.as_ref().and_then(|p| p.pid).unwrap_or(0);
+            let assembly_key = event
+                .file
+                .as_ref()
+                .and_then(|f| {
+                    f.path_normalised
+                        .as_ref()
+                        .or(f.path.as_ref())
+                        .map(|p| p.as_str())
+                })
+                .unwrap_or("");
+            match self
+                .dynamic_code_3114
+                .observe(pid, assembly_key, event.ts.unix_micros())
+            {
+                crate::enforce::dotnet::Event3114Tag::LikelyFalsePositive => {
+                    event.outcome = Outcome::Info;
+                    self.stats.isolated_3114_downgraded =
+                        self.stats.isolated_3114_downgraded.saturating_add(1);
+                    let updated = format!(
+                        "{} [isolated event 3114; likely false positive]",
+                        event.description.as_str()
+                    );
+                    if let Ok(desc) =
+                        Description::new(updated.chars().take(1024).collect::<String>())
+                    {
+                        event.description = desc;
+                    }
+                }
+                crate::enforce::dotnet::Event3114Tag::Confirmed => {
+                    let updated =
+                        format!("{} [event 3114 confirmed pair]", event.description.as_str());
+                    if let Ok(desc) =
+                        Description::new(updated.chars().take(1024).collect::<String>())
+                    {
+                        event.description = desc;
+                    }
+                }
+            }
         }
         if self.is_engine_duplicate(&event) {
             self.stats.suppressed_duplicates = self.stats.suppressed_duplicates.saturating_add(1);
@@ -1564,5 +1613,50 @@ mod tests {
         ingest.flush(&mut ctx);
         assert_eq!(ingest.stats().suppressed_duplicates, 1);
         assert!(out.0.is_empty());
+    }
+
+    #[test]
+    fn code_integrity_3114_downgrades_isolated_and_confirms_paired_event_at_sink() {
+        let make_3114 = |record_id: u64, time: &str| {
+            format!(
+                r#"<Event xmlns="{EVENT_NS}"><System><Provider Name="X-Windows-CodeIntegrity" Guid="{{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}}"/><EventID>3114</EventID><EventRecordID>{record_id}</EventRecordID><Channel>X-Windows-CodeIntegrity/Operational</Channel><TimeCreated SystemTime="{time}"/><Execution ProcessID="5150" ThreadID="2"/><Security UserID="S-1-5-21-1111111111-2222222222-3333333333-1001"/></System><EventData><Data Name="FileName">\Device\HarddiskVolume3\Apps\Dynamic.dll</Data><Data Name="ProcessName">\Device\HarddiskVolume3\Apps\host.exe</Data><Data Name="Status">0xC0E90002</Data><Data Name="SHA256FlatHash">{}</Data></EventData></Event>"#,
+                "5".repeat(64),
+            )
+        };
+
+        let mut ingest = Ingest::new().unwrap();
+        let mut env = Envelopes(0);
+        let mut out = Sink(Vec::new(), false);
+        let mut ctx = Context {
+            now: 1,
+            tree: None,
+            envelopes: &mut env,
+            sink: &mut out,
+        };
+
+        // First isolated 3114 -> downgraded to Info (likely false positive).
+        let r1 = make_3114(101, "2026-11-24T03:15:22.0000000Z");
+        // Second 3114 within 1 s -> confirmed Blocked.
+        let r2 = make_3114(102, "2026-11-24T03:15:22.4000000Z");
+        // Third 3114 > 1 s later -> isolated Info again.
+        let r3 = make_3114(103, "2026-11-24T03:15:25.0000000Z");
+
+        ingest.push(Source::CodeIntegrity, r1.as_bytes(), &mut ctx);
+        ingest.push(Source::CodeIntegrity, r2.as_bytes(), &mut ctx);
+        ingest.push(Source::CodeIntegrity, r3.as_bytes(), &mut ctx);
+        ingest.flush(&mut ctx);
+
+        assert_eq!(out.0.len(), 3, "stats={:?}", ingest.stats());
+        assert_eq!(out.0[0].outcome, Outcome::Info);
+        assert!(
+            out.0[0]
+                .description
+                .as_str()
+                .contains("likely false positive")
+        );
+        assert_eq!(out.0[1].outcome, Outcome::Blocked);
+        assert!(out.0[1].description.as_str().contains("confirmed pair"));
+        assert_eq!(out.0[2].outcome, Outcome::Info);
+        assert_eq!(ingest.stats().isolated_3114_downgraded, 2);
     }
 }

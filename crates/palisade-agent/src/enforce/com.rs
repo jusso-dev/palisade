@@ -449,11 +449,14 @@ impl Default for ProxyPolicy {
 /// Decision returned by [`evaluate_proxy_invocation`] (#107).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyDecision {
-    /// Action (`Allow` means proxy-level checks passed and `library_target_to_evaluate`
-    /// must still pass standard library policy evaluation; `Deny` blocks immediately).
+    /// Action (`Allow` means proxy-level checks passed and every entry in
+    /// `library_targets_to_evaluate` must still pass standard library policy evaluation;
+    /// `Deny` blocks immediately).
     pub verdict: VerdictAction,
-    /// Underlying file target (`.dll`, `.ocx`, `.cpl`, or renamed PE) that must be evaluated as a library.
-    pub library_target_to_evaluate: Option<String>,
+    /// Underlying file targets (`.dll`, `.ocx`, `.cpl`, or renamed PE) that must ALL be
+    /// evaluated as libraries. When `enforce_cpl` is enabled on `rundll32 <dll>,Control_RunDLL <cpl>`,
+    /// both the loader DLL and the `.cpl` applet target are included.
+    pub library_targets_to_evaluate: Vec<String>,
     /// Audit alert tag (e.g. `regsvr32_remote_scriptlet`, `rundll32_script_protocol`).
     pub alert_tag: Option<&'static str>,
     /// Human-readable reason.
@@ -677,7 +680,7 @@ pub fn evaluate_proxy_invocation(
             if *is_script_protocol && policy.block_rundll32_script_protocol {
                 return ProxyDecision {
                     verdict: VerdictAction::Deny,
-                    library_target_to_evaluate: Some(target.clone()),
+                    library_targets_to_evaluate: vec![target.clone()],
                     alert_tag: Some("rundll32_script_protocol"),
                     reason: "rundll32 script protocol invocation is blocked (#107)".into(),
                 };
@@ -690,7 +693,7 @@ pub fn evaluate_proxy_invocation(
                 {
                     return ProxyDecision {
                         verdict: VerdictAction::Deny,
-                        library_target_to_evaluate: Some(target.clone()),
+                        library_targets_to_evaluate: vec![target.clone()],
                         alert_tag: Some("rundll32_denied_export"),
                         reason: format!("rundll32 export `{exp}` is denied by policy"),
                     };
@@ -703,22 +706,24 @@ pub fn evaluate_proxy_invocation(
                 {
                     return ProxyDecision {
                         verdict: VerdictAction::Deny,
-                        library_target_to_evaluate: Some(target.clone()),
+                        library_targets_to_evaluate: vec![target.clone()],
                         alert_tag: Some("rundll32_export_not_allowed"),
                         reason: format!("rundll32 export `{exp}` is not in allowed_exports"),
                     };
                 }
             }
-            let eval_target = if policy.enforce_cpl {
-                cpl_target.clone().unwrap_or_else(|| target.clone())
-            } else {
-                target.clone()
-            };
+            let mut eval_targets = vec![target.clone()];
+            if policy.enforce_cpl
+                && let Some(cpl) = cpl_target
+                && !cpl.eq_ignore_ascii_case(target)
+            {
+                eval_targets.push(cpl.clone());
+            }
             ProxyDecision {
                 verdict: VerdictAction::Allow,
-                library_target_to_evaluate: Some(eval_target),
+                library_targets_to_evaluate: eval_targets,
                 alert_tag: None,
-                reason: "evaluate target file as a library".into(),
+                reason: "evaluate target file(s) as libraries".into(),
             }
         }
         ProxyInvocation::Regsvr32 {
@@ -730,7 +735,7 @@ pub fn evaluate_proxy_invocation(
             if *is_scriptlet_form && policy.block_regsvr32_scriptlets {
                 return ProxyDecision {
                     verdict: VerdictAction::Deny,
-                    library_target_to_evaluate: Some(target_dll.clone()),
+                    library_targets_to_evaluate: vec![target_dll.clone()],
                     alert_tag: Some(if *is_remote_scriptlet {
                         "regsvr32_remote_scriptlet"
                     } else {
@@ -741,14 +746,18 @@ pub fn evaluate_proxy_invocation(
             }
             ProxyDecision {
                 verdict: VerdictAction::Allow,
-                library_target_to_evaluate: Some(target_dll.clone()),
+                library_targets_to_evaluate: vec![target_dll.clone()],
                 alert_tag: is_remote_scriptlet.then_some("regsvr32_remote_scriptlet"),
                 reason: "evaluate target DLL/OCX as a library".into(),
             }
         }
         ProxyInvocation::ControlExe { cpl_target, .. } => ProxyDecision {
             verdict: VerdictAction::Allow,
-            library_target_to_evaluate: policy.enforce_cpl.then(|| cpl_target.clone()),
+            library_targets_to_evaluate: if policy.enforce_cpl {
+                vec![cpl_target.clone()]
+            } else {
+                Vec::new()
+            },
             alert_tag: None,
             reason: "evaluate control panel applet as a library".into(),
         },
@@ -901,10 +910,7 @@ mod tests {
                 .unwrap();
         let d1 = evaluate_proxy_invocation(&inv1, &policy);
         assert_eq!(d1.verdict, VerdictAction::Allow);
-        assert_eq!(
-            d1.library_target_to_evaluate.as_deref(),
-            Some(r"C:\Temp\evil.txt")
-        );
+        assert_eq!(d1.library_targets_to_evaluate, vec![r"C:\Temp\evil.txt"]);
 
         // 2. rundll32 javascript: protocol abuse is blocked.
         let inv2 = extract_proxy_invocation(
@@ -916,16 +922,16 @@ mod tests {
         assert_eq!(d2.verdict, VerdictAction::Deny);
         assert_eq!(d2.alert_tag, Some("rundll32_script_protocol"));
 
-        // 3. rundll32 shell32.dll,Control_RunDLL extracts the `.cpl` target.
+        // 3. rundll32 with Control_RunDLL retains BOTH the loader DLL and the `.cpl` target (#9).
         let inv3 = extract_proxy_invocation(
             "rundll32.exe",
-            r#"rundll32.exe shell32.dll,Control_RunDLL C:\Users\alice\evil.cpl"#,
+            r#"rundll32.exe C:\Temp\evil_loader.dll,Control_RunDLL C:\Users\alice\evil.cpl"#,
         )
         .unwrap();
         let d3 = evaluate_proxy_invocation(&inv3, &policy);
         assert_eq!(
-            d3.library_target_to_evaluate.as_deref(),
-            Some(r"C:\Users\alice\evil.cpl")
+            d3.library_targets_to_evaluate,
+            vec![r"C:\Temp\evil_loader.dll", r"C:\Users\alice\evil.cpl"]
         );
 
         // 4. regsvr32 remote scriptlet is blocked with alert.
@@ -944,8 +950,8 @@ mod tests {
                 .unwrap();
         let d5 = evaluate_proxy_invocation(&inv5, &policy);
         assert_eq!(
-            d5.library_target_to_evaluate.as_deref(),
-            Some(r"C:\Temp\my applet.cpl")
+            d5.library_targets_to_evaluate,
+            vec![r"C:\Temp\my applet.cpl"]
         );
     }
 }

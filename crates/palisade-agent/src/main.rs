@@ -41,6 +41,7 @@ fn main() -> ExitCode {
         Mode::InventoryStats => inventory_stats(args.json),
         Mode::ShowConfig => show_config(&args),
         Mode::Selftest => selftest_cmd(&args),
+        Mode::SelftestE8 => selftest_e8_cmd(&args),
         Mode::Explain | Mode::ExplainPid(_) => explain_cmd(&args),
         Mode::PolicyImport => policy_import_cmd(&args),
         Mode::SupportBundle => support_bundle(&args),
@@ -610,6 +611,89 @@ fn selftest_cmd(args: &cli::Args) -> ExitCode {
         print!("{}", report.render_text());
     }
     ExitCode::from(report.exit_code())
+}
+
+/// `--selftest-e8`: runs the Essential Eight coverage self-test (`pal selftest e8`, #103, #230).
+fn selftest_e8_cmd(args: &cli::Args) -> ExitCode {
+    use palisade_agent::{
+        admin, health,
+        health::selftest_e8::{E8SelfTestRunner, ExecutionGuardState},
+        platform::SystemClock,
+        policy_cache::{BoundedSink, PolicyCache},
+    };
+    use palisade_policy::engine::EngineConfig;
+    use palisade_proto::events::Timestamp;
+    use sha2::{Digest as _, Sha256};
+
+    let config = match admin_config(args) {
+        Ok(loaded) => loaded.config,
+        Err(code) => return code,
+    };
+    let now_micros = admin::now_micros();
+    let now = Timestamp::from_unix_micros(now_micros).unwrap_or(Timestamp::MIN);
+    let data_dir = health::data_dir(|k| std::env::var(k).ok());
+    let cache = admin::open_configured_policy_cache(data_dir.as_deref(), now, &config)
+        .unwrap_or_else(|_| {
+            PolicyCache::unenrolled(
+                EngineConfig::default(),
+                std::sync::Arc::new(BoundedSink::new(16)),
+            )
+        });
+    let host_id = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "localhost".to_owned());
+
+    // Derive an ephemeral 32-byte per-run HMAC signing key for offline policy-simulation evidence.
+    let mut key_hasher = Sha256::new();
+    key_hasher.update(b"palisade-selftest-e8-ephemeral\0");
+    key_hasher.update(host_id.as_bytes());
+    key_hasher.update(now_micros.to_le_bytes());
+    key_hasher.update(std::process::id().to_le_bytes());
+    let signing_key: [u8; 32] = key_hasher.finalize().into();
+
+    let runner = E8SelfTestRunner::default();
+    let guard = ExecutionGuardState {
+        override_session_active: false,
+        maintenance_window_active: false,
+        force_non_representative: args.force_non_representative,
+    };
+    let report = match runner.run_policy_simulation(
+        &cache,
+        &SystemClock,
+        host_id,
+        guard,
+        None,
+        &signing_key,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            return ExitCode::from(3);
+        }
+    };
+    if args.json {
+        match report.to_json_pretty() {
+            Ok(json) => println!("{json}"),
+            Err(e) => {
+                eprintln!("palisade-agent: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!(
+            "E8 self-test ({:?}): policy_version={} simulation_all_blocked={} overall_pass={} probes={}",
+            report.payload.execution_mode,
+            report.payload.policy_version,
+            report.payload.simulation_all_blocked,
+            report.payload.overall_pass,
+            report.payload.results.len(),
+        );
+    }
+    if report.payload.overall_pass || report.payload.simulation_all_blocked {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
 }
 
 /// `--support-bundle <path>`: writes an encrypted support bundle (#67).

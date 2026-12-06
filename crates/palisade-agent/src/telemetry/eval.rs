@@ -524,6 +524,12 @@ struct TrackedProcess {
     image_path: Arc<str>,
     /// Opened image's final path for scoped process-tree matching.
     learning_path: Option<Arc<str>>,
+    /// Whole-file SHA-256 observed at process start, for host-scoped DLL rules (#104).
+    sha256: Option<[u8; 32]>,
+    /// Verified leaf publisher observed at process start, for DLL inheritance (#104).
+    publisher: Option<String>,
+    /// Whether the host image was allowed with strong identity (hash or trusted signer).
+    approved_by_strong_identity: bool,
     /// PE header checksum observed at process start, for `ImageMismatch` (#59).
     image_checksum: Option<u32>,
     /// PE header timestamp observed at process start, for `ImageMismatch` (#59).
@@ -586,6 +592,8 @@ pub struct EvalOutput {
     pub events: Vec<Event>,
     /// Policy decision made, if any.
     pub decision: Option<Decision>,
+    /// User-mode host-scoped DLL / hijack evaluation outcome for library loads (#104).
+    pub dll_decision: Option<crate::enforce::dll::DllDecision>,
     /// Learning outcome, if a [`LearningRecorder`] was attached and invoked.
     pub learning: Option<Observed>,
 }
@@ -699,6 +707,11 @@ pub struct ExecutionEvaluator {
     variables: PathVariables,
     user_folders: Option<Arc<dyn UserFolderResolver>>,
     decision_feed: Option<Arc<crate::eventlog::ingest::EngineDecisionFeed>>,
+    dll_evaluator: Arc<crate::enforce::dll::DllEvaluator>,
+    com_audit: Option<(
+        Arc<crate::enforce::com::ComIndex>,
+        Arc<Vec<crate::enforce::com::ComRule>>,
+    )>,
     cache: Mutex<IdentityCache>,
     processes: Mutex<BTreeMap<ProcessKey, TrackedProcess>>,
     file_writers: Mutex<WriterTracker>,
@@ -738,6 +751,8 @@ impl ExecutionEvaluator {
             variables,
             user_folders: None,
             decision_feed: None,
+            dll_evaluator: Arc::new(crate::enforce::dll::DllEvaluator::default()),
+            com_audit: None,
             cache: Mutex::new(IdentityCache::new(DEFAULT_IDENTITY_CACHE_CAPACITY)),
             processes: Mutex::new(BTreeMap::new()),
             file_writers: Mutex::new(WriterTracker::default()),
@@ -813,6 +828,25 @@ impl ExecutionEvaluator {
         feed: Arc<crate::eventlog::ingest::EngineDecisionFeed>,
     ) -> Self {
         self.decision_feed = Some(feed);
+        self
+    }
+
+    /// Configures host-scoped DLL and hijack audit evaluation for the driver-absent
+    /// user-mode image-load path (#104).
+    #[must_use]
+    pub fn with_dll_policy(mut self, config: crate::enforce::dll::DllPolicyConfig) -> Self {
+        self.dll_evaluator = Arc::new(crate::enforce::dll::DllEvaluator::new(config));
+        self
+    }
+
+    /// Configures user-mode COM `InprocServer32` audit attribution using `index` and `rules` (#107).
+    #[must_use]
+    pub fn with_com_audit(
+        mut self,
+        index: Arc<crate::enforce::com::ComIndex>,
+        rules: Arc<Vec<crate::enforce::com::ComRule>>,
+    ) -> Self {
+        self.com_audit = Some((index, rules));
         self
     }
 
@@ -1089,6 +1123,7 @@ impl ExecutionEvaluator {
         let mut out = EvalOutput {
             events: Vec::new(),
             decision: decision.clone(),
+            dll_decision: None,
             learning: None,
         };
 
@@ -1163,11 +1198,27 @@ impl ExecutionEvaluator {
             out.learning = Some(status);
         }
 
+        let host_sha256 = bridged
+            .facts
+            .get(PolicyField::HashSha256)
+            .and_then(parse_sha256_hex);
+        let host_publisher = identity.as_ref().and_then(|id| {
+            id.trusted_signer()
+                .and_then(|s| s.publisher_dn.clone().or_else(|| s.publisher_name.clone()))
+        });
+        let approved_by_strong_identity = decision
+            .as_ref()
+            .is_some_and(|d| d.outcome() == PolicyOutcome::Allowed)
+            && (host_sha256.is_some() || host_publisher.is_some());
+
         self.track_process(
             process.key,
             TrackedProcess {
                 image_path: Arc::from(path),
                 learning_path,
+                sha256: host_sha256,
+                publisher: host_publisher,
+                approved_by_strong_identity,
                 image_checksum: process.image_checksum,
                 time_date_stamp: process.time_date_stamp,
                 process_context: context.process,
@@ -1521,6 +1572,110 @@ impl ExecutionEvaluator {
             ev.user = load.user.as_deref().cloned();
             out.events.push(ev);
         }
+
+        // Driver-absent user-mode DLL audit path (#104): evaluate host-scoped DLL
+        // rules, elevated-process writable-library hijacks, and search-order hijacks
+        // directly in user mode without deferring to the kernel driver. Always emits
+        // audit-only findings (`EventOutcome::Audited`, `EventMode::Audit`).
+        if load.kind == ImageKind::Library {
+            let host_info = build_dll_host_info(load.process, tracked.as_ref());
+            let lib_req = build_dll_load_request(
+                path,
+                &host_info.image_path,
+                identity.as_ref(),
+                &bridged.facts,
+            );
+            let dll_dec = self.dll_evaluator.evaluate(&host_info, &lib_req);
+            let has_actionable_audit = !dll_dec.audit_findings.is_empty()
+                || matches!(
+                    dll_dec.reason,
+                    crate::enforce::dll::DllDecisionReason::BlocklistDeny
+                        | crate::enforce::dll::DllDecisionReason::ExplicitDeny
+                        | crate::enforce::dll::DllDecisionReason::ElevatedHijackBlocked
+                        | crate::enforce::dll::DllDecisionReason::SearchOrderHijackBlocked
+                );
+            if has_actionable_audit {
+                let msg = format_dll_audit_message(path, &host_info.image_path, &dll_dec);
+                if let Some(mut ev) = new_event(
+                    EventType::LibraryDecision,
+                    EventOutcome::Audited,
+                    "dll_audit_finding",
+                    &msg,
+                    at,
+                ) {
+                    ev.mode = Some(EventMode::Audit);
+                    ev.file = Some(File {
+                        path_normalised: LongText::new(path).ok(),
+                        object_type: Some(ObjectType::Library),
+                        ..File::default()
+                    });
+                    ev.process = load.process.map(|key| palisade_proto::events::Process {
+                        pid: Some(key.pid),
+                        process_key: Name::new(super::tree::key_text(key)).ok(),
+                        image_path_normalised: LongText::new(host_info.image_path.as_str()).ok(),
+                        ..Default::default()
+                    });
+                    ev.user = load
+                        .user
+                        .as_deref()
+                        .cloned()
+                        .or_else(|| tracked.as_ref().and_then(|p| p.user.clone()));
+                    out.events.push(ev);
+                }
+            }
+
+            // Optional COM InprocServer32 audit attribution (#107).
+            if let Some((ref com_index, ref com_rules)) = self.com_audit {
+                for clsid in com_index.clsids_for_server_path(path) {
+                    let com_req = crate::enforce::com::ComActivationRequest {
+                        clsid: clsid.clone(),
+                        appid: None,
+                        display_name: None,
+                        server_binary_path: Some(path.to_owned()),
+                        server_binary_sha256: lib_req.sha256,
+                        server_binary_publisher: lib_req.publisher.clone(),
+                        host_process: host_info.image_path.clone(),
+                        provider: crate::enforce::com::ComProvider::AllHosts,
+                    };
+                    let (verdict, rule_id) =
+                        crate::enforce::com::evaluate_com_activation(com_rules, &com_req);
+                    if verdict == palisade_core::driver_abi::VerdictAction::Deny {
+                        let msg = format!(
+                            "COM InprocServer32 audit: CLSID {clsid} ({path}) loaded by `{}` denied by COM policy (rule={:?}).",
+                            host_info.image_path, rule_id
+                        );
+                        if let Some(mut ev) = new_event(
+                            EventType::ComDecision,
+                            EventOutcome::Audited,
+                            "com_activation_audit",
+                            &msg,
+                            at,
+                        ) {
+                            ev.mode = Some(EventMode::Audit);
+                            ev.file = Some(File {
+                                path_normalised: LongText::new(path).ok(),
+                                object_type: Some(ObjectType::Library),
+                                ..File::default()
+                            });
+                            ev.process = load.process.map(|key| palisade_proto::events::Process {
+                                pid: Some(key.pid),
+                                process_key: Name::new(super::tree::key_text(key)).ok(),
+                                ..Default::default()
+                            });
+                            ev.user = load
+                                .user
+                                .as_deref()
+                                .cloned()
+                                .or_else(|| tracked.as_ref().and_then(|p| p.user.clone()));
+                            out.events.push(ev);
+                        }
+                    }
+                }
+            }
+
+            out.dll_decision = Some(dll_dec);
+        }
+
         out.decision = decision;
         out
     }
@@ -1672,6 +1827,7 @@ impl ExecutionEvaluator {
         EvalOutput {
             events: Vec::new(),
             decision,
+            dll_decision: None,
             learning: Some(status),
         }
     }
@@ -2247,6 +2403,121 @@ impl TelemetrySink for EvaluatingSink {
     }
 }
 
+fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let (chunks, remainder) = trimmed.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    for (slot, chunk) in out.iter_mut().zip(chunks) {
+        let s = std::str::from_utf8(chunk).ok()?;
+        *slot = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn build_dll_host_info(
+    process_key: Option<ProcessKey>,
+    tracked: Option<&TrackedProcess>,
+) -> crate::enforce::dll::HostProcessInfo {
+    match tracked {
+        Some(proc_rec) => crate::enforce::dll::HostProcessInfo {
+            pid: process_key.map_or(0, |k| k.pid),
+            image_path: proc_rec.image_path.to_string(),
+            sha256: proc_rec.sha256,
+            publisher: proc_rec.publisher.clone(),
+            is_elevated: proc_rec.token.elevated == Some(true),
+            is_system: proc_rec.token.is_system() == Some(true),
+            approved_by_strong_identity: proc_rec.approved_by_strong_identity,
+            origin_installer_id: None,
+            approved_session_id: None,
+        },
+        None => crate::enforce::dll::HostProcessInfo {
+            pid: process_key.map_or(0, |k| k.pid),
+            image_path: String::new(),
+            sha256: None,
+            publisher: None,
+            is_elevated: false,
+            is_system: false,
+            approved_by_strong_identity: false,
+            origin_installer_id: None,
+            approved_session_id: None,
+        },
+    }
+}
+
+fn build_dll_load_request(
+    path: &str,
+    host_image_path: &str,
+    identity: Option<&FileIdentity>,
+    facts: &palisade_policy::facts::ObjectFacts,
+) -> crate::enforce::dll::LibraryLoadRequest {
+    let sha256 = facts
+        .get(PolicyField::HashSha256)
+        .and_then(parse_sha256_hex);
+    let publisher = identity.and_then(|id| {
+        id.trusted_signer()
+            .and_then(|s| s.publisher_dn.clone().or_else(|| s.publisher_name.clone()))
+    });
+    let product_name = facts
+        .get(PolicyField::MetaProductName)
+        .map(ToOwned::to_owned);
+    let non_admin_writable = facts.path.as_ref().and_then(|p| p.user_writable);
+    let lib_dir = path
+        .replace('/', "\\")
+        .rsplit_once('\\')
+        .map(|(d, _)| d.to_ascii_lowercase())
+        .unwrap_or_default();
+    let host_dir = host_image_path
+        .replace('/', "\\")
+        .rsplit_once('\\')
+        .map(|(d, _)| d.to_ascii_lowercase())
+        .unwrap_or_default();
+    let norm = path.replace('/', "\\").to_ascii_lowercase();
+    let in_sys = norm.starts_with(r"c:\windows\system32\")
+        || norm.starts_with(r"c:\windows\syswow64\")
+        || norm.starts_with(r"\systemroot\system32\")
+        || norm.starts_with(r"\systemroot\syswow64\");
+    let loaded_from_cwd_or_app_dir =
+        (!host_dir.is_empty() && lib_dir == host_dir) || (!in_sys && !lib_dir.is_empty());
+
+    crate::enforce::dll::LibraryLoadRequest {
+        path: path.to_owned(),
+        sha256,
+        publisher,
+        product_name,
+        is_resource_only: false,
+        non_admin_writable,
+        origin_installer_id: None,
+        loaded_from_cwd_or_app_dir,
+    }
+}
+
+fn format_dll_audit_message(
+    path: &str,
+    host_path: &str,
+    decision: &crate::enforce::dll::DllDecision,
+) -> String {
+    let findings: Vec<&'static str> = decision
+        .audit_findings
+        .iter()
+        .map(|f| match f {
+            crate::enforce::dll::DllAuditFinding::SearchOrderHijack { .. } => "search_order_hijack",
+            crate::enforce::dll::DllAuditFinding::ElevatedWritableLibrary { .. } => {
+                "elevated_writable_library"
+            }
+        })
+        .collect();
+    format!(
+        "User-mode DLL audit ({:?}) for `{path}` loaded by `{host_path}` (rule={:?}, findings={findings:?}).",
+        decision.reason, decision.rule_id
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2509,5 +2780,164 @@ mod tests {
                 .contains_key(&worker_key),
             "excluded parent must remain tracked in evaluator state"
         );
+    }
+
+    #[test]
+    fn dll_evaluator_and_com_audit_emit_findings_in_driver_absent_image_load_path() {
+        use crate::enforce::com::{ComIndex, ComProvider, ComRegistration, ComRule, RegistryHive};
+        use crate::enforce::dll::{
+            DllAuditFinding, DllDecisionReason, DllPolicyConfig, HostMatcher, HostScopedDllRule,
+            LibraryMatcher,
+        };
+        use crate::telemetry::tree::{ProcInfo, TokenFacts};
+        use palisade_core::driver_abi::VerdictAction;
+        use palisade_core::platform::MonotonicTime;
+        use palisade_policy::engine::EngineConfig;
+
+        struct TestClock(i64);
+        impl Clock for TestClock {
+            fn now_utc(&self) -> UtcTime {
+                UtcTime(self.0)
+            }
+            fn monotonic(&self) -> MonotonicTime {
+                MonotonicTime(0)
+            }
+        }
+
+        #[derive(Debug)]
+        struct StubId;
+        impl FileIdentifier for StubId {
+            fn identify(
+                &self,
+                _path: &str,
+                _tiers: Tiers,
+                _admin_sids: &AdminSids,
+            ) -> Option<FileIdentity> {
+                Some(empty_id())
+            }
+        }
+
+        let policy_cache = Arc::new(PolicyCache::unenrolled(
+            EngineConfig::default(),
+            Arc::new(crate::policy_cache::BoundedSink::new(16)),
+        ));
+
+        let mut com_index = ComIndex::new();
+        com_index.upsert(ComRegistration {
+            clsid: "{72C24DD5-D70A-438B-8A42-98424B88AFB8}".into(),
+            appid: None,
+            display_name: Some("BlockedCom".into()),
+            inproc_server32: Some(r"C:\Users\alice\Downloads\version.dll".into()),
+            local_server32: None,
+            hive: RegistryHive::Hkcu,
+        });
+        let com_rules = vec![ComRule {
+            id: "deny-com-clsid".into(),
+            action: VerdictAction::Deny,
+            is_blocklist: true,
+            clsid: "{72C24DD5-D70A-438B-8A42-98424B88AFB8}".into(),
+            appid: None,
+            display_name_glob: None,
+            server_binary_sha256: None,
+            server_binary_publisher: None,
+            host_glob: None,
+            provider: ComProvider::AllHosts,
+        }];
+
+        let evaluator = ExecutionEvaluator::new(
+            policy_cache,
+            Arc::new(StubId),
+            Arc::new(TestClock(1_800_000_000_000_000)),
+            VolumeMap::default(),
+            PathVariables::default(),
+        )
+        .with_dll_policy(DllPolicyConfig {
+            rules: vec![HostScopedDllRule {
+                rule_id: "deny-host-dll".into(),
+                action: VerdictAction::Deny,
+                is_blocklist: false,
+                exempt_from_elevated_hijack_check: false,
+                host: HostMatcher::PathGlob {
+                    pattern: r"*\admin_tool.exe".into(),
+                },
+                library: LibraryMatcher::FileName {
+                    name: "plugin.dll".into(),
+                },
+            }],
+            ..Default::default()
+        })
+        .with_com_audit(Arc::new(com_index), Arc::new(com_rules));
+
+        // Start elevated host process.
+        let host_key = ProcessKey {
+            pid: 7001,
+            created: UtcTime(1_800_000_000_000_000),
+        };
+        let mut proc = ProcInfo::new(host_key, 4, r"C:\Apps\admin_tool.exe".into());
+        proc.image_path_normalised = Some(r"C:\Apps\admin_tool.exe".into());
+        proc.token = TokenFacts {
+            user_sid: Some("S-1-5-21-1-1001".into()),
+            elevated: Some(true),
+            ..Default::default()
+        };
+        let _ = evaluator.evaluate_event(&TelemetryEvent::ProcessStart {
+            process: Box::new(proc),
+            ancestry: Vec::new(),
+        });
+
+        // 1. Host-scoped DLL deny emits audit-only LibraryDecision finding.
+        let out_scoped = evaluator.evaluate_event(&TelemetryEvent::ImageLoad(ImageLoad {
+            process: Some(host_key),
+            user: None,
+            kind: ImageKind::Library,
+            image_path: r"C:\Apps\plugin.dll".into(),
+            image_path_normalised: Some(r"C:\Apps\plugin.dll".into()),
+            base: 0x1000,
+            size: 4096,
+            checksum: 0,
+            time_date_stamp: 0,
+            time: UtcTime(1_800_000_000_100_000),
+        }));
+        assert_eq!(
+            out_scoped.dll_decision.as_ref().map(|d| d.reason),
+            Some(DllDecisionReason::ExplicitDeny)
+        );
+        assert!(out_scoped.events.iter().any(|e| {
+            e.event_type == EventType::LibraryDecision
+                && e.outcome == EventOutcome::Audited
+                && e.action.as_str() == "dll_audit_finding"
+        }));
+
+        // 2. Elevated host loading shadowing `version.dll` with unknown ACL emits
+        //    both SearchOrderHijack and ElevatedWritableLibrary findings plus COM audit!
+        let out_hijack = evaluator.evaluate_event(&TelemetryEvent::ImageLoad(ImageLoad {
+            process: Some(host_key),
+            user: None,
+            kind: ImageKind::Library,
+            image_path: r"C:\Users\alice\Downloads\version.dll".into(),
+            image_path_normalised: Some(r"C:\Users\alice\Downloads\version.dll".into()),
+            base: 0x2000,
+            size: 4096,
+            checksum: 0,
+            time_date_stamp: 0,
+            time: UtcTime(1_800_000_000_200_000),
+        }));
+        let dec = out_hijack.dll_decision.as_ref().unwrap();
+        assert_eq!(dec.reason, DllDecisionReason::ElevatedHijackBlocked);
+        assert!(
+            dec.audit_findings
+                .iter()
+                .any(|f| matches!(f, DllAuditFinding::SearchOrderHijack { .. }))
+        );
+        assert!(
+            dec.audit_findings
+                .iter()
+                .any(|f| matches!(f, DllAuditFinding::ElevatedWritableLibrary { .. }))
+        );
+        assert!(out_hijack.events.iter().any(|e| {
+            e.event_type == EventType::ComDecision
+                && e.outcome == EventOutcome::Audited
+                && e.action.as_str() == "com_activation_audit"
+        }));
     }
 }

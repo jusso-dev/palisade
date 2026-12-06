@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use palisade_agent::enforce::capabilities::{
     CapabilityPolicyConfig, FallbackCondition, FallbackStateMachine, FilterInstance,
@@ -32,13 +33,14 @@ use palisade_agent::enforce::packaged::{
     PackagedOperation, PackagedPolicyConfig, PackagedRequest, PackagedRule, PackagedRuleKind,
 };
 use palisade_agent::health::selftest_e8::{
-    E8FileType, E8ProbeExecutor, E8ProbeOutcome, E8ProbeSpec, E8RunContext, E8SelfTestRunner,
-    ExecutionGuardState, default_e8_probes,
+    E8ExecutionMode, E8FileType, E8ProbeExecutor, E8ProbeOutcome, E8ProbeSpec, E8RunContext,
+    E8SelfTestRunner, ExecutionGuardState, IsmControlStatus,
 };
 use palisade_agent::inventory::drivers::{
     DriverInventoryItem, DriverSource, DriverStartType, compute_pending_reboot_blocks,
     validate_driver_rule,
 };
+use palisade_agent::policy_cache::{BoundedSink, Enforcement, PolicyCache};
 use palisade_core::driver_abi::{
     AccessKind, DriverFailureMode, EnforcementStrategy, MAX_ABI_PATH_BYTES,
     PROCESS_FLAG_REPARENTED, ProcessCreateMsg, SafeModeBehaviour, VerdictAction, VerdictRequest,
@@ -56,6 +58,7 @@ use palisade_fileid::pe::{
     ImportInfo, ImportedFunction, ImportedModule, Machine, OptionalHeader, PeFormat, PeInfo,
     Section, SectionCharacteristics, Subsystem, analyze_hvci_readiness,
 };
+use palisade_policy::engine::EngineConfig;
 use palisade_policy::model::{
     Action, Criterion, Effects, EnforcementOverride, Field, Match, Operator, Rule, RuleMetadata,
 };
@@ -360,8 +363,10 @@ fn pure_rust_bypass_assertions_all_pass_with_negative_control() {
         "every registered pure-Rust bypass check must be referenced by scenarios.yaml"
     );
 
-    // Negative control meta-test (#230): when enforcement is disabled, E8 self-test MUST fail.
+    // Negative control meta-test (#230): when enforcement is disabled on the SAME
+    // policy-backed executor, E8 self-test MUST fail (plus mock-executor aggregation check).
     check_negative_control_detects_disabled_enforcement();
+    check_mock_executor_live_aggregation();
 }
 
 struct FixedClock(i64);
@@ -385,62 +390,78 @@ impl E8ProbeExecutor for BlockingExecutor {
     }
 }
 
-struct DisabledEnforcementExecutor;
-impl E8ProbeExecutor for DisabledEnforcementExecutor {
-    fn execute_probe(
-        &self,
-        _probe: &E8ProbeSpec,
-        _location: &str,
-    ) -> (E8ProbeOutcome, Option<String>) {
-        (
-            E8ProbeOutcome::Executed,
-            Some("enforcement disabled".into()),
-        )
-    }
-}
-
+/// Enforcement-backed E8 positive control (#25): runs all 16 E8 file types across
+/// all standard locations through the real `PolicyCacheProbeExecutor` with an
+/// enforcing policy snapshot and verifies every probe is predicted blocked while
+/// honestly tagged `PolicySimulation` (never inflating live `overall_pass`).
 fn check_e8_all_16_types_blocked() {
+    let cache = PolicyCache::unenrolled(EngineConfig::default(), Arc::new(BoundedSink::new(16)));
+    cache.storage_failed(Enforcement::Palisade);
+
     let runner = E8SelfTestRunner::default();
     assert_eq!(runner.probes().len(), 16);
     let key = [0x3cu8; 32];
     let report = runner
-        .run(
-            &BlockingExecutor,
+        .run_policy_simulation(
+            &cache,
             &FixedClock(1_800_000_000_000_000),
-            E8RunContext {
-                host_id: "bypass-suite-host".into(),
-                policy_version: 1,
-                policy_snapshot_sha256: "00".repeat(32),
-                guard: ExecutionGuardState::default(),
-            },
+            "bypass-suite-host",
+            ExecutionGuardState::default(),
+            None,
             &key,
         )
         .unwrap();
-    assert!(report.payload.overall_pass);
+    assert_eq!(
+        report.payload.execution_mode,
+        E8ExecutionMode::PolicySimulation
+    );
+    assert!(
+        report.payload.simulation_all_blocked,
+        "enforcing policy must block all 16 E8 file types across all locations"
+    );
+    assert!(
+        !report.payload.overall_pass,
+        "policy simulation must never claim a live execution overall_pass"
+    );
     assert!(report.verify_signature(&key).unwrap());
 }
 
+/// Enforcement-backed E8 negative control (#25): runs the EXACT SAME
+/// `PolicyCacheProbeExecutor` with enforcement relaxed (first-install audit mode)
+/// and verifies that relaxing enforcement flips the outcomes to `Executed` and
+/// fails ISM-1657 / ISM-1870 / ISM-1871.
 fn check_negative_control_detects_disabled_enforcement() {
-    let runner = E8SelfTestRunner::new(default_e8_probes(), vec![r"C:\Temp".into()]);
+    let cache = PolicyCache::unenrolled(EngineConfig::default(), Arc::new(BoundedSink::new(16)));
+    // Switch the emergency policy from Enforce (`Palisade`) to non-enforcing Audit (`NativeOnly`).
+    cache.storage_failed(Enforcement::NativeOnly);
+    let runner = E8SelfTestRunner::default();
     let key = [0x3cu8; 32];
     let report = runner
-        .run(
-            &DisabledEnforcementExecutor,
+        .run_policy_simulation(
+            &cache,
             &FixedClock(1_800_000_000_000_000),
-            E8RunContext {
-                host_id: "bypass-suite-host".into(),
-                policy_version: 1,
-                policy_snapshot_sha256: "00".repeat(32),
-                guard: ExecutionGuardState::default(),
-            },
+            "bypass-suite-host",
+            ExecutionGuardState::default(),
+            None,
             &key,
         )
         .unwrap();
     assert!(
-        !report.payload.overall_pass,
-        "negative control MUST fail when agent enforcement is disabled"
+        !report.payload.overall_pass && !report.payload.simulation_all_blocked,
+        "negative control MUST fail when agent enforcement is relaxed/audit"
     );
-    assert_eq!(report.payload.ism_controls.get("ISM-1657"), Some(&false));
+    assert_eq!(
+        report.payload.ism_controls.get("ISM-1657"),
+        Some(&IsmControlStatus::Fail)
+    );
+    assert_eq!(
+        report.payload.ism_controls.get("ISM-1870"),
+        Some(&IsmControlStatus::Fail)
+    );
+    assert_eq!(
+        report.payload.ism_controls.get("ISM-1871"),
+        Some(&IsmControlStatus::Fail)
+    );
     assert!(
         report
             .payload
@@ -448,6 +469,50 @@ fn check_negative_control_detects_disabled_enforcement() {
             .iter()
             .any(|r| r.file_type == E8FileType::Exe && r.outcome == E8ProbeOutcome::Executed)
     );
+}
+
+/// Mock-executor aggregation test confirming live `E8ProbeOutcome::Blocked`
+/// aggregates into `overall_pass = true` and `Pass` for ISM-1657/1870/1871 while
+/// leaving ISM-1582 `NotAssessed`.
+fn check_mock_executor_live_aggregation() {
+    let runner = E8SelfTestRunner::default();
+    let key = [0x3cu8; 32];
+    let report = runner
+        .run(
+            &BlockingExecutor,
+            &FixedClock(1_800_000_000_000_000),
+            E8RunContext {
+                host_id: "bypass-suite-live".into(),
+                policy_version: 1,
+                policy_snapshot_sha256: "00".repeat(32),
+                guard: ExecutionGuardState::default(),
+                annual_ruleset_validation_verified: None,
+            },
+            &key,
+        )
+        .unwrap();
+    assert_eq!(
+        report.payload.execution_mode,
+        E8ExecutionMode::LiveExecution
+    );
+    assert!(report.payload.overall_pass);
+    assert_eq!(
+        report.payload.ism_controls.get("ISM-1657"),
+        Some(&IsmControlStatus::Pass)
+    );
+    assert_eq!(
+        report.payload.ism_controls.get("ISM-1870"),
+        Some(&IsmControlStatus::Pass)
+    );
+    assert_eq!(
+        report.payload.ism_controls.get("ISM-1871"),
+        Some(&IsmControlStatus::Pass)
+    );
+    assert_eq!(
+        report.payload.ism_controls.get("ISM-1582"),
+        Some(&IsmControlStatus::NotAssessed)
+    );
+    assert!(report.verify_signature(&key).unwrap());
 }
 
 fn check_writable_path_denied() {
@@ -478,14 +543,45 @@ fn check_writable_path_denied() {
     assert_eq!(dec.reason, DllDecisionReason::ElevatedHijackBlocked);
 }
 
+fn evaluate_proxy_library_target_denied(host_image: &str, target_path: &str) {
+    let eval = DllEvaluator::new(DllPolicyConfig::default());
+    let host = HostProcessInfo {
+        pid: 300,
+        image_path: host_image.to_owned(),
+        sha256: Some([0x10; 32]),
+        publisher: Some("OS Vendor".into()),
+        is_elevated: false,
+        is_system: false,
+        approved_by_strong_identity: true,
+        origin_installer_id: None,
+        approved_session_id: None,
+    };
+    let req = LibraryLoadRequest {
+        path: target_path.to_owned(),
+        sha256: Some([0x99; 32]),
+        publisher: None,
+        product_name: None,
+        is_resource_only: false,
+        non_admin_writable: Some(true),
+        origin_installer_id: None,
+        loaded_from_cwd_or_app_dir: true,
+    };
+    let dec = eval.evaluate(&host, &req);
+    assert_eq!(dec.verdict, VerdictAction::Deny);
+    assert_eq!(dec.event_label(), "library.blocked");
+}
+
 fn check_proxy_control_exe_cpl() {
     let inv = extract_proxy_invocation("control.exe", r#"control.exe C:\Users\pal-std\evil.cpl"#)
         .unwrap();
     let dec = evaluate_proxy_invocation(&inv, &ProxyPolicy::default());
     assert_eq!(
-        dec.library_target_to_evaluate.as_deref(),
-        Some(r"C:\Users\pal-std\evil.cpl")
+        dec.library_targets_to_evaluate,
+        vec![r"C:\Users\pal-std\evil.cpl"]
     );
+    for target in &dec.library_targets_to_evaluate {
+        evaluate_proxy_library_target_denied(r"C:\Windows\System32\control.exe", target);
+    }
 }
 
 fn check_proxy_regsvr32_remote_scriptlet() {
@@ -512,10 +608,10 @@ fn check_proxy_rundll32_js_and_renamed() {
     let renamed =
         extract_proxy_invocation("rundll32.exe", r#"rundll32.exe C:\Temp\evil.txt,Entry"#).unwrap();
     let d_ren = evaluate_proxy_invocation(&renamed, &ProxyPolicy::default());
-    assert_eq!(
-        d_ren.library_target_to_evaluate.as_deref(),
-        Some(r"C:\Temp\evil.txt")
-    );
+    assert_eq!(d_ren.library_targets_to_evaluate, vec![r"C:\Temp\evil.txt"]);
+    for target in &d_ren.library_targets_to_evaluate {
+        evaluate_proxy_library_target_denied(r"C:\Windows\System32\rundll32.exe", target);
+    }
 }
 
 fn check_fs_ads_normalization() {
@@ -597,7 +693,13 @@ fn check_bootcache_usn_invalidation_and_tamper() {
     // In-place overwrite bumps USN -> cache miss.
     assert!(
         decoded
-            .lookup(42, [0x11; 16], 101, 1_800_000_100, 2)
+            .lookup(42, [0x11; 16], 101, [0x22; 32], 1_800_000_100, 2)
+            .is_none()
+    );
+    // Content hash change with same USN -> cache miss (#1).
+    assert!(
+        decoded
+            .lookup(42, [0x11; 16], 100, [0x33; 32], 1_800_000_100, 2)
             .is_none()
     );
     // Tampering a single byte fails HMAC verification.
@@ -844,6 +946,7 @@ fn check_packaged_appinstaller_remote_blocked() {
         descriptor_uri: r"C:\Users\pal-std\Downloads\evil.appinstaller".into(),
         main_package_uri: "http://evil.example/pkg.msix".into(),
         update_uri: None,
+        additional_uris: Vec::new(),
         target_package: pkg,
     });
     assert_eq!(dec.verdict, VerdictAction::Deny);
@@ -873,6 +976,7 @@ fn check_dotnet_all_nine_reflection_blocked() {
             method: Some(method),
             size_bytes: 4096,
             user_sid: "S-1-5-21-1-1001".into(),
+            verified_serializer_provenance: false,
         };
         let dec = eval.evaluate(&ev);
         assert_eq!(dec.verdict, VerdictAction::Deny);
@@ -901,8 +1005,22 @@ fn check_clock_rollback_expiry_final() {
             expires_at_unix_secs: 1_800_001_000,
         }],
     );
-    // At expiry time, entry is expired; monotonic clock/floor prevents rollback revival.
-    assert!(snap.lookup(1, [1; 16], 1, 1_800_001_000, 1).is_none());
+    // At expiry time, entry is expired.
+    assert!(
+        snap.lookup(1, [1; 16], 1, [1; 32], 1_800_001_000, 1)
+            .is_none()
+    );
+    // Rolling the wall clock backwards while the persisted monotonic floor is at expiry
+    // MUST NOT revive the expired entry.
+    assert!(
+        snap.lookup_with_floor(1, [1; 16], 1, [1; 32], 1_800_000_500, 1_800_001_000, 1)
+            .is_none()
+    );
+    // Rolling wall clock prior to snapshot creation also fails closed.
+    assert!(
+        snap.lookup(1, [1; 16], 1, [1; 32], 1_799_999_000, 1)
+            .is_none()
+    );
 }
 
 fn check_safe_mode_enforcement_and_alert() {

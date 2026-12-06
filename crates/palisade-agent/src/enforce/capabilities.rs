@@ -4,9 +4,8 @@
 #![forbid(unsafe_code)]
 
 use palisade_core::driver_abi::{
-    ABI_VERSION, AbiCompatibility, DEFAULT_MAX_IN_FLIGHT, DEFAULT_VERDICT_TIMEOUT_MS,
-    DriverFailureMode, EnforcementStrategy, SafeModeBehaviour, VerdictAction,
-    check_abi_compatibility,
+    ABI_VERSION, DEFAULT_MAX_IN_FLIGHT, DEFAULT_VERDICT_TIMEOUT_MS, DriverFailureMode,
+    EnforcementStrategy, SafeModeBehaviour, VerdictAction, check_abi_compatibility,
 };
 use palisade_proto::driver::{
     CapabilityAlert, CapabilityLevel, CapabilityTransitionEvent, CoexistingProduct,
@@ -103,16 +102,20 @@ pub fn compute_capabilities(
     coexisting_products: Vec<CoexistingProduct>,
     recent_timeouts: u64,
 ) -> EnforcementCapabilities {
-    let abi_compat = probe
+    // Fail closed during handshake: driver enforcement is enabled ONLY after the
+    // probe reports a compatible ABI version (never while `driver_abi_version` is `None`).
+    let abi_verified_compatible = probe
         .driver_abi_version
-        .map(|dv| check_abi_compatibility(dv, probe.agent_abi_version))
-        .unwrap_or(AbiCompatibility::Compatible);
+        .is_some_and(|dv| check_abi_compatibility(dv, probe.agent_abi_version).is_compatible());
+
+    let driver_suppressed_by_safe_mode =
+        probe.safe_mode && config.safe_mode_behaviour != SafeModeBehaviour::DriverEnforce;
 
     let driver_effective = config.strategy.uses_driver()
         && probe.driver_present
         && probe.driver_connected
-        && abi_compat.is_compatible()
-        && !(probe.safe_mode && config.safe_mode_behaviour != SafeModeBehaviour::DriverEnforce);
+        && abi_verified_compatible
+        && !driver_suppressed_by_safe_mode;
 
     let native_effective = config.strategy.uses_native()
         && probe.native_ci_active
@@ -134,6 +137,11 @@ pub fn compute_capabilities(
         agent_handle_protection,
         protection_label,
     ) = if driver_effective {
+        let label = if config.strategy == EnforcementStrategy::Layered && !native_effective {
+            ProtectionLabel::DegradedDriverOnly
+        } else {
+            ProtectionLabel::Protected
+        };
         (
             CapabilityLevel::Full,
             CapabilityLevel::Full,
@@ -148,7 +156,7 @@ pub fn compute_capabilities(
             CapabilityLevel::Full,
             CapabilityLevel::Full,
             CapabilityLevel::Full,
-            ProtectionLabel::Protected,
+            label,
         )
     } else if native_effective {
         let label = if config.strategy.uses_driver() {
@@ -206,16 +214,20 @@ pub fn compute_capabilities(
     };
 
     let mut alerts = Vec::new();
-    if config.strategy.uses_driver() && !probe.driver_present {
+    if config.strategy.uses_driver() && !probe.driver_present && !driver_suppressed_by_safe_mode {
         alerts.push(CapabilityAlert::DriverAbsent);
     } else if config.strategy.uses_driver()
         && probe.driver_present
-        && (!probe.driver_connected || !abi_compat.is_compatible())
+        && !driver_suppressed_by_safe_mode
+        && (!probe.driver_connected || !abi_verified_compatible)
     {
         alerts.push(CapabilityAlert::DriverDegraded);
         if config.failure_mode == DriverFailureMode::FailSafe {
             alerts.push(CapabilityAlert::FailSafeActive);
         }
+    }
+    if config.strategy == EnforcementStrategy::Layered && !native_effective {
+        alerts.push(CapabilityAlert::NativeCiInactive);
     }
     if recent_timeouts >= config.timeout_alert_threshold {
         alerts.push(CapabilityAlert::VerdictTimeoutsHigh);
@@ -297,8 +309,20 @@ pub struct ImageTrustContext {
     pub is_os_boot_critical: bool,
     /// Image carries a valid OS-vendor signature.
     pub is_os_vendor_signed: bool,
-    /// Image matched a valid, unexpired entry in the authenticated persisted boot cache.
-    pub in_persisted_boot_cache: bool,
+    /// Validated, unexpired verdict from the authenticated persisted boot cache, if any.
+    ///
+    /// Only [`VerdictAction::Allow`] satisfies persisted boot-cache allow exemptions;
+    /// cached [`VerdictAction::Deny`] or [`VerdictAction::AuditAllow`] entries never
+    /// count as an allow exemption.
+    pub persisted_boot_cache_action: Option<VerdictAction>,
+}
+
+impl ImageTrustContext {
+    /// Returns `true` iff the persisted boot cache holds a validated [`VerdictAction::Allow`].
+    #[must_use]
+    pub const fn has_cached_allow(&self) -> bool {
+        matches!(self.persisted_boot_cache_action, Some(VerdictAction::Allow))
+    }
 }
 
 /// Fallback verdict returned during a driver failure condition (#113).
@@ -317,14 +341,24 @@ pub struct FallbackDecision {
 pub enum FallbackPhase {
     /// Normal enforcement matching the configured strategy.
     Normal,
+    /// `Layered` strategy lost OS-native Code Integrity; verified driver enforces alone.
+    DegradedDriverOnly,
     /// Driver disconnected/degraded; operating in fail-safe pass-through.
     DegradedFailSafe,
     /// Driver disconnected/degraded; operating in fail-secure cache/OS-signed mode.
     DegradedFailSecure,
-    /// Driver absent; OS-native Code Integrity enforces the baseline.
+    /// Driver absent or intentionally bypassed in Safe Mode (`native_only`); OS-native CI enforces.
     NativeFallback,
-    /// Neither driver nor native enforcement is active; ETW detect-only.
+    /// Neither driver fallback nor native enforcement is active; ETW detect-only.
     DetectOnly,
+}
+
+#[derive(Clone, Debug)]
+struct LastProbeState {
+    probe: RuntimeProbeInput,
+    driver_only_rules: Vec<String>,
+    coexisting: Vec<CoexistingProduct>,
+    last_timestamp: Timestamp,
 }
 
 /// Deterministic state machine managing driver-absent fallback, fail-safe/fail-secure
@@ -334,6 +368,7 @@ pub struct FallbackStateMachine {
     config: CapabilityPolicyConfig,
     phase: FallbackPhase,
     current_capabilities: Option<EnforcementCapabilities>,
+    last_probe_state: Option<LastProbeState>,
     recent_timeouts: u64,
     transitions: Vec<CapabilityTransitionEvent>,
 }
@@ -346,6 +381,7 @@ impl FallbackStateMachine {
             config,
             phase: FallbackPhase::Normal,
             current_capabilities: None,
+            last_probe_state: None,
             recent_timeouts: 0,
             transitions: Vec::new(),
         }
@@ -389,22 +425,57 @@ impl FallbackStateMachine {
             probe,
             &self.config,
             driver_only_rules,
-            coexisting,
+            coexisting.clone(),
             self.recent_timeouts,
         );
+        self.last_probe_state = Some(LastProbeState {
+            probe: probe.clone(),
+            driver_only_rules: driver_only_rules.to_vec(),
+            coexisting,
+            last_timestamp: now,
+        });
+
+        let abi_verified_compatible = probe
+            .driver_abi_version
+            .is_some_and(|dv| check_abi_compatibility(dv, probe.agent_abi_version).is_compatible());
+        let driver_suppressed_by_safe_mode =
+            probe.safe_mode && self.config.safe_mode_behaviour != SafeModeBehaviour::DriverEnforce;
+        let driver_effective = self.config.strategy.uses_driver()
+            && probe.driver_present
+            && probe.driver_connected
+            && abi_verified_compatible
+            && !driver_suppressed_by_safe_mode;
+        let driver_fallback_active = self.config.strategy.uses_driver()
+            && probe.driver_present
+            && !driver_suppressed_by_safe_mode
+            && !driver_effective;
+
         self.phase = match next.protection_label {
             ProtectionLabel::Protected => FallbackPhase::Normal,
+            ProtectionLabel::DegradedDriverOnly => FallbackPhase::DegradedDriverOnly,
             ProtectionLabel::DegradedNativeOnly => {
-                if !probe.driver_present {
-                    FallbackPhase::NativeFallback
-                } else {
+                if driver_fallback_active {
                     match self.config.failure_mode {
                         DriverFailureMode::FailSafe => FallbackPhase::DegradedFailSafe,
                         DriverFailureMode::FailSecure => FallbackPhase::DegradedFailSecure,
                     }
+                } else {
+                    // Driver is absent or intentionally overridden by Safe Mode `native_only`.
+                    FallbackPhase::NativeFallback
                 }
             }
-            ProtectionLabel::DetectOnlyNotProtected => FallbackPhase::DetectOnly,
+            ProtectionLabel::DetectOnlyNotProtected => {
+                if driver_fallback_active {
+                    // Driver is still loaded and executing its in-kernel failure fallback
+                    // (e.g. `DriverOnly` in `FailSecure` denying untrusted images).
+                    match self.config.failure_mode {
+                        DriverFailureMode::FailSafe => FallbackPhase::DegradedFailSafe,
+                        DriverFailureMode::FailSecure => FallbackPhase::DegradedFailSecure,
+                    }
+                } else {
+                    FallbackPhase::DetectOnly
+                }
+            }
         };
         if let Some(previous) = self.current_capabilities.replace(next.clone())
             && previous != next
@@ -422,15 +493,65 @@ impl FallbackStateMachine {
             .unwrap_or_else(|| unreachable!())
     }
 
+    fn record_driver_degradation(
+        &mut self,
+        reason: &'static str,
+        mutate_probe: impl FnOnce(&mut RuntimeProbeInput),
+    ) {
+        if let Some(mut last) = self.last_probe_state.clone() {
+            last.probe.driver_present = true;
+            mutate_probe(&mut last.probe);
+            let _ = self.update_state(
+                &last.probe,
+                &last.driver_only_rules,
+                last.coexisting,
+                reason,
+                last.last_timestamp,
+            );
+        } else {
+            self.current_capabilities = None;
+            self.phase = match self.config.failure_mode {
+                DriverFailureMode::FailSafe => FallbackPhase::DegradedFailSafe,
+                DriverFailureMode::FailSecure => FallbackPhase::DegradedFailSecure,
+            };
+        }
+    }
+
     /// Evaluates one driver failure condition according to the #113 fail-safe/fail-secure table.
     ///
-    /// Palisade's own agent binaries and OS boot-critical images are always
-    /// allowed so the host can never deadlock.
+    /// Disconnect and ABI-mismatch transitions are recorded before per-image exemptions so
+    /// phase, capability snapshots, and transitions remain accurate even when the first
+    /// post-disconnect image is exempt. Palisade's own agent binaries and OS boot-critical
+    /// images are always allowed so the host can never deadlock.
     pub fn decide_on_failure(
         &mut self,
         condition: FallbackCondition,
         image: &ImageTrustContext,
     ) -> FallbackDecision {
+        // Record condition-level state transitions and timeout counts BEFORE per-image
+        // exemptions so an exempt first image never hides a disconnect or ABI mismatch.
+        match condition {
+            FallbackCondition::AgentDisconnected => {
+                self.record_driver_degradation("agent_disconnected", |p| {
+                    p.driver_connected = false;
+                });
+            }
+            FallbackCondition::AbiVersionMismatch {
+                driver_version,
+                agent_version,
+            } => {
+                self.record_driver_degradation("abi_version_mismatch", |p| {
+                    p.driver_abi_version = Some(driver_version);
+                    p.agent_abi_version = agent_version;
+                });
+            }
+            FallbackCondition::VerdictTimeout => {
+                self.recent_timeouts = self.recent_timeouts.saturating_add(1);
+            }
+            FallbackCondition::BootBeforeAgentConnected
+            | FallbackCondition::InFlightQueueOverflow { .. } => {}
+        }
+
         // Deadlock prevention (#113): always permit agent and boot-critical OS images.
         if image.is_palisade_agent_image || image.is_os_boot_critical {
             return FallbackDecision {
@@ -442,7 +563,7 @@ impl FallbackStateMachine {
 
         match (condition, self.config.failure_mode) {
             (FallbackCondition::BootBeforeAgentConnected, DriverFailureMode::FailSafe) => {
-                if image.in_persisted_boot_cache {
+                if image.has_cached_allow() {
                     FallbackDecision {
                         action: VerdictAction::Allow,
                         audit_reason: "boot_cache_hit",
@@ -457,7 +578,7 @@ impl FallbackStateMachine {
                 }
             }
             (FallbackCondition::BootBeforeAgentConnected, DriverFailureMode::FailSecure) => {
-                if image.in_persisted_boot_cache || image.is_os_vendor_signed {
+                if image.has_cached_allow() || image.is_os_vendor_signed {
                     FallbackDecision {
                         action: VerdictAction::Allow,
                         audit_reason: "boot_cached_or_os_signed",
@@ -472,7 +593,6 @@ impl FallbackStateMachine {
                 }
             }
             (FallbackCondition::VerdictTimeout, mode) => {
-                self.recent_timeouts = self.recent_timeouts.saturating_add(1);
                 let alert = (self.recent_timeouts >= self.config.timeout_alert_threshold)
                     .then_some(CapabilityAlert::VerdictTimeoutsHigh);
                 match mode {
@@ -481,15 +601,24 @@ impl FallbackStateMachine {
                         audit_reason: "verdict_timeout",
                         alert: alert.or(Some(CapabilityAlert::FailSafeActive)),
                     },
-                    DriverFailureMode::FailSecure => FallbackDecision {
-                        action: VerdictAction::Deny,
-                        audit_reason: "verdict_timeout",
-                        alert,
-                    },
+                    DriverFailureMode::FailSecure => {
+                        if image.has_cached_allow() || image.is_os_vendor_signed {
+                            FallbackDecision {
+                                action: VerdictAction::Allow,
+                                audit_reason: "verdict_timeout_cached_or_os_signed",
+                                alert,
+                            }
+                        } else {
+                            FallbackDecision {
+                                action: VerdictAction::Deny,
+                                audit_reason: "verdict_timeout",
+                                alert,
+                            }
+                        }
+                    }
                 }
             }
             (FallbackCondition::AgentDisconnected, DriverFailureMode::FailSafe) => {
-                self.phase = FallbackPhase::DegradedFailSafe;
                 FallbackDecision {
                     action: VerdictAction::AuditAllow,
                     audit_reason: "agent_disconnected_fail_safe",
@@ -497,8 +626,7 @@ impl FallbackStateMachine {
                 }
             }
             (FallbackCondition::AgentDisconnected, DriverFailureMode::FailSecure) => {
-                self.phase = FallbackPhase::DegradedFailSecure;
-                if image.in_persisted_boot_cache || image.is_os_vendor_signed {
+                if image.has_cached_allow() || image.is_os_vendor_signed {
                     FallbackDecision {
                         action: VerdictAction::Allow,
                         audit_reason: "agent_disconnected_cached_or_os_signed",
@@ -513,7 +641,6 @@ impl FallbackStateMachine {
                 }
             }
             (FallbackCondition::AbiVersionMismatch { .. }, DriverFailureMode::FailSafe) => {
-                self.phase = FallbackPhase::DegradedFailSafe;
                 FallbackDecision {
                     action: VerdictAction::AuditAllow,
                     audit_reason: "abi_mismatch_fail_safe",
@@ -521,8 +648,7 @@ impl FallbackStateMachine {
                 }
             }
             (FallbackCondition::AbiVersionMismatch { .. }, DriverFailureMode::FailSecure) => {
-                self.phase = FallbackPhase::DegradedFailSecure;
-                if image.in_persisted_boot_cache || image.is_os_vendor_signed {
+                if image.has_cached_allow() || image.is_os_vendor_signed {
                     FallbackDecision {
                         action: VerdictAction::Allow,
                         audit_reason: "abi_mismatch_cached_or_os_signed",
@@ -544,10 +670,18 @@ impl FallbackStateMachine {
                 }
             }
             (FallbackCondition::InFlightQueueOverflow { .. }, DriverFailureMode::FailSecure) => {
-                FallbackDecision {
-                    action: VerdictAction::Deny,
-                    audit_reason: "queue_overflow_fail_secure",
-                    alert: Some(CapabilityAlert::DriverDegraded),
+                if image.has_cached_allow() || image.is_os_vendor_signed {
+                    FallbackDecision {
+                        action: VerdictAction::Allow,
+                        audit_reason: "queue_overflow_cached_or_os_signed",
+                        alert: Some(CapabilityAlert::DriverDegraded),
+                    }
+                } else {
+                    FallbackDecision {
+                        action: VerdictAction::Deny,
+                        audit_reason: "queue_overflow_fail_secure",
+                        alert: Some(CapabilityAlert::DriverDegraded),
+                    }
                 }
             }
         }
@@ -790,8 +924,12 @@ mod tests {
     #[test]
     fn fail_safe_and_fail_secure_handle_all_five_conditions_and_boot_critical_exemption() {
         let unknown = ImageTrustContext::default();
-        let cached = ImageTrustContext {
-            in_persisted_boot_cache: true,
+        let cached_allow = ImageTrustContext {
+            persisted_boot_cache_action: Some(VerdictAction::Allow),
+            ..Default::default()
+        };
+        let cached_deny = ImageTrustContext {
+            persisted_boot_cache_action: Some(VerdictAction::Deny),
             ..Default::default()
         };
         let os_signed = ImageTrustContext {
@@ -811,7 +949,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            fs.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &cached)
+            fs.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &cached_allow)
                 .action,
             VerdictAction::Allow
         );
@@ -859,12 +997,19 @@ mod tests {
         let mut fsec = FallbackStateMachine::new(CapabilityPolicyConfig {
             strategy: EnforcementStrategy::Layered,
             failure_mode: DriverFailureMode::FailSecure,
+            timeout_alert_threshold: 2,
             ..Default::default()
         });
         assert_eq!(
-            fsec.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &cached)
+            fsec.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &cached_allow)
                 .action,
             VerdictAction::Allow
+        );
+        // Cached Deny is NEVER treated as an allow hit in fail-secure fallback.
+        assert_eq!(
+            fsec.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &cached_deny)
+                .action,
+            VerdictAction::Deny
         );
         assert_eq!(
             fsec.decide_on_failure(FallbackCondition::BootBeforeAgentConnected, &os_signed)
@@ -876,8 +1021,24 @@ mod tests {
                 .action,
             VerdictAction::Deny
         );
+        // Fail-secure timeout & queue overflow allow OS-signed or cached-allow images,
+        // deny unknown or cached-deny images, and preserve timeout counter/alert.
+        assert_eq!(
+            fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &os_signed)
+                .action,
+            VerdictAction::Allow
+        );
+        let t2 = fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &cached_allow);
+        assert_eq!(t2.action, VerdictAction::Allow);
+        assert_eq!(t2.alert, Some(CapabilityAlert::VerdictTimeoutsHigh));
+        assert_eq!(fsec.recent_timeouts(), 2);
         assert_eq!(
             fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &unknown)
+                .action,
+            VerdictAction::Deny
+        );
+        assert_eq!(
+            fsec.decide_on_failure(FallbackCondition::VerdictTimeout, &cached_deny)
                 .action,
             VerdictAction::Deny
         );
@@ -885,6 +1046,28 @@ mod tests {
             fsec.decide_on_failure(FallbackCondition::AgentDisconnected, &unknown)
                 .action,
             VerdictAction::Deny
+        );
+        assert_eq!(
+            fsec.decide_on_failure(
+                FallbackCondition::InFlightQueueOverflow {
+                    in_flight: 256,
+                    limit: 256
+                },
+                &os_signed
+            )
+            .action,
+            VerdictAction::Allow
+        );
+        assert_eq!(
+            fsec.decide_on_failure(
+                FallbackCondition::InFlightQueueOverflow {
+                    in_flight: 256,
+                    limit: 256
+                },
+                &cached_allow
+            )
+            .action,
+            VerdictAction::Allow
         );
         assert_eq!(
             fsec.decide_on_failure(
@@ -903,6 +1086,114 @@ mod tests {
                 .action,
             VerdictAction::Allow
         );
+    }
+
+    #[test]
+    fn unverified_abi_layered_native_loss_disconnect_and_safe_mode_override_behaviours() {
+        let driver_rules = vec!["rule-parent-cmd".to_owned()];
+
+        // 1. Connected driver with unverified ABI (`None`) must NOT advertise Full capabilities.
+        let layered_cfg = CapabilityPolicyConfig {
+            strategy: EnforcementStrategy::Layered,
+            safe_mode_behaviour: SafeModeBehaviour::NativeOnly,
+            ..Default::default()
+        };
+        let handshake_probe = RuntimeProbeInput {
+            driver_present: true,
+            driver_connected: true,
+            driver_abi_version: None,
+            native_ci_active: true,
+            ..Default::default()
+        };
+        let caps_hs =
+            compute_capabilities(&handshake_probe, &layered_cfg, &driver_rules, vec![], 0);
+        assert_eq!(caps_hs.pre_exec_exe_block, CapabilityLevel::NativeOnly);
+        assert_eq!(
+            caps_hs.protection_label,
+            ProtectionLabel::DegradedNativeOnly
+        );
+        assert_eq!(caps_hs.not_enforced_rule_ids, driver_rules);
+
+        // 2. Layered with active verified driver but inactive native CI reports DegradedDriverOnly.
+        let no_native_probe = RuntimeProbeInput {
+            driver_present: true,
+            driver_connected: true,
+            driver_abi_version: Some(ABI_VERSION),
+            native_ci_active: false,
+            ..Default::default()
+        };
+        let mut sm_layered = FallbackStateMachine::new(layered_cfg.clone());
+        let caps_no_native = sm_layered
+            .update_state(
+                &no_native_probe,
+                &driver_rules,
+                vec![],
+                "native_dropped",
+                ts(10),
+            )
+            .clone();
+        assert_eq!(
+            caps_no_native.protection_label,
+            ProtectionLabel::DegradedDriverOnly
+        );
+        assert!(
+            caps_no_native
+                .alerts
+                .contains(&CapabilityAlert::NativeCiInactive)
+        );
+        assert_eq!(sm_layered.phase(), FallbackPhase::DegradedDriverOnly);
+
+        // 3. Healthy DriverOnly with verified driver remains Protected / Normal; disconnecting in
+        //    FailSecure preserves DegradedFailSecure even without native CI, and records the
+        //    disconnect even when the first post-disconnect image is exempt!
+        let driver_only_cfg = CapabilityPolicyConfig {
+            strategy: EnforcementStrategy::DriverOnly,
+            failure_mode: DriverFailureMode::FailSecure,
+            ..Default::default()
+        };
+        let mut sm_do = FallbackStateMachine::new(driver_only_cfg);
+        let caps_do = sm_do
+            .update_state(&no_native_probe, &driver_rules, vec![], "startup", ts(10))
+            .clone();
+        assert_eq!(caps_do.protection_label, ProtectionLabel::Protected);
+        assert_eq!(sm_do.phase(), FallbackPhase::Normal);
+
+        let agent_img = ImageTrustContext {
+            is_palisade_agent_image: true,
+            ..Default::default()
+        };
+        let exempt_dec = sm_do.decide_on_failure(FallbackCondition::AgentDisconnected, &agent_img);
+        assert_eq!(exempt_dec.action, VerdictAction::Allow);
+        assert_eq!(sm_do.phase(), FallbackPhase::DegradedFailSecure);
+        assert_eq!(sm_do.transitions().len(), 1);
+        assert!(!sm_do.capabilities().unwrap().driver_connected);
+        assert_eq!(
+            sm_do.capabilities().unwrap().not_enforced_rule_ids,
+            driver_rules
+        );
+
+        // 4. Safe Mode with NativeOnly policy override while driver binary is present reports
+        //    NativeFallback (not driver failure).
+        let safe_mode_driver_present = RuntimeProbeInput {
+            driver_present: true,
+            driver_connected: false,
+            native_ci_active: true,
+            safe_mode: true,
+            ..Default::default()
+        };
+        let mut sm_safe = FallbackStateMachine::new(layered_cfg);
+        let caps_safe = sm_safe
+            .update_state(
+                &safe_mode_driver_present,
+                &driver_rules,
+                vec![],
+                "safe_mode",
+                ts(20),
+            )
+            .clone();
+        assert_eq!(sm_safe.phase(), FallbackPhase::NativeFallback);
+        assert!(!caps_safe.alerts.contains(&CapabilityAlert::DriverDegraded));
+        assert!(caps_safe.alerts.contains(&CapabilityAlert::SafeModeBoot));
     }
 
     #[test]

@@ -162,25 +162,59 @@ impl BootCacheSnapshot {
     /// Looks up a valid, unexpired cached entry matching every file-identity key component.
     ///
     /// Returns `None` if `expected_blocklist_version` differs from the snapshot's
-    /// `blocklist_version` (#125), if the entry has expired (`now_unix_secs >= expires_at_unix_secs`),
-    /// or if any identity component (`volume_serial`, `file_id`, `usn_or_mtime`) differs.
+    /// `blocklist_version` (#125), if the wall clock appears rolled back prior to
+    /// `created_at_unix_secs`, if the entry has expired (`now_unix_secs >= expires_at_unix_secs`),
+    /// or if any identity component (`volume_serial`, `file_id`, `usn_or_mtime`, `sha256`)
+    /// differs.
     #[must_use]
     pub fn lookup(
         &self,
         volume_serial: u64,
         file_id: [u8; 16],
         usn_or_mtime: i64,
+        sha256: [u8; 32],
         now_unix_secs: i64,
+        expected_blocklist_version: u64,
+    ) -> Option<&BootCacheEntry> {
+        self.lookup_with_floor(
+            volume_serial,
+            file_id,
+            usn_or_mtime,
+            sha256,
+            now_unix_secs,
+            self.created_at_unix_secs,
+            expected_blocklist_version,
+        )
+    }
+
+    /// Looks up a valid, unexpired cached entry while enforcing a monotonic `clock_floor_unix_secs`
+    /// so rolling the wall clock backwards cannot revive expired entries (T-cache-06, #113).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_with_floor(
+        &self,
+        volume_serial: u64,
+        file_id: [u8; 16],
+        usn_or_mtime: i64,
+        sha256: [u8; 32],
+        now_unix_secs: i64,
+        clock_floor_unix_secs: i64,
         expected_blocklist_version: u64,
     ) -> Option<&BootCacheEntry> {
         if self.blocklist_version != expected_blocklist_version {
             return None;
         }
+        // Reject obvious wall-clock rollback prior to snapshot creation.
+        if now_unix_secs < self.created_at_unix_secs {
+            return None;
+        }
+        let effective_now = now_unix_secs.max(clock_floor_unix_secs);
         self.entries.iter().find(|entry| {
             entry.volume_serial == volume_serial
                 && entry.file_id == file_id
                 && entry.usn_or_mtime == usn_or_mtime
-                && now_unix_secs < entry.expires_at_unix_secs
+                && entry.sha256 == sha256
+                && effective_now < entry.expires_at_unix_secs
         })
     }
 }
@@ -418,16 +452,31 @@ mod tests {
         let decoded = decode(&encoded, &key).unwrap();
         assert_eq!(decoded, snap);
 
-        // Matching entry within TTL and matching blocklist version.
+        // Matching entry within TTL, matching SHA-256, and matching blocklist version.
         let hit = decoded.lookup(
             0x0102_0304_0506_0708,
             [0xaa; 16],
             9_876_543,
+            [0x11; 32],
             1_800_000_100,
             7,
         );
         assert!(hit.is_some());
         assert_eq!(hit.unwrap().action, VerdictAction::Allow);
+
+        // Mismatched SHA-256 misses cache even when volume/file_id/USN match.
+        assert!(
+            decoded
+                .lookup(
+                    0x0102_0304_0506_0708,
+                    [0xaa; 16],
+                    9_876_543,
+                    [0x99; 32],
+                    1_800_000_100,
+                    7,
+                )
+                .is_none()
+        );
 
         // Blocklist update invalidates all cached allows (#125).
         assert!(
@@ -436,6 +485,7 @@ mod tests {
                     0x0102_0304_0506_0708,
                     [0xaa; 16],
                     9_876_543,
+                    [0x11; 32],
                     1_800_000_100,
                     8,
                 )
@@ -449,6 +499,34 @@ mod tests {
                     0x0102_0304_0506_0708,
                     [0xaa; 16],
                     9_876_543,
+                    [0x11; 32],
+                    1_800_086_400,
+                    7,
+                )
+                .is_none()
+        );
+
+        // Clock rollback prior to snapshot creation or below monotonic floor fails closed.
+        assert!(
+            decoded
+                .lookup(
+                    0x0102_0304_0506_0708,
+                    [0xaa; 16],
+                    9_876_543,
+                    [0x11; 32],
+                    1_799_999_999,
+                    7,
+                )
+                .is_none()
+        );
+        assert!(
+            decoded
+                .lookup_with_floor(
+                    0x0102_0304_0506_0708,
+                    [0xaa; 16],
+                    9_876_543,
+                    [0x11; 32],
+                    1_800_000_100,
                     1_800_086_400,
                     7,
                 )
@@ -462,6 +540,7 @@ mod tests {
                     0x0102_0304_0506_0708,
                     [0xaa; 16],
                     9_876_544,
+                    [0x11; 32],
                     1_800_000_100,
                     7,
                 )

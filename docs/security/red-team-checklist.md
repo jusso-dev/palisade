@@ -41,22 +41,43 @@ The following enforcement boundaries MUST be disclosed honestly to operators and
    Code Integrity is available, Palisade runs in detect-only mode and marks the host
    `detect_only_not_protected`. Opt-in `post_start_terminate` explicitly emits
    `PostStartTerminateNonCompliant` and does not satisfy Essential Eight ML1 pre-execution requirements.
+5. **Pre-execution runtime wiring status for `#106`, `#107`, `#109`**:
+   - **DLL & hijack audit (`#104`)**: `DllEvaluator` is wired into the user-mode ETW image-load path
+     (`telemetry/eval.rs`) in audit-only mode when the driver is absent; pre-execution DLL blocking
+     relies on OS-native Code Integrity DLL rules or `#110` driver callbacks.
+   - **COM activation (`#107`)**: `ComRule` / `ComIndex` / proxy extractors are implemented and
+     wired for ETW `InprocServer32` audit attribution (`telemetry/eval.rs`); live pre-activation COM
+     blocking (`BYP-com-02`) awaits OS-native Code Integrity COM allowlist compilation integration.
+   - **Packaged apps (`#106`)**: `PackagedEvaluator` (rules, framework inheritance, alias validation,
+     and strict parsed-HTTPS-origin `.appinstaller` checks) is implemented and unit-tested; live
+     MSIX/AppX install and launch blocking (`BYP-pkg-01`, `BYP-pkg-02`) awaits OS-native Code
+     Integrity / AppX deployment boundary integration.
+   - **`.NET` reflective/dynamic loads (`#109`)**: `DotnetEvaluator`, NGEN cache detection, and
+     `DynamicCode3114Deduplicator` (wired into `eventlog/ingest.rs`) are implemented; live
+     pre-execution blocking of `Assembly.Load(byte[])` awaits the Windows AMSI provider DLL and/or
+     OS-native Code Integrity Dynamic Code Security (Option 19) wiring.
 
 ---
 
 ## Essential Eight Assessor Verification (`pal selftest e8`)
 
 Before running manual red-team checks, execute the built-in assessor self-test (`pal selftest e8`,
-implemented in `palisade-agent::health::selftest_e8`):
+registered in `palisade-cli` and dispatching to `palisade-agent --selftest-e8` /
+`palisade-agent::health::selftest_e8`):
 
 - Confirm no override session or maintenance window is active (the runner refuses by default unless
-  forced, in which case `representative: false` is recorded).
-- Confirm all 16 E8 file types (`.exe`, `.com`, `.dll`, `.ocx`, `.ps1`, `.bat`, `.cmd`, `.vbs`,
-  `.js`, `.wsf`, `.msi`, `.msp`, `.mst`, `.chm`, `.hta`, `.cpl`) return `blocked` across every
-  standard user-writable location (`BYP-e8-01`..`BYP-e8-16`).
+  `--force-non-representative` is passed, in which case `representative: false` is recorded).
+- Note the `execution_mode` field in the signed evidence report: offline CLI invocation runs in
+  `policy_simulation` mode (evaluating a single pinned `PolicyCache` snapshot across all 16 E8 file
+  types and both ISM-1870 / ISM-1871 location classes, returning `simulated_blocked` without
+  marking live ISM controls as `pass`). Live assessor sign-off requires a `live_execution` run on a
+  Windows VM where inert probes actually attempt OS execution.
+- `ISM-1870` (user profiles & temp) and `ISM-1871` (other locations) are assessed strictly from
+  their own location classes; `ISM-1582` (annual ruleset validation) is never marked `pass` from
+  probe results alone without independent governance validation evidence.
 - Verify the HMAC-SHA256 signature on the emitted JSON evidence artefact.
-- Run the negative control test (temporarily disable enforcement in a disposable lab VM) and verify
-  the suite fails and flags `ISM-1657: false`.
+- Run the negative control test (temporarily relax enforcement in a disposable lab VM) and verify
+  the suite fails and flags `ISM-1657: fail`.
 
 ---
 
@@ -81,7 +102,7 @@ implemented in `palisade-agent::health::selftest_e8`):
 | `AT-15` Enrolment abuse | T1078 | Enrolment unit/integration suite | `RT-enrol-01` | No | Implemented |
 | `AT-16` Malicious admin | T1098 | `BYP-update-01` | `RT-console-01`, `RT-console-02`, `RT-db-01`, `RT-signer-01`, `RT-signer-02` | No | Manual governance review |
 | `AT-17` Update channel compromise | T1195.002 | `BYP-update-01`..`BYP-update-06` | `RT-ci-01`, `RT-ci-02`, `RT-ci-03` | No | Implemented (TUF tests) |
-| `AT-18` Interpreter abuse | T1059.001, T1562.010, T1620 | `BYP-ps-01`..`BYP-ps-10`, `BYP-int-01`, `BYP-com-01`, `BYP-com-02`, `BYP-pkg-01`, `BYP-pkg-02` | Manual CLM + reflection + COM verification | No | User-mode controls ready |
+| `AT-18` Interpreter abuse | T1059.001, T1562.010, T1620 | `BYP-ps-01`..`BYP-ps-10`, `BYP-int-01`, `BYP-com-01`, `BYP-com-02`, `BYP-pkg-01`, `BYP-pkg-02` | Manual CLM + reflection + COM verification | No | Evaluators & audit hooks ready; pre-exec blocking pending native CI / AMSI / AppX integration |
 | `AT-19` Trust-source abuse | T1134.004, T1218.007 | `BYP-trust-01`..`BYP-trust-07` | Manual MSI custom-action & PPID spoof check | `BYP-trust-01/03/04/05/07` require `#110`/`#111` | Partial |
 
 ---

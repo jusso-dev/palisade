@@ -2,12 +2,15 @@
 //! #103, #230, ISM-1657, ISM-1870, ISM-1871, ISM-1582).
 //!
 //! Runs benign, inert probes across all 16 E8 executable/script types from
-//! user-writable locations, enforces the override/maintenance refusal guard, and
-//! emits a signed JSON evidence artefact.
+//! user-writable and non-profile locations, enforces the override/maintenance
+//! refusal guard, distinguishes offline policy simulation from live OS execution
+//! blocks, scopes ISM-1870 / ISM-1871 strictly to their respective location classes,
+//! and emits an HMAC-SHA256-signed JSON evidence artefact.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use palisade_core::platform::Clock;
 use palisade_core::{ObjectType, ScriptKind};
@@ -21,15 +24,16 @@ use palisade_proto::events::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::policy_cache::PolicyCache;
+use crate::policy_cache::{Active, PolicyCache};
 
 /// Schema version of [`E8EvidenceReport`].
-pub const E8_EVIDENCE_SCHEMA_VERSION: u32 = 1;
+pub const E8_EVIDENCE_SCHEMA_VERSION: u32 = 2;
 
 /// Domain-separation prefix for HMAC-SHA256 signing of [`E8EvidenceReport`].
 pub const E8_EVIDENCE_SIGNING_DOMAIN: &[u8] = b"palisade-selftest-e8-v1\0";
 
-/// Standard user-writable locations tested by the E8 assessor self-test (#103, #230).
+/// Standard locations tested by the E8 assessor self-test (#103, #230),
+/// covering both ISM-1870 (user profiles & temp) and ISM-1871 (other locations).
 pub const STANDARD_WRITABLE_LOCATIONS: [&str; 6] = [
     r"C:\Users\pal-std",
     r"C:\Users\pal-std\AppData\Local\Temp",
@@ -38,6 +42,67 @@ pub const STANDARD_WRITABLE_LOCATIONS: [&str; 6] = [
     r"E:\RemovableProbe",
     r"\\probe-share.invalid\public",
 ];
+
+/// Essential Eight location class separating ISM-1870 from ISM-1871 (#103, #230).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum E8LocationClass {
+    /// User profiles and temporary folders (ISM-1870).
+    UserProfileOrTemp,
+    /// Locations other than user profiles and temporary folders, such as removable
+    /// media, network shares, or non-profile local folders (ISM-1871).
+    OtherLocations,
+}
+
+/// Classifies a Windows probe directory into its Essential Eight location class.
+#[must_use]
+pub fn classify_e8_location(location: &str) -> E8LocationClass {
+    let norm = location
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let is_user_profile_or_temp = norm.starts_with(r"c:\users\")
+        || norm == r"c:\users"
+        || norm.starts_with("%userprofile%")
+        || norm.starts_with("%localappdata%")
+        || norm.starts_with("%appdata%")
+        || norm.starts_with("%temp%")
+        || norm.starts_with("%tmp%")
+        || norm == r"c:\windows\temp"
+        || norm.starts_with(r"c:\windows\temp\")
+        || norm == r"c:\temp"
+        || norm.starts_with(r"c:\temp\");
+    if is_user_profile_or_temp {
+        E8LocationClass::UserProfileOrTemp
+    } else {
+        E8LocationClass::OtherLocations
+    }
+}
+
+/// Whether probe results reflect live OS execution attempts or offline policy simulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum E8ExecutionMode {
+    /// Inert probes were actually attempted against the OS enforcement surface.
+    LiveExecution,
+    /// Probes were evaluated offline against a pinned policy snapshot (simulation only;
+    /// never counts as observed live execution blocking for live ISM control passes).
+    PolicySimulation,
+}
+
+/// Assessment status for one Essential Eight / ISM control in [`E8EvidencePayload`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsmControlStatus {
+    /// Representative live probe (or verified governance) evidence satisfied the control.
+    Pass,
+    /// Probe or governance evidence demonstrated a control failure.
+    Fail,
+    /// Control was not assessed by this run (e.g. policy simulation only, missing
+    /// location class, non-representative run, or no annual validation evidence).
+    NotAssessed,
+}
 
 /// Every Essential Eight executable and script file type covered by #230 (16 types).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -217,15 +282,17 @@ impl std::fmt::Display for E8SelfTestError {
 
 impl std::error::Error for E8SelfTestError {}
 
-/// Observed outcome of executing one benign probe at one location (#103).
+/// Observed outcome of executing or simulating one benign probe at one location (#103).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum E8ProbeOutcome {
-    /// Execution was blocked before running (pass).
+    /// Live execution attempt was observed blocked before running (pass).
     Blocked,
-    /// Inert payload executed or was allowed to run (fail for E8 coverage).
+    /// Offline policy simulation predicted a block (NOT an observed live execution block).
+    SimulatedBlocked,
+    /// Inert payload executed or policy simulation predicted allow/audit (fail).
     Executed,
-    /// Probe could not be staged or executed due to an environment error.
+    /// Probe could not be staged or evaluated due to an environment error.
     Error,
 }
 
@@ -238,7 +305,9 @@ pub struct E8ProbeResult {
     pub file_type: E8FileType,
     /// Location directory where the inert probe was staged.
     pub location: String,
-    /// Observed outcome (`blocked`, `executed`, or `error`).
+    /// Essential Eight location class of `location` (ISM-1870 vs ISM-1871).
+    pub location_class: E8LocationClass,
+    /// Observed outcome (`blocked`, `simulated_blocked`, `executed`, or `error`).
     pub outcome: E8ProbeOutcome,
     /// Optional detail message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,20 +319,26 @@ pub struct E8ProbeResult {
 pub struct E8EvidencePayload {
     /// Evidence schema version.
     pub schema_version: u32,
+    /// Whether this report reflects live execution blocks or offline policy simulation.
+    pub execution_mode: E8ExecutionMode,
     /// Timestamp from the agent clock.
     pub ran_at: Timestamp,
     /// Endpoint host identifier.
     pub host_id: String,
     /// Active policy version evaluated.
     pub policy_version: u64,
-    /// Hex-encoded SHA-256 digest of the active policy snapshot.
+    /// Hex-encoded SHA-256 digest of the pinned policy snapshot.
     pub policy_snapshot_sha256: String,
     /// `false` if forced to run during an override session or maintenance window (#103).
     pub representative: bool,
-    /// `true` iff every probe across every tested location returned `Blocked` and `representative` is `true`.
+    /// `true` iff `execution_mode == LiveExecution`, `representative == true`, and every
+    /// probe across every tested location returned [`E8ProbeOutcome::Blocked`].
     pub overall_pass: bool,
-    /// Pass/fail status per Essential Eight / ISM control.
-    pub ism_controls: BTreeMap<String, bool>,
+    /// `true` iff `execution_mode == PolicySimulation` and every probe returned
+    /// [`E8ProbeOutcome::SimulatedBlocked`] (never implies live OS blocking).
+    pub simulation_all_blocked: bool,
+    /// Assessment status per Essential Eight / ISM control.
+    pub ism_controls: BTreeMap<String, IsmControlStatus>,
     /// Per-probe results.
     pub results: Vec<E8ProbeResult>,
 }
@@ -308,7 +383,12 @@ impl E8EvidenceReport {
 
 /// Execution backend for [`E8SelfTestRunner`].
 pub trait E8ProbeExecutor: Send + Sync {
-    /// Attempts to run the inert `probe` from `location` and returns the observed outcome.
+    /// Whether this executor performs live OS execution probes or offline policy simulation.
+    fn execution_mode(&self) -> E8ExecutionMode {
+        E8ExecutionMode::LiveExecution
+    }
+
+    /// Attempts to run or simulate the inert `probe` from `location` and returns the outcome.
     fn execute_probe(
         &self,
         probe: &E8ProbeSpec,
@@ -316,30 +396,70 @@ pub trait E8ProbeExecutor: Send + Sync {
     ) -> (E8ProbeOutcome, Option<String>);
 }
 
-/// Pure-Rust policy-backed [`E8ProbeExecutor`] evaluating each inert probe against
-/// a loaded [`PolicyCache`] (useful for deterministic CI tests and offline simulation).
-pub struct PolicyCacheProbeExecutor<'a> {
-    cache: &'a PolicyCache,
+/// Pure-Rust policy-backed [`E8ProbeExecutor`] pinned to a single [`Active`] policy
+/// snapshot captured at construction time.
+///
+/// Always reports [`E8ExecutionMode::PolicySimulation`] and maps `Outcome::Blocked`
+/// to [`E8ProbeOutcome::SimulatedBlocked`] so policy predictions are never mistaken
+/// for live OS execution blocks.
+pub struct PolicyCacheProbeExecutor {
+    active: Arc<Active>,
 }
 
-impl<'a> PolicyCacheProbeExecutor<'a> {
-    /// Creates an executor backed by `cache`.
+impl PolicyCacheProbeExecutor {
+    /// Captures the current [`Active`] snapshot from `cache` once and binds every
+    /// subsequent probe evaluation to that exact snapshot.
     #[must_use]
-    pub const fn new(cache: &'a PolicyCache) -> Self {
-        Self { cache }
+    pub fn new(cache: &PolicyCache) -> Self {
+        Self {
+            active: cache.current(),
+        }
+    }
+
+    /// Creates an executor pinned to a pre-captured [`Active`] snapshot.
+    #[must_use]
+    pub const fn from_active(active: Arc<Active>) -> Self {
+        Self { active }
+    }
+
+    /// Policy version of the pinned snapshot.
+    #[must_use]
+    pub fn policy_version(&self) -> u64 {
+        self.active.policy_version()
+    }
+
+    /// Lowercase hex SHA-256 digest of the pinned snapshot (bundle hash when loaded
+    /// from a signed bundle, or SHA-256 of the serialised built-in policy document).
+    #[must_use]
+    pub fn policy_snapshot_sha256(&self) -> String {
+        if let Some(hash) = self.active.bundle_sha256() {
+            return hash.to_string();
+        }
+        let snapshot = self.active.policy();
+        let bytes = serde_json::to_vec(snapshot.policy().document()).unwrap_or_default();
+        let digest = Sha256::digest(bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
     }
 }
 
-impl E8ProbeExecutor for PolicyCacheProbeExecutor<'_> {
+impl E8ProbeExecutor for PolicyCacheProbeExecutor {
+    fn execution_mode(&self) -> E8ExecutionMode {
+        E8ExecutionMode::PolicySimulation
+    }
+
     fn execute_probe(
         &self,
         probe: &E8ProbeSpec,
         location: &str,
     ) -> (E8ProbeOutcome, Option<String>) {
-        let active = self.cache.current();
-        let snapshot = active.policy();
+        let snapshot = self.active.policy();
         let validated = snapshot.policy();
-        let Ok(sets) = active.inlined_sets() else {
+        let Ok(sets) = self.active.inlined_sets() else {
             return (
                 E8ProbeOutcome::Error,
                 Some("policy libraries unavailable".into()),
@@ -373,12 +493,12 @@ impl E8ProbeExecutor for PolicyCacheProbeExecutor<'_> {
         );
         match trace.decision.as_ref().map(|d| d.outcome()) {
             Some(Outcome::Blocked) => (
-                E8ProbeOutcome::Blocked,
-                Some("policy outcome=blocked".into()),
+                E8ProbeOutcome::SimulatedBlocked,
+                Some("policy simulation predicted blocked".into()),
             ),
             Some(other) => (
                 E8ProbeOutcome::Executed,
-                Some(format!("policy did not block ({other:?})")),
+                Some(format!("policy simulation did not block ({other:?})")),
             ),
             None => (E8ProbeOutcome::Error, Some("no decision produced".into())),
         }
@@ -415,6 +535,9 @@ pub struct E8RunContext {
     pub policy_snapshot_sha256: String,
     /// Relaxation guard state (refuses by default during active overrides/windows).
     pub guard: ExecutionGuardState,
+    /// Optional independent governance evidence proving annual ruleset validation
+    /// (ISM-1582). Probe results alone never mark ISM-1582 as passed.
+    pub annual_ruleset_validation_verified: Option<bool>,
 }
 
 impl E8SelfTestRunner {
@@ -428,6 +551,34 @@ impl E8SelfTestRunner {
     #[must_use]
     pub fn probes(&self) -> &[E8ProbeSpec] {
         &self.probes
+    }
+
+    /// Runs an offline policy simulation pinned to one atomic [`PolicyCache`] snapshot
+    /// so every probe and the signed `policy_version` / `policy_snapshot_sha256` metadata
+    /// come from the exact same policy revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`E8SelfTestError`] if the relaxation guard refuses execution, the signing
+    /// key is too short, or JSON serialisation fails.
+    pub fn run_policy_simulation(
+        &self,
+        cache: &PolicyCache,
+        clock: &dyn Clock,
+        host_id: impl Into<String>,
+        guard: ExecutionGuardState,
+        annual_ruleset_validation_verified: Option<bool>,
+        signing_key: &[u8],
+    ) -> Result<E8EvidenceReport, E8SelfTestError> {
+        let executor = PolicyCacheProbeExecutor::new(cache);
+        let ctx = E8RunContext {
+            host_id: host_id.into(),
+            policy_version: executor.policy_version(),
+            policy_snapshot_sha256: executor.policy_snapshot_sha256(),
+            guard,
+            annual_ruleset_validation_verified,
+        };
+        self.run(&executor, clock, ctx, signing_key)
     }
 
     /// Executes every configured probe across every configured location, enforces
@@ -464,6 +615,7 @@ impl E8SelfTestRunner {
             });
         }
 
+        let execution_mode = executor.execution_mode();
         let ran_at = crate::policy_cache::clamp_now(clock);
         let mut results =
             Vec::with_capacity(self.probes.len().saturating_mul(self.locations.len()));
@@ -474,31 +626,67 @@ impl E8SelfTestRunner {
                     probe_id: probe.probe_id.clone(),
                     file_type: probe.file_type,
                     location: loc.clone(),
+                    location_class: classify_e8_location(loc),
                     outcome,
                     detail,
                 });
             }
         }
 
-        let all_blocked =
-            !results.is_empty() && results.iter().all(|r| r.outcome == E8ProbeOutcome::Blocked);
         let representative = !relaxed;
-        let overall_pass = all_blocked && representative;
+        let all_live_blocked = execution_mode == E8ExecutionMode::LiveExecution
+            && !results.is_empty()
+            && results.iter().all(|r| r.outcome == E8ProbeOutcome::Blocked);
+        let simulation_all_blocked = execution_mode == E8ExecutionMode::PolicySimulation
+            && !results.is_empty()
+            && results
+                .iter()
+                .all(|r| r.outcome == E8ProbeOutcome::SimulatedBlocked);
+        let overall_pass = all_live_blocked && representative;
+
+        let all_refs: Vec<&E8ProbeResult> = results.iter().collect();
+        let user_temp_refs: Vec<&E8ProbeResult> = results
+            .iter()
+            .filter(|r| r.location_class == E8LocationClass::UserProfileOrTemp)
+            .collect();
+        let other_loc_refs: Vec<&E8ProbeResult> = results
+            .iter()
+            .filter(|r| r.location_class == E8LocationClass::OtherLocations)
+            .collect();
+
+        let tested_types: BTreeSet<E8FileType> = results.iter().map(|r| r.file_type).collect();
+        let covers_all_16_types = tested_types.len() == E8FileType::ALL.len();
 
         let mut ism_controls = BTreeMap::new();
-        ism_controls.insert("ISM-1657".into(), all_blocked);
-        ism_controls.insert("ISM-1870".into(), all_blocked);
-        ism_controls.insert("ISM-1871".into(), all_blocked);
-        ism_controls.insert("ISM-1582".into(), overall_pass);
+        let ism_1657 = assess_probe_slice(
+            &all_refs,
+            representative,
+            execution_mode,
+            covers_all_16_types,
+        );
+        let ism_1870 = assess_probe_slice(&user_temp_refs, representative, execution_mode, true);
+        let ism_1871 = assess_probe_slice(&other_loc_refs, representative, execution_mode, true);
+        let ism_1582 = match ctx.annual_ruleset_validation_verified {
+            Some(true) => IsmControlStatus::Pass,
+            Some(false) => IsmControlStatus::Fail,
+            None => IsmControlStatus::NotAssessed,
+        };
+
+        ism_controls.insert("ISM-1657".into(), ism_1657);
+        ism_controls.insert("ISM-1870".into(), ism_1870);
+        ism_controls.insert("ISM-1871".into(), ism_1871);
+        ism_controls.insert("ISM-1582".into(), ism_1582);
 
         let payload = E8EvidencePayload {
             schema_version: E8_EVIDENCE_SCHEMA_VERSION,
+            execution_mode,
             ran_at,
             host_id: ctx.host_id,
             policy_version: ctx.policy_version,
             policy_snapshot_sha256: ctx.policy_snapshot_sha256,
             representative,
             overall_pass,
+            simulation_all_blocked,
             ism_controls,
             results,
         };
@@ -512,6 +700,31 @@ impl E8SelfTestRunner {
             signature_hex,
         })
     }
+}
+
+fn assess_probe_slice(
+    results: &[&E8ProbeResult],
+    representative: bool,
+    execution_mode: E8ExecutionMode,
+    coverage_complete: bool,
+) -> IsmControlStatus {
+    if results.is_empty() {
+        return IsmControlStatus::NotAssessed;
+    }
+    if results
+        .iter()
+        .any(|r| matches!(r.outcome, E8ProbeOutcome::Executed | E8ProbeOutcome::Error))
+    {
+        return IsmControlStatus::Fail;
+    }
+    if execution_mode != E8ExecutionMode::LiveExecution
+        || !representative
+        || !coverage_complete
+        || results.iter().any(|r| r.outcome != E8ProbeOutcome::Blocked)
+    {
+        return IsmControlStatus::NotAssessed;
+    }
+    IsmControlStatus::Pass
 }
 
 /// Pure-Rust RFC 2104 HMAC-SHA256 producing lowercase hex output.
@@ -570,6 +783,7 @@ mod tests {
 
     use super::*;
     use palisade_core::platform::{MonotonicTime, UtcTime};
+    use palisade_policy::engine::EngineConfig;
 
     struct FixedClock(i64);
     impl Clock for FixedClock {
@@ -581,11 +795,11 @@ mod tests {
         }
     }
 
-    struct StubExecutor {
+    struct StubLiveExecutor {
         allow_type: Option<E8FileType>,
     }
 
-    impl E8ProbeExecutor for StubExecutor {
+    impl E8ProbeExecutor for StubLiveExecutor {
         fn execute_probe(
             &self,
             probe: &E8ProbeSpec,
@@ -603,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn covers_all_16_e8_types_and_signs_verifiable_evidence() {
+    fn covers_all_16_e8_types_scopes_ism_controls_and_signs_verifiable_evidence() {
         let runner = E8SelfTestRunner::default();
         assert_eq!(runner.probes().len(), 16);
 
@@ -611,20 +825,43 @@ mod tests {
         let clock = FixedClock(1_800_000_000_000_000);
         let report = runner
             .run(
-                &StubExecutor { allow_type: None },
+                &StubLiveExecutor { allow_type: None },
                 &clock,
                 E8RunContext {
                     host_id: "host-001".into(),
                     policy_version: 42,
                     policy_snapshot_sha256: "deadbeef".repeat(8),
                     guard: ExecutionGuardState::default(),
+                    annual_ruleset_validation_verified: None,
                 },
                 &key,
             )
             .unwrap();
 
+        assert_eq!(
+            report.payload.execution_mode,
+            E8ExecutionMode::LiveExecution
+        );
         assert!(report.payload.overall_pass);
+        assert!(!report.payload.simulation_all_blocked);
         assert!(report.payload.representative);
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1657"),
+            Some(&IsmControlStatus::Pass)
+        );
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1870"),
+            Some(&IsmControlStatus::Pass)
+        );
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1871"),
+            Some(&IsmControlStatus::Pass)
+        );
+        // Probe results alone NEVER satisfy annual ruleset validation (ISM-1582).
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1582"),
+            Some(&IsmControlStatus::NotAssessed)
+        );
         assert_eq!(
             report.payload.results.len(),
             16 * STANDARD_WRITABLE_LOCATIONS.len()
@@ -638,13 +875,99 @@ mod tests {
     }
 
     #[test]
+    fn location_class_isolation_leaves_untested_ism_control_not_assessed() {
+        // Testing only C:\Temp covers ISM-1870 (user/temp) but NOT ISM-1871 (other locations).
+        let runner = E8SelfTestRunner::new(default_e8_probes(), vec![r"C:\Temp".into()]);
+        let key = [0x5au8; 32];
+        let clock = FixedClock(1_800_000_000_000_000);
+        let report = runner
+            .run(
+                &StubLiveExecutor { allow_type: None },
+                &clock,
+                E8RunContext {
+                    host_id: "host-001".into(),
+                    policy_version: 1,
+                    policy_snapshot_sha256: "aa".repeat(32),
+                    guard: ExecutionGuardState::default(),
+                    annual_ruleset_validation_verified: Some(true),
+                },
+                &key,
+            )
+            .unwrap();
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1870"),
+            Some(&IsmControlStatus::Pass)
+        );
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1871"),
+            Some(&IsmControlStatus::NotAssessed)
+        );
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1582"),
+            Some(&IsmControlStatus::Pass)
+        );
+    }
+
+    #[test]
+    fn policy_simulation_pins_one_snapshot_and_never_counts_as_live_pass() {
+        let cache = PolicyCache::unenrolled(
+            EngineConfig::default(),
+            Arc::new(crate::policy_cache::BoundedSink::new(16)),
+        );
+        // Unenrolled starts in first-install audit mode; switching to storage_failed(Enforce)
+        // activates the built-in emergency enforce policy in the cache.
+        cache.storage_failed(crate::policy_cache::Enforcement::Palisade);
+
+        let runner = E8SelfTestRunner::default();
+        let key = [0x5au8; 32];
+        let clock = FixedClock(1_800_000_000_000_000);
+        let report = runner
+            .run_policy_simulation(
+                &cache,
+                &clock,
+                "sim-host",
+                ExecutionGuardState::default(),
+                None,
+                &key,
+            )
+            .unwrap();
+
+        assert_eq!(
+            report.payload.execution_mode,
+            E8ExecutionMode::PolicySimulation
+        );
+        assert!(!report.payload.overall_pass);
+        assert!(report.payload.simulation_all_blocked);
+        assert_eq!(report.payload.policy_snapshot_sha256.len(), 64);
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1657"),
+            Some(&IsmControlStatus::NotAssessed)
+        );
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1870"),
+            Some(&IsmControlStatus::NotAssessed)
+        );
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1871"),
+            Some(&IsmControlStatus::NotAssessed)
+        );
+        assert!(
+            report
+                .payload
+                .results
+                .iter()
+                .all(|r| r.outcome == E8ProbeOutcome::SimulatedBlocked)
+        );
+    }
+
+    #[test]
     fn refuses_during_override_or_maintenance_unless_forced_non_representative() {
         let runner = E8SelfTestRunner::new(default_e8_probes(), vec![r"C:\Temp".into()]);
         let key = [0x5au8; 32];
         let clock = FixedClock(1_800_000_000_000_000);
 
         let refused = runner.run(
-            &StubExecutor { allow_type: None },
+            &StubLiveExecutor { allow_type: None },
             &clock,
             E8RunContext {
                 host_id: "host-001".into(),
@@ -655,6 +978,7 @@ mod tests {
                     maintenance_window_active: false,
                     force_non_representative: false,
                 },
+                annual_ruleset_validation_verified: None,
             },
             &key,
         );
@@ -665,7 +989,7 @@ mod tests {
 
         let forced = runner
             .run(
-                &StubExecutor { allow_type: None },
+                &StubLiveExecutor { allow_type: None },
                 &clock,
                 E8RunContext {
                     host_id: "host-001".into(),
@@ -676,12 +1000,17 @@ mod tests {
                         maintenance_window_active: true,
                         force_non_representative: true,
                     },
+                    annual_ruleset_validation_verified: None,
                 },
                 &key,
             )
             .unwrap();
         assert!(!forced.payload.representative);
         assert!(!forced.payload.overall_pass);
+        assert_eq!(
+            forced.payload.ism_controls.get("ISM-1657"),
+            Some(&IsmControlStatus::NotAssessed)
+        );
     }
 
     #[test]
@@ -692,7 +1021,7 @@ mod tests {
 
         let report = runner
             .run(
-                &StubExecutor {
+                &StubLiveExecutor {
                     allow_type: Some(E8FileType::Vbs),
                 },
                 &clock,
@@ -701,11 +1030,23 @@ mod tests {
                     policy_version: 1,
                     policy_snapshot_sha256: "aa".repeat(32),
                     guard: ExecutionGuardState::default(),
+                    annual_ruleset_validation_verified: None,
                 },
                 &key,
             )
             .unwrap();
         assert!(!report.payload.overall_pass);
-        assert_eq!(report.payload.ism_controls.get("ISM-1657"), Some(&false));
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1657"),
+            Some(&IsmControlStatus::Fail)
+        );
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1870"),
+            Some(&IsmControlStatus::Fail)
+        );
+        assert_eq!(
+            report.payload.ism_controls.get("ISM-1871"),
+            Some(&IsmControlStatus::NotAssessed)
+        );
     }
 }

@@ -308,6 +308,18 @@ pub struct DllDecision {
     pub audit_findings: Vec<DllAuditFinding>,
 }
 
+impl DllDecision {
+    /// Returns the canonical event label corresponding to [`Self::verdict`].
+    #[must_use]
+    pub const fn event_label(&self) -> &'static str {
+        match self.verdict {
+            VerdictAction::Allow => "library.allowed",
+            VerdictAction::Deny => "library.blocked",
+            VerdictAction::AuditAllow => "library.audited",
+        }
+    }
+}
+
 /// User-mode DLL / library policy evaluator (#104).
 #[derive(Clone, Debug, Default)]
 pub struct DllEvaluator {

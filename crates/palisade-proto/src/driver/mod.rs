@@ -52,6 +52,9 @@ impl CapabilityLevel {
 pub enum ProtectionLabel {
     /// Active pre-execution enforcement matching the configured strategy.
     Protected,
+    /// Native Code Integrity layer is inactive under `layered` strategy;
+    /// verified kernel driver remains active without native defense-in-depth.
+    DegradedDriverOnly,
     /// Driver unavailable or degraded; OS-native Code Integrity remains enforcing.
     DegradedNativeOnly,
     /// Neither driver nor native enforcement is active; detect-only mode ("not protected").
@@ -101,6 +104,8 @@ pub enum CapabilityAlert {
     DriverAbsent,
     /// Driver is present but disconnected, ABI-mismatched, or degraded.
     DriverDegraded,
+    /// Native Code Integrity layer is inactive under `layered` strategy.
+    NativeCiInactive,
     /// Driver failure mode `fail_safe` is currently allowing uncached images.
     FailSafeActive,
     /// Verdict timeouts exceeded the configured health alert threshold.

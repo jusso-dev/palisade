@@ -536,9 +536,14 @@ impl VerdictRequest {
     }
 
     /// Copies a UTF-8 stream name into [`Self::stream_utf8`], returning `false` if too long.
+    ///
+    /// On success, sets [`REQUEST_FLAG_IS_ADS`] if `stream` is non-empty and clears it if
+    /// `stream` is empty. On failure, both the existing stream and flag are preserved unchanged.
     pub fn set_stream(&mut self, stream: &str) -> bool {
         if copy_utf8_field(stream, &mut self.stream_utf8, &mut self.stream_len) {
-            if !stream.is_empty() {
+            if stream.is_empty() {
+                self.flags &= !REQUEST_FLAG_IS_ADS;
+            } else {
                 self.flags |= REQUEST_FLAG_IS_ADS;
             }
             true
@@ -915,6 +920,17 @@ mod tests {
         assert_eq!(req.user_sid_str(), Some("S-1-5-21-100-200-300-1001"));
         assert_eq!(req.kind(), Some(AccessKind::Library));
         assert_ne!(req.flags & REQUEST_FLAG_IS_ADS, 0);
+
+        // Failed overlong stream write leaves existing stream and ADS flag unchanged.
+        let overlong = "s".repeat(MAX_ABI_STREAM_BYTES + 1);
+        assert!(!req.set_stream(&overlong));
+        assert_eq!(req.stream_str(), Some("payload.exe"));
+        assert_ne!(req.flags & REQUEST_FLAG_IS_ADS, 0);
+
+        // Clearing the stream clears REQUEST_FLAG_IS_ADS.
+        assert!(req.set_stream(""));
+        assert_eq!(req.stream_str(), Some(""));
+        assert_eq!(req.flags & REQUEST_FLAG_IS_ADS, 0);
 
         let reply = VerdictReply::new(99, VerdictAction::Deny, 7, 3);
         assert_eq!(reply.verdict_action(), Some(VerdictAction::Deny));

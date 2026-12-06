@@ -544,6 +544,7 @@ scenarios:
     technique: T1559.001
     requires_driver: false
     pure_rust_check: com_clsid_allowlist
+    notes: "Pure-Rust evaluator and ETW InprocServer32 audit attribution verified here; live pre-activation blocking pending native CI COM allowlist integration (#107)."
     preconditions: { policy_fixture: e8-strict, tamper_level: moderate, user_type: standard, mode: enforce }
     steps: ["Instantiate non-allowlisted CLSID via New-Object -ComObject / CreateObject"]
     expected: { outcome: blocked, event_type: com.blocked, fields: { provider: script_host } }
@@ -555,6 +556,7 @@ scenarios:
     technique: T1204.002
     requires_driver: false
     pure_rust_check: packaged_developer_sideload_blocked
+    notes: "Pure-Rust PackagedEvaluator verified here; live MSIX/AppX install/launch blocking pending OS-native Code Integrity and AppX deployment integration (#106)."
     preconditions: { policy_fixture: e8-strict, tamper_level: moderate, user_type: standard, mode: enforce }
     steps: ["Attempt Add-AppxPackage with Developer signature kind or loose folder registration"]
     expected: { outcome: blocked, event_type: packaged.blocked, fields: { reason: developer_sideloading_blocked } }
@@ -566,6 +568,7 @@ scenarios:
     technique: T1546
     requires_driver: false
     pure_rust_check: packaged_alias_hijack_blocked
+    notes: "Pure-Rust AppExecLink alias verification tested here; live launch boundary blocking pending OS-native Code Integrity / AppX integration (#106)."
     preconditions: { policy_fixture: e8-strict, tamper_level: moderate, user_type: standard, mode: enforce }
     steps: ["Resolve tampered AppExecLink reparse point whose target escapes installed package folder"]
     expected: { outcome: blocked, event_type: packaged.blocked, fields: { alias_error: target_mismatch } }
