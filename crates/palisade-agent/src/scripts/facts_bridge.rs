@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use palisade_core::path::VolumeMap;
 use palisade_fileid::identity::FileIdentity;
@@ -431,6 +431,36 @@ impl ScriptFactsBridge {
         trace_id: TraceId,
         second_look: Option<&'a dyn Fn() -> Option<&'a Evaluator<'a>>>,
     ) -> ScriptAdapterDecision {
+        let started = Instant::now();
+        let deadline = self.timeout.duration();
+        self.evaluate_with_expiry(
+            invocation,
+            target_identities,
+            settings,
+            evaluator,
+            variables,
+            volumes,
+            device_state,
+            trace_id,
+            second_look,
+            &mut || started.elapsed() >= deadline,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_with_expiry<'a>(
+        &self,
+        invocation: &ScriptInvocation,
+        target_identities: &BTreeMap<String, TargetIdentityOverride>,
+        settings: &ScriptSettings,
+        evaluator: &Evaluator<'_>,
+        variables: &PathVariables,
+        volumes: &VolumeMap,
+        device_state: &DeviceState,
+        trace_id: TraceId,
+        second_look: Option<&'a dyn Fn() -> Option<&'a Evaluator<'a>>>,
+        is_expired: &mut dyn FnMut() -> bool,
+    ) -> ScriptAdapterDecision {
         let Some((adapter, proc_match)) = self.adapters.resolve(invocation) else {
             return ScriptAdapterDecision {
                 outcome: ScriptDecisionOutcome::UncontrolledHost,
@@ -462,9 +492,6 @@ impl ScriptFactsBridge {
                 second_look_performed: false,
             };
         };
-
-        let started = Instant::now();
-        let deadline = self.timeout.duration();
 
         let extraction = adapter.extract(invocation, proc_match);
         let mut base_guard_findings =
@@ -553,7 +580,7 @@ impl ScriptFactsBridge {
         {
             let guard_script_type = guard_findings[guard_idx].script_type.clone();
             let refreshed_eval = refresh_fn();
-            if started.elapsed() >= deadline {
+            if is_expired() {
                 let effective_timeout_mode = stricter_mode(timeout_effective_mode, guard_mode);
                 let timeout_script_type =
                     if mode_rank(guard_mode) >= mode_rank(timeout_effective_mode) {
@@ -611,7 +638,7 @@ impl ScriptFactsBridge {
             };
         }
 
-        if started.elapsed() >= deadline {
+        if is_expired() {
             return self.decide_timeout(invocation, &primary_type, timeout_effective_mode);
         }
 
@@ -625,8 +652,7 @@ impl ScriptFactsBridge {
             &context,
             device_state,
             trace_id,
-            started,
-            deadline,
+            is_expired,
         );
         if initial_eval.timed_out {
             if let Some(blocking_dec) = completed_block_on_timeout(
@@ -663,7 +689,7 @@ impl ScriptFactsBridge {
             && let Some(refresh_fn) = second_look
         {
             let refreshed_eval = refresh_fn();
-            if started.elapsed() >= deadline {
+            if is_expired() {
                 if let Some(blocking_dec) = completed_block_on_timeout(
                     adapter.as_ref(),
                     self.surface,
@@ -729,15 +755,20 @@ impl ScriptFactsBridge {
                     &context,
                     device_state,
                     trace_id,
-                    started,
-                    deadline,
+                    is_expired,
                 );
                 if refreshed.timed_out {
+                    // Combine already-refreshed verdicts with any un-refreshed initial
+                    // verdicts so a second-look timeout under `FailOpen` never turns an
+                    // un-refreshed initial `Blocked` target into `TimeoutAllowed`.
+                    let mut combined_verdicts = refreshed.verdicts;
+                    let refreshed_count = combined_verdicts.len();
+                    combined_verdicts.extend(target_verdicts.into_iter().skip(refreshed_count));
                     if let Some(blocking_dec) = completed_block_on_timeout(
                         adapter.as_ref(),
                         self.surface,
                         self.timeout.on_timeout,
-                        &refreshed.verdicts,
+                        &combined_verdicts,
                         guard_findings,
                         obfuscation_flags,
                         attribution,
@@ -1175,12 +1206,11 @@ fn evaluate_targets(
     context: &EvaluationContext,
     device_state: &DeviceState,
     trace_id: TraceId,
-    started: Instant,
-    deadline: Duration,
+    is_expired: &mut dyn FnMut() -> bool,
 ) -> TargetEvalOutcome {
     let mut verdicts = Vec::with_capacity(targets.len());
     for target in targets {
-        if started.elapsed() >= deadline {
+        if is_expired() {
             return TargetEvalOutcome {
                 verdicts,
                 timed_out: true,
@@ -1200,7 +1230,7 @@ fn evaluate_targets(
                 matched_rule_name: None,
                 reason: "Script type enforcement mode is disabled.".to_owned(),
             });
-            if started.elapsed() >= deadline {
+            if is_expired() {
                 return TargetEvalOutcome {
                     verdicts,
                     timed_out: true,
@@ -1230,7 +1260,7 @@ fn evaluate_targets(
                 matched_rule_name: None,
                 reason: "Policy engine returned no decision (disabled mode).".to_owned(),
             });
-            if started.elapsed() >= deadline {
+            if is_expired() {
                 return TargetEvalOutcome {
                     verdicts,
                     timed_out: true,
@@ -1293,7 +1323,7 @@ fn evaluate_targets(
             matched_rule_name,
             reason,
         });
-        if started.elapsed() >= deadline {
+        if is_expired() {
             return TargetEvalOutcome {
                 verdicts,
                 timed_out: true,
@@ -2017,46 +2047,174 @@ mod tests {
         );
         assert_eq!(cmd_timeout.outcome, ScriptDecisionOutcome::TimeoutBlocked);
 
-        // 2. Partial mandatory Blocked verdict survives FailOpen timeout on later targets.
-        let partial_verdicts = vec![TargetEvaluationVerdict {
-            target: r"C:\Temp\bad.vbs".to_owned(),
-            script_type: ScriptTypeId::VBSCRIPT.to_owned(),
-            kind: TargetKind::File,
-            effective_mode: EffectiveScriptMode::Enforce,
-            outcome: ScriptDecisionOutcome::Blocked,
-            is_mandatory_deny: true,
-            matched_rule_id: Some("mandatory-rule-1".to_owned()),
-            matched_rule_name: None,
-            reason: "Mandatory deny".to_owned(),
-        }];
-        let preserved = completed_block_on_timeout(
-            &super::super::adapters::WshAdapter,
-            EnforcementSurface::KernelPreCreate,
-            TimeoutAction::FailOpen,
-            &partial_verdicts,
-            Vec::new(),
-            Vec::new(),
-            ScriptAttribution {
-                adapter_id: "wsh".to_owned(),
-                processor_id: None,
-                processor_image_path: r"C:\Windows\System32\wscript.exe".to_owned(),
-                processor_file_name: "wscript.exe".to_owned(),
-                processor_is_renamed: false,
-                processor_is_relocated: false,
-                pid: 731,
-                start_time_ms: 0,
-                user_sid: None,
-                is_admin: false,
-                parent_file_name: None,
-                creator_file_name: None,
-                logical_parent_file_name: None,
-                target_summaries: Vec::new(),
-                target_hashes: Vec::new(),
+        // 2a. End-to-end initial mandatory deny followed by timeout under FailOpen:
+        //     target 1 (`bad.msi`) matches a mandatory deny rule, then the budget expires
+        //     before target 2 (`second.mst`) starts -> FailOpen MUST preserve `Blocked`.
+        let bad_msi_sha = "1".repeat(64);
+        let second_mst_sha = "2".repeat(64);
+        let mand_rs_id = RuleSetId::from(test_uuid(40));
+        let mand_rule = Rule {
+            id: RuleId::from(test_uuid(41)),
+            display_id: None,
+            name: "Mandatory block bad.msi".to_owned(),
+            description: None,
+            enabled: true,
+            activates_at: None,
+            expires_at: None,
+            on_expire: OnExpire::default(),
+            object_types: Vec::new(),
+            match_: Match::Criterion(Criterion::new(
+                Field::HashSha256,
+                Operator::Equals,
+                [bad_msi_sha.clone()],
+            )),
+            catch_all: false,
+            attribute: false,
+            action: Action::Deny(palisade_policy::model::DenyOptions::default()),
+            effects: Effects::default(),
+            order: None,
+            priority: None,
+            enforcement_override: EnforcementOverride::Inherit,
+            scope: None,
+            metadata: RuleMetadata::default(),
+        };
+        let mut mand_doc = empty_pol.document().clone();
+        mand_doc.policy.rule_sets.push(mand_rs_id);
+        mand_doc.rule_sets.push(RuleSet {
+            id: mand_rs_id,
+            name: "Mandatory Deny".to_owned(),
+            description: None,
+            version: None,
+            kind: RuleSetKind::Blocklist,
+            mandatory: true,
+            os: Os::Windows,
+            read_only: false,
+            hidden: false,
+            mode_override: None,
+            allow_child_suppress: None,
+            category_path: None,
+            band: 0,
+            rules: vec![mand_rule],
+            metadata: Metadata::default(),
+        });
+        let mand_pol = mand_doc.validate().unwrap();
+        let mand_eval = Evaluator::new(&mand_pol).unwrap();
+        let fail_open_bridge = ScriptFactsBridge::builtin()
+            .with_timeout(TimeoutPolicy::new(250, TimeoutAction::FailOpen));
+        let msi_two_targets = ScriptInvocation {
+            pid: 731,
+            image_path: r"C:\Windows\System32\msiexec.exe".to_owned(),
+            command_line: r"msiexec.exe /i C:\Apps\bad.msi TRANSFORMS=C:\Apps\second.mst"
+                .to_owned(),
+            is_admin: true,
+            ..Default::default()
+        };
+        let mut msi_ids = BTreeMap::new();
+        msi_ids.insert(
+            r"C:\Apps\bad.msi".to_owned(),
+            TargetIdentityOverride {
+                sha256: Some(bad_msi_sha),
+                ..Default::default()
             },
-            false,
-        )
-        .expect("completed mandatory deny must survive FailOpen timeout");
-        assert_eq!(preserved.outcome, ScriptDecisionOutcome::Blocked);
+        );
+        msi_ids.insert(
+            r"C:\Apps\second.mst".to_owned(),
+            TargetIdentityOverride {
+                sha256: Some(second_mst_sha.clone()),
+                ..Default::default()
+            },
+        );
+        let enforce_settings = ScriptSettings {
+            mode: ScriptMasterMode::Enforce,
+            ..Default::default()
+        };
+        // Expiry sequence: check #1 (pre-evaluate_targets) = false, check #2 (before target 1) = false,
+        // check #3 (after target 1 completes!) = true -> target 1 mandatory Blocked, target 2 never runs.
+        let mut checks_mand = 0usize;
+        let mand_timeout_dec = fail_open_bridge.evaluate_with_expiry(
+            &msi_two_targets,
+            &msi_ids,
+            &enforce_settings,
+            &mand_eval,
+            &PathVariables::new(),
+            &VolumeMap::default(),
+            &enforce_state,
+            TraceId([120; 16]),
+            None,
+            &mut || {
+                checks_mand += 1;
+                checks_mand >= 3
+            },
+        );
+        assert_eq!(
+            mand_timeout_dec.outcome,
+            ScriptDecisionOutcome::Blocked,
+            "completed mandatory deny must survive FailOpen timeout on later target"
+        );
+        assert_eq!(mand_timeout_dec.target_verdicts.len(), 1);
+        assert!(mand_timeout_dec.target_verdicts[0].is_mandatory_deny);
+
+        // 2b. End-to-end second-look timeout under FailOpen:
+        //     Initial pass evaluates target 1 (`good.msi` -> Allowed) and target 2 (`bad.mst` -> Blocked).
+        //     Second-look refresh returns `fresh_eval` (still allowing `good.msi`, blocking `bad.mst`),
+        //     and the budget expires after re-evaluating target 1 BEFORE target 2 is re-evaluated.
+        //     FailOpen MUST preserve the un-refreshed initial `Blocked` verdict on target 2!
+        let good_msi_sha = "3".repeat(64);
+        let stale_pol = policy_allowing_sha(&good_msi_sha);
+        let stale_eval = Evaluator::new(&stale_pol).unwrap();
+        let fresh_pol = policy_allowing_sha(&good_msi_sha);
+        let fresh_eval = Evaluator::new(&fresh_pol).unwrap();
+        let msi_second_look = ScriptInvocation {
+            pid: 731,
+            image_path: r"C:\Windows\System32\msiexec.exe".to_owned(),
+            command_line: r"msiexec.exe /i C:\Apps\good.msi TRANSFORMS=C:\Apps\bad.mst".to_owned(),
+            is_admin: true,
+            ..Default::default()
+        };
+        let mut sl_ids = BTreeMap::new();
+        sl_ids.insert(
+            r"C:\Apps\good.msi".to_owned(),
+            TargetIdentityOverride {
+                sha256: Some(good_msi_sha),
+                ..Default::default()
+            },
+        );
+        sl_ids.insert(
+            r"C:\Apps\bad.mst".to_owned(),
+            TargetIdentityOverride {
+                sha256: Some(second_mst_sha),
+                ..Default::default()
+            },
+        );
+        let refresh_ok = || Some(&fresh_eval);
+        // Expiry checks:
+        // 1: pre-initial evaluate_targets (false)
+        // 2..=5: initial target 1 before/after + target 2 before/after (false)
+        // 6: post-refresh_fn (false)
+        // 7: refreshed target 1 before (false)
+        // 8: refreshed target 1 after -> true! (target 2 never re-evaluated!)
+        let mut checks_sl = 0usize;
+        let sl_timeout_dec = fail_open_bridge.evaluate_with_expiry(
+            &msi_second_look,
+            &sl_ids,
+            &enforce_settings,
+            &stale_eval,
+            &PathVariables::new(),
+            &VolumeMap::default(),
+            &enforce_state,
+            TraceId([121; 16]),
+            Some(&refresh_ok),
+            &mut || {
+                checks_sl += 1;
+                checks_sl >= 8
+            },
+        );
+        assert!(sl_timeout_dec.second_look_performed);
+        assert_eq!(
+            sl_timeout_dec.outcome,
+            ScriptDecisionOutcome::Blocked,
+            "second-look timeout under FailOpen must preserve un-refreshed initial Blocked verdict"
+        );
 
         // 3. Final-target deadline check: evaluate_targets returns `timed_out == true` when
         //    deadline has already elapsed after evaluating the final target.
@@ -2076,22 +2234,23 @@ mod tests {
             python_stub_report: None,
             wsf_external_refs: Vec::new(),
         }];
+        let mut post_target_calls = 0usize;
         let res_post_deadline = evaluate_targets(
             &zero_targets,
             &BTreeMap::new(),
-            &ScriptSettings {
-                mode: ScriptMasterMode::Enforce,
-                ..Default::default()
-            },
+            &enforce_settings,
             &empty_eval,
             &PathVariables::new(),
             &VolumeMap::default(),
             &EvaluationContext::new(),
             &enforce_state,
             TraceId([13; 16]),
-            Instant::now(),
-            Duration::from_nanos(1),
+            &mut || {
+                post_target_calls += 1;
+                post_target_calls >= 2
+            },
         );
+        assert_eq!(res_post_deadline.verdicts.len(), 1);
         assert!(res_post_deadline.timed_out);
 
         // 4. SignedOnly uses authoritative inspected JAR digest (identity.sha256) rather than
