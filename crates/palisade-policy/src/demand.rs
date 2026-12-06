@@ -28,7 +28,7 @@ use crate::model::{Field, FieldClass};
 pub struct FactSet(u32);
 
 /// The hash fields, in the order of their bits in a [`FactSet`].
-const HASH_FIELDS: [Field; 10] = [
+const HASH_FIELDS: [Field; 11] = [
     Field::HashSha256,
     Field::HashSha384,
     Field::HashSha512,
@@ -37,6 +37,7 @@ const HASH_FIELDS: [Field; 10] = [
     Field::HashPageSha256,
     Field::HashPageSha1,
     Field::HashMsiFuzzySha256,
+    Field::HashScriptNormalisedSha256,
     Field::HashSha1,
     Field::HashMd5,
 ];
@@ -53,17 +54,17 @@ impl FactSet {
     /// Every hash field, one class each.
     pub const HASHES: Self = Self(((1 << HASH_FIELDS.len()) - 1) << HASH_SHIFT);
     /// The signatures and their signers (`signer.*` criteria).
-    pub const SIGNERS: Self = Self(1 << 12);
+    pub const SIGNERS: Self = Self(1 << 13);
     /// The version resource strings (`meta.*` criteria).
-    pub const METADATA: Self = Self(1 << 13);
+    pub const METADATA: Self = Self(1 << 14);
     /// Whether users can write the file or a directory above it
     /// ([`PathFact::user_writable`](crate::facts::PathFact::user_writable)).
     /// Rules that let an object run, trust it or exclude it need it for
     /// every path criterion.
-    pub const PATH_ACL: Self = Self(1 << 14);
+    pub const PATH_ACL: Self = Self(1 << 15);
     /// The opened file's volume, including its drive type, bus and network
     /// classification. These are queried alongside the path ACL by fileid.
-    pub const VOLUME: Self = Self(1 << 15);
+    pub const VOLUME: Self = Self(1 << 16);
     /// What the agent knows when an event arrives. Always taken as
     /// computed.
     pub const CHEAP: Self = Self(Self::PATH.0 | Self::CONTEXT.0);

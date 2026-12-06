@@ -313,6 +313,12 @@
       "mandatory_deny_matched"
     ]
   },
+  "suppressed_relaxations": [
+    {
+      "kind": "allow_rule",
+      "id": "R-000001"
+    }
+  ],
   "omitted": {
     "matched": 0,
     "near_misses": 0,

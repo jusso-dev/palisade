@@ -676,7 +676,14 @@ fn finish_with(
 /// Upper-cases a string using the standard Windows 7+ NTFS `$UpCase` table.
 #[must_use]
 pub fn fold_case(s: &str) -> String {
-    palisade_core::upcase::fold(s)
+    palisade_core::upcase::fold_with_table(s, None)
+}
+
+/// Upper-cases a string using the supplied validated volume `$UpCase` table,
+/// or the standard Windows 7+ table when `table` is `None` (#397).
+#[must_use]
+pub fn fold_case_with_table(s: &str, table: Option<&palisade_core::upcase::UpcaseTable>) -> String {
+    palisade_core::upcase::fold_with_table(s, table)
 }
 
 impl NormalizedPath {

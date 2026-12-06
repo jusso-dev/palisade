@@ -680,6 +680,20 @@ fn hash_context_fact(ctx: &EvaluationContext, field: Field, seed: &KeySeed, h: &
         Some(ContextFact::Minute(m)) => (12u8, m).hash(h),
         Some(ContextFact::Date(d)) => (13u8, d).hash(h),
         Some(ContextFact::Args(a)) => (14u8, a).hash(h),
+        Some(ContextFact::TextList(items)) => (15u8, items).hash(h),
+        Some(ContextFact::Ancestors(proc_ctx, attr)) => {
+            16u8.hash(h);
+            for a in proc_ctx
+                .ancestors
+                .iter()
+                .take(crate::context::MAX_ANCESTOR_DEPTH)
+            {
+                a.attr(attr).hash(h);
+            }
+            proc_ctx.parent.attr(attr).hash(h);
+            proc_ctx.grandparent.attr(attr).hash(h);
+            proc_ctx.creator.attr(attr).hash(h);
+        }
     }
 }
 

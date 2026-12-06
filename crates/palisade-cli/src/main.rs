@@ -22,6 +22,7 @@ mod policy_lint;
 mod policy_validate;
 mod recommend;
 mod scan;
+mod scripts;
 mod unlock;
 mod update;
 mod verify;
@@ -72,8 +73,18 @@ enum Command {
     Inbox(inbox::Inbox),
     /// Run, list, inspect, accept and dismiss rule recommendations on the admin listener.
     Recommend(recommend::Recommend),
-    /// Verify a release MSI against signed update metadata, provenance and its SBOM offline.
+    /// Verify a release MSI or inspect and verify a script offline (`pal verify script`).
     Verify(verify::Args),
+    /// List and inspect built-in and custom script types and processors (#92).
+    ScriptTypes {
+        #[command(subcommand)]
+        command: scripts::ScriptTypesCommand,
+    },
+    /// Test command-line normalisation, script target extraction, and argument/LOLBin rules (#99).
+    Rule {
+        #[command(subcommand)]
+        command: scripts::RuleCommand,
+    },
     /// Sign and verify the signed update manifest of a release.
     Update {
         #[command(subcommand)]
@@ -904,6 +915,8 @@ fn main() -> ExitCode {
         Command::Recommend(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Verify(args) => verify::run(args),
+        Command::ScriptTypes { command } => scripts::run_script_types(command),
+        Command::Rule { command } => scripts::run_rule(command),
         Command::Update { command } => update::run(command),
         Command::Unlock { command } => unlock::run(command),
         Command::Pki { command } => pki::run(command),

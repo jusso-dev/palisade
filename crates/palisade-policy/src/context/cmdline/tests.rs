@@ -241,4 +241,96 @@ proptest! {
     fn simple_arguments_round_trip(args in prop::collection::vec("[A-Za-z0-9._:/=-]{1,12}", 1..8)) {
         prop_assert_eq!(split_args(&args.join(" ")), args);
     }
+
+    #[test]
+    fn normalize_cmdline_is_bounded_and_never_panics(line in ".{0,200}") {
+        let n = normalize_cmdline(&line, None);
+        prop_assert!(n.args.len() <= line.len() + 1);
+        // Normalising the already-normalised text is stable on dash folding.
+        prop_assert_eq!(normalize_dashes(&n.normalized), n.normalized);
+    }
+}
+
+#[test]
+fn cmd_caret_and_quote_obfuscation_is_stripped() {
+    assert_eq!(
+        strip_cmd_obfuscation(r#"p^o^w^e^r^s^h^e^l^l -e^n^c AAAA"#),
+        "powershell -enc AAAA"
+    );
+    assert_eq!(
+        strip_cmd_obfuscation(r#"c""m""d /c w^h^o^a^m^i"#),
+        "cmd /c whoami"
+    );
+    // Carets inside quotes are preserved literally by cmd.exe.
+    assert_eq!(strip_cmd_obfuscation(r#"echo "a^b""#), r#"echo "a^b""#);
+
+    let norm = normalize_cmdline(
+        r#"cmd.exe /c p^o^w^e^r^s^h^e^l^l -e^n^c SQBFAFgA"#,
+        Some("cmd.exe"),
+    );
+    assert_eq!(
+        norm.args,
+        vec!["cmd.exe", "/c", "powershell", "-enc", "SQBFAFgA"]
+    );
+}
+
+#[test]
+fn unicode_dashes_and_powershell_abbreviations_canonicalize_by_edition() {
+    use base64::Engine as _;
+    let payload = "Write-Output 'hi'";
+    let utf16: Vec<u8> = payload.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(utf16);
+
+    for raw in [
+        format!("powershell.exe -eNc {b64}"),
+        format!("powershell.exe \u{2013}enc {b64}"),
+        format!("powershell.exe \u{2014}ec {b64}"),
+        format!("powershell.exe \u{2015}e {b64}"),
+        format!("powershell.exe /e {b64}"),
+        format!("pwsh.exe -EncodedCommand {b64}"),
+    ] {
+        let norm = normalize_cmdline(&raw, None);
+        assert!(
+            norm.param_keys.iter().any(|k| k == "EncodedCommand"),
+            "missing EncodedCommand for {raw:?}: {:?}",
+            norm.param_keys
+        );
+        assert_eq!(norm.decoded_text.as_deref(), Some(payload), "for {raw:?}");
+    }
+
+    // Version-aware differences: -Version exists in Windows PowerShell 5.1, not PS 7.
+    assert_eq!(
+        canonicalize_powershell_param("-v", PowerShellEdition::WindowsPowerShell51),
+        Some("Version")
+    );
+    assert_eq!(
+        canonicalize_powershell_param("-v", PowerShellEdition::PowerShell7),
+        Some("Version")
+    );
+    assert_eq!(
+        canonicalize_powershell_param("-c", PowerShellEdition::WindowsPowerShell51),
+        Some("Command")
+    );
+    assert_eq!(
+        canonicalize_powershell_param("-ep", PowerShellEdition::WindowsPowerShell51),
+        Some("ExecutionPolicy")
+    );
+    assert_eq!(
+        canonicalize_powershell_param("-nop", PowerShellEdition::PowerShell7),
+        Some("NoProfile")
+    );
+    assert_eq!(
+        canonicalize_powershell_param("-w", PowerShellEdition::PowerShell7),
+        Some("WindowStyle")
+    );
+}
+
+#[test]
+fn utf8_base64_fallback_decodes_cleanly() {
+    use base64::Engine as _;
+    let b64_utf8 = base64::engine::general_purpose::STANDARD.encode("Get-Process");
+    assert_eq!(
+        decode_base64_utf8(&b64_utf8).as_deref(),
+        Some("Get-Process")
+    );
 }

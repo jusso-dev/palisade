@@ -27,7 +27,11 @@ pub use path::{
     Stream, fold_case, normalize_nt, normalize_win32,
 };
 pub use sid::{Sid, SidError};
-pub use upcase::{STANDARD_UPCASE_CRC, VolumeUpcase, parse_upcase_info};
+pub use upcase::{
+    DataRun, ReadUpcaseError, STANDARD_UPCASE_CRC, UpcaseDataLocation, UpcaseError, UpcaseTable,
+    VolumeClusterReader, VolumeTableResult, VolumeUpcase, fold_with_table, load_volume_upcase,
+    parse_data_runs, parse_upcase_data, parse_upcase_info, read_upcase_table,
+};
 pub use vars::{KnownFolders, PathVariable, path_variables_matched};
 pub use volume::{
     BusType, DriveType, FsType, HotplugInfo, LocationClass, NetworkEvidence, StorageDevice,

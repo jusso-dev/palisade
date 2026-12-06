@@ -152,7 +152,25 @@ fn full() -> EvaluationContext {
                 "bb",
                 "Acme Corp",
             ),
-            ..ProcessContext::with_command_line("a.exe x")
+            creator: ancestor(
+                r"C:\Program Files\Acme\creator.exe",
+                "creator.exe",
+                "cc",
+                "Acme Corp",
+            ),
+            logical_parent: ancestor(
+                r"C:\Program Files\Acme\logical.exe",
+                "logical.exe",
+                "dd",
+                "Acme Corp",
+            ),
+            ancestors: vec![ancestor(
+                r"C:\Program Files\Acme\root.exe",
+                "root.exe",
+                "ee",
+                "Acme Corp",
+            )],
+            ..ProcessContext::with_command_line("powershell.exe -enc SQBFAFgA")
         },
         ..EvaluationContext::default()
     }
@@ -218,7 +236,7 @@ fn negated(c: &Criterion) -> Option<Criterion> {
 fn every_context_field_is_unknown_and_ignores_object_facts() {
     let (empty, collected) = (EvaluationContext::new(), full());
     let fields: Vec<Field> = Field::ALL.into_iter().filter(|f| f.is_context()).collect();
-    assert_eq!(fields.len(), 55);
+    assert_eq!(fields.len(), 70);
     for field in fields {
         let base = sample(field);
         for c in std::iter::once(base.clone()).chain(negated(&base)) {

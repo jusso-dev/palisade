@@ -1516,6 +1516,12 @@ dependencies = [
 [[package]]
 name = "palisade-console"
 version = "0.1.0"
+dependencies = [
+ "palisade-proto",
+ "serde",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "palisade-core"
@@ -1593,7 +1599,9 @@ dependencies = [
  "base64 0.23.1",
  "boon",
  "cryptoki",
+ "form_urlencoded",
  "insta",
+ "jiff",
  "palisade-core",
  "palisade-fileid",
  "palisade-policy",
@@ -1610,6 +1618,7 @@ dependencies = [
  "time",
  "tonic",
  "tonic-prost",
+ "unicode-normalization",
  "zeroize",
 ]
 
@@ -1657,6 +1666,9 @@ name = "palisade-tray"
 version = "0.1.0"
 dependencies = [
  "palisade-core",
+ "palisade-proto",
+ "serde",
+ "serde_json",
  "windows-registry",
  "windows-sys 0.61.2",
 ]

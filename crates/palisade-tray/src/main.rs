@@ -9,6 +9,11 @@ mod ffi;
 
 #[cfg(windows)]
 fn main() -> ExitCode {
+    let Ok(Some(_single_instance)) = ffi::SingleInstanceMutex::acquire() else {
+        // Another tray instance is already running in this interactive session,
+        // or the OS mutex could not be acquired.
+        return ExitCode::SUCCESS;
+    };
     let Ok(mut tray) = ffi::WarningIcon::new() else {
         return ExitCode::FAILURE;
     };
@@ -32,6 +37,8 @@ fn main() -> ExitCode {
 
 #[cfg(not(windows))]
 fn main() -> ExitCode {
+    let ui = palisade_tray::ui_state::TrayUiState::default();
+    let _menu_count = ui.render_menu().len();
     eprintln!("palisade-tray runs only on Windows; this is a non-Windows stub build");
     ExitCode::FAILURE
 }

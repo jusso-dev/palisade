@@ -32,6 +32,19 @@ How allowed execution decisions are reported by the agent event pipeline
 | `per_rule` | Upload full allowed events only for rules with `effects.log = always`; other allowed decisions are summarised. |
 | `off` | Suppress allowed execution events (only for explicitly configured exceptions). |
 
+## AmsiAppScope
+
+AMSI `appName` scope targeted by a `ContentRule` (#96).
+
+| Value | Meaning |
+|---|---|
+| `any` | Any AMSI-enlightened host. |
+| `power_shell` | PowerShell (`PowerShell_*`). |
+| `wsh` | Windows Script Host (`VBScript`, `JScript`). |
+| `vba` | Office VBA / Excel 4.0 XLM (`Office_VBA`, `Excel4`). |
+| `dot_net` | `.NET` Common Language Runtime (`DotNet`). |
+| `wmi` | Windows Management Instrumentation (`WMI`). |
+
 ## ApprovalScope
 
 Who a device-local approval applies to.
@@ -63,6 +76,17 @@ in the context until then.
 | `once_per_boot` | Once after each boot. |
 | `on_policy_change` | Each time a new policy is applied. |
 
+## CmdMode
+
+`cmd.exe` batch-script adapter mode (`scripts.cmd.mode`, #98).
+
+| Value | Meaning |
+|---|---|
+| `audit` | Audit batch invocations without blocking. |
+| `enforce` | Enforce allow/deny policy on `.bat`/`.cmd` files and `cmd.exe /c` payloads (default). |
+| `strict` | Restrict `cmd.exe` to allowlisted scripts/administrators only. |
+| `off` | Disabled. |
+
 ## Combine
 
 How a scope's dimensions combine.
@@ -90,6 +114,16 @@ The ID of a containment profile (#14, #173).
 
 Type: [`Uuid7`](types.md#uuid7).
 
+## ContentRuleAction
+
+Action taken when a `ContentRule` matches (#96).
+
+| Value | Meaning |
+|---|---|
+| `block` | Return `AMSI_RESULT_DETECTED` to abort execution. |
+| `audit` | Emit an audit event and return `AMSI_RESULT_NOT_DETECTED`. |
+| `allow` | Explicitly allow matching content (never overrides a `Block` rule). |
+
 ## ControlLevel
 
 Whether a class of object is controlled.
@@ -106,11 +140,38 @@ CPU share from `0.01` to `100` percent, with at most two decimal places (for exa
 
 Type: string; matches `^(100(\.0{1,2})?\|[1-9][0-9]?(\.[0-9]{1,2})?\|0\.(0[1-9]\|[1-9][0-9]?))$`.
 
+## CustomPsHostAction
+
+Action taken when a non-standard host loads `System.Management.Automation.dll` (#94).
+
+| Value | Meaning |
+|---|---|
+| `audit` | Log a `custom_ps_host` audit event (default). |
+| `block` | Block custom PowerShell hosts. |
+
 ## Date
 
 A calendar date, `YYYY-MM-DD`.
 
 Type: string; matches `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`.
+
+## DefinitionKind
+
+How a script type is bound to processors (#92).
+
+| Value | Meaning |
+|---|---|
+| `file_association` | Bound via OS default file association plus known hosts. |
+| `explicit_processor` | Bound explicitly to named processors (required on Unix-like systems and for shared extensions such as `.js`). |
+
+## DescendantFlexibility
+
+Protected-descendant ("trusted application protection") flexibility mode (#100).
+
+| Value | Meaning |
+|---|---|
+| `direct_children` | Enforce trust requirements on direct children only. |
+| `all_descendants` | Enforce trust requirements on every descendant process in the tree (default). |
 
 ## DigestAlgorithm
 
@@ -316,6 +377,25 @@ matcher.
 | `grandparent.file_name` | Context (#74, #75): the grandparent process's image file name. |
 | `grandparent.hash_sha256` | Context (#74, #75): the grandparent process image's SHA-256 hash. |
 | `grandparent.publisher` | Context (#74, #75): the grandparent process image's trusted signer publisher. |
+| `hash.script_normalised_sha256` | SHA-256 of script text after stripping a UTF-8/UTF-16 BOM and normalising CRLF/CR to LF (#92, #95). |
+| `script.type` | The script type slug from the Palisade script registry, such as `powershell`, `vbscript`, `python` or `java_archive` (#92). |
+| `script.processor` | The resolved script processor/interpreter identifier, such as `powershell`, `cscript`, `mshta`, `python` or `java` (#92). |
+| `python.module` | The Python module name invoked via `python -m <module>` (#98). Combine with an interpreter path or signer. |
+| `process.param` | Context (#99): canonicalised named parameters parsed from the process command line (PowerShell abbreviations and Unicode dashes resolved, formatted as `Name` and `Name=Value`). Attacker-controlled. |
+| `process.decoded_cmdline` | Context (#99): Base64-decoded payload text extracted from `-EncodedCommand` or `-EncodedArguments` (UTF-16LE or UTF-8). Attacker-controlled. |
+| `process.arg_count` | Context (#99): number of command-line arguments after the program name. Attacker-controlled. |
+| `creator.path` | Context (#100): spoof-aware creating process's normalised image path (recorded separately from declared parent when `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` is used). |
+| `creator.file_name` | Context (#100): spoof-aware creating process's image file name. |
+| `creator.hash_sha256` | Context (#100): spoof-aware creating process image's SHA-256 hash. |
+| `creator.publisher` | Context (#100): spoof-aware creating process image's trusted signer publisher. |
+| `logical_parent.path` | Context (#100): out-of-tree logical parent process's normalised image path (correlated across COM, WMI or Task Scheduler launches). |
+| `logical_parent.file_name` | Context (#100): out-of-tree logical parent process's image file name. |
+| `logical_parent.hash_sha256` | Context (#100): out-of-tree logical parent process image's SHA-256 hash. |
+| `logical_parent.publisher` | Context (#100): out-of-tree logical parent process image's trusted signer publisher. |
+| `any_ancestor.path` | Context (#100): normalised image path of any ancestor process up to depth 16. |
+| `any_ancestor.file_name` | Context (#100): image file name of any ancestor process up to depth 16. |
+| `any_ancestor.hash_sha256` | Context (#100): SHA-256 hash of any ancestor process image up to depth 16. |
+| `any_ancestor.publisher` | Context (#100): trusted signer publisher of any ancestor process image up to depth 16. |
 
 ## FindingSeverity
 
@@ -355,6 +435,41 @@ when the device transitions into `enforce` mode (#69).
 | `none` | No implicit device-local allows are created (the default). |
 | `existing_at_install` | Files present at the initial inventory scan (#60) and unchanged since become visible, time-bounded device-local allows. |
 | `seen_during_learning` | Files observed and learned during the learning window become visible, time-bounded device-local allows. |
+
+## InteractivePowerShellPolicy
+
+Policy for interactive PowerShell sessions (`powershell.interactive`, #94).
+
+| Value | Meaning |
+|---|---|
+| `allow` | Permit interactive sessions. |
+| `constrained` | Permit interactive sessions in Constrained Language Mode (default). |
+| `deny_for_non_admins` | Deny interactive PowerShell for non-administrators (stricter ISM-1491 posture). |
+
+## IsmCategory
+
+ISM / Essential Eight content category (#92, ISM-1657).
+
+| Value | Meaning |
+|---|---|
+| `script` | Scripts (PowerShell, WSH, batch, Python, Node, etc.). |
+| `installer` | Installers (`.msi`, `.msp`, `.mst`, `.msu`, `.inf`). |
+| `compiled_html` | Compiled HTML Help (`.chm`). |
+| `html_application` | HTML Application (`.hta`). |
+| `control_panel_applet` | Control Panel applet (`.cpl`). |
+| `library` | Native library / extension module (`.pyd`, `.dll`). |
+| `macro` | Office-suite document macro (#101). |
+
+## JavaMode
+
+Java adapter mode (`scripts.java.mode`, #98).
+
+| Value | Meaning |
+|---|---|
+| `audit` | Audit JAR/class launches. |
+| `enforce` | Require allowlist match on JAR/JNLP targets (default). |
+| `signed_only` | Require signed JARs (`META-INF/*.SF` + PKCS#7) or explicit hash allowlist. |
+| `off` | Disabled. |
 
 ## Level
 
@@ -506,6 +621,16 @@ will be added in a minor version.
 |---|---|
 | `windows` | Windows. |
 
+## OsLoggingMode
+
+OS script-logging posture (`scripts.os_logging.mode`, #97).
+
+| Value | Meaning |
+|---|---|
+| `off` | Leave OS script logging untouched. |
+| `audit_only` | Audit current OS script-logging compliance without modifying registry keys. |
+| `enforce` | Actively configure and verify OS script-logging registry keys (ISM-1623, default). |
+
 ## Pin
 
 `latest` (the newest version) or one version number.
@@ -517,6 +642,17 @@ Type: constant or integer.
 The stable ID of a policy.
 
 Type: [`Uuid7`](types.md#uuid7).
+
+## PowerShellLanguageMode
+
+PowerShell language mode policy (`powershell.language_mode`, #94).
+
+| Value | Meaning |
+|---|---|
+| `default` | Do not influence PowerShell language mode. |
+| `full` | Explicitly ensure `FullLanguage` (warning-level; requires explicit risk acknowledgement). |
+| `constrained_for_untrusted` | Untrusted scripts and interactive sessions run in Constrained Language Mode (recommended). |
+| `constrained_always` | Every session enters CLM; only signed or allowlisted scripts receive `FullLanguage`. |
 
 ## PrecedenceModel
 
@@ -564,6 +700,27 @@ An answer the user may give to a prompt.
 | `allow_always_local` | Run it, and approve its hash on this device (`crate::unknown::LocalApproval`). The approval is uploaded for review, and is temporary for objects from the internet, removable media or a network. |
 | `request_approval` | Do not run it, and ask an administrator to approve it (#11). |
 | `block` | Do not run it. |
+
+## PsScriptBlockLoggingMode
+
+PowerShell Script Block Logging granularity (`scripts.os_logging.ps_script_block_logging`, #97).
+
+| Value | Meaning |
+|---|---|
+| `off` | Off. |
+| `standard` | Standard Script Block Logging (Event ID 4104). |
+| `invocation` | Script Block Logging plus invocation start/stop (Event IDs 4104, 4105, 4106). |
+
+## PythonMode
+
+Python interpreter adapter mode (`scripts.python.mode`, #98).
+
+| Value | Meaning |
+|---|---|
+| `audit` | Audit Python script invocations. |
+| `enforce` | Enforce allow/deny policy on `.py`/`.pyw`/`.pyc` targets (default). |
+| `file_only` | Block inline `-c`, stdin `-`, and interactive REPL for non-administrators. |
+| `off` | Disabled. |
 
 ## Reauth
 
@@ -657,6 +814,44 @@ Whose token a scope's `principals` is tested against.
 | `process_user` | The user the process runs as. The default. |
 | `session_user` | The user logged on to the process's session, for example to scope a service running as SYSTEM on behalf of the interactive user. |
 | `parent_process_user` | The user the parent process runs as. |
+
+## ScriptMasterMode
+
+Master script-control switch (`script_control.mode`, #92).
+
+| Value | Meaning |
+|---|---|
+| `disabled` | Script control is completely disabled for every type. |
+| `audit` | Evaluate script rules and log `would_block` without blocking (default for new policies). |
+| `enforce` | Enforce script rules according to each type's configured mode. |
+
+## ScriptPlatform
+
+Target operating system platform for a script type.
+
+| Value | Meaning |
+|---|---|
+| `windows` | Windows. |
+| `linux` | Linux. |
+| `mac_os` | macOS. |
+
+## ScriptTypeId
+
+Stable typed slug identifying a `ScriptType` (for example `powershell`,
+`vbscript`, `windows_installer`, `java_archive`, `python`, `office_macro`).
+
+Type: string; matches `^[a-z][a-z0-9_]{0,63}$`.
+
+## ScriptTypeMode
+
+Per-script-type mode override (`script_control.types[<id>].mode`, #92).
+
+| Value | Meaning |
+|---|---|
+| `inherit` | Follow the master switch. |
+| `disabled` | Disable control for this script type. |
+| `audit` | Audit this script type (never stricter than the master mode). |
+| `enforce` | Enforce this script type when the master switch is also `enforce`. |
 
 ## SessionType
 
@@ -784,6 +979,15 @@ How a deny rule treats a result it cannot decide (#32, #35).
 |---|---|
 | `no_match` | The rule does not apply. The default. |
 | `match` | The rule applies, so the deny blocks. |
+
+## UntrustedScriptAction
+
+What happens when an untrusted PowerShell script is run (`powershell.on_untrusted_script`, #94).
+
+| Value | Meaning |
+|---|---|
+| `run_constrained` | Execute in Constrained Language Mode (default). |
+| `block` | Block execution outright (maps to `BlockScriptOnPolicyFailure` in OS-native policy). |
 
 ## UpdateMode
 

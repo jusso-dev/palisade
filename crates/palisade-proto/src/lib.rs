@@ -3,6 +3,7 @@
 // This crate decodes untrusted wire messages, so unchecked indexing is flagged.
 #![warn(clippy::indexing_slicing)]
 
+pub mod approvals;
 pub mod comms;
 pub mod discovery;
 pub mod driver;
@@ -16,6 +17,7 @@ pub mod secrets;
 pub mod sntp;
 pub mod support_bundle;
 pub mod syslog;
+pub mod tray;
 pub mod update;
 
 macro_rules! impl_display {

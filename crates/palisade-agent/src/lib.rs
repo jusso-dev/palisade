@@ -5,6 +5,7 @@
 // module forbids it at its own root.
 
 pub mod admin;
+pub mod approvals;
 pub mod boot;
 pub mod bootstrap;
 pub mod cli;
@@ -29,6 +30,7 @@ pub mod learning;
 pub mod lifecycle;
 pub mod logfile;
 pub mod mode;
+pub mod override_session;
 #[path = "ffi/passphrase.rs"]
 mod passphrase;
 pub mod perf;
@@ -48,3 +50,4 @@ pub mod tamper;
 pub mod telemetry;
 pub mod update;
 pub mod watchdog;
+pub mod windows;

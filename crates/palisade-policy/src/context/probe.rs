@@ -325,7 +325,10 @@ pub fn is_user_controlled(c: &Criterion) -> bool {
         | Field::FsFile
         | Field::FsFolder
         | Field::ProcessCommandLine
-        | Field::ProcessArgv => true,
+        | Field::ProcessArgv
+        | Field::ProcessParam
+        | Field::ProcessDecodedCmdline
+        | Field::ProcessArgCount => true,
         Field::RegKey | Field::RegValue => {
             let hive = c
                 .target

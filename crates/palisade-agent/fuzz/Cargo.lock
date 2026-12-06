@@ -259,6 +259,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "form_urlencoded"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
+dependencies = [
+ "percent-encoding",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -751,6 +760,8 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
+ "form_urlencoded",
+ "jiff",
  "palisade-core",
  "palisade-fileid",
  "palisade-policy",
@@ -763,6 +774,7 @@ dependencies = [
  "serde_json",
  "tonic",
  "tonic-prost",
+ "unicode-normalization",
  "zeroize",
 ]
 

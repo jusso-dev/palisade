@@ -309,21 +309,23 @@ The `pal` command-line tool for Palisade.
 Usage: pal <COMMAND>
 
 Commands:
-  fileid     Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  discover   Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV
-  capture    Capture a running process or folder/share into a `palisade.capture.v1` file
-  scan       Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
-  explain    Explain the active policy decision for a file and record its redacted trace
-  agent      Inspect and administer the installed endpoint agent (#67)
-  policy     Manage or test policies
-  inbox      List, inspect and triage applications on the admin listener
-  recommend  Run, list, inspect, accept and dismiss rule recommendations on the admin listener
-  verify     Verify a release MSI against signed update metadata, provenance and its SBOM offline
-  update     Sign and verify the signed update manifest of a release
-  unlock     Offline break-glass unlock utilities (QR code rendering and secret hashing)
-  pki        Run offline PKI root ceremonies, key generation and emergency key rotation
-  selftest   Run compliance and coverage self-tests (e.g. `pal selftest e8`)
-  help       Print this message or the help of the given subcommand(s)
+  fileid        Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  discover      Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV
+  capture       Capture a running process or folder/share into a `palisade.capture.v1` file
+  scan          Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
+  explain       Explain the active policy decision for a file and record its redacted trace
+  agent         Inspect and administer the installed endpoint agent (#67)
+  policy        Manage or test policies
+  inbox         List, inspect and triage applications on the admin listener
+  recommend     Run, list, inspect, accept and dismiss rule recommendations on the admin listener
+  verify        Verify a release MSI or inspect and verify a script offline (`pal verify script`)
+  script-types  List and inspect built-in and custom script types and processors (#92)
+  rule          Test command-line normalisation, script target extraction, and argument/LOLBin rules (#99)
+  update        Sign and verify the signed update manifest of a release
+  unlock        Offline break-glass unlock utilities (QR code rendering and secret hashing)
+  pki           Run offline PKI root ceremonies, key generation and emergency key rotation
+  selftest      Run compliance and coverage self-tests (e.g. `pal selftest e8`)
+  help          Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
@@ -1504,9 +1506,14 @@ Options:
 ## `pal verify`
 
 ```text
-Verify a release MSI against signed update metadata, provenance and its SBOM offline
+Verify a release MSI or inspect and verify a script offline (`pal verify script`)
 
 Usage: pal verify [OPTIONS] --bundle <BUNDLE> --trusted-root <TRUSTED_ROOT> <ARTIFACT>
+       pal verify <COMMAND>
+
+Commands:
+  script  Verify a script's embedded signature, JAR signature, or Python launcher stub offline (#95)
+  help    Print this message or the help of the given subcommand(s)
 
 Arguments:
   <ARTIFACT>  `Palisade-<version>-<arch>.msi`, beside its release update manifest and .cdx.json
@@ -1530,6 +1537,99 @@ Options:
           Print the result as JSON, including verification failures
   -h, --help
           Print help
+```
+
+## `pal verify script`
+
+```text
+Verify a script's embedded signature, JAR signature, or Python launcher stub offline (#95)
+
+Usage: pal verify script [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  Path to the script, JAR, or Python launcher stub to inspect and verify
+
+Options:
+      --kind <KIND>      Override script format (`powershell`, `vbs`, `js`, `wsf`, `jar`, `python_stub`)
+      --policy <POLICY>  Optional policy file (JSON or YAML) to evaluate the verified script against
+      --json             Print output as JSON
+  -h, --help             Print help
+```
+
+## `pal script-types`
+
+```text
+List and inspect built-in and custom script types and processors (#92)
+
+Usage: pal script-types <COMMAND>
+
+Commands:
+  list  List all registered script types (built-in and any custom types from `--policy`)
+  show  Show detailed metadata, extensions, and processors for one script type
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal script-types list`
+
+```text
+List all registered script types (built-in and any custom types from `--policy`)
+
+Usage: pal script-types list [OPTIONS]
+
+Options:
+      --policy <POLICY>  Optional policy file (JSON or YAML) to include custom script types and effective modes
+      --json             Print output as JSON
+  -h, --help             Print help
+```
+
+## `pal script-types show`
+
+```text
+Show detailed metadata, extensions, and processors for one script type
+
+Usage: pal script-types show [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Script type slug (for example `powershell`, `vbscript`, `python`, `java_archive`)
+
+Options:
+      --policy <POLICY>  Optional policy file (JSON or YAML) to include custom script types and effective mode
+      --json             Print output as JSON
+  -h, --help             Print help
+```
+
+## `pal rule`
+
+```text
+Test command-line normalisation, script target extraction, and argument/LOLBin rules (#99)
+
+Usage: pal rule <COMMAND>
+
+Commands:
+  test  Test command-line normalisation, script target extraction, and rule evaluation
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal rule test`
+
+```text
+Test command-line normalisation, script target extraction, and rule evaluation
+
+Usage: pal rule test [OPTIONS] --cmdline <CMDLINE> --image <IMAGE>
+
+Options:
+      --cmdline <CMDLINE>  Raw process command line to normalise and test
+      --image <IMAGE>      Target executable image path or filename (for example `powershell.exe` or `C:\Windows\System32\cmd.exe`)
+      --policy <POLICY>    Optional policy file (JSON or YAML). When omitted, tests against the built-in argument & LOLBin packs
+      --admin              Simulate an administrator user (`user.is_admin = true`); defaults to standard user (`false`)
+      --json               Print output as JSON
+  -h, --help               Print help
 ```
 
 ## `pal update`
