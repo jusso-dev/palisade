@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-a1689f9f.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-8b290714.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-9ef01315.js"></script>
+        <script src="../../../../../../toc-f901083c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -544,6 +544,7 @@ matcher.</p>
 <tr><td><code>signer.issuer</code></td><td>The common name of the leaf certificate's issuer.</td></tr>
 <tr><td><code>signer.leaf_thumbprint</code></td><td>The SHA-256 thumbprint of the leaf certificate.</td></tr>
 <tr><td><code>path.full</code></td><td>The normalised full path.</td></tr>
+<tr><td><code>path.requested</code></td><td>The caller's pre-resolution requested path prior to symlink, junction or reparse resolution (#559). Fails closed (unknown) when absent and never falls back to <code>path.full</code>.</td></tr>
 <tr><td><code>path.directory</code></td><td>The parent directory.</td></tr>
 <tr><td><code>path.file_name</code></td><td>The on-disk file name.</td></tr>
 <tr><td><code>path.extension</code></td><td>The file extension, without its leading dot.</td></tr>

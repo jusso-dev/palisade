@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-a1689f9f.js";
+            window.path_to_searchindex_js = "../../searchindex-8b290714.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-9ef01315.js"></script>
+        <script src="../../toc-f901083c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -251,7 +251,9 @@ dependencies out of every crate that does not opt in.</li>
 <li>A crate may depend on any crate to its left, never on one to its right. The four crates in
 braces are siblings and never depend on each other (in particular, <code>agent</code> never depends on
 <code>server</code>). They talk over IPC or the network using <code>proto</code> types.</li>
-<li><code>console</code> may depend only on <code>proto</code> (generated types).</li>
+<li><code>console</code> may depend only on <code>proto</code> (generated types). <code>server</code> may depend on <code>console</code> to mount
+the server-rendered web console and embedded hashed static assets on the admin listener (#136);
+the edge is strictly acyclic because <code>console</code> never depends on <code>server</code>.</li>
 <li>Among workspace crates, <code>driver</code> may depend only on <code>core</code>, built <code>no_std</code>.</li>
 <li><code>agent</code> never depends on <code>server</code>, <code>axum</code>, <code>sqlx</code> or any HTTP server stack.</li>
 <li><code>policy</code> never depends on <code>tokio</code>, <code>reqwest</code>, <code>windows</code> or <code>windows-sys</code>.</li>

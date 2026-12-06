@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DistributedQueryStatus"],"fn":["routes"],"struct":["OsqueryDistributedQuery","OsqueryLogRecord","OsqueryNodeRecord","OsqueryStore"]};

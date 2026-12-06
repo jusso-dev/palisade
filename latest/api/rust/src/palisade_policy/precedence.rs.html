@@ -187,8 +187,8 @@
 <a href=#187 id=187 data-nosnippet>187</a>        | Field::HashSha1
 <a href=#188 id=188 data-nosnippet>188</a>        | Field::HashMd5 =&gt; Tier::Hash,
 <a href=#189 id=189 data-nosnippet>189</a>        <span class="kw">_ if </span>is_signer_identity(c) =&gt; Tier::Signer,
-<a href=#190 id=190 data-nosnippet>190</a>        Field::PathFull <span class="kw">if </span>c.operator == Operator::Equals =&gt; Tier::PathFile,
-<a href=#191 id=191 data-nosnippet>191</a>        Field::PathFull | Field::PathDirectory
+<a href=#190 id=190 data-nosnippet>190</a>        Field::PathFull | Field::PathRequested <span class="kw">if </span>c.operator == Operator::Equals =&gt; Tier::PathFile,
+<a href=#191 id=191 data-nosnippet>191</a>        Field::PathFull | Field::PathRequested | Field::PathDirectory
 <a href=#192 id=192 data-nosnippet>192</a>            <span class="kw">if </span><span class="macro">matches!</span>(
 <a href=#193 id=193 data-nosnippet>193</a>                c.operator,
 <a href=#194 id=194 data-nosnippet>194</a>                Operator::Equals | Operator::StartsWith | Operator::Wildcard | Operator::Regex

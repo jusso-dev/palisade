@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ApprovalOpError","ArmedInstallStatus"],"fn":["routes"],"struct":["ApprovalStore","ArmedInstallRecord","ChallengeResponseRecord","CreateApprovalInput","RuleDraftPreview"]};

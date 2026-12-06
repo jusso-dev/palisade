@@ -825,7 +825,7 @@
 <a href=#825 id=825 data-nosnippet>825</a>            .with_routes(ListenerKind::Admin, dev.learning_routes())
 <a href=#826 id=826 data-nosnippet>826</a>            .with_routes(
 <a href=#827 id=827 data-nosnippet>827</a>                ListenerKind::Admin,
-<a href=#828 id=828 data-nosnippet>828</a>                <span class="kw">crate</span>::mgmt::routes::router(<span class="kw">crate</span>::mgmt::MgmtState::new(
+<a href=#828 id=828 data-nosnippet>828</a>                <span class="kw">crate</span>::console::full_admin_router(<span class="kw">crate</span>::mgmt::MgmtState::new(
 <a href=#829 id=829 data-nosnippet>829</a>                    <span class="kw">crate</span>::mgmt::auth::Argon2Params::default(),
 <a href=#830 id=830 data-nosnippet>830</a>                    dev.unlock_tokens.clone(),
 <a href=#831 id=831 data-nosnippet>831</a>                    <span class="prelude-val">None</span>,
@@ -963,7 +963,7 @@
 <a href=#963 id=963 data-nosnippet>963</a>    <span class="kw">let </span>mgmt_state = <span class="kw">crate</span>::mgmt::MgmtState::production(mgmt_tokens, database.clone(), <span class="prelude-val">None</span>);
 <a href=#964 id=964 data-nosnippet>964</a>    server = server.with_routes(
 <a href=#965 id=965 data-nosnippet>965</a>        ListenerKind::Admin,
-<a href=#966 id=966 data-nosnippet>966</a>        <span class="kw">crate</span>::mgmt::routes::router(mgmt_state.clone()),
+<a href=#966 id=966 data-nosnippet>966</a>        <span class="kw">crate</span>::console::full_admin_router(mgmt_state.clone()),
 <a href=#967 id=967 data-nosnippet>967</a>    );
 <a href=#968 id=968 data-nosnippet>968</a>    <span class="kw">let </span>syslog_runtime = <span class="kw">match </span><span class="kw-2">&amp;</span>syslog_settings {
 <a href=#969 id=969 data-nosnippet>969</a>        <span class="prelude-val">Some</span>(syslog_cfg) =&gt; {
