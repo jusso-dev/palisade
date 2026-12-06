@@ -10,9 +10,12 @@ use std::sync::Arc;
 use crate::condition::{CompiledMatch, TreeError, Unparseable};
 use crate::context::EvaluationContext;
 use crate::decision::{
-    Decision, Directives, ReasonCode, RuleRef, RuleRefs, TraceId, TrustGrant, WindowClose,
+    Decision, Directives, Outcome, ReasonCode, RuleRef, RuleRefs, TraceId, TrustGrant, WindowClose,
 };
 use crate::demand::FactSet;
+use crate::exceptions::{
+    BlocklistExemption, BlocklistScreened, RelaxationKind, ScreenedDecision, SuppressedRelaxation,
+};
 use crate::facts::{ObjectFacts, PathVariables};
 use crate::lifecycle::{Activity, Counters, RuleClock, activity_at};
 use crate::mode::{self, DeviceState, EffectiveMode};
@@ -609,6 +612,101 @@ impl<'p> Evaluator<'p> {
             self.decide_in(subject, &sel.matched, state, trace_id)
                 .with_scope_notes(sel.notes),
         )
+    }
+
+    /// Evaluates one object through the stage-1 blocklist screening gate (#125),
+    /// returning a [`ScreenedDecision<BlocklistScreened>`] that guarantees no
+    /// [`crate::exceptions::Relaxation`] can be applied before stage-1 mandatory
+    /// blocklist screening completes.
+    ///
+    /// Validated, active, entry-scoped, two-person-approved [`BlocklistExemption`]s
+    /// (evaluated at `now`) are the sole mechanism that may exempt a matching
+    /// mandatory blocklist entry. Any allow, ignore, trust-source, or override
+    /// session suppressed by a mandatory blocklist deny is recorded in
+    /// [`ScreenedDecision::suppressed_relaxations`].
+    #[must_use]
+    pub fn evaluate_screened(
+        &self,
+        subject: &Subject<'_>,
+        state: &DeviceState,
+        trace_id: TraceId,
+        exemptions: &[BlocklistExemption],
+        now: Option<crate::model::Timestamp>,
+    ) -> Option<ScreenedDecision<BlocklistScreened>> {
+        if mode::device_mode(self.policy, state) == Mode::Disabled {
+            return None;
+        }
+        let sel = self.select_all(subject);
+        let mut applied_exemption: Option<String> = None;
+        let mut filtered: Rules<'_, 'p> = Rules::new();
+
+        for &r in &sel.matched {
+            if r.role == Role::Mandatory
+                && let Some(ts) = now
+                && let Some(ex) = exemptions
+                    .iter()
+                    .find(|e| e.matches_mandatory(r.set.id, r.rule.id, subject, ts))
+            {
+                if applied_exemption.is_none() {
+                    applied_exemption = Some(ex.id.clone());
+                }
+                continue;
+            }
+            filtered.push(r);
+        }
+
+        let decision = self
+            .decide_in(subject, &filtered, state, trace_id)
+            .with_scope_notes(sel.notes);
+
+        let mandatory_hit = (decision.reason_code() == ReasonCode::MandatoryDeny
+            && decision.outcome() == Outcome::Blocked)
+            .then(|| decision.matched_rule().copied())
+            .flatten();
+
+        let mut suppressed = Vec::new();
+        if mandatory_hit.is_some() {
+            for &r in &filtered {
+                let kind = match r.role {
+                    Role::Exclusion => Some(RelaxationKind::IgnoreRule),
+                    Role::Policy(v) if v.allows() => Some(RelaxationKind::AllowRule),
+                    Role::Trust => Some(RelaxationKind::OriginTrust),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    let id = r
+                        .rule
+                        .display_id
+                        .clone()
+                        .unwrap_or_else(|| r.rule.id.to_string());
+                    let entry = SuppressedRelaxation::new(kind, id);
+                    if !suppressed.contains(&entry) {
+                        suppressed.push(entry);
+                    }
+                }
+            }
+            if let Some(session_kind) = state.session {
+                let detail = match session_kind {
+                    crate::mode::SessionKind::Audit => "audit",
+                    crate::mode::SessionKind::FullBypass => "full_bypass",
+                };
+                suppressed.push(
+                    SuppressedRelaxation::new(RelaxationKind::OtpSession, "active")
+                        .with_detail(detail),
+                );
+            }
+        }
+
+        Some(ScreenedDecision::from_evaluator(
+            decision,
+            mandatory_hit,
+            if mandatory_hit.is_none() {
+                applied_exemption
+            } else {
+                None
+            },
+            suppressed,
+        ))
     }
 
     /// Decides one object with lazy fact computation (`computed`); returns `None` if disabled.

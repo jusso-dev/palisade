@@ -10,6 +10,7 @@ pub mod demand;
 pub mod dsl;
 pub mod engine;
 pub mod evaluate;
+pub mod exceptions;
 pub mod facts;
 pub mod hashset;
 pub mod hierarchy;

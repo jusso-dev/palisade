@@ -17,7 +17,16 @@
 //!
 //! Pure and `no_std`.
 
+use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+/// Number of UTF-16 code units in an NTFS `$UpCase` table (`65_536`).
+pub const UPCASE_UNITS: usize = 65_536;
+
+/// Size in bytes of a complete NTFS `$UpCase` `$DATA` stream (`128 KiB`).
+pub const UPCASE_BYTE_LEN: usize = UPCASE_UNITS * 2;
 
 /// The CRC-64 that NTFS records in `$UpCase:$Info` for the table
 /// [`upcase_unit`] implements: the one Windows 7 and later write when they
@@ -200,39 +209,403 @@ pub fn fold(s: &str) -> String {
     s.chars().map(upcase_char).collect()
 }
 
+/// Computes the CRC-64 that NTFS records in `$UpCase:$Info`: reflected
+/// polynomial `0x9A6C_9329_AC4B_C9B5`, initial value and final XOR all ones.
+#[must_use]
+pub fn crc64(data: &[u8]) -> u64 {
+    let mut crc = u64::MAX;
+    for &b in data {
+        crc ^= u64::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                0x9A6C_9329_AC4B_C9B5 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Why a raw NTFS `$UpCase` table failed validation (#397).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpcaseError {
+    /// The byte slice was not exactly [`UPCASE_BYTE_LEN`] (128 KiB).
+    WrongLength {
+        /// Actual byte length observed.
+        actual: usize,
+    },
+    /// The computed CRC-64 did not match the `$UpCase:$Info` claim.
+    CrcMismatch {
+        /// Claimed CRC-64 from `$UpCase:$Info`.
+        expected: u64,
+        /// Actual CRC-64 computed over the 128 KiB table.
+        actual: u64,
+    },
+    /// Upper-casing a unit twice did not match upper-casing it once.
+    NotIdempotent {
+        /// Original UTF-16 code unit.
+        unit: u16,
+        /// First mapping.
+        mapped: u16,
+        /// Second mapping (`table[mapped]`).
+        remapped: u16,
+    },
+    /// An ASCII code unit did not map to its ASCII uppercase equivalent.
+    AsciiMappingInvalid {
+        /// Original ASCII UTF-16 code unit (`0x0000..=0x007F`).
+        unit: u16,
+        /// Observed mapping.
+        mapped: u16,
+    },
+    /// A non-ASCII code unit mapped into the ASCII range (`< 0x0080`).
+    NonAsciiMapsToAscii {
+        /// Original non-ASCII UTF-16 code unit (`>= 0x0080`).
+        unit: u16,
+        /// Observed ASCII mapping.
+        mapped: u16,
+    },
+    /// A UTF-16 surrogate code unit (`0xD800..=0xDFFF`) did not map to itself.
+    SurrogateMapped {
+        /// Original surrogate code unit.
+        unit: u16,
+        /// Observed mapping.
+        mapped: u16,
+    },
+}
+
+impl fmt::Display for UpcaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongLength { actual } => {
+                write!(
+                    f,
+                    "$UpCase table length is {actual} bytes, expected {UPCASE_BYTE_LEN}"
+                )
+            }
+            Self::CrcMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "$UpCase CRC-64 mismatch: $Info claims 0x{expected:016X}, table is 0x{actual:016X}"
+                )
+            }
+            Self::NotIdempotent {
+                unit,
+                mapped,
+                remapped,
+            } => write!(
+                f,
+                "$UpCase table is not idempotent: U+{unit:04X} -> U+{mapped:04X} -> U+{remapped:04X}"
+            ),
+            Self::AsciiMappingInvalid { unit, mapped } => write!(
+                f,
+                "$UpCase table breaks ASCII mapping: U+{unit:04X} -> U+{mapped:04X}"
+            ),
+            Self::NonAsciiMapsToAscii { unit, mapped } => write!(
+                f,
+                "$UpCase table maps non-ASCII U+{unit:04X} into ASCII U+{mapped:04X}"
+            ),
+            Self::SurrogateMapped { unit, mapped } => write!(
+                f,
+                "$UpCase table alters surrogate U+{unit:04X} -> U+{mapped:04X}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for UpcaseError {}
+
+/// A validated, heap-backed per-volume NTFS `$UpCase` table (#397).
+///
+/// Every instance is guaranteed to satisfy:
+/// - exact 65,536-entry (`128 KiB`) length;
+/// - verified CRC-64 (matching `$UpCase:$Info` when supplied);
+/// - idempotence (`table[table[u]] == table[u]`);
+/// - exact ASCII uppercasing for `0x0000..=0x007F`;
+/// - no non-ASCII unit mapping into `0x0000..=0x007F`;
+/// - UTF-16 surrogates (`0xD800..=0xDFFF`) mapped to themselves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpcaseTable {
+    entries: Box<[u16]>,
+    crc: u64,
+}
+
+impl UpcaseTable {
+    /// Builds the standard Windows 7+ NTFS `$UpCase` table.
+    #[must_use]
+    pub fn standard() -> Self {
+        let entries: Vec<u16> = (0..=u16::MAX).map(upcase_unit).collect();
+        Self {
+            entries: entries.into_boxed_slice(),
+            crc: STANDARD_UPCASE_CRC,
+        }
+    }
+
+    /// Parses and validates a raw 128 KiB little-endian `$UpCase` `$DATA` buffer.
+    ///
+    /// When `claimed_crc` is `Some`, the buffer's CRC-64 must equal the claimed
+    /// `$UpCase:$Info` value. All sanity invariants (idempotence, ASCII
+    /// isolation, and surrogate preservation) are enforced unconditionally.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpcaseError`] if the length, CRC-64, or any sanity invariant fails.
+    pub fn from_le_bytes(bytes: &[u8], claimed_crc: Option<u64>) -> Result<Self, UpcaseError> {
+        if bytes.len() != UPCASE_BYTE_LEN {
+            return Err(UpcaseError::WrongLength {
+                actual: bytes.len(),
+            });
+        }
+        let actual = crc64(bytes);
+        if let Some(expected) = claimed_crc
+            && actual != expected
+        {
+            return Err(UpcaseError::CrcMismatch { expected, actual });
+        }
+        let mut entries = Vec::with_capacity(UPCASE_UNITS);
+        let (chunks, _) = bytes.as_chunks::<2>();
+        for &pair in chunks {
+            entries.push(u16::from_le_bytes(pair));
+        }
+        validate_entries(&entries)?;
+        Ok(Self {
+            entries: entries.into_boxed_slice(),
+            crc: actual,
+        })
+    }
+
+    /// Verified CRC-64 of this table's 128 KiB little-endian representation.
+    #[must_use]
+    pub const fn crc(&self) -> u64 {
+        self.crc
+    }
+
+    /// Returns `true` if this table has the standard Windows 7+ CRC-64.
+    #[must_use]
+    pub const fn is_standard(&self) -> bool {
+        self.crc == STANDARD_UPCASE_CRC
+    }
+
+    /// Upper-cases one UTF-16 code unit using this volume's table.
+    #[must_use]
+    pub fn upcase_unit(&self, unit: u16) -> u16 {
+        self.entries.get(usize::from(unit)).copied().unwrap_or(unit)
+    }
+
+    /// Upper-cases one Unicode scalar value using this volume's table.
+    ///
+    /// Characters outside the Basic Multilingual Plane are returned unchanged,
+    /// matching NTFS surrogate handling.
+    #[must_use]
+    pub fn upcase_char(&self, c: char) -> char {
+        u16::try_from(u32::from(c))
+            .ok()
+            .and_then(|u| char::from_u32(u32::from(self.upcase_unit(u))))
+            .unwrap_or(c)
+    }
+
+    /// Upper-cases every character of `s` using this volume's table.
+    #[must_use]
+    pub fn fold(&self, s: &str) -> String {
+        s.chars().map(|c| self.upcase_char(c)).collect()
+    }
+}
+
+fn validate_entries(entries: &[u16]) -> Result<(), UpcaseError> {
+    if entries.len() != UPCASE_UNITS {
+        return Err(UpcaseError::WrongLength {
+            actual: entries.len().saturating_mul(2),
+        });
+    }
+    for u in 0..=u16::MAX {
+        let up = entries.get(usize::from(u)).copied().unwrap_or(u);
+        match u8::try_from(u) {
+            Ok(b) if b.is_ascii() => {
+                let expected = u16::from(b.to_ascii_uppercase());
+                if up != expected {
+                    return Err(UpcaseError::AsciiMappingInvalid {
+                        unit: u,
+                        mapped: up,
+                    });
+                }
+            }
+            _ => {
+                if up < 0x0080 {
+                    return Err(UpcaseError::NonAsciiMapsToAscii {
+                        unit: u,
+                        mapped: up,
+                    });
+                }
+            }
+        }
+        if (0xD800..0xE000).contains(&u) && up != u {
+            return Err(UpcaseError::SurrogateMapped {
+                unit: u,
+                mapped: up,
+            });
+        }
+        let remapped = entries.get(usize::from(up)).copied().unwrap_or(up);
+        if remapped != up {
+            return Err(UpcaseError::NotIdempotent {
+                unit: u,
+                mapped: up,
+                remapped,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Canonical path-folding routine shared by `palisade-fileid` and `palisade-policy` (#397).
+///
+/// Uses the supplied validated volume [`UpcaseTable`] when present, falling
+/// back to the standard Windows 7+ NTFS table ([`fold`]) when `table` is `None`.
+#[must_use]
+pub fn fold_with_table(s: &str, table: Option<&UpcaseTable>) -> String {
+    match table {
+        Some(t) => t.fold(s),
+        None => fold(s),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use alloc::format;
     use alloc::vec::Vec;
 
     use super::*;
-
-    /// The CRC-64 NTFS records in `$UpCase:$Info` (`mkntfs`'s `crc64`):
-    /// reflected, polynomial `0x9A6C9329AC4BC9B5`, initial value and final
-    /// XOR all ones.
-    fn crc64(data: &[u8]) -> u64 {
-        let mut crc = u64::MAX;
-        for &b in data {
-            crc ^= u64::from(b);
-            for _ in 0..8 {
-                crc = if crc & 1 == 1 {
-                    0x9A6C_9329_AC4B_C9B5 ^ (crc >> 1)
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
 
     fn table() -> Vec<u16> {
         (0..=u16::MAX).map(upcase_unit).collect()
     }
 
+    fn table_bytes(t: &[u16]) -> Vec<u8> {
+        t.iter().flat_map(|u| u.to_le_bytes()).collect()
+    }
+
     #[test]
     fn the_table_is_the_one_windows_records() {
-        let bytes: Vec<u8> = table().iter().flat_map(|u| u.to_le_bytes()).collect();
+        let bytes = table_bytes(&table());
         assert_eq!(crc64(&bytes), STANDARD_UPCASE_CRC);
         assert_eq!(crc64(b""), 0);
+    }
+
+    #[test]
+    fn upcase_table_validates_standard_and_custom_tables() {
+        let std_bytes = table_bytes(&table());
+        let parsed = UpcaseTable::from_le_bytes(&std_bytes, Some(STANDARD_UPCASE_CRC)).unwrap();
+        assert!(parsed.is_standard());
+        assert_eq!(parsed.crc(), STANDARD_UPCASE_CRC);
+        assert_eq!(parsed, UpcaseTable::standard());
+        assert_eq!(
+            fold_with_table("Stra\u{df}e.exe", Some(&parsed)),
+            fold_with_table("Stra\u{df}e.exe", None)
+        );
+
+        // A custom sane table (e.g., Vista-era omitting U+0247 -> U+0246).
+        let mut custom = table();
+        custom[0x0247] = 0x0247;
+        let custom_bytes = table_bytes(&custom);
+        let custom_crc = crc64(&custom_bytes);
+        assert_ne!(custom_crc, STANDARD_UPCASE_CRC);
+        let custom_table = UpcaseTable::from_le_bytes(&custom_bytes, Some(custom_crc)).unwrap();
+        assert!(!custom_table.is_standard());
+        assert_eq!(custom_table.upcase_unit(0x0247), 0x0247);
+        assert_eq!(
+            fold_with_table("a\u{0247}.exe", Some(&custom_table)),
+            "A\u{0247}.EXE"
+        );
+        assert_eq!(fold_with_table("a\u{0247}.exe", None), "A\u{0246}.EXE");
+    }
+
+    #[test]
+    fn upcase_table_rejects_corrupt_or_insane_tables() {
+        assert_eq!(
+            UpcaseTable::from_le_bytes(&[0u8; 16], None),
+            Err(UpcaseError::WrongLength { actual: 16 })
+        );
+
+        let std_bytes = table_bytes(&table());
+        assert_eq!(
+            UpcaseTable::from_le_bytes(&std_bytes, Some(STANDARD_UPCASE_CRC ^ 1)),
+            Err(UpcaseError::CrcMismatch {
+                expected: STANDARD_UPCASE_CRC ^ 1,
+                actual: STANDARD_UPCASE_CRC,
+            })
+        );
+
+        // Non-idempotent: 0x0101 -> 0x0103 -> 0x0102.
+        let mut bad = table();
+        bad[0x0101] = 0x0103;
+        assert_eq!(
+            UpcaseTable::from_le_bytes(&table_bytes(&bad), None),
+            Err(UpcaseError::NotIdempotent {
+                unit: 0x0101,
+                mapped: 0x0103,
+                remapped: 0x0102,
+            })
+        );
+
+        // Broken ASCII mapping: 'a' stays 'a'.
+        let mut bad = table();
+        bad[usize::from(b'a')] = u16::from(b'a');
+        assert_eq!(
+            UpcaseTable::from_le_bytes(&table_bytes(&bad), None),
+            Err(UpcaseError::AsciiMappingInvalid {
+                unit: u16::from(b'a'),
+                mapped: u16::from(b'a'),
+            })
+        );
+
+        // Non-ASCII maps into ASCII: U+017F (long s) -> 'S'.
+        let mut bad = table();
+        bad[0x017F] = u16::from(b'S');
+        assert_eq!(
+            UpcaseTable::from_le_bytes(&table_bytes(&bad), None),
+            Err(UpcaseError::NonAsciiMapsToAscii {
+                unit: 0x017F,
+                mapped: u16::from(b'S'),
+            })
+        );
+
+        // Surrogate modified.
+        let mut bad = table();
+        bad[0xD800] = 0xD801;
+        assert_eq!(
+            UpcaseTable::from_le_bytes(&table_bytes(&bad), None),
+            Err(UpcaseError::SurrogateMapped {
+                unit: 0xD800,
+                mapped: 0xD801,
+            })
+        );
+
+        // Display strings are informative.
+        for err in [
+            UpcaseError::WrongLength { actual: 1 },
+            UpcaseError::CrcMismatch {
+                expected: 1,
+                actual: 2,
+            },
+            UpcaseError::NotIdempotent {
+                unit: 1,
+                mapped: 2,
+                remapped: 3,
+            },
+            UpcaseError::AsciiMappingInvalid {
+                unit: 0x61,
+                mapped: 0x61,
+            },
+            UpcaseError::NonAsciiMapsToAscii {
+                unit: 0x17F,
+                mapped: 0x53,
+            },
+            UpcaseError::SurrogateMapped {
+                unit: 0xD800,
+                mapped: 0xD801,
+            },
+        ] {
+            assert!(!format!("{err}").is_empty());
+        }
     }
 
     #[test]

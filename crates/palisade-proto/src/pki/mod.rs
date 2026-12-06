@@ -12,6 +12,7 @@ pub mod key;
 pub mod kms;
 pub mod leaf_key;
 pub mod lifecycle;
+pub mod otp;
 #[cfg(feature = "pkcs11")]
 pub mod pkcs11;
 pub mod qr;

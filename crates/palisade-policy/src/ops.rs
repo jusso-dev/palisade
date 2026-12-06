@@ -2210,17 +2210,28 @@ pub const fn is_path_name(field: Field) -> bool {
         || matches!(field, Field::PathShare)
 }
 
-/// Folds a path fact, or a name in one, as NTFS compares names (#399):
-/// unless `case_sensitive`, each character is upper-cased with the
-/// volume's upcase table ([`palisade_core::upcase::fold`]). There is no
-/// NFC: NTFS stores names as written, so a composed and a decomposed
-/// spelling are two names.
+/// Folds a path fact, or a name in one, as NTFS compares names (#399, #397):
+/// unless `case_sensitive`, each character is upper-cased with the canonical
+/// [`palisade_core::upcase::fold_with_table`] routine. There is no NFC: NTFS
+/// stores names as written, so a composed and a decomposed spelling are two
+/// names.
 #[must_use]
 pub fn fold_path(s: &str, case_sensitive: bool) -> String {
+    fold_path_with_table(s, case_sensitive, None)
+}
+
+/// Folds a path fact using an explicit validated volume [`palisade_core::upcase::UpcaseTable`]
+/// (or the standard Windows 7+ table when `table` is `None`) (#397).
+#[must_use]
+pub fn fold_path_with_table(
+    s: &str,
+    case_sensitive: bool,
+    table: Option<&palisade_core::upcase::UpcaseTable>,
+) -> String {
     if case_sensitive {
         s.to_owned()
     } else {
-        palisade_core::upcase::fold(s)
+        palisade_core::upcase::fold_with_table(s, table)
     }
 }
 
