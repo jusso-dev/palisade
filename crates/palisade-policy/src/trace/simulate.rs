@@ -688,8 +688,6 @@ impl FactsSnapshot {
             // criterion stays unknown in a replay.
             probes: crate::context::Probes::default(),
             process: crate::context::ProcessContext {
-                command_line: process.command_line,
-                args: process.args,
                 parent: crate::context::ProcessAncestor {
                     path: c.parent_path.clone(),
                     file_name: c.parent_file_name.clone(),
@@ -702,6 +700,7 @@ impl FactsSnapshot {
                     sha256: c.grandparent_hash_sha256.clone(),
                     publisher: c.grandparent_publisher.clone(),
                 },
+                ..process
             },
         };
         Ok(Inputs {

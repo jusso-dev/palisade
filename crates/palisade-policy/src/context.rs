@@ -69,6 +69,18 @@ pub struct ProcessAncestor {
     pub publisher: Option<String>,
 }
 
+/// Maximum ancestor depth walked by `any_ancestor.*` criteria (#100).
+pub const MAX_ANCESTOR_DEPTH: usize = 16;
+
+/// Which attribute of a [`ProcessAncestor`] an `any_ancestor.*` criterion reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AncestorAttr {
+    Path,
+    FileName,
+    HashSha256,
+    Publisher,
+}
+
 impl ProcessAncestor {
     /// No ancestor facts: every criterion on this ancestor is unknown.
     pub const EMPTY: Self = Self {
@@ -77,41 +89,83 @@ impl ProcessAncestor {
         sha256: None,
         publisher: None,
     };
+
+    pub(crate) fn attr(&self, attr: AncestorAttr) -> Option<&str> {
+        match attr {
+            AncestorAttr::Path => self.path.as_deref(),
+            AncestorAttr::FileName => self.file_name.as_deref(),
+            AncestorAttr::HashSha256 => self.sha256.as_deref(),
+            AncestorAttr::Publisher => self.publisher.as_deref(),
+        }
+    }
 }
 
-/// The process a decision is about, as the agent saw it at creation (#8).
+/// The process a decision is about, as the agent saw it at creation (#8, #99, #100).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProcessContext {
     /// The command line, exactly as captured.
     pub command_line: Option<String>,
-    /// Its arguments, split by [`cmdline::split_args`]. Set together with
-    /// `command_line` by [`ProcessContext::with_command_line`].
+    /// Its arguments, split by [`cmdline::split_args`] (or [`cmdline::split_cmd_args`] for `cmd.exe`).
+    /// Set together with `command_line` by [`ProcessContext::with_command_line`].
     pub args: Option<Vec<String>>,
+    /// Canonicalised named parameters (`Name` and `Name=Value`) for `process.param` (#99).
+    pub params: Option<Vec<String>>,
+    /// Decoded Base64 payload text from `-EncodedCommand` / `-EncodedArguments` for `process.decoded_cmdline` (#99).
+    pub decoded_command_line: Option<String>,
     /// Immediate parent process identity (#74, #75).
     pub parent: ProcessAncestor,
     /// Grandparent process identity (#74, #75).
     pub grandparent: ProcessAncestor,
+    /// Spoof-aware creating process identity (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`, #100).
+    pub creator: ProcessAncestor,
+    /// Out-of-tree logical parent process identity (COM/WMI/TaskScheduler correlation, #100).
+    pub logical_parent: ProcessAncestor,
+    /// Full ancestor chain from nearest to farthest, capped at [`MAX_ANCESTOR_DEPTH`] (16) (#100).
+    pub ancestors: Vec<ProcessAncestor>,
 }
 
 impl ProcessContext {
-    /// No process facts: every `process.*`, `parent.*` and `grandparent.*`
-    /// criterion is unknown.
+    /// No process facts: every `process.*`, `parent.*`, `grandparent.*`,
+    /// `creator.*`, `logical_parent.*`, and `any_ancestor.*` criterion is unknown.
     pub const EMPTY: Self = Self {
         command_line: None,
         args: None,
+        params: None,
+        decoded_command_line: None,
         parent: ProcessAncestor::EMPTY,
         grandparent: ProcessAncestor::EMPTY,
+        creator: ProcessAncestor::EMPTY,
+        logical_parent: ProcessAncestor::EMPTY,
+        ancestors: Vec::new(),
     };
 
-    /// The command line, and its arguments split from it.
+    /// The command line, with its arguments, canonical parameters, and any
+    /// decoded `-EncodedCommand` payload populated from it (#329, #99).
     #[must_use]
     pub fn with_command_line(command_line: impl Into<String>) -> Self {
+        Self::with_command_line_for_image(command_line, None)
+    }
+
+    /// Like [`Self::with_command_line`], using `image_hint` to pick the
+    /// `cmd.exe` or PowerShell edition normaliser when `argv[0]` is absent or
+    /// renamed (#99).
+    #[must_use]
+    pub fn with_command_line_for_image(
+        command_line: impl Into<String>,
+        image_hint: Option<&str>,
+    ) -> Self {
         let command_line = command_line.into();
+        let norm = cmdline::normalize_cmdline(&command_line, image_hint);
         Self {
-            args: Some(cmdline::split_args(&command_line)),
+            args: Some(norm.args),
+            params: Some(norm.param_keys),
+            decoded_command_line: norm.decoded_text,
             command_line: Some(command_line),
             parent: ProcessAncestor::default(),
             grandparent: ProcessAncestor::default(),
+            creator: ProcessAncestor::default(),
+            logical_parent: ProcessAncestor::default(),
+            ancestors: Vec::new(),
         }
     }
 }
@@ -439,6 +493,10 @@ pub(crate) enum ContextFact<'a> {
     Minute(u16),
     /// The arguments of a command line (#329).
     Args(&'a [String]),
+    /// A list of text items where positive operators match if any item matches (#99).
+    TextList(&'a [String]),
+    /// Process ancestors up to depth 16, tested against one attribute (#100).
+    Ancestors(&'a ProcessContext, AncestorAttr),
     /// A date.
     Date(Date),
 }
@@ -581,6 +639,11 @@ impl EvaluationContext {
             Field::TimeDate => t.date.map(ContextFact::Date),
             Field::ProcessCommandLine => text(&self.process.command_line),
             Field::ProcessArgv => self.process.args.as_deref().map(ContextFact::Args),
+            Field::ProcessParam => self.process.params.as_deref().map(ContextFact::TextList),
+            Field::ProcessDecodedCmdline => text(&self.process.decoded_command_line),
+            Field::ProcessArgCount => self.process.args.as_ref().map(|a| {
+                ContextFact::Number(u64::try_from(a.len().saturating_sub(1)).unwrap_or(u64::MAX))
+            }),
             Field::ParentPath => text(&self.process.parent.path),
             Field::ParentFileName => text(&self.process.parent.file_name),
             Field::ParentHashSha256 => text(&self.process.parent.sha256),
@@ -589,8 +652,33 @@ impl EvaluationContext {
             Field::GrandparentFileName => text(&self.process.grandparent.file_name),
             Field::GrandparentHashSha256 => text(&self.process.grandparent.sha256),
             Field::GrandparentPublisher => text(&self.process.grandparent.publisher),
+            Field::CreatorPath => text(&self.process.creator.path),
+            Field::CreatorFileName => text(&self.process.creator.file_name),
+            Field::CreatorHashSha256 => text(&self.process.creator.sha256),
+            Field::CreatorPublisher => text(&self.process.creator.publisher),
+            Field::LogicalParentPath => text(&self.process.logical_parent.path),
+            Field::LogicalParentFileName => text(&self.process.logical_parent.file_name),
+            Field::LogicalParentHashSha256 => text(&self.process.logical_parent.sha256),
+            Field::LogicalParentPublisher => text(&self.process.logical_parent.publisher),
+            Field::AnyAncestorPath => self.ancestor_fact(AncestorAttr::Path),
+            Field::AnyAncestorFileName => self.ancestor_fact(AncestorAttr::FileName),
+            Field::AnyAncestorHashSha256 => self.ancestor_fact(AncestorAttr::HashSha256),
+            Field::AnyAncestorPublisher => self.ancestor_fact(AncestorAttr::Publisher),
             _ => None,
         }
+    }
+
+    fn ancestor_fact(&self, attr: AncestorAttr) -> Option<ContextFact<'_>> {
+        let p = &self.process;
+        let has_any = p
+            .ancestors
+            .iter()
+            .take(MAX_ANCESTOR_DEPTH)
+            .any(|a| a.attr(attr).is_some())
+            || p.parent.attr(attr).is_some()
+            || p.grandparent.attr(attr).is_some()
+            || p.creator.attr(attr).is_some();
+        has_any.then_some(ContextFact::Ancestors(p, attr))
     }
 }
 

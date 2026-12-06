@@ -1249,6 +1249,30 @@ impl CompiledCriterion {
                     .map(|a| self.eval_value(a, notes))
                     .fold(Tri::NoMatch, Tri::or),
             },
+            (ContextFact::TextList(items), _) => items
+                .iter()
+                .map(|item| self.eval_value(item, notes))
+                .fold(Tri::NoMatch, Tri::or),
+            (ContextFact::Ancestors(proc_ctx, attr), _) => {
+                let mut result = Tri::NoMatch;
+                if !proc_ctx.ancestors.is_empty() {
+                    for ancestor in proc_ctx
+                        .ancestors
+                        .iter()
+                        .take(crate::context::MAX_ANCESTOR_DEPTH)
+                    {
+                        if let Some(v) = ancestor.attr(attr) {
+                            result = result.or(self.eval_value(v, notes));
+                        }
+                    }
+                }
+                for ancestor in [&proc_ctx.parent, &proc_ctx.grandparent, &proc_ctx.creator] {
+                    if let Some(v) = ancestor.attr(attr) {
+                        result = result.or(self.eval_value(v, notes));
+                    }
+                }
+                result
+            }
             // A fact of another shape than the field's values: the
             // collector produced something this field does not hold.
             _ => {

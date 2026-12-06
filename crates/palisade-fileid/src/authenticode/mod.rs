@@ -5,7 +5,7 @@
 pub(crate) mod asn1;
 mod certs;
 mod chain;
-mod crypto;
+pub(crate) mod crypto;
 pub mod eku;
 pub mod hash;
 mod image;
