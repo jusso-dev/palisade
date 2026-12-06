@@ -1,0 +1,66 @@
+# Palisade Console — Arabic (ar, RTL experimental locale)
+
+app-name = باليسيد
+app-skip-to-content = انتقل إلى المحتوى الرئيسي
+nav-dashboard = لوحة التحكم
+nav-computers-group = الأجهزة
+nav-computers = الأجهزة
+nav-groups = المجموعات
+nav-assignment-rules = قواعد التعيين
+nav-policies-group = السياسات
+nav-policies = السياسات
+nav-rule-groups = مجموعات القواعد
+nav-blocklists = قوائم الحظر
+nav-messages = الرسائل
+nav-deployments = عمليات النشر
+nav-files-group = الملفات والكتالوج
+nav-catalogue = الكتالوج
+nav-files = الملفات
+nav-publishers = الشهادات والناشرون
+nav-applications = التطبيقات
+nav-events-group = الأحداث
+nav-executions = عمليات التنفيذ
+nav-admin-audit = سجل تدقيق المشرف
+nav-saved-searches = عمليات البحث المحفوظة
+nav-approvals-group = الموافقات
+nav-requests = الطلبات
+nav-exceptions = الاستثناءات والتجاوزات
+nav-overrides = رموز التجاوز
+nav-self-service = كتالوج الخدمة الذاتية
+nav-reports = التقارير
+nav-settings = الإعدادات
+topbar-search-placeholder = ابحث عن الأجهزة والملفات والسياسات والطلبات… (/)
+topbar-tenant-switcher = المستأجر النشط
+topbar-pending-deploys = عمليات النشر المعلقة
+topbar-pending-approvals = الموافقات المعلقة
+topbar-notifications = الإشعارات
+topbar-shortcuts-help = اختصارات لوحة المفاتيح (?)
+topbar-sign-out = تسجيل الخروج
+banner-impersonating = العرض كمستأجر: { $tenant }
+banner-lockdown-active = الإغلاق الطارئ نشط على الأجهزة المدارة
+auth-sign-in-title = تسجيل الدخول إلى { $product }
+auth-username = اسم المستخدم أو البريد الإلكتروني
+auth-password = كلمة المرور
+auth-totp-code = رمز المصادقة (6 أرقام)
+auth-sign-in-button = تسجيل الدخول
+dashboard-title = نظرة عامة على الأسطول
+computers-title = الأجهزة المدارة
+policies-title = السياسات
+files-title = الملفات والكتالوج
+events-title = أحداث التنفيذ
+approvals-title = طلبات الموافقة
+settings-title = إعدادات وحدة التحكم والمستأجر
+settings-branding-title = العلامة التجارية والتوطين
+blocked-count = { $count ->
+    [one] محظور مرة واحدة ({ $count })
+   *[other] محظور { $count } مرات
+}
+status-enforced = مفروض
+status-audit = تدقيق
+status-disabled = معطل
+status-redacted = محجوب
+action-save = حفظ
+action-cancel = إلغاء
+action-confirm = تأكيد
+action-export = تصدير
+action-rollback = تراجع

@@ -1,0 +1,279 @@
+//! Login, custom tenant banner with acknowledgement, TOTP MFA enrolment with
+//! inline SVG QR code (`palisade_proto::pki::qr`), and step-up MFA pages (#130, #136, #148).
+
+use serde::{Deserialize, Serialize};
+
+use crate::html::{Html, bidi_ltr_code, el, render_restricted_markdown};
+use crate::shell::{ConsoleContext, render_auth_shell, render_badge, render_qr_svg};
+
+/// View model for the console sign-in page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginView {
+    /// Whether local password sign-in is enabled (false when `sso_only` is active).
+    pub local_login_enabled: bool,
+    /// Whether OIDC SSO is configured.
+    pub oidc_enabled: bool,
+    /// Whether SAML 2.0 SSO is configured.
+    pub saml_enabled: bool,
+    /// Optional generic authentication error message (never reveals user existence).
+    pub error_message: Option<String>,
+    /// Whether the user must also supply a 6-digit TOTP code on this form.
+    pub require_totp_field: bool,
+    /// Optional redirect path after successful login.
+    pub next_path: Option<String>,
+}
+
+/// Renders the sign-in page with tenant branding, custom login banner + optional
+/// acknowledgement checkbox, local/TOTP fields, and SSO buttons (#130, #136, #148).
+#[must_use]
+pub fn render_login_page(ctx: &ConsoleContext, view: &LoginView) -> Html {
+    let mut card = el("div")
+        .elem(el("h1").class("page-title").text(&ctx.t_args(
+            "auth-sign-in-title",
+            &[("product", &ctx.branding.product_name)],
+        )))
+        .elem(
+            el("p")
+                .class("page-subtitle")
+                .text(&ctx.branding.organisation_name),
+        );
+
+    if let Some(err) = &view.error_message {
+        card = card.elem(
+            el("div")
+                .class("card")
+                .attr("role", "alert")
+                .child(render_badge("Authentication Error", "danger"))
+                .elem(el("p").text(err)),
+        );
+    }
+
+    if ctx.branding.login_banner.enabled {
+        let banner_body = render_restricted_markdown(&ctx.branding.login_banner.body);
+        card = card.elem(
+            el("section")
+                .class("card")
+                .attr("aria-label", "Security notice")
+                .elem(
+                    el("h2")
+                        .class("card-title")
+                        .text(&ctx.branding.login_banner.title),
+                )
+                .child(banner_body),
+        );
+    }
+
+    if view.local_login_enabled {
+        let mut form = el("form")
+            .attr("method", "post")
+            .attr("action", "/api/v1/auth/login")
+            .elem(
+                el("input")
+                    .attr("type", "hidden")
+                    .attr("name", "csrf_token")
+                    .attr("value", &ctx.csrf_token),
+            )
+            .opt_child(view.next_path.as_deref().map(|next| {
+                el("input")
+                    .attr("type", "hidden")
+                    .attr("name", "next")
+                    .attr("value", next)
+                    .build()
+            }))
+            .elem(
+                el("div")
+                    .elem(
+                        el("label")
+                            .attr("for", "login-username")
+                            .text(&ctx.t("auth-username")),
+                    )
+                    .elem(
+                        el("input")
+                            .id("login-username")
+                            .class("input")
+                            .attr("type", "text")
+                            .attr("name", "username")
+                            .attr("autocomplete", "username")
+                            .bool_attr("required", true),
+                    ),
+            )
+            .elem(
+                el("div")
+                    .elem(
+                        el("label")
+                            .attr("for", "login-password")
+                            .text(&ctx.t("auth-password")),
+                    )
+                    .elem(
+                        el("input")
+                            .id("login-password")
+                            .class("input")
+                            .attr("type", "password")
+                            .attr("name", "password")
+                            .attr("autocomplete", "current-password")
+                            .bool_attr("required", true),
+                    ),
+            );
+
+        if view.require_totp_field {
+            form = form.elem(
+                el("div")
+                    .elem(
+                        el("label")
+                            .attr("for", "login-totp")
+                            .text(&ctx.t("auth-totp-code")),
+                    )
+                    .elem(
+                        el("input")
+                            .id("login-totp")
+                            .class("input")
+                            .attr("type", "text")
+                            .attr("name", "totp_code")
+                            .attr("inputmode", "numeric")
+                            .attr("autocomplete", "one-time-code")
+                            .attr("pattern", "[0-9]{6}"),
+                    ),
+            );
+        }
+
+        if ctx.branding.login_banner.enabled && ctx.branding.login_banner.require_acknowledgement {
+            form = form.elem(
+                el("label")
+                    .elem(
+                        el("input")
+                            .attr("type", "checkbox")
+                            .attr("name", "banner_acknowledged")
+                            .attr("value", "true")
+                            .bool_attr("required", true),
+                    )
+                    .text(&format!(" {}", ctx.t("auth-banner-ack"))),
+            );
+        }
+
+        form = form.elem(
+            el("button")
+                .class("btn btn-primary")
+                .attr("type", "submit")
+                .text(&ctx.t("auth-sign-in-button")),
+        );
+
+        card = card.elem(form);
+    }
+
+    if view.oidc_enabled || view.saml_enabled {
+        let mut sso_group = el("div").class("btn-group");
+        if view.oidc_enabled {
+            sso_group = sso_group.elem(
+                el("a")
+                    .class("btn")
+                    .attr("href", "/api/v1/auth/oidc/start")
+                    .text(&ctx.t("auth-sso-oidc")),
+            );
+        }
+        if view.saml_enabled {
+            sso_group = sso_group.elem(
+                el("a")
+                    .class("btn")
+                    .attr("href", "/api/v1/auth/saml/start")
+                    .text(&ctx.t("auth-sso-saml")),
+            );
+        }
+        card = card.elem(sso_group);
+    }
+
+    render_auth_shell(ctx, "Sign In", card.build())
+}
+
+/// View model for RFC 6238 TOTP MFA enrolment (#130, #229).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpEnrolmentView {
+    /// Account UPN or username being enrolled.
+    pub account_name: String,
+    /// Complete `otpauth://totp/...` URI encoded into an inline SVG QR code.
+    pub otpauth_uri: String,
+    /// Manual Base32 secret key shown in a bidi-isolated code block.
+    pub secret_base32: String,
+    /// Single-use recovery codes (optional).
+    pub recovery_codes: Vec<String>,
+}
+
+/// Renders the TOTP enrolment page with a pure-Rust inline SVG QR code
+/// generated via `palisade_proto::pki::qr::QrCode` (#130).
+#[must_use]
+pub fn render_totp_enrolment_page(ctx: &ConsoleContext, view: &TotpEnrolmentView) -> Html {
+    let qr_block = match render_qr_svg(
+        &view.otpauth_uri,
+        &format!("TOTP enrolment QR code for {}", view.account_name),
+    ) {
+        Ok(svg) => el("div").class("qr-container").child(svg).build(),
+        Err(_) => el("p")
+            .text("QR code unavailable for this URI; enter the Base32 key manually.")
+            .build(),
+    };
+
+    let mut card = el("div")
+        .elem(
+            el("h1")
+                .class("page-title")
+                .text(&ctx.t("auth-mfa-enrol-title")),
+        )
+        .elem(
+            el("p")
+                .class("page-subtitle")
+                .text(&ctx.t("auth-mfa-scan-qr")),
+        )
+        .child(qr_block)
+        .elem(
+            el("p")
+                .text("Manual setup key: ")
+                .child(bidi_ltr_code(&view.secret_base32)),
+        );
+
+    if !view.recovery_codes.is_empty() {
+        let mut ul = el("ul");
+        for code in &view.recovery_codes {
+            ul = ul.elem(el("li").child(bidi_ltr_code(code)));
+        }
+        card = card.elem(
+            el("section")
+                .class("card")
+                .elem(el("h2").class("card-title").text("One-Time Recovery Codes"))
+                .elem(ul),
+        );
+    }
+
+    card = card.elem(
+        el("form")
+            .attr("method", "post")
+            .attr("action", "/api/v1/auth/mfa/totp/verify")
+            .elem(
+                el("input")
+                    .attr("type", "hidden")
+                    .attr("name", "csrf_token")
+                    .attr("value", &ctx.csrf_token),
+            )
+            .elem(
+                el("label")
+                    .attr("for", "enrol-totp-code")
+                    .text(&ctx.t("auth-totp-code")),
+            )
+            .elem(
+                el("input")
+                    .id("enrol-totp-code")
+                    .class("input")
+                    .attr("type", "text")
+                    .attr("name", "totp_code")
+                    .attr("inputmode", "numeric")
+                    .attr("pattern", "[0-9]{6}")
+                    .bool_attr("required", true),
+            )
+            .elem(
+                el("button")
+                    .class("btn btn-primary")
+                    .attr("type", "submit")
+                    .text("Verify & Enable MFA"),
+            ),
+    );
+
+    render_auth_shell(ctx, "Enrol MFA", card.build())
+}
