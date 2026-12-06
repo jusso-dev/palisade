@@ -2421,7 +2421,9 @@ mod tests {
         ]
         .concat();
         let access_key = ["AK", "IA", "IOSFODNN7EXAMPLE"].concat();
-        let cloud_api_key = ["AI", "za", "SyDaGmWKa4JsXZ-HjGw7ISLn_3xamBGewQe"].concat();
+        // Obvious fake: 36 chars total, long enough for the redactor's
+        // `>= 35` rule but not the 39-char shape secret scanners flag.
+        let cloud_api_key = ["AI", "za", "FAKE_TEST_ONLY_NOT_A_REAL_KEY_00"].concat();
         let storage_key = ["dGVzdGFj", "Y291bnRrZXk="].concat();
         let pem_begin = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
         let pem_body = ["MIIEowIB", "AAKCAQEA"].concat();
