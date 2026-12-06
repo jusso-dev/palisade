@@ -199,6 +199,7 @@
     - [Key compromise runbook](../../security/key-compromise-runbook.md)
     - [Secret rotation runbook](../../security/secret-rotation.md)
     - [AV and EDR coexistence](../../security/av-edr-coexistence.md)
+    - [AMSI provider scope](../../security/amsi-provider-scope.md)
     - [Hardening guide](security/hardening.md)
     - [Reporting a vulnerability](../../../SECURITY.md)
     - [Responsible use](../../responsible-use.md)
