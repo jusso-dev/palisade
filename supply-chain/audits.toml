@@ -7,6 +7,12 @@ criteria = "safe-to-deploy"
 delta = "0.2.18 -> 0.2.19"
 notes = "Reviewed the published macro and manifest changes. The generated destructor checks its receiver type and rejects incompatible projection and drop configurations. The crate has no build script or runtime dependencies. The dependency change is test-only."
 
+[[audits.serde_json]]
+who = "Claude (AI agent, for Palisade maintainers)"
+criteria = "safe-to-deploy"
+delta = "1.0.154 -> 1.0.157"
+notes = "Reviewed the full published source delta (#589, fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650). RawValue now validates its text (no surrounding whitespace, a single well-formed value, no nested RawValue token) before the existing str-to-RawValue transmute, and gains non-recursive ignore_raw_value plus starts_with_ascii_token helpers. Value's Display buffers serializer writes in a 128-byte array; from_utf8_unchecked is only applied to whole writes, which are valid UTF-8. build.rs now writes two generated module files into OUT_DIR only: no network, no process spawning. Number::from_string_unchecked moved to a hidden test-only trait. No new dependencies; only the trybuild dev-dependency changes."
+
 [[audits.sha2]]
 who = "Palisade maintainers"
 criteria = "safe-to-deploy"
