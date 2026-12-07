@@ -1037,153 +1037,9 @@ impl CompiledCriterion {
                 Tri::from_bool(want.contains(&have))
             }
             (ContextFact::Set(members), Values::Principals(want)) => {
-                // Single-pass principal evaluation: validate and normalise each
-                // member once (with a zero-copy fast path for already-canonical
-                // SIDs / object IDs) while tracking matched `want` entries.
-                let is_all_of = self.operator == Operator::AllOf;
-                let mut unreadable = false;
-                if want.len() <= 64 {
-                    let all_mask = if want.len() == 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << want.len()) - 1
-                    };
-                    let mut matched_mask = 0u64;
-                    let check_one = |canon: &str, mask: &mut u64| {
-                        let remaining = all_mask & !*mask;
-                        if remaining == 0 {
-                            return;
-                        }
-                        let mut bits = remaining;
-                        while bits != 0 {
-                            let idx = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            if want[idx] == canon {
-                                *mask |= 1u64 << idx;
-                            }
-                        }
-                    };
-                    let mut resume_at = members.len();
-                    for (idx, member) in members.iter().enumerate() {
-                        if crate::context::is_canonical_principal(member) {
-                            check_one(member, &mut matched_mask);
-                        } else {
-                            resume_at = idx;
-                            break;
-                        }
-                    }
-                    if resume_at < members.len() {
-                        scratch::with_buffer(|canon| {
-                            for member in &members[resume_at..] {
-                                if crate::context::is_canonical_principal(member) {
-                                    check_one(member, &mut matched_mask);
-                                } else {
-                                    canon.clear();
-                                    if normalize_principal_into(member, canon) {
-                                        check_one(canon, &mut matched_mask);
-                                    } else {
-                                        unreadable = true;
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    if unreadable {
-                        notes.insert(Note::FactMalformed);
-                    }
-                    if is_all_of {
-                        if matched_mask == all_mask {
-                            Tri::Match
-                        } else if unreadable {
-                            Tri::Unknown
-                        } else {
-                            Tri::NoMatch
-                        }
-                    } else if matched_mask != 0 {
-                        Tri::Match
-                    } else if want.is_empty() || !unreadable {
-                        Tri::NoMatch
-                    } else {
-                        Tri::Unknown
-                    }
-                } else {
-                    scratch::with_buffer(|canon| {
-                        for member in members {
-                            if !crate::context::is_canonical_principal(member) {
-                                canon.clear();
-                                unreadable |= !normalize_principal_into(member, canon);
-                            }
-                        }
-                        if unreadable {
-                            notes.insert(Note::FactMalformed);
-                        }
-                        let mut held = |w: &String| {
-                            let found = members.iter().any(|member| {
-                                if crate::context::is_canonical_principal(member) {
-                                    member == w
-                                } else {
-                                    canon.clear();
-                                    normalize_principal_into(member, canon) && canon == w
-                                }
-                            });
-                            if found {
-                                Tri::Match
-                            } else if unreadable {
-                                Tri::Unknown
-                            } else {
-                                Tri::NoMatch
-                            }
-                        };
-                        if is_all_of {
-                            want.iter().map(&mut held).fold(Tri::Match, Tri::and)
-                        } else {
-                            want.iter().map(&mut held).fold(Tri::NoMatch, Tri::or)
-                        }
-                    })
-                }
+                self.eval_principals(members, want, notes)
             }
-            (ContextFact::Set(members), Values::Tags(want)) => {
-                if want.len() <= 64 {
-                    let all_mask = if want.len() == 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << want.len()) - 1
-                    };
-                    let mut matched_mask = 0u64;
-                    let is_all_of = self.operator == Operator::AllOf;
-                    for member in members {
-                        let remaining = all_mask & !matched_mask;
-                        if remaining == 0 {
-                            break;
-                        }
-                        with_folded(member, self.case_sensitive, |folded| {
-                            let mut bits = remaining;
-                            while bits != 0 {
-                                let idx = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                if want[idx] == folded {
-                                    matched_mask |= 1u64 << idx;
-                                }
-                            }
-                        });
-                        if !is_all_of && matched_mask != 0 {
-                            break;
-                        }
-                    }
-                    let positive = if is_all_of {
-                        matched_mask == all_mask
-                    } else {
-                        matched_mask != 0
-                    };
-                    Tri::from_bool(positive)
-                } else {
-                    self.set_test(want.iter().map(|w| {
-                        members
-                            .iter()
-                            .any(|m| with_folded(m, self.case_sensitive, |m| m == w))
-                    }))
-                }
-            }
+            (ContextFact::Set(members), Values::Tags(want)) => self.eval_tags(members, want),
             (ContextFact::Number(n), _) => self.ordered(Ordinal::Number(n)),
             (ContextFact::Level(l), _) => self.ordered(Ordinal::Level(l)),
             (ContextFact::Date(d), _) => self.ordered(Ordinal::Date(d)),
@@ -1270,24 +1126,7 @@ impl CompiledCriterion {
                 .map(|item| self.eval_value(item, notes))
                 .fold(Tri::NoMatch, Tri::or),
             (ContextFact::Ancestors(proc_ctx, attr), _) => {
-                let mut result = Tri::NoMatch;
-                if !proc_ctx.ancestors.is_empty() {
-                    for ancestor in proc_ctx
-                        .ancestors
-                        .iter()
-                        .take(crate::context::MAX_ANCESTOR_DEPTH)
-                    {
-                        if let Some(v) = ancestor.attr(attr) {
-                            result = result.or(self.eval_value(v, notes));
-                        }
-                    }
-                }
-                for ancestor in [&proc_ctx.parent, &proc_ctx.grandparent, &proc_ctx.creator] {
-                    if let Some(v) = ancestor.attr(attr) {
-                        result = result.or(self.eval_value(v, notes));
-                    }
-                }
-                result
+                self.eval_ancestors(proc_ctx, attr, notes)
             }
             // A fact of another shape than the field's values: the
             // collector produced something this field does not hold.
@@ -1475,6 +1314,194 @@ impl CompiledCriterion {
                 Tri::Unknown
             }
         }
+    }
+
+    // The set and ancestor tests below are large and kept out of line, so
+    // `eval_context` and its callers stay small for the cheap facts (IP
+    // addresses, flags, numbers), which then need no large stack frame
+    // (#589).
+
+    /// A principal set test (`member_of`, `any_of`, `all_of`) on SIDs or
+    /// object IDs.
+    #[inline(never)]
+    fn eval_principals(&self, members: &[String], want: &[String], notes: &mut Notes) -> Tri {
+        // Single-pass principal evaluation: validate and normalise each
+        // member once (with a zero-copy fast path for already-canonical
+        // SIDs / object IDs) while tracking matched `want` entries.
+        let is_all_of = self.operator == Operator::AllOf;
+        let mut unreadable = false;
+        if want.len() <= 64 {
+            let all_mask = if want.len() == 64 {
+                u64::MAX
+            } else {
+                (1u64 << want.len()) - 1
+            };
+            let mut matched_mask = 0u64;
+            let check_one = |canon: &str, mask: &mut u64| {
+                let remaining = all_mask & !*mask;
+                if remaining == 0 {
+                    return;
+                }
+                let mut bits = remaining;
+                while bits != 0 {
+                    let idx = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if want[idx] == canon {
+                        *mask |= 1u64 << idx;
+                    }
+                }
+            };
+            let mut resume_at = members.len();
+            for (idx, member) in members.iter().enumerate() {
+                if crate::context::is_canonical_principal(member) {
+                    check_one(member, &mut matched_mask);
+                } else {
+                    resume_at = idx;
+                    break;
+                }
+            }
+            if resume_at < members.len() {
+                scratch::with_buffer(|canon| {
+                    for member in &members[resume_at..] {
+                        if crate::context::is_canonical_principal(member) {
+                            check_one(member, &mut matched_mask);
+                        } else {
+                            canon.clear();
+                            if normalize_principal_into(member, canon) {
+                                check_one(canon, &mut matched_mask);
+                            } else {
+                                unreadable = true;
+                            }
+                        }
+                    }
+                });
+            }
+            if unreadable {
+                notes.insert(Note::FactMalformed);
+            }
+            if is_all_of {
+                if matched_mask == all_mask {
+                    Tri::Match
+                } else if unreadable {
+                    Tri::Unknown
+                } else {
+                    Tri::NoMatch
+                }
+            } else if matched_mask != 0 {
+                Tri::Match
+            } else if want.is_empty() || !unreadable {
+                Tri::NoMatch
+            } else {
+                Tri::Unknown
+            }
+        } else {
+            scratch::with_buffer(|canon| {
+                for member in members {
+                    if !crate::context::is_canonical_principal(member) {
+                        canon.clear();
+                        unreadable |= !normalize_principal_into(member, canon);
+                    }
+                }
+                if unreadable {
+                    notes.insert(Note::FactMalformed);
+                }
+                let mut held = |w: &String| {
+                    let found = members.iter().any(|member| {
+                        if crate::context::is_canonical_principal(member) {
+                            member == w
+                        } else {
+                            canon.clear();
+                            normalize_principal_into(member, canon) && canon == w
+                        }
+                    });
+                    if found {
+                        Tri::Match
+                    } else if unreadable {
+                        Tri::Unknown
+                    } else {
+                        Tri::NoMatch
+                    }
+                };
+                if is_all_of {
+                    want.iter().map(&mut held).fold(Tri::Match, Tri::and)
+                } else {
+                    want.iter().map(&mut held).fold(Tri::NoMatch, Tri::or)
+                }
+            })
+        }
+    }
+
+    /// A set test of tags or other folded names.
+    #[inline(never)]
+    fn eval_tags(&self, members: &[String], want: &[String]) -> Tri {
+        if want.len() <= 64 {
+            let all_mask = if want.len() == 64 {
+                u64::MAX
+            } else {
+                (1u64 << want.len()) - 1
+            };
+            let mut matched_mask = 0u64;
+            let is_all_of = self.operator == Operator::AllOf;
+            for member in members {
+                let remaining = all_mask & !matched_mask;
+                if remaining == 0 {
+                    break;
+                }
+                with_folded(member, self.case_sensitive, |folded| {
+                    let mut bits = remaining;
+                    while bits != 0 {
+                        let idx = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if want[idx] == folded {
+                            matched_mask |= 1u64 << idx;
+                        }
+                    }
+                });
+                if !is_all_of && matched_mask != 0 {
+                    break;
+                }
+            }
+            let positive = if is_all_of {
+                matched_mask == all_mask
+            } else {
+                matched_mask != 0
+            };
+            Tri::from_bool(positive)
+        } else {
+            self.set_test(want.iter().map(|w| {
+                members
+                    .iter()
+                    .any(|m| with_folded(m, self.case_sensitive, |m| m == w))
+            }))
+        }
+    }
+
+    /// A test of an attribute of the process's ancestors.
+    #[inline(never)]
+    fn eval_ancestors(
+        &self,
+        proc_ctx: &crate::context::ProcessContext,
+        attr: crate::context::AncestorAttr,
+        notes: &mut Notes,
+    ) -> Tri {
+        let mut result = Tri::NoMatch;
+        if !proc_ctx.ancestors.is_empty() {
+            for ancestor in proc_ctx
+                .ancestors
+                .iter()
+                .take(crate::context::MAX_ANCESTOR_DEPTH)
+            {
+                if let Some(v) = ancestor.attr(attr) {
+                    result = result.or(self.eval_value(v, notes));
+                }
+            }
+        }
+        for ancestor in [&proc_ctx.parent, &proc_ctx.grandparent, &proc_ctx.creator] {
+            if let Some(v) = ancestor.attr(attr) {
+                result = result.or(self.eval_value(v, notes));
+            }
+        }
+        result
     }
 
     /// A set operator: `member_of` and `any_of` match if any value is in

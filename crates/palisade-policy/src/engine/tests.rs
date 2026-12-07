@@ -1273,3 +1273,96 @@ fn path_requested_separates_cache_entries_and_fails_closed() {
     assert_eq!(eval_with(&f_match), Verdict::Allowed);
     assert_eq!(engine.cache_stats().hits, hits_before + 1);
 }
+
+/// Every path fact the object key holds changes it (#589): packing the flags
+/// into one word must not lose one, nor let two optional strings swap places.
+#[test]
+fn object_key_changes_with_every_path_fact() {
+    use crate::facts::MediaMount;
+
+    let seed = KeySeed::new();
+    let vars = PathVariables::new();
+    let base = PathFact::new(r"C:\Apps\a.exe", &VolumeMap::new());
+    let mount = |root: Option<&str>, removable, hot| MediaMount {
+        root: root.map(str::to_owned),
+        removable,
+        hot,
+    };
+    let variants: Vec<PathFact> = vec![
+        base.clone(),
+        PathFact::new(r"C:\Apps\b.exe", &VolumeMap::new()),
+        base.clone().with_fold_unknown(),
+        base.clone().with_case_sensitive_dir(),
+        base.clone().with_user_writable(false),
+        base.clone().with_user_writable(true),
+        PathFact {
+            user_can_change_acl: Some(false),
+            ..base.clone()
+        },
+        PathFact {
+            user_can_change_acl: Some(true),
+            ..base.clone()
+        },
+        PathFact {
+            short_name_unresolved: true,
+            ..base.clone()
+        },
+        base.clone().with_volume(VolumeKind::Fixed),
+        base.clone().with_volume(VolumeKind::Removable),
+        base.clone().with_volume(VolumeKind::Optical),
+        base.clone().with_volume(VolumeKind::Network),
+        PathFact {
+            drive_type: Some("x".to_owned()),
+            ..base.clone()
+        },
+        PathFact {
+            bus: Some("x".to_owned()),
+            ..base.clone()
+        },
+        base.clone().with_requested("x"),
+        PathFact {
+            alias: Some(palisade_core::path::normalize_with(
+                r"C:\Apps\alias.exe",
+                &VolumeMap::new(),
+            )),
+            ..base.clone()
+        },
+        PathFact {
+            media_mount: Some(mount(None, None, None)),
+            ..base.clone()
+        },
+        PathFact {
+            media_mount: Some(mount(Some("x"), None, None)),
+            ..base.clone()
+        },
+        PathFact {
+            media_mount: Some(mount(None, Some(false), None)),
+            ..base.clone()
+        },
+        PathFact {
+            media_mount: Some(mount(None, Some(true), None)),
+            ..base.clone()
+        },
+        PathFact {
+            media_mount: Some(mount(None, None, Some(false))),
+            ..base.clone()
+        },
+        PathFact {
+            media_mount: Some(mount(None, None, Some(true))),
+            ..base.clone()
+        },
+    ];
+    let mut keys: Vec<u64> = variants
+        .into_iter()
+        .map(|p| object_key(&ObjectFacts::new().with_path(p), &vars, &seed))
+        .collect();
+    keys.push(object_key(&ObjectFacts::new(), &vars, &seed));
+    let n = keys.len();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(
+        keys.len(),
+        n,
+        "two different path facts share an object key"
+    );
+}

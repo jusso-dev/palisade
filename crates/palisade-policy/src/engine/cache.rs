@@ -18,6 +18,8 @@ use crate::decision::{Decision, Directives, RULE_REFS_INLINE, RuleRef};
 use crate::facts::{ObjectFacts, PathVariable, PathVariables};
 use crate::model::{ElevationAuth, Field, Match, Mode, Notify, ObjectType, Operator, Rule};
 use crate::ops::scratch::with_buffer;
+use crate::unknown::VolumeKind;
+use palisade_core::path::NormalizedPath;
 
 /// Identity of the file a cached decision applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -452,25 +454,42 @@ pub fn object_key(facts: &ObjectFacts, variables: &PathVariables, seed: &KeySeed
     match &facts.path {
         None => 0u8.hash(&mut h),
         Some(p) => {
-            (
-                1u8,
-                p.path.as_str(),
-                p.short_name_unresolved,
-                p.fold_unknown,
-                p.case_sensitive_dir,
-                p.user_writable,
-                p.user_can_change_acl,
-                p.volume,
+            // This runs on every cache lookup (#589). The flags and the
+            // presence of every optional string go into one word, so SipHash
+            // gets a few writes instead of one per field. The word records
+            // which optional strings follow, and each string ends with
+            // `str`'s `0xff` terminator, so the encoding stays unambiguous.
+            let media = p.media_mount.as_ref();
+            let root = media.and_then(|m| m.root.as_deref());
+            let alias = p.alias.as_ref().map(NormalizedPath::as_str);
+            let (drive_type, bus, requested) = (
                 p.drive_type.as_deref(),
                 p.bus.as_deref(),
                 p.requested.as_deref(),
-                &p.media_mount,
-            )
-                .hash(&mut h);
-            p.alias
-                .as_ref()
-                .map(palisade_core::path::NormalizedPath::as_str)
-                .hash(&mut h);
+            );
+            let flags = 1u64
+                | u64::from(p.short_name_unresolved) << 1
+                | u64::from(p.fold_unknown) << 2
+                | u64::from(p.case_sensitive_dir) << 3
+                | tri_bits(p.user_writable) << 4
+                | tri_bits(p.user_can_change_acl) << 6
+                | volume_bits(p.volume) << 8
+                | u64::from(drive_type.is_some()) << 11
+                | u64::from(bus.is_some()) << 12
+                | u64::from(requested.is_some()) << 13
+                | u64::from(media.is_some()) << 14
+                | u64::from(root.is_some()) << 15
+                | tri_bits(media.and_then(|m| m.removable)) << 16
+                | tri_bits(media.and_then(|m| m.hot)) << 18
+                | u64::from(alias.is_some()) << 20;
+            h.write_u64(flags);
+            p.path.as_str().hash(&mut h);
+            for s in [drive_type, bus, requested, root, alias]
+                .into_iter()
+                .flatten()
+            {
+                s.hash(&mut h);
+            }
         }
     }
     for v in PathVariable::ALL {
@@ -480,6 +499,22 @@ pub fn object_key(facts: &ObjectFacts, variables: &PathVariables, seed: &KeySeed
         0xffu8.hash(&mut h);
     }
     h.finish()
+}
+
+/// Two bits for an optional flag: 0 unknown, 1 false, 2 true.
+fn tri_bits(v: Option<bool>) -> u64 {
+    v.map_or(0, |b| 1 + u64::from(b))
+}
+
+/// Three bits for an optional volume kind; 0 is unknown.
+const fn volume_bits(v: Option<VolumeKind>) -> u64 {
+    match v {
+        None => 0,
+        Some(VolumeKind::Fixed) => 1,
+        Some(VolumeKind::Removable) => 2,
+        Some(VolumeKind::Optical) => 3,
+        Some(VolumeKind::Network) => 4,
+    }
 }
 
 /// Precomputed plan of context and principal facts a policy reads (#42).
