@@ -12,7 +12,7 @@ cancelled or finalized.</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="method.complete" class="method"><a class="src rightside" href="../../../src/palisade_server/mgmt/api.rs.html#599-610">Source</a><h4 class="code-header">pub fn <a href="#method.complete" class="fn">complete</a>(
     &amp;self,
     job_id: &amp;<a class="primitive" href="https://doc.rust-lang.org/1.100.0/std/primitive.str.html">str</a>,
-    result: <a class="enum" href="https://docs.rs/serde_json/1.0.154/serde_json/value/enum.Value.html" title="enum serde_json::value::Value">Value</a>,
+    result: <a class="enum" href="https://docs.rs/serde_json/1.0.157/serde_json/value/enum.Value.html" title="enum serde_json::value::Value">Value</a>,
     now_secs: <a class="primitive" href="https://doc.rust-lang.org/1.100.0/std/primitive.i64.html">i64</a>,
 ) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.0/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;<a class="struct" href="struct.BackgroundJob.html" title="struct palisade_server::mgmt::api::BackgroundJob">BackgroundJob</a>&gt;</h4></section></summary><div class="docblock"><p>Marks an active (<code>Queued</code> or <code>Running</code>) job succeeded with its result
 payload. Never overwrites a <code>Cancelled</code> or already-finalized job.</p>
