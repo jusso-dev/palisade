@@ -66,7 +66,7 @@ pub fn render_login_page(ctx: &ConsoleContext, view: &LoginView) -> Html {
     if view.local_login_enabled {
         let mut form = el("form")
             .attr("method", "post")
-            .attr("action", "/api/v1/auth/login")
+            .attr("action", "/login")
             .elem(
                 el("input")
                     .attr("type", "hidden")
