@@ -58,7 +58,7 @@ use crate::mgmt::audit::{
 };
 use crate::mgmt::auth::{
     CSRF_COOKIE_NAME, CSRF_HEADER_NAME, Principal, SESSION_COOKIE_NAME, clear_cookie, ct_eq,
-    extract_cookie, format_csrf_cookie, format_session_cookie, random_token_256,
+    extract_cookie_from_headers, format_csrf_cookie, format_session_cookie, random_token_256,
 };
 use crate::mgmt::groups::EnforcementMode;
 use crate::mgmt::routes::{
@@ -156,10 +156,7 @@ fn try_authenticate_console(state: &MgmtState, headers: &HeaderMap) -> Option<Pr
 }
 
 fn extract_csrf_cookie(headers: &HeaderMap) -> String {
-    headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| extract_cookie(raw, CSRF_COOKIE_NAME))
+    extract_cookie_from_headers(headers, CSRF_COOKIE_NAME)
         .unwrap_or("")
         .to_owned()
 }
@@ -348,11 +345,7 @@ async fn console_login_get(
     RawQuery(raw_q): RawQuery,
 ) -> Response {
     let q = parse_query_map(raw_q.as_deref());
-    let existing_csrf = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| extract_cookie(raw, LOGIN_CSRF_COOKIE))
-        .map(str::to_owned);
+    let existing_csrf = extract_cookie_from_headers(&headers, LOGIN_CSRF_COOKIE).map(str::to_owned);
     let csrf_token = match existing_csrf {
         Some(t) if !t.is_empty() => t,
         _ => random_token_256().unwrap_or_else(|_| "fallback-csrf-token".to_owned()),
@@ -387,12 +380,8 @@ async fn console_login_post(
     body: Bytes,
 ) -> Response {
     let form = parse_form_fields(&body);
-    let cookie_hdr = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let cookie_csrf = extract_cookie(cookie_hdr, LOGIN_CSRF_COOKIE)
-        .or_else(|| extract_cookie(cookie_hdr, CSRF_COOKIE_NAME));
+    let cookie_csrf = extract_cookie_from_headers(&headers, LOGIN_CSRF_COOKIE)
+        .or_else(|| extract_cookie_from_headers(&headers, CSRF_COOKIE_NAME));
     let submitted_csrf = form
         .get("csrf_token")
         .map(String::as_str)
@@ -527,11 +516,7 @@ async fn console_logout_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let cookie_hdr = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let raw_sess = extract_cookie(cookie_hdr, SESSION_COOKIE_NAME).unwrap_or("");
+    let raw_sess = extract_cookie_from_headers(&headers, SESSION_COOKIE_NAME).unwrap_or("");
     let client_ip = client_ip_from_headers(&headers);
     let user_agent = user_agent_from_headers(&headers);
     let now_secs = state.now_secs();
@@ -540,7 +525,7 @@ async fn console_logout_post(
         return Redirect::to("/login").into_response();
     };
     let form = parse_form_fields(&body);
-    let csrf_cookie = extract_cookie(cookie_hdr, CSRF_COOKIE_NAME);
+    let csrf_cookie = extract_cookie_from_headers(&headers, CSRF_COOKIE_NAME);
     let csrf_submitted = headers
         .get(CSRF_HEADER_NAME)
         .and_then(|v| v.to_str().ok())
