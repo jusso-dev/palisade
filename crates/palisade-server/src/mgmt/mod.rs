@@ -316,6 +316,285 @@ impl MgmtState {
             Ok(self.audit.append(record, id, occurred_at))
         }
     }
+
+    /// Hydrates persisted tenants, user accounts (including CLI-bootstrapped
+    /// break-glass admins), RBAC roles, and role bindings for `tenant_ids`
+    /// from PostgreSQL using tenant-scoped RLS transactions.
+    pub async fn hydrate_from_postgres(
+        &mut self,
+        tenant_ids: &[Uuid7],
+    ) -> Result<HydrationSummary, DbError> {
+        let Some(db) = self.database.clone() else {
+            return Ok(HydrationSummary::default());
+        };
+        let mut summary = HydrationSummary::default();
+        let mut seen = BTreeSet::new();
+        for &tid in tenant_ids {
+            if !seen.insert(tid) {
+                continue;
+            }
+            let tenant_uuid = Uuid::from_bytes(*tid.as_bytes());
+            let mut tx = db.tenant_snapshot(&TenantScope::one(tenant_uuid)).await?;
+
+            let tenant_row: Option<HydratedTenantRow> = sqlx::query_as(
+                "SELECT id, parent_id, kind::text AS kind, slug, display_name,
+                        status::text AS status, settings::text AS settings, revision
+                 FROM palisade.tenant
+                 WHERE id = $1",
+            )
+            .bind(tenant_uuid)
+            .fetch_optional(tx.conn())
+            .await?;
+
+            if let Some(row) = tenant_row {
+                let kind = match row.kind.as_str() {
+                    "root" => tenants::TenantKind::Root,
+                    "template" => tenants::TenantKind::Template,
+                    _ => tenants::TenantKind::Organisation,
+                };
+                let status = match row.status.as_str() {
+                    "suspended" => tenants::TenantStatus::Suspended,
+                    "deleting" => tenants::TenantStatus::Deleting,
+                    _ => tenants::TenantStatus::Active,
+                };
+                let settings = serde_json::from_str::<tenants::TenantSettings>(&row.settings)
+                    .unwrap_or_default();
+                let tenant_id_str = row.id.to_string();
+                let tenant = tenants::Tenant {
+                    id: tenant_id_str.clone(),
+                    parent_id: row.parent_id.map(|p| p.to_string()),
+                    kind,
+                    slug: row.slug,
+                    display_name: row.display_name,
+                    status,
+                    cloned_from_template: None,
+                    settings,
+                    revision: row.revision,
+                };
+                self.tenants.upsert_hydrated(tenant);
+                if kind == tenants::TenantKind::Root {
+                    self.root_tenant_id = tid;
+                }
+                let now_ms = clock_millis(self.clock.as_ref());
+                self.groups.seed_builtins_for_tenant(
+                    &tenant_id_str,
+                    [
+                        api::new_uuid7(now_ms + 1),
+                        api::new_uuid7(now_ms + 2),
+                        api::new_uuid7(now_ms + 3),
+                        api::new_uuid7(now_ms + 4),
+                        api::new_uuid7(now_ms + 5),
+                    ],
+                );
+                self.m2_controls
+                    .seed_defaults_for_tenant(&tenant_id_str, (now_ms / 1000).cast_signed());
+                summary.tenants += 1;
+            }
+
+            let user_rows: Vec<HydratedUserRow> = sqlx::query_as(
+                "SELECT id, tenant_id, username, username_norm, email, display_name,
+                        password_hash, status, is_break_glass, is_instance_operator,
+                        force_password_change, password_history::text AS password_history,
+                        EXTRACT(EPOCH FROM last_login_at)::bigint AS last_login_secs,
+                        EXTRACT(EPOCH FROM expires_at)::bigint AS expires_at_secs,
+                        revision
+                 FROM palisade.user_account
+                 WHERE tenant_id = $1",
+            )
+            .bind(tenant_uuid)
+            .fetch_all(tx.conn())
+            .await?;
+
+            for row in user_rows {
+                let status = match row.status.as_str() {
+                    "disabled" => auth::AccountStatus::Disabled,
+                    "locked" => auth::AccountStatus::Locked,
+                    _ => auth::AccountStatus::Active,
+                };
+                let password_history =
+                    serde_json::from_str::<Vec<String>>(&row.password_history).unwrap_or_default();
+                self.auth.upsert_hydrated_user(auth::UserAccount {
+                    id: row.id.to_string(),
+                    tenant_id: row.tenant_id.to_string(),
+                    username: row.username,
+                    username_norm: row.username_norm,
+                    email: row.email,
+                    display_name: row.display_name,
+                    password_hash: row.password_hash,
+                    status,
+                    is_break_glass: row.is_break_glass,
+                    is_instance_operator: row.is_instance_operator,
+                    force_password_change: row.force_password_change,
+                    password_history,
+                    last_login_secs: row.last_login_secs,
+                    expires_at_secs: row.expires_at_secs,
+                    revision: row.revision,
+                });
+                summary.users += 1;
+            }
+
+            let role_rows: Vec<HydratedRoleRow> = sqlx::query_as(
+                "SELECT id, tenant_id, name, description, kind,
+                        permissions::text AS permissions, shareable, enabled,
+                        lock_policy_assignment, revision
+                 FROM palisade.rbac_role
+                 WHERE tenant_id = $1 AND deleted_at IS NULL",
+            )
+            .bind(tenant_uuid)
+            .fetch_all(tx.conn())
+            .await?;
+
+            for row in role_rows {
+                let kind = match row.kind.as_str() {
+                    "builtin" => rbac::RoleKind::Builtin,
+                    "shared" => rbac::RoleKind::Shared,
+                    _ => rbac::RoleKind::Custom,
+                };
+                let permissions =
+                    serde_json::from_str::<Vec<String>>(&row.permissions).unwrap_or_default();
+                self.rbac.upsert_hydrated_role(rbac::Role {
+                    id: row.id.to_string(),
+                    tenant_id: row.tenant_id.to_string(),
+                    name: row.name,
+                    description: row.description,
+                    kind,
+                    permissions,
+                    shareable: row.shareable,
+                    enabled: row.enabled,
+                    lock_policy_assignment: row.lock_policy_assignment,
+                    revision: row.revision,
+                });
+                summary.roles += 1;
+            }
+
+            let binding_rows: Vec<HydratedBindingRow> = sqlx::query_as(
+                "SELECT id, tenant_id, principal_id, role_id, scope_kind,
+                        group_ids::text AS group_ids, policy_ids::text AS policy_ids,
+                        rule_group_ids::text AS rule_group_ids,
+                        EXTRACT(EPOCH FROM valid_from)::bigint AS valid_from_secs,
+                        EXTRACT(EPOCH FROM valid_until)::bigint AS valid_until_secs,
+                        source, granted_by
+                 FROM palisade.rbac_role_binding
+                 WHERE tenant_id = $1",
+            )
+            .bind(tenant_uuid)
+            .fetch_all(tx.conn())
+            .await?;
+
+            for row in binding_rows {
+                let scope_kind = match row.scope_kind.as_str() {
+                    "tenant_and_descendants" => rbac::ScopeKind::TenantAndDescendants,
+                    "descendants_only" => rbac::ScopeKind::DescendantsOnly,
+                    _ => rbac::ScopeKind::TenantOnly,
+                };
+                let source = match row.source.as_str() {
+                    "idp" => rbac::BindingSource::Idp,
+                    "scim" => rbac::BindingSource::Scim,
+                    _ => rbac::BindingSource::Manual,
+                };
+                let group_ids =
+                    serde_json::from_str::<Vec<String>>(&row.group_ids).unwrap_or_default();
+                let policy_ids =
+                    serde_json::from_str::<Vec<String>>(&row.policy_ids).unwrap_or_default();
+                let rule_group_ids =
+                    serde_json::from_str::<Vec<String>>(&row.rule_group_ids).unwrap_or_default();
+                self.rbac.upsert_hydrated_binding(rbac::RoleBinding {
+                    id: row.id.to_string(),
+                    principal_id: row.principal_id.to_string(),
+                    role_id: row.role_id.to_string(),
+                    scope: rbac::RoleScope {
+                        tenant_id: row.tenant_id.to_string(),
+                        scope_kind,
+                        group_ids,
+                        policy_ids,
+                        rule_group_ids,
+                    },
+                    valid_from_secs: row.valid_from_secs,
+                    valid_until_secs: row.valid_until_secs,
+                    source,
+                    granted_by: row.granted_by.map(|g| g.to_string()),
+                });
+                summary.bindings += 1;
+            }
+
+            tx.commit().await?;
+        }
+        Ok(summary)
+    }
+}
+
+/// Counts of management records hydrated from PostgreSQL at server startup.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HydrationSummary {
+    /// Hydrated tenants.
+    pub tenants: usize,
+    /// Hydrated local user accounts.
+    pub users: usize,
+    /// Hydrated RBAC roles.
+    pub roles: usize,
+    /// Hydrated RBAC role bindings.
+    pub bindings: usize,
+}
+
+#[derive(sqlx::FromRow)]
+struct HydratedTenantRow {
+    id: Uuid,
+    parent_id: Option<Uuid>,
+    kind: String,
+    slug: String,
+    display_name: String,
+    status: String,
+    settings: String,
+    revision: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct HydratedUserRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    username: String,
+    username_norm: String,
+    email: String,
+    display_name: String,
+    password_hash: String,
+    status: String,
+    is_break_glass: bool,
+    is_instance_operator: bool,
+    force_password_change: bool,
+    password_history: String,
+    last_login_secs: Option<i64>,
+    expires_at_secs: Option<i64>,
+    revision: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct HydratedRoleRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    name: String,
+    description: String,
+    kind: String,
+    permissions: String,
+    shareable: bool,
+    enabled: bool,
+    lock_policy_assignment: bool,
+    revision: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct HydratedBindingRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    principal_id: Uuid,
+    role_id: Uuid,
+    scope_kind: String,
+    group_ids: String,
+    policy_ids: String,
+    rule_group_ids: String,
+    valid_from_secs: i64,
+    valid_until_secs: Option<i64>,
+    source: String,
+    granted_by: Option<Uuid>,
 }
 
 fn clock_millis(clock: &dyn Clock) -> u64 {
@@ -477,4 +756,123 @@ pub async fn pg_create_break_glass_admin(
 
     tx.commit().await?;
     Ok((user_id, audit_entry))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hydrated_root_tenant_user_and_rbac_can_authenticate_and_authorize() {
+        let mut state = MgmtState::for_tests();
+        let persisted_root = state.next_id();
+        assert_ne!(state.root_tenant_id, persisted_root);
+
+        state.tenants.upsert_hydrated(tenants::Tenant {
+            id: persisted_root.to_string(),
+            parent_id: None,
+            kind: tenants::TenantKind::Root,
+            slug: "root".to_owned(),
+            display_name: "Persisted Root".to_owned(),
+            status: tenants::TenantStatus::Active,
+            cloned_from_template: None,
+            settings: tenants::TenantSettings::default(),
+            revision: 1,
+        });
+        state.root_tenant_id = persisted_root;
+
+        assert_eq!(
+            state.tenants.get("root").map(|t| t.id),
+            Some(persisted_root.to_string())
+        );
+
+        let user_id = state.next_id();
+        let role_id = state.next_id();
+        let binding_id = state.next_id();
+        let hash = auth::hash_password(
+            "correct-horse-battery-staple-99",
+            auth::Argon2Params::for_tests(),
+        )
+        .expect("hash password");
+        state.auth.upsert_hydrated_user(auth::UserAccount {
+            id: user_id.to_string(),
+            tenant_id: persisted_root.to_string(),
+            username: "e2e-admin".to_owned(),
+            username_norm: "e2e-admin".to_owned(),
+            email: "e2e-admin@palisade.test".to_owned(),
+            display_name: "E2E Admin".to_owned(),
+            password_hash: hash,
+            status: auth::AccountStatus::Active,
+            is_break_glass: true,
+            is_instance_operator: false,
+            force_password_change: false,
+            password_history: Vec::new(),
+            last_login_secs: None,
+            expires_at_secs: None,
+            revision: 1,
+        });
+        let sa_perms = rbac::builtin_roles()
+            .into_iter()
+            .find(|r| r.name == "Super Admin")
+            .map(|r| r.permissions)
+            .unwrap_or_default();
+        state.rbac.upsert_hydrated_role(rbac::Role {
+            id: role_id.to_string(),
+            tenant_id: persisted_root.to_string(),
+            name: "Super Admin".to_owned(),
+            description: "Break-glass Super Admin".to_owned(),
+            kind: rbac::RoleKind::Builtin,
+            permissions: sa_perms,
+            shareable: true,
+            enabled: true,
+            lock_policy_assignment: false,
+            revision: 1,
+        });
+        state.rbac.upsert_hydrated_binding(rbac::RoleBinding {
+            id: binding_id.to_string(),
+            principal_id: user_id.to_string(),
+            role_id: role_id.to_string(),
+            scope: rbac::RoleScope {
+                tenant_id: persisted_root.to_string(),
+                scope_kind: rbac::ScopeKind::TenantAndDescendants,
+                group_ids: Vec::new(),
+                policy_ids: Vec::new(),
+                rule_group_ids: Vec::new(),
+            },
+            valid_from_secs: 0,
+            valid_until_secs: None,
+            source: rbac::BindingSource::Manual,
+            granted_by: None,
+        });
+
+        let sess_id = state.next_id();
+        let now_secs = state.now_secs();
+        let (user, _issued) = state
+            .auth
+            .login_with_policy(
+                &persisted_root.to_string(),
+                "e2e-admin",
+                "correct-horse-battery-staple-99",
+                None,
+                "127.0.0.1",
+                "test-agent",
+                false,
+                false,
+                1800,
+                3600,
+                sess_id,
+                now_secs,
+            )
+            .expect("hydrated break-glass admin must log in");
+        assert_eq!(user.id, user_id.to_string());
+
+        let perms = state.rbac.effective_permissions(
+            &user.id,
+            &persisted_root.to_string(),
+            &BTreeSet::new(),
+            now_secs,
+        );
+        assert!(perms.contains("policy.publish"));
+        assert!(perms.contains("user.invite"));
+    }
 }

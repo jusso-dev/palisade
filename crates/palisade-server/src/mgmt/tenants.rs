@@ -373,6 +373,17 @@ impl TenantStore {
         tenant
     }
 
+    /// Hydrates a persisted tenant from PostgreSQL. When `tenant.kind` is
+    /// [`TenantKind::Root`], any synthetic placeholder root with a different ID
+    /// is replaced so the persisted root ID becomes authoritative.
+    pub fn upsert_hydrated(&self, tenant: Tenant) {
+        let mut guard = self.lock();
+        if tenant.kind == TenantKind::Root {
+            guard.retain(|id, existing| existing.kind != TenantKind::Root || *id == tenant.id);
+        }
+        guard.insert(tenant.id.clone(), tenant);
+    }
+
     /// Creates a child organisation or template tenant.
     #[allow(clippy::too_many_arguments)]
     pub fn create_tenant(

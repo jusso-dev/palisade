@@ -1122,6 +1122,12 @@ impl AuthStore {
         self.lock().users.get(user_id).cloned()
     }
 
+    /// Hydrates a persisted user account (e.g. a break-glass admin created by
+    /// `palisade-server create-admin`) into the in-memory auth store.
+    pub fn upsert_hydrated_user(&self, user: UserAccount) {
+        self.lock().users.insert(user.id.clone(), user);
+    }
+
     /// Starts TOTP enrolment for `user_id`, returning secret, `otpauth://` URI,
     /// Unicode QR code, and 10 single-use recovery codes (shown once).
     pub fn enrol_totp(
