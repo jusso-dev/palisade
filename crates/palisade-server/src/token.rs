@@ -190,6 +190,16 @@ impl MemoryTokenStore {
         self.lock().insert(record.summary.id.clone(), record);
     }
 
+    /// Returns the distinct tenant IDs referenced by loaded tokens.
+    #[must_use]
+    pub fn tenant_ids(&self) -> Vec<palisade_proto::events::Uuid7> {
+        let mut seen = std::collections::BTreeSet::new();
+        for rec in self.lock().values() {
+            seen.insert(rec.summary.tenant.0);
+        }
+        seen.into_iter().collect()
+    }
+
     /// Looks up the full stored record by ID (tests only).
     #[cfg(test)]
     fn record(&self, id: &str) -> Option<AdminTokenRecord> {

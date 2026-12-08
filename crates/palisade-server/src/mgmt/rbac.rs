@@ -2051,6 +2051,16 @@ impl RbacStore {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Hydrates a persisted role from PostgreSQL into the in-memory RBAC store.
+    pub fn upsert_hydrated_role(&self, role: Role) {
+        self.lock().roles.insert(role.id.clone(), role);
+    }
+
+    /// Hydrates a persisted role binding from PostgreSQL into the in-memory RBAC store.
+    pub fn upsert_hydrated_binding(&self, binding: RoleBinding) {
+        self.lock().bindings.insert(binding.id.clone(), binding);
+    }
+
     /// Lists all visible roles (built-ins + roles owned by `tenant_id` +
     /// shareable roles owned by an ancestor of `tenant_id`).
     #[must_use]

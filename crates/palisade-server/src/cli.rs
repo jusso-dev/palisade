@@ -949,6 +949,25 @@ async fn serve_async(config: Config) -> ExitCode {
         },
         None => None,
     };
+    let seed_tenants: Vec<palisade_proto::events::Uuid7> = {
+        let mut set = std::collections::BTreeSet::new();
+        if let Some(stack) = &enrol_stack {
+            for tid in stack.tokens.tenant_ids() {
+                set.insert(tid);
+            }
+        }
+        if let Some(enrol_cfg) = &config.enrol {
+            for tid in enrol_cfg
+                .drift_scheduler_tenants
+                .iter()
+                .chain(&enrol_cfg.learning_scheduler_tenants)
+                .chain(&enrol_cfg.catalogue_refresh_tenants)
+            {
+                set.insert(tid.0);
+            }
+        }
+        set.into_iter().collect()
+    };
     let mut server = Server::new(config, prepared);
     if database.is_some() {
         server = server.with_database();
@@ -960,7 +979,30 @@ async fn serve_async(config: Config) -> ExitCode {
         .as_ref()
         .map(|s| std::sync::Arc::clone(&s.tokens) as std::sync::Arc<dyn crate::token::TokenStore>)
         .unwrap_or_else(|| std::sync::Arc::new(crate::token::MemoryTokenStore::default()));
-    let mgmt_state = crate::mgmt::MgmtState::production(mgmt_tokens, database.clone(), None);
+    let mut mgmt_state = crate::mgmt::MgmtState::production(mgmt_tokens, database.clone(), None);
+    if !seed_tenants.is_empty() && database.is_some() {
+        match mgmt_state.hydrate_from_postgres(&seed_tenants).await {
+            Ok(summary) => {
+                tracing::info!(
+                    tenants = summary.tenants,
+                    users = summary.users,
+                    roles = summary.roles,
+                    bindings = summary.bindings,
+                    "hydrated management state from PostgreSQL"
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "failed to hydrate management state from PostgreSQL; not starting"
+                );
+                if let Some(db) = &database {
+                    db.close().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     server = server.with_routes(
         ListenerKind::Admin,
         crate::console::full_admin_router(mgmt_state.clone()),
