@@ -564,6 +564,21 @@ pub fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str>
     None
 }
 
+/// Extracts a named cookie across all `Cookie` request headers, supporting
+/// HTTP/2 cookie crumbing (RFC 9113 §8.2.3) where proxies and browsers split
+/// multiple cookies across separate `cookie` header frames.
+#[must_use]
+pub fn extract_cookie_from_headers<'a>(
+    headers: &'a axum::http::HeaderMap,
+    name: &str,
+) -> Option<&'a str> {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|raw| extract_cookie(raw, name))
+}
+
 // ============================================================================
 // Accounts, MFA, Sessions, Lockout & Principal (#130, #229)
 // ============================================================================
@@ -2058,5 +2073,27 @@ mod tests {
                 i64::try_from(t2).unwrap(),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn extract_cookie_from_headers_supports_http2_split_cookie_frames() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_static("__Host-palisade_session=sess123"),
+        );
+        headers.append(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_static("__Host-palisade_csrf=csrf456"),
+        );
+        assert_eq!(
+            extract_cookie_from_headers(&headers, SESSION_COOKIE_NAME),
+            Some("sess123")
+        );
+        assert_eq!(
+            extract_cookie_from_headers(&headers, CSRF_COOKIE_NAME),
+            Some("csrf456")
+        );
+        assert_eq!(extract_cookie_from_headers(&headers, "missing"), None);
     }
 }

@@ -30,8 +30,8 @@ use super::audit::{
 };
 use super::auth::{
     AuthError, CSRF_COOKIE_NAME, CSRF_HEADER_NAME, DEFAULT_STEP_UP_WINDOW_SECS, Principal,
-    SESSION_COOKIE_NAME, SessionIpBinding, TotpAlgorithm, clear_cookie, extract_cookie,
-    format_csrf_cookie, format_session_cookie,
+    SESSION_COOKIE_NAME, SessionIpBinding, TotpAlgorithm, clear_cookie,
+    extract_cookie_from_headers, format_csrf_cookie, format_session_cookie,
 };
 use super::deploy::{DeployError, DeployItem, PendingQueueItem, RingMetrics, RolloutStrategy};
 use super::groups::{
@@ -1324,14 +1324,10 @@ pub(crate) fn authenticate_request_context(
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
     if principal.is_cookie_auth && is_write {
-        let cookie_hdr = headers
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let csrf_cookie = extract_cookie(cookie_hdr, CSRF_COOKIE_NAME);
+        let csrf_cookie = extract_cookie_from_headers(headers, CSRF_COOKIE_NAME);
         let csrf_header = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok());
         // Look up active session for constant-time hash verification.
-        let raw_sess = extract_cookie(cookie_hdr, SESSION_COOKIE_NAME).unwrap_or("");
+        let raw_sess = extract_cookie_from_headers(headers, SESSION_COOKIE_NAME).unwrap_or("");
         let home_settings = state
             .tenants
             .get(&principal.home_tenant)
@@ -1880,9 +1876,7 @@ pub(crate) fn resolve_principal(
     }
 
     // Fall back to __Host-palisade_session cookie.
-    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
-        && let Some(raw_token) = extract_cookie(cookie_hdr, SESSION_COOKIE_NAME)
-    {
+    if let Some(raw_token) = extract_cookie_from_headers(headers, SESSION_COOKIE_NAME) {
         // Resolve the session's home tenant first so we apply its configured
         // idle timeout and IP binding policy atomically during authentication.
         let home_settings = state
