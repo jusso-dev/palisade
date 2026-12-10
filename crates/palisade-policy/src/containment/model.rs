@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::{ContainmentProfileRef, RuleId, Timestamp};
 use crate::scope::{Schedule, Scope};
 
-/// Limits on a containment profile, enforced by [`super::validate`].
+/// Limits on a containment profile, enforced by [`validate()`](super::validate()).
 pub mod limits {
     /// Longest profile name, in Unicode scalar values.
     pub const MAX_NAME_CHARS: usize = 128;
@@ -20,7 +20,7 @@ pub mod limits {
     pub const MAX_TARGET_VALUES: usize = 256;
     /// Most port ranges on one network exception.
     pub const MAX_PORT_RANGES: usize = 32;
-    /// Most profiles one [`ProfileSet`](super::ProfileSet) compiles.
+    /// Most profiles one [`ProfileSet`](crate::containment::ProfileSet) compiles.
     pub const MAX_PROFILES: usize = 4096;
 }
 

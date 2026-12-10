@@ -7,6 +7,7 @@ use serde_json::json;
 
 use super::autopop::{AuditHit, is_user_writable_executable, propose};
 use super::events::{DecisionEvent, RateLimiter};
+use super::model::limits;
 use super::templates::{RESTRICT_PROFILE_ID, SCRIPT_HOSTS_ID, restrict_profile, template_pack};
 use super::*;
 use crate::context::EvaluationContext;
@@ -1089,4 +1090,444 @@ proptest! {
             denied = now;
         }
     }
+}
+
+// ------------------------------------------------------- limits and edges --
+
+#[test]
+fn validation_enforces_the_size_and_text_limits() {
+    let many_apps: Vec<String> = (0..=limits::MAX_TARGET_VALUES)
+        .map(|i| format!("app{i}"))
+        .collect();
+    let many_exceptions: Vec<serde_json::Value> = (0..=limits::MAX_EXCEPTIONS_PER_SECTION)
+        .map(|_| json!({"resource": {"path": "C:\\x"}}))
+        .collect();
+    let many_ports: Vec<serde_json::Value> = (0..=limits::MAX_PORT_RANGES)
+        .map(|i| json!({"from": i + 1}))
+        .collect();
+    let long_pattern = format!("C:\\{}", "a".repeat(limits::MAX_PATTERN_BYTES));
+    let p = profile(
+        1,
+        json!({
+            "name": "n".repeat(limits::MAX_NAME_CHARS + 1),
+            "description": "bell\u{7}",
+            "scope": {"attachment": "standalone", "target": {"kind": "app_ref", "apps": many_apps}},
+            "sections": [
+                {"kind": "file", "stance": "allow_all_except", "exceptions": many_exceptions},
+                {"kind": "registry", "stance": "allow_all_except", "exceptions": [
+                    {"resource": {"path": "HKLM\\a**b"}},
+                    {"resource": {"path": long_pattern}, "comment": "c".repeat(limits::MAX_TEXT_CHARS + 1)}
+                ]},
+                {"kind": "network_app", "stance": "allow_all_except", "exceptions": [
+                    {"resource": {"network": {"to": {"class": "internet"}, "ports": many_ports}}}
+                ]},
+                {"kind": "device", "stance": "allow_all_except", "exceptions": [
+                    {"resource": {"device": "  "}}
+                ]}
+            ],
+            "schedule": {"zone": "endpoint_local", "when": {"windows": [{"days": ["mon", "mon"], "start": "09:00", "end": "17:00"}]}},
+            "review_by": "2027-06-01T00:00:00Z",
+            "expires_at": "2027-01-01T00:00:00Z"
+        }),
+    );
+    let issues = validate(&p);
+    let c: Vec<&str> = issues.iter().map(|i| i.code).collect();
+    for expected in [
+        "text_too_long",
+        "text_control",
+        "target_too_large",
+        "section_too_many_exceptions",
+        "pattern_invalid",
+        "pattern_too_long",
+        "ports_too_many",
+        "schedule_invalid",
+        "review_after_expiry",
+    ] {
+        assert!(c.contains(&expected), "missing {expected} in {c:?}");
+    }
+    let review = issues
+        .iter()
+        .find(|i| i.code == "review_after_expiry")
+        .unwrap();
+    assert_eq!(review.severity, Severity::Warning);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.code == "pattern_invalid" && i.at == "/sections/3/exceptions/0/resource")
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.code == "text_too_long" && i.at == "/sections/1/exceptions/1/comment")
+    );
+}
+
+#[test]
+fn process_tree_targets_validate_their_images() {
+    let p = profile(
+        1,
+        json!({"scope": {"attachment": "standalone",
+            "target": {"kind": "process_tree_of", "images": ["**\\ok.exe", "C:\\a**b"]}}}),
+    );
+    let issues = validate(&p);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].code, "pattern_invalid");
+    assert_eq!(issues[0].at, "/scope/target/images/1");
+    let empty = profile(
+        2,
+        json!({"sections": [{"kind": "file", "stance": "deny_all_except",
+            "exceptions": [{"resource": {"path": "\\"}}]}]}),
+    );
+    assert_eq!(codes(&empty), ["pattern_invalid"]);
+}
+
+#[test]
+fn profile_set_errors_describe_themselves() {
+    let invalid = ProfileSet::compile(
+        &[profile(3, json!({"name": ""}))],
+        ContainmentSettings::default(),
+        &NoLibrary,
+    )
+    .unwrap_err();
+    let text = invalid.to_string();
+    assert!(text.contains(&pid(3).to_string()), "{text}");
+    assert!(text.contains("text_missing at /name"), "{text}");
+    assert_eq!(
+        ProfileSetError::Duplicate(pid(1)).to_string(),
+        format!("containment profile {} is listed twice", pid(1))
+    );
+    assert_eq!(
+        ProfileSetError::Stale {
+            profile: pid(1),
+            held: 2,
+            offered: 1
+        }
+        .to_string(),
+        format!(
+            "containment profile {} version 1 is not newer than 2",
+            pid(1)
+        )
+    );
+    assert_eq!(
+        ProfileSetError::TooMany.to_string(),
+        format!("more than {} containment profiles", limits::MAX_PROFILES)
+    );
+    let err: &dyn std::error::Error = &ProfileSetError::TooMany;
+    assert!(err.source().is_none());
+}
+
+fn many_profiles(n: usize) -> Vec<ContainmentProfile> {
+    let base = profile(1, json!({}));
+    (0..n)
+        .map(|i| {
+            let mut p = base.clone();
+            let mut bytes = *pid(0).0.as_bytes();
+            bytes[12..16].copy_from_slice(&u32::try_from(i).unwrap().to_be_bytes());
+            p.id = ContainmentProfileRef(palisade_core::Uuid7::from_bytes(bytes).unwrap());
+            p
+        })
+        .collect()
+}
+
+#[test]
+fn profile_sets_are_bounded() {
+    let too_many = many_profiles(limits::MAX_PROFILES + 1);
+    assert_eq!(
+        ProfileSet::compile(&too_many, ContainmentSettings::default(), &NoLibrary).unwrap_err(),
+        ProfileSetError::TooMany
+    );
+    let mut s = ProfileSet::compile(
+        &too_many[..limits::MAX_PROFILES],
+        ContainmentSettings::default(),
+        &NoLibrary,
+    )
+    .unwrap();
+    assert_eq!(s.len(), limits::MAX_PROFILES);
+    assert_eq!(
+        s.upsert(&too_many[limits::MAX_PROFILES], &NoLibrary),
+        Err(ProfileSetError::TooMany)
+    );
+}
+
+#[test]
+fn compiled_profiles_expose_their_settings() {
+    let p = profile(
+        1,
+        json!({"version": 7, "inherit": "children", "log": false, "notify": true,
+            "sections": [{"kind": "clipboard", "stance": "deny_all_except"}]}),
+    );
+    let settings = ContainmentSettings {
+        precedence: CombinePrecedence::MostSpecificWins,
+        ..ContainmentSettings::default()
+    };
+    let mut s = ProfileSet::compile(&[], settings, &NoLibrary).unwrap();
+    assert!(s.is_empty());
+    s.upsert(&p, &NoLibrary).unwrap();
+    assert!(!s.is_empty());
+    assert_eq!(s.settings().precedence, CombinePrecedence::MostSpecificWins);
+    let c = s.get(pid(1)).unwrap();
+    assert_eq!(c.id(), pid(1));
+    assert_eq!(c.version(), 7);
+    assert_eq!(c.inherit(), Inherit::Children);
+    assert!(!c.logs());
+    assert!(c.notifies());
+    // The clipboard section is reserved: nothing is decided for it.
+    let d = s.decide(
+        &[pid(1)],
+        &Request {
+            kind: SectionKind::Clipboard,
+            operation: Operation::Read,
+            resource: Resource::None,
+            vars: &vars(),
+        },
+        NOW,
+    );
+    assert_eq!(d.outcome, Outcome::Allow);
+    assert!(d.verdicts.is_empty());
+}
+
+#[test]
+fn section_kinds_name_their_resources_and_operations_their_effect() {
+    assert_eq!(SectionKind::Device.resource_kind(), ResourceKind::Device);
+    assert_eq!(SectionKind::Clipboard.resource_kind(), ResourceKind::None);
+    assert_eq!(
+        SectionKind::Registry.resource_kind(),
+        ResourceKind::RegistryPath
+    );
+    for op in [
+        Operation::Write,
+        Operation::Create,
+        Operation::Delete,
+        Operation::Rename,
+        Operation::WriteMemory,
+    ] {
+        assert!(op.is_modifying(), "{op:?}");
+    }
+    for op in [Operation::Read, Operation::Launch, Operation::Connect] {
+        assert!(!op.is_modifying(), "{op:?}");
+    }
+}
+
+fn device<'a>(op: Operation, id: &'a str, v: &'a PathVars) -> Request<'a> {
+    Request {
+        kind: SectionKind::Device,
+        operation: op,
+        resource: Resource::Device(id),
+        vars: v,
+    }
+}
+
+#[test]
+fn device_sections_match_instance_ids_without_case() {
+    let p = profile(
+        1,
+        json!({"sections": [{"kind": "device", "stance": "deny_all_except", "exceptions": [
+            {"resource": {"device": "USB\\VID_1234&PID_*"}, "operations": ["read"]}
+        ]}]}),
+    );
+    let s = set(&[p], CombinePrecedence::MostSpecificWins);
+    let v = vars();
+    let ok = s.decide(
+        &[pid(1)],
+        &device(Operation::Read, r"usb\vid_1234&pid_0001", &v),
+        NOW,
+    );
+    assert_eq!(ok.outcome, Outcome::Allow);
+    let spec = ok.decided_by.unwrap().specificity;
+    assert_eq!(spec, u32::try_from("USB\\VID_1234&PID_".len()).unwrap());
+    for r in [
+        device(Operation::Write, r"USB\VID_1234&PID_0001", &v),
+        device(Operation::Read, r"USB\VID_9999&PID_0001", &v),
+        // A path is not a device: the stance decides.
+        Request {
+            resource: Resource::Path(r"C:\x"),
+            ..device(Operation::Read, "", &v)
+        },
+    ] {
+        assert_eq!(s.decide(&[pid(1)], &r, NOW).outcome, Outcome::Deny);
+    }
+}
+
+#[test]
+fn network_domains_and_host_addresses_are_matched() {
+    let p = profile(
+        1,
+        json!({"sections": [{"kind": "network_app", "stance": "deny_all_except", "exceptions": [
+            {"resource": {"network": {"to": {"domain": "example.org"}, "ports": [{"from": 443}]}}},
+            {"resource": {"network": {"to": {"cidr": "10.1.2.3/32"}}}}
+        ]}]}),
+    );
+    let s = set(&[p], CombinePrecedence::MostSpecificWins);
+    let v = vars();
+    let d = s.decide(
+        &[pid(1)],
+        &connect("93.184.216.34", Some("api.example.org"), 443, &v),
+        NOW,
+    );
+    assert_eq!(d.outcome, Outcome::Allow);
+    assert_eq!(d.decided_by.unwrap().specificity, 2 * 8 + 1);
+    let d = s.decide(&[pid(1)], &connect("10.1.2.3", None, 22, &v), NOW);
+    assert_eq!(d.outcome, Outcome::Allow);
+    assert_eq!(d.decided_by.unwrap().specificity, 32);
+    assert_eq!(
+        s.decide(&[pid(1)], &connect("10.1.2.4", None, 22, &v), NOW)
+            .outcome,
+        Outcome::Deny
+    );
+}
+
+#[test]
+fn registry_hives_are_matched_in_every_spelling() {
+    let p = profile(
+        1,
+        json!({"sections": [{"kind": "registry", "stance": "deny_all_except", "exceptions": [
+            {"resource": {"path": "HKCU\\Software\\A\\**"}},
+            {"resource": {"path": "HKU\\S-1\\**"}},
+            {"resource": {"path": "HKCR\\.txt"}},
+            {"resource": {"path": "HKLM\\Software\\B"}}
+        ]}]}),
+    );
+    let s = set(&[p], CombinePrecedence::DenyWins);
+    let v = vars();
+    let reg = |path: &'static str| {
+        s.decide(
+            &[pid(1)],
+            &Request {
+                kind: SectionKind::Registry,
+                operation: Operation::Read,
+                resource: Resource::Path(path),
+                vars: &v,
+            },
+            NOW,
+        )
+        .outcome
+    };
+    for allowed in [
+        r"HKEY_CURRENT_USER\Software\A\x",
+        r"HKEY_USERS\S-1\y",
+        r"\REGISTRY\USER\S-1\z",
+        r"HKEY_CLASSES_ROOT\.TXT",
+        r"\REGISTRY\MACHINE\Software\B",
+    ] {
+        assert_eq!(reg(allowed), Outcome::Allow, "{allowed}");
+    }
+    for denied in [r"\REGISTRY\A\Software\B", r"REGISTRY", r"HKLM\Software\C"] {
+        assert_eq!(reg(denied), Outcome::Deny, "{denied}");
+    }
+}
+
+#[test]
+fn most_specific_wins_falls_back_to_deny_wins_without_a_matching_exception() {
+    let a = profile(
+        1,
+        json!({"sections": [{"kind": "file", "stance": "allow_all_except"}]}),
+    );
+    let b = profile(
+        2,
+        json!({"mode": "audit", "sections": [{"kind": "file", "stance": "deny_all_except"}]}),
+    );
+    let s = set(&[a, b], CombinePrecedence::MostSpecificWins);
+    let v = vars();
+    let d = file(Operation::Read, r"C:\x", &v, &s, &[pid(1), pid(2)]);
+    assert_eq!(d, Outcome::Audit);
+}
+
+#[test]
+fn most_specific_ties_prefer_an_audited_deny_to_an_allow() {
+    let a = profile(
+        1,
+        json!({"sections": [{"kind": "file", "stance": "deny_all_except", "exceptions": [
+            {"resource": {"path": "C:\\Data\\*"}}
+        ]}]}),
+    );
+    let b = profile(
+        2,
+        json!({"mode": "audit", "sections": [{"kind": "file", "stance": "allow_all_except", "exceptions": [
+            {"resource": {"path": "C:\\Data\\*"}}
+        ]}]}),
+    );
+    let s = set(&[a, b], CombinePrecedence::MostSpecificWins);
+    let v = vars();
+    let d = s.decide(
+        &[pid(1), pid(2)],
+        &Request {
+            kind: SectionKind::File,
+            operation: Operation::Read,
+            resource: Resource::Path(r"C:\Data\f"),
+            vars: &v,
+        },
+        NOW,
+    );
+    assert_eq!(d.outcome, Outcome::Audit);
+    assert_eq!(d.decided_by.unwrap().profile, pid(2));
+}
+
+#[test]
+fn proposals_cover_device_and_network_hits_in_a_stable_order() {
+    let net = |domain: &str| {
+        ResourcePattern::Network(NetworkPattern {
+            to: NetworkDestination::Domain(domain.to_owned()),
+            ports: vec![PortRange {
+                from: 443,
+                to: Some(444),
+            }],
+        })
+    };
+    let at = 10;
+    let hits = vec![
+        AuditHit {
+            resource: net("b.example.org"),
+            ..hit(SectionKind::NetworkApp, Operation::Connect, "", at)
+        },
+        AuditHit {
+            resource: net("a.example.org"),
+            ..hit(SectionKind::NetworkApp, Operation::Connect, "", at)
+        },
+        AuditHit {
+            resource: ResourcePattern::Device(r"usb\vid_1".to_owned()),
+            ..hit(SectionKind::Device, Operation::Read, "", at)
+        },
+        AuditHit {
+            resource: ResourcePattern::Device(r"USB\VID_1".to_owned()),
+            ..hit(SectionKind::Device, Operation::Write, "", at)
+        },
+    ];
+    let (proposals, excluded) = propose(pid(1), &hits, 0, 100);
+    assert_eq!(excluded, super::autopop::Excluded::default());
+    let got: Vec<(SectionKind, ResourcePattern, u32, bool)> = proposals
+        .into_iter()
+        .map(|p| {
+            (
+                p.section,
+                p.exception.resource,
+                p.hits,
+                p.generalised.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (SectionKind::NetworkApp, net("a.example.org"), 1, false),
+            (SectionKind::NetworkApp, net("b.example.org"), 1, false),
+            (
+                SectionKind::Device,
+                ResourcePattern::Device(r"usb\vid_1".to_owned()),
+                2,
+                false
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_empty_rate_limiter_reports_it() {
+    let mut r: RateLimiter<u8> = RateLimiter::new(60, 0);
+    assert!(r.is_empty());
+    assert!(r.allow(&1, 0));
+    assert!(!r.is_empty());
+    // Capacity is at least one, so the second key evicts the first.
+    assert!(r.allow(&2, 1));
+    assert_eq!(r.len(), 1);
+    assert_eq!(r.counters().evicted, 1);
 }
