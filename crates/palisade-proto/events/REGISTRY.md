@@ -2,7 +2,7 @@
 
 <!-- @generated from `registry.yaml`. Do not edit by hand. Regenerate with `PALISADE_BLESS=1 cargo test -p palisade-proto --lib registry`. -->
 
-Registry schema version 1.10.0.
+Registry schema version 1.11.0.
 
 | Type | Signature ID | Category | Default severity | Required field sets | Summarisable | Since | Description |
 |---|---|---|---|---|---|---|---|
@@ -79,3 +79,15 @@ Registry schema version 1.10.0.
 | `credential.lsass_access` | 1071 | `containment` | 8 | `process` | no | 1.10.0 | A process asked for memory-read, handle-duplication or thread-creation access to the local security authority process; the rights were stripped in block mode (#181). |
 | `credential.lure.used` | 1072 | `detection` | 9 | `user` | no | 1.10.0 | A decoy local administrator account or decoy saved credential was used, which only an attacker harvesting credentials would do (#181). |
 | `boot.tamper.denied` | 1073 | `detection` | 8 | `process` | no | 1.10.0 | A boot-configuration change to safe boot, test signing, kernel debugging or disabled integrity checks was blocked or detected (#181). |
+| `privilege.admin_removed` | 1074 | `identity` | 6 | `identity` | no | 1.11.0 | The agent removed a member from a local privileged group, or reported that it would (ISM-1650). |
+| `privilege.admin_restored` | 1075 | `identity` | 5 | `identity` | no | 1.11.0 | The agent restored a privileged group's membership from a snapshot. |
+| `privilege.group_change_reverted` | 1076 | `identity` | 7 | `identity` | no | 1.11.0 | The agent reverted an unauthorised addition to a protected privileged group (ISM-1650). |
+| `privilege.account_creation_reverted` | 1077 | `identity` | 7 | `identity` | no | 1.11.0 | The agent disabled a local account created by a process that may not create accounts. |
+| `web.denied` | 1078 | `web` | 4 | `network` | no | 1.11.0 | Web control denied access to a web address and showed the block page (#184). |
+| `web.redirected` | 1079 | `web` | 3 | `network` | no | 1.11.0 | Web control redirected a request for a web address (#184). |
+| `web.allowed` | 1080 | `web` | 1 | `network` | yes | 1.11.0 | Web control allowed a request; sampled, and off by default (#184). |
+| `web.request.created` | 1081 | `web` | 3 | `network` | no | 1.11.0 | A user asked for access to a blocked web address from the block page (#184). |
+| `browser.extension.blocked` | 1082 | `web` | 5 | none | no | 1.11.0 | A browser extension that policy does not allow was removed or disabled (#184). |
+| `browser.extension.allowed` | 1083 | `web` | 1 | none | yes | 1.11.0 | A browser extension that policy allows was first seen in a profile (#184). |
+| `browser.extension.audited` | 1084 | `web` | 3 | none | no | 1.11.0 | A browser extension would have been blocked, but extension control is in audit mode (#184). |
+| `browser.extension.tampered` | 1085 | `web` | 7 | none | no | 1.11.0 | An allowed browser extension's files differ from its store package, so it was blocked (#184). |

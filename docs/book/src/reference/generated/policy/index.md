@@ -26,6 +26,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`CmdSettings`](cmd-settings.md): `cmd.exe` adapter settings (`scripts.cmd`, #98).
 - [`CommsEndpoint`](comms-endpoint.md): A direct HTTPS endpoint, or an HTTP CONNECT relay to the enrolled server.
 - [`CommsSettings`](comms-settings.md): Signed per-group communications settings (#62). Absent settings keep using the check-in interval advertised by the server.
+- [`CompatibilityEntry`](compatibility-entry.md): A compatibility exclusion: a known sandboxed or JIT application that a feature must not touch (#108).
 - [`ContentRule`](content-rule.md): Declarative AMSI content rule (#96).
 - [`ContentRuleMatch`](content-rule-match.md): Matching mode for a `ContentRule` (#96).
 - [`Criterion`](criterion.md): A test of one fact about the object or its context: `field operator values`.
@@ -40,6 +41,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`FileSigningSettings`](file-signing-settings.md): Public DER certificates and issuer-signed DER CRLs, in standard padded base64. Roots apply only to their listed purpose. All lists are replaced together.
 - [`FileUploadSettings`](file-upload-settings.md): Restrictions on binary retrieval. Only executable content is eligible.
 - [`GovernanceSettings`](governance-settings.md): The tenant's governance settings (#40). Every field is optional.
+- [`ImageMatcher`](image-matcher.md): Identifies a process image for overrides, compatibility entries, bypasses and the never-kill list.
 - [`InventorySettings`](inventory-settings.md): Policy-delivered inventory scanning settings (#60, #68).
 - [`JavaSettings`](java-settings.md): Java adapter settings (`scripts.java`, #98).
 - [`LearningScope`](learning-scope.md): What a learning window learns from. Every filter is optional, and the filters that are set must all hold. Any one trigger is enough: with any trigger set, learning starts only once one fires, and lasts `post_trigger_secs`.
@@ -48,6 +50,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`LocationProfile`](location-profile.md): A named network location, such as `corporate`: every test must match (#38). The agent evaluates the profiles when the network changes and on every heartbeat, and scopes test the result with `location_profile`.
 - [`LogonGraceSettings`](logon-grace-settings.md): Session logon grace window for multi-session hosts (#68).
 - [`Match`](match.md): A condition tree (#33).
+- [`MemoryProtectionSettings`](memory-protection-settings.md): The `MemoryProtection` policy section (#108).
 - [`Metadata`](metadata.md): Governance metadata (#40), on a policy, a rule set or a rule. Every field is optional. Metadata is not decision-relevant: it never changes what a rule decides (`PolicyDocument::decision_relevant`).
 - [`ModeOptions`](mode-options.md): Mode settings besides the base `mode`. Each is optional in a document.
 - [`ModeTimeBox`](mode-time-box.md): A time-boxed base mode carried in the policy (#69, `mode_until`).
@@ -71,6 +74,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`PreservedPrincipal`](preserved-principal.md): A principal that is never removed from the privileged groups.
 - [`PrincipalRef`](principal-ref.md): A user or group (#38). Each is an object with one key, the kind.
 - [`PrivilegedGroupProtection`](privileged-group-protection.md): Privileged-group protection (`privileged_groups`, #161).
+- [`ProcessOverride`](process-override.md): Per-process feature modes (#108). The first matching override wins for each feature it lists.
 - [`ProcessScope`](process-scope.md): A process whose tree is learned from.
 - [`PromptSettings`](prompt-settings.md): How the `prompt` level asks the user.
 - [`ProtectedDescendantConfig`](protected-descendant-config.md): Protected-descendant mode configuration for content handlers (#100).

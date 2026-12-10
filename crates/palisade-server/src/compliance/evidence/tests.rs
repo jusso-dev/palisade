@@ -78,6 +78,8 @@ fn computer(
         applied_revisions: [("pol-1".to_owned(), 1)].into(),
         mode,
         disabled: false,
+        hardware_serial: None,
+        hardware_uuid: None,
     }
 }
 
@@ -285,6 +287,9 @@ fn lab() -> EvidenceInputs {
             next_review_at_unix_secs: AS_OF + 90 * DAY,
             status: ExceptionStatus::Active,
             definition: json!({}),
+            compensating_control_details: Vec::new(),
+            accepted_by: None,
+            accepted_at_unix_secs: None,
         }],
         events,
         audit: audit_chain(),

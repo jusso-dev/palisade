@@ -153,11 +153,35 @@ pub enum EventType {
     CredentialLureUsed,
     /// `boot.tamper.denied`: A boot-configuration change to safe boot, test signing, kernel debugging or disabled integrity checks was blocked or detected (#181).
     BootTamperDenied,
+    /// `privilege.admin_removed`: The agent removed a member from a local privileged group, or reported that it would (ISM-1650).
+    PrivilegeAdminRemoved,
+    /// `privilege.admin_restored`: The agent restored a privileged group's membership from a snapshot.
+    PrivilegeAdminRestored,
+    /// `privilege.group_change_reverted`: The agent reverted an unauthorised addition to a protected privileged group (ISM-1650).
+    PrivilegeGroupChangeReverted,
+    /// `privilege.account_creation_reverted`: The agent disabled a local account created by a process that may not create accounts.
+    PrivilegeAccountCreationReverted,
+    /// `web.denied`: Web control denied access to a web address and showed the block page (#184).
+    WebDenied,
+    /// `web.redirected`: Web control redirected a request for a web address (#184).
+    WebRedirected,
+    /// `web.allowed`: Web control allowed a request; sampled, and off by default (#184).
+    WebAllowed,
+    /// `web.request.created`: A user asked for access to a blocked web address from the block page (#184).
+    WebRequestCreated,
+    /// `browser.extension.blocked`: A browser extension that policy does not allow was removed or disabled (#184).
+    BrowserExtensionBlocked,
+    /// `browser.extension.allowed`: A browser extension that policy allows was first seen in a profile (#184).
+    BrowserExtensionAllowed,
+    /// `browser.extension.audited`: A browser extension would have been blocked, but extension control is in audit mode (#184).
+    BrowserExtensionAudited,
+    /// `browser.extension.tampered`: An allowed browser extension's files differ from its store package, so it was blocked (#184).
+    BrowserExtensionTampered,
 }
 
 impl EventType {
     /// Every registered type, in registry order.
-    pub const ALL: [Self; 73] = [
+    pub const ALL: [Self; 85] = [
         Self::ExecDecision,
         Self::LibraryDecision,
         Self::DriverDecision,
@@ -231,6 +255,18 @@ impl EventType {
         Self::CredentialLsassAccess,
         Self::CredentialLureUsed,
         Self::BootTamperDenied,
+        Self::PrivilegeAdminRemoved,
+        Self::PrivilegeAdminRestored,
+        Self::PrivilegeGroupChangeReverted,
+        Self::PrivilegeAccountCreationReverted,
+        Self::WebDenied,
+        Self::WebRedirected,
+        Self::WebAllowed,
+        Self::WebRequestCreated,
+        Self::BrowserExtensionBlocked,
+        Self::BrowserExtensionAllowed,
+        Self::BrowserExtensionAudited,
+        Self::BrowserExtensionTampered,
     ];
 
     /// The dotted name.
@@ -310,6 +346,18 @@ impl EventType {
             Self::CredentialLsassAccess => "credential.lsass_access",
             Self::CredentialLureUsed => "credential.lure.used",
             Self::BootTamperDenied => "boot.tamper.denied",
+            Self::PrivilegeAdminRemoved => "privilege.admin_removed",
+            Self::PrivilegeAdminRestored => "privilege.admin_restored",
+            Self::PrivilegeGroupChangeReverted => "privilege.group_change_reverted",
+            Self::PrivilegeAccountCreationReverted => "privilege.account_creation_reverted",
+            Self::WebDenied => "web.denied",
+            Self::WebRedirected => "web.redirected",
+            Self::WebAllowed => "web.allowed",
+            Self::WebRequestCreated => "web.request.created",
+            Self::BrowserExtensionBlocked => "browser.extension.blocked",
+            Self::BrowserExtensionAllowed => "browser.extension.allowed",
+            Self::BrowserExtensionAudited => "browser.extension.audited",
+            Self::BrowserExtensionTampered => "browser.extension.tampered",
         }
     }
 
@@ -385,6 +433,23 @@ impl EventType {
             Self::IdentityAccountChanged => 1066,
             Self::DetectionServiceChanged => 1067,
             Self::ScriptHostActivity => 1068,
+            Self::CredentialAccessDenied => 1069,
+            Self::CredentialAccessDetected => 1070,
+            Self::CredentialLsassAccess => 1071,
+            Self::CredentialLureUsed => 1072,
+            Self::BootTamperDenied => 1073,
+            Self::PrivilegeAdminRemoved => 1074,
+            Self::PrivilegeAdminRestored => 1075,
+            Self::PrivilegeGroupChangeReverted => 1076,
+            Self::PrivilegeAccountCreationReverted => 1077,
+            Self::WebDenied => 1078,
+            Self::WebRedirected => 1079,
+            Self::WebAllowed => 1080,
+            Self::WebRequestCreated => 1081,
+            Self::BrowserExtensionBlocked => 1082,
+            Self::BrowserExtensionAllowed => 1083,
+            Self::BrowserExtensionAudited => 1084,
+            Self::BrowserExtensionTampered => 1085,
         }
     }
 
@@ -465,6 +530,18 @@ impl EventType {
             Self::CredentialLsassAccess => Category::Containment,
             Self::CredentialLureUsed => Category::Detection,
             Self::BootTamperDenied => Category::Detection,
+            Self::PrivilegeAdminRemoved => Category::Identity,
+            Self::PrivilegeAdminRestored => Category::Identity,
+            Self::PrivilegeGroupChangeReverted => Category::Identity,
+            Self::PrivilegeAccountCreationReverted => Category::Identity,
+            Self::WebDenied => Category::Web,
+            Self::WebRedirected => Category::Web,
+            Self::WebAllowed => Category::Web,
+            Self::WebRequestCreated => Category::Web,
+            Self::BrowserExtensionBlocked => Category::Web,
+            Self::BrowserExtensionAllowed => Category::Web,
+            Self::BrowserExtensionAudited => Category::Web,
+            Self::BrowserExtensionTampered => Category::Web,
         }
     }
 
@@ -545,6 +622,18 @@ impl EventType {
             Self::CredentialLsassAccess => Severity::clamped(8),
             Self::CredentialLureUsed => Severity::clamped(9),
             Self::BootTamperDenied => Severity::clamped(8),
+            Self::PrivilegeAdminRemoved => Severity::clamped(6),
+            Self::PrivilegeAdminRestored => Severity::clamped(5),
+            Self::PrivilegeGroupChangeReverted => Severity::clamped(7),
+            Self::PrivilegeAccountCreationReverted => Severity::clamped(7),
+            Self::WebDenied => Severity::clamped(4),
+            Self::WebRedirected => Severity::clamped(3),
+            Self::WebAllowed => Severity::clamped(1),
+            Self::WebRequestCreated => Severity::clamped(3),
+            Self::BrowserExtensionBlocked => Severity::clamped(5),
+            Self::BrowserExtensionAllowed => Severity::clamped(1),
+            Self::BrowserExtensionAudited => Severity::clamped(3),
+            Self::BrowserExtensionTampered => Severity::clamped(7),
         }
     }
 
@@ -625,6 +714,18 @@ impl EventType {
             Self::CredentialLsassAccess => &[FieldSet::Process],
             Self::CredentialLureUsed => &[FieldSet::User],
             Self::BootTamperDenied => &[FieldSet::Process],
+            Self::PrivilegeAdminRemoved => &[FieldSet::Identity],
+            Self::PrivilegeAdminRestored => &[FieldSet::Identity],
+            Self::PrivilegeGroupChangeReverted => &[FieldSet::Identity],
+            Self::PrivilegeAccountCreationReverted => &[FieldSet::Identity],
+            Self::WebDenied => &[FieldSet::Network],
+            Self::WebRedirected => &[FieldSet::Network],
+            Self::WebAllowed => &[FieldSet::Network],
+            Self::WebRequestCreated => &[FieldSet::Network],
+            Self::BrowserExtensionBlocked => &[],
+            Self::BrowserExtensionAllowed => &[],
+            Self::BrowserExtensionAudited => &[],
+            Self::BrowserExtensionTampered => &[],
         }
     }
 
@@ -705,6 +806,18 @@ impl EventType {
             Self::CredentialLsassAccess => false,
             Self::CredentialLureUsed => false,
             Self::BootTamperDenied => false,
+            Self::PrivilegeAdminRemoved => false,
+            Self::PrivilegeAdminRestored => false,
+            Self::PrivilegeGroupChangeReverted => false,
+            Self::PrivilegeAccountCreationReverted => false,
+            Self::WebDenied => false,
+            Self::WebRedirected => false,
+            Self::WebAllowed => true,
+            Self::WebRequestCreated => false,
+            Self::BrowserExtensionBlocked => false,
+            Self::BrowserExtensionAllowed => true,
+            Self::BrowserExtensionAudited => false,
+            Self::BrowserExtensionTampered => false,
         }
     }
 
@@ -785,6 +898,18 @@ impl EventType {
             Self::CredentialLsassAccess => SchemaVersion::new(1, 10, 0),
             Self::CredentialLureUsed => SchemaVersion::new(1, 10, 0),
             Self::BootTamperDenied => SchemaVersion::new(1, 10, 0),
+            Self::PrivilegeAdminRemoved => SchemaVersion::new(1, 11, 0),
+            Self::PrivilegeAdminRestored => SchemaVersion::new(1, 11, 0),
+            Self::PrivilegeGroupChangeReverted => SchemaVersion::new(1, 11, 0),
+            Self::PrivilegeAccountCreationReverted => SchemaVersion::new(1, 11, 0),
+            Self::WebDenied => SchemaVersion::new(1, 11, 0),
+            Self::WebRedirected => SchemaVersion::new(1, 11, 0),
+            Self::WebAllowed => SchemaVersion::new(1, 11, 0),
+            Self::WebRequestCreated => SchemaVersion::new(1, 11, 0),
+            Self::BrowserExtensionBlocked => SchemaVersion::new(1, 11, 0),
+            Self::BrowserExtensionAllowed => SchemaVersion::new(1, 11, 0),
+            Self::BrowserExtensionAudited => SchemaVersion::new(1, 11, 0),
+            Self::BrowserExtensionTampered => SchemaVersion::new(1, 11, 0),
         }
     }
 
@@ -865,6 +990,18 @@ impl EventType {
             Self::CredentialLsassAccess => "A process asked for memory-read, handle-duplication or thread-creation access to the local security authority process; the rights were stripped in block mode (#181).",
             Self::CredentialLureUsed => "A decoy local administrator account or decoy saved credential was used, which only an attacker harvesting credentials would do (#181).",
             Self::BootTamperDenied => "A boot-configuration change to safe boot, test signing, kernel debugging or disabled integrity checks was blocked or detected (#181).",
+            Self::PrivilegeAdminRemoved => "The agent removed a member from a local privileged group, or reported that it would (ISM-1650).",
+            Self::PrivilegeAdminRestored => "The agent restored a privileged group's membership from a snapshot.",
+            Self::PrivilegeGroupChangeReverted => "The agent reverted an unauthorised addition to a protected privileged group (ISM-1650).",
+            Self::PrivilegeAccountCreationReverted => "The agent disabled a local account created by a process that may not create accounts.",
+            Self::WebDenied => "Web control denied access to a web address and showed the block page (#184).",
+            Self::WebRedirected => "Web control redirected a request for a web address (#184).",
+            Self::WebAllowed => "Web control allowed a request; sampled, and off by default (#184).",
+            Self::WebRequestCreated => "A user asked for access to a blocked web address from the block page (#184).",
+            Self::BrowserExtensionBlocked => "A browser extension that policy does not allow was removed or disabled (#184).",
+            Self::BrowserExtensionAllowed => "A browser extension that policy allows was first seen in a profile (#184).",
+            Self::BrowserExtensionAudited => "A browser extension would have been blocked, but extension control is in audit mode (#184).",
+            Self::BrowserExtensionTampered => "An allowed browser extension's files differ from its store package, so it was blocked (#184).",
         }
     }
 }

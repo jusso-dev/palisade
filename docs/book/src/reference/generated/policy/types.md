@@ -278,6 +278,16 @@ How serious an event is (#16).
 | `high` | High. |
 | `critical` | Critical. |
 
+## FeatureMode
+
+How a feature runs (#108).
+
+| Value | Meaning |
+|---|---|
+| `off` | Not applied. |
+| `audit` | Violations are reported, nothing is blocked or terminated. For `kill_on_ban` this is report-only. |
+| `enforce` | Violations are blocked, or the process is terminated. |
+
 ## Field
 
 The identity facts a criterion can test (#31).
@@ -523,6 +533,15 @@ Whether a decision produces a local event.
 | `sampled` | A sample of decisions produces events. |
 | `never` | No event. |
 
+## Managed
+
+A setting that Palisade either leaves alone or turns on (#101).
+
+| Value | Meaning |
+|---|---|
+| `unmanaged` | Not managed by Palisade. |
+| `enabled` | Enforced on. |
+
 ## MemberAction
 
 What happens to a member that is removed from a privileged group.
@@ -531,6 +550,26 @@ What happens to a member that is removed from a privileged group.
 |---|---|
 | `remove` | Remove it from the group only. |
 | `move_to_users` | Remove it, and make sure every removed local or directory user is a member of `Users`, so it can still sign in interactively. The default. |
+
+## MemoryFeature
+
+One memory-protection feature (#108).
+
+| Value | Meaning |
+|---|---|
+| `nx_enforce` | Data pages (stack and heap) cannot execute. |
+| `force_relocate_images` | Rebase images that opted out of address randomisation, and refuse images without relocations. |
+| `bottom_up_randomisation` | Randomise stack and heap bases. |
+| `high_entropy` | High-entropy (64-bit) randomisation of stack and heap bases. |
+| `control_flow_guard` | Control-flow integrity checks on indirect calls. |
+| `shellcode_api_guard` | Block sensitive API calls from private executable memory. |
+| `dynamic_code_prohibit` | Block creation of new executable memory. Opt-in per process: it breaks just-in-time compilers. |
+| `signed_images_only` | Only images signed by the OS vendor or its app store may load. Opt-in per process. |
+| `block_remote_images` | Images may not load from remote (network) locations. |
+| `block_low_integrity_images` | Images with a low mandatory integrity label may not load. |
+| `child_process_block` | The process may not create children. Opt-in per process. |
+| `image_hijack_detect` | Verify a listed parent's child maps the image it asked for. |
+| `kill_on_ban` | Terminate processes running, or that loaded, a newly banned image. |
 
 ## MeteredPolicy
 
@@ -574,6 +613,16 @@ Whether the user is shown a notification (#11).
 The class of object being evaluated. Scripts are `script.<kind>`.
 
 Values: `executable`, `library`, `driver`, `script.powershell`, `script.batch`, `script.cmd`, `script.vbscript`, `script.jscript`, `script.wsf`, `script.wsc`, `script.python`, `script.java`, `script.reg`, `script.other`, `installer`, `compiled_html`, `html_application`, `control_panel_applet`, `packaged_app`, `command`, `com_object`.
+
+## OfficeMacroPolicyMode
+
+How the agent treats `office_macro_policy` (#101).
+
+| Value | Meaning |
+|---|---|
+| `off` | Neither read nor written. |
+| `audit_only` | Report drift from the desired values without writing them. |
+| `enforce` | Write the desired values into each user's policy hive at logon. |
 
 ## OnBattery
 
@@ -661,6 +710,16 @@ OS script-logging posture (`scripts.os_logging.mode`, #97).
 | `off` | Leave OS script logging untouched. |
 | `audit_only` | Audit current OS script-logging compliance without modifying registry keys. |
 | `enforce` | Actively configure and verify OS script-logging registry keys (ISM-1623, default). |
+
+## PackagerPrompt
+
+OLE package activation prompt (`packager_prompt`, #101, ISM-1542).
+
+| Value | Meaning |
+|---|---|
+| `unmanaged` | Not managed by Palisade. |
+| `prompt` | Prompt before activating an OLE package (value 1). |
+| `disallow` | Never activate OLE packages (value 2). |
 
 ## Pin
 
@@ -913,6 +972,18 @@ Per-script-type mode override (`script_control.types[<id>].mode`, #92).
 | `audit` | Audit this script type (never stricter than the master mode). |
 | `enforce` | Enforce this script type when the master switch is also `enforce`. |
 
+## SensitiveApi
+
+A sensitive API call `shellcode_api_guard` checks the origin of.
+
+| Value | Meaning |
+|---|---|
+| `process_create` | Creating a process. |
+| `remote_thread_create` | Creating a thread in another process. |
+| `file_delete` | Deleting a file. |
+| `file_write` | Writing a file. |
+| `image_map` | Mapping an image section. |
+
 ## SessionType
 
 How a session was started.
@@ -1100,6 +1171,17 @@ Type: string; format `date`.
 A UUID version 7 in canonical lowercase form.
 
 Type: string; matches `^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`.
+
+## VbaWarnings
+
+VBA macro notification setting (`vba_warnings`, #101).
+
+| Value | Meaning |
+|---|---|
+| `unmanaged` | Not managed by Palisade. |
+| `disable_all` | Disable all macros without notification (value 4). |
+| `disable_except_signed` | Disable all macros except digitally signed macros (value 3). |
+| `disable_with_notification` | Disable all macros with notification (value 2). |
 
 ## VdiIdentityMode
 

@@ -26,11 +26,11 @@ use palisade_proto::evidence_pack::{PackSigner, sha256};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::evidence_catalogue::{Evaluator, Outcome, control_by_id};
 use super::evidence::{
     Attestation, AttestationDocument, EvidenceInputs, MAX_ATTESTATION_BYTES, PackRequest,
     build_pack, valid_document_name,
 };
+use super::evidence_catalogue::{Evaluator, Outcome, control_by_id};
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use crate::mgmt::routes::{

@@ -854,6 +854,8 @@ mod tests {
             applied_revisions: BTreeMap::new(),
             mode,
             disabled: false,
+            hardware_serial: None,
+            hardware_uuid: None,
         }
     }
 

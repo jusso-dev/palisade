@@ -569,7 +569,6 @@ types:
     summarisable: false
     since: 1.9.0
     description: A script interpreter logged module execution or host lifecycle activity (ISM-1623).
-<<<<<<< HEAD
   - type: credential.access.denied
     signature_id: 1069
     category: containment
