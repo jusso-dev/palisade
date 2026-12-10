@@ -1070,8 +1070,16 @@ async fn serve_async(config: Config) -> ExitCode {
         )))
     };
 
+    // Ruleset governance sweep (#211): exception expiry, scheduled review
+    // campaigns and campaign notifications.
+    let governance_sweeper = tokio::spawn(crate::governance::routes::run_sweeper(
+        mgmt_state.clone(),
+        std::time::Duration::from_secs(15 * 60),
+    ));
+
     signals.next().await;
     tracing::info!("shutdown signal received");
+    governance_sweeper.abort();
     if let Some(w) = watcher {
         w.abort();
     }

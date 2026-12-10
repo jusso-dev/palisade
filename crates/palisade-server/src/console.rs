@@ -230,6 +230,12 @@ fn build_console_context(
         .lockdown_status(tenant_id)
         .filter(|l| l.active)
         .map(|l| format!("Emergency lockdown active: {}", l.reason));
+    // Overdue ruleset reviews (#211) share the alert banner slot.
+    let governance_banner = crate::governance::routes::console_banner(state, tenant_id);
+    let lockdown_banner = match (lockdown_banner, governance_banner) {
+        (Some(l), Some(g)) => Some(format!("{l}. {g}")),
+        (l, g) => l.or(g),
+    };
     let locale = query_params
         .get("locale")
         .cloned()

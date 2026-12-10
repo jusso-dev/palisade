@@ -92,6 +92,8 @@ pub struct MgmtState {
     pub m2_controls: Arc<m2_controls::M2ControlsStore>,
     /// Optional osquery companion store (server-side only, #370).
     pub osquery: Arc<osquery::OsqueryStore>,
+    /// Ruleset governance: campaigns, attestations and settings (#211).
+    pub governance: Arc<crate::governance::GovernanceStore>,
     /// Bounded broadcast channel for `/api/v1/stream` Server-Sent Events (#136).
     pub events_tx: tokio::sync::broadcast::Sender<LiveEvent>,
     /// Async background job queue.
@@ -183,6 +185,7 @@ impl MgmtState {
             approvals: Arc::new(approvals::ApprovalStore::default()),
             m2_controls,
             osquery: Arc::new(osquery::OsqueryStore::default()),
+            governance: Arc::new(crate::governance::GovernanceStore::default()),
             events_tx,
             jobs: Arc::new(api::JobStore::default()),
             idempotency: Arc::new(api::IdempotencyStore::default()),

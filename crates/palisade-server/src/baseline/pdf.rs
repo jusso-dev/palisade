@@ -1,6 +1,6 @@
 //! PDF views of resolved drift results. Rendering has no access to stores or credentials.
 
-mod document;
+pub(crate) mod document;
 mod hack;
 
 use axum::{
