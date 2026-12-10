@@ -169,6 +169,7 @@ pub(super) fn routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) ->
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/cleanup-stale", post(cleanup_stale))
         .route("/api/v1/devices/{id}/revoke", post(revoke_device))
+        .route("/api/v1/devices/{id}/check-in", post(request_checkin))
         .route("/api/v1/devices/{id}/quarantine", post(quarantine_device))
         .route(
             "/api/v1/devices/{id}/unquarantine",
@@ -284,6 +285,8 @@ struct DeviceView {
     cert_expires_at: Option<Timestamp>,
     stale_at: Option<Timestamp>,
     replaced_by: Option<HostId>,
+    /// The source address of the device's latest check-in, as the server saw it.
+    last_ip: Option<std::net::IpAddr>,
     last_reported_mode: Option<ReportedMode>,
     desired_policy_mode: Option<DesiredMode>,
 }
@@ -323,6 +326,7 @@ impl From<DeviceRecord> for DeviceView {
             cert_expires_at: d.cert_expires_at,
             stale_at: d.stale_at,
             replaced_by: d.replaced_by,
+            last_ip: d.last_ip,
             last_reported_mode: None,
             desired_policy_mode: None,
         }
@@ -614,6 +618,52 @@ async fn revoke_device(
         })),
     )
         .into_response()
+}
+
+/// How long a remote check-in request stays valid for the agent.
+const CHECKIN_REQUEST_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// `POST /api/v1/devices/{id}/check-in`: queue a signed request that the
+/// device check in now (#240's remote console). The device is nudged over
+/// its push stream and acknowledges the command on that check-in.
+async fn request_checkin(
+    State((service, tokens)): State<AdminState>,
+    Path(id): Path<HostId>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match authenticate(&headers, &tokens, &service, SCOPE_DEVICES_WRITE) {
+        Ok(c) => c,
+        Err(r) => return r.into_response(),
+    };
+    match service
+        .queue_signed_command(
+            caller.tenant,
+            id,
+            palisade_proto::comms::commands::CommandAction::ForceCheckIn,
+            CHECKIN_REQUEST_TTL,
+        )
+        .await
+    {
+        Ok(command_id) => {
+            tracing::info!(
+                event = "device.checkin_requested",
+                device = %id.0,
+                tenant = %caller.tenant.0,
+                actor = %caller.created_by,
+                command = %command_id,
+                "remote check-in requested"
+            );
+            (
+                StatusCode::ACCEPTED,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({ "device_id": id, "command_id": command_id })),
+            )
+                .into_response()
+        }
+        Err(_) => Problem::for_status(StatusCode::NOT_FOUND)
+            .with_detail("active device not found")
+            .into_response(),
+    }
 }
 
 async fn quarantine_device(

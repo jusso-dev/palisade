@@ -1,0 +1,23 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Run a scenario on every lab VM in parallel and write a Markdown report with per-VM evidence
+
+Usage: cargo xtask fleet exec [OPTIONS] <SCENARIO>
+
+Arguments:
+  <SCENARIO>
+          Scenario name (from tests/vm/scenarios/) or path to a YAML file
+
+Options:
+      --lab <dir>
+          The lab directory: state, secrets (mode 0600), evidence and reports
+          
+          [default: target/fleet-lab]
+
+      --msi <path>
+          Optional path to the Palisade MSI package expanded into {{artefact.msi}}
+
+  -h, --help
+          Print help

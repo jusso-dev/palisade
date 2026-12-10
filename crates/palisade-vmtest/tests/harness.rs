@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use palisade_vmtest::backend::hyperv::{HyperVBackend, HyperVConfig};
 use palisade_vmtest::backend::qemu::{QemuConfig, QemuKvmBackend, TCG_SLOW_MODE_NOTE};
 use palisade_vmtest::backend::virtualization::{VirtualizationBackend, VirtualizationConfig};
-use palisade_vmtest::backend::{MockEnforcementMode, MockVmBackend, VmArch, VmBackend, VmSpec};
+use palisade_vmtest::backend::{
+    ExecAs, ExecRequest, MockEnforcementMode, MockVmBackend, VmArch, VmBackend, VmSpec,
+};
 use palisade_vmtest::clock::FixedClock;
 use palisade_vmtest::error::VmError;
 use palisade_vmtest::guest_helper::{
@@ -30,7 +32,9 @@ use palisade_vmtest::report::{
     write_html_matrix_report, write_matrix_junit_xml, write_matrix_markdown,
     write_scenario_junit_xml, write_scenario_markdown,
 };
-use palisade_vmtest::runner::{RunOptions, ScenarioStatus, run_scenario, run_scenarios_parallel};
+use palisade_vmtest::runner::{
+    RunOptions, ScenarioStatus, run_scenario, run_scenario_on, run_scenarios_parallel,
+};
 use palisade_vmtest::scenario::{
     ExpectedOutcome, StepKind, TemplateContext, load_scenarios_from_dir, parse_scenario_yaml,
     render_template,
@@ -705,6 +709,99 @@ fn parallel_runner_cleans_up_overlays_unless_keep_is_set() {
     assert_eq!(backend_keep.active_ids().len(), specs.len());
     assert!(backend_keep.destroyed_ids().is_empty());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fleet_guests_reach_only_their_forwards_and_bridge() {
+    // #240: a fleet guest keeps `restrict=on`; its only other destinations
+    // are the guest forwards (the server's ports) and an operator bridge.
+    let dir = temp_dir("fleet-net");
+    let mut spec = VmSpec::isolated(
+        "pal-fleet-01",
+        "win11-24h2",
+        VmArch::X64,
+        dir.join("base.qcow2"),
+        dir.clone(),
+    );
+    let plain = QemuKvmBackend::new()
+        .build_launch_args(&spec, &dir.join("o.qcow2"), &dir.join("m.sock"), 2222, true)
+        .join(" ");
+    assert!(!plain.contains("guestfwd") && !plain.contains("bridge"));
+    spec.guest_forwards = vec![palisade_vmtest::backend::GuestForward {
+        guest_addr: "10.0.2.100".parse().unwrap(),
+        guest_port: 8443,
+        host_addr: "127.0.0.1".parse().unwrap(),
+        host_port: 8443,
+    }];
+    spec.bridge = Some("br-lab".to_owned());
+    let joined = QemuKvmBackend::new()
+        .build_launch_args(&spec, &dir.join("o.qcow2"), &dir.join("m.sock"), 2222, true)
+        .join(" ");
+    assert!(joined.contains("restrict=on"), "{joined}");
+    assert!(
+        joined.contains("guestfwd=tcp:10.0.2.100:8443-tcp:127.0.0.1:8443"),
+        "{joined}"
+    );
+    assert!(joined.contains("bridge,id=net1,br=br-lab"), "{joined}");
+    // Older serialised specs without the fields still parse.
+    let old = serde_json::to_value(VmSpec::isolated(
+        "x",
+        "win11-24h2",
+        VmArch::X64,
+        dir.join("b"),
+        dir.clone(),
+    ))
+    .unwrap();
+    assert!(old.get("guest_forwards").is_none() && old.get("bridge").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_scenario_runs_in_place_on_an_existing_vm() {
+    // #240: `fleet exec` runs on the lab's VMs without creating, reverting
+    // or destroying them, and always collects evidence.
+    let dir = temp_dir("in-place");
+    let backend = MockVmBackend::with_default_mode(MockEnforcementMode::Enforce);
+    let spec = VmSpec::isolated(
+        "pal-fleet-01",
+        "win11-24h2",
+        VmArch::X64,
+        dir.join("base.mock"),
+        dir.join("vms"),
+    );
+    let vm = backend.create(&spec).unwrap();
+    backend.start(&vm).unwrap();
+    let scenario = load_scenarios_from_dir(&workspace_root().join("tests/vm/scenarios"))
+        .unwrap()
+        .into_iter()
+        .map(|(_, s)| s)
+        .find(|s| s.name == "fleet-block-fixture")
+        .unwrap();
+    let clock = FixedClock::new(1_764_000_000_000_000);
+    let opts = RunOptions::new(
+        "fleet",
+        GuestOs::Win1124h2,
+        VmArch::X64,
+        dir.join("base.mock"),
+        dir.join("out"),
+    );
+    let evidence = dir.join("out/evidence/pal-fleet-01");
+    // Not yet installed: the service check fails, as on an unenrolled VM.
+    let r = run_scenario_on(&scenario, &vm, &backend, &clock, &opts, &evidence);
+    assert!(matches!(r.status, ScenarioStatus::Failed(_)), "{r:?}");
+    backend
+        .exec(
+            &vm,
+            &ExecRequest::new("msiexec.exe", vec!["/i".into()], ExecAs::PalAdmin),
+        )
+        .unwrap();
+    let r = run_scenario_on(&scenario, &vm, &backend, &clock, &opts, &evidence);
+    assert_eq!(r.status, ScenarioStatus::Passed, "{r:?}");
+    assert!(r.kept_vm);
+    assert!(evidence.join("agent.log").is_file());
+    assert_eq!(backend.active_ids(), ["pal-fleet-01"]);
+    assert!(backend.destroyed_ids().is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
 

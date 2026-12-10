@@ -1,0 +1,21 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+The hosted-runner smoke test: a local dev server, mock VMs and N fake agents through up, status, exec, console-check and down; needs no hypervisor
+
+Usage: cargo xtask fleet smoke [OPTIONS]
+
+Options:
+      --count <n>
+          Number of fake agents (1 to 50)
+          
+          [default: 5]
+
+      --out <dir>
+          Where to write the lab state, evidence and report
+          
+          [default: target/fleet-smoke]
+
+  -h, --help
+          Print help

@@ -235,6 +235,59 @@ pub fn run_scenario(
     }
 }
 
+/// Runs `spec` on an existing, running VM (#240: a fleet lab member) in
+/// place: no overlay is created, reverted, stopped or destroyed, because the
+/// fleet owns the VM's lifetime. Evidence goes to `evidence_dir`, always
+/// collected (a fleet run reports evidence for every VM), and is scrubbed of
+/// `options.credentials` and `extra_secrets`.
+#[must_use]
+pub fn run_scenario_on(
+    spec: &ScenarioSpec,
+    vm: &VmHandle,
+    backend: &dyn VmBackend,
+    clock: &dyn Clock,
+    options: &RunOptions,
+    evidence_dir: &Path,
+) -> ScenarioRunResult {
+    let start_mono = clock.monotonic();
+    let result = (|| -> Result<()> {
+        let mut ctx = options.template_ctx.clone();
+        for (k, raw_v) in &spec.vars {
+            let expanded = render_template(raw_v, &ctx)?;
+            ctx.vars.insert(k.clone(), expanded);
+        }
+        for (index, step) in spec.steps.iter().enumerate() {
+            execute_step(step, index, vm, backend, &ctx, evidence_dir, options)?;
+        }
+        Ok(())
+    })();
+    let failed = result.is_err();
+    let status = match result {
+        Ok(()) => ScenarioStatus::Passed,
+        Err(VmError::Assertion(msg)) => ScenarioStatus::Failed(msg),
+        Err(VmError::LauncherError(msg)) => ScenarioStatus::Error(msg),
+        Err(err) => ScenarioStatus::Error(err.to_string()),
+    };
+    let _ = collect_evidence(
+        vm,
+        backend,
+        evidence_dir,
+        &[],
+        false,
+        failed,
+        options.credentials.as_ref(),
+    );
+    ScenarioRunResult {
+        scenario: spec.name.clone(),
+        os: options.os.as_str().to_owned(),
+        arch: options.arch,
+        status,
+        seconds: elapsed_secs(start_mono, clock.monotonic()),
+        evidence_dir: evidence_dir.to_path_buf(),
+        kept_vm: true,
+    }
+}
+
 /// Runs multiple scenarios across up to `options.jobs` parallel workers, preserving
 /// deterministic output order matching `scenarios`.
 pub fn run_scenarios_parallel<B, C>(

@@ -150,6 +150,30 @@ struct DevServerArgs {
     /// Maximum upload size in bytes accepted by discovery and offline-scan import routes (default 2 GiB).
     #[arg(long, value_name = "BYTES")]
     discovery_max_bytes: Option<usize>,
+    #[command(flatten)]
+    lab: DevLab,
+}
+
+/// Where a lab (#240) reaches the development server. The defaults keep it
+/// on loopback, named `localhost`.
+#[derive(Debug, clap::Args)]
+struct DevLab {
+    /// Address both listeners bind, for a fleet lab whose guests or remote
+    /// console reach the server over a LAN or overlay network (#240).
+    #[arg(long, default_value = "127.0.0.1", value_name = "ADDR")]
+    bind: std::net::IpAddr,
+    /// DNS name in the server certificate and the agent and enrolment URLs
+    /// (repeatable; the first is used in URLs). `localhost` is always
+    /// included.
+    #[arg(long = "server-name", value_name = "NAME")]
+    server_names: Vec<String>,
+    /// Enrolments allowed per source address per minute (default 10). A fleet lab
+    /// behind one NAT address, or many fake agents on one host, raises it (#240).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=100_000))]
+    enrol_rate: Option<u32>,
+    /// The check-in interval sent to agents, in seconds (default 60).
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(5..=86_400))]
+    checkin_interval: Option<u32>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -601,6 +625,7 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
         catalogue,
         update_source,
         discovery_max_bytes,
+        lab,
     } = args;
     use crate::enrol::{EnrolSettings, dev::DevServer};
     use palisade_proto::events::DnsName;
@@ -619,15 +644,38 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
         }
     };
     let dir = dir.as_path();
-    let Ok(localhost) = "localhost".parse::<DnsName>() else {
-        return ExitCode::FAILURE;
-    };
+    let mut names: Vec<DnsName> = Vec::new();
+    for raw in lab
+        .server_names
+        .iter()
+        .map(String::as_str)
+        .chain(["localhost"])
+    {
+        let Ok(name) = raw.parse::<DnsName>() else {
+            eprintln!("error: --server-name {raw:?} is not a DNS name");
+            return ExitCode::from(EXIT_CONFIG);
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let host = names
+        .first()
+        .map_or_else(|| "localhost".to_owned(), ToString::to_string);
+    let bind = lab.bind;
     let mut dev = match DevServer::create_with_update_source(
         dir,
-        &[localhost],
-        EnrolSettings {
-            checkin_url: Some(format!("https://localhost:{agent_port}")),
-            ..EnrolSettings::default()
+        &names,
+        {
+            let defaults = EnrolSettings::default();
+            EnrolSettings {
+                checkin_url: Some(format!("https://{host}:{agent_port}")),
+                enrol_per_source_per_minute: lab
+                    .enrol_rate
+                    .unwrap_or(defaults.enrol_per_source_per_minute),
+                checkin_interval_s: lab.checkin_interval.unwrap_or(defaults.checkin_interval_s),
+                ..defaults
+            }
         },
         std::sync::Arc::new(palisade_proto::pki::SystemClock),
         update_source.as_deref(),
@@ -661,8 +709,8 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
     let toml = format!(
         "# Written by `palisade-server dev-server`. Development only.\n\
          [tls]\ncert_file = {:?}\nkey_file = {:?}\n\
-         [listen.admin]\nbind = \"127.0.0.1\"\nport = {admin_port}\npublic_url = \"https://localhost:{admin_port}\"\n\
-         [listen.agent]\nbind = \"127.0.0.1\"\nport = {agent_port}\npublic_url = \"https://localhost:{agent_port}\"\nclient_ca_file = {:?}\n",
+         [listen.admin]\nbind = \"{bind}\"\nport = {admin_port}\npublic_url = \"https://{host}:{admin_port}\"\n\
+         [listen.agent]\nbind = \"{bind}\"\nport = {agent_port}\npublic_url = \"https://{host}:{agent_port}\"\nclient_ca_file = {:?}\n",
         dev.cert_file.display().to_string(),
         dev.key_file.display().to_string(),
         dev.agent_ca_file.display().to_string(),
@@ -679,7 +727,7 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
     // The code is printed once, to the terminal that started the server,
     // never logged.
     println!("palisade dev server (development only)");
-    println!("  enrol at:  https://localhost:{admin_port}");
+    println!("  enrol at:  https://{host}:{admin_port}");
     println!("  code:      {}", dev.code.expose());
     println!("  CA pin:    {}", dev.ca_pin);
     println!("  events:    {}", dev.events_file.display());
@@ -799,40 +847,43 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
         } else {
             None
         };
-        let running = Server::new(config, prepared)
-            .with_routes(ListenerKind::Admin, dev.service.admin_routes())
-            .with_routes(
-                ListenerKind::Admin,
-                dev.service.operator_routes(dev.unlock_tokens.clone()),
-            )
-            .with_routes(
-                ListenerKind::Admin,
-                crate::enrol::health::admin_routes(dev.service.clone(), dev.unlock_tokens.clone()),
-            )
-            .with_routes(ListenerKind::Admin, dev.dev_routes())
-            .with_routes(ListenerKind::Admin, dev.readiness_routes())
-            .with_routes(ListenerKind::Admin, dev.discovery_routes())
-            .with_routes(ListenerKind::Admin, dev.catalogue_routes())
-            .with_routes(ListenerKind::Admin, dev.inbox_routes())
-            .with_routes(ListenerKind::Admin, dev.apps_routes())
-            .with_routes(ListenerKind::Admin, dev.recommendation_routes())
-            .with_routes(ListenerKind::Admin, dev.baseline_routes())
-            .with_routes(ListenerKind::Admin, assignment_routes)
-            .with_routes(ListenerKind::Admin, dev.analytics_routes())
-            .with_routes(ListenerKind::Admin, inventory_routes)
-            .with_routes(ListenerKind::Admin, dev.update_routes())
-            .with_routes(ListenerKind::Admin, dev.unlock_routes())
-            .with_routes(ListenerKind::Admin, dev.learning_routes())
-            .with_routes(
-                ListenerKind::Admin,
-                crate::console::full_admin_router(crate::mgmt::MgmtState::new(
+        let admin = axum::Router::new()
+            .merge(dev.service.admin_routes())
+            .merge(dev.service.operator_routes(dev.unlock_tokens.clone()))
+            .merge(crate::enrol::health::admin_routes(
+                dev.service.clone(),
+                dev.unlock_tokens.clone(),
+            ))
+            .merge(dev.dev_routes())
+            .merge(dev.fleet_routes())
+            .merge(dev.readiness_routes())
+            .merge(dev.discovery_routes())
+            .merge(dev.catalogue_routes())
+            .merge(dev.inbox_routes())
+            .merge(dev.apps_routes())
+            .merge(dev.recommendation_routes())
+            .merge(dev.baseline_routes())
+            .merge(assignment_routes)
+            .merge(dev.analytics_routes())
+            .merge(inventory_routes)
+            .merge(dev.update_routes())
+            .merge(dev.unlock_routes())
+            .merge(dev.learning_routes())
+            .merge(crate::console::full_admin_router(
+                crate::mgmt::MgmtState::new(
                     crate::mgmt::auth::Argon2Params::default(),
                     dev.unlock_tokens.clone(),
                     None,
                     None,
                     dev.clock.clone(),
-                )),
-            )
+                ),
+            ))
+            // The unauthenticated `/dev/v1/*` routes answer loopback
+            // callers only, even when `--bind` puts the listener on a lab
+            // network (#240).
+            .layer(axum::middleware::from_fn(dev_routes_loopback_only));
+        let running = Server::new(config, prepared)
+            .with_routes(ListenerKind::Admin, admin)
             .with_routes(ListenerKind::Agent, dev.service.agent_routes())
             .start();
         signals.next().await;
@@ -842,6 +893,30 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
         running.shutdown().await;
         ExitCode::SUCCESS
     })
+}
+
+/// Refuses `/dev/` paths from anything but a loopback peer (#240).
+async fn dev_routes_loopback_only(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if dev_path_refused(
+        request.uri().path(),
+        request
+            .extensions()
+            .get::<crate::http::Peer>()
+            .map(|p| p.0.ip()),
+    ) {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+/// Whether a request for `path` from `peer` must be refused: a `/dev/`
+/// path from a peer that is not loopback, or unknown.
+fn dev_path_refused(path: &str, peer: Option<std::net::IpAddr>) -> bool {
+    path.starts_with("/dev/") && !peer.is_some_and(|ip| ip.is_loopback())
 }
 
 async fn dev_database(path: &Path) -> Result<db::Database, DbError> {
@@ -1325,5 +1400,19 @@ mod tests {
     fn missing_config_is_reported() {
         let e = load(None).unwrap_err();
         assert!(e[0].contains("--config"), "{e:?}");
+    }
+
+    #[test]
+    fn dev_routes_answer_loopback_only() {
+        let lan = Some("192.0.2.10".parse().unwrap());
+        let v4 = Some("127.0.0.1".parse().unwrap());
+        let v6 = Some("::1".parse().unwrap());
+        assert!(dev_path_refused("/dev/v1/policy", lan));
+        assert!(dev_path_refused("/dev/v1/policy", None));
+        assert!(!dev_path_refused("/dev/v1/policy", v4));
+        assert!(!dev_path_refused("/dev/v1/policy", v6));
+        // Authenticated API routes are reachable from the lab network.
+        assert!(!dev_path_refused("/api/v1/devices", lan));
+        assert!(!dev_path_refused("/v1/enrol", lan));
     }
 }

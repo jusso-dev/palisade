@@ -71,8 +71,8 @@ mod tests {
     #[test]
     fn every_command_help_is_snapshotted() {
         let paths = command_paths();
-        // The top level, 34 commands and 29 sub-commands.
-        assert_eq!(paths.len(), 64, "{paths:?}");
+        // The top level, 35 commands and 35 sub-commands.
+        assert_eq!(paths.len(), 71, "{paths:?}");
         for path in paths {
             let name = if path.is_empty() {
                 "help".to_owned()
@@ -177,6 +177,46 @@ mod tests {
                 "x64",
             ],
             &["e2e"],
+            &["fleet", "smoke", "--count", "5"],
+            &[
+                "fleet",
+                "up",
+                "--count",
+                "5",
+                "--os",
+                "win11-24h2,server2025",
+                "--server",
+                "https://lab.example:8443",
+                "--network",
+                "overlay",
+                "--bridge",
+                "br-overlay",
+                "--token-file",
+                "t",
+                "--ca-pin-file",
+                "p",
+                "--group",
+                "019a0000-0000-7000-8000-0000000000bb",
+                "--allow-egress",
+                "100.64.0.0/10",
+                "--guest-bootstrap",
+                "join.ps1",
+                "--msi",
+                "Palisade.msi",
+            ],
+            &["fleet", "status", "--lab", "target/fleet-lab"],
+            &["fleet", "exec", "fleet-block-fixture"],
+            &["fleet", "down", "--keep"],
+            &[
+                "fleet",
+                "console-check",
+                "--server",
+                "https://lab.example:8443",
+                "--token-file",
+                "t",
+                "--expect",
+                "5",
+            ],
             &["gen-fileid-fixtures", "--require-osquery"],
         ] {
             assert!(parse(words).is_ok(), "{words:?}");

@@ -189,14 +189,34 @@ impl QemuKvmBackend {
         let restrict = match spec.network {
             NetworkMode::HostOnlyNoEgress | NetworkMode::RestrictedNatNoEgress => "on",
         };
+        // Guest-to-host forwards (#240) are the only other destinations a
+        // restricted guest can reach.
+        let mut netdev = format!(
+            "user,id=net0,restrict={restrict},hostfwd=tcp:127.0.0.1:{transport_port}-:{guest_port}"
+        );
+        for fwd in &spec.guest_forwards {
+            netdev.push_str(&format!(
+                ",guestfwd=tcp:{}:{}-tcp:{}:{}",
+                fwd.guest_addr, fwd.guest_port, fwd.host_addr, fwd.host_port
+            ));
+        }
         args.extend([
             "-netdev".to_owned(),
-            format!(
-                "user,id=net0,restrict={restrict},hostfwd=tcp:127.0.0.1:{transport_port}-:{guest_port}"
-            ),
+            netdev,
             "-device".to_owned(),
             "virtio-net-pci,netdev=net0".to_owned(),
         ]);
+        // An operator-chosen bridge (#240 `--network bridged|overlay`): a
+        // second NIC on that bridge, whose egress the host's own firewall
+        // for the bridge governs.
+        if let Some(bridge) = &spec.bridge {
+            args.extend([
+                "-netdev".to_owned(),
+                format!("bridge,id=net1,br={bridge}"),
+                "-device".to_owned(),
+                "virtio-net-pci,netdev=net1".to_owned(),
+            ]);
+        }
 
         // Headless display + Unix monitor socket for snapshots and screenshots.
         args.extend([
@@ -430,6 +450,29 @@ impl QemuKvmBackend {
         vm.work_dir.join(format!("{}.monitor.sock", vm.id))
     }
 
+    /// The guest forwards and bridge given at create time, which `start`
+    /// needs again (#240). Holds no secrets.
+    fn network_file(vm_name: &str, work_dir: &Path) -> PathBuf {
+        work_dir.join(format!("{vm_name}.network.json"))
+    }
+
+    fn save_network(spec: &VmSpec) -> Result<()> {
+        if spec.guest_forwards.is_empty() && spec.bridge.is_none() {
+            return Ok(());
+        }
+        let path = Self::network_file(&spec.name, &spec.work_dir);
+        let body = serde_json::to_vec_pretty(&(&spec.guest_forwards, &spec.bridge))
+            .map_err(|e| VmError::Parse(e.to_string()))?;
+        fs::write(&path, body).map_err(|e| VmError::io(format!("writing {}", path.display()), e))
+    }
+
+    fn load_network(vm: &VmHandle) -> (Vec<super::GuestForward>, Option<String>) {
+        fs::read(Self::network_file(&vm.id, &vm.work_dir))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
     fn run_qemu_img(&self, args: &[String], operation: &str) -> Result<String> {
         let output = Command::new(&self.config.qemu_img)
             .args(args)
@@ -525,6 +568,7 @@ impl VmBackend for QemuKvmBackend {
             overlay_disk.display().to_string(),
         ];
         self.run_qemu_img(&args, "create")?;
+        Self::save_network(spec)?;
 
         let transport_port = if spec.host_port == 0 {
             allocate_loopback_port()?
@@ -549,6 +593,7 @@ impl VmBackend for QemuKvmBackend {
     }
 
     fn start(&self, vm: &VmHandle) -> Result<()> {
+        let (guest_forwards, bridge) = Self::load_network(vm);
         let spec = VmSpec {
             name: vm.id.clone(),
             os: vm.os.clone(),
@@ -563,6 +608,8 @@ impl VmBackend for QemuKvmBackend {
             transport: vm.transport,
             host_port: vm.transport_port,
             credentials_file: None,
+            guest_forwards,
+            bridge,
         };
         let monitor = Self::monitor_socket(vm);
         let pid_file = Self::pid_file(vm);
@@ -731,6 +778,7 @@ impl VmBackend for QemuKvmBackend {
         if monitor.exists() {
             let _ = fs::remove_file(&monitor);
         }
+        let _ = fs::remove_file(Self::network_file(&vm.id, &vm.work_dir));
         Ok(())
     }
 

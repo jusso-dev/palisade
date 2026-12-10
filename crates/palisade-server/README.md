@@ -23,6 +23,7 @@ palisade-server migrate verify  --config <PATH> # checksums and row-level securi
 palisade-server inventory-top --config <PATH> --tenant <ID> [--group <ID>] [--limit 20]
 palisade-server version
 palisade-server dev-server <DIR> [--admin-port 8443] [--agent-port 8444]   # development only
+                [--bind ADDR] [--server-name NAME]... [--enrol-rate N] [--checkin-interval SECS]
 palisade-server dev-unlock <DIR> --device <ID> --op stop[,uninstall]      # development only
 ```
 
@@ -1042,6 +1043,23 @@ evidence. Retrying with the same token, change ID and request returns the saved
 receipt. GET `/api/v1/groups/{group}/analytics/hygiene/retire/{change_id}` with
 `policy:group_read:UUID` or `policy:tenant_read` to review it later. Publication
 requires a separate manual decision.
+
+### Fleet lab routes (#240)
+
+`dev-server` writes a private `fleet-admin.token` with `enrol:read`, `enrol:write`,
+`devices:read`, `devices:write`, `health:tenant_read`, `policy:read` and `policy:write`, for
+`cargo xtask fleet` ([fleet-lab.md](../../docs/fleet-lab.md)). `--bind` and `--server-name` put
+the listeners on a lab network under a name in the certificate. The unauthenticated `/dev/v1/*`
+routes still answer loopback callers only. `POST /api/v1/dev/policy` takes the same body as
+`POST /dev/v1/policy` with a `policy:write` bearer token, so a remote console can publish.
+`--enrol-rate` raises the per-source enrolment limit (default 10 a minute) for guests behind
+one NAT address, and `--checkin-interval` shortens the check-in interval.
+
+`POST /api/v1/devices/{id}/check-in` requires `devices:write`. It queues a signed
+`ForceCheckIn` command for the device, valid for 10 minutes, and nudges the device over its
+push stream. It replies `202` with the `command_id`, or `404` for an unknown or revoked device.
+Device rows in `GET /api/v1/devices` include `last_ip`, the source address of the latest
+check-in.
 
 ### Mode on the device list
 
