@@ -8,7 +8,8 @@
 > assessed. Maturity is assessed for a whole environment by a qualified assessor, using ASD's
 > Essential Eight Assessment Process Guide.
 
-- [Essential Eight](essential-eight.md): application control at Maturity Levels One to Three.
+- [Essential Eight](essential-eight.md): application control and restricting administrative
+  privileges at Maturity Levels One to Three.
 - [ISM controls](ism.md): every ISM control the code or docs cite, with where it is addressed.
 
 Sources: the Essential Eight Maturity Model (November 2023) and the ISM (September 2026 release),
