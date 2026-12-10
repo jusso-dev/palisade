@@ -12,6 +12,9 @@
 //!   detector, and `rundll32`/`regsvr32`/`control.exe` loader-proxy extractors (#107).
 //! - [`dotnet`]: `.NET` reflective/dynamic assembly load policy evaluator, native
 //!   event `3114` deduplication, and NGEN native-image cache detector (#109).
+//! - [`storage`]: storage, USB and removable device control: volume
+//!   classification, per-volume verdict cache, device-install deny list and
+//!   storage events (#178).
 
 #![forbid(unsafe_code)]
 
@@ -20,3 +23,4 @@ pub mod com;
 pub mod dll;
 pub mod dotnet;
 pub mod packaged;
+pub mod storage;
