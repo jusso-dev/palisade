@@ -49,6 +49,14 @@ fn office_app_maps_image_names_case_insensitively() {
     }
 }
 
+#[test]
+fn office_app_names_match_their_serde_form() {
+    for app in OfficeApp::ALL {
+        let json = serde_json::to_string(&app).unwrap();
+        assert_eq!(json, format!("\"{}\"", app.as_str()));
+    }
+}
+
 // --- policy compilation ------------------------------------------------------
 
 #[test]
@@ -236,6 +244,51 @@ fn normaliser_joins_continuations_decodes_chr_and_folds_concat() {
     assert!(normalize_vba_content(r#"x = "a""b" & "c""#).contains(r#""a""bc""#));
     // Out-of-range or quote `Chr` codes are left alone.
     assert!(normalize_vba_content("Chr(34) Chr(300)").contains("chr(34) chr(300)"));
+}
+
+#[test]
+fn normaliser_decodes_every_chr_spelling_and_spacing() {
+    let src = r#"x = ChrW(87) & Chr$(83) & Chr (99) & ChrW$( 114 ) & Chr(105 )"#;
+    assert_eq!(normalize_vba_content(src), r#"x = "wscri""#);
+    // A `chr` name without a call, or with no digits, is left as written.
+    assert_eq!(normalize_vba_content("chrome = Chr(x)"), "chrome = chr(x)");
+    // Trailing whitespace is dropped after collapsing.
+    assert_eq!(normalize_vba_content("MsgBox 1   \n\t"), "msgbox 1");
+    assert_eq!(normalize_vba_content(""), "");
+}
+
+#[test]
+fn normaliser_truncates_on_a_char_boundary() {
+    // A two-byte character straddles the byte limit: it must be dropped whole.
+    let src = format!("{}é tail", "a".repeat(MAX_MACRO_NORMALIZE_BYTES - 1));
+    let norm = normalize_vba_content(&src);
+    assert_eq!(norm.len(), MAX_MACRO_NORMALIZE_BYTES - 1);
+    assert!(norm.bytes().all(|b| b == b'a'));
+}
+
+#[test]
+fn allow_only_matches_yield_allow() {
+    let allow = ContentRule {
+        id: "site.allow_report".to_owned(),
+        name: "Known report macro".to_owned(),
+        scope: AmsiAppScope::Vba,
+        matcher: ContentRuleMatch::Literal {
+            needle: "formatreport".to_owned(),
+        },
+        action: ContentRuleAction::Allow,
+        mitre_tags: Vec::new(),
+        enabled: true,
+    };
+    let rules = vec![
+        allow.clone(),
+        ContentRule {
+            id: "site.allow_report_2".to_owned(),
+            ..allow
+        },
+    ];
+    let e = evaluate_macro_content("Office_VBA", "Call FormatReport", &rules);
+    assert_eq!(e.action, Some(ContentRuleAction::Allow));
+    assert_eq!(e.matched_rule_ids.len(), 2);
 }
 
 #[test]
@@ -521,6 +574,39 @@ fn internet_rule_can_be_turned_off() {
     assert_eq!(v.decision, MacroDecision::Allow);
 }
 
+#[test]
+fn audit_rule_matches_are_not_block_reasons() {
+    let settings = OfficeMacroSettings::default();
+    let rules = settings.content_rules(&[]);
+    let content = evaluate_macro_content(
+        "Office_VBA",
+        "Sub AutoOpen()\n CreateObject(\"WScript.Shell\").Run \"calc\"\nEnd Sub",
+        &rules,
+    );
+    assert_eq!(content.action, Some(ContentRuleAction::Block));
+    assert!(
+        content
+            .matched_rule_ids
+            .contains(&"macro.vba.auto_exec".to_owned())
+    );
+    let v = decide_macro_execution(
+        EffectiveScriptMode::Enforce,
+        &settings,
+        DocumentOrigin::default(),
+        None,
+        &content,
+        &rules,
+    );
+    assert_eq!(v.decision, MacroDecision::Block);
+    assert_eq!(
+        v.reasons,
+        vec![MacroBlockReason::ContentRule(
+            "macro.vba.wscript_shell".to_owned()
+        )]
+    );
+    assert_eq!(v.matched_rule_ids, content.matched_rule_ids);
+}
+
 // --- publishers and review ---------------------------------------------------
 
 #[test]
@@ -544,6 +630,18 @@ fn publisher_validation_flags_bad_and_duplicate_thumbprints() {
     assert!(problems.contains(&"trusted_publishers/2/sha256_thumbprint".to_owned()));
     assert!(problems.contains(&"trusted_publishers/3/name".to_owned()));
     assert!(OfficeMacroSettings::default().problems().is_empty());
+}
+
+#[test]
+fn too_many_trusted_publishers_is_a_problem() {
+    let s = OfficeMacroSettings {
+        trusted_publishers: (0..=MAX_TRUSTED_PUBLISHERS)
+            .map(|i| publisher(&format!("{i:064x}"), None))
+            .collect(),
+        ..Default::default()
+    };
+    let problems: Vec<String> = s.problems().into_iter().map(|(p, _)| p).collect();
+    assert_eq!(problems, ["trusted_publishers"]);
 }
 
 #[test]
