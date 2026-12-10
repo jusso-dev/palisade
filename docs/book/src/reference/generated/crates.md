@@ -13,6 +13,7 @@ flowchart RL
     server --> console
     cli --> proto
     tray --> proto
+    osquery-ext --> proto
     console --> proto
     driver --> core
     harness --> core
@@ -30,6 +31,7 @@ flowchart RL
 | [`palisade-server`](../../../../../crates/palisade-server/README.md) | The central management server: policy distribution, approvals, inventory and event storage. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`, `palisade-console` |
 | [`palisade-cli`](../../../../../crates/palisade-cli/README.md) | The `pal` command-line tool for policy-as-code and administration. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto` |
 | [`palisade-tray`](../../../../../crates/palisade-tray/README.md) | The per-session user notifier and request UI that runs in each Windows user session. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto` |
+| [`palisade-osquery-ext`](../../../../../crates/palisade-osquery-ext/README.md) | Optional, read-only Palisade tables for osquery, from the agent's local admin IPC. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto` |
 | [`palisade-console`](../../../../../crates/palisade-console/README.md) | The web console frontend and the code that embeds its assets. | `palisade-proto` |
 | [`palisade-driver`](../../../../../crates/palisade-driver/README.md) | An optional Windows kernel minifilter for enforcement gaps the OS-native policy formats cannot cover. | `palisade-core` |
 | [`palisade-harness`](../../../../../crates/palisade-harness/README.md) | Assessor-style Essential Eight application control test harness ([#213](https://github.com/jusso-dev/palisade/issues/213)). It stages benign, hash-pinned test artefacts of every executable content type in every location a standard user can write to, tries to run each one, and records whether it ran. The library is shared by the agent and the standalone `pal-harness` binary, which runs without a server and writes a JSON report and an HTML summary. | `palisade-core` |
