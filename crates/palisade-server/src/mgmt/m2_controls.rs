@@ -151,6 +151,43 @@ pub struct PolicyExceptionRecord {
     pub status: ExceptionStatus,
     /// Extra definition payload (e.g. path exclusion flags, kill-switch module).
     pub definition: Value,
+    /// Structured compensating controls with lifetime and review date (#211).
+    #[serde(default)]
+    pub compensating_control_details: Vec<CompensatingControl>,
+    /// Who accepted the residual risk (needs `risk.accept`, #211).
+    #[serde(default)]
+    pub accepted_by: Option<String>,
+    /// When the residual risk was accepted (Unix seconds UTC).
+    #[serde(default)]
+    pub accepted_at_unix_secs: Option<i64>,
+}
+
+/// A compensating control with its lifetime and review date (#211, E8 exceptions process).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompensatingControl {
+    /// What the control is.
+    pub description: String,
+    /// How long the control is expected to stay in place, in days (1..=365).
+    pub lifetime_days: u32,
+    /// When the control is next reviewed (Unix seconds UTC, within 365 days).
+    pub review_date_secs: i64,
+}
+
+impl PolicyExceptionRecord {
+    /// The lifecycle status at `now`: an active exception past `expires_at`
+    /// is expired, so the grant stops applying even before the sweep runs (#211).
+    #[must_use]
+    pub fn effective_status(&self, now: i64) -> ExceptionStatus {
+        match self.status {
+            ExceptionStatus::Active | ExceptionStatus::Expiring
+                if self.expires_at_unix_secs.is_some_and(|at| at <= now) =>
+            {
+                ExceptionStatus::Expired
+            }
+            other => other,
+        }
+    }
 }
 
 /// Approved updater catalogue entry (#119).
@@ -363,6 +400,81 @@ impl M2ControlsStore {
             .filter(|e| e.tenant_id == tenant_id)
             .cloned()
             .collect()
+    }
+
+    /// Marks every active exception of `tenant_id` past its expiry as
+    /// expired, returning the records changed (#211). Expired exceptions
+    /// no longer apply; the caller logs each one.
+    pub fn expire_due(&self, tenant_id: &str, now: i64) -> Vec<PolicyExceptionRecord> {
+        let mut guard = self.exceptions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = Vec::new();
+        for rec in guard.values_mut().filter(|e| e.tenant_id == tenant_id) {
+            if rec.effective_status(now) == ExceptionStatus::Expired
+                && rec.status != ExceptionStatus::Expired
+            {
+                rec.status = ExceptionStatus::Expired;
+                changed.push(rec.clone());
+            }
+        }
+        changed
+    }
+
+    /// Records risk acceptance on a pending exception and activates it (#211).
+    ///
+    /// # Errors
+    ///
+    /// A message when the exception is missing or not awaiting acceptance.
+    pub fn accept_risk(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        acceptor: &str,
+        now: i64,
+    ) -> Result<PolicyExceptionRecord, &'static str> {
+        let mut guard = self.exceptions.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = guard
+            .get_mut(id)
+            .filter(|e| e.tenant_id == tenant_id)
+            .ok_or("policy exception not found")?;
+        if rec.status != ExceptionStatus::PendingApproval {
+            return Err("policy exception is not awaiting risk acceptance");
+        }
+        if rec.expires_at_unix_secs.is_some_and(|at| at <= now) {
+            return Err("policy exception has already expired");
+        }
+        rec.accepted_by = Some(acceptor.to_owned());
+        rec.accepted_at_unix_secs = Some(now);
+        rec.approved_by = Some(acceptor.to_owned());
+        rec.status = ExceptionStatus::Active;
+        Ok(rec.clone())
+    }
+
+    /// Sets the next review of an exception (campaign renewal, #211).
+    ///
+    /// # Errors
+    ///
+    /// A message when the exception is missing.
+    pub fn set_next_review(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        next_review: i64,
+    ) -> Result<PolicyExceptionRecord, &'static str> {
+        let mut guard = self.exceptions.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = guard
+            .get_mut(id)
+            .filter(|e| e.tenant_id == tenant_id)
+            .ok_or("policy exception not found")?;
+        rec.next_review_at_unix_secs = next_review;
+        Ok(rec.clone())
+    }
+
+    /// Inserts an exception record directly (tests and hydration).
+    pub fn insert_exception(&self, rec: PolicyExceptionRecord) {
+        self.exceptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rec.id.clone(), rec);
     }
 
     /// Lists updater catalogue entries for `tenant_id`.
@@ -1158,6 +1270,8 @@ struct CreateExceptionInput {
     bypasses_blocklist: bool,
     #[serde(default = "default_json_obj")]
     definition: Value,
+    #[serde(default)]
+    compensating_control_details: Vec<CompensatingControl>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1171,6 +1285,29 @@ struct UpdateExceptionInput {
 
 fn default_json_obj() -> Value {
     json!({})
+}
+
+/// Checks `expires_at` and the compensating controls against the one-year
+/// limits of the exceptions process (#211).
+fn validate_exception_dates(input: &CreateExceptionInput, now: i64) -> Option<&'static str> {
+    let max = now.saturating_add(MAX_REVIEW_HORIZON_SECS);
+    if let Some(exp) = input.expires_at_unix_secs
+        && (exp <= now || exp > max)
+    {
+        return Some("expires_at_unix_secs must be in the future and <= 365 days from now (#211)");
+    }
+    for c in &input.compensating_control_details {
+        if c.description.trim().is_empty() || c.description.len() > MAX_TEXT_LEN {
+            return Some("compensating control description is required (1..=1024 characters)");
+        }
+        if c.lifetime_days == 0 || c.lifetime_days > 365 {
+            return Some("compensating control lifetime_days must be 1..=365");
+        }
+        if c.review_date_secs <= now || c.review_date_secs > max {
+            return Some("compensating control review_date_secs must be within 365 days (#211)");
+        }
+    }
+    None
 }
 
 fn violates_blocklist_invariant(input: &CreateExceptionInput) -> Option<&'static str> {
@@ -1294,6 +1431,31 @@ async fn create_exception(
             "next_review_at_unix_secs must be in the future and <= 365 days from now (#124)",
         );
     }
+    if let Some(msg) = validate_exception_dates(&input, now_secs) {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            msg,
+        );
+    }
+    // Residual risk at or above the tenant's high-risk threshold needs an
+    // explicit acceptance by a role holding `risk.accept` (#211). Without it
+    // the exception is recorded but does not apply until accepted.
+    let settings = state.governance.settings(&principal.acting_tenant);
+    let can_accept = principal.permissions.contains("risk.accept");
+    let needs_acceptance = settings.is_high_risk(input.risk_after);
+    let (status, accepted_by, accepted_at) = if needs_acceptance && !can_accept {
+        (ExceptionStatus::PendingApproval, None, None)
+    } else if needs_acceptance || can_accept {
+        (
+            ExceptionStatus::Active,
+            Some(principal.id.clone()),
+            Some(now_secs),
+        )
+    } else {
+        (ExceptionStatus::Active, None, None)
+    };
     let id = match next_id_or_500(&state) {
         Ok(v) => v.to_string(),
         Err(r) => return *r,
@@ -1315,8 +1477,11 @@ async fn create_exception(
         created_at_unix_secs: now_secs,
         expires_at_unix_secs: input.expires_at_unix_secs,
         next_review_at_unix_secs: input.next_review_at_unix_secs,
-        status: ExceptionStatus::Active,
+        status,
         definition: input.definition,
+        compensating_control_details: input.compensating_control_details,
+        accepted_by,
+        accepted_at_unix_secs: accepted_at,
     };
     state
         .m2_controls
@@ -1336,7 +1501,13 @@ async fn create_exception(
         &id,
         &rec.object_ref,
         None,
-        Some(json!({ "kind": rec.kind, "risk_after": rec.risk_after })),
+        Some(json!({
+            "kind": rec.kind,
+            "risk_after": rec.risk_after,
+            "status": rec.status,
+            "accepted_by": rec.accepted_by,
+            "expires_at_unix_secs": rec.expires_at_unix_secs,
+        })),
         Some(input.justification),
         input.ticket_ref,
     )

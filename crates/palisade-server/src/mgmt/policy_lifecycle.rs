@@ -1564,6 +1564,27 @@ impl PolicyStore {
             .cloned()
     }
 
+    /// The policy's open (unpublished) draft, if any (#211).
+    #[must_use]
+    pub fn active_draft(&self, tenant_id: &str, policy_id: &str) -> Option<PolicyDraft> {
+        self.lock()
+            .drafts
+            .values()
+            .find(|d| {
+                d.tenant_id == tenant_id
+                    && d.policy_id == policy_id
+                    && d.status != DraftStatus::Published
+            })
+            .cloned()
+    }
+
+    /// The active published revision of `policy_id`, if any (#211).
+    #[must_use]
+    pub fn active_revision(&self, tenant_id: &str, policy_id: &str) -> Option<PolicyRevision> {
+        let no = self.get_policy(tenant_id, policy_id)?.active_revision_no?;
+        self.get_revision(tenant_id, policy_id, no)
+    }
+
     /// Lists all immutable revisions of `policy_id`.
     #[must_use]
     pub fn list_revisions(&self, tenant_id: &str, policy_id: &str) -> Vec<PolicyRevision> {

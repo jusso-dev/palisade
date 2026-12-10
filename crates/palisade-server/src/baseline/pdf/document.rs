@@ -34,7 +34,7 @@ fn glyph_index(ch: char) -> Option<u16> {
     Some(hack::GLYPHS[index])
 }
 
-pub(super) struct Document {
+pub(crate) struct Document {
     pdf: Pdf,
     used: BTreeMap<u16, char>,
     pages: Vec<Ref>,
@@ -44,7 +44,7 @@ pub(super) struct Document {
 }
 
 impl Document {
-    pub(super) fn new() -> Result<Self, &'static str> {
+    pub(crate) fn new() -> Result<Self, &'static str> {
         let mut pdf = Pdf::new();
         pdf.catalog(CATALOG).pages(PAGES);
         pdf.type1_font(HEADING).base_font(Name(b"Helvetica-Bold"));
@@ -87,7 +87,7 @@ impl Document {
         })
     }
 
-    pub(super) fn line(&mut self, text: &str) {
+    pub(crate) fn line(&mut self, text: &str) {
         // At 9pt each cell is 5.42pt. Wrap before either margin even for an
         // unbroken path or a sequence of unsupported characters.
         const COLUMNS: usize = 94;
@@ -185,7 +185,7 @@ impl Document {
         self.row = 0;
     }
 
-    pub(super) fn finish(mut self) -> Result<Vec<u8>, &'static str> {
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, &'static str> {
         self.finish_page();
         let mut cmap = UnicodeCmap::new(Name(b"Hack-UCS"), COLLECTION);
         for (glyph, ch) in self.used {

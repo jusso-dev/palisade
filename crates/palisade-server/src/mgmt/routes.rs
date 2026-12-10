@@ -899,6 +899,121 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Queue a live osquery SQL distributed query",
         access: perm("integration.manage"),
     },
+    // Ruleset governance (#211)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/settings",
+        summary: "Get tenant ruleset governance settings",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/governance/settings",
+        summary: "Update tenant ruleset governance settings",
+        access: perm("governance.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/signals",
+        summary: "Merge rule-hit, certificate and reputation risk signals",
+        access: perm("governance.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/campaigns",
+        summary: "List ruleset review campaigns",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/campaigns",
+        summary: "Start an on-demand ruleset review campaign",
+        access: perm("governance.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/campaigns/{id}",
+        summary: "Get a review campaign with its items and risk signals",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/campaigns/{id}/decisions",
+        summary: "Record an attest, renew, modify or retire decision",
+        access: perm("governance.review"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/campaigns/{id}/complete",
+        summary: "Complete a campaign and sign its attestation record",
+        access: perm("governance.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/campaigns/{id}/notifications",
+        summary: "Campaign notification schedule and sent notifications",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/prompts",
+        summary: "Review prompts and overdue banner for the caller",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/controls",
+        summary: "ISM-1582, ISM-1676 and ISM-1647 control status",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/stale",
+        summary: "Stale-rule report",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/queue",
+        summary: "Add stale items to the next campaign or propose retirement",
+        access: perm("governance.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/rules",
+        summary: "Per-rule ownership and review metadata",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/register",
+        summary: "Exception register view and CSV/PDF export",
+        access: perm("exception.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/attestations/{id}",
+        summary: "Get or export a signed attestation record",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/attestations/{id}/verify",
+        summary: "Verify an attestation's signature and audit chaining",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/publish-check/{id}",
+        summary: "Check a policy draft against the governance publish gates",
+        access: perm("policy.publish"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/exceptions/{id}/accept-risk",
+        summary: "Accept residual risk on a pending high-risk exception",
+        access: perm("risk.accept"),
+    },
     // Live SSE event stream (#136)
     RouteSpec {
         method: "GET",
@@ -1050,6 +1165,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(super::approvals::routes())
         .merge(super::m2_controls::routes())
         .merge(super::osquery::routes())
+        .merge(crate::governance::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             resolve_client_ip_middleware,
@@ -5392,6 +5508,9 @@ struct PublishPolicyRequest {
     ticket_ref: Option<String>,
     #[serde(default = "default_source")]
     source: String,
+    /// Linked harness run or simulation for "testing after change" (#211).
+    #[serde(default)]
+    test_evidence: Option<crate::governance::TestEvidenceLink>,
 }
 
 fn default_source() -> String {
@@ -5425,6 +5544,7 @@ async fn policies_publish(
             reason: String::new(),
             ticket_ref: None,
             source: default_source(),
+            test_evidence: None,
         }
     } else {
         match decode_json_body(&body) {
@@ -5432,6 +5552,15 @@ async fn policies_publish(
             Err(r) => return *r,
         }
     };
+    // Ruleset governance gates (#211): metadata and testing after change.
+    if let Err(r) = crate::governance::routes::check_publish(
+        &state,
+        &principal.acting_tenant,
+        &id,
+        req.test_evidence.as_ref(),
+    ) {
+        return *r;
+    }
     let rev_id = match next_id_or_500(&state) {
         Ok(id) => id,
         Err(r) => return *r,
@@ -5447,6 +5576,21 @@ async fn policies_publish(
         state.now_secs(),
     ) {
         Ok(rev) => {
+            state
+                .governance
+                .record_published_rules(&principal.acting_tenant, &rev);
+            if let Some(link) = req.test_evidence.clone() {
+                state.governance.record_test_evidence(
+                    &principal.acting_tenant,
+                    crate::governance::TestEvidenceRecord {
+                        policy_id: rev.policy_id.clone(),
+                        revision_no: rev.revision_no,
+                        link,
+                        recorded_by: principal.id.clone(),
+                        recorded_at_secs: rev.published_at_secs,
+                    },
+                );
+            }
             // Queue into tenant pending deploy queue (#135).
             state.deploy.enqueue_pending(
                 &principal.acting_tenant,

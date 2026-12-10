@@ -1156,6 +1156,35 @@ define_catalogue!(
         false,
         true
     ),
+    // Ruleset governance (#211)
+    (
+        "governance.view",
+        "governance",
+        "View review campaigns, stale rules and attestations",
+        false,
+        true
+    ),
+    (
+        "governance.manage",
+        "governance",
+        "Create review campaigns and change governance settings",
+        false,
+        true
+    ),
+    (
+        "governance.review",
+        "governance",
+        "Record review campaign decisions",
+        false,
+        true
+    ),
+    (
+        "risk.accept",
+        "governance",
+        "Accept residual risk on high-risk exceptions",
+        true,
+        false
+    ),
     // Administration and identity (16)
     (
         "user.view",
@@ -1764,6 +1793,7 @@ pub fn builtin_roles() -> Vec<Role> {
         "deploy.pause_resume",
         "simulation.run",
         "group.assign_policy",
+        "governance.review",
     ] {
         policy_manager.insert(p);
     }
