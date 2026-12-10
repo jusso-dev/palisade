@@ -402,6 +402,9 @@ impl ConfigSubsystem {
                 "runtime sizes or log rotation changed; they apply when the agent restarts"
             );
         }
+        if next.config.compliance != previous.config.compliance {
+            tracing::warn!("compliance probe settings changed; they apply when the agent restarts");
+        }
         if next.config.log_level != previous.config.log_level {
             set_log_level(next.config.log_level);
         }
@@ -766,6 +769,8 @@ fn with_events(
         health
     });
     let events_for_comms = Arc::clone(&events);
+    #[cfg(windows)]
+    let events_for_compliance = events.intake();
     #[cfg(any(windows, test))]
     let admin_intake = events.intake();
     #[cfg(any(windows, test))]
@@ -786,6 +791,21 @@ fn with_events(
         mode,
         health,
     ];
+    // Endpoint compliance probes (#210): read-only, Windows OS backends.
+    // `[compliance]` is install-time only (overrides and policy cannot set
+    // it), so the loaded file is the effective value; a reload that changes
+    // it warns and applies at restart.
+    #[cfg(windows)]
+    if monitor_os && loaded.config.compliance.enabled {
+        subsystems.push(Arc::new(
+            crate::probes::subsystem::ComplianceSubsystem::new(
+                crate::probes::subsystem::ProbeBackends::windows(),
+                Arc::new(events_for_compliance),
+                Arc::new(SystemClock),
+                loaded.config.compliance.interval_hours,
+            ),
+        ));
+    }
     #[cfg(windows)]
     let admin_monitor = monitor.clone();
     #[cfg(windows)]

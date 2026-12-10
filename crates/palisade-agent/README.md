@@ -51,6 +51,10 @@ max_blocking_threads = 8              # 1..=256; file I/O and hashing pool
 level = "info"                        # "error" | "warn" | "info" | "debug" | "trace"
 files = 10                            # 1..=100; log files kept, the current one included
 file_size_mib = 10                    # 1..=1024; size limit of one log file
+
+[compliance]                          # install-time only; applies at restart
+enabled = true                        # endpoint compliance probes (#210)
+interval_hours = 12                   # 1..=168; also run at agent start
 ```
 
 For server-requested diagnostics, provision a `[support_bundle]` table in the installed `agent.toml`. Set `tenant` to the enrolled tenant UUID and `public_key` to its X25519 support public key (`pal-support-pub1:<base64>`). Restart the agent after provisioning or rotation. A `CollectDiagnostics` request must carry that same key and the agent must be enrolled in that tenant. A missing or mismatched recipient produces a refusal before collection. Only the public key belongs on the endpoint.
@@ -364,6 +368,40 @@ The service host is platform-independent and builds and tests on Linux, other de
 - `test-util`: the fake agent (`--simulate`) and the `simulate` module, built on `palisade-core`'s platform mocks. For development builds only, never a release build ([docs/workspace.md](../../docs/workspace.md#feature-flags)). Without it, `--simulate` exits with a message saying how to build it.
 - `fault-inject`: deterministic fault-injection hooks (`enforcement::fault_inject`) for supervisor panic and restart resilience tests (#56). For development and test builds only, never enabled in release builds.
 - `ppl`: optional protected process light ([ADR 0021](../../docs/adr/0021-protected-process-light.md), #221). Off by default and never in a published release. Only for organisations that sign their own early-launch antimalware driver; protection also needs the install property `PALISADE_ENABLE_PPL=1`. See the `ppl` module and [the spike notes](../../docs/spikes/ppl/README.md).
+
+## Compliance probes (#210)
+
+`probes` holds read-only checks of controls Palisade verifies but does not enforce:
+UAC, PowerShell logging, Constrained Language Mode and legacy engines, process-creation
+command-line auditing, virtualisation-based security, memory integrity, LSA protection,
+credential isolation, remote credential protection, Secure Boot, the OS
+attack-surface-reduction rules, per-user office suite macro and OLE packager settings,
+local Administrators membership, and the security audit subcategories assessors check.
+Each probe reports `pass`, `fail`, `not_applicable` or `error`, the observed and expected
+values, the ISM controls it evidences, and the exact source it read (registry value,
+`NetLocalGroupGetMembers`, `AuditQuerySystemPolicy`). Per-user probes read every loaded
+user hive and report one result per user SID.
+
+Most probes are data (`probes::registry::catalogue`): a registry path, a value name and
+the expected value, so a new check needs no new code. The probes read the device only
+through `Registry`, `IdentityProvider` and `AuditSubcategoryReader`, so the whole
+catalogue is tested on mocks on every OS. On Windows the `compliance` subsystem runs them
+at agent start and every `compliance.interval_hours`, and offers one
+`compliance.probe.result` event per result to the event pipeline. On-demand runs are
+not available in this release: no operator command triggers one yet.
+
+`[compliance]` is install-time configuration, set only in `agent.toml`. Policy-delivered
+agent settings cannot carry it, and a local `overrides.toml` that sets it is rejected as
+invalid (none of its settings apply). A changed `agent.toml` takes effect when the agent
+restarts; a configuration reload logs a warning and keeps the running schedule.
+
+Results that read only a configuration request, not the running state, say so: the
+legacy `__PSLockdownPolicy` setting (not the effective PowerShell language mode),
+virtualisation-based security and memory integrity are reported as configuration
+evidence. The attack-surface-reduction probes read the Group Policy rule states and
+require the policy's rules switch to be on; rules set through device management or local
+preferences are not read. Office suite application probes apply only where that
+application is installed; shared settings apply wherever the suite is.
 
 ## Stability
 

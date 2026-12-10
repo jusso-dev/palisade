@@ -431,6 +431,39 @@ pub struct AgentConfig {
     /// Whether this device is designated as a packaging/capture station (#72)
     /// that may run live install-capture sessions.
     pub capture_station: bool,
+    /// Endpoint compliance probes (`[compliance]`, #210).
+    pub compliance: ComplianceConfig,
+}
+
+/// Endpoint compliance probe settings (#210). Install-time only: local
+/// overrides that set them are rejected, policy-delivered settings cannot
+/// carry them, and a changed install file applies when the agent restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComplianceConfig {
+    /// Whether the probes run at all.
+    pub enabled: bool,
+    /// Hours between scheduled runs, `1..=168`. The probes also run at
+    /// agent start.
+    pub interval_hours: u32,
+}
+
+impl Default for ComplianceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_hours: crate::probes::DEFAULT_INTERVAL_HOURS,
+        }
+    }
+}
+
+/// Optional settings from the `[compliance]` table (#210).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComplianceLayer {
+    /// `compliance.enabled`.
+    pub enabled: Option<bool>,
+    /// `compliance.interval_hours`.
+    pub interval_hours: Option<u32>,
 }
 
 /// One configuration layer: the install-time file, the policy-delivered
@@ -469,6 +502,8 @@ pub struct ConfigLayer {
     pub local_events: Option<LocalEventsLayer>,
     /// `capture_station`.
     pub capture_station: Option<bool>,
+    /// `[compliance]` (#210, install-time only).
+    pub compliance: Option<ComplianceLayer>,
 }
 
 /// Optional settings from the `[crypto]` table (#223).
@@ -719,6 +754,16 @@ impl ConfigLayer {
             config.capture_station = capture_station;
             set("capture_station");
         }
+        if let Some(compliance) = &self.compliance {
+            if let Some(enabled) = compliance.enabled {
+                config.compliance.enabled = enabled;
+                set("compliance.enabled");
+            }
+            if let Some(hours) = compliance.interval_hours {
+                config.compliance.interval_hours = hours;
+                set("compliance.interval_hours");
+            }
+        }
     }
 }
 
@@ -779,6 +824,16 @@ impl AgentConfig {
             usize::try_from(self.log_files.file_size_mib).unwrap_or(usize::MAX),
             usize::try_from(MAX_LOG_FILE_MIB).unwrap_or(usize::MAX),
         )?;
+        if !(1..=crate::probes::MAX_INTERVAL_HOURS).contains(&self.compliance.interval_hours) {
+            return Err(ConfigError::new(ConfigErrorKind::Invalid {
+                field: "compliance.interval_hours",
+                message: format!(
+                    "must be between 1 and {}, got {}",
+                    crate::probes::MAX_INTERVAL_HOURS,
+                    self.compliance.interval_hours
+                ),
+            }));
+        }
         check_range(
             "local_events.max_files",
             self.local_events.max_files,
@@ -1028,6 +1083,25 @@ mod tests {
             DEFAULT_BLOCKING_THREADS
         );
         assert!(!config.capture_station);
+    }
+
+    #[test]
+    fn compliance_settings_parse_and_validate() {
+        let cfg = AgentConfig::default();
+        assert!(cfg.compliance.enabled);
+        assert_eq!(cfg.compliance.interval_hours, 12);
+        let cfg =
+            AgentConfig::from_toml("[compliance]\nenabled = false\ninterval_hours = 24\n").unwrap();
+        assert!(!cfg.compliance.enabled);
+        assert_eq!(cfg.compliance.interval_hours, 24);
+        for bad in [0, 169] {
+            let err = AgentConfig::from_toml(&format!("[compliance]\ninterval_hours = {bad}\n"))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("compliance.interval_hours"),
+                "{err}"
+            );
+        }
     }
 
     #[test]
