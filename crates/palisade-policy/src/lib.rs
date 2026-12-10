@@ -8,6 +8,7 @@ pub mod context;
 pub mod decision;
 pub mod demand;
 pub mod dsl;
+pub mod elevation;
 pub mod engine;
 pub mod evaluate;
 pub mod exceptions;

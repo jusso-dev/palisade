@@ -166,3 +166,20 @@ pub const LEGACY_MSI_SCRIPT_CHANNEL: &str = "Microsoft-Windows-AppLocker/MSI and
 pub const SMA_DLL_NAME: &str = "System.Management.Automation.dll";
 /// Canonical PowerShell native-image automation runtime DLL name (#94).
 pub const SMA_NI_DLL_NAME: &str = "System.Management.Automation.ni.dll";
+/// The OS developer-mode setting (#169): `AllowDevelopmentWithoutDevLicense`
+/// = 1 when developer mode is on.
+pub const APP_MODEL_UNLOCK: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock";
+/// The value under [`APP_MODEL_UNLOCK`] for developer mode (#169).
+pub const ALLOW_DEV_WITHOUT_LICENSE: &str = "AllowDevelopmentWithoutDevLicense";
+/// The loader options of the running boot (`SystemStartOptions`, #169).
+pub const CONTROL_KEY: &str = r"SYSTEM\CurrentControlSet\Control";
+/// The value under [`CONTROL_KEY`] holding the running boot's options.
+pub const SYSTEM_START_OPTIONS: &str = "SystemStartOptions";
+/// Hypervisor-enforced code integrity scenario key (#169): `Enabled` = 1.
+pub const HVCI_SCENARIO: &str =
+    r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
+/// Code-integrity configuration (#169): `VulnerableDriverBlocklistEnable` = 0
+/// turns the vulnerable-driver blocklist off.
+pub const CI_CONFIG: &str = r"SYSTEM\CurrentControlSet\Control\CI\Config";
+/// The value under [`CI_CONFIG`] for the vulnerable-driver blocklist.
+pub const VULNERABLE_DRIVER_BLOCKLIST: &str = "VulnerableDriverBlocklistEnable";

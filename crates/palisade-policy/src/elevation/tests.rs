@@ -1,0 +1,1095 @@
+//! Unit and acceptance tests for developer privileges (#169).
+
+use super::*;
+use crate::context::IntegrityLevel;
+use crate::exceptions::{ExceptionKind, ExceptionRegister, ExceptionStatus, RiskLevel};
+use crate::model::{ElevationAuth, Timestamp};
+
+const T0: Timestamp = Timestamp(1_800_000_000);
+const HOUR: i64 = 3600;
+
+fn at(secs: i64) -> Timestamp {
+    Timestamp(T0.0 + secs)
+}
+
+// Fixture applications: a small "IDE", its debugger host and build engine,
+// a shell, and stand-alone and kernel tools. Neutral, fictitious names.
+fn ide_matcher() -> AppMatcher {
+    AppMatcher::new("Example Tools Ltd", "Example IDE")
+}
+fn ide() -> AppIdentity {
+    AppIdentity::signed("Example Tools Ltd", "Example IDE", "exide.exe")
+}
+fn debugger_host() -> AppIdentity {
+    AppIdentity::signed(
+        "Example Tools Ltd",
+        "Example Debugger Host",
+        "exdbghost.exe",
+    )
+}
+fn build_engine() -> AppIdentity {
+    AppIdentity::signed("Example Tools Ltd", "Example Build Engine", "exbuild.exe")
+}
+fn shell() -> AppIdentity {
+    AppIdentity::signed("OS Publisher", "Operating System", "cmd.exe")
+}
+fn standalone_debugger() -> AppIdentity {
+    AppIdentity::signed("Debugging Co", "Example User Debugger", "exdbg.exe")
+}
+fn kernel_tool_matcher() -> AppMatcher {
+    AppMatcher::new("Driver Kit Ltd", "Example Driver Loader")
+}
+fn kernel_tool() -> AppIdentity {
+    AppIdentity::signed("Driver Kit Ltd", "Example Driver Loader", "exdrvload.exe")
+}
+
+fn catalogues() -> Catalogues {
+    let mut c = builtin_catalogues();
+    let add = |c: &mut Catalogues, name: &str, family: &str, m: AppMatcher| {
+        let cat = c.get_mut(name).unwrap();
+        *cat = cat.clone().with_entry(family, m);
+    };
+    add(
+        &mut c,
+        templates::DEBUGGER_HOSTS,
+        "ide_debugger_host",
+        AppMatcher::new("Example Tools Ltd", "Example Debugger Host"),
+    );
+    add(
+        &mut c,
+        templates::BUILD_ENGINE,
+        "build_engine",
+        AppMatcher::new("Example Tools Ltd", "Example Build Engine"),
+    );
+    add(
+        &mut c,
+        templates::STANDALONE_DEBUGGERS,
+        "user_mode_debugger",
+        AppMatcher::new("Debugging Co", "Example User Debugger"),
+    );
+    c
+}
+
+fn profiles() -> ProfileSet {
+    ProfileSet::builtin()
+}
+
+fn dev_grant() -> GrantContext {
+    GrantContext {
+        mfa_passed: true,
+        reauthenticated: true,
+        justification: Some("debugging the storage filter driver".to_owned()),
+        dev_mode_session: true,
+        device_groups: vec![DRIVER_DEV_GROUP.to_owned()],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Token profiles
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_builtin_profile_is_present_once_and_in_order() {
+    let names: Vec<String> = builtin_profiles().into_iter().map(|p| p.name).collect();
+    assert_eq!(names, BUILTIN_PROFILE_NAMES);
+    for name in BUILTIN_PROFILE_NAMES {
+        assert!(profiles().get(name).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn dev_debugger_is_standard_plus_debug_at_medium_without_admins() {
+    let token = profiles().get("dev_debugger").unwrap().build(false);
+    assert_eq!(token.integrity, IntegrityLevel::Medium);
+    assert!(!token.administrators);
+    assert!(token.has_enabled(Privilege::SeDebugPrivilege));
+    assert!(!token.has(Privilege::SeLoadDriverPrivilege));
+    assert!(!token.has(Privilege::SeTakeOwnershipPrivilege));
+    assert!(token.added_groups.is_empty());
+    // Exactly the standard token plus the debug privilege.
+    let mut expected = TokenSpec::standard();
+    expected
+        .privileges
+        .insert(Privilege::SeDebugPrivilege, PrivilegeState::Enabled);
+    assert_eq!(token, expected);
+}
+
+#[test]
+fn dev_debugger_high_is_reduced_admin_plus_debug_and_needs_mfa() {
+    let p = profiles().get("dev_debugger_high").unwrap().clone();
+    let token = p.build(false);
+    assert_eq!(token.integrity, IntegrityLevel::High);
+    assert!(token.administrators);
+    assert!(token.has_enabled(Privilege::SeDebugPrivilege));
+    assert!(!token.has(Privilege::SeLoadDriverPrivilege));
+    assert!(p.requirements.mfa);
+
+    // reduced_admin alone has no debug privilege.
+    let reduced = profiles().get("reduced_admin").unwrap().build(false);
+    assert!(!reduced.has(Privilege::SeDebugPrivilege));
+    assert!(!reduced.has(Privilege::SeLoadDriverPrivilege));
+    assert!(reduced.administrators);
+}
+
+#[test]
+fn dev_profiler_adds_profiling_privileges_and_optional_perf_group() {
+    let p = profiles().get("dev_profiler").unwrap().clone();
+    let token = p.build(false);
+    assert_eq!(token.integrity, IntegrityLevel::Medium);
+    assert!(!token.administrators);
+    assert!(token.has_enabled(Privilege::SeSystemProfilePrivilege));
+    assert!(token.has_enabled(Privilege::SeProfileSingleProcessPrivilege));
+    assert!(!token.has(Privilege::SeDebugPrivilege));
+    assert!(token.added_groups.is_empty());
+    let with_group = p.build(true);
+    assert!(with_group.added_groups.contains(PERFORMANCE_LOG_USERS_SID));
+}
+
+#[test]
+fn dev_symlink_adds_only_the_symlink_privilege() {
+    let token = profiles().get("dev_symlink").unwrap().build(false);
+    let mut expected = TokenSpec::standard();
+    expected.privileges.insert(
+        Privilege::SeCreateSymbolicLinkPrivilege,
+        PrivilegeState::Enabled,
+    );
+    assert_eq!(token, expected);
+}
+
+#[test]
+fn dev_kernel_tools_is_full_admin_with_driver_load_and_every_gate() {
+    let p = profiles().get("dev_kernel_tools").unwrap().clone();
+    let token = p.build(false);
+    assert_eq!(token.integrity, IntegrityLevel::High);
+    assert!(token.administrators);
+    assert!(token.has_enabled(Privilege::SeLoadDriverPrivilege));
+    assert!(token.has(Privilege::SeDebugPrivilege));
+    let r = &p.requirements;
+    assert!(r.mfa && r.justification && r.dev_mode_session && r.run_duration_limit);
+    assert_eq!(r.device_groups, [DRIVER_DEV_GROUP]);
+    assert_eq!(p.risk, RiskLevel::Critical);
+}
+
+#[test]
+fn standard_profile_builds_the_standard_token() {
+    assert!(
+        profiles()
+            .get("standard")
+            .unwrap()
+            .build(true)
+            .is_standard()
+    );
+}
+
+#[test]
+fn custom_profiles_cannot_shadow_builtins() {
+    let mut set = profiles();
+    let mut fake = set.get("standard").unwrap().clone();
+    fake.base = TokenBase::FullAdmin;
+    assert!(!set.insert_custom(fake));
+    assert!(!set.get("standard").unwrap().is_admin());
+    let mut custom = set.get("dev_symlink").unwrap().clone();
+    custom.name = "team_symlink".to_owned();
+    assert!(set.insert_custom(custom));
+    assert!(set.get("team_symlink").is_some());
+}
+
+#[test]
+fn profiles_round_trip_through_json() {
+    for p in builtin_profiles() {
+        let json = serde_json::to_string(&p).unwrap();
+        let back: TokenProfile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, p);
+    }
+    assert!(
+        serde_json::from_str::<TokenProfile>(
+            &serde_json::to_string(&builtin_profiles()[0])
+                .unwrap()
+                .replace("\"medium\"", "\"bogus\"")
+        )
+        .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Linter
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_builtin_template_lints_clean() {
+    let c = catalogues();
+    for rule in builtin_rule_templates(&ide_matcher(), &kernel_tool_matcher()) {
+        let findings = lint_rule(&rule, &profiles(), &c);
+        assert!(is_publishable(&findings), "{}: {findings:?}", rule.id);
+    }
+}
+
+#[test]
+fn dev_kernel_tools_without_mfa_is_rejected_by_the_linter() {
+    let mut rule = kernel_tools(kernel_tool_matcher(), 2 * 3600);
+    rule.auth = ElevationAuth::Reauth;
+    let findings = lint_rule(&rule, &profiles(), &catalogues());
+    assert!(!is_publishable(&findings));
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == LintCode::MfaRequired("dev_kernel_tools".to_owned()))
+    );
+}
+
+#[test]
+fn dev_kernel_tools_needs_every_gate() {
+    let c = catalogues();
+    let p = profiles();
+    let base = kernel_tools(kernel_tool_matcher(), 3600);
+    type Mutation = fn(&mut DevElevationRule);
+    let cases: [(Mutation, LintCode); 5] = [
+        (
+            |r| r.justification_required = false,
+            LintCode::JustificationRequired("dev_kernel_tools".into()),
+        ),
+        (
+            |r| r.dev_mode_session_only = false,
+            LintCode::DevModeSessionRequired("dev_kernel_tools".into()),
+        ),
+        (
+            |r| r.run_duration_limit_secs = None,
+            LintCode::RunDurationLimitRequired("dev_kernel_tools".into()),
+        ),
+        (
+            |r| r.run_duration_limit_secs = Some(9 * 3600),
+            LintCode::RunDurationLimitTooLong("dev_kernel_tools".into()),
+        ),
+        (
+            |r| r.device_groups.clear(),
+            LintCode::DeviceGroupRequired(DRIVER_DEV_GROUP.into()),
+        ),
+    ];
+    for (mutate, code) in cases {
+        let mut rule = base.clone();
+        mutate(&mut rule);
+        let findings = lint_rule(&rule, &p, &c);
+        assert!(!is_publishable(&findings), "{code:?}");
+        assert!(
+            findings.iter().any(|f| f.code == code),
+            "{code:?}: {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn dev_debugger_high_without_mfa_is_rejected() {
+    let mut rule = standalone_debuggers();
+    rule.auth = ElevationAuth::Reauth;
+    let findings = lint_rule(&rule, &profiles(), &catalogues());
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == LintCode::MfaRequired("dev_debugger_high".into()))
+    );
+}
+
+#[test]
+fn a_child_profile_cannot_bypass_the_parent_rule_gates() {
+    // The IDE runs standard with no prompt; a child rule that hands
+    // `dev_kernel_tools` to debugger hosts must fail lint.
+    let mut rule = ide_debugging(ide_matcher());
+    rule.children.rules[0].profile = Some("dev_kernel_tools".into());
+    let findings = lint_rule(&rule, &profiles(), &catalogues());
+    assert!(!is_publishable(&findings));
+    assert!(findings.iter().any(
+        |f| f.at == "children/0" && f.code == LintCode::MfaRequired("dev_kernel_tools".into())
+    ));
+    assert!(findings.iter().any(|f| f.code == LintCode::ShellGuardOff));
+}
+
+#[test]
+fn unknown_profiles_and_catalogues_are_errors() {
+    let mut rule = ide_debugging(ide_matcher());
+    rule.token_profile = "nope".into();
+    rule.children.rules[0].catalogue = "missing".into();
+    let findings = lint_rule(&rule, &profiles(), &catalogues());
+    assert!(findings.contains(&LintFinding {
+        code: LintCode::UnknownProfile("nope".into()),
+        severity: LintSeverity::Error,
+        at: "rule".into(),
+    }));
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == LintCode::UnknownCatalogue("missing".into()))
+    );
+    let mut zero = elevated_ide_session(ide_matcher());
+    zero.run_duration_limit_secs = Some(0);
+    assert!(
+        lint_rule(&zero, &profiles(), &catalogues())
+            .iter()
+            .any(|f| f.code == LintCode::ZeroRunDuration)
+    );
+}
+
+#[test]
+fn admin_profile_always_without_confirmation_warns() {
+    let mut rule = elevated_ide_session(ide_matcher());
+    rule.mode = ElevationMode::Always;
+    rule.auth = ElevationAuth::None;
+    let findings = lint_rule(&rule, &profiles(), &catalogues());
+    assert!(is_publishable(&findings));
+    assert!(findings.iter().any(|f| f.code
+        == LintCode::AdminWithoutConfirmation("reduced_admin".into())
+        && f.severity == LintSeverity::Warning));
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance: IDE debugging as a standard user
+// ---------------------------------------------------------------------------
+
+#[test]
+fn acceptance_standard_user_debugs_in_ide_without_prompt() {
+    let c = catalogues();
+    let p = profiles();
+    let rule = ide_debugging(ide_matcher());
+    assert_eq!(rule.auth, ElevationAuth::None, "no UAC-style prompt");
+    assert_eq!(rule.mode, ElevationMode::Always);
+
+    // A standard user with no MFA, no justification, not in any group.
+    let session = ElevatedSession::start(&rule, &ide(), &p, &c, &GrantContext::default(), T0)
+        .expect("the IDE starts without any confirmation");
+    assert!(
+        session.token().is_standard(),
+        "the IDE itself runs standard"
+    );
+    assert!(session.ends_at.is_none());
+
+    // Debugger host: SeDebugPrivilege, medium integrity, no Administrators.
+    let host = session.child(&debugger_host(), &p, &c, at(60));
+    let ChildDecision::Profile(ref hp) = host else {
+        panic!("debugger host should get a profile, got {host:?}");
+    };
+    assert_eq!(hp.name, "dev_debugger");
+    let token = host.token();
+    assert!(token.has_enabled(Privilege::SeDebugPrivilege));
+    assert_eq!(token.integrity, IntegrityLevel::Medium);
+    assert!(!token.administrators);
+
+    // cmd.exe from the IDE: re-evaluated from the standard token.
+    let cmd = session.child(&shell(), &p, &c, at(60));
+    assert_eq!(cmd, ChildDecision::Reevaluate);
+    assert!(cmd.token().is_standard());
+    assert!(!cmd.token().has(Privilege::SeDebugPrivilege));
+}
+
+#[test]
+fn an_unsigned_lookalike_debugger_host_gets_nothing() {
+    let c = catalogues();
+    let p = profiles();
+    let session = ElevatedSession::start(
+        &ide_debugging(ide_matcher()),
+        &ide(),
+        &p,
+        &c,
+        &GrantContext::default(),
+        T0,
+    )
+    .unwrap();
+    let fake = AppIdentity::unsigned("exdbghost.exe");
+    assert_eq!(session.child(&fake, &p, &c, T0), ChildDecision::Reevaluate);
+}
+
+#[test]
+fn the_rule_does_not_apply_to_other_apps() {
+    let err = ElevatedSession::start(
+        &ide_debugging(ide_matcher()),
+        &shell(),
+        &profiles(),
+        &catalogues(),
+        &GrantContext::default(),
+        T0,
+    )
+    .unwrap_err();
+    assert_eq!(err, StartError::NotTarget);
+}
+
+// ---------------------------------------------------------------------------
+// Elevated IDE session
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elevated_ide_session_template_shape() {
+    let rule = elevated_ide_session(ide_matcher());
+    assert_eq!(rule.token_profile, "reduced_admin");
+    assert_eq!(rule.mode, ElevationMode::OnDemandElevate);
+    assert!(rule.shell_guard);
+    assert!(rule.justification_required);
+    assert_eq!(rule.run_duration_limit_secs, Some(8 * 3600));
+    assert_eq!(
+        rule.children,
+        ChildPolicy::inherit_matching(&["debugger_hosts", "build_engine"])
+    );
+}
+
+#[test]
+fn elevated_ide_session_children_inherit_matching_only_and_expire() {
+    let c = catalogues();
+    let p = profiles();
+    let rule = elevated_ide_session(ide_matcher());
+    let mut grant = GrantContext {
+        reauthenticated: true,
+        ..GrantContext::default()
+    };
+    assert_eq!(
+        ElevatedSession::start(&rule, &ide(), &p, &c, &grant, T0).unwrap_err(),
+        StartError::MissingJustification
+    );
+    grant.justification = Some("   ".into());
+    assert_eq!(
+        ElevatedSession::start(&rule, &ide(), &p, &c, &grant, T0).unwrap_err(),
+        StartError::MissingJustification
+    );
+    grant.justification = Some("register COM server for integration tests".into());
+    let s = ElevatedSession::start(&rule, &ide(), &p, &c, &grant, T0).unwrap();
+    assert_eq!(s.ends_at, Some(at(8 * HOUR)));
+    assert!(s.token().administrators);
+    assert!(!s.token().has(Privilege::SeDebugPrivilege));
+
+    for child in [debugger_host(), build_engine()] {
+        match s.child(&child, &p, &c, at(HOUR)) {
+            ChildDecision::Profile(pr) => assert_eq!(pr.name, "reduced_admin"),
+            other => panic!("expected inherit, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        s.child(&shell(), &p, &c, at(HOUR)),
+        ChildDecision::Reevaluate
+    );
+
+    assert!(s.is_active(at(8 * HOUR - 1)));
+    assert!(!s.is_active(at(8 * HOUR)));
+    assert_eq!(
+        s.child(&debugger_host(), &p, &c, at(8 * HOUR)),
+        ChildDecision::SessionExpired
+    );
+    assert!(ChildDecision::SessionExpired.token().is_standard());
+}
+
+#[test]
+fn reauth_rule_refuses_without_reauth_but_accepts_mfa() {
+    let c = catalogues();
+    let p = profiles();
+    let rule = elevated_ide_session(ide_matcher());
+    let mut grant = GrantContext {
+        justification: Some("x".into()),
+        ..GrantContext::default()
+    };
+    assert_eq!(
+        ElevatedSession::start(&rule, &ide(), &p, &c, &grant, T0).unwrap_err(),
+        StartError::ReauthNotPassed
+    );
+    grant.mfa_passed = true;
+    assert!(ElevatedSession::start(&rule, &ide(), &p, &c, &grant, T0).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Stand-alone debuggers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn standalone_debuggers_need_mfa_and_carry_a_blocklist_exception_hook() {
+    let c = catalogues();
+    let p = profiles();
+    let rule = standalone_debuggers();
+    assert_eq!(rule.token_profile, "dev_debugger_high");
+    assert_eq!(rule.mode, ElevationMode::OnDemandElevate);
+    let hook = rule.blocklist_exception.as_ref().unwrap();
+    assert_eq!(hook.catalogue, templates::STANDALONE_DEBUGGERS);
+    assert!(hook.reason.contains("#172"));
+
+    assert_eq!(
+        ElevatedSession::start(
+            &rule,
+            &standalone_debugger(),
+            &p,
+            &c,
+            &GrantContext::default(),
+            T0
+        )
+        .unwrap_err(),
+        StartError::MfaNotPassed
+    );
+    let s = ElevatedSession::start(
+        &rule,
+        &standalone_debugger(),
+        &p,
+        &c,
+        &GrantContext {
+            mfa_passed: true,
+            ..GrantContext::default()
+        },
+        T0,
+    )
+    .unwrap();
+    let t = s.token();
+    assert_eq!(t.integrity, IntegrityLevel::High);
+    assert!(t.has_enabled(Privilege::SeDebugPrivilege));
+    assert!(!t.has(Privilege::SeLoadDriverPrivilege));
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance: dev_kernel_tools
+// ---------------------------------------------------------------------------
+
+#[test]
+fn acceptance_kernel_tools_runs_with_mfa_for_at_most_the_limit() {
+    let c = catalogues();
+    let p = profiles();
+    let rule = kernel_tools(kernel_tool_matcher(), 2 * 3600);
+    let s = ElevatedSession::start(&rule, &kernel_tool(), &p, &c, &dev_grant(), T0).unwrap();
+    assert!(s.token().has_enabled(Privilege::SeLoadDriverPrivilege));
+    assert_eq!(s.ends_at, Some(at(2 * HOUR)));
+    assert!(s.is_active(at(2 * HOUR - 1)));
+    assert!(!s.is_active(at(2 * HOUR)));
+}
+
+#[test]
+fn acceptance_kernel_tools_without_mfa_never_runs() {
+    let c = catalogues();
+    let p = profiles();
+    // A rule without MFA is rejected by the linter, even when the user did
+    // pass MFA.
+    let mut no_mfa_rule = kernel_tools(kernel_tool_matcher(), 3600);
+    no_mfa_rule.auth = ElevationAuth::None;
+    assert!(matches!(
+        ElevatedSession::start(&no_mfa_rule, &kernel_tool(), &p, &c, &dev_grant(), T0),
+        Err(StartError::Lint(_))
+    ));
+    // A correct rule refuses a user who did not pass MFA.
+    let rule = kernel_tools(kernel_tool_matcher(), 3600);
+    let grant = GrantContext {
+        mfa_passed: false,
+        ..dev_grant()
+    };
+    assert_eq!(
+        ElevatedSession::start(&rule, &kernel_tool(), &p, &c, &grant, T0).unwrap_err(),
+        StartError::MfaNotPassed
+    );
+}
+
+#[test]
+fn kernel_tools_needs_dev_mode_session_and_driver_dev_group() {
+    let c = catalogues();
+    let p = profiles();
+    let rule = kernel_tools(kernel_tool_matcher(), 3600);
+    let grant = GrantContext {
+        dev_mode_session: false,
+        ..dev_grant()
+    };
+    assert_eq!(
+        ElevatedSession::start(&rule, &kernel_tool(), &p, &c, &grant, T0).unwrap_err(),
+        StartError::NotDevModeSession
+    );
+    let grant = GrantContext {
+        device_groups: vec!["dev".into()],
+        ..dev_grant()
+    };
+    assert_eq!(
+        ElevatedSession::start(&rule, &kernel_tool(), &p, &c, &grant, T0).unwrap_err(),
+        StartError::DeviceNotInGroup(DRIVER_DEV_GROUP.into())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Brokered developer tasks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn url_acl_reservations_are_local_only() {
+    let ok = |u: &str| {
+        DevTask::UrlAclReservation {
+            url_prefix: u.into(),
+        }
+        .validate(None)
+    };
+    assert!(ok("http://localhost:80/").is_ok());
+    assert!(ok("https://+:443/api/").is_ok());
+    assert!(ok("http://app.localhost:8080/").is_ok());
+    assert!(matches!(
+        ok("http://example.org:80/"),
+        Err(DevTaskError::HostNotLocal(_))
+    ));
+    for bad in [
+        "ftp://localhost:21/",
+        "http://localhost/",
+        "http://localhost:80",
+        "http://localhost:0/",
+        "http://:80/",
+    ] {
+        assert!(
+            matches!(ok(bad), Err(DevTaskError::BadUrlPrefix(_))),
+            "{bad}"
+        );
+    }
+    assert!(
+        DevTask::UrlAclReservation {
+            url_prefix: "http://localhost:80/".into()
+        }
+        .is_privileged_port()
+    );
+    assert!(
+        !DevTask::UrlAclReservation {
+            url_prefix: "http://localhost:8080/".into()
+        }
+        .is_privileged_port()
+    );
+}
+
+#[test]
+fn dev_certificates_user_store_needs_no_broker_machine_store_needs_justification() {
+    let cert = |store| DevTask::InstallDevCertificate {
+        store,
+        thumbprint_sha256: "ab".repeat(32),
+        dns_names: vec!["localhost".into()],
+    };
+    let user = cert(CertStore::User);
+    assert!(user.validate(None).is_ok());
+    assert!(!user.needs_broker());
+    let machine = cert(CertStore::Machine);
+    assert!(machine.needs_broker());
+    assert_eq!(
+        machine.validate(None),
+        Err(DevTaskError::JustificationRequired)
+    );
+    assert_eq!(
+        machine.validate(Some(" ")),
+        Err(DevTaskError::JustificationRequired)
+    );
+    assert!(
+        machine
+            .validate(Some("service-to-service TLS tests"))
+            .is_ok()
+    );
+
+    let bad = DevTask::InstallDevCertificate {
+        store: CertStore::User,
+        thumbprint_sha256: "AB".repeat(32),
+        dns_names: vec!["localhost".into()],
+    };
+    assert_eq!(bad.validate(None), Err(DevTaskError::BadThumbprint));
+    let public = DevTask::InstallDevCertificate {
+        store: CertStore::User,
+        thumbprint_sha256: "ab".repeat(32),
+        dns_names: vec!["example.org".into()],
+    };
+    assert!(matches!(
+        public.validate(None),
+        Err(DevTaskError::CertificateNotLocal(_))
+    ));
+}
+
+#[test]
+fn service_control_requires_publisher_product_and_ops() {
+    let t = |pubr: &str, name: &str, ops: Vec<ServiceOp>| DevTask::ServiceControl {
+        binary: AppMatcher::new(pubr, "Svc"),
+        service_name: name.into(),
+        ops,
+    };
+    assert!(
+        t("Dev", "MySvc", vec![ServiceOp::Start])
+            .validate(None)
+            .is_ok()
+    );
+    assert!(
+        t("", "MySvc", vec![ServiceOp::Start])
+            .validate(None)
+            .is_err()
+    );
+    assert!(
+        t("Dev", " ", vec![ServiceOp::Start])
+            .validate(None)
+            .is_err()
+    );
+    assert!(t("Dev", "MySvc", vec![]).validate(None).is_err());
+}
+
+#[test]
+fn builtin_task_templates_are_valid() {
+    let names: Vec<String> = builtin_task_templates()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert!(names.iter().any(|n| n.contains("URL ACL")));
+    assert!(names.iter().any(|n| n == "Install dev certificates"));
+    assert!(names.iter().any(|n| n == "Service development"));
+    for t in builtin_task_templates() {
+        assert!(t.task.validate(Some("template check")).is_ok(), "{}", t.id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OS developer-feature toggles
+// ---------------------------------------------------------------------------
+
+fn toggle_request(feature: DevFeature, groups: &[&str]) -> ToggleRequest {
+    ToggleRequest {
+        id: "req-1".into(),
+        device_id: "dev-ws-01".into(),
+        device_groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        requested_by: "alice".into(),
+        feature,
+        justification: "test the filter driver build".into(),
+        duration_secs: 2 * 86_400,
+        requested_at: T0,
+        ticket_ref: Some("CHG-42".into()),
+    }
+}
+
+#[test]
+fn feature_risks_and_requirements() {
+    for f in [
+        DevFeature::TestSigning,
+        DevFeature::KernelDebug,
+        DevFeature::BootDebug,
+    ] {
+        let r = f.requirements();
+        assert_eq!(f.risk(), RiskLevel::High);
+        assert!(r.approval && r.mfa && r.justification);
+        assert_eq!(r.device_group.as_deref(), Some(DRIVER_DEV_GROUP));
+        assert_eq!(r.device_risk_while_on, Some(RiskLevel::Medium));
+        assert!(f.is_boot_config());
+    }
+    let dm = DevFeature::DeveloperMode.requirements();
+    assert!(dm.approval_or_mfa && !dm.approval && !dm.mfa);
+    assert!(dm.device_group.is_none());
+}
+
+#[test]
+fn test_signing_request_is_refused_outside_driver_dev() {
+    let req = toggle_request(DevFeature::TestSigning, &["dev"]);
+    assert_eq!(
+        DevFeatureToggle::request(req, &TogglePolicy::default()).unwrap_err(),
+        ToggleError::DeviceNotInGroup(DRIVER_DEV_GROUP.into())
+    );
+}
+
+#[test]
+fn toggle_request_validation() {
+    let pol = TogglePolicy {
+        allowed_optional_features: vec!["linux_subsystem".into()],
+    };
+    let mut r = toggle_request(DevFeature::DeveloperMode, &[]);
+    r.justification = " ".into();
+    assert_eq!(r.validate(&pol), Err(ToggleError::MissingJustification));
+    let mut r = toggle_request(DevFeature::TestSigning, &[DRIVER_DEV_GROUP]);
+    r.duration_secs = 8 * 86_400;
+    assert!(matches!(
+        r.validate(&pol),
+        Err(ToggleError::BadDuration { .. })
+    ));
+    r.duration_secs = 0;
+    assert!(matches!(
+        r.validate(&pol),
+        Err(ToggleError::BadDuration { .. })
+    ));
+    let r = toggle_request(DevFeature::OptionalFeature("hypervisor".into()), &[]);
+    assert_eq!(
+        r.validate(&pol),
+        Err(ToggleError::OptionalFeatureNotAllowed("hypervisor".into()))
+    );
+    let r = toggle_request(DevFeature::OptionalFeature("Linux_Subsystem".into()), &[]);
+    assert!(r.validate(&pol).is_ok());
+}
+
+#[test]
+fn developer_mode_activates_with_mfa_or_approval() {
+    let pol = TogglePolicy::default();
+    let mut t =
+        DevFeatureToggle::request(toggle_request(DevFeature::DeveloperMode, &[]), &pol).unwrap();
+    assert_eq!(t.activate(T0), Err(ToggleError::ApprovalRequired));
+    t.record_mfa();
+    t.activate(T0).unwrap();
+    assert_eq!(t.state, ToggleState::On);
+
+    let mut t =
+        DevFeatureToggle::request(toggle_request(DevFeature::DeveloperMode, &[]), &pol).unwrap();
+    t.approve("bob", T0).unwrap();
+    t.activate(T0).unwrap();
+    // Not a boot setting: the revert is immediate.
+    assert!(t.tick(at(2 * 86_400)));
+    assert_eq!(t.state, ToggleState::Reverted);
+    assert_eq!(t.reverted_at, Some(at(2 * 86_400)));
+}
+
+#[test]
+fn approvals_cannot_be_self_granted_or_repeated_after_activation() {
+    let pol = TogglePolicy::default();
+    let mut t = DevFeatureToggle::request(
+        toggle_request(DevFeature::TestSigning, &[DRIVER_DEV_GROUP]),
+        &pol,
+    )
+    .unwrap();
+    assert_eq!(t.approve("ALICE", T0), Err(ToggleError::SelfApproval));
+    assert_eq!(t.approve(" ", T0), Err(ToggleError::ApprovalRequired));
+    t.approve("bob", T0).unwrap();
+    t.record_mfa();
+    t.activate(T0).unwrap();
+    assert!(matches!(
+        t.approve("carol", T0),
+        Err(ToggleError::InvalidTransition(_))
+    ));
+    assert!(matches!(
+        t.activate(T0),
+        Err(ToggleError::InvalidTransition(_))
+    ));
+    assert!(matches!(t.deny(), Err(ToggleError::InvalidTransition(_))));
+}
+
+#[test]
+fn denied_toggles_never_activate() {
+    let mut t = DevFeatureToggle::request(
+        toggle_request(DevFeature::KernelDebug, &[DRIVER_DEV_GROUP]),
+        &TogglePolicy::default(),
+    )
+    .unwrap();
+    t.deny().unwrap();
+    assert!(t.activate(T0).is_err());
+    assert!(t.exception_record().is_none());
+    assert!(!t.weakening_in_effect());
+}
+
+#[test]
+fn acceptance_test_signing_toggle_end_to_end() {
+    let pol = TogglePolicy::default();
+    let mut toggle = DevFeatureToggle::request(
+        toggle_request(DevFeature::TestSigning, &[DRIVER_DEV_GROUP]),
+        &pol,
+    )
+    .unwrap();
+
+    // Needs approval (and MFA).
+    toggle.record_mfa();
+    assert_eq!(toggle.activate(T0), Err(ToggleError::ApprovalRequired));
+    let mut no_mfa = toggle.clone();
+    no_mfa.approval.mfa_passed = false;
+    no_mfa.approve("bob", T0).unwrap();
+    assert_eq!(no_mfa.activate(T0), Err(ToggleError::MfaRequired));
+    toggle.approve("bob", T0).unwrap();
+    toggle.activate(T0).unwrap();
+    assert_eq!(toggle.state, ToggleState::On);
+    assert_eq!(toggle.expires_at, Some(at(2 * 86_400)));
+
+    // Raises the device risk to medium while on.
+    let toggles = vec![toggle.clone()];
+    assert_eq!(
+        effective_device_risk(RiskLevel::Low, &toggles),
+        RiskLevel::Medium
+    );
+    assert_eq!(
+        effective_device_risk(RiskLevel::High, &toggles),
+        RiskLevel::High
+    );
+
+    // Recorded as a developer exemption in the register.
+    let rec = toggle.exception_record().unwrap();
+    assert_eq!(rec.kind, ExceptionKind::DeveloperExemption);
+    assert_eq!(rec.risk_before, RiskLevel::High);
+    assert_eq!(rec.approved_by, ["bob"]);
+    assert_eq!(rec.status, ExceptionStatus::Active);
+    assert_eq!(rec.ticket_ref.as_deref(), Some("CHG-42"));
+    let mut register = ExceptionRegister::new();
+    register.insert(rec.clone()).unwrap();
+    assert!(register.get(&rec.id).unwrap().is_active_at(at(HOUR)));
+
+    // Appears in the E17 posture report, governed and not flagged.
+    let running = DevFeaturePosture {
+        test_signing: Some(true),
+        ..DevFeaturePosture::default()
+    };
+    let report = assess_posture("dev-ws-01", true, RiskLevel::Low, &running, &toggles);
+    let row = report
+        .findings
+        .iter()
+        .find(|f| f.setting == PostureSetting::TestSigning)
+        .unwrap();
+    assert_eq!(row.on, Some(true));
+    assert!(row.governed && !row.flagged);
+    assert_eq!(row.exception_id.as_deref(), Some(rec.id.as_str()));
+    assert!(row.ism_controls.iter().any(|c| c == "ISM-1896"));
+    assert_eq!(report.device_risk, RiskLevel::Medium);
+
+    // Auto-reverts at expiry: the broker turns it off ...
+    assert!(!toggle.tick(at(2 * 86_400 - 1)));
+    assert!(toggle.tick(at(2 * 86_400)));
+    assert!(!toggle.tick(at(2 * 86_400 + 1)), "fires once");
+    // ... but the running boot still has it until the next boot.
+    assert_eq!(toggle.state, ToggleState::RevertPending);
+    toggle.observe(&running, at(2 * 86_400 + 60));
+    assert_eq!(toggle.state, ToggleState::RevertPending);
+    assert_eq!(
+        effective_device_risk(RiskLevel::Low, &[toggle.clone()]),
+        RiskLevel::Medium
+    );
+    let expired = toggle.exception_record().unwrap();
+    assert_eq!(expired.status, ExceptionStatus::Expired);
+
+    // Next boot: off. Reverted, risk back to base.
+    let rebooted = DevFeaturePosture {
+        test_signing: Some(false),
+        ..DevFeaturePosture::default()
+    };
+    toggle.observe(&rebooted, at(2 * 86_400 + 600));
+    assert_eq!(toggle.state, ToggleState::Reverted);
+    assert_eq!(toggle.reverted_at, Some(at(2 * 86_400 + 600)));
+    assert_eq!(
+        effective_device_risk(RiskLevel::Low, &[toggle.clone()]),
+        RiskLevel::Low
+    );
+    let report = assess_posture("dev-ws-01", true, RiskLevel::Low, &rebooted, &[toggle]);
+    assert_eq!(report.flagged().count(), 0);
+    assert_eq!(report.device_risk, RiskLevel::Low);
+}
+
+#[test]
+fn revoking_early_starts_the_revert() {
+    let mut t = DevFeatureToggle::request(
+        toggle_request(DevFeature::KernelDebug, &[DRIVER_DEV_GROUP]),
+        &TogglePolicy::default(),
+    )
+    .unwrap();
+    t.approve("bob", T0).unwrap();
+    t.record_mfa();
+    t.activate(T0).unwrap();
+    t.revoke(at(HOUR)).unwrap();
+    assert_eq!(t.state, ToggleState::RevertPending);
+    assert_eq!(t.expires_at, Some(at(HOUR)));
+    assert!(t.revoke(at(HOUR)).is_err());
+    // The register still accepts the record with expiry == activation + 1h.
+    ExceptionRegister::new()
+        .insert(t.exception_record().unwrap())
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Detection / posture reporting
+// ---------------------------------------------------------------------------
+
+fn weakened() -> DevFeaturePosture {
+    DevFeaturePosture {
+        developer_mode: Some(true),
+        test_signing: Some(true),
+        kernel_debug: Some(true),
+        boot_debug: Some(true),
+        integrity_checks_disabled: Some(true),
+        hvci_disabled: Some(true),
+        driver_blocklist_disabled: Some(true),
+    }
+}
+
+#[test]
+fn every_weakening_is_flagged_on_a_non_dev_device() {
+    let report = assess_posture("fin-ws-07", false, RiskLevel::Low, &weakened(), &[]);
+    assert_eq!(report.findings.len(), PostureSetting::ALL.len());
+    assert_eq!(report.flagged().count(), PostureSetting::ALL.len());
+    assert_eq!(report.device_risk, RiskLevel::Medium);
+}
+
+#[test]
+fn a_toggle_on_a_non_dev_device_still_flags() {
+    let mut t = DevFeatureToggle::request(
+        toggle_request(DevFeature::DeveloperMode, &[]),
+        &TogglePolicy::default(),
+    )
+    .unwrap();
+    t.record_mfa();
+    t.activate(T0).unwrap();
+    let posture = DevFeaturePosture {
+        developer_mode: Some(true),
+        ..DevFeaturePosture::default()
+    };
+    let flagged = |dev| {
+        assess_posture("dev-ws-01", dev, RiskLevel::Low, &posture, &[t.clone()])
+            .findings
+            .into_iter()
+            .find(|f| f.setting == PostureSetting::DeveloperMode)
+            .unwrap()
+            .flagged
+    };
+    assert!(flagged(false));
+    assert!(!flagged(true));
+}
+
+#[test]
+fn ungoverned_weakening_on_a_dev_device_is_flagged() {
+    let report = assess_posture("dev-ws-01", true, RiskLevel::Low, &weakened(), &[]);
+    assert_eq!(report.flagged().count(), PostureSetting::ALL.len());
+}
+
+#[test]
+fn toggles_for_other_devices_do_not_cover() {
+    let mut t = DevFeatureToggle::request(
+        toggle_request(DevFeature::TestSigning, &[DRIVER_DEV_GROUP]),
+        &TogglePolicy::default(),
+    )
+    .unwrap();
+    t.approve("bob", T0).unwrap();
+    t.record_mfa();
+    t.activate(T0).unwrap();
+    let posture = DevFeaturePosture {
+        test_signing: Some(true),
+        ..DevFeaturePosture::default()
+    };
+    let report = assess_posture("other-ws", true, RiskLevel::Low, &posture, &[t]);
+    let row = report
+        .findings
+        .iter()
+        .find(|f| f.setting == PostureSetting::TestSigning)
+        .unwrap();
+    assert!(!row.governed && row.flagged);
+}
+
+#[test]
+fn unreadable_boot_settings_fail_closed_on_non_dev_devices() {
+    let unknown = DevFeaturePosture::default();
+    let report = assess_posture("fin-ws-07", false, RiskLevel::Low, &unknown, &[]);
+    let flagged: Vec<PostureSetting> = report.flagged().map(|f| f.setting).collect();
+    assert!(!flagged.contains(&PostureSetting::DeveloperMode));
+    assert!(flagged.contains(&PostureSetting::TestSigning));
+    assert_eq!(report.device_risk, RiskLevel::Low);
+    let dev = assess_posture("dev-ws-01", true, RiskLevel::Low, &unknown, &[]);
+    assert_eq!(dev.flagged().count(), 0);
+}
+
+#[test]
+fn clean_posture_has_no_flags() {
+    let clean = DevFeaturePosture {
+        developer_mode: Some(false),
+        test_signing: Some(false),
+        kernel_debug: Some(false),
+        boot_debug: Some(false),
+        integrity_checks_disabled: Some(false),
+        hvci_disabled: Some(false),
+        driver_blocklist_disabled: Some(false),
+    };
+    for dev in [true, false] {
+        let r = assess_posture("x", dev, RiskLevel::Low, &clean, &[]);
+        assert_eq!(r.flagged().count(), 0);
+        assert_eq!(r.device_risk, RiskLevel::Low);
+    }
+}
+
+#[test]
+fn dev_device_detection_is_case_insensitive() {
+    assert!(is_dev_device(
+        &["Driver_Dev".into()],
+        &["driver_dev", "dev"]
+    ));
+    assert!(!is_dev_device(&["finance".into()], &["driver_dev", "dev"]));
+}
+
+#[test]
+fn posture_report_serialises() {
+    let r = assess_posture("x", false, RiskLevel::Low, &weakened(), &[]);
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(json["findings"][1]["setting"], "test_signing");
+    assert_eq!(json["device_risk"], "medium");
+    let back: PostureReport = serde_json::from_value(json).unwrap();
+    assert_eq!(back, r);
+}
