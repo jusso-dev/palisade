@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FaultKind"],"fn":["envelope_digest","verify_device_chain"],"struct":["ChainCheck","ChainFault","IntegrityStatus","StoredEventRow"]};

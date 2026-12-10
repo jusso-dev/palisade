@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-ea136b2b.js";
+            window.path_to_searchindex_js = "searchindex-e87fa1d0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-aeb02233.js"></script>
@@ -24282,6 +24282,35 @@ only job that can mint an OIDC token, to sign the SBOM and build provenance atte
 <code>release.yml</code>, <code>xtask/src/dist/</code>, <code>xtask/src/release/</code>, <code>xtask/src/sbom.rs</code>, <code>xtask/src/main.rs</code> or <code>packaging/</code> run <code>dry-run</code>: the
 same build, signing with a throwaway test CA, packaging and verification, with no secrets, no
 write access and no upload. Details: <a href="#releasing">releasing.md</a>.</p>
+<h3 id="update-metadatayml-daily-at-0423-utc-and-on-demand"><a class="header" href="#update-metadatayml-daily-at-0423-utc-and-on-demand"><code>update-metadata.yml</code> (daily at 04:23 UTC, and on demand)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Job</th><th>Runners</th><th>What it runs</th></tr>
+</thead>
+<tbody>
+<tr><td><code>verify-attestations</code></td><td>ubuntu-latest</td><td><code>gh attestation verify</code> of the latest published release's packages: SLSA provenance and the CycloneDX SBOM attestation, signed by <code>release.yml</code> at the release tag, on GitHub-hosted runners only</td></tr>
+<tr><td><code>verify-sboms</code></td><td>ubuntu-latest</td><td>Checks out the latest release tag and runs <code>cargo xtask release verify-sboms</code> on the published <code>*.cdx.json</code> files</td></tr>
+<tr><td><code>refresh-timestamp</code></td><td>ubuntu-latest</td><td>Only when <code>TUF_TIMESTAMP_REFRESH_ENABLED</code> is <code>true</code>: refreshes and verifies the TUF <code>timestamp.json</code> role in the <code>release-signing</code> environment</td></tr>
+<tr><td><code>report</code></td><td>ubuntu-latest</td><td>On failure, opens an issue titled "Nightly release attestation check is failing" with the <code>area:security</code> label, or comments on the open one</td></tr>
+</tbody>
+</table>
+</div>
+<p>With no published stable release yet, the verification jobs skip and pass. See
+<a href="#tuf-update-metadata-chain-and-air-gapped-bundles">releasing.md</a>.</p>
+<h3 id="reproducibleyml-weekly-on-wednesday-at-0541-utc-and-on-demand"><a class="header" href="#reproducibleyml-weekly-on-wednesday-at-0541-utc-and-on-demand"><code>reproducible.yml</code> (weekly on Wednesday at 05:41 UTC, and on demand)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Job</th><th>Runners</th><th>What it runs</th></tr>
+</thead>
+<tbody>
+<tr><td><code>compare</code></td><td>ubuntu-latest, windows-latest</td><td><code>cargo xtask dist</code> and <code>cargo xtask sbom</code> twice from one commit, removing <code>target/</code> in between, then <code>cargo xtask release compare-builds</code>: the SBOMs must match; the builds are compared with <code>--advisory</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Advisory for now: a build difference is a warning annotation, not a failure. Packages are known
+not to reproduce. See <a href="#reproducibility">packaging.md</a>.</p>
 <h3 id="fuzzyml-weekly-on-sunday-at-0441-utc-and-on-demand"><a class="header" href="#fuzzyml-weekly-on-sunday-at-0441-utc-and-on-demand"><code>fuzz.yml</code> (weekly on Sunday at 04:41 UTC, and on demand)</a></h3>
 <div class="table-wrapper">
 <table>
@@ -24735,9 +24764,19 @@ cargo clean
 cargo xtask dist --msi --out b
 fc /b a\palisade-0.1.0-x64\pal.exe b\palisade-0.1.0-x64\pal.exe
 </code></pre>
-<p>The executables are expected to match; CI does not compare two builds yet. The packages are not: each build gets a new product code
-(see below), and the package database records its build time. Exact reproducibility of the
-package is a stretch goal.</p>
+<p>Or let xtask compare every file, recursively, by SHA-256:</p>
+<pre><code class="language-sh">cargo xtask release compare-builds a b
+</code></pre>
+<p>The executables, the server binary, the size reports and the SBOMs are expected to match. The
+packages are not: each build gets a new product code (see below), and the package database
+records its build time. <code>compare-builds</code> lists <code>*.msi</code> and <code>*.msi.sha256</code> as known
+non-deterministic and reports them without failing. Exact reproducibility of the package is a
+stretch goal.</p>
+<p><code>.github/workflows/reproducible.yml</code> checks this weekly on <code>ubuntu-latest</code> (the server) and
+<code>windows-latest</code> (the x64 executables): it builds twice from one commit, removing <code>target/</code>
+in between, and compares. The SBOMs must match; the builds are compared with <code>--advisory</code>, so a
+difference is a warning annotation in the job summary rather than a failure, until the
+remaining non-determinism is understood (#226).</p>
 <h2 id="installer-package"><a class="header" href="#installer-package">Installer package</a></h2>
 <p>The package is built from <code>packaging/wix/</code> with WiX and uses only standard Windows Installer 5
 tables. Upgrades and repairs use the Windows JScript engine to filter the old service
@@ -25630,7 +25669,8 @@ pal update bundle export --repo tuf-repo --trusted-root 1.root.json \
   --out airgap-bundle --channel stable --require-all
 </code></pre>
 <p><code>.github/workflows/update-metadata.yml</code> runs daily on <code>ubuntu-latest</code> to re-verify the latest
-published release's SLSA provenance and CycloneDX SBOM attestations, and optionally refreshes the
+published release's SLSA provenance and CycloneDX SBOM attestations, regenerates its SBOMs from
+the tag and compares them byte for byte (<code>cargo xtask release verify-sboms</code>), and optionally refreshes the
 short-lived TUF <code>timestamp.json</code> role when <code>TUF_TIMESTAMP_REFRESH_ENABLED=true</code> is configured in
 the <code>release-signing</code> environment.</p>
 <h3 id="stage-releases-on-the-development-server"><a class="header" href="#stage-releases-on-the-development-server">Stage releases on the development server</a></h3>
@@ -25806,6 +25846,10 @@ dependency to vet. Run it locally with <code>cargo xtask sbom</code> (output in 
 <code>sign</code> lists them in <code>SHA256SUMS</code>, which the release key signs, and <code>provenance</code> attests each
 one against its artefact. <code>cargo xtask release provenance &lt;dir&gt;</code> fails the release if an SBOM is
 missing, malformed, for another version, or not in <code>SHA256SUMS</code>.</p>
+<p>Because the SBOMs are deterministic, anyone can check a published SBOM against the source: check
+out the release tag and run <code>cargo xtask release verify-sboms &lt;dir&gt;</code> on a directory holding the
+release's <code>*.cdx.json</code> files. It regenerates every SBOM and fails if any published one is missing
+or differs by a byte. <code>update-metadata.yml</code> does this nightly for the latest published release.</p>
 <h3 id="build-provenance"><a class="header" href="#build-provenance">Build provenance</a></h3>
 <p>The <code>provenance</code> job runs after <code>verify</code>, with <code>id-token: write</code> and <code>attestations: write</code> and
 nothing else: no secrets, and no write access to the release. It downloads the release files,

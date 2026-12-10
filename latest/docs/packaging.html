@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ea136b2b.js";
+            window.path_to_searchindex_js = "../searchindex-e87fa1d0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-aeb02233.js"></script>
@@ -292,9 +292,19 @@ cargo clean
 cargo xtask dist --msi --out b
 fc /b a\palisade-0.1.0-x64\pal.exe b\palisade-0.1.0-x64\pal.exe
 </code></pre>
-<p>The executables are expected to match; CI does not compare two builds yet. The packages are not: each build gets a new product code
-(see below), and the package database records its build time. Exact reproducibility of the
-package is a stretch goal.</p>
+<p>Or let xtask compare every file, recursively, by SHA-256:</p>
+<pre><code class="language-sh">cargo xtask release compare-builds a b
+</code></pre>
+<p>The executables, the server binary, the size reports and the SBOMs are expected to match. The
+packages are not: each build gets a new product code (see below), and the package database
+records its build time. <code>compare-builds</code> lists <code>*.msi</code> and <code>*.msi.sha256</code> as known
+non-deterministic and reports them without failing. Exact reproducibility of the package is a
+stretch goal.</p>
+<p><code>.github/workflows/reproducible.yml</code> checks this weekly on <code>ubuntu-latest</code> (the server) and
+<code>windows-latest</code> (the x64 executables): it builds twice from one commit, removing <code>target/</code>
+in between, and compares. The SBOMs must match; the builds are compared with <code>--advisory</code>, so a
+difference is a warning annotation in the job summary rather than a failure, until the
+remaining non-determinism is understood (#226).</p>
 <h2 id="installer-package"><a class="header" href="#installer-package">Installer package</a></h2>
 <p>The package is built from <code>packaging/wix/</code> with WiX and uses only standard Windows Installer 5
 tables. Upgrades and repairs use the Windows JScript engine to filter the old service

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["hourly_rollups","percentile"],"struct":["HourlyLatency","LatencySample"]};

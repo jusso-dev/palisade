@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ea136b2b.js";
+            window.path_to_searchindex_js = "../searchindex-e87fa1d0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-aeb02233.js"></script>
@@ -546,7 +546,8 @@ pal update bundle export --repo tuf-repo --trusted-root 1.root.json \
   --out airgap-bundle --channel stable --require-all
 </code></pre>
 <p><code>.github/workflows/update-metadata.yml</code> runs daily on <code>ubuntu-latest</code> to re-verify the latest
-published release's SLSA provenance and CycloneDX SBOM attestations, and optionally refreshes the
+published release's SLSA provenance and CycloneDX SBOM attestations, regenerates its SBOMs from
+the tag and compares them byte for byte (<code>cargo xtask release verify-sboms</code>), and optionally refreshes the
 short-lived TUF <code>timestamp.json</code> role when <code>TUF_TIMESTAMP_REFRESH_ENABLED=true</code> is configured in
 the <code>release-signing</code> environment.</p>
 <h3 id="stage-releases-on-the-development-server"><a class="header" href="#stage-releases-on-the-development-server">Stage releases on the development server</a></h3>
@@ -722,6 +723,10 @@ dependency to vet. Run it locally with <code>cargo xtask sbom</code> (output in 
 <code>sign</code> lists them in <code>SHA256SUMS</code>, which the release key signs, and <code>provenance</code> attests each
 one against its artefact. <code>cargo xtask release provenance &lt;dir&gt;</code> fails the release if an SBOM is
 missing, malformed, for another version, or not in <code>SHA256SUMS</code>.</p>
+<p>Because the SBOMs are deterministic, anyone can check a published SBOM against the source: check
+out the release tag and run <code>cargo xtask release verify-sboms &lt;dir&gt;</code> on a directory holding the
+release's <code>*.cdx.json</code> files. It regenerates every SBOM and fails if any published one is missing
+or differs by a byte. <code>update-metadata.yml</code> does this nightly for the latest published release.</p>
 <h3 id="build-provenance"><a class="header" href="#build-provenance">Build provenance</a></h3>
 <p>The <code>provenance</code> job runs after <code>verify</code>, with <code>id-token: write</code> and <code>attestations: write</code> and
 nothing else: no secrets, and no write access to the release. It downloads the release files,

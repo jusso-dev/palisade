@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ea136b2b.js";
+            window.path_to_searchindex_js = "../searchindex-e87fa1d0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-aeb02233.js"></script>
@@ -357,6 +357,35 @@ only job that can mint an OIDC token, to sign the SBOM and build provenance atte
 <code>release.yml</code>, <code>xtask/src/dist/</code>, <code>xtask/src/release/</code>, <code>xtask/src/sbom.rs</code>, <code>xtask/src/main.rs</code> or <code>packaging/</code> run <code>dry-run</code>: the
 same build, signing with a throwaway test CA, packaging and verification, with no secrets, no
 write access and no upload. Details: <a href="releasing.html">releasing.md</a>.</p>
+<h3 id="update-metadatayml-daily-at-0423-utc-and-on-demand"><a class="header" href="#update-metadatayml-daily-at-0423-utc-and-on-demand"><code>update-metadata.yml</code> (daily at 04:23 UTC, and on demand)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Job</th><th>Runners</th><th>What it runs</th></tr>
+</thead>
+<tbody>
+<tr><td><code>verify-attestations</code></td><td>ubuntu-latest</td><td><code>gh attestation verify</code> of the latest published release's packages: SLSA provenance and the CycloneDX SBOM attestation, signed by <code>release.yml</code> at the release tag, on GitHub-hosted runners only</td></tr>
+<tr><td><code>verify-sboms</code></td><td>ubuntu-latest</td><td>Checks out the latest release tag and runs <code>cargo xtask release verify-sboms</code> on the published <code>*.cdx.json</code> files</td></tr>
+<tr><td><code>refresh-timestamp</code></td><td>ubuntu-latest</td><td>Only when <code>TUF_TIMESTAMP_REFRESH_ENABLED</code> is <code>true</code>: refreshes and verifies the TUF <code>timestamp.json</code> role in the <code>release-signing</code> environment</td></tr>
+<tr><td><code>report</code></td><td>ubuntu-latest</td><td>On failure, opens an issue titled "Nightly release attestation check is failing" with the <code>area:security</code> label, or comments on the open one</td></tr>
+</tbody>
+</table>
+</div>
+<p>With no published stable release yet, the verification jobs skip and pass. See
+<a href="releasing.html#tuf-update-metadata-chain-and-air-gapped-bundles">releasing.md</a>.</p>
+<h3 id="reproducibleyml-weekly-on-wednesday-at-0541-utc-and-on-demand"><a class="header" href="#reproducibleyml-weekly-on-wednesday-at-0541-utc-and-on-demand"><code>reproducible.yml</code> (weekly on Wednesday at 05:41 UTC, and on demand)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Job</th><th>Runners</th><th>What it runs</th></tr>
+</thead>
+<tbody>
+<tr><td><code>compare</code></td><td>ubuntu-latest, windows-latest</td><td><code>cargo xtask dist</code> and <code>cargo xtask sbom</code> twice from one commit, removing <code>target/</code> in between, then <code>cargo xtask release compare-builds</code>: the SBOMs must match; the builds are compared with <code>--advisory</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Advisory for now: a build difference is a warning annotation, not a failure. Packages are known
+not to reproduce. See <a href="packaging.html#reproducibility">packaging.md</a>.</p>
 <h3 id="fuzzyml-weekly-on-sunday-at-0441-utc-and-on-demand"><a class="header" href="#fuzzyml-weekly-on-sunday-at-0441-utc-and-on-demand"><code>fuzz.yml</code> (weekly on Sunday at 04:41 UTC, and on demand)</a></h3>
 <div class="table-wrapper">
 <table>

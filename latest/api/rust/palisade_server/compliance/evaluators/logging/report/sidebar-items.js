@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ATTESTATION_ALGORITHM","REPORT_VERSION"],"enum":["AttestationError"],"fn":["build","generate","latency_chart","render_event","render_text","seal","verify"],"struct":["ArchiveSection","Attestation","AttestationKey","ClassSamples","ClockSection","DestinationRow","EvidenceReport","IntegritySection","ReportBody","RetentionSection"]};
