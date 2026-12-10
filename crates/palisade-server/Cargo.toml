@@ -24,7 +24,9 @@ base64 = { workspace = true }
 clap = { workspace = true }
 form_urlencoded = { workspace = true }
 hmac = { workspace = true }
-hyper = { workspace = true, features = ["http1", "http2", "server"] }
+# The notification webhook and OAuth2 token client (#205).
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-util = { workspace = true }
 if-addrs = { workspace = true }
 jiff = { workspace = true }
@@ -50,6 +52,8 @@ regex-automata = { workspace = true }
 ring = { workspace = true }
 rusqlite = { workspace = true, features = ["cache", "fallible_uint"] }
 rustls = { workspace = true }
+# OS root store for notification egress TLS (#205). Already in the tree.
+rustls-native-certs = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
