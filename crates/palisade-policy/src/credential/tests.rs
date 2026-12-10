@@ -1370,3 +1370,405 @@ fn groups_that_need_the_driver_are_marked() {
         ]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Coverage of remaining edges: names, messages and negative paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn group_names_are_snake_case_and_display_matches() {
+    let names: Vec<String> = CredentialGroup::ALL
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "browser",
+            "it_tools",
+            "remote_access",
+            "os_stores",
+            "suspicious_actions",
+            "boot_tamper"
+        ]
+    );
+    for g in CredentialGroup::ALL {
+        // The name is the serde spelling, so policies and findings agree.
+        assert_eq!(
+            serde_json::to_value(g).unwrap(),
+            serde_json::Value::String(g.as_str().to_owned())
+        );
+    }
+}
+
+#[test]
+fn monitor_only_hosts_match_case_insensitively() {
+    let lures = CredentialLures {
+        monitor_hosts: vec![m("Domain-Controllers")],
+        ..CredentialLures::default()
+    };
+    assert!(lures.monitor_only(&[m("servers"), m("domain-controllers")]));
+    assert!(!lures.monitor_only(&[m("servers")]));
+    assert!(!lures.monitor_only(&[]));
+    assert!(!CredentialLures::default().monitor_only(&[m("servers")]));
+}
+
+#[test]
+fn lint_issues_display_their_path_and_message() {
+    let issue = LintIssue {
+        path: m("/rotation_days"),
+        message: m("too long"),
+    };
+    assert_eq!(issue.to_string(), "/rotation_days: too long");
+    // A big enough pool of valid names is clean.
+    let ok = CredentialLures {
+        local_admin_lures: 2,
+        lure_names: LureNames::List(vec![m("svc_a"), m("svc_b"), m("svc_c")]),
+        ..CredentialLures::default()
+    };
+    assert!(lint_lures(&ok).is_empty());
+}
+
+#[test]
+fn pattern_errors_have_readable_messages() {
+    for (e, want) in [
+        (PatternError::Empty, "the pattern is empty"),
+        (
+            PatternError::UnknownVariable(m("%X%")),
+            "`%X%` is not a known path variable",
+        ),
+        (
+            PatternError::BadCapture(m("{X}")),
+            "`{X}` is not a valid capture",
+        ),
+        (
+            PatternError::BadDeepWildcard,
+            "`**` must be a whole path segment",
+        ),
+    ] {
+        assert_eq!(e.to_string(), want);
+    }
+}
+
+#[test]
+fn more_bad_patterns_are_rejected() {
+    for (p, want) in [
+        // Only separators: no segments.
+        (r"\\\", PatternError::Empty),
+        // An unclosed variable.
+        (
+            r"%APPDATA\x",
+            PatternError::UnknownVariable(m(r"%APPDATA\x")),
+        ),
+        // A variable that is not at the start.
+        (
+            r"C:\a\%APPDATA%",
+            PatternError::UnknownVariable(m(r"C:\a\%APPDATA%")),
+        ),
+        // A stray closing brace.
+        (r"C:\a}b\x", PatternError::BadCapture(m("a}b"))),
+    ] {
+        assert_eq!(PathPattern::compile(p, &env()), Err(want), "{p}");
+    }
+}
+
+#[test]
+fn patterns_keep_their_source_and_support_single_character_wildcards() {
+    let p = PathPattern::compile(r"%SYSTEMDRIVE%\logs\app?.txt", &env()).unwrap();
+    assert_eq!(p.source(), r"%SYSTEMDRIVE%\logs\app?.txt");
+    for (path, ok) in [
+        (r"C:\logs\app1.txt", true),
+        (r"c:\LOGS\APPx.TXT", true),
+        (r"C:\logs\app.txt", false),
+        (r"C:\logs\app12.txt", false),
+        (r"D:\logs\app1.txt", false),
+    ] {
+        assert_eq!(
+            p.matches(&normalise(path, &env()), &Vec::new()).is_some(),
+            ok,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn deep_wildcards_that_exhaust_the_budget_fail_closed() {
+    // Five `**` segments over a deep path that does not end in `Z` would
+    // take far more steps than the budget: the matcher stops and reports a
+    // match rather than letting the path through.
+    let p = PathPattern::compile(r"C:\**\**\**\**\**\Z", &env()).unwrap();
+    let deep = format!(r"C:\{}y", r"a\".repeat(60));
+    assert!(p.matches(&normalise(&deep, &env()), &Vec::new()).is_some());
+    // A short path that does not match still does not.
+    assert!(
+        p.matches(&normalise(r"C:\a\y", &env()), &Vec::new())
+            .is_none()
+    );
+}
+
+#[test]
+fn normalise_settles_prefixes_that_appear_after_one_pass() {
+    // A doubled leading separator hides the device prefix from the first
+    // pass; the second pass strips it.
+    let n = normalise(r"\\\?\C:\Windows\System32\config\SAM", &env());
+    assert_eq!(n.folded, r"C:\WINDOWS\SYSTEM32\CONFIG\SAM");
+    assert!(!n.via_shadow_copy);
+    // The same trick in front of a shadow copy device still says so.
+    let n = normalise(
+        r"\\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\Windows\System32\config\SAM",
+        &env(),
+    );
+    assert_eq!(n.folded, r"C:\WINDOWS\SYSTEM32\CONFIG\SAM");
+    assert!(n.via_shadow_copy);
+    // Segments of only dots and spaces name nothing and are dropped.
+    let n = normalise(r"C:\a\ . \...\b", &env());
+    assert_eq!(n.folded, r"C:\A\B");
+}
+
+#[test]
+fn targets_errors_have_readable_messages() {
+    let cases = [
+        (
+            TargetsError::TooLarge,
+            format!(
+                "the definition file is over {} bytes",
+                super::targets::MAX_TARGETS_BYTES
+            ),
+        ),
+        (
+            TargetsError::Parse(m("bad")),
+            m("the definition file is malformed: bad"),
+        ),
+        (
+            TargetsError::BadVersion(m("1.0")),
+            m("`1.0` is not a major.minor.patch version"),
+        ),
+        (
+            TargetsError::BadId(m("x")),
+            m("target ID `x` is invalid or repeated"),
+        ),
+        (
+            TargetsError::NoPaths(m("a.b")),
+            m("target `a.b` has no paths"),
+        ),
+        (
+            TargetsError::UnknownOwnerSet(m("s")),
+            m("owner set `s` is not defined"),
+        ),
+        (
+            TargetsError::Pattern {
+                id: m("a.b"),
+                error: PatternError::Empty,
+            },
+            m("target `a.b`: the pattern is empty"),
+        ),
+        (
+            TargetsError::UnboundCapture {
+                id: m("a.b"),
+                capture: m("vendor"),
+            },
+            m("target `a.b`: owner capture `{vendor}` is not set by any store path"),
+        ),
+    ];
+    for (e, want) in cases {
+        assert_eq!(e.to_string(), want);
+    }
+}
+
+#[test]
+fn definitions_with_bad_patterns_or_yaml_are_rejected() {
+    let store = "version: 1.0.0\ntargets:\n  - id: a.b\n    group: browser\n    description: d\n    paths: ['%NOPE%\\x']\n";
+    assert!(matches!(
+        CredentialTargets::parse(store, &env()),
+        Err(TargetsError::Pattern { ref id, error: PatternError::UnknownVariable(_) }) if id == "a.b"
+    ));
+    let owner = "version: 1.0.0\ntargets:\n  - id: a.b\n    group: browser\n    description: d\n    paths: ['C:\\x']\n    owners:\n      - path: '%NOPE%\\y.exe'\n";
+    assert!(matches!(
+        CredentialTargets::parse(owner, &env()),
+        Err(TargetsError::Pattern { ref id, error: PatternError::UnknownVariable(_) }) if id == "a.b"
+    ));
+    assert!(matches!(
+        CredentialTargets::parse("version: [1.0.0\n", &env()),
+        Err(TargetsError::Parse(_))
+    ));
+}
+
+/// A store whose owner must also carry a given publisher and product.
+fn vendor_pinned_targets() -> CredentialTargets {
+    let yaml = "version: 1.0.0\ntargets:\n  - id: remote_access.example\n    group: remote_access\n    description: d\n    paths: ['%PROGRAMDATA%\\ExampleRemote\\secrets.db']\n    owners:\n      - path: '%PROGRAMFILES%\\ExampleRemote\\*.exe'\n        publisher: Example Remote Ltd\n        product: Example Remote\n";
+    CredentialTargets::parse(yaml, &env()).unwrap()
+}
+
+#[test]
+fn owners_can_require_a_publisher_and_product() {
+    let g = CredentialGuard::new(block_all(), vendor_pinned_targets(), env());
+    let store = r"C:\ProgramData\ExampleRemote\secrets.db";
+    let image = r"C:\Program Files\ExampleRemote\agent.exe";
+    let owner = ProcessIdentity {
+        product: Some(m("EXAMPLE REMOTE")),
+        ..signed(image, "example remote ltd")
+    };
+    assert!(
+        g.check_file(&owner, store, &FileOp::Read, &host())
+            .is_none()
+    );
+    // Wrong publisher, missing product, wrong product: not an owner.
+    for who in [
+        ProcessIdentity {
+            product: Some(m("Example Remote")),
+            ..signed(image, "Someone Else")
+        },
+        signed(image, "Example Remote Ltd"),
+        ProcessIdentity {
+            product: Some(m("Other Product")),
+            ..signed(image, "Example Remote Ltd")
+        },
+    ] {
+        let f = g.check_file(&who, store, &FileOp::Read, &host()).unwrap();
+        assert_eq!(f.rule_id, "remote_access.example");
+        assert_eq!(f.group, CredentialGroup::RemoteAccess);
+    }
+}
+
+#[test]
+fn exclusions_can_require_a_product_and_a_compilable_path() {
+    // Only the browser itself owns its store, so a signed backup tool
+    // needs an exclusion.
+    let tool = r"C:\Program Files\BackupCo\agent.exe";
+    let mut config = block_all();
+    config.exclusions = vec![
+        CredentialExclusion {
+            name: m("backup"),
+            publisher: Some(m("BackupCo")),
+            product: Some(m("Backup Agent")),
+            ..CredentialExclusion::default()
+        },
+        // The path does not compile, so this exclusion never matches.
+        CredentialExclusion {
+            name: m("broken"),
+            publisher: Some(m("OtherCo")),
+            path: Some(m(r"%NOPE%\agent.exe")),
+            ..CredentialExclusion::default()
+        },
+    ];
+    let g = guard_with(config);
+    let with_product = ProcessIdentity {
+        product: Some(m("backup agent")),
+        ..signed(tool, "BackupCo")
+    };
+    assert!(
+        g.check_file(&with_product, LOGIN_DATA, &FileOp::Read, &host())
+            .is_none()
+    );
+    assert!(
+        g.check_file(
+            &signed(tool, "BackupCo"),
+            LOGIN_DATA,
+            &FileOp::Read,
+            &host()
+        )
+        .is_some()
+    );
+    assert!(
+        g.check_file(&signed(tool, "OtherCo"), LOGIN_DATA, &FileOp::Read, &host())
+            .is_some()
+    );
+}
+
+#[test]
+fn the_guard_exposes_its_settings() {
+    let config = block_all();
+    let g = guard_with(config.clone());
+    assert_eq!(g.config(), &config);
+    assert_eq!(g.targets().sha256, CredentialTargets::builtin().sha256);
+}
+
+#[test]
+fn renaming_an_os_hive_file_is_suspicious() {
+    let g = guard_with(block_all());
+    let f = g
+        .check_file(
+            &unsigned(r"C:\Temp\t.exe"),
+            r"C:\Windows\System32\config\SAM",
+            &FileOp::Rename {
+                to: r"C:\Temp\s".to_owned(),
+            },
+            &host(),
+        )
+        .unwrap();
+    assert_eq!(f.rule_id, "suspicious_actions.rename_store");
+    assert_eq!(f.group, CredentialGroup::SuspiciousActions);
+    assert_eq!(f.object_kind, ObjectKind::File);
+}
+
+#[test]
+fn registry_saves_and_renames_outside_the_hives_are_ignored() {
+    let g = guard_with(block_all());
+    let who = unsigned(r"C:\Temp\t.exe");
+    for key in ["HKLM", r"HKLM\SOFTWARE\ExampleVendor", r"HKCU\Environment"] {
+        assert!(
+            g.check_registry(&who, key, None, &RegistryOp::SaveKey, &host())
+                .is_none(),
+            "{key}"
+        );
+        assert!(
+            g.check_registry(&who, key, None, &RegistryOp::Rename, &host())
+                .is_none(),
+            "{key}"
+        );
+    }
+    // A configured security tool may save a hive (a backup).
+    let backup = ProcessIdentity {
+        security_tool: true,
+        ..unsigned(r"C:\Backup\agent.exe")
+    };
+    assert!(
+        g.check_registry(&backup, r"HKLM\SAM", None, &RegistryOp::SaveKey, &host())
+            .is_none()
+    );
+}
+
+#[test]
+fn harmless_commands_from_watched_tools_are_ignored() {
+    let g = guard_with(block_all());
+    for (image, line) in [
+        (
+            r"C:\Windows\System32\rundll32.exe",
+            "rundll32.exe shell32.dll,Control_RunDLL",
+        ),
+        (
+            r"C:\Windows\System32\rundll32.exe",
+            "rundll32.exe comsvcs.dll,Other",
+        ),
+        (r"C:\Windows\System32\reg.exe", r"reg query HKLM\SAM"),
+        (
+            r"C:\Windows\System32\reg.exe",
+            r"reg save HKCU\Environment e",
+        ),
+    ] {
+        assert!(
+            g.check_command(&cmd(image, line), &host()).is_none(),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn bootdebug_on_is_boot_tamper() {
+    let g = guard_with(block_all());
+    let f = g
+        .check_command(
+            &cmd(r"C:\Windows\System32\bcdedit.exe", "bcdedit /bootdebug on"),
+            &host(),
+        )
+        .unwrap();
+    assert_eq!(f.rule_id, "boot_tamper.debug");
+    assert_eq!(f.kind, FindingKind::BootTamper);
+    assert!(
+        g.check_command(
+            &cmd(r"C:\Windows\System32\bcdedit.exe", "bcdedit /bootdebug off"),
+            &host()
+        )
+        .is_none()
+    );
+}
