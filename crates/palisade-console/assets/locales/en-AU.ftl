@@ -20,6 +20,7 @@ nav-catalogue = Catalogue
 nav-files = Files
 nav-publishers = Certificates & Publishers
 nav-applications = Applications
+nav-osquery = Live Queries
 nav-events-group = Events
 nav-executions = Executions
 nav-admin-audit = Admin Audit
@@ -90,6 +91,7 @@ policies-messages-title = Message & Dialog Designer
 
 # Files & Catalogue
 files-title = Files & Catalogue
+osquery-title = Live Queries (osquery companion)
 files-publishers-title = Certificates & Publishers
 files-applications-title = Applications
 

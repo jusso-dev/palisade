@@ -6,6 +6,7 @@ pub mod dashboard;
 pub mod events;
 pub mod files;
 pub mod login;
+pub mod osquery;
 pub mod policies;
 pub mod reports;
 pub mod settings;

@@ -89,6 +89,11 @@ const BANNED: &[(&str, &[&str], &str)] = &[
         ],
         "the privileged agent must not carry a server or database stack",
     ),
+    (
+        "palisade-agent",
+        &["osquery", "osquery-rust", "osquery-rust-ng"],
+        "osquery is a server-side companion only and never part of the agent (ADR 0022)",
+    ),
 ];
 
 /// Checks parsed `cargo metadata --format-version 1` output (with the

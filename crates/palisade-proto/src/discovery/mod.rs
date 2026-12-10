@@ -7,6 +7,7 @@ pub mod csv;
 pub mod evtx;
 pub mod forwarded;
 pub mod osquery;
+pub mod osquery_remote;
 pub mod scan;
 
 use std::io::Read;

@@ -169,6 +169,13 @@ pub struct ManagedComputer {
     pub mode: EnforcementMode,
     /// Whether agent is disabled/unmanaged.
     pub disabled: bool,
+    /// SMBIOS system UUID reported by the agent, used to map osquery
+    /// companion nodes to this computer (#370).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_uuid: Option<String>,
+    /// System serial number reported by the agent (#370).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_serial: Option<String>,
 }
 
 impl ManagedComputer {
@@ -1343,6 +1350,8 @@ mod tests {
             applied_revisions: BTreeMap::from([("pol-1".to_owned(), 1)]),
             mode: EnforcementMode::Audit,
             disabled: false,
+            hardware_uuid: None,
+            hardware_serial: None,
         });
 
         let proposed = vec![AssignmentRule {

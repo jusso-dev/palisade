@@ -157,6 +157,10 @@ const DISCOVERY_SEEDS: Seed = Seed {
     test: "evtx",
     name: "write_discovery_fuzz_seeds",
 };
+const OSQUERY_REMOTE_SEEDS: Seed = Seed {
+    test: "osquery_remote",
+    name: "write_osquery_remote_fuzz_seeds",
+};
 const UNLOCK_SEEDS: Seed = Seed {
     test: "unlock",
     name: "write_unlock_fuzz_seeds",
@@ -382,6 +386,11 @@ pub const PROJECTS: &[Project] = &[
                 name: "discovery_import",
                 dict: None,
                 seeds: &[DISCOVERY_SEEDS],
+            },
+            Target {
+                name: "osquery_remote",
+                dict: None,
+                seeds: &[OSQUERY_REMOTE_SEEDS],
             },
             Target {
                 name: "sealed_key_open",

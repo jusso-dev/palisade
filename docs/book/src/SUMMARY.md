@@ -193,6 +193,7 @@
     - [0019. Contributor sign-off: DCO, no CLA](../../adr/0019-contributor-sign-off-dco.md)
     - [0020. TUF-style update metadata and release signing](../../adr/0020-tuf-update-metadata-and-release-signing.md)
     - [0021. Protected process light and early-launch antimalware](../../adr/0021-protected-process-light.md)
+    - [0022. osquery as a server-side companion, never in the agent](../../adr/0022-osquery-companion-boundary.md)
 <!-- adr:end -->
 
 # Security

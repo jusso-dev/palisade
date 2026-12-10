@@ -874,30 +874,66 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Delete a message template",
         access: perm("message.manage"),
     },
-    // Osquery companion admin routes (#370)
+    // osquery companion admin routes (#370)
     RouteSpec {
         method: "GET",
         path: "/api/v1/osquery/nodes",
-        summary: "List enrolled osquery companion nodes",
-        access: perm("integration.view"),
+        summary: "List enrolled osquery companion nodes and their mapped computers",
+        access: perm("osquery.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/osquery/nodes/{id}/revoke",
+        summary: "Revoke an osquery node key",
+        access: perm("osquery.manage"),
     },
     RouteSpec {
         method: "POST",
         path: "/api/v1/osquery/enroll-secrets",
         summary: "Register a tenant osquery enrolment secret",
-        access: perm("integration.manage"),
+        access: perm("osquery.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/osquery/saved-queries",
+        summary: "List built-in and saved osquery queries",
+        access: perm("osquery.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/osquery/saved-queries",
+        summary: "Save a read-only osquery query",
+        access: perm("osquery.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/osquery/saved-queries/{id}",
+        summary: "Delete a saved osquery query",
+        access: perm("osquery.manage"),
     },
     RouteSpec {
         method: "GET",
         path: "/api/v1/osquery/queries",
-        summary: "List osquery distributed live queries and results",
-        access: perm("integration.view"),
+        summary: "List live osquery queries",
+        access: perm("osquery.view"),
     },
     RouteSpec {
         method: "POST",
         path: "/api/v1/osquery/queries",
-        summary: "Queue a live osquery SQL distributed query",
-        access: perm("integration.manage"),
+        summary: "Queue a read-only live osquery query against nodes, computers or groups",
+        access: perm("osquery.query"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/osquery/queries/{id}",
+        summary: "Get one live osquery query with its results",
+        access: perm("osquery.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/osquery/queries/{id}/cancel",
+        summary: "Cancel a live osquery query",
+        access: perm("osquery.query"),
     },
     // Ruleset governance (#211)
     RouteSpec {

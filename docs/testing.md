@@ -800,7 +800,9 @@ them, and only they need a nightly toolchain. There are three projects:
   `sntp_reply` (the SNTP reply checker behind the server's clock health check, #224), and
   `unlock_token_decode` (break-glass unlock tokens in binary and text form, and their offline
   verification, #222), `evtx_file` (the exported event-log file reader that imports use,
-  #73), and `discovery_import` (the CSV, osquery and offline-scan importers, #73).
+  #73), `discovery_import` (the CSV, osquery and offline-scan importers, #73), and
+  `osquery_remote` (the osquery companion's remote API enrolment, distributed write and logger
+  bodies, #370).
 - `crates/palisade-agent/fuzz`, with three targets: `kernel_records` (the kernel process
   provider's ETW record decoder and the process monitor that consumes it, #59),
   `eventlog_records` (the rendered event-log XML decoder and the ingest chain behind it, #58) and
