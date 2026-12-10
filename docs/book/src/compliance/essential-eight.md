@@ -1,4 +1,4 @@
-# Essential Eight: application control
+# Essential Eight: application control and administrative privileges
 
 > **Evidence, not certification.** See [Compliance](README.md). "Status" says what exists in the
 > repository today; it is not an assessment of any deployment.
@@ -48,3 +48,33 @@ application control is effective. The [ISM page](ism.md) lists them all.
 | ISM-1392 | Path rules: only approved users can modify approved files and write to approved folders. | Allow rules on paths only match where the path and its ancestors are not user-writable. |
 | ISM-1746 | Path rules: only approved users can change permissions on approved files and folders. | The same ACL check covers permission changes. |
 | ISM-0846 | Users cannot disable or bypass application control. | Agent self-protection in [#18](https://github.com/jusso-dev/palisade/issues/18) and the [threat model](../../../security/threat-model.md); overrides are time-boxed and logged. |
+
+## Restrict administrative privileges
+
+The evaluators in `palisade-server::compliance::evaluators::rap`
+([#218](https://github.com/jusso-dev/palisade/issues/218)) read elevation events, approvals, local
+group changes, host probe results and the directory feed. They produce a sealed evidence report:
+deterministic JSON plus a text summary, with a SHA-256 digest of the body and an HMAC-SHA256 seal.
+Collecting the inputs depends on [#204](https://github.com/jusso-dev/palisade/issues/204) (directory),
+[#210](https://github.com/jusso-dev/palisade/issues/210) (host probes) and
+[#208](https://github.com/jusso-dev/palisade/issues/208) (control catalogue). Until those land,
+the status below is **partial**.
+
+| ISM | ML | Requirement | Evidence | Status |
+|---|---|---|---|---|
+| ISM-1507 | 1 | Privileged access requests are validated when first requested. | The elevation log links every elevation to its approval and ticket. Elevations with no approval evidence, or with a denied, undecided or self-approved request, are flagged. | partial |
+| ISM-1175 | 1 | Privileged accounts cannot reach email or the internet. | A privileged account (`adminCount=1` or in a configured privileged group) with a mailbox or `mail` attribute is flagged. Internet access needs a manual attestation. | partial |
+| ISM-1647 | 2 | Privileged access is revalidated at least every 12 months. | The last `privileged_accounts` review campaign ([#211](https://github.com/jusso-dev/palisade/issues/211)) for each account. | partial |
+| ISM-1648 | 2 | Privileged access is disabled after 45 days of inactivity. | The later of the replicated `lastLogonTimestamp` and any ingested domain controller 4624 logon. The replicated value can lag by up to 14 days, and flags inside that band say so. | partial |
+| ISM-1685 | 2 | Local administrator credentials are unique, unpredictable and managed. | The host probe's local admin password management state. | partial |
+| ISM-1509, ISM-1650 | 2 | Privileged access events, and privileged account and group changes, are logged. | Audit policy readiness: Sensitive Privilege Use, Logon, Other Logon/Logoff, Special Logon, User and Computer Account Management, and Security Group Management, each for Success and Failure. | partial |
+| ISM-1508 | 3 | Privileged access is limited to what duties need. | Standard users in local Administrators, an enabled built-in Administrator, and privileged service accounts with interactive logon. Optional privilege monitoring lists the operations elevated applications performed that would fail as a standard user. | partial |
+| ISM-1649 | 3 | Just-in-time administration is used. | Counts of time-boxed, approved and auto-expiring elevations, median and maximum duration, and the per-process share. Session-wide elevation, including an add to an administrative group reverted within a configurable window, is labelled **does not meet E8 intent**. A guided demo (request, approve, run, expire) records itself as evidence. | partial |
+| ISM-1896, ISM-1861, ISM-1686, ISM-1897 | 3 | Memory integrity, LSA protection, credential isolation and remote credential protection. | Host probe state, one result per control. | partial |
+
+Environment indicators are informational. ISM-1688 and ISM-1689 flag privileged accounts that log on
+to workstations, using ingested Security events 4624 and 4672; without that ingestion they show
+**No visibility**. ISM-1387 (jump servers) cannot be observed from the endpoint, so it is always
+**No visibility**. Every **No visibility** control gets a manual attestation slot in the report.
+Credential-lure accounts ([#181](https://github.com/jusso-dev/palisade/issues/181)) are excluded
+from findings and listed separately.
