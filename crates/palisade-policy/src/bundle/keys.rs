@@ -223,7 +223,7 @@ pub const KEYS: &[Key] = &[
     k2(827, "ps_transcription"), k2(828, "read_as_execute"), k2(829, "require_signed_installers"), k2(830, "require_signed_wsh"), k2(831, "run_constrained"),
     k2(832, "script"), k2(833, "signal_lockdown_via_probe"), k2(834, "standard"), k2(835, "strict"), k2(836, "strict_script_signers"),
     k2(837, "token_sequence"), k2(838, "tokens"), k2(839, "vba"), k2(840, "verify_script_signatures"), k2(841, "wmi"),
-    k2(842, "wsh"), k2(843, "wsh_logging"), k2(844, "path.requested"),
+    k2(842, "wsh"), k2(843, "wsh_logging"), k2(844, "path.requested"), k2(845, "subsystem_processes"),
     k(-1, "description"), k(-2, "hidden"), k(-3, "category_path"), k(-4, "version"), k(-5, "allow_child_suppress"),
 ];
 

@@ -1536,6 +1536,9 @@ dependencies = [
 [[package]]
 name = "palisade-driver"
 version = "0.1.0"
+dependencies = [
+ "palisade-core",
+]
 
 [[package]]
 name = "palisade-fileid"
