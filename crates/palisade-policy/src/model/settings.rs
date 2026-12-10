@@ -5,7 +5,14 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use palisade_core::driver_abi::SubsystemProcessMode;
+
 use super::{RuleId, ScriptKind};
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_subsystem_allow(mode: &SubsystemProcessMode) -> bool {
+    *mode == SubsystemProcessMode::Allow
+}
 
 /// Allowed ranges of the numeric settings, used by both the schema and validation.
 pub mod ranges {
@@ -1037,6 +1044,9 @@ default_struct!(
         dll_control: ControlLevel = ControlLevel::Enforce,
         /// Control level for drivers.
         driver_control: ControlLevel = ControlLevel::Enforce,
+        #[doc = "Linux-subsystem and pico processes, which native policy formats cannot\ncontrol (#111): `allow`, `audit` (record every start) or `deny`. Pair\n`deny` with blocklist entries for the subsystem launchers. Needs the\nPalisade driver."]
+        #[serde(skip_serializing_if = "is_subsystem_allow")]
+        subsystem_processes: SubsystemProcessMode = SubsystemProcessMode::Allow,
         #[doc = "Whether the agent records process command lines. Off by default for\nprivacy (#18)."]
         capture_command_line: bool = false,
         /// Agent check-in interval, in seconds.

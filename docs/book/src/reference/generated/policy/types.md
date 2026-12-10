@@ -903,6 +903,16 @@ compares (#31).
 | `o` | The organisation. |
 | `full_dn` | The whole distinguished name, as RFC 4514 writes it. |
 
+## SubsystemProcessMode
+
+Policy for Linux-subsystem and pico processes, which native formats cannot control (#111).
+
+| Value | Meaning |
+|---|---|
+| `allow` | Subsystem processes run; the decision still goes through the agent's rules. |
+| `audit` | Subsystem processes run and every start is recorded as `would_block`. |
+| `deny` | Subsystem process creation fails with `STATUS_ACCESS_DENIED`. |
+
 ## TamperLevel
 
 Tamper protection enforcement level delivered by policy (#220).

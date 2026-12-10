@@ -37,6 +37,9 @@ crates/palisade-agent/src/ffi/passphrase.rs
 crates/palisade-tray/src/ffi.rs
 # Security descriptors and the OS access check (#54).
 crates/palisade-fileid/src/win/security.rs
+# Kernel notification callback bindings: process, image, thread, object
+# handle and registry callbacks (#111).
+crates/palisade-driver/src/kernel.rs
 # File and volume calls for the Windows backend (#46, #54).
 crates/palisade-fileid/src/win/sys.rs
 # Handle-bound local pipe server identity and overlapped client transport (#220).

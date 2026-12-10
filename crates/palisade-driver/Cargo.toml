@@ -1,6 +1,6 @@
 [package]
 name = "palisade-driver"
-description = "Optional Palisade enforcement kernel minifilter for Windows (not yet implemented)."
+description = "Optional Palisade enforcement kernel minifilter for Windows (kernel callbacks; minifilter pending)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,15 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[dependencies]
+palisade-core = { workspace = true }
+
+[features]
+# The kernel bindings (`kernel` module): Windows 64-bit only, and only in the
+# separate driver build that links against the kernel. Every other build is
+# the portable callback engine alone.
+wdk = []
 
 [lints]
 workspace = true

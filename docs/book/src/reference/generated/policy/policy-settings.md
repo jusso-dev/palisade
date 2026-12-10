@@ -38,6 +38,7 @@ Appears at: `/policy/settings`.
 | `script_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for scripts of a kind not listed in `script_control_by_kind`. |
 | `script_control_by_kind` | map of [`ControlLevel`](types.md#controllevel) | no |  | keys: one of `powershell`, `batch`, `cmd`, `vbscript`, `jscript`, `wsf`, `wsc`, `python`, `java`, `reg`, `other` | 1.0.0 | Control level per script kind, overriding `script_control`. |
 | `scripts` | [`ScriptSettings`](script-settings.md) | no |  |  | 1.0.0 | Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100). |
+| `subsystem_processes` | [`SubsystemProcessMode`](types.md#subsystemprocessmode) | no |  |  | 1.0.0 | Linux-subsystem and pico processes, which native policy formats cannot control (#111): `allow`, `audit` (record every start) or `deny`. Pair `deny` with blocklist entries for the subsystem launchers. Needs the Palisade driver. |
 | `tamper` | [`TamperSettings`](tamper-settings.md) | no |  |  | 1.0.0 | Optional tamper protection settings delivered in the signed policy (#220). |
 | `time_zone_basis` | [`TimeZoneBasis`](types.md#timezonebasis) | no | `"device_local"` |  | 1.0.0 | Which clock schedules use, unless a schedule sets its own (#38). |
 | `ui` | [`UiSettings`](ui-settings.md) | no |  |  | 1.0.0 | Optional endpoint UI presentation settings (#222 `ui.hide_uninstall`). |

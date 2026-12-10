@@ -28,6 +28,7 @@ pub use lifecycle::{
     Date, FindingSeverity, GovernanceSettings, OnExpire, RiskRating, RuleSource, Timestamp,
 };
 pub use mode::{ImplicitBaselineOnEnforce, ModeOptions, ModeTimeBox};
+pub use palisade_core::driver_abi::SubsystemProcessMode;
 pub use palisade_core::{Mode, ObjectType, PolicyId, RuleId, RuleSetId, SchemaVersion, ScriptKind};
 pub use perf::{
     CpuPercent, OnBattery, PerfBudgets, PerfDeviceClass, PerfExclusion, PerfExclusions,

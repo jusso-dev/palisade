@@ -4791,6 +4791,10 @@
           ],
           "description": "Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100)."
         },
+        "subsystem_processes": {
+          "$ref": "#/$defs/SubsystemProcessMode",
+          "description": "Linux-subsystem and pico processes, which native policy formats cannot\ncontrol (#111): `allow`, `audit` (record every start) or `deny`. Pair\n`deny` with blocklist entries for the subsystem launchers. Needs the\nPalisade driver."
+        },
         "tamper": {
           "anyOf": [
             {
@@ -6620,6 +6624,26 @@
         {
           "const": "full_dn",
           "description": "The whole distinguished name, as RFC 4514 writes it.",
+          "type": "string"
+        }
+      ]
+    },
+    "SubsystemProcessMode": {
+      "description": "Policy for Linux-subsystem and pico processes, which native formats cannot control (#111).",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "Subsystem processes run; the decision still goes through the agent's rules.",
+          "type": "string"
+        },
+        {
+          "const": "audit",
+          "description": "Subsystem processes run and every start is recorded as `would_block`.",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "Subsystem process creation fails with `STATUS_ACCESS_DENIED`.",
           "type": "string"
         }
       ]

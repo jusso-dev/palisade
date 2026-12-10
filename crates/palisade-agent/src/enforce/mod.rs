@@ -1,5 +1,9 @@
-//! User-mode Epic #8 enforcement evaluators and driver-absent fallback (#104–#107, #109, #113).
+//! User-mode Epic #8 enforcement evaluators and driver-absent fallback (#104–#107, #109, #111, #113).
 //!
+//! - [`callbacks`]: agent half of the kernel notification callbacks: the
+//!   `ProcessCreate` decision, image-load, remote-thread, handle and
+//!   registry findings, ring drop accounting, and the driver callback
+//!   configuration (#111).
 //! - [`capabilities`]: runtime [`palisade_proto::driver::EnforcementCapabilities`]
 //!   matrix, fail-safe/fail-secure state machine, Safe Mode policy, and coexistence
 //!   interop table (#113).
@@ -18,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod callbacks;
 pub mod capabilities;
 pub mod com;
 pub mod dll;
