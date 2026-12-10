@@ -257,6 +257,16 @@ How serious an event is (#16).
 | `high` | High. |
 | `critical` | Critical. |
 
+## FeatureMode
+
+How a feature runs (#108).
+
+| Value | Meaning |
+|---|---|
+| `off` | Not applied. |
+| `audit` | Violations are reported, nothing is blocked or terminated. For `kill_on_ban` this is report-only. |
+| `enforce` | Violations are blocked, or the process is terminated. |
+
 ## Field
 
 The identity facts a criterion can test (#31).
@@ -501,6 +511,26 @@ Whether a decision produces a local event.
 | `summary` | Decisions are aggregated into periodic summaries per device, user, object and rule. The default for allow rules. |
 | `sampled` | A sample of decisions produces events. |
 | `never` | No event. |
+
+## MemoryFeature
+
+One memory-protection feature (#108).
+
+| Value | Meaning |
+|---|---|
+| `nx_enforce` | Data pages (stack and heap) cannot execute. |
+| `force_relocate_images` | Rebase images that opted out of address randomisation, and refuse images without relocations. |
+| `bottom_up_randomisation` | Randomise stack and heap bases. |
+| `high_entropy` | High-entropy (64-bit) randomisation of stack and heap bases. |
+| `control_flow_guard` | Control-flow integrity checks on indirect calls. |
+| `shellcode_api_guard` | Block sensitive API calls from private executable memory. |
+| `dynamic_code_prohibit` | Block creation of new executable memory. Opt-in per process: it breaks just-in-time compilers. |
+| `signed_images_only` | Only images signed by the OS vendor or its app store may load. Opt-in per process. |
+| `block_remote_images` | Images may not load from remote (network) locations. |
+| `block_low_integrity_images` | Images with a low mandatory integrity label may not load. |
+| `child_process_block` | The process may not create children. Opt-in per process. |
+| `image_hijack_detect` | Verify a listed parent's child maps the image it asked for. |
+| `kill_on_ban` | Terminate processes running, or that loaded, a newly banned image. |
 
 ## MeteredPolicy
 
@@ -853,6 +883,18 @@ Per-script-type mode override (`script_control.types[<id>].mode`, #92).
 | `disabled` | Disable control for this script type. |
 | `audit` | Audit this script type (never stricter than the master mode). |
 | `enforce` | Enforce this script type when the master switch is also `enforce`. |
+
+## SensitiveApi
+
+A sensitive API call `shellcode_api_guard` checks the origin of.
+
+| Value | Meaning |
+|---|---|
+| `process_create` | Creating a process. |
+| `remote_thread_create` | Creating a thread in another process. |
+| `file_delete` | Deleting a file. |
+| `file_write` | Writing a file. |
+| `image_map` | Mapping an image section. |
 
 ## SessionType
 
