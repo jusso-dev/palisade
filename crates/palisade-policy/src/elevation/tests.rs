@@ -220,8 +220,166 @@ fn every_builtin_template_lints_clean() {
     let c = catalogues();
     for rule in builtin_rule_templates(&ide_matcher(), &kernel_tool_matcher()) {
         let findings = lint_rule(&rule, &profiles(), &c);
-        assert!(is_publishable(&findings), "{}: {findings:?}", rule.id);
+        assert!(findings.is_empty(), "{}: {findings:?}", rule.id);
     }
+}
+
+#[test]
+fn run_duration_limits_above_24_hours_are_rejected() {
+    let c = catalogues();
+    let mut rule = elevated_ide_session(ide_matcher());
+    rule.run_duration_limit_secs = Some(24 * 3600);
+    assert!(lint_rule(&rule, &profiles(), &c).is_empty());
+    rule.run_duration_limit_secs = Some(25 * 3600);
+    let findings = lint_rule(&rule, &profiles(), &c);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == LintCode::RunDurationAboveCeiling
+                && f.severity == LintSeverity::Error)
+    );
+    let grant = GrantContext {
+        reauthenticated: true,
+        justification: Some("long soak test".into()),
+        ..GrantContext::default()
+    };
+    assert!(matches!(
+        ElevatedSession::start(&rule, &ide(), &profiles(), &c, &grant, T0),
+        Err(StartError::Lint(_))
+    ));
+    // A rule may still omit the limit where its profile allows.
+    rule.run_duration_limit_secs = None;
+    assert!(is_publishable(&lint_rule(&rule, &profiles(), &c)));
+    // dev_kernel_tools keeps its own 8-hour maximum.
+    let k = kernel_tools(kernel_tool_matcher(), 9 * 3600);
+    assert!(
+        lint_rule(&k, &profiles(), &c)
+            .iter()
+            .any(|f| f.code == LintCode::RunDurationLimitTooLong("dev_kernel_tools".into()))
+    );
+}
+
+#[test]
+fn app_matching_folds_non_ascii_case() {
+    let m = AppMatcher::new("Outil Éditeur", "Studio Ångström");
+    assert!(m.matches(&AppIdentity::signed(
+        " outil éditeur ",
+        "STUDIO ÅNGSTRÖM",
+        "x.exe"
+    )));
+    // NFC: a decomposed é matches the precomposed one.
+    assert!(m.matches(&AppIdentity::signed(
+        "Outil E\u{301}diteur",
+        "Studio Ångström",
+        "x.exe"
+    )));
+    assert!(!m.matches(&AppIdentity::signed(
+        "Outil Editeur",
+        "Studio Ångström",
+        "x.exe"
+    )));
+    assert!(!m.matches(&AppIdentity::unsigned("x.exe")));
+    assert!(!AppMatcher::new(" ", "Studio").matches(&AppIdentity::signed(" ", "Studio", "x.exe")));
+}
+
+#[test]
+fn rules_can_select_the_profiles_optional_groups() {
+    let c = catalogues();
+    let p = profiles();
+    let mut rule = ide_debugging(ide_matcher());
+    rule.id = "profiler".into();
+    rule.token_profile = "dev_profiler".into();
+    rule.children = ChildPolicy::inherit_matching(&[templates::DEBUGGER_HOSTS]);
+    // Off by default.
+    let s = ElevatedSession::start(&rule, &ide(), &p, &c, &GrantContext::default(), T0).unwrap();
+    assert!(s.token().added_groups.is_empty());
+    // Selected: the session and inheriting children get the group.
+    rule.optional_groups = true;
+    assert!(lint_rule(&rule, &p, &c).is_empty());
+    let s = ElevatedSession::start(&rule, &ide(), &p, &c, &GrantContext::default(), T0).unwrap();
+    assert!(s.token().added_groups.contains(PERFORMANCE_LOG_USERS_SID));
+    assert!(
+        s.child(&debugger_host(), &c, at(60))
+            .token()
+            .added_groups
+            .contains(PERFORMANCE_LOG_USERS_SID)
+    );
+    // A profile without optional groups cannot be asked for them.
+    rule.token_profile = "dev_symlink".into();
+    let findings = lint_rule(&rule, &p, &c);
+    assert!(findings.iter().any(
+        |f| f.code == LintCode::NoOptionalGroups("dev_symlink".into())
+            && f.severity == LintSeverity::Error
+    ));
+}
+
+#[test]
+fn administrators_sid_in_a_standard_profile_is_rejected_and_never_added() {
+    let c = catalogues();
+    let mut p = profiles();
+    let mut custom = p.get("dev_symlink").unwrap().clone();
+    custom.name = "team_admins".into();
+    custom.add_groups.insert(ADMINISTRATORS_SID.into());
+    custom.add_groups.insert(PERFORMANCE_LOG_USERS_SID.into());
+    custom
+        .optional_groups
+        .insert(ADMINISTRATORS_SID.to_lowercase());
+    assert!(custom.lists_administrators_group());
+    assert!(!custom.is_admin());
+    let token = custom.build(true);
+    assert!(!token.administrators);
+    assert!(
+        !token
+            .added_groups
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(ADMINISTRATORS_SID))
+    );
+    assert!(token.added_groups.contains(PERFORMANCE_LOG_USERS_SID));
+    assert!(p.insert_custom(custom));
+
+    let mut rule = ide_debugging(ide_matcher());
+    rule.token_profile = "team_admins".into();
+    assert!(lint_rule(&rule, &p, &c).iter().any(|f| f.code
+        == LintCode::AdministratorsGroupInProfile("team_admins".into())
+        && f.at == "rule"));
+    let mut rule = ide_debugging(ide_matcher());
+    rule.children.rules[0].profile = Some("team_admins".into());
+    assert!(lint_rule(&rule, &p, &c).iter().any(|f| f.code
+        == LintCode::AdministratorsGroupInProfile("team_admins".into())
+        && f.at == "children/0"));
+    // The built-ins never list it.
+    assert!(
+        builtin_profiles()
+            .iter()
+            .all(|p| !p.lists_administrators_group())
+    );
+}
+
+#[test]
+fn child_profiles_stay_bound_to_the_grant_at_start() {
+    let c = catalogues();
+    let mut p = profiles();
+    let mut custom = p.get("dev_debugger").unwrap().clone();
+    custom.name = "team_debugger".into();
+    assert!(p.insert_custom(custom.clone()));
+    let mut rule = ide_debugging(ide_matcher());
+    rule.children.rules[0].profile = Some("team_debugger".into());
+    let s = ElevatedSession::start(&rule, &ide(), &p, &c, &GrantContext::default(), T0).unwrap();
+    // The profile set changes after start: the child profile now demands
+    // MFA and the debug privilege is gone. The session keeps what it
+    // checked at start, so the child cannot pick up the new definition.
+    custom.requirements.mfa = true;
+    custom.add_privileges.clear();
+    p.insert_custom(custom);
+    let ChildDecision::Profile { profile, .. } = s.child(&debugger_host(), &c, at(60)) else {
+        panic!("expected a profile");
+    };
+    assert!(!profile.requirements.mfa);
+    assert!(
+        profile
+            .add_privileges
+            .contains(&Privilege::SeDebugPrivilege)
+    );
 }
 
 #[test]
@@ -362,8 +520,11 @@ fn acceptance_standard_user_debugs_in_ide_without_prompt() {
     assert!(session.ends_at.is_none());
 
     // Debugger host: SeDebugPrivilege, medium integrity, no Administrators.
-    let host = session.child(&debugger_host(), &p, &c, at(60));
-    let ChildDecision::Profile(ref hp) = host else {
+    let host = session.child(&debugger_host(), &c, at(60));
+    let ChildDecision::Profile {
+        profile: ref hp, ..
+    } = host
+    else {
         panic!("debugger host should get a profile, got {host:?}");
     };
     assert_eq!(hp.name, "dev_debugger");
@@ -373,7 +534,7 @@ fn acceptance_standard_user_debugs_in_ide_without_prompt() {
     assert!(!token.administrators);
 
     // cmd.exe from the IDE: re-evaluated from the standard token.
-    let cmd = session.child(&shell(), &p, &c, at(60));
+    let cmd = session.child(&shell(), &c, at(60));
     assert_eq!(cmd, ChildDecision::Reevaluate);
     assert!(cmd.token().is_standard());
     assert!(!cmd.token().has(Privilege::SeDebugPrivilege));
@@ -393,7 +554,7 @@ fn an_unsigned_lookalike_debugger_host_gets_nothing() {
     )
     .unwrap();
     let fake = AppIdentity::unsigned("exdbghost.exe");
-    assert_eq!(session.child(&fake, &p, &c, T0), ChildDecision::Reevaluate);
+    assert_eq!(session.child(&fake, &c, T0), ChildDecision::Reevaluate);
 }
 
 #[test]
@@ -453,20 +614,17 @@ fn elevated_ide_session_children_inherit_matching_only_and_expire() {
     assert!(!s.token().has(Privilege::SeDebugPrivilege));
 
     for child in [debugger_host(), build_engine()] {
-        match s.child(&child, &p, &c, at(HOUR)) {
-            ChildDecision::Profile(pr) => assert_eq!(pr.name, "reduced_admin"),
+        match s.child(&child, &c, at(HOUR)) {
+            ChildDecision::Profile { profile, .. } => assert_eq!(profile.name, "reduced_admin"),
             other => panic!("expected inherit, got {other:?}"),
         }
     }
-    assert_eq!(
-        s.child(&shell(), &p, &c, at(HOUR)),
-        ChildDecision::Reevaluate
-    );
+    assert_eq!(s.child(&shell(), &c, at(HOUR)), ChildDecision::Reevaluate);
 
     assert!(s.is_active(at(8 * HOUR - 1)));
     assert!(!s.is_active(at(8 * HOUR)));
     assert_eq!(
-        s.child(&debugger_host(), &p, &c, at(8 * HOUR)),
+        s.child(&debugger_host(), &c, at(8 * HOUR)),
         ChildDecision::SessionExpired
     );
     assert!(ChildDecision::SessionExpired.token().is_standard());
@@ -610,17 +768,34 @@ fn url_acl_reservations_are_local_only() {
         .validate(None)
     };
     assert!(ok("http://localhost:80/").is_ok());
-    assert!(ok("https://+:443/api/").is_ok());
+    assert!(ok("https://localhost:443/api/").is_ok());
+    assert!(ok("https://+:8443/api/").is_ok());
+    assert!(ok("http://*:1024/").is_ok());
     assert!(ok("http://app.localhost:8080/").is_ok());
-    assert!(matches!(
-        ok("http://example.org:80/"),
-        Err(DevTaskError::HostNotLocal(_))
-    ));
+    for not_local in [
+        "http://example.org:80/",
+        // A wildcard on a privileged port takes every host name there.
+        "http://+:80/",
+        "https://+:443/api/",
+        "http://*:1023/",
+    ] {
+        assert!(
+            matches!(ok(not_local), Err(DevTaskError::HostNotLocal(_))),
+            "{not_local}"
+        );
+    }
     for bad in [
         "ftp://localhost:21/",
         "http://localhost/",
         "http://localhost:80",
         "http://localhost:0/",
+        "http://localhost:00/",
+        "http://localhost:080/",
+        "http://localhost:+80/",
+        "http://localhost:-80/",
+        "http://localhost: 80/",
+        "http://localhost:65536/",
+        "http://localhost:/",
         "http://:80/",
     ] {
         assert!(
@@ -733,6 +908,7 @@ fn toggle_request(feature: DevFeature, groups: &[&str]) -> ToggleRequest {
         id: "req-1".into(),
         device_id: "dev-ws-01".into(),
         device_groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        device_is_server: false,
         requested_by: "alice".into(),
         feature,
         justification: "test the filter driver build".into(),
@@ -801,8 +977,9 @@ fn toggle_request_validation() {
 #[test]
 fn developer_mode_activates_with_mfa_or_approval() {
     let pol = TogglePolicy::default();
-    let mut t =
-        DevFeatureToggle::request(toggle_request(DevFeature::DeveloperMode, &[]), &pol).unwrap();
+    let mut req = toggle_request(DevFeature::DeveloperMode, &[]);
+    req.duration_secs = HOUR;
+    let mut t = DevFeatureToggle::request(req, &pol).unwrap();
     assert_eq!(t.activate(T0), Err(ToggleError::ApprovalRequired));
     t.record_mfa();
     t.activate(T0).unwrap();
@@ -816,6 +993,78 @@ fn developer_mode_activates_with_mfa_or_approval() {
     assert!(t.tick(at(2 * 86_400)));
     assert_eq!(t.state, ToggleState::Reverted);
     assert_eq!(t.reverted_at, Some(at(2 * 86_400)));
+}
+
+#[test]
+fn mfa_only_developer_mode_is_a_lightweight_register_entry() {
+    let pol = TogglePolicy::default();
+    let mut req = toggle_request(DevFeature::DeveloperMode, &[]);
+    req.duration_secs = HOUR;
+    let mut t = DevFeatureToggle::request(req, &pol).unwrap();
+    t.record_mfa();
+    t.activate(T0).unwrap();
+    let rec = t.exception_record().unwrap();
+    assert!(rec.lightweight);
+    assert!(rec.approved_by.is_empty());
+    assert_eq!(rec.risk_before, RiskLevel::Medium);
+    let mut register = ExceptionRegister::new();
+    register.insert(rec).unwrap();
+
+    // With an approver it is a full entry.
+    let mut req = toggle_request(DevFeature::DeveloperMode, &[]);
+    req.duration_secs = HOUR;
+    let mut t = DevFeatureToggle::request(req, &pol).unwrap();
+    t.approve("bob", T0).unwrap();
+    t.record_mfa();
+    t.activate(T0).unwrap();
+    let rec = t.exception_record().unwrap();
+    assert!(!rec.lightweight);
+    register.insert(rec).unwrap();
+
+    // Beyond 24 hours MFA alone is not enough: an approver is needed.
+    let mut t =
+        DevFeatureToggle::request(toggle_request(DevFeature::DeveloperMode, &[]), &pol).unwrap();
+    t.record_mfa();
+    assert_eq!(t.activate(T0), Err(ToggleError::ApprovalRequired));
+    let mut req = toggle_request(DevFeature::DeveloperMode, &[]);
+    req.duration_secs = MAX_MFA_ONLY_TOGGLE_SECS;
+    let mut t = DevFeatureToggle::request(req, &pol).unwrap();
+    t.record_mfa();
+    t.activate(T0).unwrap();
+    assert!(t.exception_record().unwrap().lightweight);
+
+    // The register still refuses an unrelated medium-risk entry with no
+    // approver that is not lightweight.
+    let mut rec = t.exception_record().unwrap();
+    rec.id = "other".into();
+    rec.lightweight = false;
+    assert!(register.insert(rec).is_err());
+}
+
+#[test]
+fn server_toggles_are_recorded_as_affecting_servers() {
+    let pol = TogglePolicy::default();
+    let mut req = toggle_request(DevFeature::KernelDebug, &[DRIVER_DEV_GROUP]);
+    req.device_is_server = true;
+    let mut server = DevFeatureToggle::request(req, &pol).unwrap();
+    server.approve("bob", T0).unwrap();
+    server.record_mfa();
+    server.activate(T0).unwrap();
+    let mut ws_req = toggle_request(DevFeature::KernelDebug, &[DRIVER_DEV_GROUP]);
+    ws_req.id = "req-2".into();
+    let mut ws = DevFeatureToggle::request(ws_req, &pol).unwrap();
+    ws.approve("bob", T0).unwrap();
+    ws.record_mfa();
+    ws.activate(T0).unwrap();
+    let mut register = ExceptionRegister::new();
+    register.insert(server.exception_record().unwrap()).unwrap();
+    register.insert(ws.exception_record().unwrap()).unwrap();
+    let ids: Vec<&str> = register
+        .affecting_servers()
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(ids, ["devfeature-req-1"]);
 }
 
 #[test]
@@ -993,11 +1242,9 @@ fn every_weakening_is_flagged_on_a_non_dev_device() {
 
 #[test]
 fn a_toggle_on_a_non_dev_device_still_flags() {
-    let mut t = DevFeatureToggle::request(
-        toggle_request(DevFeature::DeveloperMode, &[]),
-        &TogglePolicy::default(),
-    )
-    .unwrap();
+    let mut req = toggle_request(DevFeature::DeveloperMode, &[]);
+    req.duration_secs = HOUR;
+    let mut t = DevFeatureToggle::request(req, &TogglePolicy::default()).unwrap();
     t.record_mfa();
     t.activate(T0).unwrap();
     let posture = DevFeaturePosture {

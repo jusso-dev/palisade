@@ -14,8 +14,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::builtin_profiles::{ProfileSet, TokenProfile, TokenSpec};
+use super::builtin_profiles::{MAX_RUN_DURATION_SECS, ProfileSet, TokenProfile, TokenSpec};
 use crate::model::{ElevationAuth, Timestamp};
+use crate::ops::fold;
 
 /// An application identity as the agent reports it: the verified signer's
 /// publisher and the version resource's product name.
@@ -54,8 +55,10 @@ impl AppIdentity {
 }
 
 /// Matches an application by publisher and product, the recommended form
-/// (ISM-1471). Both compare case-insensitively after trimming; an unsigned
-/// application never matches.
+/// (ISM-1471). Both compare case-insensitively after trimming, with the
+/// policy crate's Unicode folding ([`fold`]: NFC, then the simple upper-case
+/// mapping), so `Outil Éditeur` matches `outil éditeur`. An unsigned
+/// application, or a blank publisher or product, never matches.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppMatcher {
     /// The verified publisher.
@@ -78,7 +81,7 @@ impl AppMatcher {
     #[must_use]
     pub fn matches(&self, app: &AppIdentity) -> bool {
         let eq = |want: &str, have: Option<&String>| {
-            have.is_some_and(|h| h.trim().eq_ignore_ascii_case(want.trim()))
+            have.is_some_and(|h| fold(h.trim(), false) == fold(want.trim(), false))
         };
         !self.publisher.trim().is_empty()
             && !self.product.trim().is_empty()
@@ -255,6 +258,11 @@ pub struct DevElevationRule {
     pub mode: ElevationMode,
     /// The token profile, by name.
     pub token_profile: String,
+    /// Add the profile's optional groups (such as the performance-log users
+    /// group of `dev_profiler`) to the token. Off by default; the linter
+    /// rejects it for a profile without optional groups.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub optional_groups: bool,
     /// What the user must do to confirm.
     #[serde(default)]
     pub auth: ElevationAuth,
@@ -328,6 +336,14 @@ pub enum LintCode {
     ShellGuardOff,
     /// A zero `run_duration_limit`.
     ZeroRunDuration,
+    /// A `run_duration_limit` above the 24-hour ceiling
+    /// ([`MAX_RUN_DURATION_SECS`]).
+    RunDurationAboveCeiling,
+    /// The rule selects optional groups and the profile has none.
+    NoOptionalGroups(String),
+    /// The profile lists the Administrators SID as an added or optional
+    /// group; administrator rights come from the profile's base token only.
+    AdministratorsGroupInProfile(String),
 }
 
 /// One lint finding.
@@ -410,8 +426,12 @@ pub fn lint_rule(
     {
         out.push(error(LintCode::UnknownCatalogue(name.clone()), "rule"));
     }
-    if rule.run_duration_limit_secs == Some(0) {
-        out.push(error(LintCode::ZeroRunDuration, "rule"));
+    match rule.run_duration_limit_secs {
+        Some(0) => out.push(error(LintCode::ZeroRunDuration, "rule")),
+        Some(limit) if limit > MAX_RUN_DURATION_SECS => {
+            out.push(error(LintCode::RunDurationAboveCeiling, "rule"));
+        }
+        _ => {}
     }
 
     let parent = profiles.get(&rule.token_profile);
@@ -422,6 +442,18 @@ pub fn lint_rule(
         )),
         Some(profile) => {
             check_profile_requirements(rule, profile, "rule", &mut out);
+            if profile.lists_administrators_group() {
+                out.push(error(
+                    LintCode::AdministratorsGroupInProfile(profile.name.clone()),
+                    "rule",
+                ));
+            }
+            if rule.optional_groups && profile.optional_groups.is_empty() {
+                out.push(error(
+                    LintCode::NoOptionalGroups(profile.name.clone()),
+                    "rule",
+                ));
+            }
             if profile.is_admin()
                 && rule.mode == ElevationMode::Always
                 && rule.auth == ElevationAuth::None
@@ -459,6 +491,12 @@ pub fn lint_rule(
             // the rule's own confirmation is all the user did.
             check_profile_requirements(rule, p, &at, &mut out);
             admin_child |= p.is_admin();
+            if child.profile.is_some() && p.lists_administrators_group() {
+                out.push(error(
+                    LintCode::AdministratorsGroupInProfile(p.name.clone()),
+                    &at,
+                ));
+            }
         }
     }
     if admin_child && !rule.shell_guard {
@@ -533,7 +571,14 @@ impl std::error::Error for StartError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChildDecision {
     /// Runs with this profile.
-    Profile(TokenProfile),
+    Profile {
+        /// The profile.
+        profile: TokenProfile,
+        /// The token includes the profile's optional groups: an inheriting
+        /// child keeps the parent rule's selection; a named child profile
+        /// never gets them.
+        optional_groups: bool,
+    },
     /// Runs with the user's standard token.
     Standard,
     /// Evaluated against policy on its own, from the standard token.
@@ -548,7 +593,10 @@ impl ChildDecision {
     #[must_use]
     pub fn token(&self) -> TokenSpec {
         match self {
-            Self::Profile(p) => p.build(false),
+            Self::Profile {
+                profile,
+                optional_groups,
+            } => profile.build(*optional_groups),
             Self::Standard | Self::Reevaluate | Self::SessionExpired => TokenSpec::standard(),
         }
     }
@@ -568,6 +616,10 @@ pub struct ElevatedSession {
     pub ends_at: Option<Timestamp>,
     /// The justification given.
     pub justification: Option<String>,
+    /// The profile of each child rule, in rule order, resolved and checked
+    /// against the grant at start. `None` inherits [`Self::profile`].
+    /// Child decisions use these, never a later profile set.
+    child_profiles: Vec<Option<TokenProfile>>,
 }
 
 impl ElevatedSession {
@@ -623,6 +675,19 @@ impl ElevatedSession {
                 return Err(StartError::DeviceNotInGroup(group.clone()));
             }
         }
+        // The linter rejected unknown child profiles, so each resolves.
+        let mut child_profiles = Vec::with_capacity(rule.children.rules.len());
+        for child in &rule.children.rules {
+            child_profiles.push(match &child.profile {
+                None => None,
+                Some(name) => Some(
+                    profiles
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| StartError::Lint(findings.clone()))?,
+                ),
+            });
+        }
         let ends_at = rule.run_duration_limit_secs.map(|secs| {
             let secs = i64::try_from(secs).unwrap_or(i64::MAX);
             Timestamp(now.0.saturating_add(secs))
@@ -633,6 +698,7 @@ impl ElevatedSession {
             started_at: now,
             ends_at,
             justification,
+            child_profiles,
         })
     }
 
@@ -643,35 +709,40 @@ impl ElevatedSession {
         self.ends_at.is_none_or(|end| now.0 < end.0)
     }
 
-    /// The token of the session's process.
+    /// The token of the session's process, with the profile's optional
+    /// groups when the rule selects them.
     #[must_use]
     pub fn token(&self) -> TokenSpec {
-        self.profile.build(false)
+        self.profile.build(self.rule.optional_groups)
     }
 
-    /// What a child process `child` gets at `now`.
+    /// What a child process `child` gets at `now`. Child profiles are the
+    /// ones resolved and checked against the grant when the session started.
     #[must_use]
     pub fn child(
         &self,
         child: &AppIdentity,
-        profiles: &ProfileSet,
         catalogues: &Catalogues,
         now: Timestamp,
     ) -> ChildDecision {
         if !self.is_active(now) {
             return ChildDecision::SessionExpired;
         }
-        for rule in &self.rule.children.rules {
+        for (rule, bound) in self.rule.children.rules.iter().zip(&self.child_profiles) {
             if catalogues
                 .get(&rule.catalogue)
                 .is_some_and(|c| c.matches(child))
             {
-                let profile = match &rule.profile {
-                    None => Some(self.profile.clone()),
-                    Some(name) => profiles.get(name).cloned(),
+                return match bound {
+                    None => ChildDecision::Profile {
+                        profile: self.profile.clone(),
+                        optional_groups: self.rule.optional_groups,
+                    },
+                    Some(profile) => ChildDecision::Profile {
+                        profile: profile.clone(),
+                        optional_groups: false,
+                    },
                 };
-                // An unknown child profile fails closed to re-evaluation.
-                return profile.map_or(ChildDecision::Reevaluate, ChildDecision::Profile);
             }
         }
         match self.rule.children.otherwise {

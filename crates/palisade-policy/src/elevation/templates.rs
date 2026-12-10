@@ -60,6 +60,7 @@ fn base_rule(id: &str, name: &str, target: RuleTarget, profile: &str) -> DevElev
         target,
         mode: ElevationMode::Always,
         token_profile: profile.to_owned(),
+        optional_groups: false,
         auth: ElevationAuth::None,
         justification_required: false,
         dev_mode_session_only: false,
@@ -202,7 +203,8 @@ pub enum DevTask {
     /// Reserve an HTTP URL prefix for the requesting user (the URL ACL),
     /// so a dev server can listen without running elevated.
     UrlAclReservation {
-        /// The URL prefix, such as `http://+:80/app/`.
+        /// The URL prefix, such as `http://localhost:80/app/` or
+        /// `http://+:8080/app/`.
         url_prefix: String,
     },
     /// Import a localhost development TLS certificate.
@@ -228,10 +230,14 @@ pub enum DevTask {
 /// Why a brokered task is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DevTaskError {
-    /// The URL prefix is not `http(s)://<host>:<port>/<path>/`.
+    /// The URL prefix is not `http(s)://<host>:<port>/<path>/`, with the
+    /// port in canonical decimal (no sign, no leading zero, 1 to 65535).
     BadUrlPrefix(String),
-    /// The URL prefix reserves a wildcard host on a port other than the
-    /// developer's (only `localhost`, `127.0.0.1`, `+` and `*` hosts).
+    /// The host is not a local development host (`localhost`, `*.localhost`,
+    /// `127.0.0.1` or `[::1]`), or is a wildcard (`+` or `*`) on a port
+    /// outside the developer port range ([`DEV_WILDCARD_PORT_MIN`] and up).
+    /// A wildcard matches every host name on its port, so on a privileged
+    /// port it could take traffic meant for the device's own services.
     HostNotLocal(String),
     /// The certificate names a host other than localhost.
     CertificateNotLocal(String),
@@ -260,11 +266,19 @@ impl fmt::Display for DevTaskError {
 
 impl std::error::Error for DevTaskError {}
 
+/// The lowest port a URL ACL may reserve with a wildcard host (`+` or
+/// `*`): the developer port range is the unprivileged ports.
+pub const DEV_WILDCARD_PORT_MIN: u16 = 1024;
+
 fn is_local_host(host: &str) -> bool {
     matches!(
         host.to_ascii_lowercase().as_str(),
         "localhost" | "127.0.0.1" | "[::1]" | "+" | "*"
     ) || host.to_ascii_lowercase().ends_with(".localhost")
+}
+
+fn is_wildcard_host(host: &str) -> bool {
+    matches!(host, "+" | "*")
 }
 
 /// The port of a validated URL prefix.
@@ -279,6 +293,10 @@ fn parse_url_prefix(url: &str) -> Result<(String, u16), DevTaskError> {
     }
     let (authority, _) = rest.split_once('/').ok_or_else(bad)?;
     let (host, port) = authority.rsplit_once(':').ok_or_else(bad)?;
+    // Canonical decimal only: `u16::from_str` also takes `+80` and `080`.
+    if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
     let port: u16 = port.parse().map_err(|_| bad())?;
     if host.is_empty() || port == 0 {
         return Err(bad());
@@ -295,8 +313,10 @@ impl DevTask {
     pub fn validate(&self, justification: Option<&str>) -> Result<(), DevTaskError> {
         match self {
             Self::UrlAclReservation { url_prefix } => {
-                let (host, _port) = parse_url_prefix(url_prefix)?;
-                if !is_local_host(&host) {
+                let (host, port) = parse_url_prefix(url_prefix)?;
+                if !is_local_host(&host)
+                    || (is_wildcard_host(&host) && port < DEV_WILDCARD_PORT_MIN)
+                {
                     return Err(DevTaskError::HostNotLocal(host));
                 }
                 Ok(())

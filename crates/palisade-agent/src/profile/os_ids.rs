@@ -183,3 +183,12 @@ pub const HVCI_SCENARIO: &str =
 pub const CI_CONFIG: &str = r"SYSTEM\CurrentControlSet\Control\CI\Config";
 /// The value under [`CI_CONFIG`] for the vulnerable-driver blocklist.
 pub const VULNERABLE_DRIVER_BLOCKLIST: &str = "VulnerableDriverBlocklistEnable";
+/// The value under [`CURRENT_VERSION`] holding the OS build number, a
+/// string such as `22621`.
+pub const CURRENT_BUILD_NUMBER: &str = "CurrentBuildNumber";
+/// The value under [`CI_POLICY_KEY`] holding the Smart App Control state:
+/// 1 is on (enforced), 2 evaluation, 0 off.
+pub const SMART_APP_CONTROL_STATE: &str = "VerifiedAndReputablePolicyState";
+/// The value under [`CI_POLICY_KEY`] that is 1 when the OS edition runs in
+/// S mode.
+pub const S_MODE_POLICY: &str = "SkuPolicyRequired";

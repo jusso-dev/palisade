@@ -198,11 +198,14 @@ pub struct TokenProfile {
     /// Privileges added to the base token, enabled.
     #[serde(default)]
     pub add_privileges: BTreeSet<Privilege>,
-    /// Group SIDs added to the base token.
+    /// Group SIDs added to the base token. The Administrators SID is never
+    /// added as a group: administrator rights come from [`Self::base`]
+    /// alone, and [`Self::build`] drops it here.
     #[serde(default)]
     pub add_groups: BTreeSet<String>,
     /// Group SIDs a rule may choose to add (for example the performance-log
-    /// users group for `dev_profiler`).
+    /// users group for `dev_profiler`). The Administrators SID is dropped
+    /// here too.
     #[serde(default)]
     pub optional_groups: BTreeSet<String>,
     /// What any rule using this profile must require.
@@ -306,13 +309,26 @@ impl TokenProfile {
             token.privileges.insert(*p, PrivilegeState::Enabled);
         }
         token.integrity = self.integrity;
-        token.added_groups.clone_from(&self.add_groups);
-        if with_optional_groups {
-            token
-                .added_groups
-                .extend(self.optional_groups.iter().cloned());
-        }
+        let optional = self.optional_groups.iter().filter(|_| with_optional_groups);
+        token.added_groups = self
+            .add_groups
+            .iter()
+            .chain(optional)
+            .filter(|sid| !is_administrators_sid(sid))
+            .cloned()
+            .collect();
         token
+    }
+
+    /// Whether the profile lists the Administrators SID among its added or
+    /// optional groups. [`Self::build`] ignores it; the linter reports it
+    /// ([`LintCode::AdministratorsGroupInProfile`](super::rules::LintCode)).
+    #[must_use]
+    pub fn lists_administrators_group(&self) -> bool {
+        self.add_groups
+            .iter()
+            .chain(&self.optional_groups)
+            .any(|sid| is_administrators_sid(sid))
     }
 
     /// Whether the token this profile builds carries administrator rights.
@@ -320,6 +336,11 @@ impl TokenProfile {
     pub fn is_admin(&self) -> bool {
         self.base != TokenBase::Standard
     }
+}
+
+/// Whether `sid` is the Administrators SID (SIDs compare case-insensitively).
+fn is_administrators_sid(sid: &str) -> bool {
+    sid.trim().eq_ignore_ascii_case(ADMINISTRATORS_SID)
 }
 
 fn profile(

@@ -29,9 +29,9 @@ pub use builtin_profiles::{
     builtin_profiles,
 };
 pub use os_features::{
-    DevFeature, DevFeaturePosture, DevFeatureToggle, PostureFinding, PostureReport, PostureSetting,
-    ToggleApproval, ToggleError, TogglePolicy, ToggleRequest, ToggleRequirements, ToggleState,
-    assess_posture, effective_device_risk, is_dev_device,
+    DevFeature, DevFeaturePosture, DevFeatureToggle, MAX_MFA_ONLY_TOGGLE_SECS, PostureFinding,
+    PostureReport, PostureSetting, ToggleApproval, ToggleError, TogglePolicy, ToggleRequest,
+    ToggleRequirements, ToggleState, assess_posture, effective_device_risk, is_dev_device,
 };
 pub use rules::{
     AppIdentity, AppMatcher, BlocklistExceptionHook, Catalogue, CatalogueEntry, Catalogues,
@@ -40,7 +40,7 @@ pub use rules::{
     is_publishable, lint_rule,
 };
 pub use templates::{
-    CertStore, DevTask, DevTaskError, DevTaskTemplate, ServiceOp, builtin_catalogues,
-    builtin_rule_templates, builtin_task_templates, elevated_ide_session, ide_debugging,
-    kernel_tools, standalone_debuggers,
+    CertStore, DEV_WILDCARD_PORT_MIN, DevTask, DevTaskError, DevTaskTemplate, ServiceOp,
+    builtin_catalogues, builtin_rule_templates, builtin_task_templates, elevated_ide_session,
+    ide_debugging, kernel_tools, standalone_debuggers,
 };

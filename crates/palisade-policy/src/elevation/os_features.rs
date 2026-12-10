@@ -29,6 +29,11 @@ use crate::model::Timestamp;
 pub const MAX_TOGGLE_SECS: i64 = 30 * 86_400;
 /// The longest a high-risk boot-configuration toggle may stay on: 7 days.
 pub const MAX_HIGH_RISK_TOGGLE_SECS: i64 = 7 * 86_400;
+/// The longest a toggle may stay on with MFA and no approver: 24 hours.
+/// Such a toggle is recorded as a lightweight, short-lived exception
+/// ([`ExceptionRecord::lightweight`]), which the register accepts without an
+/// approver; anything longer needs an approver.
+pub const MAX_MFA_ONLY_TOGGLE_SECS: i64 = 86_400;
 
 /// A governed OS developer feature.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -121,7 +126,8 @@ pub struct ToggleRequirements {
     pub approval: bool,
     /// The requester must pass MFA.
     pub mfa: bool,
-    /// Either an approver or MFA will do.
+    /// Either an approver or MFA will do. MFA alone covers at most
+    /// [`MAX_MFA_ONLY_TOGGLE_SECS`]; a longer toggle needs an approver.
     pub approval_or_mfa: bool,
     /// The device must be in this group.
     pub device_group: Option<String>,
@@ -148,6 +154,10 @@ pub struct ToggleRequest {
     pub device_id: String,
     /// The device's groups when requested.
     pub device_groups: Vec<String>,
+    /// The device is a server, for the exception register's E17 server
+    /// scope ([`ExceptionRecord::affects_servers`]).
+    #[serde(default)]
+    pub device_is_server: bool,
     /// The requesting user.
     pub requested_by: String,
     /// The feature.
@@ -373,7 +383,10 @@ impl DevFeatureToggle {
         if req.mfa && !self.approval.mfa_passed {
             return Err(ToggleError::MfaRequired);
         }
-        if req.approval_or_mfa && !approved && !self.approval.mfa_passed {
+        if req.approval_or_mfa
+            && !approved
+            && (!self.approval.mfa_passed || self.request.duration_secs > MAX_MFA_ONLY_TOGGLE_SECS)
+        {
             return Err(ToggleError::ApprovalRequired);
         }
         self.state = ToggleState::On;
@@ -433,7 +446,9 @@ impl DevFeatureToggle {
     }
 
     /// The exception-register entry recording this toggle (#124, #172).
-    /// `None` until it has been turned on.
+    /// `None` until it has been turned on. A toggle turned on with MFA and
+    /// no approver (at most [`MAX_MFA_ONLY_TOGGLE_SECS`]) is recorded as
+    /// lightweight, the register's short-lived class that needs no approver.
     #[must_use]
     pub fn exception_record(&self) -> Option<ExceptionRecord> {
         let on_at = self.on_at?;
@@ -466,7 +481,7 @@ impl DevFeatureToggle {
                 self.request.device_id
             ),
             scope_summary: format!("device:{}", self.request.device_id),
-            affects_servers: false,
+            affects_servers: self.request.device_is_server,
             justification: self.request.justification.clone(),
             compensating_controls: controls,
             risk_before: risk,
@@ -483,8 +498,16 @@ impl DevFeatureToggle {
             ticket_ref: self.request.ticket_ref.clone(),
             status,
             last_used_at: None,
-            lightweight: false,
+            lightweight: self.is_mfa_only(),
         })
+    }
+
+    /// Whether the toggle was turned on with MFA alone, within the
+    /// short-lived limit, and no approver.
+    fn is_mfa_only(&self) -> bool {
+        self.approval.approver.is_none()
+            && self.approval.mfa_passed
+            && self.request.duration_secs <= MAX_MFA_ONLY_TOGGLE_SECS
     }
 }
 
