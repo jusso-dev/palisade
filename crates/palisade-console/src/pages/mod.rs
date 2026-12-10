@@ -7,4 +7,5 @@ pub mod events;
 pub mod files;
 pub mod login;
 pub mod policies;
+pub mod reports;
 pub mod settings;

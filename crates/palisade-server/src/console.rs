@@ -68,6 +68,8 @@ use crate::mgmt::routes::{
 };
 
 /// Cookie name used for pre-login double-submit CSRF verification on `POST /login`.
+mod reports;
+
 const LOGIN_CSRF_COOKIE: &str = "palisade_login_csrf";
 
 /// Mounts all server-rendered `palisade-console` HTML pages and hashed static
@@ -86,6 +88,11 @@ pub fn router(state: MgmtState) -> Router {
         .route("/settings", get(console_settings))
         .route("/messages", get(console_messages))
         .route("/branding", get(console_branding))
+        .route("/reports", get(console_reports_root))
+        .route("/reports/executive", get(reports::console_report_executive))
+        .route("/reports/readiness", get(reports::console_report_readiness))
+        .route("/reports/agents", get(reports::console_report_agents))
+        .route("/reports/e8", get(reports::console_report_e8))
         .route("/static/{hash}/{file}", get(static_hashed_asset))
         .route("/assets/{file}", get(assets_file))
         .layer(middleware::from_fn_with_state(
@@ -676,6 +683,10 @@ async fn console_dashboard(
     };
 
     html_response(StatusCode::OK, render_dashboard_page(&ctx, &view))
+}
+
+async fn console_reports_root() -> Response {
+    Redirect::to("/reports/executive").into_response()
 }
 
 async fn console_computers(
@@ -1654,6 +1665,10 @@ mod tests {
             "/settings",
             "/messages",
             "/branding",
+            "/reports/executive",
+            "/reports/readiness",
+            "/reports/agents",
+            "/reports/e8",
         ] {
             let res = app
                 .clone()
@@ -1684,6 +1699,12 @@ mod tests {
             .unwrap();
             if path == "/computers" {
                 assert!(html.contains("WS-LIVE-01"), "live computer missing");
+            }
+            if path == "/reports/e8" {
+                assert!(html.contains("ISM-0843"), "posture grid missing");
+            }
+            if path == "/reports/agents" {
+                assert!(html.contains("Windows 11 Enterprise"), "live OS missing");
             }
         }
 
