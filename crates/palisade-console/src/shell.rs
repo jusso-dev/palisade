@@ -700,6 +700,23 @@ pub fn visible_nav_groups(ctx: &ConsoleContext) -> Vec<NavGroup> {
         });
     }
 
+    // Reports (#214)
+    let report_items: Vec<NavItem> = crate::pages::reports::ReportTab::ALL
+        .into_iter()
+        .filter(|tab| ctx.can(tab.required_permission()))
+        .map(|tab| NavItem {
+            href: tab.path(),
+            label: ctx.t(tab.title_key()),
+            badge: None,
+        })
+        .collect();
+    if !report_items.is_empty() {
+        groups.push(NavGroup {
+            title: ctx.t("nav-reports"),
+            items: report_items,
+        });
+    }
+
     // Settings
     if ctx.can_any(&[
         "tenant.update",

@@ -740,6 +740,75 @@ code.mono {
   background: var(--chart-1);
 }
 
+/* Report dashboards (#214): SVG charts sized by attributes, no inline style */
+.bar-svg {
+  display: block;
+  width: 100%;
+  height: 12px;
+}
+
+.bar-svg-track {
+  fill: var(--bg-surface-muted);
+}
+
+.bar-svg-fill {
+  fill: var(--chart-1);
+}
+
+.bar-cell {
+  display: grid;
+  grid-template-columns: minmax(60px, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.sparkline {
+  display: inline-block;
+  width: 96px;
+  height: 24px;
+  vertical-align: middle;
+}
+
+.sparkline polyline {
+  fill: none;
+  stroke: var(--chart-1);
+  stroke-width: 2;
+}
+
+.table-caption {
+  caption-side: top;
+  text-align: start;
+  font-weight: 600;
+  color: var(--fg-secondary);
+  padding-block-end: 6px;
+}
+
+.notice-info {
+  border-inline-start: 4px solid var(--status-info-fg);
+}
+
+.notice-warn {
+  border-inline-start: 4px solid var(--status-warn-fg);
+}
+
+.notice-danger {
+  border-inline-start: 4px solid var(--status-danger-fg);
+}
+
+.risk-list {
+  margin: 0;
+  padding-inline-start: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  margin-block: 8px;
+}
+
 /* Dialog Designer Preview (#147) */
 .dialog-preview-stage {
   border: 1px solid var(--border-strong);
@@ -850,5 +919,30 @@ code.mono {
 
   .two-col {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Printable reports (#214) */
+@media print {
+  .sidebar,
+  .topbar,
+  .breadcrumbs,
+  .skip-link,
+  .no-print {
+    display: none !important;
+  }
+
+  .app-shell {
+    display: block;
+  }
+
+  .card,
+  .kpi-card {
+    box-shadow: none;
+    break-inside: avoid;
+  }
+
+  details > :not(summary) {
+    display: block;
   }
 }

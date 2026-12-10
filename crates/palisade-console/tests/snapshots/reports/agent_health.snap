@@ -1,0 +1,188 @@
+---
+source: crates/palisade-console/tests/reports.rs
+---
+<div class="page-header">
+<div>
+<h1 class="page-title">Agent &amp; Fleet Health</h1>
+<p class="page-subtitle">10 computers in scope</p>
+</div>
+</div>
+<nav class="tabs no-print" aria-label="Reports">
+<a class="tab-link" href="/reports/executive">Executive Summary</a>
+<a class="tab-link" href="/reports/readiness">Enforcement Readiness</a>
+<a class="tab-link" href="/reports/agents" aria-current="page">Agent &amp; Fleet Health</a>
+<a class="tab-link" href="/reports/e8">Essential Eight Posture</a>
+</nav>
+<section class="kpi-grid" aria-label="Fleet health indicators">
+<div class="kpi-card">
+<div class="kpi-label">Policy revision behind</div>
+<div class="kpi-value">2</div>
+<div class="kpi-meta">
+<span>
+<span class="badge badge-warn">Attention</span> <a href="/computers?q=Policy revision behind">View computers</a>
+</span>
+</div>
+</div>
+<div class="kpi-card">
+<div class="kpi-label">Disabled or unmanaged agents</div>
+<div class="kpi-value">0</div>
+<div class="kpi-meta">
+<span>
+<span class="badge badge-ok">Clear</span> View computers</span>
+</div>
+</div>
+<div class="kpi-card">
+<div class="kpi-label">Override codes and maintenance windows active</div>
+<div class="kpi-value">1</div>
+<div class="kpi-meta">
+<span>
+<span class="badge badge-warn">Attention</span> <a href="/computers?q=Override codes and maintenance windows active">View computers</a>
+</span>
+</div>
+</div>
+</section>
+<div class="two-col">
+<section class="card">
+<h2 class="card-title">Agent versions</h2>
+<div class="bar-chart" aria-hidden="true">
+<div class="bar-row">
+<span>1.2.0</span>
+<svg class="bar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<rect class="bar-svg-track" width="100" height="8">
+</rect>
+<rect class="bar-svg-fill" width="100" height="8">
+</rect>
+</svg>
+<span>8</span>
+</div>
+<div class="bar-row">
+<span>1.1.0</span>
+<svg class="bar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<rect class="bar-svg-track" width="100" height="8">
+</rect>
+<rect class="bar-svg-fill" width="25" height="8">
+</rect>
+</svg>
+<span>2</span>
+</div>
+</div>
+<details>
+<summary>Data table</summary>
+<div class="table-wrap">
+<table class="data-table">
+<caption class="table-caption">Agent versions</caption>
+<thead>
+<tr>
+<th scope="col">Label</th>
+<th scope="col">Computers</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<a href="/computers?q=1.2.0">1.2.0</a>
+</td>
+<td>8</td>
+</tr>
+<tr>
+<td>
+<a href="/computers?q=1.1.0">1.1.0</a>
+</td>
+<td>2</td>
+</tr>
+</tbody>
+</table>
+</div>
+</details>
+</section>
+<section class="card">
+<h2 class="card-title">Operating systems</h2>
+<div class="bar-chart" aria-hidden="true">
+<div class="bar-row">
+<span>Windows 11 Enterprise</span>
+<svg class="bar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<rect class="bar-svg-track" width="100" height="8">
+</rect>
+<rect class="bar-svg-fill" width="100" height="8">
+</rect>
+</svg>
+<span>10</span>
+</div>
+</div>
+<details>
+<summary>Data table</summary>
+<div class="table-wrap">
+<table class="data-table">
+<caption class="table-caption">Operating systems</caption>
+<thead>
+<tr>
+<th scope="col">Label</th>
+<th scope="col">Computers</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<a href="/computers?q=Windows 11 Enterprise">Windows 11 Enterprise</a>
+</td>
+<td>10</td>
+</tr>
+</tbody>
+</table>
+</div>
+</details>
+</section>
+<section class="card">
+<h2 class="card-title">Enforcement modes</h2>
+<div class="bar-chart" aria-hidden="true">
+<div class="bar-row">
+<span>enforce</span>
+<svg class="bar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<rect class="bar-svg-track" width="100" height="8">
+</rect>
+<rect class="bar-svg-fill" width="100" height="8">
+</rect>
+</svg>
+<span>7</span>
+</div>
+<div class="bar-row">
+<span>audit</span>
+<svg class="bar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<rect class="bar-svg-track" width="100" height="8">
+</rect>
+<rect class="bar-svg-fill" width="42" height="8">
+</rect>
+</svg>
+<span>3</span>
+</div>
+</div>
+<details>
+<summary>Data table</summary>
+<div class="table-wrap">
+<table class="data-table">
+<caption class="table-caption">Enforcement modes</caption>
+<thead>
+<tr>
+<th scope="col">Label</th>
+<th scope="col">Computers</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<a href="/computers?q=enforce">enforce</a>
+</td>
+<td>7</td>
+</tr>
+<tr>
+<td>
+<a href="/computers?q=audit">audit</a>
+</td>
+<td>3</td>
+</tr>
+</tbody>
+</table>
+</div>
+</details>
+</section>
+</div>
