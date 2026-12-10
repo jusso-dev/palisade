@@ -445,7 +445,7 @@ fn client_with_provider(
 fn default_client(root_der: &[u8], identity: Option<(Vec<Vec<u8>>, &Pkcs8)>) -> Arc<ClientConfig> {
     client_with_provider(
         root_der,
-        rustls::crypto::ring::default_provider(),
+        palisade_server::tls::ring_provider(),
         rustls::DEFAULT_VERSIONS,
         identity,
     )
@@ -711,7 +711,7 @@ async fn mtls_listener_rejects_tls10_tls11_weak_suites_and_untrusted_clients() {
             cs::TLS13_CHACHA20_POLY1305_SHA256,
             cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
         ],
-        ..rustls::crypto::ring::default_provider()
+        ..palisade_server::tls::ring_provider()
     };
     let chacha_cfg = client_with_provider(
         &fixture.root_der,
@@ -799,7 +799,7 @@ async fn asd_strict_enforces_p384_and_aes256_gcm_sha384_only() {
             cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         ],
         kx_groups: vec![kx::SECP384R1],
-        ..rustls::crypto::ring::default_provider()
+        ..palisade_server::tls::ring_provider()
     };
     let aes128_cfg = client_with_provider(
         &fixture.root_der,
@@ -818,7 +818,7 @@ async fn asd_strict_enforces_p384_and_aes256_gcm_sha384_only() {
     let x25519_only = CryptoProvider {
         cipher_suites: vec![cs::TLS13_AES_256_GCM_SHA384],
         kx_groups: vec![kx::X25519],
-        ..rustls::crypto::ring::default_provider()
+        ..palisade_server::tls::ring_provider()
     };
     let x25519_cfg = client_with_provider(
         &fixture.root_der,
@@ -840,7 +840,7 @@ async fn asd_strict_enforces_p384_and_aes256_gcm_sha384_only() {
             cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
         ],
         kx_groups: vec![kx::SECP256R1],
-        ..rustls::crypto::ring::default_provider()
+        ..palisade_server::tls::ring_provider()
     };
     let p256_cfg =
         client_with_provider(&fixture.root_der, p256_only, rustls::DEFAULT_VERSIONS, None);
@@ -855,7 +855,7 @@ async fn asd_strict_enforces_p384_and_aes256_gcm_sha384_only() {
     let strict_tls13 = CryptoProvider {
         cipher_suites: vec![cs::TLS13_AES_256_GCM_SHA384],
         kx_groups: vec![kx::SECP384R1],
-        ..rustls::crypto::ring::default_provider()
+        ..palisade_server::tls::ring_provider()
     };
     let cfg13 = client_with_provider(
         &fixture.root_der,
@@ -874,7 +874,7 @@ async fn asd_strict_enforces_p384_and_aes256_gcm_sha384_only() {
     let strict_tls12 = CryptoProvider {
         cipher_suites: vec![cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384],
         kx_groups: vec![kx::SECP384R1],
-        ..rustls::crypto::ring::default_provider()
+        ..palisade_server::tls::ring_provider()
     };
     let cfg12 = client_with_provider(
         &fixture.root_der,

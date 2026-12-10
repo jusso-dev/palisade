@@ -148,6 +148,23 @@ pub fn provider() -> CryptoProvider {
     provider_for(CryptoProfile::Default)
 }
 
+/// The full `ring` provider, before any profile restricts it.
+///
+/// rustls 0.23.48 deprecates `ring::default_provider` because `ring` has no
+/// post-quantum key exchange. ADR 0008 keeps `ring` as the provider, and every
+/// profile names its key exchange groups explicitly, so the deprecation does
+/// not change what Palisade negotiates. Adding a post-quantum group needs a
+/// superseding ADR. This is the only call to the deprecated function in the
+/// agent; its tests use it too.
+#[expect(
+    deprecated,
+    reason = "ADR 0008 keeps ring; key exchange groups are an explicit allowlist"
+)]
+#[must_use]
+pub fn ring_provider() -> CryptoProvider {
+    ring::default_provider()
+}
+
 /// The restricted `ring` TLS provider for `profile` (#223).
 #[must_use]
 pub fn provider_for(profile: CryptoProfile) -> CryptoProvider {
@@ -164,7 +181,7 @@ pub fn provider_for(profile: CryptoProfile) -> CryptoProvider {
                 cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
             ],
             kx_groups: vec![kx::X25519, kx::SECP256R1, kx::SECP384R1],
-            ..ring::default_provider()
+            ..ring_provider()
         },
         CryptoProfile::AsdStrict => CryptoProvider {
             cipher_suites: vec![
@@ -173,7 +190,7 @@ pub fn provider_for(profile: CryptoProfile) -> CryptoProvider {
                 cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
             ],
             kx_groups: vec![kx::SECP384R1],
-            ..ring::default_provider()
+            ..ring_provider()
         },
     }
 }

@@ -128,6 +128,7 @@ Dependabot's `clap` 4.6.10, `toml` 1.2.3 (#406) and `miniz_oxide` 0.9.1 (#407) m
 Enrolment and check-in (#223) made `base64` (already vetted through imported audits) and `zeroize`
 normal dependencies of `palisade-proto`, and so of the agent.
 `base64` 0.23.1 (#463, replacing Dependabot #436–#438) is exempted with a note: its new SIMD `unsafe` sits behind the default `simd-unsafe` feature, which the workspace leaves off; `sqlx-core` still pulls 0.22.1, so `base64` is in two versions until sqlx moves.
+Dependabot's minor and patch group #598 moved the exemptions of `jiff`, `jiff-core`, `jiff-static`, `prost`, `prost-derive`, `rcgen`, `rustls`, `tonic` and `tonic-prost` to the new versions, with a note that names the PR; none adds `unsafe` or changes a build script. `rustls` 0.23.48 deprecates its `ring` provider for lacking post-quantum key exchange. Palisade keeps `ring` (ADR 0008), so each crate calls the deprecated function once, in a helper marked `#[expect(deprecated)]`.
 The exemptions are the backlog.
 Each one is removed when the crate is audited, or when an imported audit covers it
 (`cargo vet prune` removes exemptions that are no longer needed).

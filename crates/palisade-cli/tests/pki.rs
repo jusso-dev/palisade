@@ -36,10 +36,20 @@ use palisade_proto::policy_bundle::EffectiveMode;
 use palisade_proto::policy_bundle::envelope::{
     Agent, Envelope, SignatureError, verify as verify_policy,
 };
-use rustls::crypto::ring::default_provider;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{CertificateError, Error as TlsError, RootCertStore};
+
+/// The full `ring` provider. rustls 0.23.48 deprecates it for lacking
+/// post-quantum key exchange; ADR 0008 keeps `ring`, and these tests only
+/// verify certificate chains, which no key exchange group affects.
+#[expect(
+    deprecated,
+    reason = "ADR 0008 keeps ring; chain checks use no key exchange"
+)]
+fn default_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
 
 const BIN: &str = env!("CARGO_BIN_EXE_pal");
 const DAY_MICROS: i64 = 86_400 * 1_000_000;

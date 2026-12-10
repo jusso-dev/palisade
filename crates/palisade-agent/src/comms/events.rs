@@ -542,7 +542,7 @@ mod tests {
         let endpoint = Endpoint::parse("https://test.invalid").unwrap();
         let tls = Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                crate::comms::tls::ring_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
