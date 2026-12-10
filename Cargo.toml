@@ -112,7 +112,7 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash
 schemars = { version = "1.2.3", default-features = false, features = ["derive"] }
 self_cell = { version = "1.3.0", default-features = false }
 semver = { version = "1.0.28", default-features = false }
-serde = { version = "1.0.229", default-features = false, features = ["alloc", "derive"] }
+serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
 sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.0", default-features = false }
