@@ -28,6 +28,7 @@ pub mod inventory;
 pub(crate) mod ipc;
 pub mod learning;
 pub mod lifecycle;
+pub mod lineage;
 pub mod logfile;
 pub mod mode;
 pub mod native;
