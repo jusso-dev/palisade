@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["KNOWN_GOOD_CONFIDENCE","MAX_LIST_BYTES"],"enum":["ListFormat"],"fn":["parse_list"],"struct":["FleetPrevalence","KnownGoodSet","ListEntry","LocalList"]};

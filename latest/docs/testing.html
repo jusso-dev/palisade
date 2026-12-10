@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fde70f1b.js";
+            window.path_to_searchindex_js = "../searchindex-1444581f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-e1e50b9a.js"></script>
@@ -1494,7 +1494,7 @@ in this test.</p>
 <tr><td>G004</td><td>Block</td><td>Filename, unsigned version text or package family alone</td><td>Publisher and product together</td></tr>
 <tr><td>G005</td><td>Hold</td><td>Bare publisher</td><td>Publisher with product, or a broad-trust exception</td></tr>
 <tr><td>G005b</td><td>Block</td><td>Restricted bare publisher, including one also on the broad-trust list</td><td>Same broad-trust publisher before restriction</td></tr>
-<tr><td>G006</td><td>Hold</td><td>Masquerade score of 50 on an additional file matched by a publisher proposal</td><td>Same proposal at 49, or exact hash excluding the flagged file</td></tr>
+<tr><td>G006</td><td>Hold</td><td>Masquerade score of 50 on an additional file matched by a publisher proposal, or a suspicious or malicious combined reputation on a covered file</td><td>Same proposal at 49, or exact hash excluding the flagged file; reputation clean, unknown or pua</td></tr>
 <tr><td>G007</td><td>Block</td><td>Proposed hash denied by the current policy</td><td>Current deny names a different hash</td></tr>
 <tr><td>G008</td><td>Warn</td><td>Other product or more additional matches than the limit</td><td>Same product with additional matches exactly at the limit</td></tr>
 <tr><td>G009</td><td>Block</td><td>MD5 or SHA-1 alone</td><td>SHA-256</td></tr>

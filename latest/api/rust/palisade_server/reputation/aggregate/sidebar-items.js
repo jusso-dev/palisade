@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["combine"],"struct":["Aggregate","Settings"]};

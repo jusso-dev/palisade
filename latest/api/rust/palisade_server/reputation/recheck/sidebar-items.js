@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FILE_REPUTATION","REPUTATION_CHANGED"],"fn":["allowing_rules","block_rule","changes","due"],"struct":["AllowingRule","FileReputation","ReputationChanged","VerdictLine"]};

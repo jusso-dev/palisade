@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-fde70f1b.js";
+            window.path_to_searchindex_js = "../../searchindex-1444581f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-e1e50b9a.js"></script>
@@ -691,7 +691,7 @@ are set and again when they are read.</p>
 <tr><td>G004</td><td>Identity is only a name or version-resource text</td><td>block</td><td>block</td></tr>
 <tr><td>G005</td><td>Publisher without product</td><td>hold</td><td>hold</td></tr>
 <tr><td>G005b</td><td>Publisher without product, for a restricted publisher</td><td>block</td><td>block</td></tr>
-<tr><td>G006</td><td>A covered file looks like a masquerade</td><td>hold</td><td>hold</td></tr>
+<tr><td>G006</td><td>A covered file looks like a masquerade, or advisory reputation rates it suspicious or malicious</td><td>hold</td><td>hold</td></tr>
 <tr><td>G007</td><td>Would allow something a deny rule in force blocks</td><td>block</td><td>block</td></tr>
 <tr><td>G008</td><td>Allows more than 50 other repository files, or files of another product</td><td>hold</td><td>warn</td></tr>
 <tr><td>G009</td><td>SHA-1 or MD5 only</td><td>block</td><td>block</td></tr>
@@ -710,8 +710,8 @@ are set and again when they are read.</p>
 </div>
 <p>Unknown facts count against the rule: an unproven ACL is user-writable, an unknown volume is
 removable, and a change that was not replayed is held. Approval rechecks G003 against the
-destination group's current settings. G006 uses the masquerade score until advisory reputation
-(E16) is available.</p>
+destination group's current settings. G006 uses the masquerade score and, when looked up,
+advisory file reputation (see <a href="#file-reputation">File reputation</a>).</p>
 <p><code>recommend::change</code> turns accepted rules into a <strong>draft</strong>: a copy of the published policy at the
 next revision with the rules in a tagged "Recommended rules" allowlist, validated, to go through
 the normal publish path. A published policy is never edited in place. <code>revert</code> is the forward
@@ -767,6 +767,45 @@ the next run, and applied rules stay until they are reverted.</p>
 (<code>0005_recommendation_review.sql</code>): items, an append-only history and the change records, all
 tenant-scoped with row-level security. A write is refused if the item changed since it was read,
 and a change can be reverted only once.</p>
+<h2 id="file-reputation"><a class="header" href="#file-reputation">File reputation</a></h2>
+<p><code>reputation</code> (#206) asks pluggable file reputation lookup providers what they know about a file
+hash, and folds their answers into one <strong>advisory</strong> status. Reputation informs review, alerts and
+reports. It is never a reason to allow execution: a cloud-reputation check is not application
+control (Essential Eight).</p>
+<ul>
+<li><strong>Providers</strong> implement <code>ReputationProvider</code> (<code>id</code>, <code>kind</code>, <code>supports</code>, <code>rate_limit</code>, <code>health</code>,
+<code>lookup</code>). Built in: <code>rest_hash_lookup</code> (an <code>https</code> URL template with <code>{hash}</code> or <code>{hashes}</code>,
+an auth header from the secret store, per-minute and per-day limits, and a JSONPath-style
+response mapping), <code>local_list</code> (CSV or JSON known-bad and known-good lists, pinned by SHA-256),
+<code>known_good_set</code> (a reference set of known software, <code>clean</code> with confidence 30: known is not
+safe), and <code>fleet_prevalence</code> (hosts seen and first seen across the tenant, no opinion).</li>
+<li><strong>Verdicts</strong> carry status (<code>clean</code>, <code>unknown</code>, <code>pua</code>, <code>suspicious</code>, <code>malicious</code>), confidence,
+detections (<code>matched/total</code>), threat names, first and last seen, prevalence and a provider
+reference. The combined status is the worst counted one (<code>malicious &gt; suspicious &gt; pua &gt; unknown &gt; clean</code>); a verdict counts when its confidence times its provider's weight reaches
+<code>min_confidence</code> (30). Disagreements are recorded.</li>
+<li><strong>Cache</strong>: table <code>reputation_cache</code> (migration 0048), every answer including <code>unknown</code>.
+Default TTLs: clean 7 days, unknown and suspicious 1 day, malicious 30 days; a provider's own
+shorter TTL wins. Answers from public providers are shared across tenants only through
+<code>reputation_cache_shared</code>, and only between tenants that set <code>share_public_results</code>.</li>
+<li><strong>Scheduling</strong>: a token bucket per provider for the per-minute limit, a per-day quota that
+resets at UTC midnight, and a circuit breaker (5 failures open it for 60 s). Files over the
+limit are returned as deferred. A provider failing for 30 minutes is reported <code>down</code>, and an
+exhausted quota is reported until it resets.</li>
+<li><strong>Privacy</strong>: providers receive <code>FileHash</code> values only (SHA-256, and SHA-1 or MD5 when a provider
+needs them), so names, paths and contents cannot reach them. URL templates must be <code>https</code> to
+a public host, with no user information and no other placeholder, and the transport refuses
+non-public resolved addresses. File upload is off by default and needs the tenant setting, a
+per-file administrator approval and a size limit (5 MiB); every permitted upload is audited.</li>
+<li><strong>Consumers</strong>: <code>file.reputation</code> events and approval panels show each verdict and detection
+ratio; G006 holds a recommendation covering a suspicious or malicious file; re-checks of
+allowed hashes (weekly by default) raise <code>detection.reputation.changed</code> with every rule that
+allows a file that turned malicious.</li>
+<li><strong>Guardrail</strong>: the policy model has no reputation field, so no rule can test it, and
+reputation-based auto-approval is not offered. The optional <code>block_on_malicious</code> tenant setting
+generates a deny rule with its provenance in the justification, never an allow.</li>
+</ul>
+<p>Wiring the lookup triggers (first sighting, approval-request creation, console and the periodic
+re-check), the Postgres store and the production HTTPS transport into <code>serve</code> is follow-up work.</p>
 <h2 id="known-application-catalogue"><a class="header" href="#known-application-catalogue">Known-application catalogue</a></h2>
 <p><code>palisade_server::catalogue</code> (<a href="https://github.com/jusso-dev/palisade/issues/78">#78</a>) reads a
 community-maintained catalogue of well-known applications, <code>palisade.catalogue.v1</code> (the JSON form

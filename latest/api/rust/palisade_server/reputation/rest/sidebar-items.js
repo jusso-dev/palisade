@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_RESPONSE_BYTES"],"fn":["check_resolved"],"struct":["HttpResponse","OutboundRequest","ResponseMapping","RestConfig","RestProvider","StatusMap"],"trait":["Transport"]};
