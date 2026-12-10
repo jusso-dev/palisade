@@ -1,7 +1,7 @@
 # 0013. Protected process light feasibility
 
-- Status: proposed
-- Date: 2026-11-23
+- Status: superseded by 0021
+- Date: 2026-12-11
 - Deciders: Palisade maintainer
 
 ## Context
@@ -131,3 +131,5 @@ on throwaway VMs, never on runner hosts.
 
 - Issues #20, #221 (PPL spike), #220 (tamper protection), #112 (driver signing), #85 (signed
   native policies), #219 (threat model), #224 (key custody). Epics #8, #18.
+- Superseded by [0021](0021-protected-process-light.md), which records the outcome of the #221
+  investigation.

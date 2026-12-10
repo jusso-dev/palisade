@@ -363,6 +363,7 @@ The service host is platform-independent and builds and tests on Linux, other de
 
 - `test-util`: the fake agent (`--simulate`) and the `simulate` module, built on `palisade-core`'s platform mocks. For development builds only, never a release build ([docs/workspace.md](../../docs/workspace.md#feature-flags)). Without it, `--simulate` exits with a message saying how to build it.
 - `fault-inject`: deterministic fault-injection hooks (`enforcement::fault_inject`) for supervisor panic and restart resilience tests (#56). For development and test builds only, never enabled in release builds.
+- `ppl`: optional protected process light ([ADR 0021](../../docs/adr/0021-protected-process-light.md), #221). Off by default and never in a published release. Only for organisations that sign their own early-launch antimalware driver; protection also needs the install property `PALISADE_ENABLE_PPL=1`. See the `ppl` module and [the spike notes](../../docs/spikes/ppl/README.md).
 
 ## Stability
 

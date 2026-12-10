@@ -232,6 +232,7 @@ block it.
 | `LOGLEVEL` | Initial log level: `error`, `warn`, `info`, `debug` or `trace` |
 | `ALLOWCUSTOMDIR` | `1`: allow overriding the install directory with `INSTALLDIR` (hardened SYSTEM/Administrators ACL is enforced on the custom directory) |
 | `INSTALLDIR` | Custom installation directory; refused unless `ALLOWCUSTOMDIR=1` |
+| `PALISADE_ENABLE_PPL` | `0` (default) or `1`: ask for protected process light. Any other value is refused. Only an agent built with the `ppl` feature honours `1`, and published releases never are ([ADR 0021](adr/0021-protected-process-light.md)) |
 | `UNLOCK_TOKEN` | Break-glass unlock token from the server, needed to upgrade, downgrade, repair or remove an enrolled agent ([Stop and uninstall protection](#stop-and-uninstall-protection)). Hidden like the enrolment token |
 | `ALLOW_UNINSTALL` | Another name for `UNLOCK_TOKEN`. Hidden |
 | `ADD_TO_PATH` | `1`: add the install folder (and `pal.exe`) to the system `PATH` |

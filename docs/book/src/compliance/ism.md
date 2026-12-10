@@ -9,7 +9,7 @@ addressed. Wording is summarised; the ISM itself is authoritative.
 |---|---|---|
 | ISM-0585 | Each event records the date and time, user or process, file name, description and host. | The canonical event schema ([event reference](../reference/generated/events/index.md)); `Event::ism_0585_gaps` and the mapping loader check every decision event. |
 | ISM-0843, ISM-1490, ISM-1656 | Application control on workstations and servers. | [Essential Eight](essential-eight.md). |
-| ISM-0846 | Users cannot disable or bypass application control. | [Threat model](../../../security/threat-model.md); ADR [0012](../../../adr/0012-fail-open-vs-fail-closed-defaults.md) and [0013](../../../adr/0013-protected-process-light-feasibility.md). |
+| ISM-0846 | Users cannot disable or bypass application control. | [Threat model](../../../security/threat-model.md); ADR [0012](../../../adr/0012-fail-open-vs-fail-closed-defaults.md) and [0021](../../../adr/0021-protected-process-light.md). |
 | ISM-0955 | Hash, publisher or path rules. | [Identities](../concepts/identities.md). |
 | ISM-0988 | An accurate time source. | Events record whether the agent's clock is synchronised (`clock_synced`, `agent.clock_unsynced`); [threat model](../../../security/threat-model.md). |
 | ISM-1175 | Privileged accounts are blocked from the internet, email and web. | [Threat model](../../../security/threat-model.md) (the console and server administrators). |

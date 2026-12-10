@@ -37,6 +37,9 @@ The following enforcement boundaries MUST be disclosed honestly to operators and
    independent educational open-source project. Without PPL, a local administrator with SYSTEM or
    debug privilege can ultimately stop or inject into the user-mode service (`R-01`, `R-06`);
    signed OS-native Code Integrity policies with Secure Boot remain the primary backstop.
+   [ADR 0021](../adr/0021-protected-process-light.md) records the decision: published builds never
+   enable PPL, and an opt-in (`ppl` build, `PALISADE_ENABLE_PPL=1`) exists for organisations that
+   sign their own ELAM driver ([spike notes](../spikes/ppl/README.md)).
 4. **Never kill-after-start by default (`#113`, ADR 0002)**: When neither the driver nor OS-native
    Code Integrity is available, Palisade runs in detect-only mode and marks the host
    `detect_only_not_protected`. Opt-in `post_start_terminate` explicitly emits

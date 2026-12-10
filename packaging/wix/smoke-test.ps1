@@ -299,6 +299,8 @@ $r = Msiexec 'bad-initial-mode' @('/i', "`"$CurrentMsi`"", 'INITIALMODE=enforce'
 Check ($r.Code -eq 1603) 'an unknown INITIALMODE is refused'
 $r = Msiexec 'bad-loglevel' @('/i', "`"$CurrentMsi`"", 'LOGLEVEL=loud')
 Check ($r.Code -eq 1603) 'an unknown LOGLEVEL is refused'
+$r = Msiexec 'bad-enable-ppl' @('/i', "`"$CurrentMsi`"", 'PALISADE_ENABLE_PPL=yes')
+Check ($r.Code -eq 1603) 'a PALISADE_ENABLE_PPL other than 0 or 1 is refused'
 Check ((Installed $UpgradeCode).Count -eq 0) 'nothing is installed after a refused install'
 
 # --- Install --------------------------------------------------------------

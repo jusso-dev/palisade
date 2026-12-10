@@ -191,6 +191,7 @@
     - [0018. Fail-open versus fail-closed defaults, revised](../../adr/0018-fail-open-vs-fail-closed-defaults-revised.md)
     - [0019. Contributor sign-off: DCO, no CLA](../../adr/0019-contributor-sign-off-dco.md)
     - [0020. TUF-style update metadata and release signing](../../adr/0020-tuf-update-metadata-and-release-signing.md)
+    - [0021. Protected process light and early-launch antimalware](../../adr/0021-protected-process-light.md)
 <!-- adr:end -->
 
 # Security
@@ -204,6 +205,10 @@
     - [AV and EDR coexistence](../../security/av-edr-coexistence.md)
     - [AMSI provider scope](../../security/amsi-provider-scope.md)
     - [Red-team and E8 assessor checklist](../../security/red-team-checklist.md)
+    - [Protected process light spike](../../spikes/ppl/README.md)
+        - [PPL requirements and impact](../../spikes/ppl/requirements.md)
+        - [Clean uninstall of a protected agent](../../spikes/ppl/clean-uninstall.md)
+        - [PPL spike results](../../spikes/ppl/results.md)
     - [Hardening guide](security/hardening.md)
     - [Reporting a vulnerability](../../../SECURITY.md)
     - [Responsible use](../../responsible-use.md)
