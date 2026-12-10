@@ -42,6 +42,7 @@ fn main() -> ExitCode {
         Mode::ShowConfig => show_config(&args),
         Mode::Selftest => selftest_cmd(&args),
         Mode::SelftestE8 => selftest_e8_cmd(&args),
+        Mode::DiagConnectivity => diag_connectivity_cmd(&args),
         Mode::Explain | Mode::ExplainPid(_) => explain_cmd(&args),
         Mode::PolicyImport => policy_import_cmd(&args),
         Mode::SupportBundle => support_bundle(&args),
@@ -601,6 +602,46 @@ fn selftest_cmd(args: &cli::Args) -> ExitCode {
     let report = selftest::run(&probe, &SystemClock);
     if args.json {
         match report.render_json() {
+            Ok(json) => println!("{json}"),
+            Err(e) => {
+                eprintln!("palisade-agent: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print!("{}", report.render_text());
+    }
+    ExitCode::from(report.exit_code())
+}
+
+/// `--diag-connectivity`: probes every configured endpoint (#239).
+fn diag_connectivity_cmd(args: &cli::Args) -> ExitCode {
+    use palisade_proto::events::Timestamp;
+    let config = match admin_config(args) {
+        Ok(loaded) => loaded.config,
+        Err(code) => return code,
+    };
+    let now =
+        Timestamp::from_unix_micros(palisade_agent::admin::now_micros()).unwrap_or(Timestamp::MIN);
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("palisade-agent: cannot start async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = match runtime.block_on(palisade_agent::comms::diag::run_installed(&config, now)) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            return ExitCode::from(3);
+        }
+    };
+    if args.json {
+        match serde_json::to_string_pretty(&report) {
             Ok(json) => println!("{json}"),
             Err(e) => {
                 eprintln!("palisade-agent: {e}");

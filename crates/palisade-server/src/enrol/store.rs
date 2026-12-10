@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use palisade_proto::comms::overlay::Via;
 use palisade_proto::comms::{KeyProtection, RenewResponse};
 use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use serde::Serialize;
@@ -178,7 +179,14 @@ impl std::fmt::Display for IpNet {
 impl std::str::FromStr for IpNet {
     type Err = String;
 
+    /// Accepts an IP address, a CIDR network, or an overlay preset
+    /// (`overlay-cgnat` for `100.64.0.0/10`, `overlay-ula` for `fc00::/7`,
+    /// #239). A preset is stored as its network.
     fn from_str(s: &str) -> Result<Self, String> {
+        let s = match palisade_proto::comms::overlay::preset(s) {
+            Some([net]) => *net,
+            _ => s,
+        };
         let (addr, prefix) = match s.split_once('/') {
             Some((a, p)) => (a, Some(p)),
             None => (s, None),
@@ -292,7 +300,16 @@ impl DeviceRecord {
                 self.macs = macs.to_vec();
             }
         }
-        if reason.is_none() && in_window && self.last_ip.is_some_and(|prev_ip| prev_ip != source_ip)
+        // Two source addresses on the same kind of route within the window
+        // suggest two machines. A move between an overlay address and a
+        // direct or relayed one is the failover in `comms.endpoints`, not a
+        // clone, and overlay addresses can be identical across clones, so the
+        // SMBIOS UUID and MAC checks above stay the primary signals (#239).
+        if reason.is_none()
+            && in_window
+            && self.last_ip.is_some_and(|prev_ip| {
+                prev_ip != source_ip && Via::of_source(prev_ip) == Via::of_source(source_ip)
+            })
         {
             reason = Some(DuplicateReason::ConcurrentIp);
         }
@@ -1196,6 +1213,39 @@ mod tests {
     }
 
     #[test]
+    fn overlay_presets_restrict_enrolment_sources() {
+        let cgnat = IpNet::from_str("overlay-cgnat").unwrap();
+        assert_eq!(cgnat.to_string(), "100.64.0.0/10");
+        let ula = IpNet::from_str("Overlay-ULA").unwrap();
+        assert_eq!(ula.to_string(), "fc00::/7");
+        for inside in ["100.64.0.1", "100.127.255.255", "::ffff:100.70.1.2"] {
+            assert!(cgnat.contains(inside.parse().unwrap()), "{inside}");
+        }
+        for outside in ["100.128.0.1", "100.63.0.1", "10.0.0.1"] {
+            assert!(!cgnat.contains(outside.parse().unwrap()), "{outside}");
+        }
+        assert!(ula.contains("fd7a:115c:a1e0::7".parse().unwrap()));
+        assert!(!ula.contains("fe80::1".parse().unwrap()));
+        assert!(IpNet::from_str("overlay").is_err());
+
+        let s = MemoryStore::default();
+        let h = Sha256Hex::from_bytes([7; 32]);
+        let mut c = code(Some(2));
+        c.allowed_sources = vec![cgnat, ula];
+        s.add_code(h, c);
+        let sw = KeyProtection::Software;
+        assert_eq!(s.consume_code(&h, IP, sw, ts(1)), Err(CodeRefusal::Source));
+        assert!(
+            s.consume_code(&h, "100.64.3.4".parse().unwrap(), sw, ts(1))
+                .is_ok()
+        );
+        assert!(
+            s.consume_code(&h, "fd7a:115c:a1e0::9".parse().unwrap(), sw, ts(1))
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn source_restrictions_and_hardware_keys_are_enforced_without_taking_a_use() {
         let s = MemoryStore::default();
         let h = Sha256Hex::from_bytes([3; 32]);
@@ -1294,6 +1344,83 @@ mod tests {
             },
         );
         assert_eq!(s.published(tenant(), group()).unwrap().version, 1);
+    }
+
+    fn fingerprint_device() -> DeviceRecord {
+        DeviceRecord {
+            device: HostId(group()),
+            tenant: tenant(),
+            group: group(),
+            key_sha256: Sha256Hex::from_bytes([1; 32]),
+            serial: vec![1],
+            key_protection: KeyProtection::Software,
+            hostname: "ws".into(),
+            vdi_clone: false,
+            template_id: None,
+            enrolled_at: ts(0),
+            last_seen: Some(ts(10)),
+            revoked: false,
+            quarantined: false,
+            duplicate_suspected: false,
+            smbios_uuid: None,
+            macs: Vec::new(),
+            last_ip: None,
+            cert_expires_at: None,
+            stale_at: None,
+            replaced_by: None,
+        }
+    }
+
+    #[test]
+    fn clone_detection_does_not_trust_overlay_source_addresses() {
+        const WINDOW: i64 = 300 * 1_000_000;
+        let overlay: IpAddr = "100.64.0.7".parse().unwrap();
+        let direct: IpAddr = "192.0.2.50".parse().unwrap();
+        let uuid = "4C4C4544-0042-3510-8052-B4C04F4A4E31";
+
+        // Failover between the overlay and a direct or relayed route is not
+        // a duplicate.
+        let mut d = fingerprint_device();
+        d.last_ip = Some(overlay);
+        assert_eq!(
+            d.check_fingerprint(ts(11), direct, Some(uuid), &[], WINDOW, true),
+            None
+        );
+        assert_eq!(
+            d.check_fingerprint(ts(12), overlay, Some(uuid), &[], WINDOW, true),
+            None
+        );
+        assert!(!d.duplicate_suspected && !d.quarantined);
+        assert_eq!(d.last_ip, Some(overlay));
+
+        // Two overlay addresses at once for one certificate are.
+        let other_overlay: IpAddr = "100.64.0.8".parse().unwrap();
+        assert_eq!(
+            d.check_fingerprint(ts(13), other_overlay, Some(uuid), &[], WINDOW, false),
+            Some(DuplicateReason::ConcurrentIp)
+        );
+        assert!(d.duplicate_suspected && !d.quarantined);
+
+        // A clone that keeps the same overlay address is still caught by
+        // its hardware identity, not its address.
+        let mut d = fingerprint_device();
+        d.last_ip = Some(overlay);
+        assert_eq!(
+            d.check_fingerprint(ts(11), overlay, Some(uuid), &[], WINDOW, false),
+            None
+        );
+        assert_eq!(
+            d.check_fingerprint(
+                ts(12),
+                overlay,
+                Some("00000000-0000-0000-0000-000000000001"),
+                &[],
+                WINDOW,
+                true
+            ),
+            Some(DuplicateReason::SmbiosMismatch)
+        );
+        assert!(d.duplicate_suspected && d.quarantined);
     }
 
     #[test]

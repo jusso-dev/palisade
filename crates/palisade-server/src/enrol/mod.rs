@@ -46,6 +46,7 @@ macro_rules! store_result {
 pub mod admin;
 pub mod authority;
 pub mod commands;
+pub mod connectivity;
 pub mod dev;
 pub mod events;
 mod file_metrics;
@@ -203,6 +204,7 @@ pub struct EnrolService {
     inventory: std::sync::OnceLock<Arc<dyn DeviceInventoryStore>>,
     unlock: std::sync::OnceLock<Arc<crate::unlock::UnlockService>>,
     updates: std::sync::OnceLock<Arc<crate::update::MemoryUpdateStore>>,
+    push_streams: Arc<connectivity::PushRegistry>,
 }
 
 impl std::fmt::Debug for EnrolService {
@@ -284,6 +286,7 @@ impl EnrolService {
             inventory: std::sync::OnceLock::new(),
             unlock: std::sync::OnceLock::new(),
             updates: std::sync::OnceLock::new(),
+            push_streams: Arc::default(),
         })
     }
 

@@ -464,6 +464,16 @@ enum AgentCacheCommand {
 
 #[derive(Debug, Subcommand)]
 enum AgentDiagCommand {
+    /// Probe every configured endpoint: DNS, TCP, TLS and pin, mTLS, a request
+    /// round trip and the path MTU (exit 0 first endpoint ok, 1 fallback only, 3 none).
+    Connectivity {
+        /// Print the per-endpoint results as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Agent install-time configuration file.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Collect diagnostics. Local output prompts for a passphrase unless an encryption option is supplied.
     Collect {
         /// Write an encrypted support bundle to this file.
@@ -800,6 +810,14 @@ fn run_agent(command: AgentCommand) -> ExitCode {
             }
         }),
         AgentCommand::Diag {
+            command: AgentDiagCommand::Connectivity { json, config },
+        } => {
+            agent_command("--diag-connectivity", None, config, json, None).unwrap_or_else(|error| {
+                eprintln!("Cannot run the installed agent: {error}");
+                ExitCode::FAILURE
+            })
+        }
+        AgentCommand::Diag {
             command:
                 AgentDiagCommand::Collect {
                     out,
@@ -1081,6 +1099,16 @@ mod tests {
                 "pub.key",
             ],
             &["pal", "agent", "diag", "collect", "--password-file", "-"],
+            &["pal", "agent", "diag", "connectivity"],
+            &[
+                "pal",
+                "agent",
+                "diag",
+                "connectivity",
+                "--json",
+                "--config",
+                "agent.toml",
+            ],
             &["pal", "agent", "service", "restart"],
             &["pal", "agent", "groups", "refresh"],
             &["pal", "selftest", "e8", "--json"],

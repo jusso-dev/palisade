@@ -117,8 +117,21 @@ pub(super) async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStr
     let socket = HttpConnector::new()
         .oneshot(uri)
         .await
-        .map_err(std::io::Error::other)?;
-    Ok(socket.into_inner())
+        .map_err(std::io::Error::other)?
+        .into_inner();
+    // The OS resolver chose the address, so overlay split DNS applies (#239).
+    if let (Ok(peer), Ok(local)) = (socket.peer_addr(), socket.local_addr()) {
+        tracing::debug!(
+            event = "comms.connected",
+            host,
+            peer = %peer,
+            local = %local,
+            family = if peer.is_ipv4() { "ipv4" } else { "ipv6" },
+            via = palisade_proto::comms::overlay::Via::of_source(peer.ip()).as_str(),
+            "connected"
+        );
+    }
+    Ok(socket)
 }
 
 impl fmt::Display for Endpoint {
@@ -1021,7 +1034,7 @@ impl Client {
 
 /// Reads a response: the head, then a body framed by `Content-Length` or by
 /// the connection closing, at most `max_body` bytes.
-async fn read_response<S: AsyncRead + AsyncWrite + Unpin>(
+pub(super) async fn read_response<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     max_body: usize,
 ) -> Result<Response, TransportError> {

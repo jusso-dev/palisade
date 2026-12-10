@@ -20,6 +20,7 @@
     - [Lab install](getting-started/lab-install.md)
     - [Enterprise deployment](../../deployment.md)
         - [Deployment examples](../../examples/deploy/README.md)
+        - [Overlay and private networks](../../deploy/overlay-network.md)
     - [Osquery companion integration](../../integrations/osquery.md)
     - [Your first policy](getting-started/first-policy.md)
 
