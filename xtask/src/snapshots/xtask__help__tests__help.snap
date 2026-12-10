@@ -38,6 +38,7 @@ Commands:
   fuzz                 Build every cargo-fuzz target, seed it from the test fixtures and run it; needs the pinned nightly and cargo-fuzz
   e2e                  Start a development server, run the fake agent against it (enrol, check in, upload its events) and check every event arrived; Linux and macOS (#334)
   vm                   The Windows integration test harness (#26, docs/testing.md#windows-integration-harness)
+  fleet                The fleet lab: N enrolled Windows VMs managed from a remote console (#240, docs/testing.md#fleet-lab)
   gen-fileid-fixtures  Check palisade-fileid against the OS's own tooling and osquery over 500+ OS files, and write the summary (#331); Windows only
   help                 Print this message or the help of the given subcommand(s)
 

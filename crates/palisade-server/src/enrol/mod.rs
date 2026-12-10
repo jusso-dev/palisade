@@ -153,6 +153,9 @@ pub struct EnrolSettings {
     pub stale_after_days: u16,
     /// Days of inactivity before a stale device is deleted (#223).
     pub delete_stale_after_days: u16,
+    /// Enrolment requests allowed per source address per minute (#223);
+    /// [`SOURCE_LIMIT_PER_MINUTE`] unless a development lab raises it (#240).
+    pub enrol_per_source_per_minute: u32,
 }
 
 impl Default for EnrolSettings {
@@ -167,6 +170,7 @@ impl Default for EnrolSettings {
             auto_quarantine_duplicates: false,
             stale_after_days: DEFAULT_STALE_AFTER_DAYS,
             delete_stale_after_days: DEFAULT_DELETE_STALE_AFTER_DAYS,
+            enrol_per_source_per_minute: SOURCE_LIMIT_PER_MINUTE,
         }
     }
 }
@@ -265,6 +269,7 @@ impl EnrolService {
         clock: Arc<dyn Clock + Send + Sync>,
         settings: EnrolSettings,
     ) -> Arc<Self> {
+        let per_source = settings.enrol_per_source_per_minute.max(1);
         Arc::new(Self {
             store,
             repo,
@@ -274,7 +279,7 @@ impl EnrolService {
             settings,
             signed_commands: commands::CommandStore::default(),
             command_nudges: tokio::sync::broadcast::channel(256).0,
-            by_source: Limiter::new(SOURCE_LIMIT_PER_MINUTE, Duration::from_secs(60)),
+            by_source: Limiter::new(per_source, Duration::from_secs(60)),
             by_code: Limiter::new(CODE_LIMIT_PER_HOUR, Duration::from_secs(3600)),
             escrow_sessions: Mutex::default(),
             quarantine_policies: Mutex::default(),
@@ -729,6 +734,19 @@ impl EnrolService {
             .enqueue(record.tenant, device, command_id, envelope);
         let _ = self.command_nudges.send((record.tenant, device));
         Ok(true)
+    }
+
+    /// Where signed command `command_id` for `(tenant, device)` stands, or
+    /// `None` when it is unknown (#240's remote console confirms a
+    /// requested check-in by it).
+    #[must_use]
+    pub fn signed_command_state(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        command_id: Uuid7,
+    ) -> Option<commands::CommandState> {
+        self.signed_commands.state(tenant, device, command_id)
     }
 
     /// Returns recorded signed-command acknowledgements for `(tenant, device)`.

@@ -1,0 +1,20 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+The fleet lab: N enrolled Windows VMs managed from a remote console (#240, docs/testing.md#fleet-lab)
+
+Usage: cargo xtask fleet <COMMAND>
+
+Commands:
+  up             Clone N VMs from the harness `clean` image, enrol them silently and wait until every device is online
+  status         Print every lab device: hostname, device id, agent version, policy revision, mode, connected-via, last check-in
+  exec           Run a scenario on every lab VM in parallel and write a Markdown report with per-VM evidence
+  down           Deregister every lab device, destroy the clones and delete the lab registration code
+  console-check  From any host: list devices, set the group mode, publish a policy and request check-ins through the server API, and assert each lands within its target time
+  smoke          The hosted-runner smoke test: a local dev server, mock VMs and N fake agents through up, status, exec, console-check and down; needs no hypervisor
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help

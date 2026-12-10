@@ -197,6 +197,10 @@ pub const STEPS: &[Step] = &[
         ..step("e2e", "cargo xtask e2e")
     },
     Step {
+        only_on: Some("unix"),
+        ..step("e2e", "cargo xtask fleet smoke --count 5")
+    },
+    Step {
         env: &[("RUSTDOCFLAGS", "-D warnings")],
         slow: true,
         ..step(

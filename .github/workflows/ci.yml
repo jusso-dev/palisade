@@ -341,6 +341,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo xtask e2e
+      # The fleet lab's hosted-runner smoke test (#240): a dev server, five
+      # fake agents and mock VMs through up, status, exec, console-check
+      # and down. Real VMs need a local hypervisor (docs/fleet-lab.md).
+      - run: cargo xtask fleet smoke --count 5
 
   msrv:
     needs: fuzz-locks

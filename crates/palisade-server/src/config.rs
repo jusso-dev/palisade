@@ -1815,6 +1815,7 @@ fn validate_enrol(
             auto_quarantine_duplicates,
             stale_after_days,
             delete_stale_after_days,
+            enrol_per_source_per_minute: crate::enrol::SOURCE_LIMIT_PER_MINUTE,
         },
     })
 }

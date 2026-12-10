@@ -1,0 +1,19 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Deregister every lab device, destroy the clones and delete the lab registration code
+
+Usage: cargo xtask fleet down [OPTIONS]
+
+Options:
+      --lab <dir>
+          The lab directory: state, secrets (mode 0600), evidence and reports
+          
+          [default: target/fleet-lab]
+
+      --keep
+          Keep the clone disks after destroying the VMs
+
+  -h, --help
+          Print help

@@ -329,6 +329,21 @@ impl DevServer {
                 "Development inbox operator",
                 &["inbox:read", "inbox:write", "inbox:tenant_read"][..],
             ),
+            (
+                // The fleet lab's operator (#240): lab registration codes,
+                // device list, status and deregistration.
+                "fleet",
+                "Development fleet lab operator",
+                &[
+                    super::admin::SCOPE_ENROL_READ,
+                    super::admin::SCOPE_ENROL_WRITE,
+                    super::admin::SCOPE_DEVICES_READ,
+                    super::admin::SCOPE_DEVICES_WRITE,
+                    super::health::TENANT_READ,
+                    "policy:read",
+                    SCOPE_DEV_POLICY_WRITE,
+                ][..],
+            ),
         ] {
             let expires_at = if feature == "recovery" {
                 if source.is_none()
@@ -446,6 +461,26 @@ impl DevServer {
                 store: Arc::clone(&self.store),
                 authority: Arc::clone(&self.authority),
                 clock: Arc::clone(&self.clock),
+            })
+    }
+
+    /// The authenticated development policy route for a fleet lab's remote
+    /// console (#240): `POST /api/v1/dev/policy` takes the same body as
+    /// `POST /dev/v1/policy` and a bearer token with `policy:write` (the
+    /// `fleet-admin.token`), so it is safe to serve beyond loopback.
+    pub fn fleet_routes(&self) -> axum::Router {
+        use axum::routing::post;
+        axum::Router::new()
+            .route("/api/v1/dev/policy", post(fleet_publish_policy))
+            .with_state(FleetState {
+                dev: DevState {
+                    service: Arc::clone(&self.service),
+                    repo: Arc::clone(&self.repo),
+                    store: Arc::clone(&self.store),
+                    authority: Arc::clone(&self.authority),
+                    clock: Arc::clone(&self.clock),
+                },
+                tokens: Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>,
             })
     }
 
@@ -918,6 +953,42 @@ async fn dev_publish_policy(
         })),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
+}
+
+#[derive(Clone)]
+struct FleetState {
+    dev: DevState,
+    tokens: Arc<dyn crate::token::TokenStore>,
+}
+
+/// Scope the authenticated development publish route requires.
+pub const SCOPE_DEV_POLICY_WRITE: &str = "policy:write";
+
+async fn fleet_publish_policy(
+    axum::extract::State(state): axum::extract::State<FleetState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse as _;
+    let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match state.tokens.verify_authorization_header(
+        auth,
+        Some(SCOPE_DEV_POLICY_WRITE),
+        state.dev.clock.now(),
+    ) {
+        Ok(_) => {}
+        Err(crate::token::VerifyRejection::MissingScope) => {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    }
+    dev_publish_policy(axum::extract::State(state.dev), body).await
 }
 
 async fn dev_command(

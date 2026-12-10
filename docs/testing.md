@@ -195,7 +195,8 @@ and control panel item enforcement (#98, M2).
 
 ## Windows integration harness
 
-`cargo xtask vm` is the Windows integration test harness (#26). This first part runs on what
+`cargo xtask vm` is the Windows integration test harness (#26). For N enrolled VMs managed from
+a remote console, see the [fleet lab](fleet-lab.md) (#240). This first part runs on what
 GitHub-hosted Windows runners offer. They are disposable VMs themselves, so the harness installs
 Palisade straight onto the runner with no nested hypervisor. The CI `package` job runs it on
 `windows-latest` (x64) and `windows-11-arm` (ARM64), after the package smoke test.

@@ -1,0 +1,36 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+From any host: list devices, set the group mode, publish a policy and request check-ins through the server API, and assert each lands within its target time
+
+Usage: cargo xtask fleet console-check [OPTIONS]
+
+Options:
+      --server <url>
+          The server's admin URL; default: the lab's
+
+      --token-file <path>
+          File holding the operator API token (default: the lab's)
+
+      --ca-file <path>
+          File holding the server's root CA certificate (PEM) for TLS (default: the lab's)
+
+      --group <uuid>
+          The group to set the mode of and publish to (default: the lab's)
+
+      --expect <n>
+          Number of devices expected online (default: the lab's)
+
+      --sla <secs>
+          Seconds a published revision has to reach every device
+          
+          [default: 60]
+
+      --lab <dir>
+          The lab directory: state, secrets (mode 0600), evidence and reports
+          
+          [default: target/fleet-lab]
+
+  -h, --help
+          Print help

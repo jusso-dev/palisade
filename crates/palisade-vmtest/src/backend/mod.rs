@@ -157,6 +157,37 @@ pub struct VmSpec {
     pub host_port: u16,
     /// Optional path to host-side credentials JSON for guest authentication.
     pub credentials_file: Option<PathBuf>,
+    /// Guest-to-host TCP forwards, the only destinations a no-egress guest
+    /// can reach (#240: the fleet lab's server listeners). Empty for every
+    /// harness scenario.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guest_forwards: Vec<GuestForward>,
+    /// A host bridge (or switch) the guest also joins, for a fleet lab on a
+    /// LAN or an operator's overlay network (#240). `None` keeps the guest
+    /// on its isolated network only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<String>,
+    /// The MAC address of the bridge NIC. Guests sharing a bridge need
+    /// distinct addresses, and a guest keeps its address across restarts.
+    /// `None` lets the backend choose one when the VM is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_mac: Option<[u8; 6]>,
+}
+
+/// One guest-to-host TCP forward: a connection from the guest to
+/// `guest_addr:guest_port` reaches `host_addr:host_port` on the host. With
+/// QEMU user networking this is a `guestfwd`; `restrict=on` still blocks
+/// every other destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestForward {
+    /// Address inside the guest's virtual network, for example `10.0.2.100`.
+    pub guest_addr: std::net::Ipv4Addr,
+    /// Port the guest connects to.
+    pub guest_port: u16,
+    /// Host address the connection is forwarded to.
+    pub host_addr: std::net::Ipv4Addr,
+    /// Host port the connection is forwarded to.
+    pub host_port: u16,
 }
 
 impl VmSpec {
@@ -183,6 +214,9 @@ impl VmSpec {
             transport: TransportKind::OpenSsh,
             host_port: 0,
             credentials_file: None,
+            guest_forwards: Vec::new(),
+            bridge: None,
+            bridge_mac: None,
         }
     }
 }

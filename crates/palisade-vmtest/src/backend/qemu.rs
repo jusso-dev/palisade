@@ -16,7 +16,6 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(unix)]
 use std::time::Duration;
 
 use crate::backend::{
@@ -114,7 +113,12 @@ impl QemuKvmBackend {
     /// Builds the QEMU command-line arguments for launching `spec` on `overlay_disk`.
     ///
     /// Guarantees:
-    /// - Network egress is blocked (`restrict=on`) with only loopback management port forwarding.
+    /// - Network egress is blocked (`restrict=on`) on the user-network NIC, whose only
+    ///   destinations are the loopback management port forward and any explicit
+    ///   `spec.guest_forwards` (#240).
+    /// - Exception: `spec.bridge` attaches a second NIC on that host bridge, outside
+    ///   `restrict=on`; its egress is whatever the bridge and the guest firewall allow.
+    ///   Do not rely on the no-egress guarantee for a bridged VM.
     /// - Zero shared folders (`-fsdev` / `virtio-9p` / `vhost-user-fs` are never emitted).
     /// - Uses KVM when available for the host/guest arch pair, otherwise TCG with slow-mode flag.
     #[must_use]
@@ -189,14 +193,40 @@ impl QemuKvmBackend {
         let restrict = match spec.network {
             NetworkMode::HostOnlyNoEgress | NetworkMode::RestrictedNatNoEgress => "on",
         };
+        // Guest-to-host forwards (#240) are the only other destinations a
+        // restricted guest can reach.
+        let mut netdev = format!(
+            "user,id=net0,restrict={restrict},hostfwd=tcp:127.0.0.1:{transport_port}-:{guest_port}"
+        );
+        for fwd in &spec.guest_forwards {
+            netdev.push_str(&format!(
+                ",guestfwd=tcp:{}:{}-tcp:{}:{}",
+                fwd.guest_addr, fwd.guest_port, fwd.host_addr, fwd.host_port
+            ));
+        }
         args.extend([
             "-netdev".to_owned(),
-            format!(
-                "user,id=net0,restrict={restrict},hostfwd=tcp:127.0.0.1:{transport_port}-:{guest_port}"
-            ),
+            netdev,
             "-device".to_owned(),
             "virtio-net-pci,netdev=net0".to_owned(),
         ]);
+        // An operator-chosen bridge (#240 `--network bridged|overlay`): a
+        // second NIC on that bridge, whose egress the host's own firewall
+        // for the bridge governs.
+        // Its MAC address is the one chosen at create time: QEMU's default
+        // allocator is per process, so every VM would get the same one.
+        if let Some(bridge) = &spec.bridge {
+            let mut device = "virtio-net-pci,netdev=net1".to_owned();
+            if let Some(mac) = spec.bridge_mac {
+                device.push_str(&format!(",mac={}", format_mac(mac)));
+            }
+            args.extend([
+                "-netdev".to_owned(),
+                format!("bridge,id=net1,br={bridge}"),
+                "-device".to_owned(),
+                device,
+            ]);
+        }
 
         // Headless display + Unix monitor socket for snapshots and screenshots.
         args.extend([
@@ -430,6 +460,41 @@ impl QemuKvmBackend {
         vm.work_dir.join(format!("{}.monitor.sock", vm.id))
     }
 
+    /// The launch settings given at create time that `start` needs again:
+    /// guest forwards, bridge, memory and vCPUs (#240). Holds no secrets.
+    fn network_file(vm_name: &str, work_dir: &Path) -> PathBuf {
+        work_dir.join(format!("{vm_name}.network.json"))
+    }
+
+    /// Writes the launch settings, always, so a create on a reused work
+    /// directory never inherits an earlier VM's forwards or bridge. A
+    /// bridged VM without a chosen MAC address gets a fresh random one,
+    /// kept in the settings so it survives restarts.
+    fn save_network(spec: &VmSpec) -> Result<()> {
+        let path = Self::network_file(&spec.name, &spec.work_dir);
+        let mut settings = LaunchSettings::from(spec);
+        if settings.bridge.is_some() && settings.bridge_mac.is_none() {
+            settings.bridge_mac = Some(random_mac()?);
+        }
+        let body =
+            serde_json::to_vec_pretty(&settings).map_err(|e| VmError::Parse(e.to_string()))?;
+        fs::write(&path, body).map_err(|e| VmError::io(format!("writing {}", path.display()), e))
+    }
+
+    /// Reads the launch settings. Only a handle created before they were
+    /// recorded has no file, and gets the isolated defaults; an unreadable
+    /// or invalid file is an error, never a silently isolated launch.
+    fn load_network(vm: &VmHandle) -> Result<LaunchSettings> {
+        let path = Self::network_file(&vm.id, &vm.work_dir);
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                VmError::Parse(format!("invalid launch settings {}: {e}", path.display()))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LaunchSettings::default()),
+            Err(e) => Err(VmError::io(format!("reading {}", path.display()), e)),
+        }
+    }
+
     fn run_qemu_img(&self, args: &[String], operation: &str) -> Result<String> {
         let output = Command::new(&self.config.qemu_img)
             .args(args)
@@ -525,6 +590,12 @@ impl VmBackend for QemuKvmBackend {
             overlay_disk.display().to_string(),
         ];
         self.run_qemu_img(&args, "create")?;
+        if let Err(e) = Self::save_network(spec) {
+            // No handle is returned, so nothing else could remove these.
+            let _ = fs::remove_file(&overlay_disk);
+            let _ = fs::remove_file(Self::network_file(&spec.name, &spec.work_dir));
+            return Err(e);
+        }
 
         let transport_port = if spec.host_port == 0 {
             allocate_loopback_port()?
@@ -549,20 +620,30 @@ impl VmBackend for QemuKvmBackend {
     }
 
     fn start(&self, vm: &VmHandle) -> Result<()> {
+        let LaunchSettings {
+            guest_forwards,
+            bridge,
+            bridge_mac,
+            memory_mib,
+            vcpus,
+        } = Self::load_network(vm)?;
         let spec = VmSpec {
             name: vm.id.clone(),
             os: vm.os.clone(),
             arch: vm.arch,
             base_disk: vm.overlay_disk.clone(),
             work_dir: vm.work_dir.clone(),
-            memory_mib: 4096,
-            vcpus: 2,
+            memory_mib,
+            vcpus,
             secure_boot: true,
             tpm: true,
             network: NetworkMode::HostOnlyNoEgress,
             transport: vm.transport,
             host_port: vm.transport_port,
             credentials_file: None,
+            guest_forwards,
+            bridge,
+            bridge_mac,
         };
         let monitor = Self::monitor_socket(vm);
         let pid_file = Self::pid_file(vm);
@@ -646,10 +727,25 @@ impl VmBackend for QemuKvmBackend {
                 "Install PowerShell (`pwsh`) for WinRM HTTPS guest transport",
             ),
         };
-        let output = Command::new(bin)
-            .args(&args)
-            .output()
-            .map_err(|e| VmError::tool_missing(bin, format!("{hint}: {e}")))?;
+        let mut cmd = Command::new(bin);
+        cmd.args(&args);
+        // The transport's own timeout covers only connecting; the request's
+        // deadline bounds the whole command, which is killed and reaped
+        // when it passes.
+        let deadline = Duration::from_secs(request.timeout_secs.max(1));
+        let output = output_within(&mut cmd, deadline)
+            .map_err(|e| VmError::tool_missing(bin, format!("{hint}: {e}")))?
+            .ok_or_else(|| {
+                VmError::backend(
+                    self.name(),
+                    "exec",
+                    format!(
+                        "`{}` did not finish within {} s",
+                        request.command,
+                        deadline.as_secs()
+                    ),
+                )
+            })?;
         Ok(ExecOutput {
             exit_code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -731,7 +827,12 @@ impl VmBackend for QemuKvmBackend {
         if monitor.exists() {
             let _ = fs::remove_file(&monitor);
         }
-        Ok(())
+        let settings = Self::network_file(&vm.id, &vm.work_dir);
+        match fs::remove_file(&settings) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(VmError::io(format!("removing {}", settings.display()), e)),
+        }
     }
 
     fn screenshot(&self, vm: &VmHandle) -> Result<Option<Screenshot>> {
@@ -814,6 +915,133 @@ impl VmBackend for QemuKvmBackend {
     }
 }
 
+/// Runs `cmd` to completion, or kills and reaps it once `deadline` passes
+/// (`Ok(None)`). Output is drained while it runs, so a full pipe cannot
+/// stall the child.
+pub fn output_within(
+    cmd: &mut Command,
+    deadline: Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if start.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    Ok(status.map(|status| std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+/// The launch settings `start` rebuilds a VM's command line from (#240).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LaunchSettings {
+    /// Guest-to-host forwards.
+    #[serde(default)]
+    pub guest_forwards: Vec<super::GuestForward>,
+    /// The host bridge of a second NIC.
+    #[serde(default)]
+    pub bridge: Option<String>,
+    /// The bridge NIC's MAC address, fixed at create time.
+    #[serde(default)]
+    pub bridge_mac: Option<[u8; 6]>,
+    /// Memory in MiB.
+    #[serde(default = "default_memory_mib")]
+    pub memory_mib: u32,
+    /// Virtual CPUs.
+    #[serde(default = "default_vcpus")]
+    pub vcpus: u32,
+}
+
+const fn default_memory_mib() -> u32 {
+    4096
+}
+
+const fn default_vcpus() -> u32 {
+    2
+}
+
+impl Default for LaunchSettings {
+    fn default() -> Self {
+        Self {
+            guest_forwards: Vec::new(),
+            bridge: None,
+            bridge_mac: None,
+            memory_mib: default_memory_mib(),
+            vcpus: default_vcpus(),
+        }
+    }
+}
+
+impl From<&VmSpec> for LaunchSettings {
+    fn from(spec: &VmSpec) -> Self {
+        Self {
+            guest_forwards: spec.guest_forwards.clone(),
+            bridge: spec.bridge.clone(),
+            bridge_mac: spec.bridge_mac,
+            memory_mib: spec.memory_mib,
+            vcpus: spec.vcpus,
+        }
+    }
+}
+
+/// A random unicast, locally administered MAC address, so guests on one
+/// bridge never share an address (or a vendor's).
+fn random_mac() -> Result<[u8; 6]> {
+    use ring::rand::SecureRandom as _;
+    let mut mac = [0u8; 6];
+    ring::rand::SystemRandom::new()
+        .fill(&mut mac)
+        .map_err(|_| VmError::backend("qemu-kvm", "create", "cannot choose a MAC address"))?;
+    mac[0] = (mac[0] & 0xfc) | 0x02;
+    Ok(mac)
+}
+
+/// `aa:bb:cc:dd:ee:ff`.
+fn format_mac(mac: [u8; 6]) -> String {
+    mac.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 /// Allocates a free ephemeral TCP port on loopback (`127.0.0.1`).
 pub(crate) fn allocate_loopback_port() -> Result<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -823,4 +1051,185 @@ pub(crate) fn allocate_loopback_port() -> Result<u16> {
         .map_err(|e| VmError::io("reading allocated loopback port", e))?
         .port();
     Ok(port)
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-qemu-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("test directory");
+        dir
+    }
+
+    /// A shell script standing in for a QEMU tool.
+    fn tool(dir: &Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("tool script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("tool mode");
+        path.display().to_string()
+    }
+
+    /// A backend whose `qemu-img` creates the overlay (its last argument)
+    /// and whose QEMU records its arguments in `args.txt`.
+    fn backend(dir: &Path) -> QemuKvmBackend {
+        let img = tool(dir, "qemu-img", r#"for a; do last="$a"; done; : > "$last""#);
+        let record = dir.join("args.txt");
+        let qemu = tool(
+            dir,
+            "qemu",
+            &format!("echo \"$@\" > '{}'", record.display()),
+        );
+        QemuKvmBackend::with_config(QemuConfig {
+            qemu_img: img,
+            qemu_x64: qemu.clone(),
+            qemu_arm64: qemu,
+            ..QemuConfig::default()
+        })
+    }
+
+    fn spec(dir: &Path) -> VmSpec {
+        let base = dir.join("base.qcow2");
+        fs::write(&base, b"").expect("base disk");
+        VmSpec::isolated(
+            "pal-fleet-01",
+            "win11-24h2",
+            VmArch::X64,
+            base,
+            dir.join("vm"),
+        )
+    }
+
+    #[test]
+    fn launch_settings_survive_to_start_and_are_replaced_on_create() {
+        let dir = temp("settings");
+        let backend = backend(&dir);
+        let mut s = spec(&dir);
+        s.memory_mib = 8192;
+        s.bridge = Some("br-lab".to_owned());
+        let vm = backend.create(&s).unwrap();
+        backend.start(&vm).unwrap();
+        let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+        assert!(args.contains("-m 8192M"), "{args}");
+        assert!(args.contains("br=br-lab"), "{args}");
+        // `down --keep` leaves the work directory; an isolated create on it
+        // must not inherit the old bridge.
+        let isolated = spec(&dir);
+        let vm = backend.create(&isolated).unwrap();
+        backend.start(&vm).unwrap();
+        let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+        assert!(!args.contains("bridge"), "{args}");
+        assert!(args.contains("-m 4096M"), "{args}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridged_vms_get_distinct_macs_that_survive_restarts() {
+        let dir = temp("mac");
+        let backend = backend(&dir);
+        let mac_of = |args: &str| {
+            args.split(',')
+                .find_map(|p| p.strip_prefix("mac="))
+                .map(|m| m.split_whitespace().next().unwrap_or_default().to_owned())
+                .expect("a bridge NIC with a MAC address")
+        };
+        let mut macs = Vec::new();
+        for name in ["pal-fleet-01", "pal-fleet-02"] {
+            let mut s = spec(&dir);
+            s.name = name.to_owned();
+            s.bridge = Some("br-lab".to_owned());
+            let vm = backend.create(&s).unwrap();
+            backend.start(&vm).unwrap();
+            let first = mac_of(&fs::read_to_string(dir.join("args.txt")).unwrap());
+            backend.start(&vm).unwrap();
+            let again = mac_of(&fs::read_to_string(dir.join("args.txt")).unwrap());
+            assert_eq!(first, again, "a restart keeps the address");
+            let octet = u8::from_str_radix(&first[..2], 16).unwrap();
+            assert_eq!(octet & 0x03, 0x02, "unicast, locally administered: {first}");
+            macs.push(first);
+        }
+        assert_ne!(macs[0], macs[1]);
+        // A chosen address is used as given.
+        let mut s = spec(&dir);
+        s.bridge = Some("br-lab".to_owned());
+        s.bridge_mac = Some([0x02, 0, 0, 0, 0, 0x01]);
+        let vm = backend.create(&s).unwrap();
+        backend.start(&vm).unwrap();
+        let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+        assert_eq!(mac_of(&args), "02:00:00:00:00:01");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_launch_settings_fail_the_start() {
+        let dir = temp("invalid");
+        let backend = backend(&dir);
+        let vm = backend.create(&spec(&dir)).unwrap();
+        fs::write(
+            QemuKvmBackend::network_file(&vm.id, &vm.work_dir),
+            b"{not json",
+        )
+        .unwrap();
+        let err = backend.start(&vm).unwrap_err().to_string();
+        assert!(err.contains("invalid launch settings"), "{err}");
+        assert!(!dir.join("args.txt").exists(), "QEMU must not launch");
+        // A handle from before settings were recorded still starts isolated.
+        fs::remove_file(QemuKvmBackend::network_file(&vm.id, &vm.work_dir)).unwrap();
+        backend.start(&vm).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_settings_write_leaves_no_overlay() {
+        let dir = temp("rollback");
+        let backend = backend(&dir);
+        let s = spec(&dir);
+        fs::create_dir_all(QemuKvmBackend::network_file(&s.name, &s.work_dir)).unwrap();
+        assert!(backend.create(&s).is_err());
+        assert!(!s.work_dir.join("pal-fleet-01.qcow2").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destroy_reports_a_settings_file_it_cannot_remove() {
+        let dir = temp("destroy");
+        let backend = backend(&dir);
+        let vm = backend.create(&spec(&dir)).unwrap();
+        backend.destroy(&vm).unwrap();
+        // Already gone is fine.
+        backend.destroy(&vm).unwrap();
+        // A settings path that cannot be removed as a file is an error.
+        fs::create_dir_all(QemuKvmBackend::network_file(&vm.id, &vm.work_dir).join("x")).unwrap();
+        let err = backend.destroy(&vm).unwrap_err().to_string();
+        assert!(err.contains("network.json"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_past_its_deadline_is_killed() {
+        let started = std::time::Instant::now();
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 30"]);
+        assert!(
+            output_within(&mut slow, Duration::from_millis(300))
+                .unwrap()
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let mut quick = Command::new("sh");
+        quick.args(["-c", "echo hi; exit 3"]);
+        let out = output_within(&mut quick, Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n");
+    }
 }

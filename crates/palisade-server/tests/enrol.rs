@@ -89,6 +89,11 @@ async fn start_with_agent_routes(
             ),
         )
         .with_routes(config::ListenerKind::Admin, dev.dev_routes())
+        .with_routes(config::ListenerKind::Admin, dev.fleet_routes())
+        .with_routes(
+            config::ListenerKind::Admin,
+            dev.service.operator_routes(dev.unlock_tokens.clone()),
+        )
         .with_routes(config::ListenerKind::Admin, dev.readiness_routes())
         .with_routes(config::ListenerKind::Admin, dev.discovery_routes())
         .with_routes(config::ListenerKind::Admin, dev.inbox_routes())
@@ -822,6 +827,165 @@ async fn enrolled(env: &Env, nonce: u8) -> (Arc<ClientConfig>, palisade_proto::e
     let reply: EnrolResponse = serde_json::from_str(&r.body).unwrap();
     let chain: Vec<Vec<u8>> = reply.chain.iter().map(|c| c.as_bytes().to_vec()).collect();
     (client(env, Some((chain, &pkcs8))), reply.device_id)
+}
+
+#[tokio::test]
+async fn a_remote_console_requests_a_check_in_and_publishes_with_a_scoped_token() {
+    // #240: the fleet lab's console calls, from any host, with a bearer
+    // token: list devices, publish a policy, request a check-in.
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 11).await;
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let token = |scopes: &[&str]| {
+        env.dev
+            .unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                    description: "fleet console".into(),
+                    created_by: "operator".into(),
+                    expires_at: None,
+                },
+                now(),
+            )
+            .unwrap()
+            .token
+            .expose()
+            .clone()
+    };
+    let operator = token(&["devices:read", "devices:write", "policy:write"]);
+    let reader = token(&["devices:read"]);
+    let admin = |req: Vec<u8>| {
+        let cfg = client(&env, None);
+        let port = env.admin;
+        async move { send(cfg, port, &req).await.unwrap() }
+    };
+    let bearer = |t: &str| format!("Authorization: Bearer {t}\r\n");
+
+    // Remote check-in: a signed ForceCheckIn reaches the device's next
+    // command fetch.
+    let path = format!("/api/v1/devices/{}/check-in", device.0);
+    assert_eq!(admin(post(&path, b"")).await.status, 401);
+    assert_eq!(
+        admin(post_with_headers(&path, b"", &bearer(&reader)))
+            .await
+            .status,
+        403
+    );
+    let r = admin(post_with_headers(&path, b"", &bearer(&operator))).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(r.json()["device_id"], device.0.to_string());
+    let commands = send(mtls.clone(), env.agent, &get_request("/v1/commands"))
+        .await
+        .unwrap();
+    assert_eq!(commands.status, 200, "{}", commands.body);
+    let batch = commands.json();
+    assert_eq!(
+        batch["commands"].as_array().map(Vec::len),
+        Some(1),
+        "{batch}"
+    );
+    let unknown = "/api/v1/devices/019a0000-0000-7000-8000-000000000001/check-in";
+    assert_eq!(
+        admin(post_with_headers(unknown, b"", &bearer(&operator)))
+            .await
+            .status,
+        404
+    );
+
+    // The console follows the returned command ID: pending until the
+    // device acknowledges it, then the server time the ack arrived.
+    let command_id = r.json()["command_id"].as_str().unwrap().to_owned();
+    let status_path = format!("/api/v1/devices/{}/commands/{command_id}", device.0);
+    let get_status = |t: &str| {
+        format!(
+            "GET {status_path} HTTP/1.1\r\nHost: localhost\r\n{}Connection: close\r\n\r\n",
+            bearer(t)
+        )
+        .into_bytes()
+    };
+    let pending = admin(get_status(&reader)).await;
+    assert_eq!(pending.status, 200, "{}", pending.body);
+    assert_eq!(pending.json()["state"], "pending");
+    let ack = serde_json::json!({"acks": [{
+        "command_id": command_id,
+        "status": "executed",
+        "acknowledged_at": "2020-01-01T00:00:00.000000Z",
+    }]});
+    let acked = send(
+        mtls.clone(),
+        env.agent,
+        &post("/v1/commands/ack", ack.to_string().as_bytes()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(acked.status, 200, "{}", acked.body);
+    let done = admin(get_status(&reader)).await;
+    assert_eq!(done.status, 200, "{}", done.body);
+    let done = done.json();
+    assert_eq!(done["state"], "acknowledged");
+    assert_eq!(done["status"], "executed");
+    // The server's receipt time, not the agent's claimed time.
+    assert!(
+        done["acked_at"].as_str().unwrap() > "2020-01-01T00:00:00.000000Z",
+        "{done}"
+    );
+    let missing = format!(
+        "GET /api/v1/devices/{}/commands/019a0000-0000-7000-8000-000000000001 HTTP/1.1\r\nHost: localhost\r\n{}Connection: close\r\n\r\n",
+        device.0,
+        bearer(&reader)
+    );
+    assert_eq!(admin(missing.into_bytes()).await.status, 404);
+
+    // Authenticated development publish.
+    let policy = serde_json::json!({
+        "schema_version": "1.0.0",
+        "policy": {"id": "019a0000-0000-7000-8000-0000000000f1", "name": "Fleet lab",
+                   "revision": 4, "mode": "enforce", "rule_sets": []},
+        "rule_sets": []
+    })
+    .to_string();
+    let publish = |t: Option<&str>| {
+        post_with_headers(
+            "/api/v1/dev/policy",
+            policy.as_bytes(),
+            &t.map(bearer).unwrap_or_default(),
+        )
+    };
+    assert_eq!(admin(publish(None)).await.status, 401);
+    assert_eq!(admin(publish(Some(&reader))).await.status, 403);
+    let r = admin(publish(Some(&operator))).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["policy_version"], 4);
+
+    // The device list shows the source address of the latest check-in.
+    assert_eq!(
+        send(mtls, env.agent, &post("/v1/checkin", &check_in_body()))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let list = admin(
+        format!(
+            "GET /api/v1/devices HTTP/1.1\r\nHost: localhost\r\n{}Connection: close\r\n\r\n",
+            bearer(&reader)
+        )
+        .into_bytes(),
+    )
+    .await;
+    assert_eq!(list.status, 200, "{}", list.body);
+    assert_eq!(list.json()["devices"][0]["last_ip"], "127.0.0.1");
+
+    // A revoked device is absent (404), like an unknown one.
+    use palisade_server::enrol::EnrolStore as _;
+    assert!(env.dev.store.revoke_device(device));
+    let r = admin(post_with_headers(&path, b"", &bearer(&operator))).await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert!(r.body.contains("active device not found"), "{}", r.body);
 }
 
 #[tokio::test]
