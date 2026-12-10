@@ -143,11 +143,21 @@ pub enum EventType {
     DetectionServiceChanged,
     /// `script.host.activity`: A script interpreter logged module execution or host lifecycle activity (ISM-1623).
     ScriptHostActivity,
+    /// `credential.access.denied`: A process was blocked from reading or changing a protected credential store, such as browser saved logins, IT tool secrets or an OS credential hive (#181).
+    CredentialAccessDenied,
+    /// `credential.access.detected`: A process read or changed a protected credential store, or ran a credential-harvesting command, and the rule group is in detect mode (#181).
+    CredentialAccessDetected,
+    /// `credential.lsass_access`: A process asked for memory-read, handle-duplication or thread-creation access to the local security authority process; the rights were stripped in block mode (#181).
+    CredentialLsassAccess,
+    /// `credential.lure.used`: A decoy local administrator account or decoy saved credential was used, which only an attacker harvesting credentials would do (#181).
+    CredentialLureUsed,
+    /// `boot.tamper.denied`: A boot-configuration change to safe boot, test signing, kernel debugging or disabled integrity checks was blocked or detected (#181).
+    BootTamperDenied,
 }
 
 impl EventType {
     /// Every registered type, in registry order.
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 73] = [
         Self::ExecDecision,
         Self::LibraryDecision,
         Self::DriverDecision,
@@ -216,6 +226,11 @@ impl EventType {
         Self::IdentityAccountChanged,
         Self::DetectionServiceChanged,
         Self::ScriptHostActivity,
+        Self::CredentialAccessDenied,
+        Self::CredentialAccessDetected,
+        Self::CredentialLsassAccess,
+        Self::CredentialLureUsed,
+        Self::BootTamperDenied,
     ];
 
     /// The dotted name.
@@ -290,6 +305,11 @@ impl EventType {
             Self::IdentityAccountChanged => "identity.account.changed",
             Self::DetectionServiceChanged => "detection.service.changed",
             Self::ScriptHostActivity => "script.host.activity",
+            Self::CredentialAccessDenied => "credential.access.denied",
+            Self::CredentialAccessDetected => "credential.access.detected",
+            Self::CredentialLsassAccess => "credential.lsass_access",
+            Self::CredentialLureUsed => "credential.lure.used",
+            Self::BootTamperDenied => "boot.tamper.denied",
         }
     }
 
@@ -365,6 +385,11 @@ impl EventType {
             Self::IdentityAccountChanged => Category::Identity,
             Self::DetectionServiceChanged => Category::Detection,
             Self::ScriptHostActivity => Category::Script,
+            Self::CredentialAccessDenied => Category::Containment,
+            Self::CredentialAccessDetected => Category::Containment,
+            Self::CredentialLsassAccess => Category::Containment,
+            Self::CredentialLureUsed => Category::Detection,
+            Self::BootTamperDenied => Category::Detection,
         }
     }
 
@@ -440,6 +465,11 @@ impl EventType {
             Self::IdentityAccountChanged => Severity::clamped(5),
             Self::DetectionServiceChanged => Severity::clamped(5),
             Self::ScriptHostActivity => Severity::clamped(2),
+            Self::CredentialAccessDenied => Severity::clamped(7),
+            Self::CredentialAccessDetected => Severity::clamped(6),
+            Self::CredentialLsassAccess => Severity::clamped(8),
+            Self::CredentialLureUsed => Severity::clamped(9),
+            Self::BootTamperDenied => Severity::clamped(8),
         }
     }
 
@@ -515,6 +545,11 @@ impl EventType {
             Self::IdentityAccountChanged => &[FieldSet::Identity],
             Self::DetectionServiceChanged => &[],
             Self::ScriptHostActivity => &[],
+            Self::CredentialAccessDenied => &[FieldSet::Process],
+            Self::CredentialAccessDetected => &[FieldSet::Process],
+            Self::CredentialLsassAccess => &[FieldSet::Process],
+            Self::CredentialLureUsed => &[FieldSet::User],
+            Self::BootTamperDenied => &[FieldSet::Process],
         }
     }
 
@@ -590,6 +625,11 @@ impl EventType {
             Self::IdentityAccountChanged => false,
             Self::DetectionServiceChanged => false,
             Self::ScriptHostActivity => false,
+            Self::CredentialAccessDenied => true,
+            Self::CredentialAccessDetected => true,
+            Self::CredentialLsassAccess => false,
+            Self::CredentialLureUsed => false,
+            Self::BootTamperDenied => false,
         }
     }
 
@@ -665,6 +705,11 @@ impl EventType {
             Self::IdentityAccountChanged => SchemaVersion::new(1, 9, 0),
             Self::DetectionServiceChanged => SchemaVersion::new(1, 9, 0),
             Self::ScriptHostActivity => SchemaVersion::new(1, 9, 0),
+            Self::CredentialAccessDenied => SchemaVersion::new(1, 10, 0),
+            Self::CredentialAccessDetected => SchemaVersion::new(1, 10, 0),
+            Self::CredentialLsassAccess => SchemaVersion::new(1, 10, 0),
+            Self::CredentialLureUsed => SchemaVersion::new(1, 10, 0),
+            Self::BootTamperDenied => SchemaVersion::new(1, 10, 0),
         }
     }
 
@@ -740,6 +785,11 @@ impl EventType {
             Self::IdentityAccountChanged => "A user account was created, modified, enabled, disabled, deleted or had its password changed (ISM-1650).",
             Self::DetectionServiceChanged => "An OS service was installed or had its startup configuration changed.",
             Self::ScriptHostActivity => "A script interpreter logged module execution or host lifecycle activity (ISM-1623).",
+            Self::CredentialAccessDenied => "A process was blocked from reading or changing a protected credential store, such as browser saved logins, IT tool secrets or an OS credential hive (#181).",
+            Self::CredentialAccessDetected => "A process read or changed a protected credential store, or ran a credential-harvesting command, and the rule group is in detect mode (#181).",
+            Self::CredentialLsassAccess => "A process asked for memory-read, handle-duplication or thread-creation access to the local security authority process; the rights were stripped in block mode (#181).",
+            Self::CredentialLureUsed => "A decoy local administrator account or decoy saved credential was used, which only an attacker harvesting credentials would do (#181).",
+            Self::BootTamperDenied => "A boot-configuration change to safe boot, test signing, kernel debugging or disabled integrity checks was blocked or detected (#181).",
         }
     }
 }

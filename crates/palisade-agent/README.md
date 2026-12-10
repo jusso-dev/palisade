@@ -341,6 +341,18 @@ outcome = "allowed"                     # allowed | blocked | audited
 signer = "Example OS Publisher"         # optional: the image's signature publisher
 ```
 
+## Credential protection and lures (#181)
+
+`credential` wires `palisade_policy::credential::CredentialGuard` findings to canonical events and runs the lure lifecycle.
+
+- `credential::events` turns a finding into `credential.access.denied`, `credential.access.detected`, `credential.lsass_access` or `boot.tamper.denied`, with the group and rule as labels, and a lure use into `credential.lure.used` (severity 9, with the source IP, workstation and logon type).
+- `credential::lures::LureManager::reconcile` creates, rotates (every `rotation_days`, 30 by default) and removes decoy local administrator accounts and a decoy browser credential through the `LureBackend` trait. Each lure account is in Administrators and denied every logon right, so a harvested password cannot log on. Passwords are 40 random characters from the OS random source, held in a `LockedSecret` and dropped. Only a salted SHA-256 verifier goes to the server, and the persisted records hold names and dates only. Lure accounts are left out of privileged-account reports (`without_lures`). Monitor-only hosts, such as domain controllers, deploy no lures and remove any they had.
+- Decoy browser credentials are planted as a decoy file, not written into a browser's own store: browsers encrypt their stores with per-user keys and have no import path that is safe to automate, and writing to a user's real store risks the user's data. The decoy names a portal on an unused `corp.internal` hostname; a DNS query or connection to it (#176) is the tripwire.
+- `credential::lures::LureDetector` recognises lure use in Security events 4624, 4625, 4648, 4768, 4769 and 4776, and in lookups of the decoy hostnames. `response_for` gives the optional `kill_process` and isolate (#177) responses.
+- `credential::capability_report` says, per group, whether this agent can enforce it: groups that need the driver's file, registry and handle callbacks are unavailable on ARM64 and whenever the driver is not connected, and command-line groups are detect-only without the driver.
+
+The driver callbacks (#8, #174) and the Windows account and user-rights APIs are wired in by their own issues. `InMemoryLureBackend` is the test double.
+
 ## Allowed dependencies
 
 `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`. Must never depend on `palisade-server` or any HTTP server or database stack. The rules are enforced by `cargo xtask check-deps`.

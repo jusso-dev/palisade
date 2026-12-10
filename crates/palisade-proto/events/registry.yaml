@@ -498,3 +498,38 @@ types:
     summarisable: false
     since: 1.9.0
     description: A script interpreter logged module execution or host lifecycle activity (ISM-1623).
+  - type: credential.access.denied
+    category: containment
+    severity: 7
+    required: [process]
+    summarisable: true
+    since: 1.10.0
+    description: A process was blocked from reading or changing a protected credential store, such as browser saved logins, IT tool secrets or an OS credential hive (#181).
+  - type: credential.access.detected
+    category: containment
+    severity: 6
+    required: [process]
+    summarisable: true
+    since: 1.10.0
+    description: A process read or changed a protected credential store, or ran a credential-harvesting command, and the rule group is in detect mode (#181).
+  - type: credential.lsass_access
+    category: containment
+    severity: 8
+    required: [process]
+    summarisable: false
+    since: 1.10.0
+    description: A process asked for memory-read, handle-duplication or thread-creation access to the local security authority process; the rights were stripped in block mode (#181).
+  - type: credential.lure.used
+    category: detection
+    severity: 9
+    required: [user]
+    summarisable: false
+    since: 1.10.0
+    description: A decoy local administrator account or decoy saved credential was used, which only an attacker harvesting credentials would do (#181).
+  - type: boot.tamper.denied
+    category: detection
+    severity: 8
+    required: [process]
+    summarisable: false
+    since: 1.10.0
+    description: A boot-configuration change to safe boot, test signing, kernel debugging or disabled integrity checks was blocked or detected (#181).

@@ -5,6 +5,7 @@ pub mod analysis;
 pub mod bundle;
 pub mod condition;
 pub mod context;
+pub mod credential;
 pub mod decision;
 pub mod demand;
 pub mod dsl;
