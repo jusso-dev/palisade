@@ -8,6 +8,7 @@ pub mod condition;
 pub mod containment;
 pub mod containment_access;
 pub mod context;
+pub mod credential;
 pub mod decision;
 pub mod demand;
 pub mod dsl;

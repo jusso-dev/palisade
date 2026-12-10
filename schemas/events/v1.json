@@ -1234,7 +1234,12 @@
         "identity.privilege.assigned",
         "identity.account.changed",
         "detection.service.changed",
-        "script.host.activity"
+        "script.host.activity",
+        "credential.access.denied",
+        "credential.access.detected",
+        "credential.lsass_access",
+        "credential.lure.used",
+        "boot.tamper.denied"
       ],
       "type": "string"
     },
@@ -5137,6 +5142,116 @@
       }
     },
     {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "credential.access.denied"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "containment"
+          }
+        },
+        "required": [
+          "process"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "credential.access.detected"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "containment"
+          }
+        },
+        "required": [
+          "process"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "credential.lsass_access"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "containment"
+          }
+        },
+        "required": [
+          "process"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "credential.lure.used"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "detection"
+          }
+        },
+        "required": [
+          "user"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "boot.tamper.denied"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "detection"
+          }
+        },
+        "required": [
+          "process"
+        ]
+      }
+    },
+    {
       "else": {
         "required": [
           "prev_hash"
@@ -6263,6 +6378,33 @@
       "if": {
         "properties": {
           "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8|9)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "event_type": {
+            "not": {
+              "enum": [
+                "credential.access.denied",
+                "credential.access.detected",
+                "credential.lsass_access",
+                "credential.lure.used",
+                "boot.tamper.denied"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
             "pattern": "^1\\.(0)\\.(0|[1-9][0-9]*)$"
           }
         },
@@ -6347,7 +6489,9 @@
               "storage.decision",
               "network.app.decision",
               "network.host.decision",
-              "web.decision"
+              "web.decision",
+              "credential.access.denied",
+              "credential.access.detected"
             ]
           },
           "outcome": {

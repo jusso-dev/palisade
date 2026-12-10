@@ -74,3 +74,8 @@ Registry schema version 1.10.0.
 | `identity.account.changed` | 1066 | `identity` | 5 | `identity` | no | 1.9.0 | A user account was created, modified, enabled, disabled, deleted or had its password changed (ISM-1650). |
 | `detection.service.changed` | 1067 | `detection` | 5 | none | no | 1.9.0 | An OS service was installed or had its startup configuration changed. |
 | `script.host.activity` | 1068 | `script` | 2 | none | no | 1.9.0 | A script interpreter logged module execution or host lifecycle activity (ISM-1623). |
+| `credential.access.denied` | 1069 | `containment` | 7 | `process` | yes | 1.10.0 | A process was blocked from reading or changing a protected credential store, such as browser saved logins, IT tool secrets or an OS credential hive (#181). |
+| `credential.access.detected` | 1070 | `containment` | 6 | `process` | yes | 1.10.0 | A process read or changed a protected credential store, or ran a credential-harvesting command, and the rule group is in detect mode (#181). |
+| `credential.lsass_access` | 1071 | `containment` | 8 | `process` | no | 1.10.0 | A process asked for memory-read, handle-duplication or thread-creation access to the local security authority process; the rights were stripped in block mode (#181). |
+| `credential.lure.used` | 1072 | `detection` | 9 | `user` | no | 1.10.0 | A decoy local administrator account or decoy saved credential was used, which only an attacker harvesting credentials would do (#181). |
+| `boot.tamper.denied` | 1073 | `detection` | 8 | `process` | no | 1.10.0 | A boot-configuration change to safe boot, test signing, kernel debugging or disabled integrity checks was blocked or detected (#181). |
