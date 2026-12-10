@@ -262,6 +262,20 @@ pub trait DirectorySource {
     fn descriptor(&mut self, path: &str) -> Result<Option<ReadDescriptor>, Self::Error>;
     /// Lists non-reparse child directories of `path`.
     fn subdirectories(&mut self, path: &str) -> Result<Listing, Self::Error>;
+
+    /// Whether `path` itself is a reparse point (junction, symbolic link or
+    /// mount point): `Some(true)` or `Some(false)` when known, `None` when it
+    /// cannot be determined. A descriptor read through a reparse point
+    /// describes the link, not its destination, so callers that need the
+    /// destination's permissions must not trust it. The default is `None`
+    /// (unknown), so a source that cannot tell fails closed.
+    ///
+    /// # Errors
+    /// Returns a fatal error that aborts the caller.
+    fn is_reparse_point(&mut self, path: &str) -> Result<Option<bool>, Self::Error> {
+        let _ = path;
+        Ok(None)
+    }
 }
 
 /// Traversal bounds for [`enumerate_user_writable_dirs`].

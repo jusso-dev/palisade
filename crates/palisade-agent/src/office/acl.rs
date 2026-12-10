@@ -36,7 +36,9 @@ pub enum LocationWritability {
     UserWritable,
     /// Unprivileged users can write a trusted subfolder.
     SubfolderUserWritable,
-    /// The folder could not be resolved or read; treated as writable (fail closed).
+    /// The folder could not be resolved or read, or it or an ancestor is a
+    /// junction, link or mount point whose destination was not assessed;
+    /// treated as writable (fail closed).
     Unknown,
 }
 
@@ -144,6 +146,27 @@ impl<'a, S: DirectorySource> TrustedLocationAclCheck<'a, S> {
                 rights: rights.names().into_iter().map(str::to_owned).collect(),
             });
         }
+        // A descriptor read through a junction or link describes the link,
+        // not its destination, and the lexical ancestors are not the
+        // destination's ancestors. Without assessing the destination, the
+        // folder cannot be called administrator-only.
+        let mut reparse = None;
+        for dir in std::iter::once(resolved.clone()).chain(ancestor_dirs(&resolved)) {
+            if self.source.is_reparse_point(&dir)? != Some(false) {
+                reparse = Some(dir);
+                break;
+            }
+        }
+        if let Some(dir) = reparse {
+            return Ok(TrustedLocationFinding {
+                location: location.clone(),
+                resolved_path: Some(resolved),
+                writability: LocationWritability::Unknown,
+                writable_path: Some(dir),
+                principals: Vec::new(),
+                rights: Vec::new(),
+            });
+        }
         if location.allow_subfolders {
             let found = enumerate_user_writable_dirs(
                 std::slice::from_ref(&resolved),
@@ -196,14 +219,15 @@ impl<'a, S: DirectorySource> TrustedLocationAclCheck<'a, S> {
     }
 }
 
-/// Trims a trailing `\` and rejects relative or device paths.
+/// Trims a trailing `\` and rejects relative, drive-relative (`C:dir`,
+/// `C:`) or device paths.
 fn normalise_dir(path: &str) -> Option<String> {
     let p = path.trim();
     if p.contains('%') || p.contains('\0') {
         return None;
     }
     let b = p.as_bytes();
-    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
     let unc = p.starts_with(r"\\") && !p.starts_with(r"\\?\") && !p.starts_with(r"\\.\");
     if !drive && !unc {
         return None;
@@ -268,19 +292,34 @@ pub(crate) mod tests {
         )
     }
 
-    /// A fixed directory tree: path → descriptor (`None` is unreadable).
+    /// A fixed directory tree: path → descriptor (`None` is unreadable),
+    /// plus the paths that are reparse points and those whose reparse state
+    /// cannot be read.
     #[derive(Default)]
-    pub(crate) struct FixtureTree(pub BTreeMap<String, Option<SecurityDescriptor>>);
+    pub(crate) struct FixtureTree(
+        pub BTreeMap<String, Option<SecurityDescriptor>>,
+        pub BTreeMap<String, Option<bool>>,
+    );
 
     impl FixtureTree {
         pub(crate) fn with(mut self, path: &str, sd: Option<SecurityDescriptor>) -> Self {
             self.0.insert(path.to_owned(), sd);
             self
         }
+
+        /// Marks `path` as a reparse point (`Some(true)`) or as one whose
+        /// reparse state cannot be read (`None`).
+        pub(crate) fn reparse(mut self, path: &str, state: Option<bool>) -> Self {
+            self.1.insert(path.to_owned(), state);
+            self
+        }
     }
 
     impl DirectorySource for FixtureTree {
         type Error = ();
+        fn is_reparse_point(&mut self, path: &str) -> Result<Option<bool>, ()> {
+            Ok(self.1.get(path).copied().unwrap_or(Some(false)))
+        }
         fn descriptor(&mut self, path: &str) -> Result<Option<ReadDescriptor>, ()> {
             Ok(self
                 .0
@@ -416,6 +455,81 @@ pub(crate) mod tests {
         let mut check = TrustedLocationAclCheck::new(&mut tree, options);
         let f = check
             .check(&location(r"C:\Shared", false), &expand)
+            .unwrap();
+        assert_eq!(f.writability, LocationWritability::AdminOnly);
+    }
+
+    /// An administrator-owned junction is not `AdminOnly`: its descriptor
+    /// describes the link, not the (possibly user-writable) destination.
+    #[test]
+    fn junction_target_or_ancestor_is_unknown_not_admin_only() {
+        let mut tree = base_tree()
+            .with(r"C:\Junction", Some(locked()))
+            .reparse(r"C:\Junction", Some(true))
+            .with(r"C:\Linked", Some(locked()))
+            .with(r"C:\Linked\Templates", Some(locked()))
+            .reparse(r"C:\Linked", Some(true))
+            .with(r"C:\Opaque", Some(locked()))
+            .reparse(r"C:\Opaque", None);
+        let mut check = TrustedLocationAclCheck::new(&mut tree, EvaluationOptions::default());
+        for (path, at) in [
+            (r"C:\Junction", r"C:\Junction"),
+            (r"C:\Linked\Templates", r"C:\Linked"),
+            (r"C:\Opaque", r"C:\Opaque"),
+        ] {
+            for subfolders in [false, true] {
+                let f = check.check(&location(path, subfolders), &expand).unwrap();
+                assert_eq!(f.writability, LocationWritability::Unknown, "{path}");
+                assert_eq!(f.writable_path.as_deref(), Some(at), "{path}");
+                assert!(f.writability.fails_ism_1487());
+            }
+        }
+        // A plain folder beside them is still administrator-only.
+        let f = check
+            .check(&location(r"C:\Templates", false), &expand)
+            .unwrap();
+        assert_eq!(f.writability, LocationWritability::AdminOnly);
+    }
+
+    /// A source that cannot report reparse points fails closed.
+    #[test]
+    fn sources_without_reparse_support_fail_closed() {
+        struct NoReparse(FixtureTree);
+        impl DirectorySource for NoReparse {
+            type Error = ();
+            fn descriptor(&mut self, path: &str) -> Result<Option<ReadDescriptor>, ()> {
+                self.0.descriptor(path)
+            }
+            fn subdirectories(&mut self, path: &str) -> Result<Listing, ()> {
+                self.0.subdirectories(path)
+            }
+        }
+        let mut tree = NoReparse(base_tree());
+        let mut check = TrustedLocationAclCheck::new(&mut tree, EvaluationOptions::default());
+        let f = check
+            .check(&location(r"C:\Templates", false), &expand)
+            .unwrap();
+        assert_eq!(f.writability, LocationWritability::Unknown);
+        assert!(tree.subdirectories(r"C:\Templates").unwrap().complete);
+    }
+
+    /// `C:Templates` is relative to drive C's current folder, not absolute.
+    #[test]
+    fn drive_relative_paths_are_rejected() {
+        let mut tree = base_tree().with(r"C:Templates", Some(locked()));
+        let mut check = TrustedLocationAclCheck::new(&mut tree, EvaluationOptions::default());
+        for path in [r"C:Templates", "C:", r"C:Templates\Finance"] {
+            let f = check.check(&location(path, false), &expand).unwrap();
+            assert_eq!(f.writability, LocationWritability::Unknown, "{path}");
+            assert_eq!(f.resolved_path, None, "{path}");
+            assert_eq!(normalise_dir(path), None, "{path}");
+        }
+        assert_eq!(
+            normalise_dir(r"C:\Templates\"),
+            Some(r"C:\Templates".to_owned())
+        );
+        let f = check
+            .check(&location(r"C:\Templates", false), &expand)
             .unwrap();
         assert_eq!(f.writability, LocationWritability::AdminOnly);
     }

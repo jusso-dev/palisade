@@ -25,6 +25,7 @@ expression: text
 <office-policy>\16.0\Publisher\Security\NoTBPromptUnsignedAddin = 1 [ISM-1675]
 <office-policy>\16.0\Publisher\Security\RequireAddinSig = 1 [ISM-1674]
 <office-policy>\16.0\Publisher\Security\VBAWarnings = 3 [ISM-1671,ISM-1674,ISM-1675,ISM-1489]
+<office-policy>\16.0\Publisher\Security\blockcontentexecutionfrominternet = 1 [ISM-1488]
 <office-policy>\16.0\Publisher\Security\Trusted Locations\AllLocationsDisabled = 1 [ISM-1487]
 <office-policy>\16.0\Publisher\Security\Trusted Locations\AllowNetworkLocations = 0 [ISM-1487]
 <office-policy>\16.0\Visio\Security\NoTBPromptUnsignedAddin = 1 [ISM-1675]

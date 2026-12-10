@@ -9,6 +9,10 @@
 //! the mock registry on any OS. A user who is not logged on has no loaded
 //! hive. Their read fails and is reported as unreadable; the agent caches the
 //! result from the user's last logon.
+//!
+//! A value whose read fails is [`SettingSource::Unreadable`], never a reason
+//! to fall back to a lower-precedence value: the unread value could override
+//! it. The read records every failure in [`EffectiveMacroSettings::errors`].
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +23,9 @@ use palisade_policy::scripts::office_macro::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Most Trusted Locations read per application and scope.
+/// Most Trusted Locations read per application and scope. A scope with more
+/// marks the application's inventory incomplete
+/// ([`EffectiveAppSettings::trusted_locations_complete`]).
 pub const MAX_LOCATIONS_PER_SCOPE: usize = 64;
 
 /// Where an effective setting came from.
@@ -34,6 +40,8 @@ pub enum SettingSource {
     UserPreference,
     /// Not set; the suite default applies.
     Default,
+    /// A read failed, so the effective value is unknown.
+    Unreadable,
 }
 
 impl SettingSource {
@@ -58,11 +66,21 @@ impl EffectiveDword {
         value: None,
         source: SettingSource::Default,
     };
+    const UNREADABLE: Self = Self {
+        value: None,
+        source: SettingSource::Unreadable,
+    };
 
     /// Whether the effective value is `want` and enforced by policy.
     #[must_use]
     pub fn is_policy_value(&self, want: u32) -> bool {
         self.value == Some(want) && self.source.is_policy()
+    }
+
+    /// Whether a read failed, so the effective value is unknown.
+    #[must_use]
+    pub fn is_unreadable(&self) -> bool {
+        self.source == SettingSource::Unreadable
     }
 }
 
@@ -116,6 +134,11 @@ pub struct EffectiveAppSettings {
     pub xl4_macro_off: EffectiveDword,
     /// Trusted Locations in force (empty when all are disabled).
     pub trusted_locations: Vec<TrustedLocation>,
+    /// Whether `trusted_locations` lists every location in force. It is
+    /// `false` when a scope held more than [`MAX_LOCATIONS_PER_SCOPE`]
+    /// locations or a location could not be read.
+    #[serde(default)]
+    pub trusted_locations_complete: bool,
 }
 
 /// Effective macro settings for one user.
@@ -133,7 +156,8 @@ pub struct EffectiveMacroSettings {
     pub macro_runtime_scan_scope: EffectiveDword,
     /// Only V3 VBA signatures trusted.
     pub only_v3_signatures: EffectiveDword,
-    /// Registry read errors (the affected settings read as unset).
+    /// Registry read errors (the affected settings read as
+    /// [`SettingSource::Unreadable`]). Includes a user hive that is not loaded.
     pub errors: Vec<String>,
 }
 
@@ -148,64 +172,88 @@ impl EffectiveMacroSettings {
 struct Reader<'a> {
     reg: &'a dyn Registry,
     sid: &'a str,
+    /// Whether `HKU\<sid>` is loaded; reads under it fail when it is not.
+    hive_loaded: bool,
     errors: Vec<String>,
 }
+
+/// A failed read (already recorded in [`Reader::errors`]).
+struct ReadFailed;
 
 impl Reader<'_> {
     fn user_path(&self, path: &str) -> String {
         format!("{}\\{path}", self.sid)
     }
 
-    fn dword(&mut self, hive: Hive, path: &str, name: &str) -> Option<u32> {
-        match self.reg.value(hive, path, name) {
-            Ok(Some(RegistryValue::Dword(v))) => Some(v),
-            Ok(Some(RegistryValue::Qword(v))) => u32::try_from(v).ok(),
-            Ok(_) => None,
-            Err(e) => {
-                self.errors.push(format!("{path}\\{name}: {e}"));
-                None
-            }
+    fn value(
+        &mut self,
+        hive: Hive,
+        path: &str,
+        name: &str,
+    ) -> Result<Option<RegistryValue>, ReadFailed> {
+        if hive == Hive::Users && !self.hive_loaded {
+            // Already recorded once as the missing hive.
+            return Err(ReadFailed);
         }
+        self.reg.value(hive, path, name).map_err(|e| {
+            self.errors.push(format!("{path}\\{name}: {e}"));
+            ReadFailed
+        })
     }
 
-    fn string(&mut self, hive: Hive, path: &str, name: &str) -> Option<String> {
-        match self.reg.value(hive, path, name) {
-            Ok(Some(RegistryValue::String(s) | RegistryValue::ExpandString(s))) => Some(s),
-            Ok(_) => None,
-            Err(e) => {
-                self.errors.push(format!("{path}\\{name}: {e}"));
-                None
-            }
-        }
+    fn dword(&mut self, hive: Hive, path: &str, name: &str) -> Result<Option<u32>, ReadFailed> {
+        Ok(match self.value(hive, path, name)? {
+            Some(RegistryValue::Dword(v)) => Some(v),
+            Some(RegistryValue::Qword(v)) => u32::try_from(v).ok(),
+            _ => None,
+        })
+    }
+
+    fn string(&mut self, hive: Hive, path: &str, name: &str) -> Result<Option<String>, ReadFailed> {
+        Ok(match self.value(hive, path, name)? {
+            Some(RegistryValue::String(s) | RegistryValue::ExpandString(s)) => Some(s),
+            _ => None,
+        })
     }
 
     /// Policy beats preference: user policy, machine policy, user preference.
+    /// Falls back to the next source only when a value is absent; a failed
+    /// read makes the setting [`SettingSource::Unreadable`].
     fn effective(
         &mut self,
         policy_subkey: &str,
         user_subkey: Option<&str>,
         name: &str,
     ) -> EffectiveDword {
-        let up = self.user_path(policy_subkey);
-        if let Some(v) = self.dword(Hive::Users, &up, name) {
-            return EffectiveDword {
-                value: Some(v),
-                source: SettingSource::UserPolicy,
-            };
-        }
-        if let Some(v) = self.dword(Hive::LocalMachine, policy_subkey, name) {
-            return EffectiveDword {
-                value: Some(v),
-                source: SettingSource::MachinePolicy,
-            };
-        }
+        let mut sources = vec![
+            (
+                Hive::Users,
+                self.user_path(policy_subkey),
+                SettingSource::UserPolicy,
+            ),
+            (
+                Hive::LocalMachine,
+                policy_subkey.to_owned(),
+                SettingSource::MachinePolicy,
+            ),
+        ];
         if let Some(user) = user_subkey {
-            let path = self.user_path(user);
-            if let Some(v) = self.dword(Hive::Users, &path, name) {
-                return EffectiveDword {
-                    value: Some(v),
-                    source: SettingSource::UserPreference,
-                };
+            sources.push((
+                Hive::Users,
+                self.user_path(user),
+                SettingSource::UserPreference,
+            ));
+        }
+        for (hive, path, source) in sources {
+            match self.dword(hive, &path, name) {
+                Ok(Some(v)) => {
+                    return EffectiveDword {
+                        value: Some(v),
+                        source,
+                    };
+                }
+                Ok(None) => {}
+                Err(ReadFailed) => return EffectiveDword::UNREADABLE,
             }
         }
         EffectiveDword::UNSET
@@ -218,27 +266,37 @@ impl Reader<'_> {
         app: OfficeApp,
         scope: TrustedLocationScope,
         out: &mut Vec<TrustedLocation>,
-    ) {
+    ) -> bool {
+        if hive == Hive::Users && !self.hive_loaded {
+            return false;
+        }
         let keys = match self.reg.subkeys(hive, root) {
             Ok(keys) => keys,
-            Err(e) if e.kind() == palisade_core::platform::ErrorKind::NotFound => return,
+            Err(e) if e.kind() == palisade_core::platform::ErrorKind::NotFound => return true,
             Err(e) => {
                 self.errors.push(format!("{root}: {e}"));
-                return;
+                return false;
             }
         };
+        let mut complete = keys.len() <= MAX_LOCATIONS_PER_SCOPE;
         for key in keys.into_iter().take(MAX_LOCATIONS_PER_SCOPE) {
             let path = format!("{root}\\{key}");
-            let Some(folder) = self.string(hive, &path, value_names::LOCATION_PATH) else {
-                continue;
+            let folder = match self.string(hive, &path, value_names::LOCATION_PATH) {
+                Ok(Some(folder)) => folder,
+                Ok(None) => continue,
+                Err(ReadFailed) => {
+                    complete = false;
+                    continue;
+                }
             };
             let folder = folder.trim().to_owned();
             if folder.is_empty() {
                 continue;
             }
+            // An unreadable subfolder flag counts as set: the wider trust.
             let allow_subfolders = self
                 .dword(hive, &path, value_names::LOCATION_ALLOW_SUBFOLDERS)
-                .is_some_and(|v| v != 0);
+                .map_or(true, |v| v.is_some_and(|v| v != 0));
             out.push(TrustedLocation {
                 app,
                 scope,
@@ -248,6 +306,7 @@ impl Reader<'_> {
                 allow_subfolders,
             });
         }
+        complete
     }
 }
 
@@ -260,10 +319,25 @@ pub fn read_effective_settings(
     version: &str,
 ) -> EffectiveMacroSettings {
     use value_names as N;
+    let mut errors = Vec::new();
+    // `HKU\<sid>` exists only while the user's hive is loaded. Without it,
+    // every user value is unknown, not absent.
+    let hive_loaded = match reg.key_exists(Hive::Users, sid) {
+        Ok(true) => true,
+        Ok(false) => {
+            errors.push(format!("HKU\\{sid}: the user's hive is not loaded"));
+            false
+        }
+        Err(e) => {
+            errors.push(format!("HKU\\{sid}: {e}"));
+            false
+        }
+    };
     let mut r = Reader {
         reg,
         sid,
-        errors: Vec::new(),
+        hive_loaded,
+        errors,
     };
     let pol = os_ids::OFFICE_POLICY_ROOT;
     let usr = os_ids::OFFICE_USER_ROOT;
@@ -292,31 +366,26 @@ pub fn read_effective_settings(
         };
 
         let mut trusted_locations = Vec::new();
+        let mut trusted_locations_complete = true;
         if all_locations_disabled.value != Some(1) {
             let user_ptl = r.user_path(&ptl);
-            r.locations(
-                Hive::Users,
-                &user_ptl,
-                app,
-                TrustedLocationScope::Policy,
-                &mut trusted_locations,
-            );
-            r.locations(
-                Hive::LocalMachine,
-                &ptl,
-                app,
-                TrustedLocationScope::Policy,
-                &mut trusted_locations,
-            );
             let user_utl = r.user_path(&utl);
-            r.locations(
-                Hive::Users,
-                &user_utl,
-                app,
-                TrustedLocationScope::User,
-                &mut trusted_locations,
-            );
-            if allow_network_locations.value != Some(1) {
+            for (hive, root, scope) in [
+                (Hive::Users, user_ptl.as_str(), TrustedLocationScope::Policy),
+                (
+                    Hive::LocalMachine,
+                    ptl.as_str(),
+                    TrustedLocationScope::Policy,
+                ),
+                (Hive::Users, user_utl.as_str(), TrustedLocationScope::User),
+            ] {
+                trusted_locations_complete &=
+                    r.locations(hive, root, app, scope, &mut trusted_locations);
+            }
+            // An unknown network setting keeps network locations: the wider trust.
+            if allow_network_locations.value != Some(1)
+                && allow_network_locations.source != SettingSource::Unreadable
+            {
                 trusted_locations.retain(|l| !l.network);
             }
         }
@@ -331,6 +400,7 @@ pub fn read_effective_settings(
             packager_prompt,
             xl4_macro_off,
             trusted_locations,
+            trusted_locations_complete,
         });
     }
     let vba_off = r.effective(&common_key(pol, version), None, N::VBA_OFF);
@@ -362,6 +432,52 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) const SID: &str = "S-1-5-21-1-2-3-1001";
+
+    /// A registry with the user's hive loaded and nothing set.
+    pub(crate) fn loaded() -> MockRegistry {
+        let mut reg = MockRegistry::new();
+        reg.create_key(Hive::Users, SID);
+        reg
+    }
+
+    /// Wraps a registry so reads under any path containing `fail` (case
+    /// insensitive) fail with access denied.
+    pub(crate) struct FailUnder<'a>(pub &'a MockRegistry, pub &'a str);
+
+    impl FailUnder<'_> {
+        fn check(&self, path: &str) -> palisade_core::platform::Result<()> {
+            if path
+                .to_ascii_lowercase()
+                .contains(&self.1.to_ascii_lowercase())
+            {
+                Err(palisade_core::platform::PlatformError::new(
+                    palisade_core::platform::ErrorKind::AccessDenied,
+                    "denied",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Registry for FailUnder<'_> {
+        fn key_exists(&self, hive: Hive, path: &str) -> palisade_core::platform::Result<bool> {
+            self.0.key_exists(hive, path)
+        }
+        fn value(
+            &self,
+            hive: Hive,
+            path: &str,
+            name: &str,
+        ) -> palisade_core::platform::Result<Option<RegistryValue>> {
+            self.check(&format!("{path}\\{name}"))?;
+            self.0.value(hive, path, name)
+        }
+        fn subkeys(&self, hive: Hive, path: &str) -> palisade_core::platform::Result<Vec<String>> {
+            self.check(path)?;
+            self.0.subkeys(hive, path)
+        }
+    }
 
     pub(crate) fn set_user(reg: &mut MockRegistry, path: &str, name: &str, value: RegistryValue) {
         reg.set_value(Hive::Users, &format!("{SID}\\{path}"), name, value);
@@ -533,6 +649,137 @@ pub(crate) mod tests {
         assert_eq!(eff.macro_runtime_scan_scope, EffectiveDword::UNSET);
     }
 
+    /// A failed user-policy read must not fall back to the machine policy:
+    /// the unread user value could override it.
+    #[test]
+    fn failed_policy_read_is_unreadable_not_a_fallback() {
+        let mut reg = loaded();
+        let word_pol =
+            app_security_key(os_ids::OFFICE_POLICY_ROOT, "16.0", OfficeApp::WordProcessor);
+        reg.set_value(
+            Hive::LocalMachine,
+            &word_pol,
+            value_names::VBA_WARNINGS,
+            RegistryValue::Dword(4),
+        );
+        let failing = format!("{SID}\\{word_pol}\\{}", value_names::VBA_WARNINGS);
+        let eff = read_effective_settings(&FailUnder(&reg, &failing), SID, "16.0");
+        let word = eff.app(OfficeApp::WordProcessor).unwrap();
+        assert_eq!(word.vba_warnings, EffectiveDword::UNREADABLE);
+        assert!(word.vba_warnings.is_unreadable());
+        assert!(!word.vba_warnings.is_policy_value(4));
+        assert_eq!(eff.errors.len(), 1, "{:?}", eff.errors);
+        // Without the failure, the machine policy value applies.
+        let eff = read_effective_settings(&reg, SID, "16.0");
+        let word = eff.app(OfficeApp::WordProcessor).unwrap();
+        assert!(word.vba_warnings.is_policy_value(4));
+        assert_eq!(word.vba_warnings.source, SettingSource::MachinePolicy);
+    }
+
+    /// `HKU\<SID>` absent means the hive is not loaded: every user value is
+    /// unknown, not a default or a machine-policy fallback.
+    #[test]
+    fn unloaded_user_hive_is_unreadable_inventory() {
+        let mut reg = MockRegistry::new();
+        let word_pol =
+            app_security_key(os_ids::OFFICE_POLICY_ROOT, "16.0", OfficeApp::WordProcessor);
+        reg.set_value(
+            Hive::LocalMachine,
+            &word_pol,
+            value_names::VBA_WARNINGS,
+            RegistryValue::Dword(4),
+        );
+        let eff = read_effective_settings(&reg, SID, "16.0");
+        assert_eq!(eff.errors.len(), 1, "{:?}", eff.errors);
+        assert!(eff.errors[0].contains("not loaded"), "{:?}", eff.errors);
+        assert!(eff.apps.iter().all(|a| a.vba_warnings.is_unreadable()));
+        assert!(eff.apps.iter().all(|a| !a.trusted_locations_complete));
+        assert!(eff.vba_off.is_unreadable());
+    }
+
+    /// More than [`MAX_LOCATIONS_PER_SCOPE`] locations, or a location that
+    /// cannot be read, marks the inventory incomplete.
+    #[test]
+    fn location_cap_and_unreadable_locations_mark_inventory_incomplete() {
+        let mut reg = loaded();
+        for i in 0..MAX_LOCATIONS_PER_SCOPE {
+            add_location(
+                &mut reg,
+                os_ids::OFFICE_USER_ROOT,
+                OfficeApp::WordProcessor,
+                &format!("Location{i:03}"),
+                r"C:\Templates",
+            );
+        }
+        let eff = read_effective_settings(&reg, SID, "16.0");
+        let word = eff.app(OfficeApp::WordProcessor).unwrap();
+        assert_eq!(word.trusted_locations.len(), MAX_LOCATIONS_PER_SCOPE);
+        assert!(word.trusted_locations_complete);
+        assert!(eff.apps.iter().all(|a| a.trusted_locations_complete));
+
+        add_location(
+            &mut reg,
+            os_ids::OFFICE_USER_ROOT,
+            OfficeApp::WordProcessor,
+            "Location999",
+            r"C:\Shared",
+        );
+        let eff = read_effective_settings(&reg, SID, "16.0");
+        let word = eff.app(OfficeApp::WordProcessor).unwrap();
+        assert_eq!(word.trusted_locations.len(), MAX_LOCATIONS_PER_SCOPE);
+        assert!(
+            !word.trusted_locations_complete,
+            "one location past the cap"
+        );
+
+        // An unreadable location path or subfolder flag.
+        let mut reg = loaded();
+        add_location(
+            &mut reg,
+            os_ids::OFFICE_USER_ROOT,
+            OfficeApp::Spreadsheet,
+            "Location0",
+            r"C:\Sheets",
+        );
+        let eff = read_effective_settings(
+            &FailUnder(&reg, &format!("Location0\\{}", value_names::LOCATION_PATH)),
+            SID,
+            "16.0",
+        );
+        let sheet = eff.app(OfficeApp::Spreadsheet).unwrap();
+        assert!(sheet.trusted_locations.is_empty());
+        assert!(!sheet.trusted_locations_complete);
+        let eff = read_effective_settings(
+            &FailUnder(
+                &reg,
+                &format!("Location0\\{}", value_names::LOCATION_ALLOW_SUBFOLDERS),
+            ),
+            SID,
+            "16.0",
+        );
+        let sheet = eff.app(OfficeApp::Spreadsheet).unwrap();
+        assert!(sheet.trusted_locations[0].allow_subfolders, "fails wide");
+        assert!(sheet.trusted_locations_complete);
+
+        // An unreadable network setting keeps network locations.
+        let mut reg = loaded();
+        add_location(
+            &mut reg,
+            os_ids::OFFICE_USER_ROOT,
+            OfficeApp::Spreadsheet,
+            "Location0",
+            r"\\fs\macros",
+        );
+        let eff = read_effective_settings(
+            &FailUnder(&reg, value_names::ALLOW_NETWORK_LOCATIONS),
+            SID,
+            "16.0",
+        );
+        let sheet = eff.app(OfficeApp::Spreadsheet).unwrap();
+        assert!(sheet.allow_network_locations.is_unreadable());
+        assert!(sheet.trusted_locations.iter().any(|l| l.network));
+    }
+
     #[test]
     fn unreadable_hive_reports_errors_not_values() {
         struct Broken;
@@ -563,6 +810,21 @@ pub(crate) mod tests {
         }
         let eff = read_effective_settings(&Broken, SID, "16.0");
         assert!(!eff.errors.is_empty());
-        assert!(eff.apps.iter().all(|a| a.vba_warnings.value.is_none()));
+        assert!(eff.apps.iter().all(|a| a.vba_warnings.is_unreadable()));
+        assert!(eff.apps.iter().all(|a| !a.trusted_locations_complete));
+        // A loaded hive whose location list cannot be read is incomplete.
+        let reg = loaded();
+        let tl = app_trusted_locations_key(os_ids::OFFICE_USER_ROOT, "16.0", OfficeApp::Database);
+        let eff = read_effective_settings(&FailUnder(&reg, &tl), SID, "16.0");
+        assert!(
+            !eff.app(OfficeApp::Database)
+                .unwrap()
+                .trusted_locations_complete
+        );
+        assert!(
+            eff.app(OfficeApp::Spreadsheet)
+                .unwrap()
+                .trusted_locations_complete
+        );
     }
 }

@@ -26,20 +26,43 @@ use serde::{Deserialize, Serialize};
 
 use crate::scripts::os_logging::GpoOwnershipCheck;
 
+/// A policy value present in the user's hive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredValue {
+    /// A `REG_DWORD` (or a `REG_QWORD` that fits in 32 bits).
+    Dword(u32),
+    /// A value of another type, such as `REG_SZ`, set by another manager.
+    Other,
+}
+
+impl StoredValue {
+    /// The DWORD data, if the value is a DWORD.
+    #[must_use]
+    pub const fn dword(self) -> Option<u32> {
+        match self {
+            Self::Dword(v) => Some(v),
+            Self::Other => None,
+        }
+    }
+}
+
 /// Per-user registry access for office suite policy values.
 pub trait OfficePolicyStore {
-    /// Reads the `REG_DWORD` `HKU\<sid>\<subkey>\<name>`. `Ok(None)` if absent
-    /// or not a `REG_DWORD`.
+    /// Reads `HKU\<sid>\<subkey>\<name>`. `Ok(None)` only if the key or the
+    /// value is absent; a value of another type is [`StoredValue::Other`].
     ///
     /// # Errors
-    /// Returns an error if the hive is unreadable (for example not loaded).
-    fn read_dword(&self, sid: &str, subkey: &str, name: &str) -> io::Result<Option<u32>>;
+    /// Returns an error if the hive is unreadable (for example not loaded)
+    /// or the query fails.
+    fn read_value(&self, sid: &str, subkey: &str, name: &str) -> io::Result<Option<StoredValue>>;
 
     /// Writes `HKU\<sid>\<subkey>\<name> = data` and records Palisade's
-    /// ownership of that value.
+    /// ownership of that value. Ownership is recorded first, so a failure
+    /// never leaves a written value without its ownership record, and a
+    /// retry with the same settings can complete the write.
     ///
     /// # Errors
-    /// Returns an error if the hive is not writable.
+    /// Returns an error if the ownership record or the hive is not writable.
     fn write_dword(&mut self, sid: &str, subkey: &str, name: &str, data: u32) -> io::Result<()>;
 
     /// Whether Palisade wrote this value earlier.
@@ -148,7 +171,7 @@ impl OfficePolicyApplier {
         let mut values = Vec::new();
         for value in settings.compile() {
             let (subkey, name, data) = (value.subkey.as_str(), value.name.as_str(), value.data);
-            let observed = match store.read_dword(sid, subkey, name) {
+            let stored = match store.read_value(sid, subkey, name) {
                 Ok(v) => v,
                 Err(e) => {
                     values.push(PolicyValueStatus {
@@ -160,10 +183,11 @@ impl OfficePolicyApplier {
                     continue;
                 }
             };
+            let observed = stored.and_then(StoredValue::dword);
             let owned = store.owned_by_palisade(sid, subkey, name);
             let gpo = store.check_gpo_ownership(sid, subkey, name);
-            let (state, detail, should_write) = match (observed, &gpo) {
-                (Some(o), _) if o == data => (
+            let (state, detail, should_write) = match (stored, &gpo) {
+                (Some(StoredValue::Dword(o)), _) if o == data => (
                     if owned {
                         PolicyValueState::Applied
                     } else {
@@ -195,7 +219,11 @@ impl OfficePolicyApplier {
                 continue;
             }
             let write = store.write_dword(sid, subkey, name, data);
-            let read_back = store.read_dword(sid, subkey, name).ok().flatten();
+            let read_back = store
+                .read_value(sid, subkey, name)
+                .ok()
+                .flatten()
+                .and_then(StoredValue::dword);
             let status = match write {
                 Ok(()) if read_back == Some(data) => {
                     writes += 1;
@@ -245,6 +273,12 @@ pub struct InMemoryOfficePolicyStore {
     pub unloaded: BTreeSet<String>,
     /// Values whose write is silently dropped (simulates a policy refresh racing the write).
     pub drop_writes: BTreeSet<(String, String, String)>,
+    /// Values stored with a type other than `REG_DWORD`.
+    pub non_dword: BTreeSet<(String, String, String)>,
+    /// Values whose query fails.
+    pub read_errors: BTreeSet<(String, String, String)>,
+    /// Whether recording ownership fails (the value is then not written).
+    pub fail_ownership: bool,
 }
 
 fn k(sid: &str, subkey: &str, name: &str) -> (String, String, String) {
@@ -263,14 +297,21 @@ impl InMemoryOfficePolicyStore {
 }
 
 impl OfficePolicyStore for InMemoryOfficePolicyStore {
-    fn read_dword(&self, sid: &str, subkey: &str, name: &str) -> io::Result<Option<u32>> {
+    fn read_value(&self, sid: &str, subkey: &str, name: &str) -> io::Result<Option<StoredValue>> {
         if self.unloaded.contains(&sid.to_ascii_lowercase()) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("hive for {sid} is not loaded"),
             ));
         }
-        Ok(self.values.get(&k(sid, subkey, name)).copied())
+        let key = k(sid, subkey, name);
+        if self.read_errors.contains(&key) {
+            return Err(io::Error::other(format!("query of {name} failed")));
+        }
+        if self.non_dword.contains(&key) {
+            return Ok(Some(StoredValue::Other));
+        }
+        Ok(self.values.get(&key).copied().map(StoredValue::Dword))
     }
 
     fn write_dword(&mut self, sid: &str, subkey: &str, name: &str, data: u32) -> io::Result<()> {
@@ -280,11 +321,15 @@ impl OfficePolicyStore for InMemoryOfficePolicyStore {
                 format!("hive for {sid} is not loaded"),
             ));
         }
-        let key = k(sid, subkey, name);
-        if !self.drop_writes.contains(&key) {
-            self.values.insert(key.clone(), data);
+        if self.fail_ownership {
+            return Err(io::Error::other("ownership record is not writable"));
         }
-        self.owned.insert(key);
+        let key = k(sid, subkey, name);
+        self.owned.insert(key.clone());
+        if !self.drop_writes.contains(&key) {
+            self.non_dword.remove(&key);
+            self.values.insert(key, data);
+        }
         Ok(())
     }
 
@@ -342,7 +387,7 @@ fn is_valid_sid_name(sid: &str) -> bool {
 
 #[cfg(windows)]
 impl OfficePolicyStore for WindowsOfficePolicyStore {
-    fn read_dword(&self, sid: &str, subkey: &str, name: &str) -> io::Result<Option<u32>> {
+    fn read_value(&self, sid: &str, subkey: &str, name: &str) -> io::Result<Option<StoredValue>> {
         if !is_valid_sid_name(sid) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad SID"));
         }
@@ -356,11 +401,24 @@ impl OfficePolicyStore for WindowsOfficePolicyStore {
             }
             Err(e) => return Err(win_err(subkey, e.code().0, &e)),
         };
-        match key.get_u32(name) {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if win_err(name, e.code().0, &e).kind() == io::ErrorKind::NotFound => Ok(None),
-            // A value of another type is not the desired DWORD.
-            Err(_) => Ok(None),
+        let ty = match key.get_type(name) {
+            Ok(ty) => ty,
+            Err(e) if win_err(name, e.code().0, &e).kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(e) => return Err(win_err(name, e.code().0, &e)),
+        };
+        if !matches!(
+            ty,
+            windows_registry::Type::U32 | windows_registry::Type::U64
+        ) {
+            return Ok(Some(StoredValue::Other));
+        }
+        match key.get_u64(name) {
+            Ok(v) => Ok(Some(
+                u32::try_from(v).map_or(StoredValue::Other, StoredValue::Dword),
+            )),
+            Err(e) => Err(win_err(name, e.code().0, &e)),
         }
     }
 
@@ -371,11 +429,9 @@ impl OfficePolicyStore for WindowsOfficePolicyStore {
         let hive = windows_registry::USERS
             .open(sid)
             .map_err(|e| win_err(sid, e.code().0, &e))?;
-        let key = hive
-            .create(subkey)
-            .map_err(|e| win_err(subkey, e.code().0, &e))?;
-        key.set_u32(name, data)
-            .map_err(|e| win_err(name, e.code().0, &e))?;
+        // Record ownership first: if this fails nothing is written, and if
+        // the value write then fails the record is rolled back, so a retry
+        // starts from the same state.
         let tracker = windows_registry::LOCAL_MACHINE
             .create(format!(r"{OWNED_TRACKER_KEY}\{sid}"))
             .map_err(|e| win_err(OWNED_TRACKER_KEY, e.code().0, &e))?;
@@ -384,9 +440,21 @@ impl OfficePolicyStore for WindowsOfficePolicyStore {
             subkey.to_ascii_lowercase(),
             name.to_ascii_lowercase()
         );
+        let already_owned = tracker.get_u32(&marker).is_ok_and(|v| v == 1);
         tracker
             .set_u32(&marker, 1)
-            .map_err(|e| win_err(OWNED_TRACKER_KEY, e.code().0, &e))
+            .map_err(|e| win_err(OWNED_TRACKER_KEY, e.code().0, &e))?;
+        let written = hive
+            .create(subkey)
+            .map_err(|e| win_err(subkey, e.code().0, &e))
+            .and_then(|key| {
+                key.set_u32(name, data)
+                    .map_err(|e| win_err(name, e.code().0, &e))
+            });
+        if written.is_err() && !already_owned {
+            let _ = tracker.remove_value(&marker);
+        }
+        written
     }
 
     fn owned_by_palisade(&self, sid: &str, subkey: &str, name: &str) -> bool {
@@ -418,15 +486,27 @@ impl OfficePolicyStore for WindowsOfficePolicyStore {
                 GpoOwnershipCheck::Indeterminate(format!("{} is too large", path.display()))
             }
             Ok(_) => match std::fs::read(&path) {
-                Ok(bytes)
-                    if crate::scripts::os_logging::preg_contains_setting(&bytes, subkey, name) =>
-                {
-                    GpoOwnershipCheck::Managed
-                }
-                Ok(_) => GpoOwnershipCheck::Unmanaged,
+                Ok(bytes) => gpo_ownership_from_pol(&bytes, subkey, name, &path),
                 Err(e) => GpoOwnershipCheck::Indeterminate(format!("{}: {e}", path.display())),
             },
         }
+    }
+}
+
+/// Group Policy ownership of `(subkey, name)` from `Registry.pol` bytes. A
+/// malformed or truncated file is indeterminate, never unmanaged, so the
+/// applier defers its write.
+#[cfg(any(windows, test))]
+fn gpo_ownership_from_pol(
+    bytes: &[u8],
+    subkey: &str,
+    name: &str,
+    path: &std::path::Path,
+) -> GpoOwnershipCheck {
+    match crate::scripts::os_logging::preg_check_setting(bytes, subkey, name) {
+        Ok(true) => GpoOwnershipCheck::Managed,
+        Ok(false) => GpoOwnershipCheck::Unmanaged,
+        Err(msg) => GpoOwnershipCheck::Indeterminate(format!("{}: {msg}", path.display())),
     }
 }
 
@@ -456,7 +536,7 @@ mod tests {
         let settings = block_internet(OfficeMacroPolicyMode::Enforce);
         let mut store = InMemoryOfficePolicyStore::default();
         let report = OfficePolicyApplier::apply(&mut store, SID, &settings);
-        assert_eq!(report.writes, 5);
+        assert_eq!(report.writes, 6);
         assert!(report.fully_compliant());
         assert!(report.locks_user_changes());
         for v in &report.values {
@@ -464,9 +544,9 @@ mod tests {
             assert_eq!(v.observed, Some(1));
             assert_eq!(
                 store
-                    .read_dword(SID, &v.value.subkey, &v.value.name)
+                    .read_value(SID, &v.value.subkey, &v.value.name)
                     .unwrap(),
-                Some(1)
+                Some(StoredValue::Dword(1))
             );
         }
         assert!(
@@ -514,15 +594,15 @@ mod tests {
         store.set(SID, &sheet.subkey, &sheet.name, 1);
         let report = OfficePolicyApplier::apply(&mut store, SID, &settings);
         assert_eq!(
-            store.read_dword(SID, &word.subkey, &word.name).unwrap(),
-            Some(0),
+            store.read_value(SID, &word.subkey, &word.name).unwrap(),
+            Some(StoredValue::Dword(0)),
             "not overwritten"
         );
         let states: Vec<PolicyValueState> = report.values.iter().map(|v| v.state).collect();
         assert!(states.contains(&PolicyValueState::ManagedElsewhere));
         assert!(states.contains(&PolicyValueState::CompliantManagedElsewhere));
         assert_eq!(report.managed_elsewhere().count(), 1);
-        assert_eq!(report.writes, 3);
+        assert_eq!(report.writes, 4);
     }
 
     #[test]
@@ -534,7 +614,7 @@ mod tests {
         let report = OfficePolicyApplier::apply(&mut store, SID, &settings);
         assert_eq!(report.values[0].state, PolicyValueState::ManagedElsewhere);
         assert_eq!(
-            store.read_dword(SID, &first.subkey, &first.name).unwrap(),
+            store.read_value(SID, &first.subkey, &first.name).unwrap(),
             None
         );
     }
@@ -582,7 +662,137 @@ mod tests {
         store.drop_writes.insert(k(SID, &first.subkey, &first.name));
         let report = OfficePolicyApplier::apply(&mut store, SID, &settings);
         assert_eq!(report.values[0].state, PolicyValueState::Drift);
-        assert_eq!(report.writes, 4);
+        assert_eq!(report.writes, 5);
+    }
+
+    /// A minimal `Registry.pol` setting `subkey\name` (DWORD 1).
+    fn pol(subkey: &str, name: &str) -> Vec<u8> {
+        let mut b = b"PReg\x01\x00\x00\x00".to_vec();
+        let utf16 = |b: &mut Vec<u8>, s: &str| {
+            for u in s.encode_utf16().chain([0]) {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+        };
+        let ch = |b: &mut Vec<u8>, c: char| b.extend_from_slice(&(c as u16).to_le_bytes());
+        ch(&mut b, '[');
+        utf16(&mut b, subkey);
+        ch(&mut b, ';');
+        utf16(&mut b, name);
+        ch(&mut b, ';');
+        b.extend_from_slice(&4u32.to_le_bytes());
+        ch(&mut b, ';');
+        b.extend_from_slice(&4u32.to_le_bytes());
+        ch(&mut b, ';');
+        b.extend_from_slice(&1u32.to_le_bytes());
+        ch(&mut b, ']');
+        b
+    }
+
+    /// A malformed or truncated `Registry.pol` is indeterminate, never unmanaged.
+    #[test]
+    fn malformed_registry_pol_is_indeterminate() {
+        let path = std::path::Path::new(r"C:\Windows\System32\GroupPolicy\User\Registry.pol");
+        let (key, name) = (r"Software\Policies\X", "V");
+        let good = pol(key, name);
+        assert_eq!(
+            gpo_ownership_from_pol(&good, key, name, path),
+            GpoOwnershipCheck::Managed
+        );
+        assert_eq!(
+            gpo_ownership_from_pol(&good, key, "Other", path),
+            GpoOwnershipCheck::Unmanaged
+        );
+        for bad in [&[][..], &good[..5], &good[..good.len() - 3]] {
+            assert!(
+                matches!(
+                    gpo_ownership_from_pol(bad, key, name, path),
+                    GpoOwnershipCheck::Indeterminate(_)
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// An unowned value of another type (such as `REG_SZ`) is managed
+    /// elsewhere, not absent, and is never overwritten.
+    #[test]
+    fn unowned_non_dword_value_is_managed_elsewhere() {
+        let settings = block_internet(OfficeMacroPolicyMode::Enforce);
+        let first = settings.compile().remove(0);
+        let mut store = InMemoryOfficePolicyStore::default();
+        store.non_dword.insert(k(SID, &first.subkey, &first.name));
+        let report = OfficePolicyApplier::apply(&mut store, SID, &settings);
+        assert_eq!(report.values[0].state, PolicyValueState::ManagedElsewhere);
+        assert_eq!(report.values[0].observed, None);
+        assert_eq!(
+            store.read_value(SID, &first.subkey, &first.name).unwrap(),
+            Some(StoredValue::Other)
+        );
+        assert_eq!(report.writes, 5);
+        assert_eq!(StoredValue::Other.dword(), None);
+
+        // A Palisade-owned value that became another type is rewritten.
+        store.owned.insert(k(SID, &first.subkey, &first.name));
+        let report = OfficePolicyApplier::apply(&mut store, SID, &settings);
+        assert_eq!(report.values[0].state, PolicyValueState::Applied);
+        assert!(report.fully_compliant());
+    }
+
+    /// A failed value query is reported, not treated as absence.
+    #[test]
+    fn failed_value_query_is_unreadable_not_absent() {
+        let settings = block_internet(OfficeMacroPolicyMode::Enforce);
+        let first = settings.compile().remove(0);
+        let mut store = InMemoryOfficePolicyStore::default();
+        store.read_errors.insert(k(SID, &first.subkey, &first.name));
+        let report = OfficePolicyApplier::apply(&mut store, SID, &settings);
+        assert_eq!(report.values[0].state, PolicyValueState::Unreadable);
+        assert!(report.values[0].detail.is_some());
+        assert!(
+            !store
+                .values
+                .contains_key(&k(SID, &first.subkey, &first.name))
+        );
+    }
+
+    /// If recording ownership fails, nothing is written, and a retry with the
+    /// same settings completes and owns every value.
+    #[test]
+    fn failed_ownership_record_is_recoverable() {
+        let settings = block_internet(OfficeMacroPolicyMode::Enforce);
+        let mut store = InMemoryOfficePolicyStore {
+            fail_ownership: true,
+            ..Default::default()
+        };
+        let report = OfficePolicyApplier::apply(&mut store, SID, &settings);
+        assert_eq!(report.writes, 0);
+        assert!(
+            store.values.is_empty(),
+            "no value without its ownership record"
+        );
+        assert!(
+            report
+                .values
+                .iter()
+                .all(|v| v.state == PolicyValueState::Drift)
+        );
+
+        store.fail_ownership = false;
+        let retry = OfficePolicyApplier::apply(&mut store, SID, &settings);
+        assert_eq!(retry.writes, 6);
+        assert!(
+            retry
+                .values
+                .iter()
+                .all(|v| v.state == PolicyValueState::Applied)
+        );
+        let changed = OfficePolicyApplier::apply(&mut store, SID, &settings);
+        assert!(
+            changed
+                .values
+                .iter()
+                .all(|v| v.state == PolicyValueState::Applied)
+        );
     }
 
     #[test]

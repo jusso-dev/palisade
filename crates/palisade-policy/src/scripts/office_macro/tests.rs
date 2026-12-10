@@ -85,11 +85,12 @@ fn block_internet_macros_writes_expected_values_for_supported_apps_only() {
     let apps: Vec<OfficeApp> = values.iter().filter_map(|v| v.app).collect();
     assert_eq!(
         apps.len(),
-        5,
-        "word processor, spreadsheet, presentation, database, diagramming"
+        6,
+        "word processor, spreadsheet, presentation, database, diagramming, desktop publishing"
     );
     assert!(!apps.contains(&OfficeApp::MailClient));
-    assert!(!apps.contains(&OfficeApp::DesktopPublishing));
+    // The desktop publishing app has the internet-macro policy too.
+    assert!(apps.contains(&OfficeApp::DesktopPublishing));
     for v in &values {
         assert_eq!(v.name, value_names::BLOCK_INTERNET);
         assert_eq!(v.data, 1);
@@ -354,6 +355,189 @@ fn builtin_pack_ignores_benign_macros_and_audits_auto_exec() {
     assert_eq!(auto.action, Some(ContentRuleAction::Audit));
 }
 
+/// `Shell` with an unparenthesized expression argument is a call too.
+#[test]
+fn shell_with_unquoted_expression_argument_is_blocked() {
+    let calls = [
+        "cmd = \"cmd.exe\": Shell cmd",
+        "Shell cmd",
+        "Sub X()\n  Shell cmd & \" /c dir\", vbHide\nEnd Sub",
+        "If ok Then Shell path",
+        "VBA.Shell target",
+        "Shell \t cmd",
+        "x = \"a:b\": Shell cmd",
+        "Shell a",
+        "Shell ax",
+        "Shell isx",
+        "Shell is_cmd",
+    ];
+    for src in calls {
+        let e = eval(src);
+        assert!(
+            e.matched_rule_ids.iter().any(|m| m == "macro.vba.shell"),
+            "{src}: {:?}",
+            e.matched_rule_ids
+        );
+        assert_eq!(e.action, Some(ContentRuleAction::Block), "{src}");
+    }
+    // Strings, comments, identifiers and declarations are not calls.
+    let benign = [
+        "MsgBox \"Shell cmd\"",
+        "x = \"a\" & \"Shell cmd\"",
+        "' Shell cmd",
+        "x = 1 ' Shell cmd",
+        "Dim shell As Object",
+        "If shell Is Nothing Then x = 1",
+        "shell = 3",
+        "Set shell = Nothing",
+        "MyShell cmd",
+        "obj.Shell cmd",
+        "shellCount = 2",
+    ];
+    for src in benign {
+        let e = eval(src);
+        assert!(
+            !e.matched_rule_ids.iter().any(|m| m == "macro.vba.shell"),
+            "{src}: {:?}",
+            e.matched_rule_ids
+        );
+    }
+    // Through the decision, a local document is blocked in enforce mode.
+    let settings = OfficeMacroSettings::default();
+    let rules = settings.content_rules(&[]);
+    let content = evaluate_macro_content("Office_VBA", "cmd = \"cmd.exe\": Shell cmd", &rules);
+    let v = decide_macro_execution(
+        EffectiveScriptMode::Enforce,
+        &settings,
+        DocumentOrigin::default(),
+        None,
+        &content,
+    );
+    assert_eq!(v.decision, MacroDecision::Block);
+}
+
+/// VBA continuation whitespace includes tabs: a tab before `_` still joins
+/// the lines, so concatenation folding reveals the object name.
+#[test]
+fn tab_before_continuation_is_joined_and_blocked() {
+    let settings = OfficeMacroSettings::default();
+    let rules = settings.content_rules(&[]);
+    for sep in [" ", "\t", " \t", "\t "] {
+        let src = format!("Set o = CreateObject(\"WScript.\" &{sep}_\r\n\"Shell\")");
+        let norm = normalize_vba_content(&src);
+        assert!(
+            norm.contains(r#"createobject("wscript.shell")"#),
+            "{sep:?}: {norm}"
+        );
+        let content = evaluate_macro_content("Office_VBA", &src, &rules);
+        let v = decide_macro_execution(
+            EffectiveScriptMode::Enforce,
+            &settings,
+            DocumentOrigin::default(),
+            None,
+            &content,
+        );
+        assert_eq!(v.decision, MacroDecision::Block, "{sep:?}");
+        assert!(v.reasons.contains(&MacroBlockReason::ContentRule(
+            "macro.vba.wscript_shell".to_owned()
+        )));
+    }
+    // An identifier ending in `_` is not a continuation.
+    assert_eq!(normalize_vba_content("x = my_\ny = 1"), "x = my_\ny = 1");
+}
+
+/// Line breaks survive normalisation, and string state resets at each line,
+/// so an unbalanced quote cannot hide the next line.
+#[test]
+fn normaliser_keeps_line_breaks_and_resets_strings_per_line() {
+    assert_eq!(normalize_vba_content("A\r\n\r\n  B  \n"), "a\nb");
+    assert_eq!(normalize_vba_content("\n\nA"), "a");
+    assert_eq!(
+        normalize_vba_content("x = \"unterminated\nShell( cmd )"),
+        "x = \"unterminated\nshell(cmd)"
+    );
+    assert_eq!(
+        normalize_vba_content("x = \"a\nCreateObject(\"WScript.\" & \"Shell\")"),
+        "x = \"a\ncreateobject(\"wscript.shell\")"
+    );
+    let e = eval("GetObject(\"winmgmts:\")\n.Get(\"Win32_Process\").Create \"calc\"");
+    assert!(
+        e.matched_rule_ids
+            .contains(&"macro.vba.wmi_process_create".to_owned())
+    );
+}
+
+/// The block reason names the rule that actually matched: a disabled custom
+/// rule sharing a built-in ID cannot relabel an audit match as a block.
+#[test]
+fn block_reasons_come_from_rules_that_matched() {
+    let settings = OfficeMacroSettings::default();
+    let shadow = ContentRule {
+        id: "macro.vba.auto_exec".to_owned(),
+        name: "disabled shadow".to_owned(),
+        scope: AmsiAppScope::Vba,
+        matcher: ContentRuleMatch::Literal {
+            needle: "autoopen".to_owned(),
+        },
+        action: ContentRuleAction::Block,
+        mitre_tags: Vec::new(),
+        enabled: false,
+    };
+    let rules = settings.content_rules(&[shadow]);
+    let content = evaluate_macro_content(
+        "Office_VBA",
+        "Sub AutoOpen()\n CreateObject(\"WScript.Shell\").Run \"calc\"\nEnd Sub",
+        &rules,
+    );
+    assert_eq!(content.block_rule_ids, ["macro.vba.wscript_shell"]);
+    let v = decide_macro_execution(
+        EffectiveScriptMode::Enforce,
+        &settings,
+        DocumentOrigin::default(),
+        None,
+        &content,
+    );
+    assert_eq!(v.decision, MacroDecision::Block);
+    assert_eq!(
+        v.reasons,
+        [MacroBlockReason::ContentRule(
+            "macro.vba.wscript_shell".to_owned()
+        )]
+    );
+    assert!(
+        v.matched_rule_ids
+            .contains(&"macro.vba.auto_exec".to_owned())
+    );
+}
+
+/// Content past the normaliser's limit is never scanned, so it is never
+/// treated as clean: padding cannot push a dangerous call out of view.
+#[test]
+fn truncated_content_is_never_clean() {
+    let settings = OfficeMacroSettings::default();
+    let rules = settings.content_rules(&[]);
+    let padded = format!("{}Shell(\"cmd\")", " ".repeat(MAX_MACRO_NORMALIZE_BYTES));
+    let content = evaluate_macro_content("Office_VBA", &padded, &rules);
+    assert!(content.truncated);
+    assert!(content.block_rule_ids.is_empty(), "the call was cut off");
+    let decide =
+        |mode| decide_macro_execution(mode, &settings, DocumentOrigin::default(), None, &content);
+    let v = decide(EffectiveScriptMode::Enforce);
+    assert_eq!(v.decision, MacroDecision::Block);
+    assert_eq!(v.reasons, [MacroBlockReason::ContentTruncated]);
+    assert_eq!(
+        decide(EffectiveScriptMode::Audit).decision,
+        MacroDecision::AuditBlock
+    );
+    assert_eq!(
+        decide(EffectiveScriptMode::Disabled).decision,
+        MacroDecision::Allow
+    );
+    // Exactly at the limit, the whole buffer is scanned.
+    let exact = "a".repeat(MAX_MACRO_NORMALIZE_BYTES);
+    assert!(!evaluate_macro_content("Office_VBA", &exact, &rules).truncated);
+}
+
 #[test]
 fn obfuscated_wscript_shell_is_still_blocked() {
     let src = "Set o = CreateObject(Chr(87) & Chr(83) & Chr(99) & \"ript.\" & \"Shell\")";
@@ -422,7 +606,6 @@ fn enforce_blocks_wscript_shell_content_rule() {
         DocumentOrigin::default(),
         None,
         &content,
-        &rules,
     );
     assert_eq!(v.decision, MacroDecision::Block);
     assert!(v.reasons.contains(&MacroBlockReason::ContentRule(
@@ -441,7 +624,6 @@ fn audit_mode_reports_without_blocking() {
         internet(),
         None,
         &content,
-        &rules,
     );
     assert_eq!(v.decision, MacroDecision::AuditBlock);
     assert_eq!(v.reasons.len(), 2);
@@ -458,7 +640,6 @@ fn disabled_mode_always_allows() {
         internet(),
         None,
         &content,
-        &rules,
     );
     assert_eq!(v.decision, MacroDecision::Allow);
     assert!(v.reasons.is_empty());
@@ -479,7 +660,6 @@ fn internet_origin_requires_trusted_publisher() {
             origin,
             signer,
             &benign,
-            &rules,
         )
     };
 
@@ -544,7 +724,6 @@ fn trusted_publisher_never_overrides_content_block() {
         internet(),
         Some(&signer),
         &content,
-        &rules,
     );
     assert_eq!(v.decision, MacroDecision::Block);
     assert_eq!(
@@ -569,7 +748,6 @@ fn internet_rule_can_be_turned_off() {
         internet(),
         None,
         &content,
-        &rules,
     );
     assert_eq!(v.decision, MacroDecision::Allow);
 }
@@ -595,7 +773,6 @@ fn audit_rule_matches_are_not_block_reasons() {
         DocumentOrigin::default(),
         None,
         &content,
-        &rules,
     );
     assert_eq!(v.decision, MacroDecision::Block);
     assert_eq!(
@@ -761,7 +938,6 @@ proptest! {
             DocumentOrigin { motw_zone: zone, palisade_internet_origin: false },
             None,
             &content,
-            &rules,
         );
         prop_assert_eq!(v.decision, MacroDecision::Allow);
     }

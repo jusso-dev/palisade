@@ -451,6 +451,13 @@ impl DirectorySource for OsDirectories {
             .and_then(|f| descriptor_of(&f)))
     }
 
+    fn is_reparse_point(&mut self, path: &str) -> Result<Option<bool>, Self::Error> {
+        Ok(open_for_security(Path::new(path))
+            .and_then(|f| attributes(&f))
+            .ok()
+            .map(|a| a & FILE_ATTRIBUTE_REPARSE_POINT != 0))
+    }
+
     fn subdirectories(&mut self, path: &str) -> Result<Listing, Self::Error> {
         // A root or folder that is itself a reparse point is not listed:
         // listing it would follow it out of the tree.

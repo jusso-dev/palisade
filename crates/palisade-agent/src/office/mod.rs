@@ -30,7 +30,7 @@ pub use inventory::{
 };
 pub use policy::{
     InMemoryOfficePolicyStore, OfficePolicyApplier, OfficePolicyReport, OfficePolicyStore,
-    PolicyValueState, PolicyValueStatus,
+    PolicyValueState, PolicyValueStatus, StoredValue,
 };
 pub use runtime::{
     DocumentResolver, MacroExecutionEvent, MacroScanRequest, NullDocumentResolver, OfficeMacroGuard,

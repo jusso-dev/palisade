@@ -121,17 +121,22 @@ impl OfficeMacroGuard {
     /// Builds the guard from script settings.
     ///
     /// The mode is the `office_macro` type mode within the master ceiling
-    /// (#92). It is `disabled` when AMSI inspection itself is off, because
-    /// macro content then never reaches Palisade. Rules are the built-in
-    /// macro pack plus `scripts.amsi.content_rules` scoped to VBA or any host.
+    /// (#92), capped by `scripts.amsi.mode`: `off` disables the guard, because
+    /// macro content then never reaches Palisade, and `audit` keeps it
+    /// report-only even when the master and type modes enforce. Rules are the
+    /// built-in macro pack plus `scripts.amsi.content_rules` scoped to VBA or
+    /// any host.
     #[must_use]
     pub fn from_settings(settings: &ScriptSettings) -> Self {
-        let mode = match ScriptTypeId::parse(ScriptTypeId::OFFICE_MACRO) {
-            Ok(id) if settings.amsi.mode != ControlLevel::Off => {
-                settings.effective_mode_for(&id).effective
-            }
-            _ => EffectiveScriptMode::Disabled,
+        let ceiling = match settings.amsi.mode {
+            ControlLevel::Off => EffectiveScriptMode::Disabled,
+            ControlLevel::Audit => EffectiveScriptMode::Audit,
+            ControlLevel::Enforce => EffectiveScriptMode::Enforce,
         };
+        let mode = ScriptTypeId::parse(ScriptTypeId::OFFICE_MACRO)
+            .map_or(EffectiveScriptMode::Disabled, |id| {
+                settings.effective_mode_for(&id).effective.min(ceiling)
+            });
         Self {
             mode,
             settings: settings.office_macro.clone(),
@@ -158,7 +163,9 @@ impl OfficeMacroGuard {
     }
 
     /// Decides one AMSI scan. Returns `None` if the scan is not a VBA or XLM
-    /// scan, so other guards handle it.
+    /// scan, so other guards handle it. Content longer than the normaliser's
+    /// limit is never allowed as clean: the verdict carries
+    /// [`MacroBlockReason::ContentTruncated`] and blocks (or audits) per mode.
     #[must_use]
     pub fn scan(
         &self,
@@ -180,7 +187,6 @@ impl OfficeMacroGuard {
             resolved.origin,
             req.signer.as_ref(),
             &content,
-            &self.rules,
         );
         Some(MacroExecutionEvent {
             office_app: office_app_for(req),
@@ -444,6 +450,58 @@ mod tests {
         }
     }
 
+    /// `scripts.amsi.mode = audit` keeps the guard report-only even when the
+    /// master and type modes enforce; `off` disables it.
+    #[test]
+    fn amsi_audit_mode_caps_the_guard() {
+        let mut s = settings(ScriptMasterMode::Enforce, ScriptTypeMode::Enforce);
+        s.amsi.mode = ControlLevel::Audit;
+        let guard = OfficeMacroGuard::from_settings(&s);
+        assert_eq!(guard.mode(), EffectiveScriptMode::Audit);
+        let event = guard
+            .scan(&request(r#"Shell("cmd")"#, None), &NullDocumentResolver)
+            .unwrap();
+        assert_eq!(event.decision, MacroDecision::AuditBlock);
+        assert_eq!(event.amsi_result(), AmsiScanResult::NotDetected);
+        assert_eq!(event.mode, EffectiveScriptMode::Audit);
+
+        // The ceiling never raises a lower type mode.
+        let mut s = settings(ScriptMasterMode::Enforce, ScriptTypeMode::Audit);
+        s.amsi.mode = ControlLevel::Enforce;
+        assert_eq!(
+            OfficeMacroGuard::from_settings(&s).mode(),
+            EffectiveScriptMode::Audit
+        );
+        s.amsi.mode = ControlLevel::Audit;
+        assert_eq!(
+            OfficeMacroGuard::from_settings(&s).mode(),
+            EffectiveScriptMode::Audit
+        );
+        s.amsi.mode = ControlLevel::Off;
+        assert_eq!(
+            OfficeMacroGuard::from_settings(&s).mode(),
+            EffectiveScriptMode::Disabled
+        );
+    }
+
+    /// Padding past the normaliser's limit cannot hide a call: the scan is
+    /// incomplete, so the guard blocks instead of returning a clean result.
+    #[test]
+    fn oversized_scan_is_not_allowed_as_clean() {
+        let s = settings(ScriptMasterMode::Enforce, ScriptTypeMode::Enforce);
+        let guard = OfficeMacroGuard::from_settings(&s);
+        let padded = format!(
+            "{}Shell(\"cmd\")",
+            " ".repeat(palisade_policy::scripts::office_macro::MAX_MACRO_NORMALIZE_BYTES)
+        );
+        let event = guard
+            .scan(&request(&padded, None), &NullDocumentResolver)
+            .unwrap();
+        assert_eq!(event.decision, MacroDecision::Block);
+        assert_eq!(event.amsi_result(), AmsiScanResult::Detected);
+        assert_eq!(event.block_reasons, [MacroBlockReason::ContentTruncated]);
+    }
+
     #[test]
     fn decision_matches_policy_crate() {
         // The guard is a thin wrapper: same inputs, same verdict.
@@ -457,7 +515,6 @@ mod tests {
             DocumentOrigin::default(),
             None,
             &content,
-            &rules,
         );
         let event = guard
             .scan(

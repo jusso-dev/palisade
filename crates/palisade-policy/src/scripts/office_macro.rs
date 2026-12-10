@@ -135,6 +135,7 @@ impl OfficeApp {
                     | Self::Presentation
                     | Self::Database
                     | Self::Diagramming
+                    | Self::DesktopPublishing
             ),
             S::DisableUnsignedAddins | S::NoTrustBarForUnsigned => matches!(
                 self,
@@ -796,11 +797,12 @@ pub fn publisher_review_due(
 /// Bounded, non-executing VBA / XLM macro content normaliser (#101).
 ///
 /// 1. Truncates to [`MAX_MACRO_NORMALIZE_BYTES`].
-/// 2. Joins `_` line continuations.
+/// 2. Joins `_` line continuations (space or tab before the `_`).
 /// 3. Replaces `Chr(n)` / `ChrW(n)` / `Chr$(n)` calls with printable ASCII
 ///    `n` by the quoted character, so `Chr(87) & "Script"` reads `"W" & "Script"`.
 /// 4. Folds adjacent string literals joined by `&` or `+`.
-/// 5. Lowercases and collapses whitespace.
+/// 5. Lowercases and collapses whitespace, keeping one line break where a
+///    run of whitespace held one.
 /// 6. Drops whitespace after `(` or `,` and before `(`, `)` or `,` outside
 ///    string literals, so `CreateObject( "x" )` reads `createobject("x")`.
 #[must_use]
@@ -820,6 +822,9 @@ fn tighten_punctuation(s: &str) -> String {
     for (i, &c) in chars.iter().enumerate() {
         if c == '"' {
             in_string = !in_string;
+        } else if c == '\n' {
+            // VBA string literals never span lines.
+            in_string = false;
         } else if c == ' ' && !in_string {
             let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
             let next = chars.get(i + 1).copied();
@@ -843,6 +848,7 @@ pub fn evaluate_macro_content(
     let normalized = normalize_vba_content(content);
     let digest = sha256_hex(&normalized);
     let mut matched = Vec::new();
+    let mut block_rule_ids = Vec::new();
     let mut best: Option<ContentRuleAction> = None;
     for rule in rules {
         if !rule.enabled || !rule.scope.matches_app_name(app_name) {
@@ -850,6 +856,9 @@ pub fn evaluate_macro_content(
         }
         if matcher_matches(&rule.matcher, &normalized, &digest) {
             matched.push(rule.id.clone());
+            if rule.action == ContentRuleAction::Block {
+                block_rule_ids.push(rule.id.clone());
+            }
             best = Some(match (best, rule.action) {
                 (Some(ContentRuleAction::Block), _) | (_, ContentRuleAction::Block) => {
                     ContentRuleAction::Block
@@ -864,7 +873,9 @@ pub fn evaluate_macro_content(
     ContentEvaluation {
         action: best,
         matched_rule_ids: matched,
+        block_rule_ids,
         normalised_sha256: digest,
+        truncated: content.len() > MAX_MACRO_NORMALIZE_BYTES,
     }
 }
 
@@ -892,6 +903,18 @@ fn regex(pattern: &str) -> ContentRuleMatch {
     }
 }
 
+/// `Shell` called with parentheses or a quoted argument anywhere, or as a
+/// statement with an unquoted expression argument (`Shell cmd`). The
+/// statement form counts only outside string literals and comments on its
+/// line: every `"` before it is paired, and no `'` comment marker precedes it.
+/// It skips declarations and tests such as `Dim shell As Object` and
+/// `If shell Is Nothing`, and assignments such as `shell = 1`.
+const SHELL_CALL_PATTERN: &str = concat!(
+    r#"(^|[^a-z0-9_.])(vba\.)?shell(\s*\(|\s+")"#,
+    r#"|(?m)^(?:[^"'\n]*"[^"\n]*")*(?:[^"'\n]*[^a-z0-9_."'\n])?(?:vba\.)?shell "#,
+    r#"(?:[b-hj-z0-9_]|[ai](?:[^s]|$)|[ai]s[a-z0-9_])"#,
+);
+
 /// The built-in office suite macro behaviour pack (#101).
 ///
 /// Rules match both macro source text and the call logs the office suite
@@ -906,7 +929,7 @@ pub fn builtin_office_macro_pack() -> AmsiContentPack {
             rule(
                 "macro.vba.shell",
                 "Macro starts a process with Shell",
-                regex(r#"(^|[^a-z0-9_.])(vba\.)?shell(\s*\(|\s+")"#),
+                regex(SHELL_CALL_PATTERN),
                 Block,
                 &["T1204.002", "T1059.005"],
             ),
@@ -954,7 +977,7 @@ pub fn builtin_office_macro_pack() -> AmsiContentPack {
             rule(
                 "macro.vba.wmi_process_create",
                 "Macro creates a process through WMI",
-                regex(r#"winmgmts:.{0,200}win32_process|win32_process.{0,80}\.create\s*\("#),
+                regex(r#"(?s)winmgmts:.{0,200}win32_process|win32_process.{0,80}\.create\s*\("#),
                 Block,
                 &["T1047", "T1204.002"],
             ),
@@ -1005,7 +1028,10 @@ fn join_line_continuations(s: &str) -> String {
     for line in s.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let trimmed = line.trim_end();
-        if let Some(head) = trimmed.strip_suffix(" _") {
+        // VBA continuation: whitespace (space or tab), `_`, end of line.
+        if let Some(head) = trimmed.strip_suffix('_')
+            && head.ends_with([' ', '\t'])
+        {
             out.push_str(head);
             out.push(' ');
         } else {
@@ -1103,6 +1129,9 @@ fn fold_vba_concat(s: &str) -> String {
                 }
             }
             in_string = !in_string;
+        } else if ch == '\n' {
+            // VBA string literals never span lines.
+            in_string = false;
         }
         out.push(ch);
         i += ch.len_utf8();
@@ -1110,15 +1139,24 @@ fn fold_vba_concat(s: &str) -> String {
     out
 }
 
+/// Lowercases and collapses each whitespace run to one space, or to one
+/// newline when the run holds a line break, so statement boundaries survive.
 fn collapse_and_lower(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_ws = true;
     for ch in s.chars() {
         if ch.is_whitespace() {
-            if !prev_ws {
+            if ch == '\n' && !out.is_empty() {
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else if !prev_ws {
                 out.push(' ');
-                prev_ws = true;
             }
+            prev_ws = true;
         } else {
             for lc in ch.to_lowercase() {
                 out.push(lc);
@@ -1126,7 +1164,7 @@ fn collapse_and_lower(s: &str) -> String {
             prev_ws = false;
         }
     }
-    if out.ends_with(' ') {
+    while out.ends_with([' ', '\n']) {
         out.pop();
     }
     out
@@ -1191,6 +1229,9 @@ pub enum MacroBlockReason {
     InternetOriginUnsigned,
     /// Internet-origin document whose macro is signed by a publisher not in `trusted_publishers`.
     InternetOriginUntrustedSigner,
+    /// The macro content exceeded [`MAX_MACRO_NORMALIZE_BYTES`], so part of
+    /// it was never scanned; an incomplete scan is never treated as clean.
+    ContentTruncated,
 }
 
 /// The outcome of [`decide_macro_execution`].
@@ -1209,9 +1250,11 @@ pub struct MacroVerdict {
 /// Decides one macro scan (#101).
 ///
 /// `mode` is the effective `office_macro` mode (`scripts.types.office_macro`
-/// within the master ceiling, #92). Content `block` rules and the internet-origin
-/// rule (`block_from_internet_origin`) produce block reasons. A trusted publisher
-/// satisfies the internet-origin rule but never overrides a content `block` rule.
+/// within the master ceiling, #92). Content `block` rules, a truncated
+/// (incomplete) content scan, and the internet-origin rule
+/// (`block_from_internet_origin`) produce block reasons. A trusted publisher
+/// satisfies the internet-origin rule but never overrides a content `block`
+/// rule or an incomplete scan.
 #[must_use]
 pub fn decide_macro_execution(
     mode: EffectiveScriptMode,
@@ -1219,7 +1262,6 @@ pub fn decide_macro_execution(
     origin: DocumentOrigin,
     signer: Option<&MacroSigner>,
     content: &ContentEvaluation,
-    rules: &[ContentRule],
 ) -> MacroVerdict {
     let trusted =
         signer.is_some_and(|s| settings.trusted_publisher(&s.sha256_thumbprint).is_some());
@@ -1231,16 +1273,14 @@ pub fn decide_macro_execution(
             trusted_publisher: trusted,
         };
     }
-    let mut reasons = Vec::new();
-    if content.action == Some(ContentRuleAction::Block) {
-        for id in &content.matched_rule_ids {
-            let blocks = rules
-                .iter()
-                .any(|r| r.id == *id && r.action == ContentRuleAction::Block);
-            if blocks {
-                reasons.push(MacroBlockReason::ContentRule(id.clone()));
-            }
-        }
+    let mut reasons: Vec<MacroBlockReason> = content
+        .block_rule_ids
+        .iter()
+        .cloned()
+        .map(MacroBlockReason::ContentRule)
+        .collect();
+    if content.truncated {
+        reasons.push(MacroBlockReason::ContentTruncated);
     }
     if settings.block_from_internet_origin && origin.is_internet() && !trusted {
         reasons.push(if signer.is_some() {
