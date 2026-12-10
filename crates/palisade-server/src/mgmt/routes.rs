@@ -906,6 +906,36 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Tenant-scoped Server-Sent Events live update stream",
         access: perm("tenant.view"),
     },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/compliance/evidence-packs",
+        summary: "Generate a signed assessor evidence pack (background job, #216)",
+        access: perm("compliance.export_evidence"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/compliance/evidence-packs",
+        summary: "List stored assessor evidence packs with their hashes",
+        access: perm("compliance.export_evidence"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/compliance/evidence-packs/{id}/download",
+        summary: "Download an assessor evidence pack ZIP",
+        access: perm("compliance.export_evidence"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/compliance/attestations",
+        summary: "Record a manual attestation for a process control",
+        access: perm("compliance.export_evidence"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/compliance/attestations",
+        summary: "List manual attestations for process controls",
+        access: perm("compliance.export_evidence"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -1050,6 +1080,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(super::approvals::routes())
         .merge(super::m2_controls::routes())
         .merge(super::osquery::routes())
+        .merge(crate::compliance::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             resolve_client_ip_middleware,
@@ -2102,7 +2133,7 @@ async fn about() -> Response {
 
 fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
     match (spec.method, spec.path) {
-        ("POST", "/api/v1/jobs") => ("202", "Accepted"),
+        ("POST", "/api/v1/jobs" | "/api/v1/compliance/evidence-packs") => ("202", "Accepted"),
         ("POST", "/api/v1/groups/batch") => ("207", "Multi-Status"),
         (
             "POST",
@@ -2120,7 +2151,8 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/deployments"
             | "/api/v1/emergency-lockdown"
             | "/api/v1/saved-searches"
-            | "/api/v1/privacy/legal-holds",
+            | "/api/v1/privacy/legal-holds"
+            | "/api/v1/compliance/attestations",
         ) => ("201", "Created"),
         (
             "DELETE",

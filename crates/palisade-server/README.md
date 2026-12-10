@@ -1531,6 +1531,41 @@ Devices enrol and check in through the routes in `src/enrol` ([#223](https://git
 
 The development trust set also lists an `unlock-token` key, written to `<DIR>/unlock-token.key` (mode 0600 on Unix). `dev-unlock <DIR> --device <ID> --op stop,uninstall` prints a single-use break-glass unlock token ([#222](https://github.com/jusso-dev/palisade/issues/222)) for that enrolled device, valid for an hour, which the agent accepts as `UNLOCK_TOKEN=` or `--unlock-stop=`. `cargo xtask vm hosted` uses it to stop and remove an enrolled agent. Production servers have no unlock key and no such command; issuance through the admin API is later work.
 
+## Assessor evidence packs
+
+`compliance::evidence` ([#216](https://github.com/jusso-dev/palisade/issues/216)) exports one
+self-contained, tamper-evident ZIP per maturity level and scope, organised by ISM control.
+Every route needs `compliance.export_evidence`, and generation is audited as
+`admin.evidence_pack.generated`.
+
+- `POST /api/v1/compliance/evidence-packs` with `{ target_level: ML1|ML2|ML3, strategies,
+  scope: { group_ids, asset_classes }, as_of, sample_window_days (30), sample_size (50),
+  include_raw_events, redaction_profile: hash_identities|include_identities }` starts a
+  background job (`202`, `Location: /api/v1/jobs/{id}`). The job result names the pack.
+- `GET /api/v1/compliance/evidence-packs` lists stored packs with their SHA-256 and content
+  digest; `GET .../{id}/download` returns the ZIP. Packs are kept for
+  `[evidence].retention_days` (default 395, 13 months).
+- `POST /api/v1/compliance/attestations` records a manual attestation for a process control
+  (ISM-0109, 0123, 0140, 1228, 1819, 1906, 1907), with base64 documents that later packs include
+  and hash.
+
+The pack holds `index.html` (offline, no external assets), `summary.pdf`, `summary.json`,
+`controls/<ISM-ID>/evaluation.json` plus `evidence.json`, and `policy/`, `coverage/`, `events/`,
+`logging/` and `governance/` sections. `harness/`, `acl/` and `probes/` say explicitly that the
+server does not yet record that evidence (#210, #212, #213). Outcomes use the assessment guide
+vocabulary; hosts in audit mode never pass an enforcement control, and controls Palisade cannot
+see are `No visibility` until attested. `manifest.json` lists every file with its SHA-256 and
+size. When `[evidence].signing_key_file` names a `content-signing` key (PEM PKCS#8 P-384, a
+secret file), `manifest.sig` signs the exact manifest bytes under the
+`palisade-evidence-pack-v1` domain and the pack includes the public key and verification
+instructions. Check a pack offline with `pal evidence verify pack.zip --key evidence.pem`.
+
+Every evidence file depends only on the data at `as_of` and the parameters, so regenerating for
+the same `as_of` gives the same evaluation content and content digest; only the manifest's
+`generated_at` changes. By default usernames in event samples (including inside profile paths
+and command lines) and admin identities in audit excerpts become tenant-salted pseudonyms, and
+secrets are always redacted.
+
 ## Lookback and enforcement readiness
 
 To end an active signed group Learning window early on a PostgreSQL-backed server,

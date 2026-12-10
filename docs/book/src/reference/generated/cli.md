@@ -322,6 +322,7 @@ Commands:
   inbox         List, inspect and triage applications on the admin listener
   recommend     Run, list, inspect, accept and dismiss rule recommendations on the admin listener
   verify        Verify a release MSI or inspect and verify a script offline (`pal verify script`)
+  evidence      Verify assessor evidence packs offline (`pal evidence verify pack.zip`)
   script-types  List and inspect built-in and custom script types and processors (#92)
   rule          Test command-line normalisation, script target extraction, and argument/LOLBin rules (#99)
   update        Sign and verify the signed update manifest of a release

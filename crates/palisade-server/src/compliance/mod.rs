@@ -1,5 +1,6 @@
-//! Compliance evaluators: measurable evidence that Palisade meets the
-//! Essential Eight and ISM controls it claims (#17).
+//! Compliance evidence: the Essential Eight / ISM application control
+//! catalogue, assessor evidence packs (#208, #216), and evaluators that
+//! measure whether Palisade meets the controls it claims (#17).
 //!
 //! Each evaluator reads a snapshot of collected metrics and returns a
 //! [`ControlResult`]: an [`Outcome`] with the reasons an assessor needs. The
@@ -11,7 +12,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod catalogue;
 pub mod evaluators;
+pub mod evidence;
+pub(crate) mod routes;
 
 use serde::{Deserialize, Serialize};
 

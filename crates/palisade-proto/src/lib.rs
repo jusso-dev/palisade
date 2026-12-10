@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod driver;
 pub mod eventlog;
 pub mod events;
+pub mod evidence_pack;
 pub mod local;
 pub mod mapping;
 pub mod pki;

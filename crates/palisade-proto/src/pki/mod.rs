@@ -87,6 +87,8 @@ pub enum Domain {
     ChainReset,
     /// A signed server command envelope (#62).
     Command,
+    /// An assessor evidence pack manifest (#216). Signed by `content-signing` keys.
+    EvidencePack,
 }
 
 impl Domain {
@@ -107,6 +109,7 @@ impl Domain {
         Self::BootstrapConfig,
         Self::ChainReset,
         Self::Command,
+        Self::EvidencePack,
     ];
 
     /// The domain-separation prefix, including its terminating NUL byte.
@@ -128,6 +131,7 @@ impl Domain {
             Self::BootstrapConfig => b"palisade-bootstrap-config-v1\0",
             Self::ChainReset => b"palisade-chain-reset-v1\0",
             Self::Command => b"palisade-command-v1\0",
+            Self::EvidencePack => b"palisade-evidence-pack-v1\0",
         }
     }
 
@@ -150,6 +154,7 @@ impl Domain {
             Self::BootstrapConfig => "palisade-bootstrap-config-v1",
             Self::ChainReset => "palisade-chain-reset-v1",
             Self::Command => "palisade-command-v1",
+            Self::EvidencePack => "palisade-evidence-pack-v1",
         }
     }
 
@@ -168,7 +173,10 @@ impl Domain {
                     KeyPurpose::UnlockToken
                 )
                 | (Self::Update, KeyPurpose::UpdateSigning)
-                | (Self::Catalogue | Self::Baseline, KeyPurpose::ContentSigning)
+                | (
+                    Self::Catalogue | Self::Baseline | Self::EvidencePack,
+                    KeyPurpose::ContentSigning
+                )
         )
     }
 

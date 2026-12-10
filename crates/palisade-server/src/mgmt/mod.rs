@@ -125,6 +125,8 @@ pub struct MgmtState {
     pub root_tenant_id: Uuid7,
     /// Injectable clock for deterministic time in tests.
     pub clock: Arc<dyn Clock + Send + Sync>,
+    /// Assessor evidence packs and manual attestations (#216).
+    pub evidence: Arc<crate::compliance::evidence::EvidenceStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -199,6 +201,7 @@ impl MgmtState {
             trusted_proxies: Arc::new(Vec::new()),
             root_tenant_id: root_id,
             clock,
+            evidence: Arc::new(crate::compliance::evidence::EvidenceStore::default()),
         }
     }
 
