@@ -3,7 +3,8 @@
 //! Admin (RBAC-gated, listed in `ROUTE_SPECS`):
 //! - `/api/v1/identity/connections[/{id}]` CRUD (`idp.view` / `idp.manage`,
 //!   step-up for changes), SCIM token issue (`scim.manage`, step-up),
-//!   directory sync ingest and status (`directory_connector.manage`),
+//!   directory sync ingest (`directory_connector.manage`, step-up) and
+//!   status,
 //!   privileged-account feed;
 //! - `/api/v1/identity/role-mappings` (+ `/preview`), `/api/v1/identity/sso-policy`.
 //!
@@ -228,13 +229,8 @@ async fn create_connection(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    if matches!(spec.kind, ConnectionKind::Scim(_)) && !p.permissions.contains("scim.manage") {
-        return super::super::routes::forbidden_missing_perm("scim.manage");
-    }
-    if matches!(spec.kind, ConnectionKind::Ldap(_))
-        && !p.permissions.contains("directory_connector.manage")
-    {
-        return super::super::routes::forbidden_missing_perm("directory_connector.manage");
+    if let Err(r) = require_kind_permission(&p, &spec.kind) {
+        return *r;
     }
     let id = match next_id_or_500(&state) {
         Ok(i) => i.to_string(),
@@ -261,10 +257,41 @@ async fn create_connection(
     )
     .await
     {
-        state.identity.delete_connection(&p.acting_tenant, &c.id);
+        let _ = state
+            .identity
+            .delete_connection(&p.acting_tenant, &c.id, false);
         return *r;
     }
     json_resp(StatusCode::CREATED, view)
+}
+
+/// The extra permission a connection kind needs beyond `idp.manage`, for
+/// every change to it (create, update, delete).
+const fn kind_permission(kind: &ConnectionKind) -> Option<&'static str> {
+    match kind {
+        ConnectionKind::Scim(_) => Some("scim.manage"),
+        ConnectionKind::Ldap(_) => Some("directory_connector.manage"),
+        ConnectionKind::Oidc(_) | ConnectionKind::Saml(_) => None,
+    }
+}
+
+fn require_kind_permission(
+    p: &super::super::auth::Principal,
+    kind: &ConnectionKind,
+) -> Result<(), Box<Response>> {
+    match kind_permission(kind) {
+        Some(perm) if !p.permissions.contains(perm) => {
+            Err(Box::new(super::super::routes::forbidden_missing_perm(perm)))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn sso_required(state: &MgmtState, tenant_id: &str) -> bool {
+    state
+        .tenants
+        .get(tenant_id)
+        .is_some_and(|t| t.settings.sso_only)
 }
 
 async fn get_connection(
@@ -311,15 +338,23 @@ async fn update_connection(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let (before, after) =
-        match state
-            .identity
-            .update_connection(&p.acting_tenant, &id, spec, state.now_secs())
-        {
-            Ok(x) => x,
-            Err(e) => return id_err(&e),
-        };
-    let after_v = serde_json::to_value(after.view()).unwrap_or(Value::Null);
+    let Some(existing) = state.identity.get_connection(&p.acting_tenant, &id) else {
+        return not_found();
+    };
+    if let Err(r) = require_kind_permission(&p, &existing.kind) {
+        return *r;
+    }
+    let update = match state.identity.update_connection(
+        &p.acting_tenant,
+        &id,
+        spec,
+        sso_required(&state, &p.acting_tenant),
+        state.now_secs(),
+    ) {
+        Ok(x) => x,
+        Err(e) => return id_err(&e),
+    };
+    let after_v = serde_json::to_value(update.after.view()).unwrap_or(Value::Null);
     if let Err(r) = audit(
         &state,
         &p,
@@ -327,12 +362,14 @@ async fn update_connection(
         "identity.connection.updated",
         "identity_connection",
         &id,
-        &after.name,
-        serde_json::to_value(before.view()).ok(),
+        &update.after.name,
+        serde_json::to_value(update.before.view()).ok(),
         Some(after_v.clone()),
     )
     .await
     {
+        // An unaudited change must not stay active (unless superseded).
+        state.identity.revert_connection_update(update);
         return *r;
     }
     json_resp(StatusCode::OK, after_v)
@@ -355,8 +392,19 @@ async fn delete_connection(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let Some(c) = state.identity.delete_connection(&p.acting_tenant, &id) else {
+    let Some(existing) = state.identity.get_connection(&p.acting_tenant, &id) else {
         return not_found();
+    };
+    if let Err(r) = require_kind_permission(&p, &existing.kind) {
+        return *r;
+    }
+    let removed = match state.identity.delete_connection(
+        &p.acting_tenant,
+        &id,
+        sso_required(&state, &p.acting_tenant),
+    ) {
+        Ok(r) => r,
+        Err(e) => return id_err(&e),
     };
     if let Err(r) = audit(
         &state,
@@ -365,12 +413,14 @@ async fn delete_connection(
         "identity.connection.deleted",
         "identity_connection",
         &id,
-        &c.name,
-        serde_json::to_value(c.view()).ok(),
+        &removed.connection.name,
+        serde_json::to_value(removed.connection.view()).ok(),
         None,
     )
     .await
     {
+        // Put the connection and its data back so a retry can succeed.
+        state.identity.restore_connection(removed);
         return *r;
     }
     StatusCode::NO_CONTENT.into_response()
@@ -415,10 +465,15 @@ async fn issue_scim_token(
             );
         }
     };
-    if let Err(e) = state
-        .identity
-        .set_scim_token_hash(&p.acting_tenant, &id, sha256_hex(&raw))
-    {
+    let new_hash = sha256_hex(&raw);
+    // Compare-and-set against the hash read above, so two concurrent
+    // rotations cannot both succeed.
+    if let Err(e) = state.identity.set_scim_token_hash(
+        &p.acting_tenant,
+        &id,
+        c.scim_token_hash.as_deref(),
+        new_hash.clone(),
+    ) {
         return id_err(&e);
     }
     if let Err(r) = audit(
@@ -434,6 +489,17 @@ async fn issue_scim_token(
     )
     .await
     {
+        // Keep the previous token working: restore it, but only if no
+        // other rotation replaced ours in the meantime.
+        if let Some(old) = c.scim_token_hash.clone() {
+            let _ = state
+                .identity
+                .set_scim_token_hash(&p.acting_tenant, &id, Some(&new_hash), old);
+        } else {
+            state
+                .identity
+                .clear_scim_token_hash_if(&p.acting_tenant, &id, &new_hash);
+        }
         return *r;
     }
     // Shown once; only the SHA-256 hash is stored.
@@ -456,7 +522,7 @@ async fn directory_sync(
         &state,
         &headers,
         &Method::POST,
-        perm("directory_connector.manage"),
+        perm_step_up("directory_connector.manage"),
         None,
     )
     .await
@@ -529,7 +595,7 @@ async fn directory_sync(
             );
         }
     }
-    let status = state.identity.apply_directory_snapshot(&id, snap, now);
+    let (status, undo) = state.identity.apply_directory_snapshot(&id, snap, now);
     let status_v = serde_json::to_value(&status).unwrap_or(Value::Null);
     if let Err(r) = audit(
         &state,
@@ -544,6 +610,8 @@ async fn directory_sync(
     )
     .await
     {
+        // Keep the previous snapshot and status (unless a newer sync landed).
+        state.identity.undo_directory_snapshot(undo);
         return *r;
     }
     state.publish_live_event(
@@ -629,9 +697,8 @@ fn role_visible(state: &MgmtState, tenant: &str, role: &str) -> bool {
     let ancestors = state.tenants.ancestors_of(tenant);
     state
         .rbac
-        .list_roles_in_scope(tenant, &ancestors)
-        .iter()
-        .any(|r| r.enabled && (r.id == role || r.name.eq_ignore_ascii_case(role)))
+        .resolve_enabled_role(role, tenant, &ancestors)
+        .is_some()
 }
 
 async fn put_rules(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -658,17 +725,20 @@ async fn put_rules(State(state): State<MgmtState>, headers: HeaderMap, body: Byt
     if let Err(e) = validate_rules(&req.rules, |r| role_visible(&state, &tenant, r)) {
         return id_err(&e);
     }
-    // Grant ceiling: a caller cannot map roles holding permissions they lack
-    // (roles are resolved in the caller's tenant scope, as bindings are).
+    // Grant ceiling. Roles resolve exactly as sign-in binds them (one shared
+    // resolver), the permission check uses that resolved role, and the
+    // rule stores its canonical ID, so the role checked is the role granted.
+    // The requested scope must also be within the caller's own bindings,
+    // as for manual grants.
     let ancestors = state.tenants.ancestors_of(&tenant);
-    let visible = state.rbac.list_roles_in_scope(&tenant, &ancestors);
-    for rule in &req.rules {
-        for role in &rule.roles {
-            let Some(r) = visible
-                .iter()
-                .find(|r| r.id == *role || r.name.eq_ignore_ascii_case(role))
-            else {
-                continue;
+    let now = state.now_secs();
+    let scope_ceiling_caller =
+        (p.on_behalf_of_tenant.is_none() && p.token_id.is_none()).then_some(p.id.as_str());
+    let mut rules = req.rules;
+    for rule in &mut rules {
+        for role in &mut rule.roles {
+            let Some(r) = state.rbac.resolve_enabled_role(role, &tenant, &ancestors) else {
+                return id_err(&IdentityError::Validation(format!("unknown role '{role}'")));
             };
             let missing = r.perm_set().difference_names(&p.permissions);
             if !missing.is_empty() {
@@ -682,9 +752,28 @@ async fn put_rules(State(state): State<MgmtState>, headers: HeaderMap, body: Byt
                     ),
                 );
             }
+            *role = r.id;
+        }
+        let scope = super::super::rbac::RoleScope {
+            tenant_id: tenant.clone(),
+            scope_kind: rule.scope.scope_kind,
+            group_ids: rule.scope.group_ids.clone(),
+            policy_ids: Vec::new(),
+            rule_group_ids: Vec::new(),
+        };
+        if let Some(caller) = scope_ceiling_caller
+            && !state
+                .rbac
+                .scope_within_principal_bindings(caller, &scope, &ancestors, now)
+        {
+            return problem_resp(
+                StatusCode::FORBIDDEN,
+                "grant-ceiling",
+                "Forbidden",
+                "a rule's scope is wider than your own role bindings",
+            );
         }
     }
-    let mut rules = req.rules;
     for r in &mut rules {
         if r.id.is_empty() {
             r.id = match next_id_or_500(&state) {
@@ -711,6 +800,17 @@ async fn put_rules(State(state): State<MgmtState>, headers: HeaderMap, body: Byt
         return *r;
     }
     json_resp(StatusCode::OK, json!({ "rules": rules }))
+}
+
+fn merge_keyed(into: &mut BTreeMap<String, Vec<String>>, from: BTreeMap<String, Vec<String>>) {
+    for (k, v) in from {
+        let e = into.entry(k).or_default();
+        for x in v {
+            if !e.contains(&x) {
+                e.push(x);
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -753,16 +853,21 @@ async fn preview_rules(
                 "user not found",
             );
         };
-        input
-            .scim_groups
-            .extend(state.identity.scim_groups_for_user(&p.acting_tenant, uid));
-        input.ldap_groups.extend(
+        // Stored group facts keep the connection they came from, so a
+        // connection-scoped rule only matches its own connection's groups.
+        merge_keyed(
+            &mut input.scim_groups_by_connection,
+            state.identity.scim_groups_for_user(&p.acting_tenant, uid),
+        );
+        merge_keyed(
+            &mut input.ldap_groups_by_connection,
             state
                 .identity
                 .ldap_groups_for_login(&p.acting_tenant, &u.username),
         );
         if !u.email.is_empty() {
-            input.ldap_groups.extend(
+            merge_keyed(
+                &mut input.ldap_groups_by_connection,
                 state
                     .identity
                     .ldap_groups_for_login(&p.acting_tenant, &u.email),
@@ -830,12 +935,17 @@ async fn put_policy(State(state): State<MgmtState>, headers: HeaderMap, body: By
     let before = SsoPolicy::from_settings(&t.settings);
     let mut settings = t.settings.clone();
     pol.apply_to(&mut settings);
-    if let Err(e) = state
+    // Optimistic concurrency on the tenant revision, so the rollback below
+    // can never overwrite a newer change.
+    let updated = match state
         .tenants
-        .update_tenant(&t.id, None, Some(settings), None)
+        .update_tenant(&t.id, None, Some(settings), Some(t.revision))
     {
-        return problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", e.to_string());
-    }
+        Ok(u) => u,
+        Err(e) => {
+            return problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", e.to_string());
+        }
+    };
     if let Err(r) = audit(
         &state,
         &p,
@@ -849,6 +959,13 @@ async fn put_policy(State(state): State<MgmtState>, headers: HeaderMap, body: By
     )
     .await
     {
+        // An unaudited policy change must not stay active.
+        let _ = state.tenants.update_tenant(
+            &t.id,
+            None,
+            Some(t.settings.clone()),
+            Some(updated.revision),
+        );
         return *r;
     }
     json_resp(
@@ -1081,15 +1198,29 @@ async fn sso_login(
         return id_err(&e);
     }
     let mut res = redirect(&location);
-    // SameSite=Lax so the cookie survives the top-level IdP redirect back.
-    let cookie = format!(
-        "{SSO_BINDING_COOKIE}={binding}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={}",
-        super::PENDING_TTL_SECS
-    );
-    if let Ok(v) = HeaderValue::from_str(&cookie) {
+    if let Ok(v) = HeaderValue::from_str(&binding_cookie(&c.kind, &binding)) {
         res.headers_mut().append(header::SET_COOKIE, v);
     }
     res
+}
+
+/// The browser-binding cookie for a new flow.
+///
+/// OIDC returns with a top-level GET, which `SameSite=Lax` cookies survive.
+/// SAML returns with a cross-site HTTP-POST from the IdP, where browsers
+/// drop `Lax` cookies, so the short-lived SAML binding cookie is
+/// `SameSite=None` (it stays `Secure`, `HttpOnly` and `__Host-`, and the ACS
+/// still checks its hash and the request ID).
+fn binding_cookie(kind: &ConnectionKind, binding: &str) -> String {
+    let same_site = if matches!(kind, ConnectionKind::Saml(_)) {
+        "None"
+    } else {
+        "Lax"
+    };
+    format!(
+        "{SSO_BINDING_COOKIE}={binding}; Path=/; Secure; HttpOnly; SameSite={same_site}; Max-Age={}",
+        super::PENDING_TTL_SECS
+    )
 }
 
 async fn oidc_provider(
@@ -1098,7 +1229,12 @@ async fn oidc_provider(
     o: &super::OidcSettings,
     now: i64,
 ) -> Result<(oidc::ProviderMetadata, oidc::Jwks), String> {
-    if let Some(x) = state.identity.cached_oidc(&c.id, now) {
+    // `c` is the connection as read at the start of this request. If it has
+    // changed since, refuse rather than use (or cache) superseded endpoints.
+    if state.identity.connection_revision(&c.id) != Some(c.revision) {
+        return Err("the connection changed during sign-in; try again".to_owned());
+    }
+    if let Some(x) = state.identity.cached_oidc(&c.id, c.revision, now) {
         return Ok(x);
     }
     let fetch = |url: String| net::FetchRequest {
@@ -1131,9 +1267,14 @@ async fn oidc_provider(
     if jwks.keys.is_empty() || jwks.keys.len() > 50 {
         return Err("JWKS has no usable keys".to_owned());
     }
-    state
+    // Cached only if the connection is still at the revision the fetch was
+    // made for; a fetch that raced an update is discarded.
+    if !state
         .identity
-        .cache_oidc(&c.id, now, meta.clone(), jwks.clone());
+        .cache_oidc(&c.id, c.revision, now, meta.clone(), jwks.clone())
+    {
+        return Err("the connection changed during sign-in; try again".to_owned());
+    }
     Ok((meta, jwks))
 }
 
@@ -1276,13 +1417,24 @@ async fn oidc_exchange(
     now: i64,
 ) -> Result<oidc::IdToken, String> {
     let (meta, mut jwks) = oidc_provider(state, c, o, now).await?;
+    // The reference resolves only in this tenant's namespace for this
+    // credential type, so a tenant admin cannot point it at another
+    // tenant's IdP secret or at a server secret.
     let secret = match (&o.client_auth, &o.client_secret_ref) {
         (OidcClientAuthMethod::None, _) => None,
-        (_, Some(r)) => Some(
+        (method, Some(r)) => Some(
             state
                 .identity
                 .secrets
-                .resolve(&r.name)
+                .resolve(&super::SecretBinding {
+                    tenant_id: &c.tenant_id,
+                    purpose: if *method == OidcClientAuthMethod::PrivateKeyJwt {
+                        super::SecretPurpose::OidcClientKey
+                    } else {
+                        super::SecretPurpose::OidcClientSecret
+                    },
+                    name: &r.name,
+                })
                 .ok_or("client secret reference is not configured")?,
         ),
         (_, None) => return Err("client secret reference missing".to_owned()),
@@ -1387,7 +1539,7 @@ async fn saml_acs(
         .as_deref()
         .and_then(|k| take_pending_checked(&state, &headers, k, &c.id, now));
     let request_id = pending.as_ref().and_then(|p| p.saml_request_id.clone());
-    let trust = match saml::idp_keys(&s.idp_signing_certs, now) {
+    let trust = match saml::active_idp_keys(&s.idp_signing_certs, now) {
         Ok(keys) => saml::SamlTrust {
             sp_entity_id: s.sp_entity_id.clone(),
             acs_url: s.acs_url.clone(),
@@ -1417,7 +1569,11 @@ async fn saml_acs(
         Some(r) => match state
             .identity
             .secrets
-            .resolve(&r.name)
+            .resolve(&super::SecretBinding {
+                tenant_id: &c.tenant_id,
+                purpose: super::SecretPurpose::SamlSpKey,
+                name: &r.name,
+            })
             .map(|k| saml::load_sp_private_key(k.expose()))
         {
             Some(Ok(k)) => Some(k),
@@ -1467,7 +1623,7 @@ async fn saml_acs(
     };
     if !state.identity.replay.check_and_insert(
         &format!("{}:{}", c.id, assertion.assertion_id),
-        assertion.not_on_or_after,
+        assertion.replay_until,
         now,
     ) {
         audit_sso(
@@ -1719,13 +1875,13 @@ async fn complete_sso(
         return redirect("/dashboard");
     }
 
-    // Role mapping (union of all matching rules, IdP-sourced bindings only).
-    input
-        .scim_groups
-        .extend(state.identity.scim_groups_for_user(&c.tenant_id, &user.id));
-    input
-        .ldap_groups
-        .extend(state.identity.ldap_groups_for_login(&c.tenant_id, email));
+    // Role mapping (union of all matching rules). Sign-in stores only
+    // IdP-owned grants; SCIM-group grants are owned by SCIM bindings, which
+    // SCIM recomputes on every membership change, so no copy survives a
+    // removal. SCIM groups are still supplied so `exclusive` stops on
+    // SCIM-group rules apply in order. Group facts keep their connection.
+    input.scim_groups_by_connection = state.identity.scim_groups_for_user(&c.tenant_id, &user.id);
+    input.ldap_groups_by_connection = state.identity.ldap_groups_for_login(&c.tenant_id, email);
     let ancestors = state.tenants.ancestors_of(&c.tenant_id);
     let mapped = apply_mapping(
         &state.identity,
@@ -1800,7 +1956,14 @@ async fn complete_sso(
     for cookie in [
         format_session_cookie(&issued.raw_session_token, abs),
         format_csrf_cookie(&issued.raw_csrf_token, abs),
-        format!("{SSO_BINDING_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"),
+        format!(
+            "{SSO_BINDING_COOKIE}=; Path=/; Secure; HttpOnly; SameSite={}; Max-Age=0",
+            if method == AuthMethod::Saml {
+                "None"
+            } else {
+                "Lax"
+            }
+        ),
     ] {
         if let Ok(v) = HeaderValue::from_str(&cookie) {
             res.headers_mut().append(header::SET_COOKIE, v);
@@ -1841,8 +2004,11 @@ fn scim_status(status: u16, detail: &str) -> Response {
     })
 }
 
-fn scim_base(c: &Connection) -> String {
-    format!("/scim/v2#{}", c.id)
+/// Base for SCIM resource links. The bearer token selects the connection,
+/// so links address the real endpoint paths (no fragment, which a client
+/// would never send).
+fn scim_base(_c: &Connection) -> String {
+    "/scim/v2".to_owned()
 }
 
 /// Authenticates a SCIM request by its per-connection bearer token.
@@ -2126,10 +2292,13 @@ async fn scim_store_user(
     Ok(user.id)
 }
 
+/// Recomputes a user's SCIM-owned bindings over every SCIM group they are in
+/// (from any connection in the tenant), each fact labelled with its own
+/// connection: connection-scoped rules match only their connection's
+/// groups, and grants from other connections are kept.
 fn remap_scim_user(state: &MgmtState, c: &Connection, user_id: &str) {
     let input = MappingInput {
-        connection_id: Some(c.id.clone()),
-        scim_groups: state.identity.scim_groups_for_user(&c.tenant_id, user_id),
+        scim_groups_by_connection: state.identity.scim_groups_for_user(&c.tenant_id, user_id),
         ..MappingInput::default()
     };
     let ancestors = state.tenants.ancestors_of(&c.tenant_id);
@@ -2344,17 +2513,18 @@ fn render_group(state: &MgmtState, c: &Connection, g: &super::ScimGroup) -> Valu
 fn group_from_resource(
     v: &Value,
 ) -> Result<(String, Option<String>, Vec<String>), scim::ScimError> {
-    let name = v
-        .get("displayName")
+    let name = scim::get_ci(v, "displayName")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
         .ok_or_else(|| scim::ScimError::bad("invalidValue", "displayName is required"))?;
-    let ext = v
-        .get("externalId")
+    let ext = scim::get_ci(v, "externalId")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let members = v.get("members").map(scim::member_ids).unwrap_or_default();
+    let members = match scim::get_ci(v, "members") {
+        Some(m) => scim::member_ids(m)?,
+        None => Vec::new(),
+    };
     if members.len() > 10_000 {
         return Err(scim::ScimError::bad("tooMany", "too many members"));
     }
@@ -2551,12 +2721,38 @@ async fn scim_replace_group(
         Ok(m) => m,
         Err(r) => return *r,
     };
+    if !g.display_name.eq_ignore_ascii_case(&name)
+        && state
+            .identity
+            .scim_groups(&c.id)
+            .iter()
+            .any(|x| x.id != g.id && x.display_name.eq_ignore_ascii_case(&name))
+    {
+        return scim_err(&scim::ScimError {
+            status: 409,
+            scim_type: Some("uniqueness"),
+            detail: "displayName is already in use".to_owned(),
+        });
+    }
+    let read_version = g.version;
     let affected: BTreeSet<String> = g.members.union(&members).cloned().collect();
     g.display_name = name;
     g.external_id = ext;
     g.members = members;
     g.version += 1;
-    state.identity.put_scim_group(g.clone());
+    if let Err(e) = state
+        .identity
+        .put_scim_group_if_version(g.clone(), read_version)
+    {
+        return match e {
+            IdentityError::Conflict(m) => scim_err(&scim::ScimError {
+                status: 409,
+                scim_type: None,
+                detail: m,
+            }),
+            _ => scim_status(404, "group not found"),
+        };
+    }
     if let Err(r) = group_changed(
         &state,
         &headers,
@@ -2593,22 +2789,31 @@ async fn scim_patch_group(
         Ok(o) => o,
         Err(e) => return scim_err(&e),
     };
+    let read_version = g.version;
     let before = g.members.clone();
+    let before_name = g.display_name.clone();
+    let members_of = |value: &Value| -> Result<BTreeSet<String>, Box<Response>> {
+        let ids = scim::member_ids(value).map_err(|e| Box::new(scim_err(&e)))?;
+        valid_members(&state, &c, ids)
+    };
     for (op, path, value) in ops {
-        let path_l = path.as_deref().map(str::to_ascii_lowercase);
+        let path_l = path
+            .as_deref()
+            .map(|p| scim::strip_core_schema(&p.to_ascii_lowercase()).to_owned());
         match (op.as_str(), path_l.as_deref()) {
-            ("add", Some("members")) => match valid_members(&state, &c, scim::member_ids(&value)) {
+            ("add", Some("members")) => match members_of(&value) {
                 Ok(m) => g.members.extend(m),
                 Err(r) => return *r,
             },
-            ("replace", Some("members")) => {
-                match valid_members(&state, &c, scim::member_ids(&value)) {
-                    Ok(m) => g.members = m,
-                    Err(r) => return *r,
-                }
-            }
+            ("replace", Some("members")) => match members_of(&value) {
+                Ok(m) => g.members = m,
+                Err(r) => return *r,
+            },
             ("remove", Some("members")) => {
-                let ids = scim::member_ids(&value);
+                let ids = match scim::member_ids(&value) {
+                    Ok(ids) => ids,
+                    Err(e) => return scim_err(&e),
+                };
                 if ids.is_empty() {
                     g.members.clear();
                 } else {
@@ -2624,7 +2829,7 @@ async fn scim_patch_group(
             }
             ("replace" | "add", Some("displayname")) => match value.as_str() {
                 Some(n) if !n.trim().is_empty() && n.len() <= 256 => {
-                    g.display_name = n.trim().to_owned()
+                    g.display_name = n.trim().to_owned();
                 }
                 _ => {
                     return scim_err(&scim::ScimError::bad(
@@ -2634,14 +2839,24 @@ async fn scim_patch_group(
                 }
             },
             ("replace" | "add", Some("externalid")) => {
-                g.external_id = value.as_str().map(str::to_owned)
+                g.external_id = value.as_str().map(str::to_owned);
             }
             ("replace", None) => {
-                if let Some(n) = value.get("displayName").and_then(Value::as_str) {
-                    g.display_name = n.trim().to_owned();
+                if let Some(n) = scim::get_ci(&value, "displayName") {
+                    match n.as_str() {
+                        Some(n) if !n.trim().is_empty() && n.len() <= 256 => {
+                            g.display_name = n.trim().to_owned();
+                        }
+                        _ => {
+                            return scim_err(&scim::ScimError::bad(
+                                "invalidValue",
+                                "displayName must be a string",
+                            ));
+                        }
+                    }
                 }
-                if let Some(m) = value.get("members") {
-                    match valid_members(&state, &c, scim::member_ids(m)) {
+                if let Some(m) = scim::get_ci(&value, "members") {
+                    match members_of(m) {
                         Ok(m) => g.members = m,
                         Err(r) => return *r,
                     }
@@ -2655,9 +2870,42 @@ async fn scim_patch_group(
             }
         }
     }
+    if g.display_name != before_name
+        && state
+            .identity
+            .scim_groups(&c.id)
+            .iter()
+            .any(|x| x.id != g.id && x.display_name.eq_ignore_ascii_case(&g.display_name))
+    {
+        return scim_err(&scim::ScimError {
+            status: 409,
+            scim_type: Some("uniqueness"),
+            detail: "displayName is already in use".to_owned(),
+        });
+    }
     g.version += 1;
-    let affected: BTreeSet<String> = before.symmetric_difference(&g.members).cloned().collect();
-    state.identity.put_scim_group(g.clone());
+    // A rename changes what name-based rules match, so every member (kept,
+    // added or removed) is remapped; otherwise only changed members are.
+    let affected: BTreeSet<String> = if g.display_name == before_name {
+        before.symmetric_difference(&g.members).cloned().collect()
+    } else {
+        before.union(&g.members).cloned().collect()
+    };
+    // Optimistic concurrency: the write succeeds only if nobody changed the
+    // group since it was read, so concurrent PATCHes never lose updates.
+    if let Err(e) = state
+        .identity
+        .put_scim_group_if_version(g.clone(), read_version)
+    {
+        return match e {
+            IdentityError::Conflict(m) => scim_err(&scim::ScimError {
+                status: 409,
+                scim_type: None,
+                detail: m,
+            }),
+            _ => scim_status(404, "group not found"),
+        };
+    }
     if let Err(r) = group_changed(
         &state,
         &headers,

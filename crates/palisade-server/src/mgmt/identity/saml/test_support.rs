@@ -51,8 +51,13 @@ fn name(cn: &str) -> Vec<u8> {
     seq(&[tlv(0x31, &atv)])
 }
 
-/// A self-signed P-256 certificate for `pair`, valid 2020..2049.
-pub fn p256_cert(pair: &EcdsaKeyPair, cn: &str) -> Vec<u8> {
+/// A self-signed P-256 certificate valid between two `UTCTime`s.
+pub fn p256_cert_valid(
+    pair: &EcdsaKeyPair,
+    cn: &str,
+    not_before: &[u8],
+    not_after: &[u8],
+) -> Vec<u8> {
     let alg = seq(&[tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])]);
     let spki_alg = seq(&[
         tlv(0x06, super::super::der::OID_EC),
@@ -61,7 +66,7 @@ pub fn p256_cert(pair: &EcdsaKeyPair, cn: &str) -> Vec<u8> {
     let mut bits = vec![0u8];
     bits.extend_from_slice(pair.public_key().as_ref());
     let spki = seq(&[spki_alg, tlv(0x03, &bits)]);
-    let validity = seq(&[tlv(0x17, b"200101000000Z"), tlv(0x17, b"491231235959Z")]);
+    let validity = seq(&[tlv(0x17, not_before), tlv(0x17, not_after)]);
     let tbs = seq(&[
         tlv(0xa0, &int(&[2])),
         int(&[1]),
@@ -86,6 +91,11 @@ pub struct TestIdp {
 
 impl TestIdp {
     pub fn new() -> Self {
+        Self::with_validity(b"200101000000Z", b"491231235959Z")
+    }
+
+    /// A test IdP whose certificate is valid between two `UTCTime`s.
+    pub fn with_validity(not_before: &[u8], not_after: &[u8]) -> Self {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
@@ -93,7 +103,7 @@ impl TestIdp {
         let cert_pair =
             EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
                 .unwrap();
-        let cert = p256_cert(&cert_pair, "palisade-test-idp");
+        let cert = p256_cert_valid(&cert_pair, "palisade-test-idp", not_before, not_after);
         Self {
             pair,
             cert_b64: B64.encode(cert),
@@ -121,15 +131,41 @@ impl TestIdp {
         let signature = format!(
             "<ds:Signature xmlns:ds=\"{DSIG_NS}\">{inner}<ds:SignatureValue>{sig}</ds:SignatureValue></ds:Signature>"
         );
-        // Insert after the target's Issuer end tag.
-        let start = doc_xml.find(&format!("ID=\"{id}\"")).unwrap();
-        let issuer_end =
-            doc_xml[start..].find("</saml:Issuer>").unwrap() + start + "</saml:Issuer>".len();
+        // Insert after the target's own (direct-child) Issuer, else as the
+        // target's first child. Positions come from the parsed tree, so an
+        // Issuer deeper in the subtree is never chosen.
+        let open_start = doc_xml.find(&format!("ID=\"{id}\"")).unwrap();
+        let open_end = open_start + doc_xml[open_start..].find('>').unwrap();
+        let self_closing = doc_xml[..open_end].ends_with('/');
+        let direct_issuer = doc
+            .child_elements(target)
+            .next()
+            .filter(|&c| doc.is(c, super::SAML_NS, "Issuer"));
+        if self_closing {
+            let tag_start = doc_xml[..open_start].rfind('<').unwrap();
+            let qname = doc_xml[tag_start + 1..]
+                .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+                .next()
+                .unwrap();
+            return format!(
+                "{}>{signature}</{qname}>{}",
+                &doc_xml[..open_end - 1],
+                &doc_xml[open_end + 1..]
+            );
+        }
+        let insert_at = if direct_issuer.is_some() {
+            let after_open = open_end + 1;
+            after_open
+                + doc_xml[after_open..].find("</saml:Issuer>").unwrap()
+                + "</saml:Issuer>".len()
+        } else {
+            open_end + 1
+        };
         format!(
             "{}{}{}",
-            &doc_xml[..issuer_end],
+            &doc_xml[..insert_at],
             signature,
-            &doc_xml[issuer_end..]
+            &doc_xml[insert_at..]
         )
     }
 }

@@ -198,6 +198,11 @@ fn parse_spki(mut spki: Reader<'_>) -> Result<CertKey, DerError> {
         if bits < 2048 {
             return Err(DerError("RSA keys shorter than 2048 bits are not accepted"));
         }
+        // The signature verifier (ring `RSA_PKCS1_2048_8192_*`) accepts at
+        // most 8192-bit moduli; refuse larger keys at setup, not at sign-in.
+        if bits > 8192 {
+            return Err(DerError("RSA keys longer than 8192 bits are not supported"));
+        }
         Ok(CertKey::Rsa {
             pkcs1: key.to_vec(),
             bits,

@@ -110,24 +110,34 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, ScimError> {
                 out.push(Tok::RParen);
             }
             '"' => {
+                // Comparison values use JSON string syntax (RFC 7644
+                // §3.4.2.2): collect the raw literal, then decode it with a
+                // JSON parser so every escape (including `\uXXXX` and
+                // surrogate pairs) is handled.
                 chars.next();
-                let mut v = String::new();
+                let mut raw = String::from('"');
                 loop {
                     match chars.next() {
-                        Some('\\') => match chars.next() {
-                            Some(e @ ('"' | '\\')) => v.push(e),
-                            _ => {
-                                return Err(ScimError::bad(
-                                    "invalidFilter",
-                                    "bad escape in filter string",
-                                ));
+                        Some('\\') => {
+                            raw.push('\\');
+                            match chars.next() {
+                                Some(e) => raw.push(e),
+                                None => {
+                                    return Err(ScimError::bad(
+                                        "invalidFilter",
+                                        "unterminated string",
+                                    ));
+                                }
                             }
-                        },
+                        }
                         Some('"') => break,
-                        Some(ch) => v.push(ch),
+                        Some(ch) => raw.push(ch),
                         None => return Err(ScimError::bad("invalidFilter", "unterminated string")),
                     }
                 }
+                raw.push('"');
+                let v: String = serde_json::from_str(&raw)
+                    .map_err(|_| ScimError::bad("invalidFilter", "bad escape in filter string"))?;
                 out.push(Tok::Str(v));
             }
             _ => {
@@ -219,7 +229,7 @@ impl Parser {
                 };
                 self.pos += 3;
                 Ok(Filter::Cmp {
-                    attr: attr.to_ascii_lowercase(),
+                    attr: strip_core_schema(&attr.to_ascii_lowercase()).to_owned(),
                     op,
                     value,
                 })
@@ -227,6 +237,24 @@ impl Parser {
             _ => Err(ScimError::bad("invalidFilter", "malformed filter")),
         }
     }
+}
+
+/// Strips a recognised core schema URN prefix (`urn:...:core:2.0:User:` or
+/// `...:Group:`) from a lowercased attribute path, so qualified and
+/// unqualified names resolve alike. Any other URN is kept, so it matches
+/// nothing rather than being silently treated as a core attribute.
+#[must_use]
+pub fn strip_core_schema(attr_lower: &str) -> &str {
+    for schema in [USER_SCHEMA, GROUP_SCHEMA] {
+        let prefix = schema.to_ascii_lowercase();
+        if let Some(rest) = attr_lower.strip_prefix(prefix.as_str())
+            && let Some(rest) = rest.strip_prefix(':')
+            && !rest.is_empty()
+        {
+            return rest;
+        }
+    }
+    attr_lower
 }
 
 /// Parses a SCIM filter.
@@ -295,8 +323,20 @@ pub struct UserFields {
     pub active: bool,
 }
 
+/// Reads attribute `k` of an object, ignoring case (RFC 7643 §2.1 makes
+/// attribute names case-insensitive). An exact match wins.
+#[must_use]
+pub fn get_ci<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    let obj = v.as_object()?;
+    obj.get(k).or_else(|| {
+        obj.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(k))
+            .map(|(_, x)| x)
+    })
+}
+
 fn str_field(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_owned)
+    get_ci(v, k).and_then(Value::as_str).map(str::to_owned)
 }
 
 fn check_len(name: &str, v: &str, max: usize) -> Result<(), ScimError> {
@@ -309,13 +349,33 @@ fn check_len(name: &str, v: &str, max: usize) -> Result<(), ScimError> {
     Ok(())
 }
 
-fn primary_email(v: &Value) -> Option<String> {
-    let emails = v.get("emails")?.as_array()?;
+/// The primary (else first) address in an `emails` array value.
+fn primary_of(emails: &[Value]) -> Option<String> {
     emails
         .iter()
-        .find(|e| e.get("primary").and_then(Value::as_bool) == Some(true))
+        .find(|e| get_ci(e, "primary").and_then(Value::as_bool) == Some(true))
         .or_else(|| emails.first())
         .and_then(|e| str_field(e, "value"))
+}
+
+fn primary_email(v: &Value) -> Option<String> {
+    primary_of(get_ci(v, "emails")?.as_array()?)
+}
+
+/// Whether a `valuePath` filter selects the single stored email, which is
+/// rendered as `{ "value": email, "type": "work", "primary": true }`.
+fn email_filter_matches(filter: &str, email: &str) -> Result<bool, ScimError> {
+    let f = parse_filter(filter)
+        .map_err(|_| ScimError::bad("invalidPath", "unsupported email selection filter"))?;
+    if email.is_empty() {
+        return Ok(false);
+    }
+    Ok(eval_filter(&f, &|attr: &str| match attr {
+        "type" => vec!["work".to_owned()],
+        "value" => vec![email.to_owned()],
+        "primary" => vec!["true".to_owned()],
+        _ => Vec::new(),
+    }))
 }
 
 impl UserFields {
@@ -328,7 +388,7 @@ impl UserFields {
         let user_name = str_field(v, "userName")
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ScimError::bad("invalidValue", "userName is required"))?;
-        let name = v.get("name");
+        let name = get_ci(v, "name");
         let given = name.and_then(|n| str_field(n, "givenName"));
         let family = name.and_then(|n| str_field(n, "familyName"));
         let display = str_field(v, "displayName")
@@ -340,7 +400,7 @@ impl UserFields {
                 (None, None) => None,
             })
             .unwrap_or_else(|| user_name.clone());
-        let active = match v.get("active") {
+        let active = match get_ci(v, "active") {
             None => true,
             Some(Value::Bool(b)) => *b,
             Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => true,
@@ -395,11 +455,13 @@ impl UserFields {
                         )
                     })?;
                     for (k, v) in obj {
-                        self.set_path(&k.to_ascii_lowercase(), v)?;
+                        self.set_path(strip_core_schema(&k.to_ascii_lowercase()), v)?;
                     }
                 }
-                ("add" | "replace", Some(p)) => self.set_path(&p.to_ascii_lowercase(), &value)?,
-                ("remove", Some(p)) => match p.to_ascii_lowercase().as_str() {
+                ("add" | "replace", Some(p)) => {
+                    self.set_path(strip_core_schema(&p.to_ascii_lowercase()), &value)?;
+                }
+                ("remove", Some(p)) => match strip_core_schema(&p.to_ascii_lowercase()) {
                     "externalid" => self.external_id = None,
                     "name.givenname" => self.given_name = None,
                     "name.familyname" => self.family_name = None,
@@ -457,12 +519,30 @@ impl UserFields {
                     self.family_name = Some(f);
                 }
             }
-            "emails" => {
-                if let Some(e) = primary_email(&json!({ "emails": v })) {
-                    self.email = e;
+            "emails" => match v {
+                // An empty array or null unassigns the attribute (RFC 7643
+                // §2.5).
+                Value::Null => self.email.clear(),
+                Value::Array(a) if a.is_empty() => self.email.clear(),
+                Value::Array(a) => {
+                    self.email = primary_of(a).ok_or_else(|| {
+                        ScimError::bad("invalidValue", "emails entries need a string value")
+                    })?;
                 }
+                _ => {
+                    return Err(ScimError::bad("invalidValue", "emails must be an array"));
+                }
+            },
+            p if p.starts_with("emails[") && p.ends_with("].value") => {
+                let filter = &p["emails[".len()..p.len() - "].value".len()];
+                if !email_filter_matches(filter, &self.email)? {
+                    return Err(ScimError::bad(
+                        "noTarget",
+                        "no email matches the selection filter",
+                    ));
+                }
+                self.email = s()?;
             }
-            p if p.starts_with("emails[") && p.ends_with("].value") => self.email = s()?,
             other => {
                 return Err(ScimError::bad(
                     "invalidPath",
@@ -490,8 +570,7 @@ pub fn patch_ops(body: &Value) -> Result<Vec<(String, Option<String>, Value)>, S
             "PATCH body must use the PatchOp schema",
         ));
     }
-    let ops = body
-        .get("Operations")
+    let ops = get_ci(body, "Operations")
         .and_then(Value::as_array)
         .ok_or_else(|| ScimError::bad("invalidSyntax", "Operations is required"))?;
     if ops.is_empty() || ops.len() > MAX_OPS {
@@ -508,29 +587,45 @@ pub fn patch_ops(body: &Value) -> Result<Vec<(String, Option<String>, Value)>, S
             Ok((
                 op,
                 str_field(o, "path"),
-                o.get("value").cloned().unwrap_or(Value::Null),
+                get_ci(o, "value").cloned().unwrap_or(Value::Null),
             ))
         })
         .collect()
 }
 
-/// Member IDs in a `members` value (array of `{ "value": id }`).
-#[must_use]
-pub fn member_ids(v: &Value) -> Vec<String> {
+/// Member IDs in a `members` value (an array of `{ "value": id }`, or one
+/// such object). `null` and `[]` mean "no members" (intentional clearing).
+///
+/// # Errors
+///
+/// `invalidValue` for any other type or an entry without a string `value`,
+/// so a malformed value never silently empties a group.
+pub fn member_ids(v: &Value) -> Result<Vec<String>, ScimError> {
+    let one = |m: &Value| {
+        str_field(m, "value")
+            .ok_or_else(|| ScimError::bad("invalidValue", "each member needs a string \"value\""))
+    };
     match v {
-        Value::Array(a) => a.iter().filter_map(|m| str_field(m, "value")).collect(),
-        Value::Object(_) => str_field(v, "value").into_iter().collect(),
-        _ => Vec::new(),
+        Value::Null => Ok(Vec::new()),
+        Value::Array(a) => a.iter().map(one).collect(),
+        Value::Object(_) => one(v).map(|m| vec![m]),
+        _ => Err(ScimError::bad(
+            "invalidValue",
+            "members must be an array of member objects",
+        )),
     }
 }
 
-/// Parses a `members[value eq "id"]` path, returning the ID.
+/// Parses a `members[value eq "id"]` path (attribute names in any case),
+/// returning the ID with its case preserved.
 #[must_use]
 pub fn member_path_id(path: &str) -> Option<String> {
-    let inner = path
-        .strip_prefix("members[")
-        .or_else(|| path.strip_prefix("Members["))?
-        .strip_suffix(']')?;
+    const PREFIX: &str = "members[";
+    let head = path.get(..PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let inner = path[PREFIX.len()..].strip_suffix(']')?;
     match parse_filter(inner).ok()? {
         Filter::Cmp {
             attr,
@@ -831,9 +926,113 @@ mod tests {
         );
         assert_eq!(member_path_id("members[display eq \"u1\"]"), None);
         assert_eq!(
-            member_ids(&json!([{"value":"a"},{"value":"b"}])),
+            member_ids(&json!([{"value":"a"},{"value":"b"}])).unwrap(),
             vec!["a", "b"]
         );
+    }
+
+    #[test]
+    fn member_paths_ignore_attribute_case_but_keep_id_case() {
+        for p in [
+            "MEMBERS[value eq \"U1x\"]",
+            "Members[VALUE eq \"U1x\"]",
+            "members[value eq \"U1x\"]",
+        ] {
+            assert_eq!(member_path_id(p).as_deref(), Some("U1x"), "{p}");
+        }
+        assert_eq!(member_path_id("memberz[value eq \"u\"]"), None);
+        assert_eq!(member_path_id("m"), None);
+    }
+
+    #[test]
+    fn malformed_member_values_are_rejected_not_emptied() {
+        for bad in [json!(123), json!("u1"), json!([{"value": 1}]), json!([{}])] {
+            let e = member_ids(&bad).unwrap_err();
+            assert_eq!(e.scim_type, Some("invalidValue"), "{bad}");
+        }
+        assert!(member_ids(&Value::Null).unwrap().is_empty());
+        assert!(member_ids(&json!([])).unwrap().is_empty());
+        assert_eq!(member_ids(&json!({"Value": "u1"})).unwrap(), vec!["u1"]);
+    }
+
+    #[test]
+    fn filters_decode_json_escapes_and_schema_qualified_attributes() {
+        assert!(eval("userName eq \"\\u00e9\"", &[("userName", "é")]));
+        assert!(eval("userName eq \"a\\/b\\n\"", &[("userName", "a/b\n")]));
+        // Surrogate pair for U+1F600.
+        assert!(eval(
+            "userName eq \"\\ud83d\\ude00\"",
+            &[("userName", "😀")]
+        ));
+        assert!(parse_filter("userName eq \"\\x\"").is_err());
+        assert!(parse_filter("userName eq \"\\u12\"").is_err());
+        assert!(eval(
+            "urn:ietf:params:scim:schemas:core:2.0:User:userName eq \"ada\"",
+            &[("userName", "ada")]
+        ));
+        assert!(eval(
+            "URN:IETF:PARAMS:SCIM:SCHEMAS:CORE:2.0:USER:userName eq \"ada\"",
+            &[("userName", "ada")]
+        ));
+        // Unknown schema prefixes are kept, so they match nothing.
+        assert!(!eval(
+            "urn:example:custom:userName eq \"ada\"",
+            &[("userName", "ada")]
+        ));
+    }
+
+    #[test]
+    fn resource_attributes_are_case_insensitive() {
+        let f = UserFields::from_resource(&json!({
+            "UserName": "ada@example.test", "Active": false,
+            "Name": { "GivenName": "Ada" },
+            "Emails": [{ "Value": "a@example.test", "Primary": true }]
+        }))
+        .unwrap();
+        assert!(!f.active, "Active:false must deactivate");
+        assert_eq!(f.user_name, "ada@example.test");
+        assert_eq!(f.given_name.as_deref(), Some("Ada"));
+        assert_eq!(f.email, "a@example.test");
+    }
+
+    #[test]
+    fn email_patches_clear_and_honour_the_selection_filter() {
+        let patch = |op: Value| json!({ "schemas": [PATCH_SCHEMA], "Operations": [op] });
+        let mut f = UserFields::from_resource(&json!({
+            "userName": "ada", "emails": [{ "value": "ada@example.test" }]
+        }))
+        .unwrap();
+        // A non-matching selection is noTarget and changes nothing.
+        let e = f
+            .apply_patch(&patch(json!({ "op": "replace", "path": "emails[type eq \"home\"].value", "value": "h@example.test" })))
+            .unwrap_err();
+        assert_eq!(e.scim_type, Some("noTarget"));
+        assert_eq!(f.email, "ada@example.test");
+        f.apply_patch(&patch(json!({ "op": "replace", "path": "emails[type eq \"work\"].value", "value": "w@example.test" })))
+            .unwrap();
+        assert_eq!(f.email, "w@example.test");
+        // An empty array (or null) clears the address.
+        f.apply_patch(&patch(
+            json!({ "op": "replace", "path": "emails", "value": [] }),
+        ))
+        .unwrap();
+        assert_eq!(f.email, "");
+        f.email = "x@example.test".into();
+        f.apply_patch(&patch(
+            json!({ "op": "replace", "path": "emails", "value": null }),
+        ))
+        .unwrap();
+        assert_eq!(f.email, "");
+        assert!(
+            f.apply_patch(&patch(
+                json!({ "op": "replace", "path": "emails", "value": 5 })
+            ))
+            .is_err()
+        );
+        // Schema-qualified paths resolve to the core attribute.
+        f.apply_patch(&patch(json!({ "op": "replace", "path": "urn:ietf:params:scim:schemas:core:2.0:User:active", "value": false })))
+            .unwrap();
+        assert!(!f.active);
     }
 
     #[test]

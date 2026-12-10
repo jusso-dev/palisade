@@ -96,8 +96,11 @@ pub struct SamlAssertion {
     pub session_index: Option<String>,
     /// `AuthnInstant` (Unix seconds).
     pub authn_instant: i64,
-    /// Expiry of the assertion (Unix seconds), for the replay cache.
+    /// Earliest `NotOnOrAfter` of the accepted conditions (Unix seconds).
     pub not_on_or_after: i64,
+    /// Last second at which this assertion could still pass validation
+    /// (Unix seconds); the replay cache holds its ID at least this long.
+    pub replay_until: i64,
     /// Attributes by `Name` (and `FriendlyName`, when present).
     pub attributes: BTreeMap<String, Vec<String>>,
     /// Whether the assertion arrived encrypted.
@@ -243,8 +246,20 @@ fn cipher_value(doc: &Document, owner: usize) -> Result<Vec<u8>, SamlError> {
 
 struct SysRng;
 
+/// The OS CSPRNG failed to produce bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RngFailure;
+
+impl std::fmt::Display for RngFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("system random number generator failed")
+    }
+}
+
+impl std::error::Error for RngFailure {}
+
 impl rand_core::TryRng for SysRng {
-    type Error = core::convert::Infallible;
+    type Error = RngFailure;
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         let mut b = [0u8; 4];
         self.try_fill_bytes(&mut b)?;
@@ -257,10 +272,12 @@ impl rand_core::TryRng for SysRng {
     }
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
         use ring::rand::SecureRandom as _;
-        // The OS CSPRNG does not fail in practice; if it ever did, blinding
-        // would degrade but decryption would still be correct.
-        let _ = ring::rand::SystemRandom::new().fill(dst);
-        Ok(())
+        // A failed fill is reported, so `decrypt_blinded` returns
+        // `Error::Rng` and the response is rejected rather than decrypted
+        // without blinding.
+        ring::rand::SystemRandom::new()
+            .fill(dst)
+            .map_err(|_| RngFailure)
     }
 }
 
@@ -628,6 +645,10 @@ fn read_assertion(
         session_index,
         authn_instant,
         not_on_or_after: not_after,
+        // The validator refuses the assertion once `now - IssueInstant`
+        // exceeds the age limit plus skew, whatever its other windows say,
+        // so this is the last second it can ever validate.
+        replay_until: issue_instant.saturating_add(MAX_ASSERTION_AGE_SECS + CLOCK_SKEW_SECS),
         attributes,
         was_encrypted,
     })
@@ -640,20 +661,30 @@ pub struct ReplayCache {
 }
 
 impl ReplayCache {
-    /// Records `id` (valid until `expires`) and returns `false` if it was
-    /// already used. When full, new entries are refused (fail closed) rather
+    /// Records `id`, which can validate up to and including `valid_until`
+    /// (see [`SamlAssertion::replay_until`]), and returns `false` if it was
+    /// already used. Entries are kept while the assertion could still
+    /// validate. When full, new entries are refused (fail closed) rather
     /// than evicting live ones.
-    pub fn check_and_insert(&self, id: &str, expires: i64, now: i64) -> bool {
+    pub fn check_and_insert(&self, id: &str, valid_until: i64, now: i64) -> bool {
         let mut seen = self
             .seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        seen.retain(|_, &mut exp| exp + CLOCK_SKEW_SECS > now);
+        seen.retain(|_, &mut until| until >= now);
         if seen.contains_key(id) || seen.len() >= MAX_REPLAY_ENTRIES {
             return false;
         }
-        seen.insert(id.to_owned(), expires.max(now + MAX_ASSERTION_AGE_SECS));
+        seen.insert(id.to_owned(), valid_until);
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id)
     }
 }
 
@@ -778,8 +809,24 @@ pub fn sp_metadata(sp_entity_id: &str, acs_url: &str, encryption_cert_b64: Optio
     )
 }
 
-/// Parses configured IdP certificates (PEM or base64 DER) into keys,
-/// rejecting expired or not-yet-valid certificates.
+fn parse_idp_cert(i: usize, c: &str) -> Result<der::CertInfo, SamlError> {
+    let der_bytes = if c.contains("-----BEGIN") {
+        der::pem_or_der(c.as_bytes(), Some("CERTIFICATE"))
+    } else {
+        der::decode_b64_lenient(c)
+    }
+    .map_err(|e| fail(format!("IdP certificate {i}: {e}")))?;
+    der::parse_certificate(&der_bytes).map_err(|e| fail(format!("IdP certificate {i}: {e}")))
+}
+
+fn cert_valid_at(info: &der::CertInfo, now: i64) -> bool {
+    now >= info.not_before.saturating_sub(CLOCK_SKEW_SECS)
+        && now <= info.not_after.saturating_add(CLOCK_SKEW_SECS)
+}
+
+/// Validates configured IdP certificates (PEM or base64 DER) when a
+/// connection is saved: every certificate must parse and be currently
+/// valid.
 ///
 /// # Errors
 ///
@@ -787,15 +834,8 @@ pub fn sp_metadata(sp_entity_id: &str, acs_url: &str, encryption_cert_b64: Optio
 pub fn idp_keys(certs: &[String], now: i64) -> Result<Vec<CertKey>, SamlError> {
     let mut out = Vec::new();
     for (i, c) in certs.iter().enumerate() {
-        let der_bytes = if c.contains("-----BEGIN") {
-            der::pem_or_der(c.as_bytes(), Some("CERTIFICATE"))
-        } else {
-            der::decode_b64_lenient(c)
-        }
-        .map_err(|e| fail(format!("IdP certificate {i}: {e}")))?;
-        let info = der::parse_certificate(&der_bytes)
-            .map_err(|e| fail(format!("IdP certificate {i}: {e}")))?;
-        if now < info.not_before - CLOCK_SKEW_SECS || now > info.not_after + CLOCK_SKEW_SECS {
+        let info = parse_idp_cert(i, c)?;
+        if !cert_valid_at(&info, now) {
             return Err(fail(format!(
                 "IdP certificate {i} is outside its validity period"
             )));
@@ -804,6 +844,28 @@ pub fn idp_keys(certs: &[String], now: i64) -> Result<Vec<CertKey>, SamlError> {
     }
     if out.is_empty() {
         return Err(fail("no IdP signing certificate configured"));
+    }
+    Ok(out)
+}
+
+/// The keys usable to verify a response at `now`: certificates outside
+/// their validity period are skipped, so an expired certificate left in the
+/// list during rollover does not block the still-valid new one.
+///
+/// # Errors
+///
+/// A [`SamlError`] for a malformed certificate, or when no certificate is
+/// currently valid.
+pub fn active_idp_keys(certs: &[String], now: i64) -> Result<Vec<CertKey>, SamlError> {
+    let mut out = Vec::new();
+    for (i, c) in certs.iter().enumerate() {
+        let info = parse_idp_cert(i, c)?;
+        if cert_valid_at(&info, now) {
+            out.push(info.key);
+        }
+    }
+    if out.is_empty() {
+        return Err(fail("no IdP signing certificate is currently valid"));
     }
     Ok(out)
 }

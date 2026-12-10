@@ -184,6 +184,22 @@ impl HttpsFetch for HyperFetch {
     }
 }
 
+/// The HTTP `Host` value for `host` (unbracketed) and `port`: IPv6
+/// literals are bracketed again (RFC 9110 §7.2), and the default port is
+/// omitted.
+fn host_header(host: &str, port: u16) -> String {
+    let h = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port == 443 {
+        h
+    } else {
+        format!("{h}:{port}")
+    }
+}
+
 async fn fetch_inner(req: FetchRequest) -> Result<Vec<u8>, FetchError> {
     let url = parse_https(&req.url)?;
     let addr = resolve_checked(&url.host, url.port, &req.network_allowlist).await?;
@@ -208,11 +224,7 @@ async fn fetch_inner(req: FetchRequest) -> Result<Vec<u8>, FetchError> {
     let driver = tokio::spawn(async move {
         let _ = conn.await;
     });
-    let host_header = if url.port == 443 {
-        url.host.clone()
-    } else {
-        format!("{}:{}", url.host, url.port)
-    };
+    let host_header = host_header(&url.host, url.port);
     let mut builder = hyper::Request::builder()
         .uri(&url.path_and_query)
         .header(hyper::header::HOST, host_header)
@@ -302,6 +314,18 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_header_brackets_ipv6_and_keeps_default_port_implicit() {
+        assert_eq!(host_header("idp.example.test", 443), "idp.example.test");
+        assert_eq!(
+            host_header("idp.example.test", 8443),
+            "idp.example.test:8443"
+        );
+        assert_eq!(host_header("2001:db8::1", 443), "[2001:db8::1]");
+        assert_eq!(host_header("2001:db8::1", 8443), "[2001:db8::1]:8443");
+        assert_eq!(host_header("192.0.2.1", 8443), "192.0.2.1:8443");
+    }
 
     #[test]
     fn url_parsing_requires_https_and_rejects_userinfo() {

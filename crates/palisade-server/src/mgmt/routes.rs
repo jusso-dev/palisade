@@ -946,7 +946,7 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         method: "POST",
         path: "/api/v1/identity/connections/{id}/directory-sync",
         summary: "Ingest an LDAP / Active Directory sync batch (full or delta)",
-        access: perm("directory_connector.manage"),
+        access: perm_step_up("directory_connector.manage"),
     },
     RouteSpec {
         method: "GET",
@@ -2241,6 +2241,28 @@ fn openapi_path_parameters(path: &str) -> Vec<Value> {
     params
 }
 
+/// Permissions a handler checks on top of the route's
+/// `x-palisade-permission` (always required) or depending on the request
+/// body (described in prose), so clients provisioned from the spec are not
+/// surprised by a 403.
+fn openapi_additional_permissions(
+    method: &str,
+    path: &str,
+) -> Option<(&'static [&'static str], &'static str)> {
+    const CONN_KIND: &str = "Also requires scim.manage for SCIM connections and directory_connector.manage for LDAP connections.";
+    match (method, path) {
+        ("PUT", "/api/v1/identity/role-mappings") => Some((
+            &["idp.manage"],
+            "Also requires idp.manage. Mapped roles must not exceed the caller's permissions or scope.",
+        )),
+        (
+            "POST" | "PUT" | "DELETE",
+            "/api/v1/identity/connections" | "/api/v1/identity/connections/{id}",
+        ) => Some((&[], CONN_KIND)),
+        _ => None,
+    }
+}
+
 /// Generates the OpenAPI 3.1.0 JSON document covering every route in
 /// [`ROUTE_SPECS`] and key DTO schemas via `schemars`.
 #[must_use]
@@ -2275,6 +2297,12 @@ pub fn generate_openapi_spec() -> Value {
                     op.insert("x-palisade-permission".to_owned(), json!(perm));
                     if step_up {
                         op.insert("x-palisade-step-up".to_owned(), json!(true));
+                    }
+                    if let Some((extra, note)) =
+                        openapi_additional_permissions(spec.method, spec.path)
+                    {
+                        op.insert("x-palisade-additional-permissions".to_owned(), json!(extra));
+                        op.insert("description".to_owned(), json!(note));
                     }
                 }
             }

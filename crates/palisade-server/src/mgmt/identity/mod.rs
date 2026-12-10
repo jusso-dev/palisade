@@ -14,9 +14,10 @@
 //! - SAML responses go through strict XML parsing, signature-wrapping
 //!   defences, a replay cache, and IdP-initiated SSO is off by default
 //!   ([`saml`]).
-//! - Directory policy targeting uses SIDs, never names; agents never talk
-//!   to the directory, and an unreachable directory never blocks endpoint
-//!   decisions (data is cached and the last good sync is kept).
+//! - Synced directory data is keyed by SID and drives server-side role
+//!   mapping only; agents never talk to the directory, and endpoint
+//!   directory-group scopes use the groups the agent resolves on the device.
+//!   Feeding synced SIDs into endpoint policy is a follow-up.
 
 #![forbid(unsafe_code)]
 
@@ -71,11 +72,14 @@ fn invalid(msg: impl Into<String>) -> IdentityError {
 }
 
 /// A reference to a secret held by the server secret resolver (E18). Only
-/// the logical name is stored; the value is read at use time.
+/// the logical name is stored; the value is read at use time, so rotation
+/// takes effect without changing the connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretRef {
-    /// Uppercase logical secret name (resolved from `PALISADE_<NAME>_FILE`,
-    /// `PALISADE_<NAME>` or the configured provider).
+    /// Uppercase logical secret name. It resolves only inside the owning
+    /// tenant's identity namespace for the credential's purpose
+    /// (`PALISADE_IDP_<TENANT>_<PURPOSE>_<NAME>[_FILE]`, see
+    /// [`SecretBinding`]), never to an arbitrary server secret.
     pub name: String,
 }
 
@@ -99,24 +103,108 @@ impl SecretRef {
     }
 }
 
-/// Resolves [`SecretRef`]s to bytes.
-pub trait SecretResolver: Send + Sync + std::fmt::Debug {
-    /// Loads the secret named `name`.
-    fn resolve(&self, name: &str) -> Option<crate::secret::Secret<Vec<u8>>>;
+/// What an identity secret is used for. A reference only resolves for the
+/// purpose it was provisioned for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretPurpose {
+    /// OIDC `client_secret_basic` client secret.
+    OidcClientSecret,
+    /// OIDC `private_key_jwt` signing key.
+    OidcClientKey,
+    /// SAML SP decryption key.
+    SamlSpKey,
+    /// LDAP simple-bind password.
+    LdapBindPassword,
 }
 
-/// Resolves secrets from `PALISADE_<NAME>_FILE` / `PALISADE_<NAME>`.
+impl SecretPurpose {
+    /// The purpose segment of the server secret name.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::OidcClientSecret => "OIDC_CLIENT",
+            Self::OidcClientKey => "OIDC_KEY",
+            Self::SamlSpKey => "SAML_SP_KEY",
+            Self::LdapBindPassword => "LDAP_BIND",
+        }
+    }
+}
+
+/// A secret reference bound to the tenant that owns the connection and to
+/// the credential's purpose.
+///
+/// Tenant administrators choose only the last segment of the server secret
+/// name. The resolver reads `IDP_<TENANT>_<PURPOSE>_<NAME>`, where `<TENANT>`
+/// is the owning tenant's ID (uppercase, without hyphens). So a reference
+/// can reach only secrets the operator provisioned for that tenant and
+/// purpose, never another tenant's IdP secret or a server secret such as
+/// the database password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecretBinding<'a> {
+    /// Tenant that owns the connection.
+    pub tenant_id: &'a str,
+    /// What the secret is used for.
+    pub purpose: SecretPurpose,
+    /// The reference name chosen in the connection settings.
+    pub name: &'a str,
+}
+
+impl SecretBinding<'_> {
+    /// The server secret name (without the `PALISADE_` prefix) the reference
+    /// resolves to, or `None` when the tenant ID or name is malformed.
+    #[must_use]
+    pub fn server_secret_name(&self) -> Option<String> {
+        let tenant: String = self
+            .tenant_id
+            .chars()
+            .filter(|c| *c != '-')
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if tenant.is_empty()
+            || tenant.len() > 64
+            || !tenant.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        SecretRef {
+            name: self.name.to_owned(),
+        }
+        .validate()
+        .ok()?;
+        Some(format!("IDP_{tenant}_{}_{}", self.purpose.tag(), self.name))
+    }
+}
+
+/// Resolves tenant-bound [`SecretRef`]s to bytes.
+pub trait SecretResolver: Send + Sync + std::fmt::Debug {
+    /// Loads the secret for `binding` (see [`SecretBinding`] for scoping).
+    fn resolve(&self, binding: &SecretBinding<'_>) -> Option<crate::secret::Secret<Vec<u8>>>;
+}
+
+/// Resolves secrets from `PALISADE_IDP_<TENANT>_<PURPOSE>_<NAME>_FILE` or
+/// `PALISADE_IDP_<TENANT>_<PURPOSE>_<NAME>` (set exactly one).
 #[derive(Debug, Default)]
 pub struct EnvSecretResolver;
 
-impl SecretResolver for EnvSecretResolver {
-    fn resolve(&self, name: &str) -> Option<crate::secret::Secret<Vec<u8>>> {
+impl EnvSecretResolver {
+    /// Resolves `binding` through `env` (an environment lookup).
+    pub fn resolve_with_env(
+        binding: &SecretBinding<'_>,
+        env: impl FnMut(&str) -> Option<String>,
+    ) -> Option<crate::secret::Secret<Vec<u8>>> {
+        let name = binding.server_secret_name()?;
         let spec = crate::secret::SecretSpec {
-            name,
+            name: &name,
             max_len: 64 * 1024,
             trim_trailing_newline: true,
         };
-        crate::secret::resolve_secret(&spec, |k| std::env::var(k).ok(), None).ok()
+        crate::secret::resolve_secret(&spec, env, None).ok()
+    }
+}
+
+impl SecretResolver for EnvSecretResolver {
+    fn resolve(&self, binding: &SecretBinding<'_>) -> Option<crate::secret::Secret<Vec<u8>>> {
+        Self::resolve_with_env(binding, |k| std::env::var(k).ok())
     }
 }
 
@@ -651,9 +739,15 @@ pub struct MappingRule {
 }
 
 /// The facts about one user that rules evaluate.
+///
+/// Facts in `ldap_groups`, `oidc_claims`, `saml_attributes` and
+/// `scim_groups` come from `connection_id`. Group facts gathered from other
+/// connections go in the `*_by_connection` maps, keyed by the connection
+/// they came from, so a connection-scoped rule only ever matches facts from
+/// its own connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MappingInput {
-    /// Connection the facts came from.
+    /// Connection the unkeyed facts came from.
     #[serde(default)]
     pub connection_id: Option<String>,
     /// Synced LDAP group SIDs and DNs (nested membership already expanded).
@@ -668,6 +762,31 @@ pub struct MappingInput {
     /// SCIM group display names and IDs.
     #[serde(default)]
     pub scim_groups: Vec<String>,
+    /// LDAP group SIDs and DNs keyed by the LDAP connection that synced them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ldap_groups_by_connection: BTreeMap<String, Vec<String>>,
+    /// SCIM group names and IDs keyed by the SCIM connection that
+    /// provisioned them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scim_groups_by_connection: BTreeMap<String, Vec<String>>,
+}
+
+/// Group facts a rule may see: the unkeyed list when the input's connection
+/// satisfies the rule's scope, plus keyed lists from matching connections.
+fn group_facts<'a>(
+    rule_conn: Option<&'a str>,
+    input_conn: Option<&'a str>,
+    plain: &'a [String],
+    by_conn: &'a BTreeMap<String, Vec<String>>,
+) -> impl Iterator<Item = &'a String> + 'a {
+    let ok = move |have: Option<&str>| rule_conn.is_none_or(|want| have == Some(want));
+    let plain_ok = ok(input_conn);
+    plain.iter().filter(move |_| plain_ok).chain(
+        by_conn
+            .iter()
+            .filter(move |(c, _)| ok(Some(c.as_str())))
+            .flat_map(|(_, v)| v.iter()),
+    )
 }
 
 /// One granted role from mapping.
@@ -721,26 +840,36 @@ pub fn evaluate_rules(rules: &[MappingRule], input: &MappingInput) -> MappingOut
     let mut out = MappingOutcome::default();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     for rule in rules {
-        if let (Some(want), Some(have)) = (&rule.connection_id, &input.connection_id)
-            && want != have
-        {
-            continue;
-        }
+        let rule_conn = rule.connection_id.as_deref();
+        let input_conn = input.connection_id.as_deref();
         let m = &rule.matcher;
         let hit = match rule.source {
             MappingSource::LdapGroup => {
                 // SIDs compare exactly (stable identity); DNs and names are
                 // case-insensitive.
                 let sid = is_sid(&m.value);
-                input
-                    .ldap_groups
-                    .iter()
-                    .any(|g| matches_value(m.op, g, &m.value, sid))
+                group_facts(
+                    rule_conn,
+                    input_conn,
+                    &input.ldap_groups,
+                    &input.ldap_groups_by_connection,
+                )
+                .any(|g| matches_value(m.op, g, &m.value, sid))
             }
-            MappingSource::ScimGroup => input
-                .scim_groups
-                .iter()
-                .any(|g| matches_value(m.op, g, &m.value, false)),
+            MappingSource::ScimGroup => group_facts(
+                rule_conn,
+                input_conn,
+                &input.scim_groups,
+                &input.scim_groups_by_connection,
+            )
+            .any(|g| matches_value(m.op, g, &m.value, false)),
+            // A connection-scoped claim rule needs facts that provably came
+            // from that connection.
+            MappingSource::OidcClaim | MappingSource::SamlAttribute
+                if rule_conn.is_some_and(|want| input_conn != Some(want)) =>
+            {
+                false
+            }
             MappingSource::OidcClaim | MappingSource::SamlAttribute => {
                 let map = if rule.source == MappingSource::OidcClaim {
                     &input.oidc_claims
@@ -1151,7 +1280,56 @@ struct Inner {
     /// External identity link: (connection, subject) -> user ID.
     links: BTreeMap<(String, String), String>,
     pending: BTreeMap<String, oidc::PendingAuth>,
-    oidc_cache: BTreeMap<String, (i64, oidc::ProviderMetadata, oidc::Jwks)>,
+    /// Connection ID -> (connection revision, fetched at, discovery, JWKS).
+    oidc_cache: BTreeMap<String, (i64, i64, oidc::ProviderMetadata, oidc::Jwks)>,
+    /// Bumped on every directory change, so a rollback never overwrites a
+    /// newer sync.
+    directory_generation: u64,
+}
+
+/// The external identity a connection's subjects are namespaced by: the
+/// OIDC issuer or the SAML IdP entity ID.
+fn provider_identity(kind: &ConnectionKind) -> Option<&str> {
+    match kind {
+        ConnectionKind::Oidc(o) => Some(o.issuer.as_str()),
+        ConnectionKind::Saml(s) => Some(s.idp_entity_id.as_str()),
+        ConnectionKind::Ldap(_) | ConnectionKind::Scim(_) => None,
+    }
+}
+
+fn is_sign_in(c: &Connection) -> bool {
+    c.enabled && matches!(c.kind, ConnectionKind::Oidc(_) | ConnectionKind::Saml(_))
+}
+
+/// A committed connection update, kept so it can be reverted if the change
+/// cannot be audited.
+#[derive(Debug, Clone)]
+pub struct ConnectionUpdate {
+    /// Settings before the update.
+    pub before: Connection,
+    /// Settings after the update.
+    pub after: Connection,
+    /// External-subject links dropped because the provider identity changed.
+    removed_links: Vec<((String, String), String)>,
+}
+
+/// A deleted connection and its data, kept so the delete can be reverted if
+/// it cannot be audited.
+#[derive(Debug, Clone)]
+pub struct RemovedConnection {
+    /// The deleted connection.
+    pub connection: Connection,
+    directory: Option<DirectoryData>,
+    links: Vec<((String, String), String)>,
+    scim_groups: Vec<ScimGroup>,
+}
+
+/// Undo data for one applied directory sync batch.
+#[derive(Debug, Clone)]
+pub struct SyncUndo {
+    connection_id: String,
+    previous: Option<DirectoryData>,
+    generation: u64,
 }
 
 /// Thread-safe identity store.
@@ -1263,67 +1441,195 @@ impl IdentityStore {
 
     /// Replaces a connection's settings (kind must not change).
     ///
+    /// When the provider identity (OIDC issuer or SAML IdP entity ID)
+    /// changes, external-subject links and pending flows are dropped, so a
+    /// subject from the new provider can never resolve to an account linked
+    /// under the old one. Disabling the tenant's last enabled sign-in
+    /// connection is refused while `sso_required` is on.
+    ///
     /// # Errors
     ///
-    /// [`IdentityError`] on validation failure or a kind change.
+    /// [`IdentityError`] on validation failure, a kind change, a duplicate
+    /// name, or when the change would lock users out.
     pub fn update_connection(
         &self,
         tenant_id: &str,
         id: &str,
         spec: ConnectionSpec,
+        sso_required: bool,
         now: i64,
-    ) -> Result<(Connection, Connection), IdentityError> {
+    ) -> Result<ConnectionUpdate, IdentityError> {
         validate_spec(&spec, now)?;
         let mut g = self.lock();
-        let c = g
+        let before = g
             .connections
-            .get_mut(id)
+            .get(id)
             .filter(|c| c.tenant_id == tenant_id)
+            .cloned()
             .ok_or_else(|| IdentityError::NotFound("connection not found".to_owned()))?;
-        if c.kind.label() != spec.kind.label() {
+        if before.kind.label() != spec.kind.label() {
             return Err(invalid("a connection's kind cannot change"));
         }
-        let before = c.clone();
-        c.name = spec.name.trim().to_owned();
-        c.enabled = spec.enabled;
-        c.jit_provisioning = spec.jit_provisioning;
-        c.network_allowlist = spec.network_allowlist;
-        c.kind = spec.kind;
-        c.revision += 1;
-        let after = c.clone();
+        let new_name = spec.name.trim().to_owned();
+        if g.connections.values().any(|c| {
+            c.tenant_id == tenant_id && c.id != id && c.name.eq_ignore_ascii_case(&new_name)
+        }) {
+            return Err(IdentityError::Conflict(
+                "a connection with this name exists".to_owned(),
+            ));
+        }
+        let mut after = before.clone();
+        after.name = new_name;
+        after.enabled = spec.enabled;
+        after.jit_provisioning = spec.jit_provisioning;
+        after.network_allowlist = spec.network_allowlist;
+        after.kind = spec.kind;
+        after.revision += 1;
+        if sso_required
+            && is_sign_in(&before)
+            && !is_sign_in(&after)
+            && !g
+                .connections
+                .values()
+                .any(|c| c.tenant_id == tenant_id && c.id != id && is_sign_in(c))
+        {
+            return Err(IdentityError::Conflict(
+                "this is the last enabled OIDC or SAML connection while sso_required is on; turn sso_required off first".to_owned(),
+            ));
+        }
+        let mut removed_links = Vec::new();
+        if provider_identity(&before.kind) != provider_identity(&after.kind) {
+            let keys: Vec<(String, String)> =
+                g.links.keys().filter(|(c, _)| c == id).cloned().collect();
+            for k in keys {
+                if let Some(u) = g.links.remove(&k) {
+                    removed_links.push((k, u));
+                }
+            }
+            g.pending.retain(|_, p| p.connection_id != id);
+        }
+        g.connections.insert(id.to_owned(), after.clone());
         g.oidc_cache.remove(id);
-        Ok((before, after))
+        Ok(ConnectionUpdate {
+            before,
+            after,
+            removed_links,
+        })
+    }
+
+    /// Reverts `u` if the connection still holds the update's revision (so a
+    /// newer change is never overwritten). Returns whether it reverted.
+    pub fn revert_connection_update(&self, u: ConnectionUpdate) -> bool {
+        let mut g = self.lock();
+        if g.connections
+            .get(&u.after.id)
+            .is_none_or(|c| c.revision != u.after.revision)
+        {
+            return false;
+        }
+        g.oidc_cache.remove(&u.after.id);
+        g.connections.insert(u.before.id.clone(), u.before);
+        for (k, v) in u.removed_links {
+            g.links.entry(k).or_insert(v);
+        }
+        true
     }
 
     /// Deletes a connection and its directory data, links, SCIM groups and
-    /// pending flows.
-    pub fn delete_connection(&self, tenant_id: &str, id: &str) -> Option<Connection> {
-        let mut g = self.lock();
-        if !g
-            .connections
-            .get(id)
-            .is_some_and(|c| c.tenant_id == tenant_id)
-        {
-            return None;
-        }
-        let removed = g.connections.remove(id);
-        g.directory.remove(id);
-        g.oidc_cache.remove(id);
-        g.links.retain(|(c, _), _| c != id);
-        g.scim_groups.retain(|_, sg| sg.connection_id != id);
-        g.pending.retain(|_, p| p.connection_id != id);
-        removed
-    }
-
-    /// Stores the hash of a newly issued SCIM bearer token.
+    /// pending flows. Deleting the tenant's last enabled sign-in connection
+    /// is refused while `sso_required` is on.
     ///
     /// # Errors
     ///
-    /// [`IdentityError::NotFound`] for an unknown connection.
+    /// [`IdentityError::NotFound`] or [`IdentityError::Conflict`].
+    pub fn delete_connection(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        sso_required: bool,
+    ) -> Result<RemovedConnection, IdentityError> {
+        let mut g = self.lock();
+        let Some(c) = g
+            .connections
+            .get(id)
+            .filter(|c| c.tenant_id == tenant_id)
+            .cloned()
+        else {
+            return Err(IdentityError::NotFound("connection not found".to_owned()));
+        };
+        if sso_required
+            && is_sign_in(&c)
+            && !g
+                .connections
+                .values()
+                .any(|o| o.tenant_id == tenant_id && o.id != id && is_sign_in(o))
+        {
+            return Err(IdentityError::Conflict(
+                "this is the last enabled OIDC or SAML connection while sso_required is on; turn sso_required off first".to_owned(),
+            ));
+        }
+        g.connections.remove(id);
+        let directory = g.directory.remove(id);
+        if directory.is_some() {
+            g.directory_generation += 1;
+        }
+        g.oidc_cache.remove(id);
+        let links: Vec<((String, String), String)> = g
+            .links
+            .iter()
+            .filter(|((cid, _), _)| cid == id)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        g.links.retain(|(cid, _), _| cid != id);
+        let scim_groups: Vec<ScimGroup> = g
+            .scim_groups
+            .values()
+            .filter(|sg| sg.connection_id == id)
+            .cloned()
+            .collect();
+        g.scim_groups.retain(|_, sg| sg.connection_id != id);
+        g.pending.retain(|_, p| p.connection_id != id);
+        Ok(RemovedConnection {
+            connection: c,
+            directory,
+            links,
+            scim_groups,
+        })
+    }
+
+    /// Restores a deleted connection with its data (used when the delete
+    /// cannot be audited). Does nothing if the ID is in use again.
+    pub fn restore_connection(&self, r: RemovedConnection) {
+        let mut g = self.lock();
+        let id = r.connection.id.clone();
+        if g.connections.contains_key(&id) {
+            return;
+        }
+        g.connections.insert(id.clone(), r.connection);
+        if let Some(d) = r.directory {
+            g.directory.insert(id, d);
+            g.directory_generation += 1;
+        }
+        for (k, v) in r.links {
+            g.links.entry(k).or_insert(v);
+        }
+        for sg in r.scim_groups {
+            g.scim_groups.entry(sg.id.clone()).or_insert(sg);
+        }
+    }
+
+    /// Stores the hash of a newly issued SCIM bearer token, if the stored
+    /// hash is still `expected` (so concurrent rotations cannot both win).
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::NotFound`] for an unknown connection,
+    /// [`IdentityError::Conflict`] when another rotation happened first.
     pub fn set_scim_token_hash(
         &self,
         tenant_id: &str,
         id: &str,
+        expected: Option<&str>,
         hash: String,
     ) -> Result<(), IdentityError> {
         let mut g = self.lock();
@@ -1332,9 +1638,28 @@ impl IdentityStore {
             .get_mut(id)
             .filter(|c| c.tenant_id == tenant_id)
             .ok_or_else(|| IdentityError::NotFound("connection not found".to_owned()))?;
+        if c.scim_token_hash.as_deref() != expected {
+            return Err(IdentityError::Conflict(
+                "the SCIM token was rotated concurrently; retry".to_owned(),
+            ));
+        }
         c.scim_token_hash = Some(hash);
         c.revision += 1;
         Ok(())
+    }
+
+    /// Clears the SCIM token hash if it is still `current` (undoes a first
+    /// issuance that could not be audited).
+    pub fn clear_scim_token_hash_if(&self, tenant_id: &str, id: &str, current: &str) {
+        let mut g = self.lock();
+        if let Some(c) = g
+            .connections
+            .get_mut(id)
+            .filter(|c| c.tenant_id == tenant_id && c.scim_token_hash.as_deref() == Some(current))
+        {
+            c.scim_token_hash = None;
+            c.revision += 1;
+        }
     }
 
     /// Finds the enabled connection whose SCIM token hash matches
@@ -1383,13 +1708,18 @@ impl IdentityStore {
         connection_id: &str,
         snap: DirectorySnapshot,
         now: i64,
-    ) -> SyncStatus {
+    ) -> (SyncStatus, SyncUndo) {
         let mut g = self.lock();
+        g.directory_generation += 1;
+        let generation = g.directory_generation;
+        let previous = g.directory.get(connection_id).cloned();
         let d = g.directory.entry(connection_id.to_owned()).or_default();
         if snap.full {
             d.users.clear();
             d.groups.clear();
             d.computers.clear();
+            // The replacement data starts its own checkpoint.
+            d.status.high_usn = None;
         }
         for u in snap.users {
             d.users.insert(u.sid.clone(), u);
@@ -1407,7 +1737,33 @@ impl IdentityStore {
         d.status.users = d.users.len();
         d.status.groups = d.groups.len();
         d.status.computers = d.computers.len();
-        d.status.clone()
+        let status = d.status.clone();
+        (
+            status,
+            SyncUndo {
+                connection_id: connection_id.to_owned(),
+                previous,
+                generation,
+            },
+        )
+    }
+
+    /// Restores the data from before a sync batch (used when the sync cannot
+    /// be audited). Does nothing if a newer directory change happened since.
+    pub fn undo_directory_snapshot(&self, undo: SyncUndo) -> bool {
+        let mut g = self.lock();
+        if g.directory_generation != undo.generation {
+            return false;
+        }
+        match undo.previous {
+            Some(d) => {
+                g.directory.insert(undo.connection_id, d);
+            }
+            None => {
+                g.directory.remove(&undo.connection_id);
+            }
+        }
+        true
     }
 
     /// Records a sync failure without discarding cached data.
@@ -1473,13 +1829,19 @@ impl IdentityStore {
     }
 
     /// Group SIDs plus DNs for a directory user found by UPN, mail or
-    /// `sAMAccountName` (for role mapping of LDAP-sourced rules).
+    /// `sAMAccountName` (for role mapping of LDAP-sourced rules), keyed by
+    /// the LDAP connection that synced them.
     #[must_use]
-    pub fn ldap_groups_for_login(&self, tenant_id: &str, login: &str) -> Vec<String> {
+    pub fn ldap_groups_for_login(
+        &self,
+        tenant_id: &str,
+        login: &str,
+    ) -> BTreeMap<String, Vec<String>> {
         let g = self.lock();
         let login_l = login.to_lowercase();
-        let mut out = BTreeSet::new();
+        let mut by_conn = BTreeMap::new();
         for (cid, d) in &g.directory {
+            let mut out = BTreeSet::new();
             if !g
                 .connections
                 .get(cid)
@@ -1505,8 +1867,11 @@ impl IdentityStore {
                     }
                 }
             }
+            if !out.is_empty() {
+                by_conn.insert(cid.clone(), out.into_iter().collect());
+            }
         }
-        out.into_iter().collect()
+        by_conn
     }
 
     /// Privileged-account reporting feed (#210): `adminCount=1` accounts
@@ -1530,10 +1895,15 @@ impl IdentityStore {
                 if u.account_expires_secs.is_none() {
                     reasons.push("no_expiry".to_owned());
                 }
-                if u.last_logon_secs.is_none_or(|t| now - t >= 45 * DAY) {
+                // Saturating: any accepted timestamp (even i64::MIN) is safe.
+                if u.last_logon_secs
+                    .is_none_or(|t| now.saturating_sub(t) >= 45 * DAY)
+                {
                     reasons.push("inactive_45d".to_owned());
                 }
-                if u.pwd_last_set_secs.is_none_or(|t| now - t >= 365 * DAY) {
+                if u.pwd_last_set_secs
+                    .is_none_or(|t| now.saturating_sub(t) >= 365 * DAY)
+                {
                     reasons.push("not_revalidated_12m".to_owned());
                 }
                 (!reasons.is_empty()).then(|| PrivilegedFinding {
@@ -1593,31 +1963,51 @@ impl IdentityStore {
             .filter(|p| now - p.created_at < PENDING_TTL_SECS)
     }
 
-    /// Cached OIDC discovery + JWKS for a connection.
+    /// Cached OIDC discovery + JWKS for a connection at `revision`.
     #[must_use]
     pub fn cached_oidc(
         &self,
         connection_id: &str,
+        revision: i64,
         now: i64,
     ) -> Option<(oidc::ProviderMetadata, oidc::Jwks)> {
         self.lock()
             .oidc_cache
             .get(connection_id)
-            .filter(|(t, _, _)| now - t < 3600)
-            .map(|(_, m, j)| (m.clone(), j.clone()))
+            .filter(|(rev, t, _, _)| *rev == revision && now - t < 3600)
+            .map(|(_, _, m, j)| (m.clone(), j.clone()))
     }
 
-    /// Caches OIDC discovery + JWKS.
+    /// Caches OIDC discovery + JWKS fetched under connection `revision`.
+    /// A fetch that finishes after the connection changed is discarded, so
+    /// stale endpoints never re-enter the cache. Returns whether it cached.
     pub fn cache_oidc(
         &self,
         connection_id: &str,
+        revision: i64,
         now: i64,
         m: oidc::ProviderMetadata,
         j: oidc::Jwks,
-    ) {
+    ) -> bool {
+        let mut g = self.lock();
+        if g.connections
+            .get(connection_id)
+            .is_none_or(|c| c.revision != revision)
+        {
+            return false;
+        }
+        g.oidc_cache
+            .insert(connection_id.to_owned(), (revision, now, m, j));
+        true
+    }
+
+    /// The current revision of a connection, if it exists.
+    #[must_use]
+    pub fn connection_revision(&self, connection_id: &str) -> Option<i64> {
         self.lock()
-            .oidc_cache
-            .insert(connection_id.to_owned(), (now, m, j));
+            .connections
+            .get(connection_id)
+            .map(|c| c.revision)
     }
 
     /// Drops cached OIDC data (e.g. on an unknown `kid`, for key rollover).
@@ -1687,6 +2077,34 @@ impl IdentityStore {
         self.lock().scim_groups.insert(g.id.clone(), g);
     }
 
+    /// Replaces a SCIM group only if its stored version is still
+    /// `expected_version` (optimistic concurrency for read-modify-write
+    /// updates), returning the stored group.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::NotFound`] when the group is gone,
+    /// [`IdentityError::Conflict`] when it changed since it was read.
+    pub fn put_scim_group_if_version(
+        &self,
+        g: ScimGroup,
+        expected_version: i64,
+    ) -> Result<(), IdentityError> {
+        let mut inner = self.lock();
+        let cur = inner
+            .scim_groups
+            .get(&g.id)
+            .filter(|x| x.connection_id == g.connection_id)
+            .ok_or_else(|| IdentityError::NotFound("group not found".to_owned()))?;
+        if cur.version != expected_version {
+            return Err(IdentityError::Conflict(
+                "the group changed concurrently; retry".to_owned(),
+            ));
+        }
+        inner.scim_groups.insert(g.id.clone(), g);
+        Ok(())
+    }
+
     /// Deletes a SCIM group.
     pub fn delete_scim_group(&self, connection_id: &str, id: &str) -> Option<ScimGroup> {
         let mut g = self.lock();
@@ -1700,22 +2118,29 @@ impl IdentityStore {
         g.scim_groups.remove(id)
     }
 
-    /// SCIM group names and IDs that `user_id` belongs to, in `tenant_id`.
+    /// SCIM group names and IDs that `user_id` belongs to in `tenant_id`,
+    /// keyed by the SCIM connection that provisioned each group.
     #[must_use]
-    pub fn scim_groups_for_user(&self, tenant_id: &str, user_id: &str) -> Vec<String> {
+    pub fn scim_groups_for_user(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+    ) -> BTreeMap<String, Vec<String>> {
         let g = self.lock();
-        let mut out = Vec::new();
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for sg in g.scim_groups.values() {
             if sg.tenant_id == tenant_id && sg.members.contains(user_id) {
-                out.push(sg.display_name.clone());
-                out.push(sg.id.clone());
+                let v = out.entry(sg.connection_id.clone()).or_default();
+                v.push(sg.display_name.clone());
+                v.push(sg.id.clone());
             }
         }
         out
     }
 
-    /// Approver groups for E11 approval routing: SCIM group ID to member
-    /// user IDs.
+    /// Member user IDs of the SCIM group named or identified by
+    /// `group_id_or_name`. Intended for E11 approver groups; approval
+    /// routing does not call it yet (follow-up).
     #[must_use]
     pub fn approver_group_members(
         &self,
@@ -1750,8 +2175,23 @@ pub struct MappingTarget<'a> {
     pub now: i64,
 }
 
+/// Whether bindings owned by `source` come from rules of `rule_source`.
+/// SCIM-group rules are owned by [`BindingSource::Scim`] only, so a SCIM
+/// membership change always recomputes every grant it produced and no
+/// sign-in copy survives under [`BindingSource::Idp`].
+#[must_use]
+pub fn rule_owned_by(source: BindingSource, rule_source: MappingSource) -> bool {
+    match source {
+        BindingSource::Scim => rule_source == MappingSource::ScimGroup,
+        _ => rule_source != MappingSource::ScimGroup,
+    }
+}
+
 /// Recomputes and stores directory-managed role bindings for a user from
-/// the tenant's rules. Returns the outcome and the stored bindings.
+/// the tenant's rules. The whole ordered list is evaluated (so `exclusive`
+/// stops apply across sources), then only grants from rules owned by
+/// `target.source` (see [`rule_owned_by`]) are stored. Returns the outcome
+/// and the stored bindings.
 ///
 /// # Errors
 ///
@@ -1763,7 +2203,19 @@ pub fn apply_mapping(
     input: &MappingInput,
     next_id: impl FnMut() -> String,
 ) -> Result<(MappingOutcome, Vec<RoleBinding>), String> {
-    let rules = store.rules(target.tenant_id);
+    // Rules owned by the other source still match (and still stop at
+    // `exclusive`) but grant nothing here; deduplication then never hides an
+    // owned grant behind a non-owned one.
+    let rules: Vec<MappingRule> = store
+        .rules(target.tenant_id)
+        .into_iter()
+        .map(|mut r| {
+            if !rule_owned_by(target.source, r.source) {
+                r.roles.clear();
+            }
+            r
+        })
+        .collect();
     let outcome = evaluate_rules(&rules, input);
     let bindings = grants_to_bindings(
         &outcome,

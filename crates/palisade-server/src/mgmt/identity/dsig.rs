@@ -142,6 +142,9 @@ fn inclusive_prefixes(doc: &Document, idx: usize) -> Result<Vec<String>, DsigErr
             return Err(fail("unexpected element inside a transform"));
         }
     }
+    // Repeated tokens canonicalize the same as one; drop them up front.
+    out.sort();
+    out.dedup();
     Ok(out)
 }
 

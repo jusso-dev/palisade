@@ -368,7 +368,7 @@ fn connection_view_redacts_secrets() {
         .create_connection("c1".into(), "t1", oidc_spec(), NOW)
         .unwrap();
     store
-        .set_scim_token_hash("t1", "c1", "deadbeef".into())
+        .set_scim_token_hash("t1", "c1", None, "deadbeef".into())
         .unwrap();
     let v = serde_json::to_value(store.get_connection("t1", "c1").unwrap().view()).unwrap();
     let text = v.to_string();
@@ -384,7 +384,10 @@ fn connection_view_redacts_secrets() {
     assert_eq!(v["kind"], "oidc");
     // Tenant isolation.
     assert!(store.get_connection("t2", &c.id).is_none());
-    assert!(store.delete_connection("t2", &c.id).is_none());
+    assert!(matches!(
+        store.delete_connection("t2", &c.id, false),
+        Err(IdentityError::NotFound(_))
+    ));
     // Duplicate names conflict.
     assert!(matches!(
         store.create_connection("c2".into(), "t1", oidc_spec(), NOW),
@@ -400,11 +403,20 @@ fn scim_token_lookup_requires_enabled_connection() {
     store
         .create_connection("c1".into(), "t1", spec.clone(), NOW)
         .unwrap();
-    store.set_scim_token_hash("t1", "c1", "h1".into()).unwrap();
+    store
+        .set_scim_token_hash("t1", "c1", None, "h1".into())
+        .unwrap();
+    // A rotation that raced another (stale expected hash) is refused.
+    assert!(matches!(
+        store.set_scim_token_hash("t1", "c1", None, "h9".into()),
+        Err(IdentityError::Conflict(_))
+    ));
     assert!(store.connection_for_scim_token("h1").is_some());
     assert!(store.connection_for_scim_token("h2").is_none());
     spec.enabled = false;
-    store.update_connection("t1", "c1", spec, NOW).unwrap();
+    store
+        .update_connection("t1", "c1", spec, false, NOW)
+        .unwrap();
     assert!(store.connection_for_scim_token("h1").is_none());
 }
 
@@ -458,7 +470,7 @@ fn directory_sync_expands_nested_groups_and_survives_failures() {
         high_usn: Some(42),
         full: true,
     };
-    let st = store.apply_directory_snapshot("ad", snap, NOW);
+    let (st, _) = store.apply_directory_snapshot("ad", snap, NOW);
     assert_eq!(
         (st.users, st.groups, st.computers, st.high_usn),
         (1, 3, 1, Some(42))
@@ -466,8 +478,14 @@ fn directory_sync_expands_nested_groups_and_survives_failures() {
     let eff = store.effective_group_sids("ad", "S-1-5-21-9-1001").unwrap();
     assert_eq!(eff.len(), 3);
     let pc = store.effective_group_sids("ad", "S-1-5-21-9-3001").unwrap();
-    assert!(pc.contains("S-1-5-21-9-2003") && !pc.contains("S-1-5-21-9-2001") || pc.len() == 3);
+    // pc -> B -> C -> A (cycle back to A): all three, exactly.
+    let want: BTreeSet<String> = ["S-1-5-21-9-2001", "S-1-5-21-9-2002", "S-1-5-21-9-2003"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pc, want);
     let groups = store.ldap_groups_for_login("t1", "ADA@corp.test");
+    let groups = &groups["ad"];
     assert!(groups.contains(&"S-1-5-21-9-2003".to_owned()));
     assert!(groups.contains(&"CN=C,OU=Groups,DC=corp,DC=test".to_owned()));
 
@@ -588,7 +606,7 @@ fn approver_groups_resolve_scim_members() {
     assert_eq!(store.approver_group_members("t1", "approvers").len(), 2);
     assert!(store.approver_group_members("t2", "approvers").is_empty());
     assert_eq!(
-        store.scim_groups_for_user("t1", "u1"),
+        store.scim_groups_for_user("t1", "u1")["c1"],
         vec!["Approvers", "g1"]
     );
     store.remove_scim_user("u1");
@@ -675,4 +693,430 @@ fn managed_bindings_never_touch_manual_grants() {
         rbac.replace_managed_bindings("u1", "t1", BindingSource::Manual, vec![], &BTreeSet::new())
             .is_err()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes (#635)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn secret_refs_resolve_only_in_the_owning_tenant_and_purpose_namespace() {
+    let tenant = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    let b = SecretBinding {
+        tenant_id: tenant,
+        purpose: SecretPurpose::OidcClientSecret,
+        name: "CORP",
+    };
+    assert_eq!(
+        b.server_secret_name().as_deref(),
+        Some("IDP_0190A1B2C3D47E5F8A9B0C1D2E3F4A5B_OIDC_CLIENT_CORP")
+    );
+    let env: BTreeMap<String, String> = [
+        // Server-wide secrets a tenant admin must never reach.
+        ("PALISADE_DB_PASSWORD", "db-pass"),
+        ("PALISADE_WEBHOOK_SECRET", "hook"),
+        // Another tenant's IdP secret with the same reference name.
+        (
+            "PALISADE_IDP_0190A1B2C3D47E5F8A9B0C1D2E3F4AFF_OIDC_CLIENT_CORP",
+            "other-tenant",
+        ),
+        // The SAML key provisioned for this tenant.
+        (
+            "PALISADE_IDP_0190A1B2C3D47E5F8A9B0C1D2E3F4A5B_SAML_SP_KEY_CORP",
+            "saml-key",
+        ),
+        // The value actually provisioned for this tenant and purpose.
+        (
+            "PALISADE_IDP_0190A1B2C3D47E5F8A9B0C1D2E3F4A5B_OIDC_CLIENT_CORP",
+            "right",
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let resolve = |b: &SecretBinding<'_>| {
+        EnvSecretResolver::resolve_with_env(b, |k| env.get(k).cloned())
+            .map(|s| String::from_utf8(s.expose().clone()).unwrap())
+    };
+    assert_eq!(resolve(&b).as_deref(), Some("right"));
+    // A reference naming a server secret does not reach it.
+    for name in ["DB_PASSWORD", "WEBHOOK_SECRET"] {
+        assert_eq!(resolve(&SecretBinding { name, ..b }), None, "{name}");
+    }
+    // The same name for another purpose reads that purpose's namespace only.
+    assert_eq!(
+        resolve(&SecretBinding {
+            purpose: SecretPurpose::SamlSpKey,
+            ..b
+        })
+        .as_deref(),
+        Some("saml-key")
+    );
+    assert_eq!(
+        resolve(&SecretBinding {
+            purpose: SecretPurpose::OidcClientKey,
+            ..b
+        }),
+        None
+    );
+    // Malformed tenant IDs or names never build a lookup.
+    for bad_tenant in ["", "t/1", "a_b"] {
+        assert!(
+            SecretBinding {
+                tenant_id: bad_tenant,
+                ..b
+            }
+            .server_secret_name()
+            .is_none()
+        );
+    }
+    assert!(
+        SecretBinding { name: "lower", ..b }
+            .server_secret_name()
+            .is_none()
+    );
+}
+
+#[test]
+fn connection_scoped_rules_need_matching_provenance() {
+    let mut scoped = rule(
+        MappingSource::ScimGroup,
+        None,
+        MatchOp::Equals,
+        "Approvers",
+        &["Auditor"],
+        false,
+    );
+    scoped.connection_id = Some("scim-a".into());
+    let mut scoped_claim = rule(
+        MappingSource::OidcClaim,
+        Some("groups"),
+        MatchOp::Equals,
+        "admins",
+        &["Super Admin"],
+        false,
+    );
+    scoped_claim.connection_id = Some("oidc-a".into());
+    let unscoped = rule(
+        MappingSource::ScimGroup,
+        None,
+        MatchOp::Equals,
+        "Helpers",
+        &["Helpdesk"],
+        false,
+    );
+    let rules = vec![scoped, scoped_claim, unscoped];
+
+    // No provenance: scoped rules never match; unscoped ones still do.
+    let mut input = MappingInput {
+        scim_groups: vec!["Approvers".into(), "Helpers".into()],
+        ..MappingInput::default()
+    };
+    input
+        .oidc_claims
+        .insert("groups".into(), vec!["admins".into()]);
+    let roles: Vec<String> = evaluate_rules(&rules, &input)
+        .grants
+        .into_iter()
+        .map(|g| g.role)
+        .collect();
+    assert_eq!(roles, vec!["Helpdesk"]);
+
+    // Keyed facts: a group from scim-b cannot satisfy a rule scoped to
+    // scim-a, but unscoped rules see groups from every connection.
+    let input = MappingInput {
+        scim_groups_by_connection: [
+            ("scim-b".to_owned(), vec!["Approvers".to_owned()]),
+            ("scim-a".to_owned(), vec!["Helpers".to_owned()]),
+        ]
+        .into_iter()
+        .collect(),
+        ..MappingInput::default()
+    };
+    let roles: Vec<String> = evaluate_rules(&rules, &input)
+        .grants
+        .into_iter()
+        .map(|g| g.role)
+        .collect();
+    assert_eq!(roles, vec!["Helpdesk"]);
+    let input = MappingInput {
+        scim_groups_by_connection: [("scim-a".to_owned(), vec!["Approvers".to_owned()])]
+            .into_iter()
+            .collect(),
+        ..MappingInput::default()
+    };
+    assert_eq!(evaluate_rules(&rules, &input).grants[0].role, "Auditor");
+}
+
+#[test]
+fn full_snapshot_without_watermark_clears_the_old_one_but_delta_keeps_it() {
+    let store = IdentityStore::default();
+    let (st, _) = store.apply_directory_snapshot(
+        "ad",
+        DirectorySnapshot {
+            high_usn: Some(42),
+            full: true,
+            ..DirectorySnapshot::default()
+        },
+        NOW,
+    );
+    assert_eq!(st.high_usn, Some(42));
+    let (st, _) = store.apply_directory_snapshot("ad", DirectorySnapshot::default(), NOW);
+    assert_eq!(
+        st.high_usn,
+        Some(42),
+        "a delta without a watermark keeps it"
+    );
+    let (st, _) = store.apply_directory_snapshot(
+        "ad",
+        DirectorySnapshot {
+            full: true,
+            ..DirectorySnapshot::default()
+        },
+        NOW,
+    );
+    assert_eq!(st.high_usn, None, "a full replacement starts fresh");
+}
+
+#[test]
+fn sync_undo_restores_previous_data_unless_superseded() {
+    let store = IdentityStore::default();
+    store.apply_directory_snapshot(
+        "ad",
+        DirectorySnapshot {
+            users: vec![dir_user("S-1-5-21-9-1", "old", &[])],
+            full: true,
+            ..DirectorySnapshot::default()
+        },
+        NOW,
+    );
+    let (_, undo) = store.apply_directory_snapshot(
+        "ad",
+        DirectorySnapshot {
+            users: vec![dir_user("S-1-5-21-9-2", "new", &[])],
+            full: true,
+            ..DirectorySnapshot::default()
+        },
+        NOW + 10,
+    );
+    assert!(store.undo_directory_snapshot(undo));
+    let users = store.directory_users("ad");
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].sam_account_name, "old");
+    assert_eq!(store.sync_status("ad").last_success_secs, Some(NOW));
+
+    // A newer sync after ours is never overwritten by our rollback.
+    let (_, undo) = store.apply_directory_snapshot(
+        "ad",
+        DirectorySnapshot {
+            users: vec![dir_user("S-1-5-21-9-3", "mine", &[])],
+            full: true,
+            ..DirectorySnapshot::default()
+        },
+        NOW + 20,
+    );
+    store.apply_directory_snapshot(
+        "ad",
+        DirectorySnapshot {
+            users: vec![dir_user("S-1-5-21-9-4", "newer", &[])],
+            full: true,
+            ..DirectorySnapshot::default()
+        },
+        NOW + 30,
+    );
+    assert!(!store.undo_directory_snapshot(undo));
+    assert_eq!(store.directory_users("ad")[0].sam_account_name, "newer");
+}
+
+#[test]
+fn privileged_age_checks_saturate_for_extreme_timestamps() {
+    let store = IdentityStore::default();
+    let mut u = dir_user("S-1-5-21-9-1", "adm", &[]);
+    u.admin_count = true;
+    u.last_logon_secs = Some(i64::MIN);
+    u.pwd_last_set_secs = Some(i64::MIN);
+    let mut future = dir_user("S-1-5-21-9-2", "adm2", &[]);
+    future.admin_count = true;
+    future.last_logon_secs = Some(i64::MAX);
+    future.pwd_last_set_secs = Some(i64::MAX);
+    // Boundary: exactly 45 and 365 days still count (inclusive).
+    let mut edge = dir_user("S-1-5-21-9-3", "adm3", &[]);
+    edge.admin_count = true;
+    edge.last_logon_secs = Some(NOW - 45 * 86_400);
+    edge.pwd_last_set_secs = Some(NOW - 365 * 86_400);
+    store.apply_directory_snapshot(
+        "ad",
+        DirectorySnapshot {
+            users: vec![u, future, edge],
+            full: true,
+            ..DirectorySnapshot::default()
+        },
+        NOW,
+    );
+    let f = store.privileged_findings("ad", NOW);
+    let by: BTreeMap<&str, &Vec<String>> = f
+        .iter()
+        .map(|x| (x.sam_account_name.as_str(), &x.reasons))
+        .collect();
+    assert_eq!(by["adm"], &vec!["inactive_45d", "not_revalidated_12m"]);
+    assert!(!by.contains_key("adm2"));
+    assert_eq!(by["adm3"], &vec!["inactive_45d", "not_revalidated_12m"]);
+}
+
+#[test]
+fn issuer_change_drops_links_and_rename_keeps_them() {
+    let store = IdentityStore::default();
+    store
+        .create_connection("c1".into(), "t1", oidc_spec(), NOW)
+        .unwrap();
+    store.link("c1", "sub-1", "user-1");
+    // Display-name change: links stay.
+    let mut spec = oidc_spec();
+    spec.name = "Corp IdP renamed".into();
+    store
+        .update_connection("t1", "c1", spec, false, NOW)
+        .unwrap();
+    assert_eq!(store.linked_user("c1", "sub-1").as_deref(), Some("user-1"));
+    // Issuer change: the old provider's subjects no longer resolve.
+    let mut spec = oidc_spec();
+    if let ConnectionKind::Oidc(o) = &mut spec.kind {
+        o.issuer = "https://other-idp.example.test/realms/x".into();
+    }
+    let u = store
+        .update_connection("t1", "c1", spec, false, NOW)
+        .unwrap();
+    assert_eq!(store.linked_user("c1", "sub-1"), None);
+    // Reverting (audit failure) restores the settings and the links.
+    assert!(store.revert_connection_update(u));
+    assert_eq!(store.linked_user("c1", "sub-1").as_deref(), Some("user-1"));
+    match store.get_connection("t1", "c1").unwrap().kind {
+        ConnectionKind::Oidc(o) => assert_eq!(o.issuer, "https://idp.example.test/realms/palisade"),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn rename_cannot_take_another_connections_name() {
+    let store = IdentityStore::default();
+    store
+        .create_connection("c1".into(), "t1", oidc_spec(), NOW)
+        .unwrap();
+    let mut spec = oidc_spec();
+    spec.name = "Second".into();
+    store
+        .create_connection("c2".into(), "t1", spec.clone(), NOW)
+        .unwrap();
+    spec.name = "  corp idp ".into();
+    assert!(matches!(
+        store.update_connection("t1", "c2", spec.clone(), false, NOW),
+        Err(IdentityError::Conflict(_))
+    ));
+    // Keeping its own name (in another case) is fine.
+    spec.name = "SECOND".into();
+    store
+        .update_connection("t1", "c2", spec, false, NOW)
+        .unwrap();
+}
+
+#[test]
+fn last_sign_in_connection_cannot_be_disabled_or_deleted_while_sso_is_required() {
+    let store = IdentityStore::default();
+    store
+        .create_connection("c1".into(), "t1", oidc_spec(), NOW)
+        .unwrap();
+    let mut off = oidc_spec();
+    off.enabled = false;
+    assert!(matches!(
+        store.update_connection("t1", "c1", off.clone(), true, NOW),
+        Err(IdentityError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.delete_connection("t1", "c1", true),
+        Err(IdentityError::Conflict(_))
+    ));
+    // With a second enabled sign-in connection, either is allowed.
+    let mut second = oidc_spec();
+    second.name = "Backup".into();
+    store
+        .create_connection("c2".into(), "t1", second, NOW)
+        .unwrap();
+    store.update_connection("t1", "c1", off, true, NOW).unwrap();
+    assert!(matches!(
+        store.delete_connection("t1", "c2", true),
+        Err(IdentityError::Conflict(_))
+    ));
+    // Without sso_required nothing is blocked; a delete can be restored.
+    let removed = store.delete_connection("t1", "c2", false).unwrap();
+    assert!(store.get_connection("t1", "c2").is_none());
+    store.restore_connection(removed);
+    assert!(store.get_connection("t1", "c2").is_some());
+}
+
+#[test]
+fn oidc_cache_is_bound_to_the_connection_revision() {
+    let store = IdentityStore::default();
+    store
+        .create_connection("c1".into(), "t1", oidc_spec(), NOW)
+        .unwrap();
+    let meta: oidc::ProviderMetadata = serde_json::from_value(serde_json::json!({
+        "issuer": "https://idp.example.test/realms/palisade",
+        "authorization_endpoint": "https://idp.example.test/auth",
+        "token_endpoint": "https://idp.example.test/token",
+        "jwks_uri": "https://idp.example.test/certs"
+    }))
+    .unwrap();
+    let jwks: oidc::Jwks = serde_json::from_value(serde_json::json!({ "keys": [] })).unwrap();
+    // A fetch started under revision 1 finishes after an update (rev 2):
+    // its result is discarded, and revision-1 data is never served.
+    store
+        .update_connection("t1", "c1", oidc_spec(), false, NOW)
+        .unwrap();
+    assert!(!store.cache_oidc("c1", 1, NOW, meta.clone(), jwks.clone()));
+    assert!(store.cached_oidc("c1", 2, NOW).is_none());
+    assert!(store.cache_oidc("c1", 2, NOW, meta, jwks));
+    assert!(store.cached_oidc("c1", 2, NOW).is_some());
+    assert!(store.cached_oidc("c1", 1, NOW).is_none());
+}
+
+#[test]
+fn scim_group_writes_detect_concurrent_changes() {
+    let store = IdentityStore::default();
+    let g = ScimGroup {
+        id: "g1".into(),
+        tenant_id: "t1".into(),
+        connection_id: "c1".into(),
+        display_name: "Ops".into(),
+        external_id: None,
+        members: BTreeSet::new(),
+        version: 1,
+    };
+    store.put_scim_group(g.clone());
+    // Two writers read version 1; the first wins, the second conflicts.
+    let mut a = g.clone();
+    a.members.insert("u1".into());
+    a.version = 2;
+    let mut b = g;
+    b.members.insert("u2".into());
+    b.version = 2;
+    store.put_scim_group_if_version(a, 1).unwrap();
+    assert!(matches!(
+        store.put_scim_group_if_version(b, 1),
+        Err(IdentityError::Conflict(_))
+    ));
+    let stored = store.scim_group("c1", "g1").unwrap();
+    assert!(stored.members.contains("u1") && !stored.members.contains("u2"));
+}
+
+#[test]
+fn scim_group_grants_are_owned_by_scim_bindings_only() {
+    assert!(rule_owned_by(BindingSource::Scim, MappingSource::ScimGroup));
+    assert!(!rule_owned_by(BindingSource::Idp, MappingSource::ScimGroup));
+    for s in [
+        MappingSource::LdapGroup,
+        MappingSource::OidcClaim,
+        MappingSource::SamlAttribute,
+    ] {
+        assert!(rule_owned_by(BindingSource::Idp, s));
+        assert!(!rule_owned_by(BindingSource::Scim, s));
+    }
 }

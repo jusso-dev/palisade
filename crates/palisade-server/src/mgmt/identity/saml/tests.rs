@@ -259,8 +259,50 @@ fn replay_cache_rejects_reused_assertion_ids() {
     let cache = ReplayCache::default();
     assert!(cache.check_and_insert("_a1", NOW + 300, NOW));
     assert!(!cache.check_and_insert("_a1", NOW + 300, NOW + 10));
-    // Expired entries are purged.
-    assert!(cache.check_and_insert("_a1", NOW + 2000, NOW + 2000));
+    // Entries are kept through their last valid second, then purged.
+    assert!(!cache.check_and_insert("_a1", NOW + 300, NOW + 300));
+    assert!(cache.check_and_insert("_a1", NOW + 2000, NOW + 301));
+}
+
+#[test]
+fn replay_entry_outlives_every_instant_the_assertion_still_validates() {
+    // IssueInstant up to the allowed skew ahead of the server clock, and a
+    // long bearer window: the assertion stays acceptable until IssueInstant
+    // plus the maximum age plus skew. The entry must be present for every
+    // one of those seconds.
+    let idp = TestIdp::new();
+    let issued = NOW + CLOCK_SKEW_SECS;
+    let a = assertion("_ra", issued, None, "ada@example.test", &[]).replace(
+        &jiff::Timestamp::from_second(issued + 300)
+            .unwrap()
+            .to_string(),
+        &jiff::Timestamp::from_second(issued + 3600)
+            .unwrap()
+            .to_string(),
+    );
+    let xml = response(&idp.sign(&a, "_ra"), issued, None);
+    let mut t = trust(&idp);
+    t.allow_idp_initiated = true;
+    let first = validate_response(&t, &b64(&xml), None, None, NOW).unwrap();
+    assert_eq!(
+        first.replay_until,
+        issued + MAX_ASSERTION_AGE_SECS + CLOCK_SKEW_SECS
+    );
+    let cache = ReplayCache::default();
+    assert!(cache.check_and_insert("_ra", first.replay_until, NOW));
+    let mut last_valid = None;
+    for now in NOW..=NOW + 3 * 3600 {
+        if validate_response(&t, &b64(&xml), None, None, now).is_ok() {
+            last_valid = Some(now);
+            // Touch the cache at this time (purges anything expired).
+            assert!(
+                !cache.check_and_insert("_ra", first.replay_until, now),
+                "replayed at {now}"
+            );
+            assert!(cache.contains("_ra"), "entry purged at {now}");
+        }
+    }
+    assert_eq!(last_valid, Some(first.replay_until));
 }
 
 #[test]
@@ -293,13 +335,18 @@ fn encrypted_assertions_decrypt_and_cbc_or_unencrypted_is_refused_when_required(
     let plain = response(&signed, NOW, Some("_r"));
     assert!(validate_response(&t, &b64(&plain), Some("_r"), Some(&loaded), NOW).is_err());
 
-    // Tampered ciphertext fails GCM authentication.
-    let bad = xml.replacen(
-        "<xenc:CipherData><xenc:CipherValue>",
-        "<xenc:CipherData><xenc:CipherValue>AAAA",
-        2,
-    );
-    assert!(validate_response(&t, &b64(&bad), Some("_r"), Some(&loaded), NOW).is_err());
+    // Tampered ciphertext fails GCM authentication. Only the content
+    // (EncryptedData) CipherValue changes; the RSA-wrapped key is left
+    // intact, so OAEP succeeds and the failure must come from the tag check.
+    let marker = "</xenc:EncryptedKey></ds:KeyInfo><xenc:CipherData><xenc:CipherValue>";
+    let start = xml.find(marker).unwrap() + marker.len();
+    let end = start + xml[start..].find("</xenc:CipherValue>").unwrap();
+    let mut blob = B64.decode(&xml[start..end]).unwrap();
+    let last = blob.len() - 1; // inside the 16-byte authentication tag
+    blob[last] ^= 0x01;
+    let bad = format!("{}{}{}", &xml[..start], B64.encode(&blob), &xml[end..]);
+    let e = validate_response(&t, &b64(&bad), Some("_r"), Some(&loaded), NOW).unwrap_err();
+    assert!(e.0.contains("failed authentication"), "{e}");
 
     // An unsigned assertion inside a valid encryption envelope is refused.
     let unsigned = response(
@@ -385,4 +432,46 @@ fn certificates_outside_validity_are_refused() {
     assert!(idp_keys(std::slice::from_ref(&idp.cert_b64), 1_000_000_000).is_err());
     assert!(idp_keys(&[], NOW).is_err());
     assert!(idp_keys(&["not base64!".to_owned()], NOW).is_err());
+}
+
+#[test]
+fn expired_certificate_in_rollover_does_not_block_the_valid_one() {
+    // An old certificate that has since expired (valid 2000..2010) sits
+    // next to the current one, as after a rollover.
+    let idp = TestIdp::new();
+    let old = TestIdp::with_validity(b"000101000000Z", b"100101000000Z");
+    let certs = vec![old.cert_b64.clone(), idp.cert_b64.clone()];
+    // Strict save-time validation still flags the expired certificate...
+    assert!(idp_keys(&certs, NOW).is_err());
+    // ...but at sign-in only the usable key is kept, and verification works.
+    let keys = active_idp_keys(&certs, NOW).unwrap();
+    assert_eq!(keys.len(), 1);
+    let mut t = trust(&idp);
+    t.idp_keys = keys;
+    let xml = signed_response(&idp, Some("_r"));
+    assert!(validate_response(&t, &b64(&xml), Some("_r"), None, NOW).is_ok());
+    // With no currently valid certificate, sign-in fails closed.
+    assert!(active_idp_keys(std::slice::from_ref(&old.cert_b64), NOW).is_err());
+    // Malformed certificates are still errors.
+    assert!(active_idp_keys(&["not base64!".to_owned(), idp.cert_b64.clone()], NOW).is_err());
+}
+
+#[test]
+fn test_signer_handles_targets_without_a_direct_issuer() {
+    // A target with no Issuer of its own, whose descendant has one: the
+    // signature must go at the start of the target, not into the child.
+    let idp = TestIdp::new();
+    let doc = format!(
+        "<saml:Assertion xmlns:saml=\"{SAML_NS}\" ID=\"_t\"><saml:Advice><saml:Assertion ID=\"_inner\"><saml:Issuer>x</saml:Issuer></saml:Assertion></saml:Advice></saml:Assertion>"
+    );
+    let signed = idp.sign(&doc, "_t");
+    let parsed = xml::parse(signed.as_bytes()).unwrap();
+    let root = parsed.root();
+    let first = parsed.child_elements(root).next().unwrap();
+    assert!(parsed.is(first, DSIG_NS, "Signature"), "{signed}");
+    // And a leaf target with no Issuer at all no longer panics.
+    let leaf = format!("<saml:Assertion xmlns:saml=\"{SAML_NS}\" ID=\"_l\"/>");
+    let signed = idp.sign(&leaf, "_l");
+    assert!(signed.contains("<ds:Signature"));
+    assert!(xml::parse(signed.as_bytes()).is_ok());
 }

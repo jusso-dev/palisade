@@ -1809,10 +1809,17 @@ impl AuthStore {
         now_secs: i64,
     ) -> Result<(), AuthError> {
         let mut guard = self.lock();
+        // The session may have expired while the user was at the IdP; an
+        // expired session is never refreshed.
         let sess = guard
             .sessions
             .get_mut(session_id)
-            .filter(|s| s.user_id == user_id && s.revoked_at_secs.is_none())
+            .filter(|s| {
+                s.user_id == user_id
+                    && s.revoked_at_secs.is_none()
+                    && now_secs < s.idle_expires_secs
+                    && now_secs < s.absolute_expires_secs
+            })
             .ok_or(AuthError::SessionInvalid("invalid session"))?;
         sess.auth_time_secs = auth_time_secs.min(now_secs);
         Ok(())

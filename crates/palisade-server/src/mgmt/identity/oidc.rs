@@ -107,7 +107,9 @@ impl ProviderMetadata {
     }
 }
 
-/// The host of an `https://` URL (lowercase), rejecting userinfo.
+/// The host of an `https://` URL (lowercase), rejecting userinfo and
+/// fragments (redirect builders append query parameters, which a fragment
+/// would swallow).
 ///
 /// # Errors
 ///
@@ -116,6 +118,9 @@ pub fn https_host(url: &str) -> Result<String, OidcError> {
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| fail("URL must use https://"))?;
+    if rest.contains('#') {
+        return Err(fail("URL must not contain a fragment"));
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return Err(fail("URL has no host or embeds credentials"));
@@ -290,9 +295,14 @@ pub struct IdToken {
     pub claims: serde_json::Map<String, Value>,
 }
 
+/// Largest accepted NumericDate (year 9999). Claims outside
+/// `0..=MAX_NUMERIC_DATE` are refused before any arithmetic, so timestamp
+/// checks can neither overflow nor wrap.
+const MAX_NUMERIC_DATE: i64 = 253_402_300_799;
+
 fn num_claim(claims: &serde_json::Map<String, Value>, k: &str) -> Result<Option<i64>, OidcError> {
-    match claims.get(k) {
-        None | Some(Value::Null) => Ok(None),
+    let v = match claims.get(k) {
+        None | Some(Value::Null) => return Ok(None),
         Some(Value::Number(n)) => n
             .as_i64()
             .or_else(|| {
@@ -302,10 +312,13 @@ fn num_claim(claims: &serde_json::Map<String, Value>, k: &str) -> Result<Option<
                     f.is_finite().then_some(v)
                 })
             })
-            .map(Some)
-            .ok_or_else(|| fail(format!("claim '{k}' is not a number"))),
-        Some(_) => Err(fail(format!("claim '{k}' is not a number"))),
+            .ok_or_else(|| fail(format!("claim '{k}' is not a number")))?,
+        Some(_) => return Err(fail(format!("claim '{k}' is not a number"))),
+    };
+    if !(0..=MAX_NUMERIC_DATE).contains(&v) {
+        return Err(fail(format!("claim '{k}' is out of range")));
     }
+    Ok(Some(v))
 }
 
 /// Validates a compact-serialized ID token against `jwks` and `exp`.
@@ -388,19 +401,23 @@ pub fn validate_id_token(
     {
         return Err(fail("ID token azp does not match this client"));
     }
+    // Claims are range-checked by `num_claim`; widened arithmetic keeps
+    // every comparison exact even for an out-of-range `now`.
+    let now_w = i128::from(now);
+    let skew = i128::from(CLOCK_SKEW_SECS);
     let exp_at = num_claim(&claims, "exp")?.ok_or_else(|| fail("ID token has no exp"))?;
-    if now >= exp_at + CLOCK_SKEW_SECS {
+    if now_w >= i128::from(exp_at) + skew {
         return Err(fail("ID token has expired"));
     }
     let iat = num_claim(&claims, "iat")?.ok_or_else(|| fail("ID token has no iat"))?;
-    if iat > now + CLOCK_SKEW_SECS {
+    if i128::from(iat) > now_w + skew {
         return Err(fail("ID token was issued in the future"));
     }
-    if now - iat > MAX_TOKEN_AGE_SECS + CLOCK_SKEW_SECS {
+    if now_w - i128::from(iat) > i128::from(MAX_TOKEN_AGE_SECS) + skew {
         return Err(fail("ID token is too old"));
     }
     if let Some(nbf) = num_claim(&claims, "nbf")?
-        && now + CLOCK_SKEW_SECS < nbf
+        && now_w + skew < i128::from(nbf)
     {
         return Err(fail("ID token is not yet valid"));
     }
@@ -422,7 +439,7 @@ pub fn validate_id_token(
     }
     let auth_time = auth_time_claim.unwrap_or(iat);
     if let Some(max_age) = exp.max_age_secs
-        && now - auth_time > max_age + CLOCK_SKEW_SECS
+        && now_w - i128::from(auth_time) > i128::from(max_age) + skew
     {
         return Err(fail("authentication is older than max_age"));
     }
@@ -601,17 +618,17 @@ pub fn private_key_jwt(
 }
 
 /// Reads a claim as a list of strings (a string, or an array of strings).
-/// A dotted path (`realm_access.roles`) walks nested objects.
+///
+/// A top-level claim whose name is exactly `path` wins (so flat names with
+/// dots, such as `https://idp.example.test/groups`, work). Otherwise a
+/// dotted path (`realm_access.roles`) walks nested objects.
 #[must_use]
 pub fn claim_strings(claims: &serde_json::Map<String, Value>, path: &str) -> Vec<String> {
-    let mut cur: Option<&Value> = None;
-    for (i, seg) in path.split('.').enumerate() {
-        cur = if i == 0 {
-            claims.get(seg)
-        } else {
-            cur.and_then(|v| v.get(seg))
-        };
-    }
+    let cur = claims.get(path).or_else(|| {
+        let mut segs = path.split('.');
+        let first = claims.get(segs.next()?);
+        segs.fold(first, |cur, seg| cur.and_then(|v| v.get(seg)))
+    });
     match cur {
         Some(Value::String(s)) => vec![s.clone()],
         Some(Value::Array(a)) => a
@@ -687,6 +704,55 @@ mod tests {
     use ring::rand::SystemRandom;
     use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     use serde_json::json;
+
+    #[test]
+    fn numeric_claims_outside_the_date_range_are_refused_before_arithmetic() {
+        let claims = |v: Value| json!({ "t": v }).as_object().cloned().unwrap();
+        for bad in [
+            json!(i64::MIN),
+            json!(-1),
+            json!(i64::MAX),
+            json!(1e300),
+            json!("1"),
+        ] {
+            assert!(num_claim(&claims(bad.clone()), "t").is_err(), "{bad}");
+        }
+        assert_eq!(
+            num_claim(&claims(json!(1_780_000_000)), "t").unwrap(),
+            Some(1_780_000_000)
+        );
+        assert_eq!(num_claim(&claims(json!(1.5)), "t").unwrap(), Some(1));
+        assert_eq!(num_claim(&claims(Value::Null), "t").unwrap(), None);
+    }
+
+    #[test]
+    fn fragments_are_rejected_and_queries_kept() {
+        assert!(https_host("https://idp.example.test/authorize#login").is_err());
+        assert!(https_host("https://idp.example.test#x").is_err());
+        assert_eq!(
+            https_host("https://idp.example.test/authorize?tenant=a").unwrap(),
+            "idp.example.test"
+        );
+    }
+
+    #[test]
+    fn claim_lookup_prefers_exact_flat_names_then_walks_paths() {
+        let c = json!({
+            "https://idp.example.test/groups": ["flat"],
+            "realm_access": { "roles": ["nested"] },
+            "a.b": "flat-ab",
+            "a": { "b": "nested-ab" }
+        });
+        let c = c.as_object().unwrap();
+        assert_eq!(
+            claim_strings(c, "https://idp.example.test/groups"),
+            vec!["flat"]
+        );
+        assert_eq!(claim_strings(c, "realm_access.roles"), vec!["nested"]);
+        // Documented precedence: an exact top-level key wins over a path.
+        assert_eq!(claim_strings(c, "a.b"), vec!["flat-ab"]);
+        assert!(claim_strings(c, "missing.path").is_empty());
+    }
 
     const ISS: &str = "https://idp.example.test/realms/palisade";
     const NOW: i64 = 1_780_000_000;

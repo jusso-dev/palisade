@@ -17,7 +17,7 @@ use tower::ServiceExt;
 
 use super::super::net::fake::FakeFetch;
 use super::super::saml::test_support::{self as st, TestIdp};
-use super::super::{IdentityStore, SecretResolver};
+use super::super::{IdentityStore, SecretBinding, SecretPurpose, SecretResolver};
 use super::*;
 use crate::mgmt::rbac::{RoleBinding, RoleScope, ScopeKind};
 use crate::token::CreateTokenRequest;
@@ -34,17 +34,41 @@ impl Clock for TestClock {
     }
 }
 
+/// A fake process environment holding `PALISADE_*` variables, resolved
+/// through the production [`super::super::EnvSecretResolver`] scoping, so
+/// tests exercise the real tenant and purpose namespace.
 #[derive(Debug, Default)]
 struct MapSecrets(Mutex<BTreeMap<String, Vec<u8>>>);
 
-impl SecretResolver for MapSecrets {
-    fn resolve(&self, name: &str) -> Option<crate::secret::Secret<Vec<u8>>> {
+impl MapSecrets {
+    fn set_env(&self, var: &str, value: &[u8]) {
         self.0
             .lock()
             .unwrap()
-            .get(name)
-            .cloned()
-            .map(crate::secret::Secret::new)
+            .insert(var.to_owned(), value.to_vec());
+    }
+
+    /// Provisions `name` for `tenant` and `purpose` the way an operator
+    /// would (`PALISADE_IDP_<TENANT>_<PURPOSE>_<NAME>`).
+    fn provision(&self, tenant: &str, purpose: SecretPurpose, name: &str, value: &[u8]) {
+        let b = SecretBinding {
+            tenant_id: tenant,
+            purpose,
+            name,
+        };
+        self.set_env(
+            &format!("PALISADE_{}", b.server_secret_name().unwrap()),
+            value,
+        );
+    }
+}
+
+impl SecretResolver for MapSecrets {
+    fn resolve(&self, binding: &SecretBinding<'_>) -> Option<crate::secret::Secret<Vec<u8>>> {
+        let env = self.0.lock().unwrap().clone();
+        super::super::EnvSecretResolver::resolve_with_env(binding, |k| {
+            env.get(k).map(|v| String::from_utf8_lossy(v).into_owned())
+        })
     }
 }
 
@@ -343,11 +367,12 @@ async fn create_oidc(h: &Harness) -> String {
         )
         .await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
-    h.secrets
-        .0
-        .lock()
-        .unwrap()
-        .insert("OIDC_SECRET".into(), b"s3cret".to_vec());
+    h.secrets.provision(
+        &h.tenant(),
+        SecretPurpose::OidcClientSecret,
+        "OIDC_SECRET",
+        b"s3cret",
+    );
     v["id"].as_str().unwrap().to_owned()
 }
 
@@ -475,10 +500,45 @@ async fn oidc_callback_rejects_cross_browser_bad_nonce_and_disallowed_domain() {
     op.install(&h.fetch, ISS);
     let id = create_oidc(&h).await;
 
-    // Different browser (binding cookie mismatch).
+    // Different browser (binding cookie mismatch). A valid token response is
+    // installed, so only the cookie check can reject this; it must reject
+    // before any token request is sent.
     let (_, q) = start_login(&h, &id, "", None).await;
+    h.fetch.set(
+        &format!("{ISS}/token"),
+        json!({ "id_token": op.id_token(&std_claims(&q["nonce"], NOW)) }).to_string(),
+    );
+    let token_requests = |h: &Harness| {
+        h.fetch
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.ends_with("/token"))
+            .count()
+    };
+    let before = token_requests(&h);
     let (s, _, _) = callback(&h, &id, &q["state"], "attacker-cookie").await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        token_requests(&h),
+        before,
+        "no token request without the binding"
+    );
+    // Control: the matching browser completes the same kind of flow.
+    let (binding, q) = start_login(&h, &id, "", None).await;
+    h.fetch.set(
+        &format!("{ISS}/token"),
+        json!({ "id_token": op.id_token(&std_claims(&q["nonce"], NOW)) }).to_string(),
+    );
+    let (s, _, v) = callback(&h, &id, &q["state"], &binding).await;
+    assert_eq!(s, StatusCode::FOUND, "{v}");
+    let user = h
+        .state
+        .auth
+        .find_user(&h.tenant(), "ada@example.test")
+        .unwrap();
+    assert!(h.state.auth.delete_user(&user.id, NOW));
 
     // Wrong nonce.
     let (binding, q) = start_login(&h, &id, "", None).await;
@@ -927,7 +987,8 @@ async fn scim_groups_drive_role_mapping_and_cannot_touch_other_connections() {
         )
         .await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v["grants"][0]["role"], "Auditor");
+    // Rules store the canonical role ID.
+    assert_eq!(v["grants"][0]["role"], "builtin:auditor");
 
     let (s, _) = h
         .scim(
@@ -1228,4 +1289,719 @@ async fn sso_endpoints_for_unknown_or_disabled_connections_are_404() {
         )
         .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes (#635)
+// ---------------------------------------------------------------------------
+
+/// Creates a local user holding a custom role with `perms` (scope
+/// `scope_kind`) and returns a cookie session for them with a fresh
+/// step-up.
+async fn limited_session(
+    h: &Harness,
+    name: &str,
+    perms: &[&str],
+    scope_kind: ScopeKind,
+) -> (String, String) {
+    let user = h
+        .state
+        .auth
+        .create_user(
+            h.state.next_id(),
+            h.tenant(),
+            name.into(),
+            format!("{name}@example.test"),
+            name.into(),
+            "palisade-super-strong-passphrase",
+            false,
+            false,
+        )
+        .unwrap();
+    let role = h
+        .state
+        .rbac
+        .create_role(
+            h.state.next_id(),
+            h.tenant(),
+            format!("{name} role"),
+            String::new(),
+            perms.iter().map(|p| (*p).to_owned()).collect(),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    h.state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: format!("b-{name}"),
+                principal_id: user.id.clone(),
+                role_id: role.id,
+                scope: RoleScope {
+                    tenant_id: h.tenant(),
+                    scope_kind,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: None,
+            },
+            None,
+        )
+        .unwrap();
+    let (s, hdrs, v) = h
+        .send(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "username": name, "password": "palisade-super-strong-passphrase" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let sess = cookie_value(&hdrs, "__Host-palisade_session").unwrap();
+    let csrf = v["csrf_token"].as_str().unwrap().to_owned();
+    (
+        format!("__Host-palisade_session={sess}; __Host-palisade_csrf={csrf}"),
+        csrf,
+    )
+}
+
+async fn as_session(
+    h: &Harness,
+    (cookie, csrf): &(String, String),
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::COOKIE, cookie)
+        .header("x-palisade-csrf", csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .unwrap();
+    let (s, _, v) = h.send(req).await;
+    (s, v)
+}
+
+#[tokio::test]
+async fn client_secret_ref_cannot_exfiltrate_server_or_other_tenant_secrets() {
+    let h = harness();
+    let op = FakeOp::new();
+    op.install(&h.fetch, ISS);
+    // Server-wide secrets and another tenant's IdP secret exist in the
+    // environment. A tenant admin names them in client_secret_ref.
+    h.secrets.set_env("PALISADE_DB_PASSWORD", b"db-pass");
+    h.secrets.provision(
+        "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4aff",
+        SecretPurpose::OidcClientSecret,
+        "OIDC_SECRET",
+        b"other-tenant-secret",
+    );
+    for name in ["DB_PASSWORD", "OIDC_SECRET"] {
+        let mut body = oidc_body(&format!("Evil {name}"), "x");
+        body["client_secret_ref"] = json!({ "name": name });
+        let (s, v) = h
+            .admin("POST", "/api/v1/identity/connections", Some(body))
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        let id = v["id"].as_str().unwrap().to_owned();
+        let (binding, q2) = start_login(&h, &id, "", None).await;
+        h.fetch.set(
+            &format!("{ISS}/token"),
+            json!({ "id_token": op.id_token(&std_claims(&q2["nonce"], NOW)) }).to_string(),
+        );
+        let (s, _, _) = callback(&h, &id, &q2["state"], &binding).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{name}");
+    }
+    // No token request ever carried a credential.
+    let reqs = h.fetch.requests.lock().unwrap().clone();
+    assert!(
+        reqs.iter()
+            .filter(|r| r.url.ends_with("/token"))
+            .all(|r| r.authorization.is_none()),
+        "a token request was sent with a resolved foreign secret"
+    );
+    let leaked = |needle: &[u8]| {
+        reqs.iter().any(|r| {
+            let hay = format!("{:?}{:?}", r.authorization, r.form_body);
+            hay.contains(&String::from_utf8_lossy(needle).into_owned())
+                || hay.contains(&base64::engine::general_purpose::STANDARD.encode(needle))
+        })
+    };
+    assert!(!leaked(b"db-pass"));
+    assert!(!leaked(b"other-tenant-secret"));
+}
+
+#[tokio::test]
+async fn saml_binding_cookie_survives_the_cross_site_acs_post() {
+    let h = harness();
+    let (s, v) = h
+        .admin(
+            "POST",
+            "/api/v1/identity/connections",
+            Some(json!({
+                "name": "SAML IdP", "kind": "saml", "jit_provisioning": true,
+                "idp_entity_id": st::IDP_ENTITY, "idp_sso_url": "https://idp.example.test/sso",
+                "idp_signing_certs": [TestIdp::new().cert_b64], "sp_entity_id": st::SP_ENTITY, "acs_url": st::ACS
+            })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let saml_id = v["id"].as_str().unwrap().to_owned();
+    let (_, hdrs, _) = h
+        .send(
+            Request::get(format!("/api/v1/sso/{saml_id}/login"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let set_cookie: Vec<String> = hdrs
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect();
+    let c = set_cookie
+        .iter()
+        .find(|c| c.starts_with(SSO_BINDING_COOKIE))
+        .unwrap();
+    // The IdP returns with a cross-site POST: Lax would be dropped.
+    assert!(c.contains("SameSite=None"), "{c}");
+    assert!(c.contains("Secure") && c.contains("HttpOnly"), "{c}");
+    assert!(!c.contains("SameSite=Lax"), "{c}");
+
+    // OIDC keeps Lax (its callback is a top-level GET).
+    let op = FakeOp::new();
+    op.install(&h.fetch, ISS);
+    let oidc_id = create_oidc(&h).await;
+    let (_, hdrs, _) = h
+        .send(
+            Request::get(format!("/api/v1/sso/{oidc_id}/login"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let c = hdrs
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .find(|c| c.starts_with(SSO_BINDING_COOKIE))
+        .unwrap();
+    assert!(c.contains("SameSite=Lax"), "{c}");
+}
+
+#[tokio::test]
+async fn saml_acs_still_requires_the_binding_cookie_value() {
+    // Relaxing SameSite must not weaken the binding: a POST without the
+    // cookie, or with another browser's cookie, cannot use the flow.
+    let h = harness();
+    let idp = TestIdp::new();
+    let (_, v) = h
+        .admin(
+            "POST",
+            "/api/v1/identity/connections",
+            Some(json!({
+                "name": "SAML IdP", "kind": "saml", "jit_provisioning": true,
+                "idp_entity_id": st::IDP_ENTITY, "idp_sso_url": "https://idp.example.test/sso",
+                "idp_signing_certs": [idp.cert_b64], "sp_entity_id": st::SP_ENTITY, "acs_url": st::ACS
+            })),
+        )
+        .await;
+    let id = v["id"].as_str().unwrap().to_owned();
+    for cookie in [String::new(), format!("{SSO_BINDING_COOKIE}=other-browser")] {
+        let (_, q) = start_login(&h, &id, "", None).await;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(q["SAMLRequest"].as_bytes())
+            .unwrap();
+        let req_xml = miniz_oxide::inflate::decompress_to_vec(&raw).unwrap();
+        let req_id = super::super::xml::parse(&req_xml)
+            .unwrap()
+            .attr(0, "ID")
+            .unwrap()
+            .to_owned();
+        let aid = format!("_a{}", cookie.len());
+        let assertion = idp.sign(
+            &st::assertion(&aid, NOW, Some(&req_id), "bob@example.test", &[]),
+            &aid,
+        );
+        let form: String = form_urlencoded::Serializer::new(String::new())
+            .append_pair(
+                "SAMLResponse",
+                &base64::engine::general_purpose::STANDARD.encode(st::response(
+                    &assertion,
+                    NOW,
+                    Some(&req_id),
+                )),
+            )
+            .append_pair("RelayState", &q["RelayState"])
+            .finish();
+        let (s, _, _) = h
+            .send(
+                Request::post(format!("/api/v1/sso/saml/{id}/acs"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, cookie.clone())
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "cookie: {cookie:?}");
+    }
+}
+
+#[tokio::test]
+async fn protocol_permissions_apply_to_update_and_delete() {
+    let h = harness();
+    let (_, scim) = h
+        .admin(
+            "POST",
+            "/api/v1/identity/connections",
+            Some(json!({ "name": "SCIM", "kind": "scim" })),
+        )
+        .await;
+    let id = scim["id"].as_str().unwrap().to_owned();
+    // An IdP admin without scim.manage cannot disable or delete it.
+    let sess = limited_session(
+        &h,
+        "idpadm",
+        &["idp.view", "idp.manage"],
+        ScopeKind::TenantOnly,
+    )
+    .await;
+    let (s, v) = as_session(
+        &h,
+        &sess,
+        "PUT",
+        &format!("/api/v1/identity/connections/{id}"),
+        Some(json!({ "name": "SCIM", "kind": "scim", "enabled": false })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, _) = as_session(
+        &h,
+        &sess,
+        "DELETE",
+        &format!("/api/v1/identity/connections/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(
+        h.state
+            .identity
+            .get_connection(&h.tenant(), &id)
+            .unwrap()
+            .enabled
+    );
+    // OpenAPI publishes the extra permission requirement.
+    let spec = crate::mgmt::routes::generate_openapi_spec();
+    let put = &spec["paths"]["/api/v1/identity/role-mappings"]["put"];
+    assert_eq!(
+        put["x-palisade-additional-permissions"],
+        json!(["idp.manage"])
+    );
+    let create = &spec["paths"]["/api/v1/identity/connections"]["post"];
+    assert!(
+        create["description"]
+            .as_str()
+            .unwrap()
+            .contains("scim.manage")
+    );
+}
+
+#[tokio::test]
+async fn sso_required_blocks_removing_the_last_sign_in_connection() {
+    let h = harness();
+    let id = create_oidc(&h).await;
+    let pol =
+        json!({ "sso_required": true, "idle_timeout_mins": 15, "absolute_timeout_mins": 720 });
+    let (s, _) = h
+        .admin("PUT", "/api/v1/identity/sso-policy", Some(pol))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let mut off = oidc_body("Corp", "x");
+    off["enabled"] = json!(false);
+    let (s, _) = h
+        .admin(
+            "PUT",
+            &format!("/api/v1/identity/connections/{id}"),
+            Some(off),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = h
+        .admin(
+            "DELETE",
+            &format!("/api/v1/identity/connections/{id}"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(
+        h.state
+            .identity
+            .get_connection(&h.tenant(), &id)
+            .unwrap()
+            .enabled
+    );
+}
+
+#[tokio::test]
+async fn role_mapping_resolves_the_granted_role_and_applies_the_scope_ceiling() {
+    let h = harness();
+    // A custom role whose NAME equals a built-in role's ID.
+    let decoy = h
+        .state
+        .rbac
+        .create_role(
+            h.state.next_id(),
+            h.tenant(),
+            "builtin:super_admin".into(),
+            String::new(),
+            vec!["idp.view".into()],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let sess = limited_session(
+        &h,
+        "mapper",
+        &["idp.view", "idp.manage", "role_binding.manage", "role.view"],
+        ScopeKind::TenantOnly,
+    )
+    .await;
+    // "builtin:super_admin" is both Super Admin's ID and the decoy's name.
+    // The exact ID wins, as at sign-in, so the ceiling is checked against
+    // Super Admin (which sign-in would grant), not the harmless decoy.
+    let (s, v) = as_session(
+        &h,
+        &sess,
+        "PUT",
+        "/api/v1/identity/role-mappings",
+        Some(json!({ "rules": [{ "source": "oidc_claim", "match": { "value": "x" }, "roles": [decoy.name] }] })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    // Naming the decoy by its ID is allowed and stores that canonical ID.
+    let (s, v) = as_session(
+        &h,
+        &sess,
+        "PUT",
+        "/api/v1/identity/role-mappings",
+        Some(json!({ "rules": [{ "source": "oidc_claim", "match": { "value": "x" }, "roles": [decoy.id] }] })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["rules"][0]["roles"][0], decoy.id);
+    // A TenantOnly caller cannot map a TenantAndDescendants scope.
+    let (s, v) = as_session(
+        &h,
+        &sess,
+        "PUT",
+        "/api/v1/identity/role-mappings",
+        Some(json!({ "rules": [{ "source": "oidc_claim", "match": { "value": "x" }, "roles": [decoy.id],
+                                  "scope": { "scope_kind": "tenant_and_descendants" } }] })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["type"], "https://palisade.dev/problems/grant-ceiling");
+}
+
+#[tokio::test]
+async fn scim_removal_leaves_no_idp_copy_of_the_grant() {
+    let h = harness();
+    let op = FakeOp::new();
+    op.install(&h.fetch, ISS);
+    let (_, token) = scim_setup(&h).await;
+    let oidc_id = create_oidc(&h).await;
+    let (s, _) = h
+        .admin(
+            "PUT",
+            "/api/v1/identity/role-mappings",
+            Some(json!({ "rules": [{ "source": "scim_group", "match": { "value": "Approvers" }, "roles": ["Auditor"] }]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, u) = h
+        .scim(
+            &token,
+            "POST",
+            "/scim/v2/Users",
+            Some(json!({ "userName": "ada@example.test" })),
+        )
+        .await;
+    let uid = u["id"].as_str().unwrap().to_owned();
+    let (_, g) = h
+        .scim(
+            &token,
+            "POST",
+            "/scim/v2/Groups",
+            Some(json!({ "displayName": "Approvers", "members": [{ "value": uid }] })),
+        )
+        .await;
+    let gid = g["id"].as_str().unwrap().to_owned();
+    // Sign in: the SCIM grant must not be duplicated under the IdP source.
+    let (binding, q) = start_login(&h, &oidc_id, "", None).await;
+    h.fetch.set(
+        &format!("{ISS}/token"),
+        json!({ "id_token": op.id_token(&std_claims(&q["nonce"], NOW)) }).to_string(),
+    );
+    let (s, _, v) = callback(&h, &oidc_id, &q["state"], &binding).await;
+    assert_eq!(s, StatusCode::FOUND, "{v}");
+    let b = h.state.rbac.bindings_for_principal(&uid);
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert_eq!(b[0].source, BindingSource::Scim);
+    // SCIM removes the membership: nothing is left.
+    let (s, _) = h
+        .scim(
+            &token,
+            "PATCH",
+            &format!("/scim/v2/Groups/{gid}"),
+            Some(json!({ "schemas": [scim::PATCH_SCHEMA], "Operations": [{ "op": "remove", "path": format!("MEMBERS[value eq \"{uid}\"]") }] })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h.state.rbac.bindings_for_principal(&uid).is_empty());
+}
+
+#[tokio::test]
+async fn scim_rename_remaps_retained_members_and_links_are_real_paths() {
+    let h = harness();
+    let (_, token) = scim_setup(&h).await;
+    let (s, _) = h
+        .admin(
+            "PUT",
+            "/api/v1/identity/role-mappings",
+            Some(json!({ "rules": [{ "source": "scim_group", "match": { "value": "Approvers" }, "roles": ["Auditor"] }]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, u) = h
+        .scim(
+            &token,
+            "POST",
+            "/scim/v2/Users",
+            Some(json!({ "userName": "eve@example.test" })),
+        )
+        .await;
+    let uid = u["id"].as_str().unwrap().to_owned();
+    assert_eq!(u["meta"]["location"], format!("/scim/v2/Users/{uid}"));
+    let (_, g) = h
+        .scim(
+            &token,
+            "POST",
+            "/scim/v2/Groups",
+            Some(json!({ "displayName": "Approvers", "members": [{ "value": uid }] })),
+        )
+        .await;
+    let gid = g["id"].as_str().unwrap().to_owned();
+    assert_eq!(g["meta"]["location"], format!("/scim/v2/Groups/{gid}"));
+    assert_eq!(g["members"][0]["$ref"], format!("/scim/v2/Users/{uid}"));
+    assert!(!g.to_string().contains('#'));
+    assert_eq!(h.state.rbac.bindings_for_principal(&uid).len(), 1);
+    // Rename without touching members: the retained member loses the role.
+    let (s, _) = h
+        .scim(
+            &token,
+            "PATCH",
+            &format!("/scim/v2/Groups/{gid}"),
+            Some(json!({ "schemas": [scim::PATCH_SCHEMA], "Operations": [{ "op": "replace", "path": "displayName", "value": "Readers" }] })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h.state.rbac.bindings_for_principal(&uid).is_empty());
+    // A malformed members value is rejected, not saved as an empty group.
+    let (s, v) = h
+        .scim(
+            &token,
+            "PATCH",
+            &format!("/scim/v2/Groups/{gid}"),
+            Some(json!({ "schemas": [scim::PATCH_SCHEMA], "Operations": [{ "op": "replace", "path": "members", "value": 123 }] })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["scimType"], "invalidValue");
+    let scim_conn = h
+        .state
+        .identity
+        .scim_groups_for_user(&h.tenant(), &uid)
+        .into_keys()
+        .next()
+        .unwrap();
+    assert_eq!(
+        h.state
+            .identity
+            .scim_group(&scim_conn, &gid)
+            .unwrap()
+            .members
+            .len(),
+        1
+    );
+    // Schema-qualified filters match like unqualified ones.
+    let (s, v) = h
+        .scim(
+            &token,
+            "GET",
+            "/scim/v2/Users?filter=urn%3Aietf%3Aparams%3Ascim%3Aschemas%3Acore%3A2.0%3AUser%3AuserName%20eq%20%22eve%40example.test%22",
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["totalResults"], 1);
+}
+
+#[tokio::test]
+async fn step_up_is_refused_for_a_session_that_expired_at_the_idp() {
+    let h = harness();
+    let op = FakeOp::new();
+    op.install(&h.fetch, ISS);
+    let id = create_oidc(&h).await;
+    let (binding, q) = start_login(&h, &id, "", None).await;
+    h.fetch.set(
+        &format!("{ISS}/token"),
+        json!({ "id_token": op.id_token(&std_claims(&q["nonce"], NOW)) }).to_string(),
+    );
+    let (_, hdrs, _) = callback(&h, &id, &q["state"], &binding).await;
+    let sess = cookie_value(&hdrs, "__Host-palisade_session").unwrap();
+    let csrf = cookie_value(&hdrs, "__Host-palisade_csrf").unwrap();
+    let cookie = format!("__Host-palisade_session={sess}; __Host-palisade_csrf={csrf}");
+    let later = NOW + 60;
+    h.set_now(later);
+    let (binding2, q2) = start_login(&h, &id, "?step_up=1", Some(&cookie)).await;
+    // The user lingers at the IdP past the idle timeout (default 30 min).
+    let done = later + 31 * 60;
+    h.set_now(done);
+    let mut claims = std_claims(&q2["nonce"], done);
+    claims["auth_time"] = json!(done);
+    h.fetch.set(
+        &format!("{ISS}/token"),
+        json!({ "id_token": op.id_token(&claims) }).to_string(),
+    );
+    let (s, _, _) = h
+        .send(
+            Request::get(format!(
+                "/api/v1/sso/oidc/{id}/callback?code=c2&state={}",
+                q2["state"]
+            ))
+            .header(
+                header::COOKIE,
+                format!("{cookie}; {SSO_BINDING_COOKIE}={binding2}"),
+            )
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let user = h
+        .state
+        .auth
+        .find_user(&h.tenant(), "ada@example.test")
+        .unwrap();
+    let sessions = h.state.auth.list_user_sessions(&user.id);
+    assert!(
+        sessions.iter().all(|s| s.auth_time_secs <= NOW),
+        "{sessions:?}"
+    );
+}
+
+#[tokio::test]
+async fn flat_dotted_group_claims_map_and_out_of_range_iat_fails_cleanly() {
+    let h = harness();
+    let op = FakeOp::new();
+    op.install(&h.fetch, ISS);
+    let mut body = oidc_body("Corp", "x");
+    body["groups_claim"] = json!("https://idp.example.test/groups");
+    let (s, v) = h
+        .admin("POST", "/api/v1/identity/connections", Some(body))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_owned();
+    h.secrets.provision(
+        &h.tenant(),
+        SecretPurpose::OidcClientSecret,
+        "OIDC_SECRET",
+        b"s3cret",
+    );
+    let (s, _) = h
+        .admin(
+            "PUT",
+            "/api/v1/identity/role-mappings",
+            Some(json!({ "rules": [{ "source": "oidc_claim", "match": { "claim": "https://idp.example.test/groups", "value": "ops" }, "roles": ["Helpdesk"] }]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // i64::MIN iat: a validation failure (401), not a panic or a pass.
+    let (binding, q) = start_login(&h, &id, "", None).await;
+    let mut claims = std_claims(&q["nonce"], NOW);
+    claims["iat"] = json!(i64::MIN);
+    h.fetch.set(
+        &format!("{ISS}/token"),
+        json!({ "id_token": op.id_token(&claims) }).to_string(),
+    );
+    let (s, _, _) = callback(&h, &id, &q["state"], &binding).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (binding, q) = start_login(&h, &id, "", None).await;
+    let mut claims = std_claims(&q["nonce"], NOW);
+    claims["https://idp.example.test/groups"] = json!(["ops"]);
+    h.fetch.set(
+        &format!("{ISS}/token"),
+        json!({ "id_token": op.id_token(&claims) }).to_string(),
+    );
+    let (s, _, v) = callback(&h, &id, &q["state"], &binding).await;
+    assert_eq!(s, StatusCode::FOUND, "{v}");
+    let user = h
+        .state
+        .auth
+        .find_user(&h.tenant(), "ada@example.test")
+        .unwrap();
+    let b = h.state.rbac.bindings_for_principal(&user.id);
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].role_id, "builtin:helpdesk");
+}
+
+#[tokio::test]
+async fn connection_urls_with_fragments_are_rejected() {
+    let h = harness();
+    let mut body = oidc_body("Frag", "x");
+    body["issuer"] = json!("https://idp.example.test/realms/p#frag");
+    let (s, _) = h
+        .admin("POST", "/api/v1/identity/connections", Some(body))
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, _) = h
+        .admin(
+            "POST",
+            "/api/v1/identity/connections",
+            Some(json!({
+                "name": "SAML", "kind": "saml",
+                "idp_entity_id": st::IDP_ENTITY, "idp_sso_url": "https://idp.example.test/sso?x=1#login",
+                "idp_signing_certs": [TestIdp::new().cert_b64], "sp_entity_id": st::SP_ENTITY, "acs_url": st::ACS
+            })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    // Query parameters remain fine.
+    let (s, v) = h
+        .admin(
+            "POST",
+            "/api/v1/identity/connections",
+            Some(json!({
+                "name": "SAML ok", "kind": "saml",
+                "idp_entity_id": st::IDP_ENTITY, "idp_sso_url": "https://idp.example.test/sso?x=1",
+                "idp_signing_certs": [TestIdp::new().cert_b64], "sp_entity_id": st::SP_ENTITY, "acs_url": st::ACS
+            })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
 }

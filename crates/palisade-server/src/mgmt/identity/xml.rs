@@ -309,6 +309,10 @@ impl Builder {
                 .ok_or_else(|| err(format!("unbound namespace prefix '{prefix}'")))?
         };
         let mut attrs: Vec<Attr> = Vec::with_capacity(raw_attrs.len());
+        // Expanded names seen so far: duplicate detection is O(n log n), not
+        // a pairwise scan, for wide elements.
+        let mut seen: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
         for (ap, al, value) in raw_attrs {
             let ans = if ap.is_empty() {
                 String::new()
@@ -316,7 +320,7 @@ impl Builder {
                 self.lookup(&ns_decls, &ap)
                     .ok_or_else(|| err(format!("unbound attribute prefix '{ap}'")))?
             };
-            if attrs.iter().any(|x| x.ns == ans && x.local == al) {
+            if !seen.insert((ans.clone(), al.clone())) {
                 return Err(err(format!("duplicate attribute '{al}'")));
             }
             attrs.push(Attr {
@@ -492,7 +496,8 @@ pub struct C14nOptions {
 /// Canonicalization 1.0, omitting comments.
 #[must_use]
 pub fn exc_c14n(doc: &Document, apex: usize, opts: &C14nOptions) -> Vec<u8> {
-    let inclusive: Vec<String> = opts
+    // Normalised and deduplicated once, not per element.
+    let mut inclusive: Vec<String> = opts
         .inclusive_prefixes
         .iter()
         .map(|p| {
@@ -503,13 +508,16 @@ pub fn exc_c14n(doc: &Document, apex: usize, opts: &C14nOptions) -> Vec<u8> {
             }
         })
         .collect();
+    inclusive.sort();
+    inclusive.dedup();
     let mut out = String::new();
-    let scope = doc.in_scope(apex);
+    let mut scope = doc.in_scope(apex);
+    let mut rendered = BTreeMap::new();
     write_element(
         doc,
         apex,
-        &scope,
-        &BTreeMap::new(),
+        &mut scope,
+        &mut rendered,
         &inclusive,
         opts.exclude,
         &mut out,
@@ -517,53 +525,74 @@ pub fn exc_c14n(doc: &Document, apex: usize, opts: &C14nOptions) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Undoes `insert`s on `map` recorded as `(key, previous value)`, newest
+/// first.
+fn restore(map: &mut BTreeMap<String, String>, undo: Vec<(String, Option<String>)>) {
+    for (k, prev) in undo.into_iter().rev() {
+        match prev {
+            Some(v) => {
+                map.insert(k, v);
+            }
+            None => {
+                map.remove(&k);
+            }
+        }
+    }
+}
+
+/// Writes one element. `scope` (in-scope namespace bindings) and `rendered`
+/// (bindings already output by ancestors) are shared across the walk:
+/// each element pushes its own changes and restores them on exit, so no
+/// element copies its ancestors' bindings.
 fn write_element(
     doc: &Document,
     idx: usize,
-    parent_scope: &BTreeMap<String, String>,
-    rendered: &BTreeMap<String, String>,
+    scope: &mut BTreeMap<String, String>,
+    rendered: &mut BTreeMap<String, String>,
     inclusive: &[String],
     exclude: Option<usize>,
     out: &mut String,
 ) {
     let e = &doc.elements[idx];
-    // `parent_scope` already includes this element's declarations for the apex.
-    let mut scope = parent_scope.clone();
+    let mut scope_undo = Vec::with_capacity(e.ns_decls.len());
     for (p, u) in &e.ns_decls {
-        scope.insert(p.clone(), u.clone());
+        let prev = scope.insert(p.clone(), u.clone());
+        scope_undo.push((p.clone(), prev));
     }
 
-    let mut utilized: Vec<String> = vec![e.prefix.clone()];
+    let mut utilized: Vec<&str> = vec![e.prefix.as_str()];
     for a in &e.attrs {
         if !a.prefix.is_empty() && a.prefix != "xml" {
-            utilized.push(a.prefix.clone());
+            utilized.push(a.prefix.as_str());
         }
     }
     for p in inclusive {
         if scope.contains_key(p) {
-            utilized.push(p.clone());
+            utilized.push(p.as_str());
         }
     }
-    utilized.sort();
+    utilized.sort_unstable();
     utilized.dedup();
 
-    let mut child_rendered = rendered.clone();
     let mut ns_out: Vec<(String, String)> = Vec::new();
     for p in utilized {
         if p == "xml" {
             continue;
         }
-        let uri = scope.get(&p).cloned().unwrap_or_default();
+        let uri = scope.get(p).map_or("", String::as_str);
+        let prev = rendered.get(p).map(String::as_str);
         if p.is_empty() {
-            let prev = rendered.get("").map_or("", String::as_str);
-            if uri != prev {
-                ns_out.push((String::new(), uri.clone()));
-                child_rendered.insert(String::new(), uri);
+            if uri != prev.unwrap_or("") {
+                ns_out.push((String::new(), uri.to_owned()));
             }
-        } else if !uri.is_empty() && rendered.get(&p) != Some(&uri) {
-            ns_out.push((p.clone(), uri.clone()));
-            child_rendered.insert(p, uri);
+        } else if !uri.is_empty() && prev != Some(uri) {
+            ns_out.push((p.to_owned(), uri.to_owned()));
         }
+    }
+    let mut rendered_undo = Vec::with_capacity(ns_out.len());
+    for (p, u) in &ns_out {
+        let prev = rendered.insert(p.clone(), u.clone());
+        rendered_undo.push((p.clone(), prev));
     }
 
     let qname = if e.prefix.is_empty() {
@@ -603,7 +632,7 @@ fn write_element(
             Node::Text(t) => escape_text(t, out),
             Node::Element(ci) => {
                 if Some(*ci) != exclude {
-                    write_element(doc, *ci, &scope, &child_rendered, inclusive, exclude, out);
+                    write_element(doc, *ci, scope, rendered, inclusive, exclude, out);
                 }
             }
         }
@@ -611,6 +640,8 @@ fn write_element(
     out.push_str("</");
     out.push_str(&qname);
     out.push('>');
+    restore(rendered, rendered_undo);
+    restore(scope, scope_undo);
 }
 
 fn escape_attr(s: &str, out: &mut String) {
