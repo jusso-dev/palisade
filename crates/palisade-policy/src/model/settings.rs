@@ -1044,6 +1044,9 @@ default_struct!(
         /// Optional privileged-account hygiene evidence (#161, ISM-1647, ISM-1648, ISM-1685).
         #[serde(skip_serializing_if = "Option::is_none")]
         admin_hygiene: Option<super::privilege::AdminHygieneSettings> = None,
+        /// Optional memory protection and exploit-mitigation settings (#108).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        memory_protection: Option<crate::memory::MemoryProtectionSettings> = None,
         /// Control level for scripts of a kind not listed in `script_control_by_kind`.
         script_control: ControlLevel = ControlLevel::Enforce,
         /// Control level per script kind, overriding `script_control`.

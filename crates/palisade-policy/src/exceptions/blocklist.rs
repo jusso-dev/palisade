@@ -78,6 +78,8 @@ pub enum RelaxationKind {
     ElevationRule,
     /// Developer exemption (E13).
     DeveloperExemption,
+    /// Memory-protection bypass (#108).
+    MemoryProtectionBypass,
 }
 
 impl RelaxationKind {
@@ -104,6 +106,7 @@ impl RelaxationKind {
         Self::ApprovalGrant,
         Self::ElevationRule,
         Self::DeveloperExemption,
+        Self::MemoryProtectionBypass,
     ];
 
     /// Canonical snake-case identifier used in trace entries and events.
@@ -131,6 +134,7 @@ impl RelaxationKind {
             Self::ApprovalGrant => "approval_grant",
             Self::ElevationRule => "elevation_rule",
             Self::DeveloperExemption => "developer_exemption",
+            Self::MemoryProtectionBypass => "memory_protection_bypass",
         }
     }
 }

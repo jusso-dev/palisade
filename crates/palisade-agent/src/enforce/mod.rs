@@ -25,6 +25,9 @@
 //! - [`containment_access`]: `containment.decision` events for the file,
 //!   registry and process-access containment sections, and the driver-absent
 //!   audit-only fallback (#174).
+//! - [`memory`]: memory protection and exploit mitigations: per-image OS
+//!   mitigation configuration, launch-time attributes, kill-on-ban with the
+//!   never-kill guard, and runtime verdicts for driver observations (#108).
 
 #![forbid(unsafe_code)]
 
@@ -35,5 +38,6 @@ pub mod com;
 pub mod containment_access;
 pub mod dll;
 pub mod dotnet;
+pub mod memory;
 pub mod packaged;
 pub mod storage;

@@ -233,6 +233,12 @@ pub const KEYS: &[Key] = &[
     k2(876, "elevated_apps"), k2(877, "everyone_except_preserved"), k2(878, "power_users"), k2(879, "account_operators"), k2(880, "server_operators"),
     k2(881, "print_operators"), k2(882, "backup_operators"), k2(883, "ras_and_ias_servers"), k2(884, "network_configuration_operators"), k2(885, "hyper_v_administrators"),
     k2(886, "remote_management_users"), k2(887, "groups"),
+    k2(888, "memory_protection"), k2(889, "features"), k2(890, "overrides"), k2(891, "compatibility"), k2(892, "hijack_parents"),
+    k2(893, "shellcode_apis"), k2(894, "never_kill"), k2(895, "file_name"), k2(896, "path_glob"), k2(897, "publisher"),
+    k2(898, "product"), k2(899, "nx_enforce"), k2(900, "force_relocate_images"), k2(901, "bottom_up_randomisation"), k2(902, "high_entropy"),
+    k2(903, "control_flow_guard"), k2(904, "shellcode_api_guard"), k2(905, "dynamic_code_prohibit"), k2(906, "signed_images_only"), k2(907, "block_remote_images"),
+    k2(908, "block_low_integrity_images"), k2(909, "child_process_block"), k2(910, "image_hijack_detect"), k2(911, "kill_on_ban"), k2(912, "process_create"),
+    k2(913, "remote_thread_create"), k2(914, "file_delete"), k2(915, "file_write"), k2(916, "image_map"),
     k(-1, "description"), k(-2, "hidden"), k(-3, "category_path"), k(-4, "version"), k(-5, "allow_child_suppress"),
 ];
 

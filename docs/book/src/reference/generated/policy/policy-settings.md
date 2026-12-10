@@ -35,6 +35,7 @@ Appears at: `/policy/settings`.
 | `max_criteria_per_rule` | integer | no |  | 1 to 32; format `uint8` | 1.0.0 | Most criteria in one rule's match tree (#33): 1 to 32, the fixed maximum and the default. A policy can tighten the limit, never raise it. |
 | `max_tree_depth` | integer | no |  | 1 to 8; format `uint8` | 1.0.0 | Deepest match tree (#33), where a single criterion has depth 1: 1 to 8, the fixed maximum and the default. |
 | `max_values_per_criterion` | integer | no |  | 1 to 25; format `uint8` | 1.0.0 | Most values in one criterion (#33): 1 to 25, the fixed maximum and the default. |
+| `memory_protection` | [`MemoryProtectionSettings`](memory-protection-settings.md) | no |  |  | 1.0.0 | Optional memory protection and exploit-mitigation settings (#108). |
 | `override_durations` | array of integer | no |  | at most 5 items | 1.0.0 | Durations, in minutes, offered for override sessions (#9). At most 5 slots, each at most 10080. `0` marks a disabled slot. |
 | `poll_interval_secs` | integer | no | `900` | 60 to 604800; format `uint32` | 1.0.0 | Agent check-in interval, in seconds. |
 | `privileged_groups` | [`PrivilegedGroupProtection`](privileged-group-protection.md) | no |  |  | 1.0.0 | Optional detect-and-revert protection of privileged local groups (#161). |
