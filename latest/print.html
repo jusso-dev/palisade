@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-df957328.js";
+            window.path_to_searchindex_js = "searchindex-1bc1a556.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-e1e50b9a.js"></script>
+        <script src="toc-39fc838b.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -12021,6 +12021,7 @@ signer = "Example OS Publisher"         # optional: the image's signature publis
 <ul>
 <li><code>test-util</code>: the fake agent (<code>--simulate</code>) and the <code>simulate</code> module, built on <code>palisade-core</code>'s platform mocks. For development builds only, never a release build (<a href="#feature-flags-13">docs/workspace.md</a>). Without it, <code>--simulate</code> exits with a message saying how to build it.</li>
 <li><code>fault-inject</code>: deterministic fault-injection hooks (<code>enforcement::fault_inject</code>) for supervisor panic and restart resilience tests (#56). For development and test builds only, never enabled in release builds.</li>
+<li><code>ppl</code>: optional protected process light (<a href="#0021-protected-process-light-and-early-launch-antimalware">ADR 0021</a>, #221). Off by default and never in a published release. Only for organisations that sign their own early-launch antimalware driver; protection also needs the install property <code>PALISADE_ENABLE_PPL=1</code>. See the <code>ppl</code> module and <a href="#protected-process-light-and-elam-spike-221">the spike notes</a>.</li>
 </ul>
 <h2 id="stability-4"><a class="header" href="#stability-4">Stability</a></h2>
 <p>Unstable and not published. Anything may change.</p>
@@ -14098,6 +14099,7 @@ check and test.</li>
 <tr><td><code>os-native-compiler</code></td><td>Compiling policies with the operating system's own tooling, on a Windows build host.</td><td>#84</td></tr>
 <tr><td><code>os-trust</code></td><td>OS signature and catalog checks in <code>palisade-fileid</code> (ADR 0003).</td><td>#3</td></tr>
 <tr><td><code>content-rules</code></td><td>Content tagging in <code>palisade-fileid</code>: the built-in tag set and organisation pattern rules.</td><td><code>palisade-fileid</code> (now, #44)</td></tr>
+<tr><td><code>ppl</code></td><td>Optional protected process light for the agent, for organisations that sign their own early-launch antimalware driver (<a href="#0021-protected-process-light-and-early-launch-antimalware">ADR 0021</a>). Never in a published release.</td><td><code>palisade-agent</code> (now, #221)</td></tr>
 </tbody>
 </table>
 </div>
@@ -14161,7 +14163,7 @@ consequences, including its security impact.</p>
 <tr><td><a href="#0010-licence">0010</a></td><td>Licence</td><td>accepted</td></tr>
 <tr><td><a href="#0011-msrv-and-unsafe-code-policy">0011</a></td><td>MSRV and unsafe code policy</td><td>accepted</td></tr>
 <tr><td><a href="#0012-fail-open-versus-fail-closed-defaults">0012</a></td><td>Fail-open versus fail-closed defaults</td><td>superseded by 0018</td></tr>
-<tr><td><a href="#0013-protected-process-light-feasibility">0013</a></td><td>Protected process light feasibility</td><td>proposed</td></tr>
+<tr><td><a href="#0013-protected-process-light-feasibility">0013</a></td><td>Protected process light feasibility</td><td>superseded by 0021</td></tr>
 <tr><td><a href="#0014-educational-scope-statement">0014</a></td><td>Educational scope statement</td><td>accepted</td></tr>
 <tr><td><a href="#0015-agent-server-protocol-with-protocol-failure-fallback">0015</a></td><td>Agent-server protocol with protocol-failure fallback</td><td>accepted</td></tr>
 <tr><td><a href="#0016-server-database-tenant-isolation-and-tenant-scope-binding">0016</a></td><td>Server database, tenant isolation and tenant scope binding</td><td>accepted</td></tr>
@@ -14169,6 +14171,7 @@ consequences, including its security impact.</p>
 <tr><td><a href="#0018-fail-open-versus-fail-closed-defaults-revised">0018</a></td><td>Fail-open versus fail-closed defaults, revised</td><td>accepted</td></tr>
 <tr><td><a href="#0019-contributor-sign-off-dco-no-cla">0019</a></td><td>Contributor sign-off: DCO, no CLA</td><td>accepted</td></tr>
 <tr><td><a href="#0020-tuf-style-update-metadata-and-release-signing">0020</a></td><td>TUF-style update metadata and release signing</td><td>accepted</td></tr>
+<tr><td><a href="#0021-protected-process-light-and-early-launch-antimalware">0021</a></td><td>Protected process light and early-launch antimalware</td><td>proposed</td></tr>
 </tbody>
 </table>
 </div>
@@ -15729,8 +15732,8 @@ regression suite (#230).</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="0013-protected-process-light-feasibility"><a class="header" href="#0013-protected-process-light-feasibility">0013. Protected process light feasibility</a></h1>
 <ul>
-<li>Status: proposed</li>
-<li>Date: 2026-11-23</li>
+<li>Status: superseded by 0021</li>
+<li>Date: 2026-12-11</li>
 <li>Deciders: Palisade maintainer</li>
 </ul>
 <h2 id="context-12"><a class="header" href="#context-12">Context</a></h2>
@@ -15851,6 +15854,8 @@ on throwaway VMs, never on runner hosts.</p>
 <ul>
 <li>Issues #20, #221 (PPL spike), #220 (tamper protection), #112 (driver signing), #85 (signed
 native policies), #219 (threat model), #224 (key custody). Epics #8, #18.</li>
+<li>Superseded by <a href="#0021-protected-process-light-and-early-launch-antimalware">0021</a>, which records the outcome of the #221
+investigation.</li>
 </ul>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/adr/0013-protected-process-light-feasibility.md"><code>docs/adr/0013-protected-process-light-feasibility.md</code></a> on GitHub.</small></p>
@@ -17049,6 +17054,174 @@ enforcement.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/adr/0020-tuf-update-metadata-and-release-signing.md"><code>docs/adr/0020-tuf-update-metadata-and-release-signing.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="0021-protected-process-light-and-early-launch-antimalware"><a class="header" href="#0021-protected-process-light-and-early-launch-antimalware">0021. Protected process light and early-launch antimalware</a></h1>
+<ul>
+<li>Status: proposed</li>
+<li>Date: 2026-12-11</li>
+<li>Deciders: Palisade maintainer</li>
+</ul>
+<h2 id="context-20"><a class="header" href="#context-20">Context</a></h2>
+<p><a href="#0013-protected-process-light-feasibility">ADR 0013</a> set a provisional direction for running
+the agent service as a <strong>protected process light (PPL)</strong> at the antimalware signer level, pending
+the #221 investigation. This ADR records the outcome of the desk research and the shape of the
+spike, and replaces 0013. The full research, with sources, is in the
+<a href="#protected-process-light-and-elam-spike-221">PPL and ELAM spike notes</a>; the facts the decision rests on are:</p>
+<ol>
+<li><strong>Three things are needed.</strong> An early-launch antimalware (ELAM) driver whose documented
+certificate-info resource lists one or more entries, each a hex certificate hash, an algorithm
+ID (<code>0x8004</code>, <code>0x800C</code>, <code>0x800D</code> or <code>0x800E</code> for SHA-1, SHA-256, SHA-384 or SHA-512) and up
+to three EKU OIDs that the signer must all carry;
+that ELAM driver signed through <strong>the OS vendor's antimalware partner program</strong>; and service
+binaries signed with a declared certificate, with SHA-256 file <strong>and page</strong> hashes.</li>
+<li><strong>Registration.</strong> At boot the OS reads the resource from the ELAM driver; an installer can
+register without a reboot by calling <code>InstallELAMCertificateInfo</code> on a handle to the driver
+file. The service is then marked with <code>ChangeServiceConfig2(SERVICE_CONFIG_LAUNCH_PROTECTED, SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT)</code> (values 12 and 3), and the service control
+manager asks code integrity to check the signer at every start.</li>
+<li><strong>What may load.</strong> Only DLLs signed as part of Windows, signed with the declared certificate,
+or listed in a catalog signed with it and installed with the service. The OS refuses the
+scripting engines (<code>scrobj.dll</code>, <code>scrrun.dll</code>, <code>jscript.dll</code>, <code>jscript9.dll</code>, <code>vbscript.dll</code>),
+including when signature verification would pull them in for script files. Layered Winsock
+providers, shell extensions and other plug-ins that do not meet the signing level do not load.
+A protected process cannot own a user interface.</li>
+<li><strong>What it buys.</strong> Unprotected callers, administrators and SYSTEM included, cannot open the
+process for terminate, memory write, thread creation or user-mode debugging, and the service
+control manager only allows <code>start</code>, <code>qc</code>, <code>interrogate</code>, <code>sdshow</code> and <code>config start= auto</code> on
+the service. The service must <strong>stop itself</strong>, and must remove its own protection
+(<code>SERVICE_LAUNCH_PROTECTED_NONE</code>) before an uninstaller can delete it. A kernel debugger, and
+any kernel-level attacker, can still do anything (R-02).</li>
+<li><strong>Eligibility.</strong> The partner program's publicly documented criteria, as read on 2026-12-11,
+ask for an organisation that develops antimalware technology; a <strong>commercially available</strong>
+product that gives real-time detection, prevention <strong>and remediation</strong> of malicious software;
+an established reputation in the antimalware industry; signed non-disclosure and programme
+licence agreements; use of the OS vendor's cloud code-signing service; and <strong>certification by
+a recognised independent antimalware test laboratory within the last 12 months</strong>, renewed
+yearly. Palisade is an educational, non-commercial application control project with one
+maintainer (<a href="#0014-educational-scope-statement">ADR 0014</a>). It meets none of the
+organisational criteria, and an allow-list engine is not a detection-and-remediation product.
+The open-source licence is not itself a bar: an organisation that ships a product built on
+Palisade and meets the criteria could sign its own ELAM driver.</li>
+</ol>
+<p>ISM-0846 ("users cannot disable or bypass") allows exemptions for local administrators and
+break-glass accounts, so none of this blocks an Essential Eight maturity claim.</p>
+<h2 id="decision-drivers-20"><a class="header" href="#decision-drivers-20">Decision drivers</a></h2>
+<ol>
+<li>Feasibility for this project, with no partner-programme membership and none in prospect.</li>
+<li>Protection against standard users and user-level malware (required, ISM-0846), then against
+administrators and SYSTEM (desirable).</li>
+<li>No new way to make a device unbootable or the agent unremovable: a clean, documented
+uninstall and update path in every configuration.</li>
+<li>The constraints PPL places on the agent: signed DLLs only, no script-signature checks
+in-process, limits on diagnostics, an update path through the service itself.</li>
+<li>Coverage on Server Core, ARM64 and with hypervisor-enforced code integrity (HVCI) on.</li>
+</ol>
+<h2 id="considered-options-20"><a class="header" href="#considered-options-20">Considered options</a></h2>
+<ol>
+<li><strong>(a) Full PPL through the partner programme for every build.</strong> The strongest user-mode
+protection: an administrator cannot kill or inject into the agent. <strong>Unavailable</strong>: Palisade
+fails the eligibility criteria above on several independent counts. It would also tie every
+release to a third party's signing service and agreements.</li>
+<li><strong>(b) Driver-backed handle protection only</strong> (#220 <code>moderate</code> and <code>strong</code>). The Palisade
+driver (#8) strips terminate, write and inject rights from handles to the agent for callers
+that are not Palisade. Feasible with test signing in the lab and with an attested or certified
+driver later (#112). Blocks standard users and administrators who leave the driver loaded;
+does not stop an administrator who unloads or disables the driver, or any kernel attacker.
+No signing route beyond what #8 already needs.</li>
+<li><strong>(c) Optional PPL for organisations that can sign their own ELAM driver.</strong> Palisade ships
+the plumbing, not the signature: a build feature <code>ppl</code> (off by default), an install property
+<code>PALISADE_ENABLE_PPL=0|1</code> (default 0), an ELAM certificate-info generator, and documented
+signing inputs the organisation supplies. Raises the bar against administrators and SYSTEM
+for those organisations. Costs a second build flavour, and only works if the agent's whole
+load graph is signed or cataloged.</li>
+<li><strong>(d) A virtualization-based-security enclave for key material only.</strong> Protects device and
+chain keys from a SYSTEM attacker, but not the agent's availability, and enclave signing has
+its own vendor-controlled route. A key-custody question for #224, not process protection.</li>
+<li><strong>(e) User-mode hardening only:</strong> service, file and registry ACLs, process mitigation
+policies and the mutual watchdog (#220 <code>minimal</code>). Stops standard users. Does not stop
+administrators.</li>
+</ol>
+<h2 id="decision-20"><a class="header" href="#decision-20">Decision</a></h2>
+<p><strong>(b) is the default protection, (c) is an opt-in scaffold for organisations that can sign an
+ELAM driver, and (e) is the floor when no driver is present.</strong> (a) is rejected as unavailable.
+(d) is left to #224 and is not counted as process protection.</p>
+<p>A later PR can be checked against these rules:</p>
+<ul>
+<li>Release builds and the published installer never enable PPL. The <code>ppl</code> Cargo feature on
+<code>palisade-agent</code> is off by default and is never turned on by another feature or by <code>default</code>.
+<code>PALISADE_ENABLE_PPL</code> defaults to <code>0</code>; any value other than <code>0</code> or <code>1</code> is refused by the
+installer and ignored, with a reported problem, by the agent.</li>
+<li>A request for PPL takes effect only in a build with the <code>ppl</code> feature <strong>and</strong> with
+<code>PALISADE_ENABLE_PPL=1</code>. Otherwise the agent runs unprotected and says why
+(<code>palisade_agent::ppl</code>).</li>
+<li>Palisade never ships, commits or generates an ELAM driver signed for production, and never
+describes a test-signed ELAM driver as a deployable protection. Test signing is only ever
+turned on in throwaway VMs.</li>
+<li>Uninstall and update never depend on an unprotected process stopping or reconfiguring the
+protected service. The protected service clears its own protection and stops only on a
+verified, single-use #222 unlock token (<code>stop</code> or <code>uninstall</code> scope), and the uninstall order is
+fixed in <code>palisade_agent::ppl::servicing_plan</code>. Without such a token the agent cannot be removed
+short of booting other media, which is the point of PPL and is documented as such.</li>
+<li>If PPL is productionised (follow-up issue), the agent is split: a small protected guardian that
+holds keys and enforces, and an unprotected helper for heavy parsing and for anything that
+needs DLLs outside the signed set (script signature checks, third-party providers).</li>
+</ul>
+<p>The <a href="#protected-process-light-and-elam-spike-221">spike</a> measurements (termination, injection and debugger controls
+with PPL on and off, DLL load checks, start-up and boot timing, clean uninstall) need a local
+throwaway VM with test signing and are recorded in
+<a href="#ppl-spike-results-221">results</a>. They cannot move the default, which rests on eligibility,
+not measurements. If they show that (c) cannot work for the Rust agent, a new ADR removes the
+<code>ppl</code> scaffold.</p>
+<h2 id="consequences-20"><a class="header" href="#consequences-20">Consequences</a></h2>
+<h3 id="positive-20"><a class="header" href="#positive-20">Positive</a></h3>
+<ul>
+<li>The default needs no signing route Palisade does not already need for #8, so it works for
+every user of the project.</li>
+<li>Organisations that can sign an ELAM driver have a documented, tested path, and the uninstall
+guardrails exist before any protected build does.</li>
+<li>The research shows which agent features cannot run inside a protected process, which shapes
+the guardian and helper split before it is built.</li>
+</ul>
+<h3 id="negative-20"><a class="header" href="#negative-20">Negative</a></h3>
+<ul>
+<li>Palisade makes <strong>no claim</strong> of protection against administrators who disable the driver, or
+against SYSTEM, in any build it publishes (R-01, R-06).</li>
+<li>Option (c) adds a build flavour and an install property that CI can only exercise with unit
+tests and test certificates; the end-to-end checks are manual, on a throwaway VM.</li>
+<li>A protected agent is harder to support: no user-mode debugger or memory dump, updates only
+through the service's own signed stop, and a lost ELAM registration stops the service from
+starting until the ELAM driver is reinstalled (see the spike's
+<a href="#clean-uninstall-and-update-of-a-protected-agent-221">clean-uninstall checklist</a>).</li>
+<li>Productionising (c), including the release-pipeline signing inputs and the Windows service
+calls, is follow-up work.</li>
+</ul>
+<h2 id="security-impact-20"><a class="header" href="#security-impact-20">Security impact</a></h2>
+<p>The default leaves the trust boundary where #220 puts it: standard users and user-level malware
+cannot stop or inject into the agent while the driver is loaded, and an administrator who unloads
+or disables the driver can. SYSTEM-level and kernel attackers are not resisted (R-01, R-02). The
+native code integrity policy keeps enforcing after the agent stops
+(<a href="#0018-fail-open-versus-fail-closed-defaults-revised">ADR 0018</a>), and a signed policy on a Secure
+Boot device survives an administrator (#85, R-03).</p>
+<p>With (c) on, administrators and SYSTEM can no longer terminate, inject into or debug the agent
+from user mode. New risks come with it, and the guardrails above answer each one: an agent that
+cannot be removed (signed self-unprotect before uninstall), an agent that cannot start after a
+broken ELAM registration (reported, never a boot failure, because the ELAM driver classifies no
+drivers), and a larger trusted signing set (only the agent's own binaries, Windows DLLs and a
+catalog the organisation signs). A kernel attacker can still clear a process's protection, so R-02
+is unchanged. Test-signed builds are not protections: test signing needs Secure Boot off and lets
+any test-signed driver load, which is why it is confined to throwaway VMs. The residual-risk
+register in the <a href="#residual-risk-register">threat model</a> records this
+decision under R-06.</p>
+<h2 id="links-20"><a class="header" href="#links-20">Links</a></h2>
+<ul>
+<li>Supersedes: <a href="#0013-protected-process-light-feasibility">0013</a></li>
+<li>Issues #221 (this decision and spike), #220 (tamper protection), #8 (driver), #112 (driver
+signing), #85 (signed native policies), #219 (threat model), #222 (unlock tokens), #224 (key
+custody). Epics #8, #18.</li>
+<li><a href="#protected-process-light-and-elam-spike-221">PPL and ELAM spike notes</a>, <a href="#antimalware-ppl-requirements-and-their-impact-on-palisade-221">requirements</a>,
+<a href="#clean-uninstall-and-update-of-a-protected-agent-221">clean-uninstall checklist</a>, <a href="#ppl-spike-results-221">results</a>.</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/adr/0021-protected-process-light.md"><code>docs/adr/0021-protected-process-light.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="security"><a class="header" href="#security">Security</a></h1>
 <ul>
 <li><a href="#palisade-threat-model-and-security-architecture">Threat model</a>: the STRIDE threat model, data-flow diagrams,
@@ -17259,7 +17432,7 @@ what Palisade does where it does not resist.</p>
 <tbody>
 <tr><td>AC-01</td><td>Standard user</td><td>Runs programs as themselves; writes to their profile and to user-writable folders; uses the tray and unprivileged CLI verbs.</td><td><strong>Resists fully while the driver is enforcing.</strong> Cannot run code that policy blocks, or stop, reconfigure, uninstall or blind Palisade. <strong>Exception when driver-only conditions lapse:</strong> without the driver, or while it is disconnected or its requests time out under the default <code>driver_failure_mode = fail_safe</code> (which a standard user can provoke by flooding the agent, T-driver-07), owner and other driver-only conditions only audit. A path-plus-owner rule then falls back to the broader native path allow, so if ACL drift makes an allowed path user-writable, a standard user can run a payload from it (R-07, T-engine-11, AT-03.3). <code>fail_secure</code> closes the timeout case (<a href="#0012-fail-open-versus-fail-closed-defaults">ADR 0012</a>).</td><td></td></tr>
 <tr><td>AC-02</td><td>Malware running as a standard user</td><td>As AC-01, plus automation, persistence in the user's profile, and injection into the user's own processes.</td><td><strong>Resists fully while the driver is enforcing</strong>, as for AC-01, with the same exception when driver-only conditions lapse: no driver, or a disconnect or timeout under the default <code>fail_safe</code> (R-07, T-driver-07, T-engine-11, AT-03.3). Phishing a user for a single-use, device-bound unlock token is limited by token scope (T-tray-01).</td><td></td></tr>
-<tr><td>AC-03</td><td>Local administrator (legitimate)</td><td>Full control of the OS configuration; can load drivers, change services, debug processes and boot other media.</td><td><strong>Resists casual tampering without an unlock token</strong>: stopping the service, uninstalling, editing configuration or deleting the cache (#220, #222). A signed native policy on a Secure Boot device resists removal (#85). <strong>Does not resist a determined administrator</strong>, who can disable the driver and then the agent (<a href="#0013-protected-process-light-feasibility">ADR 0013</a>).</td><td>Detect and alert: tamper events, heartbeat gaps at the server, binary-integrity failures.</td></tr>
+<tr><td>AC-03</td><td>Local administrator (legitimate)</td><td>Full control of the OS configuration; can load drivers, change services, debug processes and boot other media.</td><td><strong>Resists casual tampering without an unlock token</strong>: stopping the service, uninstalling, editing configuration or deleting the cache (#220, #222). A signed native policy on a Secure Boot device resists removal (#85). <strong>Does not resist a determined administrator</strong>, who can disable the driver and then the agent (<a href="#0021-protected-process-light-and-early-launch-antimalware">ADR 0021</a>).</td><td>Detect and alert: tamper events, heartbeat gaps at the server, binary-integrity failures.</td></tr>
 <tr><td>AC-04</td><td>Malware with administrator or SYSTEM rights</td><td>As AC-03, automated and hostile; can read anything a SYSTEM process can.</td><td><strong>Does not claim to resist.</strong> Listed as residual risk R-01.</td><td>Detect and alert. The native layer, especially a signed one, keeps enforcing until the attacker takes further steps.</td></tr>
 <tr><td>AC-05</td><td>Kernel-level attacker, for example through a vulnerable signed driver (BYOVD)</td><td>Arbitrary kernel read and write; can remove callbacks and kill protected processes.</td><td><strong>Does not claim to resist.</strong> The vulnerable driver blocklist (#87) and driver load control (#105) aim to stop the entry point. Residual risk R-02.</td><td>Detect and alert where any user-mode or server-side signal survives.</td></tr>
 <tr><td>AC-06</td><td>Malicious or compromised console administrator</td><td>Any action their RBAC role and scope permit, through the console or API.</td><td><strong>Partly resists.</strong> Limited by scoped RBAC (#131), optional four-eyes approval (#142, #229), the mandatory-deny tier no policy can override (<a href="#0004-default-rule-precedence-model">ADR 0004</a>), staged rollout (#135) and audit (#132, #229). An administrator with tenant-wide rights and no dual control can widen policy (R-08).</td><td>Audit, alerting and immutable policy history make the change visible and reversible.</td></tr>
@@ -19095,7 +19268,7 @@ least one reviewer other than the author. The review is recorded in the <a href=
 <tr><td>R-03</td><td>Unsigned OS-native policies can be removed by any local administrator. Only signed policies with Secure Boot resist an administrator.</td><td>T-native-01, T-native-02, AT-06.7</td><td>The OS defines this behaviour. Signing needs a key the operator manages.</td><td>The agent re-deploys and alerts; the console shows devices without signed policy.</td><td>#85</td></tr>
 <tr><td>R-04</td><td>Per-user rules in the legacy rule-collection format depend on a service an administrator can stop (<a href="#0002-enforcement-strategy-os-native-policy-first-optional-own-driver">ADR 0002</a>).</td><td>T-native-02</td><td>It is the only native format with per-user rules.</td><td>The agent watches the service and alerts.</td><td>#86, #220</td></tr>
 <tr><td>R-05</td><td>With physical access and no disk encryption, the disk can be edited offline (binaries, cache, driver start type).</td><td>T-agent-16, T-cache-09, T-driver-02, AT-10.5, AT-11.2</td><td>Palisade cannot protect an unencrypted disk at rest.</td><td>Integrity checks at the next start; disk encryption state reported (#210).</td><td>#220</td></tr>
-<tr><td>R-06</td><td>Without protected process light (#221), SYSTEM can terminate the service; without the driver, an administrator can too.</td><td>T-agent-06, T-agent-10, AT-09</td><td>Protected process light needs a signing route that may not be open to this project (<a href="#0013-protected-process-light-feasibility">ADR 0013</a>).</td><td>As R-01. The native layer keeps enforcing.</td><td>#221</td></tr>
+<tr><td>R-06</td><td>SYSTEM can terminate or inject into the service, and so can an administrator who unloads or disables the driver. Published builds never run as a protected process light.</td><td>T-agent-06, T-agent-10, AT-09</td><td>Decided in <a href="#0021-protected-process-light-and-early-launch-antimalware">ADR 0021</a>: antimalware protected process light needs an ELAM driver signed through the OS vendor's antimalware partner program, whose criteria (a commercial detection-and-remediation product, industry standing, yearly independent lab certification) this project cannot meet. The default is driver-backed handle protection (#220); protected process light is an opt-in (<code>ppl</code> build feature and <code>PALISADE_ENABLE_PPL=1</code>) for organisations that sign their own ELAM driver, and for them the residual risk narrows to kernel-level attackers (R-02).</td><td>As R-01. The native layer keeps enforcing.</td><td>#221</td></tr>
 <tr><td>R-07</td><td>Driver-only conditions (user, parent process, command line, owner) are not enforced until the driver ships, or while it is absent or disconnected under the default <code>fail_safe</code>.</td><td>T-driver-07, T-driver-09, T-engine-11, T-engine-13, AT-03.3, ADR 0012 weak point 3</td><td>Boot safety and early rollout (<a href="#0002-enforcement-strategy-os-native-policy-first-optional-own-driver">ADR 0002</a>, <a href="#0012-fail-open-versus-fail-closed-defaults">ADR 0012</a>).</td><td>Each affected rule is reported as "not enforced"; <code>fail_secure</code> is available.</td><td>#8, #113</td></tr>
 <tr><td>R-08</td><td>A compromised server, a malicious administrator with wide scope, or a database-level attacker can get a permissive policy signed and pushed, unless dual control is on.</td><td>T-console-09, T-db-03, T-signer-01, AT-16</td><td>The server must be able to sign policy to do its job.</td><td>Four-eyes approval, signing audit, agents report bundle kid and hash, staged rollout.</td><td>#142, #229</td></tr>
 <tr><td>R-09</td><td>Two bounded weak points in policy handling: the first-install audit window before any bundle arrives, and the one-step N-1 fallback when the active bundle is corrupt.</td><td>T-cache-03, T-cache-05, AT-06.5, AT-07.3</td><td>Availability: deployment and disk corruption must not lock machines (<a href="#0012-fail-open-versus-fail-closed-defaults">ADR 0012</a>).</td><td>Built-in blocklists during the first-install window; <code>policy.lkg_loaded</code> critical event and rapid check-in.</td><td>#225</td></tr>
@@ -19191,6 +19364,7 @@ needs an actor this model says Palisade does not resist.</p>
 <tr><td>0.2.1</td><td>2026-11-25</td><td>New threat T-engine-16, <code>implemented</code> (#37): an administrator of a lower hierarchy node weakening an inherited control (suppressing a mandatory deny or blocklist, lowering a locked mode or setting, pinning an older blocklist, reordering <code>first_match</code> levels, or using another tenant's library). Hierarchy snapshots are read by the strict <code>dsl</code> reader with bounded work, under T-engine-08.</td><td>Author only; independent review pending</td></tr>
 <tr><td>0.2.2</td><td>2026-11-25</td><td>T-engine-08 cites the evaluation budget of #42: candidate indexes and the per-decision watchdog, under which a mandatory deny still decides.</td><td>Author only; independent review pending</td></tr>
 <tr><td>0.2.3</td><td>2026-12-06</td><td>Update client threats T-update-07 through T-update-09 move from <code>planned</code> to <code>implemented</code> (#66, #226), citing endless-data, rollback-recovery, and pre-install verification tests in <code>palisade-agent</code>. Threats T-update-01 through T-update-05 cite their library/history tests (<code>plan_tuf</code>, pre-install swap, local update history) and remain <code>planned</code> pending live check-in <code>plan_tuf</code> integration, a deny-write handle held through <code>msiexec</code>, and production update-event sink + check-in package-hash reporting.</td><td>Author only; independent review pending</td></tr>
+<tr><td>0.2.4</td><td>2026-12-11</td><td>R-06 updated for <a href="#0021-protected-process-light-and-early-launch-antimalware">ADR 0021</a> (#221), which supersedes ADR 0013: protected process light is rejected as a default because its ELAM signing route is closed to this project, driver-backed handle protection (#220) stays the default, and an opt-in <code>ppl</code> build with <code>PALISADE_ENABLE_PPL=1</code> narrows R-06 to kernel-level attackers for organisations that can sign their own ELAM driver. AC-03 links ADR 0021.</td><td>Author only; independent review pending</td></tr>
 </tbody>
 </table>
 </div>
@@ -20303,7 +20477,10 @@ configured custom kernel signer (<code>#85</code>).</li>
 through the OS vendor's antimalware partner program, which is generally unavailable to an
 independent educational open-source project. Without PPL, a local administrator with SYSTEM or
 debug privilege can ultimately stop or inject into the user-mode service (<code>R-01</code>, <code>R-06</code>);
-signed OS-native Code Integrity policies with Secure Boot remain the primary backstop.</li>
+signed OS-native Code Integrity policies with Secure Boot remain the primary backstop.
+<a href="#0021-protected-process-light-and-early-launch-antimalware">ADR 0021</a> records the decision: published builds never
+enable PPL, and an opt-in (<code>ppl</code> build, <code>PALISADE_ENABLE_PPL=1</code>) exists for organisations that
+sign their own ELAM driver (<a href="#protected-process-light-and-elam-spike-221">spike notes</a>).</li>
 <li><strong>Never kill-after-start by default (<code>#113</code>, ADR 0002)</strong>: When neither the driver nor OS-native
 Code Integrity is available, Palisade runs in detect-only mode and marks the host
 <code>detect_only_not_protected</code>. Opt-in <code>post_start_terminate</code> explicitly emits
@@ -20538,6 +20715,468 @@ Record completed release exercises under <code>docs/security/reviews/&lt;version
 </ul>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/security/red-team-checklist.md"><code>docs/security/red-team-checklist.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="protected-process-light-and-elam-spike-221"><a class="header" href="#protected-process-light-and-elam-spike-221">Protected process light and ELAM spike (#221)</a></h1>
+<p>This directory holds the research, the reproducible harness and the results of the #221 spike:
+can the Palisade agent service run as an antimalware <strong>protected process light (PPL)</strong>, backed
+by an <strong>early-launch antimalware (ELAM)</strong> driver? The decision is
+<a href="#0021-protected-process-light-and-early-launch-antimalware">ADR 0021</a>: driver-backed handle protection (#220) is
+the default, and PPL is an opt-in scaffold (<code>ppl</code> Cargo feature, <code>PALISADE_ENABLE_PPL=0|1</code>,
+default 0) for organisations that can sign their own ELAM driver.</p>
+<blockquote>
+<p><strong>Test signing is never a protection.</strong> Everything that needs a test-signed ELAM driver runs
+only on a <strong>throwaway VM</strong> with Secure Boot off and <code>bcdedit /set testsigning on</code>. Never on a
+CI runner, a developer workstation or any machine you intend to keep.</p>
+</blockquote>
+<h2 id="contents-2"><a class="header" href="#contents-2">Contents</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>File</th><th>What it is</th><th>Runs where</th></tr>
+</thead>
+<tbody>
+<tr><td><a href="#antimalware-ppl-requirements-and-their-impact-on-palisade-221">requirements.md</a></td><td>The exact requirements for antimalware PPL, partner-programme eligibility, the interaction with the #8 minifilter, Server Core, ARM64 and HVCI notes, and the impact on crash dumps, diagnostics and the updater.</td><td>Reading only</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/blob/main/docs/spikes/ppl/elam-cert-info.py">elam-cert-info.py</a></td><td>Generates the ELAM driver's certificate-info resource script (<code>.rc</code>) from one or more DER certificates: computes each certificate's TBS hash and algorithm ID and validates the EKU list. Python standard library only. Unit tests: <code>scripts/test_elam_cert_info.py</code>.</td><td>Any OS</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/blob/main/docs/spikes/ppl/elam-cert-info.rc.template">elam-cert-info.rc.template</a></td><td>The resource layout the generator fills in, for reference and hand edits.</td><td>Any OS</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/blob/main/docs/spikes/ppl/prepare-vm.ps1">prepare-vm.ps1</a></td><td>On the throwaway VM: checks it is a VM, turns on test signing, creates a test code-signing certificate and prints its TBS hash for the generator.</td><td><strong>Throwaway VM only</strong></td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/blob/main/docs/spikes/ppl/verify-ppl.ps1">verify-ppl.ps1</a></td><td>On the throwaway VM: checks the service's protection, then tries administrator <code>taskkill /f</code>, <code>OpenProcess</code> for terminate, for memory write and thread creation, and debugger attach, and asserts they <strong>fail with PPL on</strong> and <strong>succeed with it off</strong> (the control). Also records service start-up time. Writes a JSON result.</td><td><strong>Throwaway VM only</strong></td></tr>
+<tr><td><a href="#clean-uninstall-and-update-of-a-protected-agent-221">clean-uninstall.md</a></td><td>The clean-uninstall and update checklist for a protected agent, and recovery when it goes wrong.</td><td>Reading; steps on the VM</td></tr>
+<tr><td><a href="#ppl-spike-results-221">results.md</a></td><td>Where the measured results go: control matrix, DLL loads, timing, uninstall.</td><td>Filled in from VM runs</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="what-runs-in-ci-and-what-does-not"><a class="header" href="#what-runs-in-ci-and-what-does-not">What runs in CI and what does not</a></h2>
+<ul>
+<li><strong>CI:</strong> the <code>ppl</code> module's unit tests in <code>palisade-agent</code> (default off, both switches needed,
+the servicing order and its unlock-token gate), the install-setting tests (<code>EnablePpl</code> missing,
+<code>0</code>, <code>1</code> and invalid), the installer property checks in <code>xtask</code> (<code>PALISADE_ENABLE_PPL</code> declared,
+documented, only <code>0</code> or <code>1</code> accepted, stored only as a literal <code>1</code>), the smoke test's refusal of
+<code>PALISADE_ENABLE_PPL=yes</code>, and the generator's unit tests.</li>
+<li><strong>Local only, on a throwaway VM with test signing:</strong> building and test-signing the ELAM driver
+(it needs the Windows Driver Kit), registering it, launching the agent as antimalware PPL, the
+control matrix, DLL load checks, timing and the clean-uninstall run. These are recorded by hand
+in <a href="#ppl-spike-results-221">results.md</a>. Until they are, #221's spike measurements stay open as follow-up
+work; the ADR does not depend on them, because the default rests on partner-programme
+eligibility, not on measurements.</li>
+</ul>
+<h2 id="running-the-spike"><a class="header" href="#running-the-spike">Running the spike</a></h2>
+<ol>
+<li>
+<p>Create a throwaway Windows VM (x64; repeat on ARM64 and Server Core if you can). Snapshot it.
+Turn Secure Boot off in the VM's firmware settings: test signing cannot be turned on with it on.</p>
+</li>
+<li>
+<p>Copy this directory to the VM and run, in an elevated PowerShell:</p>
+<pre><code class="language-powershell">.\prepare-vm.ps1 -ThrowawayVm -OutDir C:\ppl-spike
+</code></pre>
+<p>It refuses to run unless the machine reports itself as a virtual machine, then sets
+<code>testsigning on</code>, creates a code-signing certificate in <code>Cert:\LocalMachine\My</code>, trusts it in
+the local machine's root and trusted-publisher stores, exports it to <code>C:\ppl-spike\test-signer.cer</code>
+and prints its TBS hash. Reboot.</p>
+</li>
+<li>
+<p>Generate the resource script on any machine:</p>
+<pre><code class="language-sh">python3 -I docs/spikes/ppl/elam-cert-info.py test-signer.cer -o palisade-elam.rc
+</code></pre>
+</li>
+<li>
+<p>Build a minimal ELAM driver (<code>palisade-elam</code>) with the Windows Driver Kit, linking
+<code>palisade-elam.rc</code>. It needs no logic: a boot-start driver whose <code>DriverEntry</code> returns
+success and registers no boot-driver callbacks. Test-sign it and the agent binaries with the
+test certificate, with SHA-256 file and page hashes (<code>/fd sha256 /ph</code>), and timestamp them.</p>
+</li>
+<li>
+<p>Install the agent normally (<code>PALISADE_ENABLE_PPL=0</code>) and run the control:</p>
+<pre><code class="language-powershell">.\verify-ppl.ps1 -ThrowawayVm -Expect Unprotected -Out C:\ppl-spike\off.json
+</code></pre>
+</li>
+<li>
+<p>Register the ELAM driver (install it as a boot-start driver, then reboot, or call
+<code>InstallELAMCertificateInfo</code> on it), set the agent service's launch protection to antimalware
+light, start it, and run:</p>
+<pre><code class="language-powershell">.\verify-ppl.ps1 -ThrowawayVm -Expect Protected -Out C:\ppl-spike\on.json
+</code></pre>
+</li>
+<li>
+<p>Follow <a href="#clean-uninstall-and-update-of-a-protected-agent-221">clean-uninstall.md</a>, then revert the VM to its snapshot.</p>
+</li>
+<li>
+<p>Copy both JSON files, the code integrity operational log export and any screenshots into
+<a href="#ppl-spike-results-221">results.md</a> (or next to it) in a pull request.</p>
+</li>
+</ol>
+<h2 id="sources"><a class="header" href="#sources">Sources</a></h2>
+<ul>
+<li>The OS vendor's documentation on protecting antimalware services (requirements, resource
+layout, registration, the allowed service-control commands, servicing and unregistering).</li>
+<li>The OS vendor's documentation on early-launch antimalware drivers.</li>
+<li>The OS vendor's antimalware partner programme criteria, read on 2026-12-11.</li>
+<li>Windows SDK headers: <code>winsvc.h</code> (<code>SERVICE_CONFIG_LAUNCH_PROTECTED</code> = 12,
+<code>SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT</code> = 3), <code>sysinfoapi.h</code> (<code>InstallELAMCertificateInfo</code>),
+<code>wincrypt.h</code> (<code>CALG_SHA1</code> = <code>0x8004</code>, <code>CALG_SHA_256</code> = <code>0x800C</code>, <code>CALG_SHA_384</code> = <code>0x800D</code>,
+<code>CALG_SHA_512</code> = <code>0x800E</code>).</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/spikes/ppl/README.md"><code>docs/spikes/ppl/README.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="antimalware-ppl-requirements-and-their-impact-on-palisade-221"><a class="header" href="#antimalware-ppl-requirements-and-their-impact-on-palisade-221">Antimalware PPL requirements and their impact on Palisade (#221)</a></h1>
+<p>The research behind <a href="#0021-protected-process-light-and-early-launch-antimalware">ADR 0021</a>. Facts come from the
+OS vendor's public documentation and the Windows SDK headers listed in the
+<a href="#sources">spike README</a>. Items marked <strong>(spike)</strong> are expectations that the throwaway VM
+run must confirm and record in <a href="#ppl-spike-results-221">results.md</a>.</p>
+<h2 id="1-what-the-os-requires"><a class="header" href="#1-what-the-os-requires">1. What the OS requires</a></h2>
+<h3 id="11-the-elam-driver-and-its-certificate-info-resource"><a class="header" href="#11-the-elam-driver-and-its-certificate-info-resource">1.1 The ELAM driver and its certificate-info resource</a></h3>
+<p>An antimalware service can only run protected if an <strong>early-launch antimalware (ELAM) driver</strong> is
+installed that declares the certificates the service is signed with. The declaration is a
+user-defined resource linked into the driver, with a fixed name and type
+(<a href="https://github.com/jusso-dev/palisade/blob/main/docs/spikes/ppl/elam-cert-info.rc.template">template</a>, <a href="https://github.com/jusso-dev/palisade/blob/main/docs/spikes/ppl/elam-cert-info.py">generator</a>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Format</th><th>Notes</th></tr>
+</thead>
+<tbody>
+<tr><td>Count</td><td>integer</td><td>Number of entries that follow.</td></tr>
+<tr><td>Certificate hash</td><td>wide string, hex, zero-terminated</td><td>The hash of the certificate that signs the service binaries: a digest of the certificate's DER <code>TBSCertificate</code> (the TBS hash). The vendor tool's verbose certificate dump shows it.</td></tr>
+<tr><td>Algorithm</td><td>integer</td><td><code>0x8004</code> SHA-1, <code>0x800C</code> SHA-256, <code>0x800D</code> SHA-384, <code>0x800E</code> SHA-512 (the <code>CALG_*</code> values). The value, not the name.</td></tr>
+<tr><td>EKU</td><td>wide string, zero-terminated</td><td>Optional; <code>L"\0"</code> for none. Up to three OIDs separated by <code>;</code>, combined with AND: the signing certificate must carry every one. Each OID string is at most 63 characters plus the terminator. The code-signing EKU <code>1.3.6.1.5.5.7.3.3</code> must be in the chain and must <strong>not</strong> be listed.</td></tr>
+</tbody>
+</table>
+</div>
+<p>If the service binaries are dual-signed (a public code-signing certificate plus a private CA
+certificate with a product EKU), only the private CA certificate goes in the resource. When the
+signing certificate changes, a new ELAM driver must ship with the new hash. A private CA with long
+validity avoids frequent driver releases.</p>
+<h3 id="12-registration"><a class="header" href="#12-registration">1.2 Registration</a></h3>
+<ul>
+<li><strong>At boot.</strong> The OS extracts the resource from the ELAM driver as it loads and registers the
+certificate information.</li>
+<li><strong>Without a reboot.</strong> An installer opens the ELAM driver file (<code>FILE_READ_DATA</code>, share read) and
+calls <code>InstallELAMCertificateInfo(handle)</code>. The OS checks that the driver is properly signed and
+registers the resource. It fails if the driver's signature does not meet the ELAM requirements.</li>
+</ul>
+<h3 id="13-launching-the-service-protected"><a class="header" href="#13-launching-the-service-protected">1.3 Launching the service protected</a></h3>
+<ol>
+<li><code>CreateService</code>, then <code>SetServiceObjectSecurity</code>.</li>
+<li><code>ChangeServiceConfig2(service, SERVICE_CONFIG_LAUNCH_PROTECTED, &amp;info)</code> with
+<code>info.dwLaunchProtected = SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT</code>.
+Values: <code>SERVICE_CONFIG_LAUNCH_PROTECTED</code> = 12, <code>SERVICE_LAUNCH_PROTECTED_NONE</code> = 0,
+<code>SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT</code> = 3. <code>palisade_agent::ppl</code> holds the same constants
+and checks them against the SDK bindings at compile time on Windows.</li>
+<li><code>StartService</code>. The service control manager asks code integrity to check the binary's signer
+against the registered certificate information. It fails if registration has not happened.
+The code integrity operational event log says why, including which DLLs were refused.</li>
+</ol>
+<p>A protected service may start <strong>child processes at the same level</strong> with
+<code>PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL</code> = <code>PROTECTION_LEVEL_SAME</code> and <code>CREATE_PROTECTED_PROCESS</code>;
+their binaries must be signed with the registered certificate, and the signature must chain to a
+known root (a bare self-signed certificate does not work for children).</p>
+<h3 id="14-signing-rules-for-everything-that-loads"><a class="header" href="#14-signing-rules-for-everything-that-loads">1.4 Signing rules for everything that loads</a></h3>
+<ul>
+<li>The service EXE must be signed with SHA-256 <strong>file and page hashes</strong> (<code>/fd sha256 /ph</code>).
+Certificates may still be SHA-1, but the file hashes must be SHA-256.</li>
+<li>Every non-Windows DLL loaded into the process must be signed with the registered certificate,
+<strong>or</strong> listed in a catalog file signed with it and installed with the service (<code>MakeCat</code>, sign
+the catalog, add it with <code>CryptCATAdminAddCatalog</code>). Third-party DLLs can be covered this way
+without re-signing them.</li>
+<li>On the first OS release with the feature, the chain had to end at a root known to driver
+verification, or include its root.</li>
+</ul>
+<h3 id="15-what-a-protected-process-cannot-load-or-do"><a class="header" href="#15-what-a-protected-process-cannot-load-or-do">1.5 What a protected process cannot load or do</a></h3>
+<ul>
+<li><strong>Scripting engines are refused</strong>, directly or indirectly: <code>scrobj.dll</code>, <code>scrrun.dll</code>,
+<code>jscript.dll</code>, <code>jscript9.dll</code>, <code>vbscript.dll</code>. Signature checks of script files through the OS
+trust API load them, so they fail inside a protected process.</li>
+<li><strong>Layered Winsock providers, shell extensions and other in-process plug-ins</strong> load only if they
+meet the signing level. In practice third-party layered providers do not load, and the agent's
+sockets bypass them. Organisations that rely on a layered provider for traffic inspection see
+no agent traffic through it.</li>
+<li><strong>No user interface.</strong> A process with a window cannot be protected. Palisade's tray is a
+separate process already.</li>
+<li><strong>TLS through the OS's security package</strong> needed a later OS release (it was unavailable before
+the 2017 spring feature update). Palisade uses its own TLS stack (<code>rustls</code>), so this does not
+apply, but the OS root store read for <code>pinned+os</code> goes through system DLLs, which are allowed.</li>
+<li><strong>No user-mode debugging, injection or memory writes</strong> by unprotected callers, administrators and
+SYSTEM included. Only a kernel debugger can debug the process, and it can read the process's
+<code>_PS_PROTECTION</code> (type 1, signer 3 for antimalware light).</li>
+<li><strong>Service control is limited</strong> to <code>start</code>, <code>qc</code>, <code>interrogate</code>, <code>sdshow</code> and <code>config start= auto</code>.
+Stop, delete, other configuration changes, recovery actions and privilege changes are refused
+for an unprotected caller.</li>
+</ul>
+<h2 id="2-can-an-open-source-project-get-an-elam-driver-signed"><a class="header" href="#2-can-an-open-source-project-get-an-elam-driver-signed">2. Can an open-source project get an ELAM driver signed?</a></h2>
+<p>ELAM drivers are signed only through <strong>the OS vendor's antimalware partner program</strong>. The
+documented membership criteria, read on 2026-12-11, are that the applicant:</p>
+<ol>
+<li>is an organisation that develops antimalware technology, with a <strong>commercially available</strong>
+product giving real-time protection that <strong>detects, prevents and remediates</strong> malicious
+software;</li>
+<li>develops and distributes the updates that keep that product compatible with the OS;</li>
+<li>is active in the antimalware industry with a positive reputation, shown by conference
+participation, industry-body membership or analyst and test reports;</li>
+<li>signs a non-disclosure agreement and a programme licence agreement, and stays active in the
+programme;</li>
+<li>meets the programme's requirements, including signing through the OS vendor's cloud
+code-signing service; and</li>
+<li>holds a certification from a <strong>recognised independent antimalware test laboratory</strong>, obtained
+within the last 12 months and renewed every year.</li>
+</ol>
+<p>Applications are reviewed monthly and not every applicant is accepted.</p>
+<p><strong>Outcome: no route for Palisade.</strong> It is a non-commercial, educational, single-maintainer
+application control project (<a href="#0014-educational-scope-statement">ADR 0014</a>), not a
+detection-and-remediation product, and it has no test-lab certification. Nothing in the criteria
+excludes open-source code as such, so an organisation that builds a qualifying product on
+Palisade could sign its own ELAM driver. That is what the opt-in <code>ppl</code> scaffold is for.</p>
+<h2 id="3-interaction-with-the-8-minifilter"><a class="header" href="#3-interaction-with-the-8-minifilter">3. Interaction with the #8 minifilter</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Topic</th><th>Minifilter (#8)</th><th>ELAM driver (<code>palisade-elam</code>)</th></tr>
+</thead>
+<tbody>
+<tr><td>Purpose</td><td>Enforcement and handle protection</td><td>Only declares the certificate; no callbacks, no logic</td></tr>
+<tr><td>Load order</td><td>Filter manager, by <strong>altitude</strong> in the band for its load-order group; an altitude is allocated by the OS vendor on request</td><td>Boot-start, before other boot drivers; no altitude</td></tr>
+<tr><td>Production signing</td><td>Attestation signing through the hardware developer portal (client SKUs, needs an extended-validation certificate) or full hardware certification (needed for server SKUs) (#112)</td><td>Only through the antimalware partner program; the signature carries the early-launch EKU (<code>1.3.6.1.4.1.311.61.4.1</code>)</td></tr>
+<tr><td>Lab signing</td><td>Test signing on a throwaway VM</td><td>Test signing on a throwaway VM</td></tr>
+<tr><td>Same binary?</td><td>No. ELAM drivers are restricted to early-launch behaviour, so the minifilter cannot also be the ELAM driver</td><td></td></tr>
+</tbody>
+</table>
+</div>
+<p>With PPL on, the minifilter's handle-stripping callbacks (#220 <code>moderate</code> and <code>strong</code>) are
+redundant for the agent process itself, because the OS already denies those rights to
+unprotected callers, but they still protect the watchdog, files and registry keys, which PPL does
+not cover. Both drivers build in the same driver workspace (#8) with the Windows Driver Kit.</p>
+<h2 id="4-server-core-arm64-and-hvci"><a class="header" href="#4-server-core-arm64-and-hvci">4. Server Core, ARM64 and HVCI</a></h2>
+<ul>
+<li><strong>Server Core.</strong> Protected services and ELAM have been supported on server releases since the
+2013 server release. The agent service has no UI, so nothing changes. Server SKUs need fully
+certified drivers for the minifilter (#112); the ELAM driver's signature comes from the partner
+program either way. <strong>(spike)</strong>: run the control matrix on a Server Core VM.</li>
+<li><strong>ARM64.</strong> The ELAM driver must be built for ARM64 natively, and the ARM64 agent binaries signed
+the same way. Emulated x64 binaries cannot be protected services. <strong>(spike)</strong>: run on an ARM64 VM.</li>
+<li><strong>Hypervisor-enforced code integrity (HVCI).</strong> Both drivers must be HVCI-compatible (no
+writable-and-executable memory; the WDK defaults are). HVCI makes it harder to load unsigned
+kernel code, but a vulnerable signed driver with arbitrary kernel write can still clear a
+process's protection, which is data, not code. R-02 is unchanged. <strong>(spike)</strong>: run with HVCI on.</li>
+</ul>
+<h2 id="5-impact-on-the-agent"><a class="header" href="#5-impact-on-the-agent">5. Impact on the agent</a></h2>
+<h3 id="binaries-and-dlls"><a class="header" href="#binaries-and-dlls">Binaries and DLLs</a></h3>
+<ul>
+<li>The agent links the C runtime statically (<code>+crt-static</code>, <code>.cargo/config.toml</code>) and <code>dist</code>
+fails if an executable imports a C-runtime DLL. So the agent imports only OS DLLs, and only the
+agent's own executables need the declared signature. No catalog is needed for the shipped build.
+<strong>(spike)</strong>: confirm with the code integrity log that nothing is refused.</li>
+<li>The agent calls the OS trust API for signatures (<code>palisade-fileid</code> <code>os-trust</code>). For script files
+this would load a refused scripting engine. In a protected build those checks must move to the
+unprotected helper (see "guardian and helper" below), or be done with Palisade's own
+Authenticode parser, which needs no OS DLLs.</li>
+<li>Third-party ETW providers or consumers, layered Winsock providers and any plug-in DLL are out.</li>
+</ul>
+<h3 id="logging-and-etw"><a class="header" href="#logging-and-etw">Logging and ETW</a></h3>
+<ul>
+<li><code>tracing</code> to the agent's own log file and to the Windows Event Log goes through system DLLs and
+is expected to work. <strong>(spike)</strong></li>
+<li>The process monitor's real-time kernel ETW session (#59) is expected to keep working, because
+consuming a session needs privileges, not a protection level. <strong>(spike)</strong></li>
+</ul>
+<h3 id="crash-dumps-and-diagnostics"><a class="header" href="#crash-dumps-and-diagnostics">Crash dumps and diagnostics</a></h3>
+<ul>
+<li>Unprotected tools cannot read a protected process's memory, so user-mode dumps from Task
+Manager, debuggers or the OS's dump utilities fail. The agent already opts its executable out
+of error-reporting dumps to keep secrets out of them (#227). Diagnosis of a protected agent
+relies on its own logs, <code>pal agent diag collect</code>, and a kernel debugger on a lab VM.</li>
+<li>Breaking into the kernel debugger when a DLL fails the signature check needs the code integrity
+<code>DebugFlags</code> value <code>0x400</code> set, with a kernel debugger attached. Lab VMs only.</li>
+</ul>
+<h3 id="updater-and-installer"><a class="header" href="#updater-and-installer">Updater and installer</a></h3>
+<ul>
+<li>The installer cannot stop a protected service, change its configuration or delete it. The
+existing <code>--unlock-stop</code> hand-over (#222) is the model: the protected service redeems a
+verified, single-use token, clears its own launch protection, and stops itself. Then the
+package replaces files, re-registers the ELAM certificate information, restores the protection
+and starts the service. The order is fixed in <code>palisade_agent::ppl::servicing_plan</code> and tested.</li>
+<li><code>msiexec</code> and the installer's <code>sc.exe</code> custom actions (recovery actions, required privileges)
+would fail against a protected service, so they run only while it is unprotected.</li>
+<li>A signing-certificate change needs a new ELAM driver, shipped and registered <strong>before</strong> the
+re-signed agent, or the new agent will not start.</li>
+</ul>
+<h3 id="guardian-and-helper"><a class="header" href="#guardian-and-helper">Guardian and helper</a></h3>
+<p>Keep the protected part small: a protected <strong>guardian</strong> that holds keys, talks to the driver and
+enforces, and an unprotected <strong>helper</strong> for heavy parsing (installers, archives, script
+signatures) and anything that needs DLLs outside the signed set. That also shrinks the parser
+attack surface inside the protected process. This split is follow-up work, only if the opt-in is
+productionised.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/spikes/ppl/requirements.md"><code>docs/spikes/ppl/requirements.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="clean-uninstall-and-update-of-a-protected-agent-221"><a class="header" href="#clean-uninstall-and-update-of-a-protected-agent-221">Clean uninstall and update of a protected agent (#221)</a></h1>
+<p>An unprotected process, even one running as SYSTEM, cannot stop a protected service, change its
+configuration or delete it. So a protected agent must take part in its own removal. This checklist
+is the procedure, and the guardrails that keep a protected agent removable. The order is the one
+<code>palisade_agent::ppl::servicing_plan</code> produces and its unit tests check
+(<a href="#0021-protected-process-light-and-early-launch-antimalware">ADR 0021</a>).</p>
+<blockquote>
+<p>Run this on the <strong>throwaway VM</strong> only. Record each step's result in <a href="#ppl-spike-results-221">results.md</a>.</p>
+</blockquote>
+<h2 id="before-you-start"><a class="header" href="#before-you-start">Before you start</a></h2>
+<ul>
+<li><input disabled="" type="checkbox"> Snapshot the VM.</li>
+<li><input disabled="" type="checkbox"> Have a #222 unlock token for the device with the <code>uninstall</code> operation (for removal) or
+<code>stop</code> (for an update). A protected agent <strong>refuses</strong> both without one.</li>
+<li><input disabled="" type="checkbox"> <code>sc.exe qprotection PalisadeAgent</code> reports <code>ANTIMALWARE_LIGHT</code> (and <code>verify-ppl.ps1     -Expect Protected</code> passes).</li>
+</ul>
+<h2 id="uninstall"><a class="header" href="#uninstall">Uninstall</a></h2>
+<ol>
+<li><input disabled="" type="checkbox"> <strong>Redeem the token inside the service.</strong> Run the installer's removal
+(<code>msiexec /x &lt;package&gt; UNLOCK_TOKEN=&lt;token&gt;</code>). Its <code>--unlock-uninstall</code> hand-over signals
+the running service, which verifies and redeems the token itself.</li>
+<li><input disabled="" type="checkbox"> <strong>The service clears its own protection.</strong> Inside the service:
+<code>ChangeServiceConfig2(SERVICE_CONFIG_LAUNCH_PROTECTED, SERVICE_LAUNCH_PROTECTED_NONE)</code>.
+Check: <code>sc.exe qprotection PalisadeAgent</code> now reports <code>NONE</code>.</li>
+<li><input disabled="" type="checkbox"> <strong>The service stops itself.</strong> Check: <code>sc.exe query PalisadeAgent</code> is <code>STOPPED</code>.</li>
+<li><input disabled="" type="checkbox"> <strong>The installer removes the service and files.</strong> The package's normal removal, recovery
+actions included, works now that the service is unprotected.</li>
+<li><input disabled="" type="checkbox"> <strong>Remove the ELAM driver last.</strong> Delete its service entry and file, then reboot. Removing it
+before step 4 would leave a protected service registered that can no longer start.</li>
+<li><input disabled="" type="checkbox"> <strong>Check nothing is left:</strong> no <code>PalisadeAgent</code> or ELAM driver service, no files under
+<code>%ProgramFiles%\Palisade</code>, <code>%ProgramData%\Palisade</code> purged unless <code>KEEPDATA=1</code>, and
+<code>HKLM\SOFTWARE\Palisade\Agent</code> gone (including <code>EnablePpl</code>).</li>
+</ol>
+<h2 id="update"><a class="header" href="#update">Update</a></h2>
+<ol>
+<li><input disabled="" type="checkbox"> Redeem a <code>stop</code> token inside the service (the installer's <code>--unlock-stop</code> hand-over).</li>
+<li><input disabled="" type="checkbox"> The service clears its own protection and stops.</li>
+<li><input disabled="" type="checkbox"> The installer replaces the binaries.</li>
+<li><input disabled="" type="checkbox"> The installer registers the ELAM certificate information again
+(<code>InstallELAMCertificateInfo</code> on the installed ELAM driver), in case the signer changed. If
+the signing certificate changed, the new ELAM driver must be installed <strong>first</strong>.</li>
+<li><input disabled="" type="checkbox"> The installer sets the launch protection to antimalware light again and starts the service.</li>
+<li><input disabled="" type="checkbox"> <code>verify-ppl.ps1 -Expect Protected</code> passes on the new version.</li>
+</ol>
+<h2 id="recovery-when-something-goes-wrong"><a class="header" href="#recovery-when-something-goes-wrong">Recovery when something goes wrong</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Symptom</th><th>Cause</th><th>Recovery</th></tr>
+</thead>
+<tbody>
+<tr><td>The service will not start after an update; the code integrity log shows a refused image</td><td>A binary or DLL not signed with the registered certificate, or the ELAM registration does not match the new signer</td><td>Boot to Safe Mode (the agent registers under <code>SafeBoot</code>), or from the snapshot. The ELAM driver does not classify boot drivers, so a broken registration never stops the OS booting.</td></tr>
+<tr><td>The agent cannot be stopped and no token is available</td><td>Working as intended</td><td>Issue a token from the server (#222). Without the server, boot other media and remove the service registry key and the ELAM driver offline.</td></tr>
+<tr><td><code>msiexec /x</code> fails with the service still protected</td><td>The token was missing, wrong, or already used</td><td>Fix the token and retry. Nothing was removed: the installer's transaction rolls back.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="guardrails-tested-in-ci"><a class="header" href="#guardrails-tested-in-ci">Guardrails (tested in CI)</a></h2>
+<ul>
+<li>Default off: no build publishes <code>ppl</code>, and <code>PALISADE_ENABLE_PPL</code> defaults to <code>0</code>.</li>
+<li>Invalid <code>PALISADE_ENABLE_PPL</code> values are refused by the installer and treated as <code>0</code> by the agent.</li>
+<li>A protected agent's servicing plan always starts with redeeming a token for the right operation,
+then clearing its own protection, then stopping, all inside the service. The installer's steps
+come after, and an uninstall removes the ELAM driver last.</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/spikes/ppl/clean-uninstall.md"><code>docs/spikes/ppl/clean-uninstall.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="ppl-spike-results-221"><a class="header" href="#ppl-spike-results-221">PPL spike results (#221)</a></h1>
+<p><strong>Status: not yet measured.</strong> Every measurement here needs a local throwaway Windows VM with
+Secure Boot off and <code>bcdedit /set testsigning on</code>, a test-signed ELAM driver built with the
+Windows Driver Kit, and the agent test-signed for it. CI runners never enable test signing, so
+none of this can run in CI. The runs are follow-up work on #221; the decision in
+<a href="#0021-protected-process-light-and-early-launch-antimalware">ADR 0021</a> does not wait for them.</p>
+<p>Fill in each table from a run of <a href="#running-the-spike">the harness</a>, and commit the JSON
+output of <code>verify-ppl.ps1</code>, the code integrity operational log export and any screenshots next to
+this file.</p>
+<h2 id="environment"><a class="header" href="#environment">Environment</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Item</th><th>Value</th></tr>
+</thead>
+<tbody>
+<tr><td>Date</td><td></td></tr>
+<tr><td>OS build and edition</td><td></td></tr>
+<tr><td>Architecture</td><td></td></tr>
+<tr><td>HVCI</td><td>on / off</td></tr>
+<tr><td>Agent commit</td><td></td></tr>
+<tr><td>ELAM driver commit and signer TBS hash</td><td></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="control-matrix"><a class="header" href="#control-matrix">Control matrix</a></h2>
+<p><code>verify-ppl.ps1</code> asserts each attempt <strong>fails with PPL on</strong> and <strong>succeeds with PPL off</strong>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Attempt (as elevated administrator)</th><th>PPL off (control)</th><th>PPL on</th></tr>
+</thead>
+<tbody>
+<tr><td><code>taskkill /f /pid &lt;agent&gt;</code></td><td></td><td></td></tr>
+<tr><td><code>OpenProcess(PROCESS_TERMINATE)</code></td><td></td><td></td></tr>
+<tr><td><code>OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION)</code> (injection prerequisite)</td><td></td><td></td></tr>
+<tr><td><code>OpenProcess(PROCESS_CREATE_THREAD)</code> (injection prerequisite)</td><td></td><td></td></tr>
+<tr><td><code>DebugActiveProcess</code> (debugger attach)</td><td></td><td></td></tr>
+<tr><td><code>sc.exe stop PalisadeAgent</code></td><td></td><td></td></tr>
+<tr><td><code>sc.exe config PalisadeAgent start= disabled</code></td><td></td><td></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="dll-loads"><a class="header" href="#dll-loads">DLL loads</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Check</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td>Code integrity operational log: refused images while the agent runs its subsystems</td><td></td></tr>
+<tr><td>Imports of every agent executable (only OS DLLs expected, static C runtime)</td><td></td></tr>
+<tr><td><code>tracing</code> file log and Event Log channel work</td><td></td></tr>
+<tr><td>Process monitor ETW session works</td><td></td></tr>
+<tr><td>Signature check of a script file in-process (expected to fail: refused scripting engine)</td><td></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="timing"><a class="header" href="#timing">Timing</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Measure</th><th>PPL off</th><th>PPL on</th></tr>
+</thead>
+<tbody>
+<tr><td><code>sc start</code> to <code>RUNNING</code> (median of 5)</td><td></td><td></td></tr>
+<tr><td>Boot to agent <code>RUNNING</code> (median of 3)</td><td></td><td></td></tr>
+<tr><td>Boot time to logon screen (median of 3)</td><td></td><td></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="clean-uninstall-and-update"><a class="header" href="#clean-uninstall-and-update">Clean uninstall and update</a></h2>
+<p>Record each step of <a href="#clean-uninstall-and-update-of-a-protected-agent-221">clean-uninstall.md</a>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Step</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td>Uninstall refused without a token</td><td></td></tr>
+<tr><td>Uninstall with an <code>uninstall</code> token</td><td></td></tr>
+<tr><td>Nothing left after uninstall</td><td></td></tr>
+<tr><td>Update with a <code>stop</code> token</td><td></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="server-core-arm64-hvci"><a class="header" href="#server-core-arm64-hvci">Server Core, ARM64, HVCI</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Configuration</th><th>Control matrix passes</th></tr>
+</thead>
+<tbody>
+<tr><td>Server Core</td><td></td></tr>
+<tr><td>ARM64</td><td></td></tr>
+<tr><td>HVCI on</td><td></td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/spikes/ppl/results.md"><code>docs/spikes/ppl/results.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="hardening-guide"><a class="header" href="#hardening-guide">Hardening guide</a></h1>
 <p>Palisade is educational software and <strong>must not protect production systems</strong>. This page is about
@@ -20862,7 +21501,7 @@ addressed. Wording is summarised; the ISM itself is authoritative.</p>
 <tbody>
 <tr><td>ISM-0585</td><td>Each event records the date and time, user or process, file name, description and host.</td><td>The canonical event schema (<a href="#palisade-canonical-event">event reference</a>); <code>Event::ism_0585_gaps</code> and the mapping loader check every decision event.</td></tr>
 <tr><td>ISM-0843, ISM-1490, ISM-1656</td><td>Application control on workstations and servers.</td><td><a href="#essential-eight-application-control">Essential Eight</a>.</td></tr>
-<tr><td>ISM-0846</td><td>Users cannot disable or bypass application control.</td><td><a href="#palisade-threat-model-and-security-architecture">Threat model</a>; ADR <a href="#0012-fail-open-versus-fail-closed-defaults">0012</a> and <a href="#0013-protected-process-light-feasibility">0013</a>.</td></tr>
+<tr><td>ISM-0846</td><td>Users cannot disable or bypass application control.</td><td><a href="#palisade-threat-model-and-security-architecture">Threat model</a>; ADR <a href="#0012-fail-open-versus-fail-closed-defaults">0012</a> and <a href="#0021-protected-process-light-and-early-launch-antimalware">0021</a>.</td></tr>
 <tr><td>ISM-0955</td><td>Hash, publisher or path rules.</td><td><a href="#identities">Identities</a>.</td></tr>
 <tr><td>ISM-0988</td><td>An accurate time source.</td><td>Events record whether the agent's clock is synchronised (<code>clock_synced</code>, <code>agent.clock_unsynced</code>); <a href="#palisade-threat-model-and-security-architecture">threat model</a>.</td></tr>
 <tr><td>ISM-1175</td><td>Privileged accounts are blocked from the internet, email and web.</td><td><a href="#palisade-threat-model-and-security-architecture">Threat model</a> (the console and server administrators).</td></tr>
@@ -20893,7 +21532,7 @@ are welcome, and are reviewed on a best-effort basis (see <a href="#support">SUP
 <a href="#responsible-use">responsible-use statement</a>.</p>
 <p><strong>Security vulnerabilities, including bypasses, are never reported in issues or pull requests.</strong>
 Use <a href="#security-policy">SECURITY.md</a>.</p>
-<h2 id="before-you-start"><a class="header" href="#before-you-start">Before you start</a></h2>
+<h2 id="before-you-start-1"><a class="header" href="#before-you-start-1">Before you start</a></h2>
 <ul>
 <li>For anything larger than a small fix, comment on the issue first, or open one, so the work is
 not duplicated and the design is agreed before you write code.</li>
@@ -25005,6 +25644,7 @@ block it.</p>
 <tr><td><code>LOGLEVEL</code></td><td>Initial log level: <code>error</code>, <code>warn</code>, <code>info</code>, <code>debug</code> or <code>trace</code></td></tr>
 <tr><td><code>ALLOWCUSTOMDIR</code></td><td><code>1</code>: allow overriding the install directory with <code>INSTALLDIR</code> (hardened SYSTEM/Administrators ACL is enforced on the custom directory)</td></tr>
 <tr><td><code>INSTALLDIR</code></td><td>Custom installation directory; refused unless <code>ALLOWCUSTOMDIR=1</code></td></tr>
+<tr><td><code>PALISADE_ENABLE_PPL</code></td><td><code>0</code> (default) or <code>1</code>: ask for protected process light. Any other value is refused. Only an agent built with the <code>ppl</code> feature honours <code>1</code>, and published releases never are (<a href="#0021-protected-process-light-and-early-launch-antimalware">ADR 0021</a>)</td></tr>
 <tr><td><code>UNLOCK_TOKEN</code></td><td>Break-glass unlock token from the server, needed to upgrade, downgrade, repair or remove an enrolled agent (<a href="#stop-and-uninstall-protection">Stop and uninstall protection</a>). Hidden like the enrolment token</td></tr>
 <tr><td><code>ALLOW_UNINSTALL</code></td><td>Another name for <code>UNLOCK_TOKEN</code>. Hidden</td></tr>
 <tr><td><code>ADD_TO_PATH</code></td><td><code>1</code>: add the install folder (and <code>pal.exe</code>) to the system <code>PATH</code></td></tr>

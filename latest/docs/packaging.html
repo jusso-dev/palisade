@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-df957328.js";
+            window.path_to_searchindex_js = "../searchindex-1bc1a556.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-e1e50b9a.js"></script>
+        <script src="../toc-39fc838b.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -401,6 +401,7 @@ block it.</p>
 <tr><td><code>LOGLEVEL</code></td><td>Initial log level: <code>error</code>, <code>warn</code>, <code>info</code>, <code>debug</code> or <code>trace</code></td></tr>
 <tr><td><code>ALLOWCUSTOMDIR</code></td><td><code>1</code>: allow overriding the install directory with <code>INSTALLDIR</code> (hardened SYSTEM/Administrators ACL is enforced on the custom directory)</td></tr>
 <tr><td><code>INSTALLDIR</code></td><td>Custom installation directory; refused unless <code>ALLOWCUSTOMDIR=1</code></td></tr>
+<tr><td><code>PALISADE_ENABLE_PPL</code></td><td><code>0</code> (default) or <code>1</code>: ask for protected process light. Any other value is refused. Only an agent built with the <code>ppl</code> feature honours <code>1</code>, and published releases never are (<a href="adr/0021-protected-process-light.html">ADR 0021</a>)</td></tr>
 <tr><td><code>UNLOCK_TOKEN</code></td><td>Break-glass unlock token from the server, needed to upgrade, downgrade, repair or remove an enrolled agent (<a href="#stop-and-uninstall-protection">Stop and uninstall protection</a>). Hidden like the enrolment token</td></tr>
 <tr><td><code>ALLOW_UNINSTALL</code></td><td>Another name for <code>UNLOCK_TOKEN</code>. Hidden</td></tr>
 <tr><td><code>ADD_TO_PATH</code></td><td><code>1</code>: add the install folder (and <code>pal.exe</code>) to the system <code>PATH</code></td></tr>

@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-df957328.js";
+            window.path_to_searchindex_js = "../../searchindex-1bc1a556.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-e1e50b9a.js"></script>
+        <script src="../../toc-39fc838b.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -492,6 +492,7 @@ signer = "Example OS Publisher"         # optional: the image's signature publis
 <ul>
 <li><code>test-util</code>: the fake agent (<code>--simulate</code>) and the <code>simulate</code> module, built on <code>palisade-core</code>'s platform mocks. For development builds only, never a release build (<a href="../../docs/workspace.html#feature-flags">docs/workspace.md</a>). Without it, <code>--simulate</code> exits with a message saying how to build it.</li>
 <li><code>fault-inject</code>: deterministic fault-injection hooks (<code>enforcement::fault_inject</code>) for supervisor panic and restart resilience tests (#56). For development and test builds only, never enabled in release builds.</li>
+<li><code>ppl</code>: optional protected process light (<a href="../../docs/adr/0021-protected-process-light.html">ADR 0021</a>, #221). Off by default and never in a published release. Only for organisations that sign their own early-launch antimalware driver; protection also needs the install property <code>PALISADE_ENABLE_PPL=1</code>. See the <code>ppl</code> module and <a href="../../docs/spikes/ppl/index.html">the spike notes</a>.</li>
 </ul>
 <h2 id="stability"><a class="header" href="#stability">Stability</a></h2>
 <p>Unstable and not published. Anything may change.</p>

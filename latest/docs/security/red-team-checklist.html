@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-df957328.js";
+            window.path_to_searchindex_js = "../../searchindex-1bc1a556.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-e1e50b9a.js"></script>
+        <script src="../../toc-39fc838b.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -229,7 +229,10 @@ configured custom kernel signer (<code>#85</code>).</li>
 through the OS vendor's antimalware partner program, which is generally unavailable to an
 independent educational open-source project. Without PPL, a local administrator with SYSTEM or
 debug privilege can ultimately stop or inject into the user-mode service (<code>R-01</code>, <code>R-06</code>);
-signed OS-native Code Integrity policies with Secure Boot remain the primary backstop.</li>
+signed OS-native Code Integrity policies with Secure Boot remain the primary backstop.
+<a href="../adr/0021-protected-process-light.html">ADR 0021</a> records the decision: published builds never
+enable PPL, and an opt-in (<code>ppl</code> build, <code>PALISADE_ENABLE_PPL=1</code>) exists for organisations that
+sign their own ELAM driver (<a href="../spikes/ppl/index.html">spike notes</a>).</li>
 <li><strong>Never kill-after-start by default (<code>#113</code>, ADR 0002)</strong>: When neither the driver nor OS-native
 Code Integrity is available, Palisade runs in detect-only mode and marks the host
 <code>detect_only_not_protected</code>. Opt-in <code>post_start_terminate</code> explicitly emits
@@ -473,7 +476,7 @@ Record completed release exercises under <code>docs/security/reviews/&lt;version
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../../docs/book/src/security/hardening.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../../docs/spikes/ppl/index.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -487,7 +490,7 @@ Record completed release exercises under <code>docs/security/reviews/&lt;version
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../../docs/book/src/security/hardening.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../../docs/spikes/ppl/index.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

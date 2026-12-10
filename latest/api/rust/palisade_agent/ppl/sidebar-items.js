@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILT_WITH_PPL","INSTALL_PROPERTY","SERVICE_CONFIG_LAUNCH_PROTECTED","SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT","SERVICE_LAUNCH_PROTECTED_NONE","SETTINGS_VALUE"],"enum":["PplRequest","Protection","Refused","Servicing","Step","Unprotected"],"fn":["decide","servicing_plan"],"struct":["InvalidPplValue"]};
