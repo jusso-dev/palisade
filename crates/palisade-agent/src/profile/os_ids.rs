@@ -166,3 +166,63 @@ pub const LEGACY_MSI_SCRIPT_CHANNEL: &str = "Microsoft-Windows-AppLocker/MSI and
 pub const SMA_DLL_NAME: &str = "System.Management.Automation.dll";
 /// Canonical PowerShell native-image automation runtime DLL name (#94).
 pub const SMA_NI_DLL_NAME: &str = "System.Management.Automation.ni.dll";
+/// UAC and other machine security options set by Group Policy (#210).
+pub const UAC_POLICY_SYSTEM: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+/// Windows PowerShell Module Logging module list (#210, ISM-1623).
+pub const PS_MODULE_LOGGING_NAMES_POLICY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging\ModuleNames";
+/// Protected event logging policy key (#210, ISM-1624).
+pub const PROTECTED_EVENT_LOGGING_POLICY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows\EventLog\ProtectedEventLogging";
+/// Virtualisation-based security configuration key (#210).
+pub const DEVICE_GUARD: &str = r"SYSTEM\CurrentControlSet\Control\DeviceGuard";
+/// Hypervisor-enforced code integrity (memory integrity) scenario key (#210, ISM-1896).
+pub const DEVICE_GUARD_HVCI_SCENARIO: &str =
+    r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
+/// Virtualisation-based security Group Policy key (#210, ISM-1896, ISM-1686).
+pub const DEVICE_GUARD_POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\DeviceGuard";
+/// Local Security Authority configuration key (#210, ISM-1861, ISM-1686).
+pub const LSA: &str = r"SYSTEM\CurrentControlSet\Control\Lsa";
+/// Credential delegation Group Policy key (#210, ISM-1897).
+pub const CREDENTIALS_DELEGATION_POLICY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation";
+/// UEFI Secure Boot state key (#210).
+pub const SECURE_BOOT_STATE: &str = r"SYSTEM\CurrentControlSet\Control\SecureBoot\State";
+/// OS attack-surface-reduction rule states set by Group Policy (#210, ISM-1667..1670).
+pub const ASR_RULES_POLICY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR\Rules";
+/// Per-user office suite word processor security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_WORD_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\Word\Security";
+/// Per-user office suite spreadsheet security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_EXCEL_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\Excel\Security";
+/// Per-user office suite presentation security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_POWERPOINT_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\PowerPoint\Security";
+/// Per-user office suite database security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_ACCESS_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\Access\Security";
+/// Per-user office suite diagramming security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_VISIO_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\Visio\Security";
+/// Per-user office suite shared security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_COMMON_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\Common\Security";
+/// OS attack-surface-reduction Group Policy key holding the feature switch (#210).
+pub const ASR_POLICY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR";
+/// Office suite install root, present when the suite is installed (#210).
+pub const OFFICE_INSTALL_ROOT: &str = r"SOFTWARE\Microsoft\Office\16.0\Common\InstallRoot";
+/// Office suite streaming-install configuration key (#210).
+pub const OFFICE_STREAMING_INSTALL: &str = r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration";
+/// Local account records in the security accounts database, by RID in
+/// eight-digit uppercase hex (SYSTEM only; #210).
+pub const SAM_ACCOUNT_USERS: &str = r"SAM\SAM\Domains\Account\Users";
+/// Local administrator password management state from the device
+/// management channel (#210, ISM-1685).
+pub const LOCAL_ADMIN_PASSWORD_CSP: &str = r"SOFTWARE\Microsoft\Policies\LAPS";
+/// Local administrator password management Group Policy key (#210, ISM-1685).
+pub const LOCAL_ADMIN_PASSWORD_POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\LAPS";
+/// Legacy local administrator password management Group Policy key (#210, ISM-1685).
+pub const LOCAL_ADMIN_PASSWORD_LEGACY_POLICY: &str = r"SOFTWARE\Policies\Microsoft Services\AdmPwd";

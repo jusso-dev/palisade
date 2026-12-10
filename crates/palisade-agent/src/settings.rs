@@ -110,6 +110,7 @@ struct PolicySettingsToml {
     runtime: Option<crate::config::RuntimeLayer>,
     log: Option<crate::config::LogLayer>,
     local_events: Option<crate::config::LocalEventsLayer>,
+    compliance: Option<crate::config::ComplianceLayer>,
 }
 
 impl PolicySettings {
@@ -178,6 +179,7 @@ impl PolicySettings {
                 log: parsed.log,
                 local_events: parsed.local_events,
                 capture_station: None,
+                compliance: parsed.compliance,
             },
             allow_local_overrides: parsed.allow_local_overrides,
             advanced: parsed.advanced,

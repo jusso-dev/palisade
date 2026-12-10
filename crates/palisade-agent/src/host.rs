@@ -766,6 +766,8 @@ fn with_events(
         health
     });
     let events_for_comms = Arc::clone(&events);
+    #[cfg(windows)]
+    let events_for_compliance = events.intake();
     #[cfg(any(windows, test))]
     let admin_intake = events.intake();
     #[cfg(any(windows, test))]
@@ -786,6 +788,18 @@ fn with_events(
         mode,
         health,
     ];
+    // Endpoint compliance probes (#210): read-only, Windows OS backends.
+    #[cfg(windows)]
+    if monitor_os && loaded.config.compliance.enabled {
+        subsystems.push(Arc::new(
+            crate::probes::subsystem::ComplianceSubsystem::new(
+                crate::probes::subsystem::ProbeBackends::windows(),
+                Arc::new(events_for_compliance),
+                Arc::new(SystemClock),
+                loaded.config.compliance.interval_hours,
+            ),
+        ));
+    }
     #[cfg(windows)]
     let admin_monitor = monitor.clone();
     #[cfg(windows)]
