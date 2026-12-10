@@ -319,6 +319,7 @@ async fn execute_group_run(
                     malicious_files: Some(&matching.malicious_files),
                     provenance: None,
                     reference_baseline: None,
+                    reputation: None,
                 },
                 &settings,
             );
@@ -874,6 +875,7 @@ async fn investigate_group(
                     malicious_files: Some(&matching.malicious_files),
                     provenance: None,
                     reference_baseline: None,
+                    reputation: None,
                 },
                 &profile.guardrails,
             );

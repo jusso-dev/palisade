@@ -548,6 +548,7 @@ fn synthetic_pilot_achieves_coverage_and_signed_publisher_product_targets() {
                 malicious_files: None,
                 provenance: None,
                 reference_baseline: None,
+                reputation: None,
             },
             &settings,
         );

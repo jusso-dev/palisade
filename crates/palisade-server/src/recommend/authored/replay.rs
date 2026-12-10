@@ -728,6 +728,7 @@ fn evaluate(
         malicious_files: Some(&matching.malicious_files),
         provenance: Some(&provenance),
         reference_baseline: reference.as_ref().map(|(_, hashes)| hashes),
+        reputation: None,
     };
     let mut findings = guard::check_evidence(
         &summary,

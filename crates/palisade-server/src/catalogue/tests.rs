@@ -554,6 +554,7 @@ fn recommendations_carry_the_rating_and_risky_ones_are_held() {
         malicious_files: None,
         provenance: None,
         reference_baseline: None,
+        reputation: None,
     };
     let a = m.assessed.first();
     assert!(
@@ -577,6 +578,7 @@ fn recommendations_carry_the_rating_and_risky_ones_are_held() {
         malicious_files: None,
         provenance: None,
         reference_baseline: None,
+        reputation: None,
     };
     let g = guard::check(rec, &ctx2, &settings);
     assert!(
@@ -608,6 +610,7 @@ fn recommendations_carry_the_rating_and_risky_ones_are_held() {
         malicious_files: None,
         provenance: None,
         reference_baseline: None,
+        reputation: None,
     };
     assert!(
         guard::check(rec, &ctx3, &settings)
@@ -644,6 +647,7 @@ fn a_known_malicious_match_is_blocked() {
         malicious_files: None,
         provenance: None,
         reference_baseline: None,
+        reputation: None,
     };
     let g = guard::check(rec, &ctx, &Settings::default());
     assert!(
@@ -956,6 +960,7 @@ fn identity_only_matches_hold_until_independently_assessed() {
         malicious_files: None,
         provenance: None,
         reference_baseline: None,
+        reputation: None,
     };
     assert!(
         guard::check(rec, &ctx, &Settings::default())
@@ -1175,6 +1180,7 @@ fn deny_indicators_require_provenance_and_only_identify_the_observed_bytes() {
         malicious_files: Some(&matching.malicious_files),
         provenance: None,
         reference_baseline: None,
+        reputation: None,
     };
     assert!(context.catalogue.is_none());
     assert!(

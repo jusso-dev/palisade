@@ -552,7 +552,7 @@ are set and again when they are read.
 | G004 | Identity is only a name or version-resource text | block | block |
 | G005 | Publisher without product | hold | hold |
 | G005b | Publisher without product, for a restricted publisher | block | block |
-| G006 | A covered file looks like a masquerade | hold | hold |
+| G006 | A covered file looks like a masquerade, or advisory reputation rates it suspicious or malicious | hold | hold |
 | G007 | Would allow something a deny rule in force blocks | block | block |
 | G008 | Allows more than 50 other repository files, or files of another product | hold | warn |
 | G009 | SHA-1 or MD5 only | block | block |
@@ -569,8 +569,8 @@ are set and again when they are read.
 
 Unknown facts count against the rule: an unproven ACL is user-writable, an unknown volume is
 removable, and a change that was not replayed is held. Approval rechecks G003 against the
-destination group's current settings. G006 uses the masquerade score until advisory reputation
-(E16) is available.
+destination group's current settings. G006 uses the masquerade score and, when looked up,
+advisory file reputation (see [File reputation](#file-reputation)).
 
 `recommend::change` turns accepted rules into a **draft**: a copy of the published policy at the
 next revision with the rules in a tagged "Recommended rules" allowlist, validated, to go through
@@ -634,6 +634,48 @@ Review state is kept in `ReviewStore`, in memory or in Postgres
 (`0005_recommendation_review.sql`): items, an append-only history and the change records, all
 tenant-scoped with row-level security. A write is refused if the item changed since it was read,
 and a change can be reverted only once.
+
+## File reputation
+
+`reputation` (#206) asks pluggable file reputation lookup providers what they know about a file
+hash, and folds their answers into one **advisory** status. Reputation informs review, alerts and
+reports. It is never a reason to allow execution: a cloud-reputation check is not application
+control (Essential Eight).
+
+- **Providers** implement `ReputationProvider` (`id`, `kind`, `supports`, `rate_limit`, `health`,
+  `lookup`). Built in: `rest_hash_lookup` (an `https` URL template with `{hash}` or `{hashes}`,
+  an auth header from the secret store, per-minute and per-day limits, and a JSONPath-style
+  response mapping), `local_list` (CSV or JSON known-bad and known-good lists, pinned by SHA-256),
+  `known_good_set` (a reference set of known software, `clean` with confidence 30: known is not
+  safe), and `fleet_prevalence` (hosts seen and first seen across the tenant, no opinion).
+- **Verdicts** carry status (`clean`, `unknown`, `pua`, `suspicious`, `malicious`), confidence,
+  detections (`matched/total`), threat names, first and last seen, prevalence and a provider
+  reference. The combined status is the worst counted one (`malicious > suspicious > pua >
+  unknown > clean`); a verdict counts when its confidence times its provider's weight reaches
+  `min_confidence` (30). Disagreements are recorded.
+- **Cache**: table `reputation_cache` (migration 0048), every answer including `unknown`.
+  Default TTLs: clean 7 days, unknown and suspicious 1 day, malicious 30 days; a provider's own
+  shorter TTL wins. Answers from public providers are shared across tenants only through
+  `reputation_cache_shared`, and only between tenants that set `share_public_results`.
+- **Scheduling**: a token bucket per provider for the per-minute limit, a per-day quota that
+  resets at UTC midnight, and a circuit breaker (5 failures open it for 60 s). Files over the
+  limit are returned as deferred. A provider failing for 30 minutes is reported `down`, and an
+  exhausted quota is reported until it resets.
+- **Privacy**: providers receive `FileHash` values only (SHA-256, and SHA-1 or MD5 when a provider
+  needs them), so names, paths and contents cannot reach them. URL templates must be `https` to
+  a public host, with no user information and no other placeholder, and the transport refuses
+  non-public resolved addresses. File upload is off by default and needs the tenant setting, a
+  per-file administrator approval and a size limit (5 MiB); every permitted upload is audited.
+- **Consumers**: `file.reputation` events and approval panels show each verdict and detection
+  ratio; G006 holds a recommendation covering a suspicious or malicious file; re-checks of
+  allowed hashes (weekly by default) raise `detection.reputation.changed` with every rule that
+  allows a file that turned malicious.
+- **Guardrail**: the policy model has no reputation field, so no rule can test it, and
+  reputation-based auto-approval is not offered. The optional `block_on_malicious` tenant setting
+  generates a deny rule with its provenance in the justification, never an allow.
+
+Wiring the lookup triggers (first sighting, approval-request creation, console and the periodic
+re-check), the Postgres store and the production HTTPS transport into `serve` is follow-up work.
 
 ## Known-application catalogue
 

@@ -274,6 +274,7 @@ fn failed_replay_carries_the_cause_into_manual_review() {
             malicious_files: None,
             provenance: None,
             reference_baseline: None,
+            reputation: None,
         },
         &Settings::default(),
     );

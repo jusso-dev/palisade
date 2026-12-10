@@ -24,6 +24,7 @@ pub mod net;
 pub mod problem;
 pub mod recommend;
 pub mod redact;
+pub mod reputation;
 pub mod secret;
 pub mod server;
 pub mod telemetry;

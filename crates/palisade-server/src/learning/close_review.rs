@@ -578,6 +578,7 @@ pub(crate) async fn save(
                     malicious_files: Some(&matching.malicious_files),
                     provenance: Some(&provenance),
                     reference_baseline: reference.as_ref().map(|(_, hashes)| hashes),
+                    reputation: None,
                 },
                 &profile.guardrails,
             );

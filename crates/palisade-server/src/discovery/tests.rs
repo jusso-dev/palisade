@@ -854,6 +854,7 @@ async fn forwarded_http_ingest_tags_source_forwarded_and_triggers_imported_only_
             malicious_files: None,
             provenance: Some(&prov),
             reference_baseline: None,
+            reputation: None,
         },
         &Settings::default(),
     );

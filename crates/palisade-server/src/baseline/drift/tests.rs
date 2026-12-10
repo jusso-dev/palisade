@@ -888,6 +888,7 @@ fn an_agent_baseline_proposes_signer_rules_and_a_hash_remainder() {
         malicious_files: None,
         provenance: None,
         reference_baseline: None,
+        reputation: None,
     };
     let g = source::guardrails(signer, &ctx, &Settings::default());
     assert!(
@@ -917,6 +918,7 @@ fn a_partial_or_imported_baseline_is_never_auto_approvable() {
         malicious_files: None,
         provenance: None,
         reference_baseline: None,
+        reputation: None,
     };
     for p in &props {
         assert!(!p.auto_approvable);
@@ -1178,6 +1180,7 @@ fn unverified_baseline_guardrail_g020_applies_tenant_settings() {
         malicious_files: None,
         provenance: None,
         reference_baseline: None,
+        reputation: None,
     };
 
     // Default severity is Hold under dedicated G020 (`UnverifiedBaseline`).

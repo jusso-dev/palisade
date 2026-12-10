@@ -1090,6 +1090,7 @@ async fn review_for(
             malicious_files: Some(&w.matching.malicious_files),
             provenance: provenance.as_ref(),
             reference_baseline: None,
+            reputation: None,
         };
         checked.push(review::Checked {
             recommendation: rec,
