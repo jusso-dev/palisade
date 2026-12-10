@@ -7,6 +7,24 @@ criteria = "safe-to-deploy"
 delta = "0.2.18 -> 0.2.19"
 notes = "Reviewed the published macro and manifest changes. The generated destructor checks its receiver type and rejects incompatible projection and drop configurations. The crate has no build script or runtime dependencies. The dependency change is test-only."
 
+[[audits.serde]]
+who = "Claude (AI agent, for Palisade maintainers)"
+criteria = "safe-to-deploy"
+delta = "1.0.229 -> 1.0.230"
+notes = "Reviewed the full published source delta (#587: 1.0.229 was yanked, failing the advisory audit). rust-version rises from 1.56 to 1.71, and build.rs drops the probes and cfgs for compilers older than that (no_serde_derive and the atomic/cstr shims); it still only reads the rustc version and writes private.rs into OUT_DIR, with no network access and no other processes started. The crate_root re-exports now take CStr from core::ffi and gate the atomics on target_has_atomic only. Format strings use inline arguments. No new unsafe and no new dependencies. The exact serde_core pin moves to =1.0.230."
+
+[[audits.serde_core]]
+who = "Claude (AI agent, for Palisade maintainers)"
+criteria = "safe-to-deploy"
+delta = "1.0.229 -> 1.0.230"
+notes = "Reviewed the full published source delta (#587: 1.0.229 was yanked, failing the advisory audit). rust-version rises from 1.56 to 1.71, and build.rs drops the probes for older compilers (no_core_cstr, no_serde_derive, no_std_atomic, no_std_atomic64, no_target_has_atomic); it still only reads the rustc version and writes private.rs into OUT_DIR, with no network access and no other processes started. The CStr/CString and atomic Serialize/Deserialize impls lose those cfgs and are otherwise unchanged; the never_type unstable feature gate is removed. Format strings use inline arguments. No new unsafe and no new dependencies."
+
+[[audits.serde_derive]]
+who = "Claude (AI agent, for Palisade maintainers)"
+criteria = "safe-to-deploy"
+delta = "1.0.229 -> 1.0.230"
+notes = "Reviewed the full published source delta (#587: 1.0.229 was yanked, failing the advisory audit). Proc-macro change only: the generated inherent `remote` serialize/deserialize impls no longer carry #[automatically_derived]. The rest is version bumps in the manifest, README and doc URL, and the vendored Cargo.lock for its tests. No build script, no new unsafe, no new dependencies."
+
 [[audits.serde_json]]
 who = "Claude (AI agent, for Palisade maintainers)"
 criteria = "safe-to-deploy"
