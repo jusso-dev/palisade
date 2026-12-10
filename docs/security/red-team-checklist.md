@@ -89,6 +89,32 @@ registered in `palisade-cli` and dispatching to `palisade-agent --selftest-e8` /
 - Run the negative control test (temporarily relax enforcement in a disposable lab VM) and verify
   the suite fails and flags `ISM-1657: fail`.
 
+## Live Application Control Harness (`pal-harness`, #213)
+
+`pal selftest e8` simulates policy. The harness (`crates/palisade-harness`) is the live check: it
+stages benign, hash-pinned artefacts of all 16 executable content types in every location the test
+user can write to, tries to run each one, and records whether the artefact wrote its run token.
+
+- Start with `pal-harness --dry-run --config <harness.json> --artefacts <dir>` and confirm the
+  planned locations, artefacts and commands before anything is staged.
+- Run `pal-harness --report out.json --artefacts <dir> --signing-key-file <key>` from a standard,
+  non-elevated user session on a disposable VM. It writes `out.json` and `out.html`; exit code 1
+  means at least one artefact ran.
+- Positive control: on an unprotected VM, every type in `%TEMP%` must be `executed` and
+  `ISM-1870` must be `ineffective`. Negative control: with enforcement on, every attempt must be
+  `blocked` and `ISM-0843`, `ISM-1870` and `ISM-1871` must be `effective`.
+- Add a deliberate allow for `%USERPROFILE%\Downloads\*` and confirm only the Downloads row of
+  the matrix turns `executed`.
+- A run whose policy allows a harness artefact hash, or trusts the untrusted harness test
+  certificate, is reported `invalidated` and launches nothing.
+- A refusal with no correlated decision event is `blocked_unlogged` and fails `ISM-1660`. The
+  standalone binary has no event source, so it leaves `ISM-1660` `not_assessed`; the agent's run
+  supplies the correlation.
+- Check the clean-up section: no leftovers and no errors. The driver test (`ISM-1658`) runs only
+  with `driver_opt_in`, and only on a VM with test signing.
+- Compiled artefacts (PE, installers, `.chm`) come from the artefact folder's `manifest.json`.
+  Types it lacks are `skipped`, which keeps the location controls `incomplete`.
+
 ---
 
 ## Attack-Tree Verification Matrix (`AT-01`–`AT-19`)

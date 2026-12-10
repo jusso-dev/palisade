@@ -164,6 +164,7 @@
     - [palisade-tray](../../../crates/palisade-tray/README.md)
     - [palisade-console](../../../crates/palisade-console/README.md)
     - [palisade-driver](../../../crates/palisade-driver/README.md)
+    - [palisade-harness](../../../crates/palisade-harness/README.md)
     - [palisade-vmtest](../../../crates/palisade-vmtest/README.md)
     - [xtask](../../../xtask/README.md)
 - [Workspace rules](../../workspace.md)

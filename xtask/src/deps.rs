@@ -38,6 +38,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("palisade-tray", PROTO_USERS),
     ("palisade-console", &["palisade-proto"]),
     ("palisade-driver", &["palisade-core"]),
+    ("palisade-harness", &["palisade-core"]),
     ("palisade-vmtest", &["palisade-core"]),
     ("xtask", &["palisade-vmtest"]),
 ];
