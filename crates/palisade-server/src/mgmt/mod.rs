@@ -53,6 +53,7 @@ pub mod policy_lifecycle;
 pub mod pql;
 pub mod rbac;
 pub mod routes;
+pub mod syslog_output;
 pub mod tenants;
 
 /// Bounded tenant-scoped live update event broadcast over `/api/v1/stream` (#136).
@@ -130,6 +131,10 @@ pub struct MgmtState {
     pub root_tenant_id: Uuid7,
     /// Injectable clock for deterministic time in tests.
     pub clock: Arc<dyn Clock + Send + Sync>,
+    /// Outbound syslog forwarding (#198), once attached: admin audit records
+    /// are forwarded as they are appended, and `/api/v1/integrations/syslog`
+    /// reports on it.
+    pub syslog_output: Arc<OnceLock<Arc<crate::forward::Forwarder>>>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -206,7 +211,14 @@ impl MgmtState {
             trusted_proxies: Arc::new(Vec::new()),
             root_tenant_id: root_id,
             clock,
+            syslog_output: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Attaches the outbound syslog forwarder (#198). Returns `false` if one
+    /// was attached already.
+    pub fn attach_syslog_output(&self, forwarder: Arc<crate::forward::Forwarder>) -> bool {
+        self.syslog_output.set(forwarder).is_ok()
     }
 
     /// Attaches the live process [`Health`] handle (returned by
@@ -318,9 +330,18 @@ impl MgmtState {
             let committed = audit::pg_append_audit(&mut tx, record, id, occurred_at).await?;
             tx.commit().await?;
             self.audit.mirror_committed(committed.clone());
+            self.forward_audit(&committed);
             Ok(committed)
         } else {
-            Ok(self.audit.append(record, id, occurred_at))
+            let entry = self.audit.append(record, id, occurred_at);
+            self.forward_audit(&entry);
+            Ok(entry)
+        }
+    }
+
+    fn forward_audit(&self, entry: &audit::AuditEntry) {
+        if let Some(fwd) = self.syslog_output.get() {
+            fwd.offer_audit(entry);
         }
     }
 

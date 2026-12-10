@@ -1135,6 +1135,19 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Update the tenant console SSO policy",
         access: perm_step_up("idp.manage"),
     },
+    // Outbound syslog destinations (#198)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/syslog",
+        summary: "List syslog output destinations with queue and delivery status",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/syslog/{id}/test",
+        summary: "Send a synthetic event to a syslog destination and report the transport result",
+        access: perm("integration.manage"),
+    },
     // Live SSE event stream (#136)
     RouteSpec {
         method: "GET",
@@ -1288,6 +1301,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(super::osquery::routes())
         .merge(crate::governance::routes::routes())
         .merge(super::identity::routes::routes())
+        .merge(super::syslog_output::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             resolve_client_ip_middleware,

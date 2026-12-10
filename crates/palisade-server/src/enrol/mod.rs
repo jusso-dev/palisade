@@ -209,6 +209,7 @@ pub struct EnrolService {
     unlock: std::sync::OnceLock<Arc<crate::unlock::UnlockService>>,
     updates: std::sync::OnceLock<Arc<crate::update::MemoryUpdateStore>>,
     push_streams: Arc<connectivity::PushRegistry>,
+    syslog_output: std::sync::OnceLock<Arc<crate::forward::Forwarder>>,
 }
 
 impl std::fmt::Debug for EnrolService {
@@ -292,6 +293,7 @@ impl EnrolService {
             unlock: std::sync::OnceLock::new(),
             updates: std::sync::OnceLock::new(),
             push_streams: Arc::default(),
+            syslog_output: std::sync::OnceLock::new(),
         })
     }
 
@@ -380,6 +382,12 @@ impl EnrolService {
     /// nothing, if ingest was already on.
     pub fn set_events(&self, events: Arc<dyn EventStore>) -> bool {
         matches!(&self.store, DeviceStore::Local(_)) && self.events.set(events).is_ok()
+    }
+
+    /// Forwards every newly stored agent event to syslog (#198). Returns
+    /// `false`, changing nothing, if a forwarder was attached already.
+    pub fn set_syslog_output(&self, forwarder: Arc<crate::forward::Forwarder>) -> bool {
+        self.syslog_output.set(forwarder).is_ok()
     }
 
     /// Enables local hit ingestion. PostgreSQL-backed devices always use durable history.
@@ -2139,13 +2147,24 @@ async fn ingest_events(
     };
     let tenant = device.tenant;
     let id = device.device;
+    let forwarder = svc.syslog_output.get();
     let ack = match &svc.store {
         DeviceStore::Postgres(pg) => match events::Batch::read(tenant, id, &body) {
             Ok(batch) => match pg
                 .ingest_events(&device, &batch, &svc.authority, svc.clock.now())
                 .await
             {
-                Ok(Some(ack)) => Ok(ack),
+                Ok(Some((ack, new))) => {
+                    if let Some(fwd) = forwarder {
+                        let fresh: Vec<_> = batch
+                            .events()
+                            .filter(|e| new.contains(&e.seq))
+                            .cloned()
+                            .collect();
+                        fwd.offer_many(&fresh);
+                    }
+                    Ok(ack)
+                }
                 Ok(None) => return Refusal::Rejected.into_response(),
                 Err(e) => return store_failure(e).into_response(),
             },
@@ -2155,7 +2174,18 @@ async fn ingest_events(
             let Some(store) = svc.events.get() else {
                 return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
             };
-            events::ingest(store.as_ref(), tenant, id, &body)
+            match forwarder {
+                Some(fwd) => events::ingest(
+                    &crate::forward::ForwardingStore {
+                        inner: store.as_ref(),
+                        forwarder: fwd,
+                    },
+                    tenant,
+                    id,
+                    &body,
+                ),
+                None => events::ingest(store.as_ref(), tenant, id, &body),
+            }
         }
     };
     match ack {

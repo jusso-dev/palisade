@@ -128,6 +128,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "syslog_encode"
+path = "fuzz_targets/syslog_encode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "local_ipc_decode"
 path = "fuzz_targets/local_ipc_decode.rs"
 test = false

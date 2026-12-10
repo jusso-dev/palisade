@@ -1007,6 +1007,7 @@ async fn serve_async(config: Config) -> ExitCode {
     };
     let clock_settings = config.clock.clone();
     let syslog_settings = config.syslog.clone();
+    let syslog_output_settings = config.syslog_output.clone();
     let tls_settings = config.tls.clone();
     let enrol_stack = match &config.enrol {
         Some(enrol_cfg) => match crate::enrol::production::ProductionEnrol::load(
@@ -1088,6 +1089,33 @@ async fn serve_async(config: Config) -> ExitCode {
             }
         }
     }
+    let syslog_output = match &syslog_output_settings {
+        Some(settings) => match crate::forward::Forwarder::start(
+            settings,
+            std::sync::Arc::new(palisade_proto::pki::SystemClock),
+        ) {
+            Ok(fwd) => {
+                mgmt_state.attach_syslog_output(std::sync::Arc::clone(&fwd));
+                if let Some(stack) = &enrol_stack {
+                    stack.service.set_syslog_output(std::sync::Arc::clone(&fwd));
+                }
+                tracing::info!(
+                    destinations = settings.destinations.len(),
+                    queue_dir = %settings.queue_dir.display(),
+                    "syslog output started"
+                );
+                Some(fwd)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "syslog output start-up failed; not starting");
+                if let Some(db) = &database {
+                    db.close().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     server = server.with_routes(
         ListenerKind::Admin,
         crate::console::full_admin_router(mgmt_state.clone()),
@@ -1175,6 +1203,9 @@ async fn serve_async(config: Config) -> ExitCode {
         let syslog_fut = async {
             if let Some(syslog) = syslog_runtime {
                 syslog.shutdown().await;
+            }
+            if let Some(fwd) = &syslog_output {
+                fwd.shutdown().await;
             }
         };
         let ((), outcome) = tokio::join!(syslog_fut, running.shutdown());

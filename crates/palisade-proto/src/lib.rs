@@ -7,6 +7,7 @@ pub mod approvals;
 pub mod comms;
 pub mod discovery;
 pub mod driver;
+pub mod encode;
 pub mod eventlog;
 pub mod events;
 pub mod local;

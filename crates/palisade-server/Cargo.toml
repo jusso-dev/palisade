@@ -59,8 +59,9 @@ regex-automata = { workspace = true }
 ring = { workspace = true }
 rusqlite = { workspace = true, features = ["cache", "fallible_uint"] }
 rustls = { workspace = true }
-# OS root store for notification egress TLS (#205) and TLS to identity
-# providers (#204).
+# OS root store for notification egress TLS (#205), TLS to identity
+# providers (#204), and syslog TLS destinations without a configured CA
+# bundle (#198).
 rustls-native-certs = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }

@@ -1,0 +1,4 @@
+---
+source: crates/palisade-proto/src/encode/tests.rs
+---
+<134>1 2026-11-24T03:15:22.123456Z WS-0001 palisade - network.app.decision [palisade@32473 type="network.app.decision" outcome="allowed" host="WS-0001" severity="2" tenant="01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f" event_id="01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f"] ts=2026-11-24T03:15:22.123456Z event_type=network.app.decision event_id=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f category=network action=connect outcome=allowed severity=2 tenant=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f host=WS-0001 host_id=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f host_ip=10.1.2.3 src=10.1.2.3 spt=50123 dst=198.51.100.7 dpt=443 proto=tcp dhost=updates.example.test resource=updates.example.test seq=0 msg="A connection was allowed."

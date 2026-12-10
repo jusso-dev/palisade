@@ -13,6 +13,7 @@ pub mod console;
 pub mod db;
 pub mod discovery;
 pub mod enrol;
+pub mod forward;
 pub mod governance;
 pub mod health;
 pub mod http;

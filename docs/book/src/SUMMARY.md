@@ -23,6 +23,7 @@
         - [Overlay and private networks](../../deploy/overlay-network.md)
     - [Osquery companion integration](../../integrations/osquery.md)
     - [Directory and identity integration](../../integrations/identity.md)
+    - [Syslog output](../../integrations/syslog-output.md)
     - [Your first policy](getting-started/first-policy.md)
 
 # Reference
