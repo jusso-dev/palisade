@@ -246,3 +246,29 @@ pub const LOCAL_ADMIN_PASSWORD_CSP: &str = r"SOFTWARE\Microsoft\Policies\LAPS";
 pub const LOCAL_ADMIN_PASSWORD_POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\LAPS";
 /// Legacy local administrator password management Group Policy key (#210, ISM-1685).
 pub const LOCAL_ADMIN_PASSWORD_LEGACY_POLICY: &str = r"SOFTWARE\Policies\Microsoft Services\AdmPwd";
+/// The OS developer-mode setting (#169): `AllowDevelopmentWithoutDevLicense`
+/// = 1 when developer mode is on.
+pub const APP_MODEL_UNLOCK: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock";
+/// The value under [`APP_MODEL_UNLOCK`] for developer mode (#169).
+pub const ALLOW_DEV_WITHOUT_LICENSE: &str = "AllowDevelopmentWithoutDevLicense";
+/// The loader options of the running boot (`SystemStartOptions`, #169).
+pub const CONTROL_KEY: &str = r"SYSTEM\CurrentControlSet\Control";
+/// The value under [`CONTROL_KEY`] holding the running boot's options.
+pub const SYSTEM_START_OPTIONS: &str = "SystemStartOptions";
+/// Hypervisor-enforced code integrity scenario key (#169): `Enabled` = 1.
+pub const HVCI_SCENARIO: &str =
+    r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
+/// Code-integrity configuration (#169): `VulnerableDriverBlocklistEnable` = 0
+/// turns the vulnerable-driver blocklist off.
+pub const CI_CONFIG: &str = r"SYSTEM\CurrentControlSet\Control\CI\Config";
+/// The value under [`CI_CONFIG`] for the vulnerable-driver blocklist.
+pub const VULNERABLE_DRIVER_BLOCKLIST: &str = "VulnerableDriverBlocklistEnable";
+/// The value under [`CURRENT_VERSION`] holding the OS build number, a
+/// string such as `22621`.
+pub const CURRENT_BUILD_NUMBER: &str = "CurrentBuildNumber";
+/// The value under [`CI_POLICY_KEY`] holding the Smart App Control state:
+/// 1 is on (enforced), 2 evaluation, 0 off.
+pub const SMART_APP_CONTROL_STATE: &str = "VerifiedAndReputablePolicyState";
+/// The value under [`CI_POLICY_KEY`] that is 1 when the OS edition runs in
+/// S mode.
+pub const S_MODE_POLICY: &str = "SkuPolicyRequired";
