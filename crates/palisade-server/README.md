@@ -1376,6 +1376,40 @@ Reported device names do not establish group membership, count as enrolled hosts
 authorize file retrieval. Imported-only recommendations enter manual review. Legacy and
 development uploads have no group. Re-upload them through the scoped route to include them.
 
+## Coverage and enforcement posture
+
+`palisade_server::compliance::coverage` ([#209](https://github.com/jusso-dev/palisade/issues/209))
+computes where application control is actually in force. `coverage::evaluate` is a pure function of
+the host inventory (directory sync, asset feeds and agent check-ins), the compiled effective policy
+assigned to each host, the blocklist content packs, the thresholds and a caller-supplied time, so
+the report is deterministic and every list in it is sorted.
+
+- **Asset class** per host: `workstation`, `internet_facing_server`,
+  `non_internet_facing_server` or `unknown`, from the OS product type, raised to internet-facing
+  by the `internet-facing` tag, an internet-facing host group, a public interface address, an
+  externally reachable listener or an attestation. Unknown hosts are listed for an administrator.
+- **Status**: hosts with no agent, or no check-in for 7 days, are `unregulated` and reported by OU
+  and class. Hosts quiet for more than 24 hours are `stale` and never count as enforced.
+- **File types** (`exe`, `com`, `dll`, `ocx`, `ps1`, `bat`, `cmd`, `vbs`, `js`, `wsf`, `msi`,
+  `msp`, `mst`, `chm`, `hta`, `cpl`, `sys`, `msix`) map to an enforcement domain and are
+  `enforced`, `audit` or `not_covered`. `.cpl` needs both the control panel applet and module
+  loads governed.
+- **Locations**: a path-only allow that reaches user profiles, temporary folders, removable
+  media, network shares, alternate data streams or a directory the writable-path scan flagged
+  makes the location `not_covered`, with the rule cited.
+- **Blocklists**: the recommended block list and the vulnerable driver blocklist per host, with
+  the content-pack version and date, whether it is enforced, and whether it wins over allows.
+  Memory integrity plus the OS-native blocklist activation event also counts for drivers.
+- **Degradation flags**: stale agent, policy behind or mismatched, agent-reported mode weaker
+  than the compiled policy, local override, long maintenance, learning, OTP or tamper-off
+  windows, more than 21 days in audit, permit-all policies and path-only allows on user-writable
+  paths.
+- **Rule methods**: allows relying only on easily changed attributes, publisher allows without a
+  product name, and the share of file-name-only allows.
+- **Control outcomes** for ISM-0843, 1490, 1656, 1870, 1871, 1657, 1544, 1658, 1659, 0846, 0955
+  and 1471 (`effective`, `ineffective` or `not_applicable`, with evidence), and a posture score:
+  effective controls among applicable ones, in basis points.
+
 ## Baselines and drift reports
 
 The `baseline` module ([#77](https://github.com/jusso-dev/palisade/issues/77)) keeps named,
