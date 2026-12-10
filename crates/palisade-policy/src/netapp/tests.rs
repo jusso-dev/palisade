@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 
+use super::model::limits;
 use super::*;
 use crate::scope::NetworkRef;
 
@@ -495,4 +496,295 @@ fn section_round_trips_through_json() {
         serde_json::from_value::<NetworkAppSection>(serde_json::json!({ "bogus": 1 })).is_err()
     );
     let _: IpAddr = "::1".parse().unwrap();
+}
+
+#[test]
+fn lint_flags_section_limits_and_dns_settings() {
+    let mut s = section(
+        NetDefault::DenyAllExcept,
+        vec![entry(NetAction::Allow, DestKind::Ipv4, "192.0.2.1"); limits::MAX_ENTRIES + 1],
+    );
+    s.location = vec![NetLocation::VpnConnected(true); limits::MAX_LOCATION_TESTS + 1];
+    s.notify.template = "x".repeat(limits::MAX_TEMPLATE_CHARS + 1);
+    s.dns = Some(DnsSettings {
+        mode: DnsMode::ReverseDns,
+        reverse_max_entries: limits::MAX_REVERSE_ENTRIES + 1,
+        pend_ms: limits::MAX_PEND_MS + 1,
+        ..DnsSettings::default()
+    });
+    let codes: Vec<&str> = lint_section(&s)
+        .into_iter()
+        .filter(|d| d.entry.is_none())
+        .map(|d| d.code)
+        .collect();
+    for code in [
+        "too_many_entries",
+        "too_many_location_tests",
+        "notify_template_too_long",
+        "dns_pend_too_long",
+        "dns_reverse_cache_too_large",
+        "dns_reverse_no_ranges",
+    ] {
+        assert!(codes.contains(&code), "{code}");
+    }
+    assert!(!codes.contains(&"dns_reverse_range_invalid"));
+
+    // Defaults are within limits; a bad range is an error.
+    let dns = DnsSettings::default();
+    assert_eq!(
+        (
+            dns.mode,
+            dns.reverse_max_entries,
+            dns.reverse_ttl_secs,
+            dns.pend_ms
+        ),
+        (DnsMode::DnsResponseParse, 4096, 300, 250)
+    );
+    let mut s = section(NetDefault::AllowAllExcept, Vec::new());
+    s.dns = Some(DnsSettings {
+        mode: DnsMode::ReverseDns,
+        reverse_ranges: vec!["10.0.0.0/8".into(), "not-a-range".into()],
+        ..dns
+    });
+    let d = lint_section(&s);
+    assert_eq!(d.len(), 1);
+    assert_eq!(
+        (d[0].code, d[0].severity),
+        ("dns_reverse_range_invalid", Severity::Error)
+    );
+}
+
+#[test]
+fn lint_flags_entry_fields_and_unused_options() {
+    let blank = entry(NetAction::Deny, DestKind::Hostname, "  ");
+    let mut chatty = entry(NetAction::Deny, DestKind::Ipv4, "192.0.2.1");
+    chatty.comment = "c".repeat(limits::MAX_COMMENT_CHARS + 1);
+    chatty.location = vec![NetLocation::DomainProfile(true); limits::MAX_LOCATION_TESTS + 1];
+    let mut icmp = entry(NetAction::Deny, DestKind::Ipv4, "192.0.2.2");
+    icmp.protocol = NetProtocol::Icmp;
+    icmp.ports = Some("80".into());
+    let mut subdomains = entry(NetAction::Deny, DestKind::Ipv4, "192.0.2.3");
+    subdomains.include_subdomains = true;
+    let mut subdirs = entry(NetAction::Deny, DestKind::Hostname, "example.org");
+    subdirs.include_subdirs = true;
+    let mut unc = entry(NetAction::Deny, DestKind::Unc, "\\\\fs\\share");
+    unc.ports = Some("445".into());
+    let s = section(
+        NetDefault::AllowAllExcept,
+        vec![blank, chatty, icmp, subdomains, subdirs, unc],
+    );
+    let d = lint_section(&s);
+    let at = |i: usize, code: &str, sev: Severity| {
+        d.iter()
+            .any(|x| x.entry == Some(i) && x.code == code && x.severity == sev)
+    };
+    assert!(at(0, "value_invalid", Severity::Error));
+    assert!(at(1, "comment_too_long", Severity::Error));
+    assert!(at(1, "too_many_location_tests", Severity::Error));
+    assert!(at(2, "ports_with_icmp", Severity::Warning));
+    assert!(at(3, "option_unused", Severity::Warning));
+    assert!(at(4, "option_unused", Severity::Warning));
+    assert!(at(5, "unc_with_ports", Severity::Warning));
+    let over = entry(
+        NetAction::Deny,
+        DestKind::Hostname,
+        &"a".repeat(limits::MAX_VALUE_CHARS + 1),
+    );
+    let d = lint_section(&section(NetDefault::AllowAllExcept, vec![over]));
+    assert!(d.iter().any(|x| x.code == "value_invalid"));
+}
+
+#[test]
+fn lint_checks_url_paths() {
+    let with = |kind: DestKind, value: &str, path: &str, protocol: NetProtocol| {
+        let mut e = entry(NetAction::Deny, kind, value);
+        e.ports = Some("80".into());
+        e.url_path = Some(path.into());
+        e.protocol = protocol;
+        e
+    };
+    let s = section(
+        NetDefault::AllowAllExcept,
+        vec![
+            with(DestKind::Hostname, "example.org", "tools", NetProtocol::Tcp),
+            with(
+                DestKind::Hostname,
+                "example.org",
+                "/a\u{1}b",
+                NetProtocol::Tcp,
+            ),
+            with(DestKind::Cidr4, "10.0.0.0/8", "/x", NetProtocol::Tcp),
+            with(DestKind::Hostname, "example.org", "/x", NetProtocol::Udp),
+            with(DestKind::Ipv6, "2001:db8::1", "*.exe", NetProtocol::Icmp),
+            with(DestKind::Ipv4, "192.0.2.1", "/ok", NetProtocol::Tcp),
+        ],
+    );
+    let d = lint_section(&s);
+    let codes = |i: usize| -> Vec<&str> {
+        d.iter()
+            .filter(|x| x.entry == Some(i))
+            .map(|x| x.code)
+            .collect()
+    };
+    assert_eq!(codes(0), ["url_path_invalid"]);
+    assert_eq!(codes(1), ["url_path_invalid"]);
+    assert_eq!(codes(2), ["url_path_kind"]);
+    assert_eq!(codes(3), ["url_path_protocol"]);
+    // ICMP with ports is flagged as well as the path's protocol.
+    assert_eq!(codes(4), ["ports_with_icmp", "url_path_protocol"]);
+    assert!(codes(5).is_empty(), "plaintext HTTP path on port 80");
+}
+
+#[test]
+fn lint_reports_entries_that_repeat_the_default() {
+    // A lone allow under allow_all_except does nothing.
+    let d = lint_section(&section(
+        NetDefault::AllowAllExcept,
+        vec![entry(NetAction::Allow, DestKind::Ipv4, "192.0.2.1")],
+    ));
+    assert!(
+        d.iter()
+            .any(|x| x.code == "entry_matches_default" && x.entry == Some(0))
+    );
+    // The same allow ahead of a deny is an exception to it.
+    let d = lint_section(&section(
+        NetDefault::AllowAllExcept,
+        vec![
+            entry(NetAction::Allow, DestKind::Ipv4, "192.0.2.1"),
+            entry(NetAction::Deny, DestKind::Cidr4, "192.0.2.0/24"),
+        ],
+    ));
+    assert!(!d.iter().any(|x| x.code == "entry_matches_default"));
+    // A deny under deny_all_except repeats that default too.
+    let d = lint_section(&section(
+        NetDefault::DenyAllExcept,
+        vec![entry(NetAction::Deny, DestKind::Ipv4, "192.0.2.1")],
+    ));
+    assert!(d.iter().any(|x| x.code == "entry_matches_default"));
+}
+
+#[test]
+fn compile_rejects_bad_values_and_definitions() {
+    let one = |kind: DestKind, value: &str| {
+        CompiledSection::compile(
+            &section(
+                NetDefault::DenyAllExcept,
+                vec![entry(NetAction::Allow, kind, value)],
+            ),
+            &intranet(),
+            &NoNetLibrary,
+        )
+        .unwrap_err()
+    };
+    for (kind, value) in [
+        (DestKind::Ipv4, "not-an-ip"),
+        (DestKind::Cidr4, "10.0.0.1"),
+        (DestKind::Cidr6, "fd00::1"),
+        (DestKind::Ipv4Range, "10.0.0.1"),
+        (DestKind::Scope, "elsewhere"),
+    ] {
+        let e = one(kind, value);
+        assert_eq!(
+            (e[0].entry, e[0].code),
+            (Some(0), "value_invalid"),
+            "{value}"
+        );
+    }
+
+    // A bad intranet is reported with the section's own errors.
+    let bad_intranet = IntranetDefinition {
+        domain_suffixes: vec!["bad suffix".into()],
+        ..intranet()
+    };
+    let mut s = section(NetDefault::DenyAllExcept, Vec::new());
+    let e = CompiledSection::compile(&s, &bad_intranet, &NoNetLibrary).unwrap_err();
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].code, "intranet_invalid");
+    s.notify.throttle = NotifyThrottle::AtMostEveryNSeconds(0);
+    let e = CompiledSection::compile(&s, &bad_intranet, &NoNetLibrary).unwrap_err();
+    let codes: Vec<&str> = e.iter().map(|d| d.code).collect();
+    assert_eq!(codes, ["intranet_invalid", "notify_throttle_invalid"]);
+
+    // An extra encrypted-DNS endpoint must be a block or a host name.
+    let mut s = section(NetDefault::AllowAllExcept, Vec::new());
+    s.block_encrypted_dns = true;
+    s.encrypted_dns_endpoints = vec!["not a host".into()];
+    let e = CompiledSection::compile(&s, &intranet(), &NoNetLibrary).unwrap_err();
+    assert_eq!(e[0].code, "encrypted_dns_invalid");
+}
+
+#[test]
+fn compiled_section_exposes_source_labels_and_protocols() {
+    let mut s = section(
+        NetDefault::AllowAllExcept,
+        vec![
+            entry(NetAction::Deny, DestKind::Tag, "saas"),
+            entry(NetAction::Deny, DestKind::Object, "build-agents"),
+        ],
+    );
+    s.entries[1].comment = "   ".into();
+    let c = compile(&s);
+    assert_eq!(c.source(), &s);
+    assert_eq!(
+        c.intranet().classify(None, &["git.corp.example".into()]),
+        NetScope::Intranet
+    );
+    // With no library, tags and objects resolve to nothing and never match.
+    let none: Vec<String> = Vec::new();
+    let d = c.evaluate(&out("198.51.100.4", 443, &none), &c.unconditional());
+    assert_eq!((d.verdict, d.rule), (Verdict::Allow, RuleRef::Default));
+    assert_eq!(c.rule_label(RuleRef::Entry(1)), "network_app entry 2");
+    assert_eq!(c.rule_label(RuleRef::Entry(9)), "network_app entry 10");
+    assert_eq!(
+        c.rule_label(RuleRef::Default),
+        "network_app default (allow_all_except)"
+    );
+    assert_eq!(c.rule_label(RuleRef::EncryptedDns), "block_encrypted_dns");
+    assert_eq!(c.rule_label(RuleRef::Quic), "block_quic");
+    assert_eq!(c.rule_label(RuleRef::None), "");
+    assert_eq!(NoNetLibrary.object("x"), None);
+
+    let numbers = [
+        ConnProtocol::Tcp.number(false),
+        ConnProtocol::Udp.number(true),
+        ConnProtocol::Icmp.number(false),
+        ConnProtocol::Icmp.number(true),
+    ];
+    assert_eq!(numbers, [6, 17, 1, 58]);
+    let names =
+        [ConnProtocol::Tcp, ConnProtocol::Udp, ConnProtocol::Icmp].map(ConnProtocol::as_str);
+    assert_eq!(names, ["tcp", "udp", "icmp"]);
+}
+
+#[test]
+fn share_access_skips_entries_with_ports_and_wrong_ssid_fails_location() {
+    let mut ported = entry(NetAction::Deny, DestKind::Hostname, "*");
+    ported.ports = Some("445".into());
+    let mut wifi = entry(NetAction::Deny, DestKind::Scope, "intranet");
+    wifi.location = vec![NetLocation::Ssid("CorpWiFi".into())];
+    let s = compile(&section(NetDefault::AllowAllExcept, vec![ported, wifi]));
+    let path = fold_unc("\\\\fs\\share\\x").unwrap();
+    let names = vec!["fs.corp.example".to_owned()];
+    let conn = NetConnection {
+        direction: ConnDirection::Outbound,
+        protocol: ConnProtocol::Tcp,
+        remote_ip: None,
+        port: 445,
+        names: &names,
+        unc_path: Some(&path),
+        http_path: None,
+    };
+    let cafe = LocationFacts {
+        ssids: Some(vec!["CafeWiFi".into()]),
+        ..LocationFacts::default()
+    };
+    let office = LocationFacts {
+        ssids: Some(vec!["CorpWiFi".into()]),
+        ..LocationFacts::default()
+    };
+    // The share access is not matched by the entry with ports.
+    let d = s.evaluate(&conn, &s.location_state(&cafe));
+    assert_eq!((d.verdict, d.rule), (Verdict::Allow, RuleRef::Default));
+    let d = s.evaluate(&conn, &s.location_state(&office));
+    assert_eq!((d.verdict, d.rule), (Verdict::Deny, RuleRef::Entry(1)));
 }

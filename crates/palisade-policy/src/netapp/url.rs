@@ -178,6 +178,18 @@ mod tests {
         assert_eq!(u.value, "\\\\fileserver\\finance\\q4");
         let u = split_url("example.org").unwrap();
         assert_eq!((u.dest_kind, u.ports), (DestKind::Hostname, None));
+        for (url, port) in [
+            ("ssh://git.example.org", "22"),
+            ("sftp://files.example.org", "22"),
+            ("rdp://[2001:db8::9]", "3389"),
+            ("ws://[2001:db8::9]:8081", "8081"),
+        ] {
+            assert_eq!(
+                split_url(url).unwrap().ports.as_deref(),
+                Some(port),
+                "{url}"
+            );
+        }
     }
 
     #[test]
@@ -190,6 +202,8 @@ mod tests {
             "http://exa mple.org",
             "http://x:99999",
             "http://[::1",
+            "http://[::1]x",
+            "http://x:",
             long.as_str(),
             "http://x\u{7}",
         ] {

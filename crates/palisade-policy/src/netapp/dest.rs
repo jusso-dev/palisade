@@ -400,6 +400,27 @@ mod tests {
     }
 
     #[test]
+    fn scope_names_round_trip() {
+        for scope in [
+            NetScope::Internet,
+            NetScope::Intranet,
+            NetScope::Loopback,
+            NetScope::LinkLocal,
+        ] {
+            assert_eq!(NetScope::parse(scope.as_str()), Some(scope));
+        }
+        assert_eq!(NetScope::parse(" Link_Local "), Some(NetScope::LinkLocal));
+        assert_eq!(NetScope::parse("dmz"), None);
+        assert!(
+            CompiledIntranet::compile(&IntranetDefinition {
+                domain_suffixes: vec!["not a suffix".into()],
+                ..IntranetDefinition::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
     fn host_patterns() {
         let below = HostPattern::compile("*.Corp.Example.", false).unwrap();
         assert!(below.matches("a.corp.example") && below.matches("a.b.corp.example"));
@@ -412,6 +433,7 @@ mod tests {
         let glob = HostPattern::compile("cdn-??.example.net", false).unwrap();
         assert!(glob.matches("cdn-01.example.net") && !glob.matches("cdn-1.example.net"));
         assert_eq!(HostPattern::compile("*", false).unwrap(), HostPattern::Any);
+        assert!(HostPattern::Any.matches("anything.example"));
         for bad in ["", "exa mple.org", ".x", "a..b", "x/y"] {
             assert!(HostPattern::compile(bad, false).is_err(), "{bad}");
         }

@@ -116,5 +116,7 @@ mod tests {
         for bad in ["", "80,", "65536", "9-1", "http", "1-", "-5", "80 443"] {
             assert!(PortSet::parse(bad).is_err(), "{bad}");
         }
+        let too_many = vec!["1"; MAX_ITEMS + 1].join(",");
+        assert!(PortSet::parse(&too_many).is_err());
     }
 }
