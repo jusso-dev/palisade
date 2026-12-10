@@ -91,7 +91,7 @@ pub struct Global {
     /// Connection profile from the config file [default: the current profile].
     #[arg(long, global = true, env = "PAL_PROFILE", value_name = "NAME")]
     pub profile: Option<String>,
-    /// Server origin, such as https://palisade.example.
+    /// Server origin, such as `https://palisade.example`.
     #[arg(long, global = true, env = "PAL_SERVER", value_name = "URL")]
     pub server: Option<String>,
     /// Tenant ID or slug to act in (sent as the Palisade-Tenant header).

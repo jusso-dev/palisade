@@ -142,9 +142,19 @@ fn tls_config(ca_cert: Option<&Path>) -> Result<ureq::tls::TlsConfig, Failure> {
     }
     Ok(ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .unversioned_rustls_crypto_provider(Arc::new(ring_provider()))
         .root_certs(ureq::tls::RootCerts::new_with_certs(&roots))
         .build())
+}
+
+/// The `ring` crypto provider for management API connections.
+///
+/// rustls 0.23.48 deprecates `ring::default_provider` because `ring` has no
+/// post-quantum key exchange. ADR 0008 keeps `ring` as the provider for every
+/// Palisade TLS endpoint, matching the server and agent.
+#[expect(deprecated, reason = "ADR 0008 keeps ring as the rustls provider")]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// Classifies a transport error. Returns the exit code and whether the

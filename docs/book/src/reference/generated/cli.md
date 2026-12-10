@@ -1228,7 +1228,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -1313,7 +1313,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -1395,7 +1395,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -2578,7 +2578,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -2665,7 +2665,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -2743,7 +2743,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -2821,7 +2821,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -2907,7 +2907,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -2989,7 +2989,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -3067,7 +3067,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -3169,7 +3169,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -3247,7 +3247,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -3334,7 +3334,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -3424,7 +3424,7 @@ Options:
           [possible values: rule_hash, rule_publisher, rule_path, rule_parent_process, added_to_existing_app, install_window, learning_window, audit_window, elevation_grant, catalogue, duplicate, not_reproducible, policy_working_as_intended, malicious, licence_not_available, other]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -3520,7 +3520,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -3605,7 +3605,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -3697,7 +3697,7 @@ Options:
           [default: 3600]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -3780,7 +3780,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -3863,7 +3863,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -3944,7 +3944,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -4028,7 +4028,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -4114,7 +4114,7 @@ Options:
           [default: 1000]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -4198,7 +4198,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
@@ -4285,7 +4285,7 @@ Options:
           [env: PAL_PROFILE=]
 
       --server <URL>
-          Server origin, such as https://palisade.example
+          Server origin, such as `https://palisade.example`
           
           [env: PAL_SERVER=]
 
