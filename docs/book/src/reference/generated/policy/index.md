@@ -51,6 +51,9 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`ModeTimeBox`](mode-time-box.md): A time-boxed base mode carried in the policy (#69, `mode_until`).
 - [`MsiSettings`](msi-settings.md): MSI / MSP / MSU installer adapter settings (`scripts.msi`, #98).
 - [`NetworkRef`](network-ref.md): A network location test (#38). Address tests match when any local interface address does.
+- [`OfficeAppMacroSettings`](office-app-macro-settings.md): Macro settings for one office suite application (#101).
+- [`OfficeMacroPolicySettings`](office-macro-policy-settings.md): Optional management of the office suite's macro policy values (`scripts.office_macro_policy`, #101).
+- [`OfficeMacroSettings`](office-macro-settings.md): Runtime controls for the `office_macro` pseudo-type (`scripts.office_macro`, #101).
 - [`OnExpire`](on-expire.md): What happens when a rule expires.
 - [`OsLoggingSettings`](os-logging-settings.md): OS script logging & visibility settings (`scripts.os_logging`, #97, ISM-1623).
 - [`OuRef`](ou-ref.md): A directory organisational unit.
@@ -83,6 +86,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`SessionFilter`](session-filter.md): Session criteria (#38).
 - [`SignerOptions`](signer-options.md): The options of a signer criterion (#31).
 - [`TamperSettings`](tamper-settings.md): Policy-delivered tamper protection settings (#220).
+- [`TrustedMacroPublisher`](trusted-macro-publisher.md): A trusted macro publisher approved by policy (#101, ISM-1676).
 - [`UiSettings`](ui-settings.md): User-interface presentation settings on the endpoint (#222).
 - [`UninstallSettings`](uninstall-settings.md): Uninstall policy settings on the endpoint (#222).
 - [`UnknownPolicy`](unknown-policy.md): The unknown-application policy (#39). Every field is optional in a document; the defaults block every unknown object.

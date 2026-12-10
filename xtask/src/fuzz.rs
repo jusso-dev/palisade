@@ -210,6 +210,11 @@ const CMDLINE_SEEDS: Seed = Seed {
     name: "write_cmdline_fuzz_seeds",
 };
 
+const VBA_SEEDS: Seed = Seed {
+    test: "fuzz_seeds",
+    name: "write_vba_fuzz_seeds",
+};
+
 const KERNEL_SEEDS: Seed = Seed {
     test: "telemetry",
     name: "write_kernel_fuzz_seeds",
@@ -448,6 +453,11 @@ pub const PROJECTS: &[Project] = &[
                 name: "fuzz_hash_set",
                 dict: None,
                 seeds: &[HASH_SET_SEEDS],
+            },
+            Target {
+                name: "fuzz_vba_normalize",
+                dict: None,
+                seeds: &[VBA_SEEDS],
             },
         ],
     },

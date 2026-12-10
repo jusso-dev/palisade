@@ -384,7 +384,7 @@ pub fn builtin_dynamic_code_pack() -> AmsiContentPack {
     }
 }
 
-fn matcher_matches(matcher: &ContentRuleMatch, normalized: &str, digest: &str) -> bool {
+pub(crate) fn matcher_matches(matcher: &ContentRuleMatch, normalized: &str, digest: &str) -> bool {
     match matcher {
         ContentRuleMatch::Sha256 { digest: expected } => {
             digest.eq_ignore_ascii_case(expected.trim())

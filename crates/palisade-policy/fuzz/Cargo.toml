@@ -76,3 +76,10 @@ path = "fuzz_targets/fuzz_hash_set.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_vba_normalize"
+path = "fuzz_targets/fuzz_vba_normalize.rs"
+test = false
+doc = false
+bench = false

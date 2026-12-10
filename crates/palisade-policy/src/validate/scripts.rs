@@ -115,6 +115,22 @@ impl Validator {
             }
         }
 
+        // 2b. Validate office suite macro controls (#101).
+        for (suffix, message) in cfg.office_macro.problems() {
+            self.push(
+                ErrorCode::InvalidScriptSettings,
+                &format!("{base}/office_macro/{suffix}"),
+                message,
+            );
+        }
+        for (suffix, message) in cfg.office_macro_policy.problems() {
+            self.push(
+                ErrorCode::InvalidScriptSettings,
+                &format!("{base}/office_macro_policy/{suffix}"),
+                message,
+            );
+        }
+
         // 3. Validate custom types & registry invariants (#92).
         let registry = match cfg.build_registry() {
             Ok((reg, warnings)) => {

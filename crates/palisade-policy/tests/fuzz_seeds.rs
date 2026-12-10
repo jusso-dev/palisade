@@ -411,3 +411,23 @@ fn write_cmdline_fuzz_seeds() {
         fs::write(dir.join(format!("seed-{i}")), line).unwrap();
     }
 }
+
+#[test]
+#[ignore = "writes files; run on demand to seed the fuzz corpus"]
+fn write_vba_fuzz_seeds() {
+    let dir = seed_dir();
+    let seeds = [
+        "Sub AutoOpen()\r\n  MsgBox \"hi\"\r\nEnd Sub",
+        "Set o = CreateObject(Chr(87) & \"Script.\" _\r\n  & \"Shell\")",
+        "x = Shell(\"cmd.exe /c dir\", vbHide)",
+        "Private Declare PtrSafe Function F Lib \"k\" () As Long",
+        "=EXEC(\"calc.exe\")",
+        "x = \"a\"\"b\" & \"c\"",
+        "ChrW$( 65 ) Chr(300) Chr(",
+        "",
+        " _",
+    ];
+    for (i, seed) in seeds.iter().enumerate() {
+        fs::write(dir.join(format!("seed-{i}")), seed).unwrap();
+    }
+}

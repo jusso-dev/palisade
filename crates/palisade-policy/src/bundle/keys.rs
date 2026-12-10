@@ -224,6 +224,13 @@ pub const KEYS: &[Key] = &[
     k2(832, "script"), k2(833, "signal_lockdown_via_probe"), k2(834, "standard"), k2(835, "strict"), k2(836, "strict_script_signers"),
     k2(837, "token_sequence"), k2(838, "tokens"), k2(839, "vba"), k2(840, "verify_script_signatures"), k2(841, "wmi"),
     k2(842, "wsh"), k2(843, "wsh_logging"), k2(844, "path.requested"),
+    k2(845, "office_macro"), k2(846, "office_macro_policy"), k2(847, "builtin_macro_pack"), k2(848, "block_from_internet_origin"), k2(849, "trusted_publishers"),
+    k2(850, "publisher_review_days"), k2(851, "sha256_thumbprint"), k2(852, "review_owner"), k2(853, "reviewed_on"), k2(854, "office_version"),
+    k2(855, "defaults"), k2(856, "apps"), k2(857, "vba_off"), k2(858, "require_v3_signatures"), k2(859, "block_xlm_macros"),
+    k2(860, "macro_runtime_scan"), k2(861, "vba_warnings"), k2(862, "block_internet_macros"), k2(863, "disable_trusted_locations"), k2(864, "block_network_trusted_locations"),
+    k2(865, "disable_unsigned_addins"), k2(866, "no_trust_bar_for_unsigned"), k2(867, "packager_prompt"), k2(868, "unmanaged"), k2(869, "disable_all"),
+    k2(870, "disable_except_signed"), k2(871, "disable_with_notification"), k2(872, "disallow"), k2(873, "word_processor"), k2(874, "spreadsheet"),
+    k2(875, "presentation"), k2(876, "database"), k2(877, "diagramming"), k2(878, "desktop_publishing"), k2(879, "mail_client"),
     k(-1, "description"), k(-2, "hidden"), k(-3, "category_path"), k(-4, "version"), k(-5, "allow_child_suppress"),
 ];
 

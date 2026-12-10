@@ -1,6 +1,7 @@
 //! Script type registry, interpreter identification, command-line script target
 //! extraction, per-type mode resolution, PowerShell & AMSI settings, child-process
-//! templates, and the mandatory LOLBin hardening pack (#92, #94, #95, #96, #97, #98, #99, #100).
+//! templates, the mandatory LOLBin hardening pack, and office suite macro controls
+//! (#92, #94, #95, #96, #97, #98, #99, #100, #101).
 
 #![forbid(unsafe_code)]
 
@@ -9,6 +10,7 @@ pub mod child_process;
 pub mod extractor;
 pub mod lolbin;
 pub mod mode;
+pub mod office_macro;
 pub mod powershell;
 pub mod processor;
 pub mod registry;
@@ -32,6 +34,12 @@ pub use lolbin::{
 pub use mode::{
     EffectiveScriptMode, ScriptMasterMode, ScriptModeResolution, ScriptTypeMode,
     resolve_effective_mode,
+};
+pub use office_macro::{
+    DocumentOrigin, MacroBlockReason, MacroDecision, MacroSigner, MacroVerdict, OfficeApp,
+    OfficeAppMacroSettings, OfficeMacroPolicyMode, OfficeMacroPolicySettings, OfficeMacroSettings,
+    OfficePolicyValue, TrustedMacroPublisher, builtin_office_macro_pack, decide_macro_execution,
+    evaluate_macro_content, normalize_vba_content, publisher_review_due,
 };
 pub use powershell::{
     BUILTIN_ARGUMENT_PACK_VERSION, CustomPsHostAction, InteractivePowerShellPolicy,
