@@ -213,12 +213,18 @@ impl QemuKvmBackend {
         // An operator-chosen bridge (#240 `--network bridged|overlay`): a
         // second NIC on that bridge, whose egress the host's own firewall
         // for the bridge governs.
+        // Its MAC address is the one chosen at create time: QEMU's default
+        // allocator is per process, so every VM would get the same one.
         if let Some(bridge) = &spec.bridge {
+            let mut device = "virtio-net-pci,netdev=net1".to_owned();
+            if let Some(mac) = spec.bridge_mac {
+                device.push_str(&format!(",mac={}", format_mac(mac)));
+            }
             args.extend([
                 "-netdev".to_owned(),
                 format!("bridge,id=net1,br={bridge}"),
                 "-device".to_owned(),
-                "virtio-net-pci,netdev=net1".to_owned(),
+                device,
             ]);
         }
 
@@ -461,11 +467,17 @@ impl QemuKvmBackend {
     }
 
     /// Writes the launch settings, always, so a create on a reused work
-    /// directory never inherits an earlier VM's forwards or bridge.
+    /// directory never inherits an earlier VM's forwards or bridge. A
+    /// bridged VM without a chosen MAC address gets a fresh random one,
+    /// kept in the settings so it survives restarts.
     fn save_network(spec: &VmSpec) -> Result<()> {
         let path = Self::network_file(&spec.name, &spec.work_dir);
-        let body = serde_json::to_vec_pretty(&LaunchSettings::from(spec))
-            .map_err(|e| VmError::Parse(e.to_string()))?;
+        let mut settings = LaunchSettings::from(spec);
+        if settings.bridge.is_some() && settings.bridge_mac.is_none() {
+            settings.bridge_mac = Some(random_mac()?);
+        }
+        let body =
+            serde_json::to_vec_pretty(&settings).map_err(|e| VmError::Parse(e.to_string()))?;
         fs::write(&path, body).map_err(|e| VmError::io(format!("writing {}", path.display()), e))
     }
 
@@ -611,6 +623,7 @@ impl VmBackend for QemuKvmBackend {
         let LaunchSettings {
             guest_forwards,
             bridge,
+            bridge_mac,
             memory_mib,
             vcpus,
         } = Self::load_network(vm)?;
@@ -630,6 +643,7 @@ impl VmBackend for QemuKvmBackend {
             credentials_file: None,
             guest_forwards,
             bridge,
+            bridge_mac,
         };
         let monitor = Self::monitor_socket(vm);
         let pid_file = Self::pid_file(vm);
@@ -965,6 +979,9 @@ pub struct LaunchSettings {
     /// The host bridge of a second NIC.
     #[serde(default)]
     pub bridge: Option<String>,
+    /// The bridge NIC's MAC address, fixed at create time.
+    #[serde(default)]
+    pub bridge_mac: Option<[u8; 6]>,
     /// Memory in MiB.
     #[serde(default = "default_memory_mib")]
     pub memory_mib: u32,
@@ -986,6 +1003,7 @@ impl Default for LaunchSettings {
         Self {
             guest_forwards: Vec::new(),
             bridge: None,
+            bridge_mac: None,
             memory_mib: default_memory_mib(),
             vcpus: default_vcpus(),
         }
@@ -997,10 +1015,31 @@ impl From<&VmSpec> for LaunchSettings {
         Self {
             guest_forwards: spec.guest_forwards.clone(),
             bridge: spec.bridge.clone(),
+            bridge_mac: spec.bridge_mac,
             memory_mib: spec.memory_mib,
             vcpus: spec.vcpus,
         }
     }
+}
+
+/// A random unicast, locally administered MAC address, so guests on one
+/// bridge never share an address (or a vendor's).
+fn random_mac() -> Result<[u8; 6]> {
+    use ring::rand::SecureRandom as _;
+    let mut mac = [0u8; 6];
+    ring::rand::SystemRandom::new()
+        .fill(&mut mac)
+        .map_err(|_| VmError::backend("qemu-kvm", "create", "cannot choose a MAC address"))?;
+    mac[0] = (mac[0] & 0xfc) | 0x02;
+    Ok(mac)
+}
+
+/// `aa:bb:cc:dd:ee:ff`.
+fn format_mac(mac: [u8; 6]) -> String {
+    mac.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 /// Allocates a free ephemeral TCP port on loopback (`127.0.0.1`).
@@ -1089,6 +1128,43 @@ mod tests {
         let args = fs::read_to_string(dir.join("args.txt")).unwrap();
         assert!(!args.contains("bridge"), "{args}");
         assert!(args.contains("-m 4096M"), "{args}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridged_vms_get_distinct_macs_that_survive_restarts() {
+        let dir = temp("mac");
+        let backend = backend(&dir);
+        let mac_of = |args: &str| {
+            args.split(',')
+                .find_map(|p| p.strip_prefix("mac="))
+                .map(|m| m.split_whitespace().next().unwrap_or_default().to_owned())
+                .expect("a bridge NIC with a MAC address")
+        };
+        let mut macs = Vec::new();
+        for name in ["pal-fleet-01", "pal-fleet-02"] {
+            let mut s = spec(&dir);
+            s.name = name.to_owned();
+            s.bridge = Some("br-lab".to_owned());
+            let vm = backend.create(&s).unwrap();
+            backend.start(&vm).unwrap();
+            let first = mac_of(&fs::read_to_string(dir.join("args.txt")).unwrap());
+            backend.start(&vm).unwrap();
+            let again = mac_of(&fs::read_to_string(dir.join("args.txt")).unwrap());
+            assert_eq!(first, again, "a restart keeps the address");
+            let octet = u8::from_str_radix(&first[..2], 16).unwrap();
+            assert_eq!(octet & 0x03, 0x02, "unicast, locally administered: {first}");
+            macs.push(first);
+        }
+        assert_ne!(macs[0], macs[1]);
+        // A chosen address is used as given.
+        let mut s = spec(&dir);
+        s.bridge = Some("br-lab".to_owned());
+        s.bridge_mac = Some([0x02, 0, 0, 0, 0, 0x01]);
+        let vm = backend.create(&s).unwrap();
+        backend.start(&vm).unwrap();
+        let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+        assert_eq!(mac_of(&args), "02:00:00:00:00:01");
         let _ = fs::remove_dir_all(&dir);
     }
 

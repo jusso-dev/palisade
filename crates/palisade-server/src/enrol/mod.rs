@@ -733,6 +733,19 @@ impl EnrolService {
         Ok(true)
     }
 
+    /// Where signed command `command_id` for `(tenant, device)` stands, or
+    /// `None` when it is unknown (#240's remote console confirms a
+    /// requested check-in by it).
+    #[must_use]
+    pub fn signed_command_state(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        command_id: Uuid7,
+    ) -> Option<commands::CommandState> {
+        self.signed_commands.state(tenant, device, command_id)
+    }
+
     /// Returns recorded signed-command acknowledgements for `(tenant, device)`.
     #[must_use]
     pub fn signed_command_acks(

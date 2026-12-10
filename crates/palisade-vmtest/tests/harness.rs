@@ -855,6 +855,74 @@ fn the_mock_answers_events_only_through_the_packaged_cli() {
 }
 
 #[test]
+fn a_block_is_verified_from_runtime_events_with_the_agents_outcome_names() {
+    // A real block leaves a canonical `blocked` event in the agent's runtime
+    // sink, and no explain trace; the check must read the sink.
+    let dir = temp_dir("runtime-events");
+    let backend = MockVmBackend::with_default_mode(MockEnforcementMode::Enforce);
+    let vm = backend
+        .create(&VmSpec::isolated(
+            "v",
+            "win11-24h2",
+            VmArch::X64,
+            dir.join("base.mock"),
+            dir.join("vms"),
+        ))
+        .unwrap();
+    backend.start(&vm).unwrap();
+    let fixture = dir.join("b.exe");
+    fs::write(&fixture, b"benign\r\n").unwrap();
+    backend
+        .copy_in(&vm, &fixture, r"C:\Users\paluser\AppData\Local\Temp\b.exe")
+        .unwrap();
+    let helper = backend
+        .exec(
+            &vm,
+            &ExecRequest::new(
+                "pal-guest-helper.exe",
+                vec![
+                    "--target".to_owned(),
+                    r"C:\Users\paluser\AppData\Local\Temp\b.exe".to_owned(),
+                    "--marker".to_owned(),
+                    r"C:\Users\paluser\AppData\Local\Temp\b.marker".to_owned(),
+                ],
+                ExecAs::PalUser,
+            ),
+        )
+        .unwrap();
+    let report: palisade_vmtest::guest_helper::HelperReport =
+        serde_json::from_str(helper.stdout.trim()).unwrap();
+    let sink = backend
+        .exec(
+            &vm,
+            &ExecRequest::new(
+                "powershell.exe",
+                vec![
+                    "-Command".to_owned(),
+                    palisade_vmtest::runner::runtime_events_script(),
+                ],
+                ExecAs::PalAdmin,
+            ),
+        )
+        .unwrap();
+    assert!(
+        sink.stdout.contains(r#""outcome":"blocked""#),
+        "{}",
+        sink.stdout
+    );
+    palisade_vmtest::runner::verify_run_outcome(
+        "run",
+        r"C:\Users\paluser\AppData\Local\Temp\b.exe",
+        palisade_vmtest::scenario::ExpectedOutcome::Blocked,
+        &report,
+        &vm,
+        &backend,
+    )
+    .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn hypervisor_backends_enforce_network_isolation_no_shared_folders_and_missing_tool_hints() {
     let dir = temp_dir("backends");
     let spec = VmSpec::isolated(

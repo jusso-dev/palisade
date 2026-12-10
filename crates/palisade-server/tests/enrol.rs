@@ -805,6 +805,50 @@ async fn a_remote_console_requests_a_check_in_and_publishes_with_a_scoped_token(
         404
     );
 
+    // The console follows the returned command ID: pending until the
+    // device acknowledges it, then the server time the ack arrived.
+    let command_id = r.json()["command_id"].as_str().unwrap().to_owned();
+    let status_path = format!("/api/v1/devices/{}/commands/{command_id}", device.0);
+    let get_status = |t: &str| {
+        format!(
+            "GET {status_path} HTTP/1.1\r\nHost: localhost\r\n{}Connection: close\r\n\r\n",
+            bearer(t)
+        )
+        .into_bytes()
+    };
+    let pending = admin(get_status(&reader)).await;
+    assert_eq!(pending.status, 200, "{}", pending.body);
+    assert_eq!(pending.json()["state"], "pending");
+    let ack = serde_json::json!({"acks": [{
+        "command_id": command_id,
+        "status": "executed",
+        "acknowledged_at": "2020-01-01T00:00:00.000000Z",
+    }]});
+    let acked = send(
+        mtls.clone(),
+        env.agent,
+        &post("/v1/commands/ack", ack.to_string().as_bytes()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(acked.status, 200, "{}", acked.body);
+    let done = admin(get_status(&reader)).await;
+    assert_eq!(done.status, 200, "{}", done.body);
+    let done = done.json();
+    assert_eq!(done["state"], "acknowledged");
+    assert_eq!(done["status"], "executed");
+    // The server's receipt time, not the agent's claimed time.
+    assert!(
+        done["acked_at"].as_str().unwrap() > "2020-01-01T00:00:00.000000Z",
+        "{done}"
+    );
+    let missing = format!(
+        "GET /api/v1/devices/{}/commands/019a0000-0000-7000-8000-000000000001 HTTP/1.1\r\nHost: localhost\r\n{}Connection: close\r\n\r\n",
+        device.0,
+        bearer(&reader)
+    );
+    assert_eq!(admin(missing.into_bytes()).await.status, 404);
+
     // Authenticated development publish.
     let policy = serde_json::json!({
         "schema_version": "1.0.0",

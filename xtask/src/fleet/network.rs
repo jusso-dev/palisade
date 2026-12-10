@@ -113,6 +113,12 @@ pub fn hosts_script(name: &str, addr: IpAddr) -> String {
 /// another host. DNS is not kept: the guest reaches the server by a hosts
 /// entry ([`hosts_script`]), and an overlay's resolvers, like the rest of
 /// its traffic, belong in `allow` (`--allow-egress`).
+///
+/// The local changes reach only the persistent store. Group Policy can
+/// still add outbound Allow rules or a profile that allows outbound, and
+/// those win, so the script then checks the effective policy (`ActiveStore`)
+/// and fails, refusing to provision, unless every profile blocks outbound
+/// and no outbound Allow rule is left but the lab's and the kept ones.
 pub fn egress_script(allow: &[String]) -> String {
     let keep = KEPT_OUTBOUND_RULES
         .iter()
@@ -131,7 +137,13 @@ pub fn egress_script(allow: &[String]) -> String {
            | Where-Object {{ $_.Group -ne 'PalisadeFleetLab' -and {keep} }} | Disable-NetFirewallRule; \
          Get-NetFirewallRule -Group 'PalisadeFleetLab' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
          New-NetFirewallRule -Group 'PalisadeFleetLab' -DisplayName 'Palisade fleet lab: server and overlay' \
-           -Direction Outbound -Action Allow -RemoteAddress @({list}) | Out-Null"
+           -Direction Outbound -Action Allow -RemoteAddress @({list}) | Out-Null; \
+         $open = Get-NetFirewallProfile -PolicyStore ActiveStore \
+           | Where-Object {{ \"$($_.Enabled)\" -ne 'True' -or \"$($_.DefaultOutboundAction)\" -ne 'Block' }}; \
+         if ($open) {{ throw ('effective firewall policy does not block outbound on: ' + (($open | ForEach-Object Name) -join ', ')) }}; \
+         $extra = Get-NetFirewallRule -PolicyStore ActiveStore -Direction Outbound -Action Allow -Enabled True \
+           | Where-Object {{ $_.Group -ne 'PalisadeFleetLab' -and {keep} }}; \
+         if ($extra) {{ throw ('effective firewall policy allows outbound beyond the lab allowlist: ' + (($extra | ForEach-Object DisplayName) -join ', ')) }}"
     )
 }
 
@@ -197,6 +209,23 @@ pub fn clear_enrol_script() -> String {
          if ($null -ne (Get-Item -LiteralPath $key).GetValue('Environment')) \
          {{ throw 'the bootstrap environment (and its registration code) is still set' }}"
     )
+}
+
+/// The guest script that turns on the agent's local runtime event sink
+/// (`[local_events] enabled = true` in `agent.toml`, #197), the record
+/// `fleet exec` checks decisions against. A file without the table gets
+/// it; a file that already has the table must already enable it, or the
+/// script fails rather than guess at an operator's settings. The agent
+/// reads it on its next start (the enrol script restarts it).
+pub fn local_events_script() -> String {
+    "$ErrorActionPreference = 'Stop'; \
+     $p = Join-Path $env:ProgramData 'Palisade\\agent.toml'; \
+     $t = if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw } else { '' }; \
+     if ($t -match '(?m)^\\s*\\[local_events\\]') { \
+       if ($t -notmatch '(?ms)^\\s*\\[local_events\\][^\\[]*?^\\s*enabled\\s*=\\s*true') \
+       { throw 'agent.toml has a [local_events] table that does not enable the runtime event sink' } \
+     } else { Add-Content -LiteralPath $p -Value \"`r`n[local_events]`r`nenabled = true\" }"
+        .to_owned()
 }
 
 /// The guest script that prints the installed agent's version.
@@ -280,6 +309,21 @@ mod tests {
         assert!(egress.contains("$_.Group -ne 'PalisadeFleetLab'"));
         assert!(egress.contains("$_.Name -notlike 'CoreNet-DHCP-Out'"));
         assert!(!KEPT_OUTBOUND_RULES.iter().any(|r| r.contains("DNS")));
+        // Then the effective policy (Group Policy included) is checked, and
+        // anything beyond the allowlist fails the script.
+        let verify = egress.find("-PolicyStore ActiveStore").unwrap();
+        assert!(add < verify, "{egress}");
+        assert!(egress.contains("Get-NetFirewallProfile -PolicyStore ActiveStore"));
+        assert!(egress.contains(
+            "Get-NetFirewallRule -PolicyStore ActiveStore -Direction Outbound -Action Allow -Enabled True"
+        ));
+        assert_eq!(egress.matches("throw").count(), 2, "{egress}");
+        assert_eq!(
+            egress
+                .matches("$_.Name -notlike 'CoreNet-DHCP-Out'")
+                .count(),
+            2
+        );
         // Clearing the bootstrap environment verifies it, and fails loudly.
         let clear = clear_enrol_script();
         assert!(clear.contains("$ErrorActionPreference = 'Stop'"));
@@ -290,6 +334,10 @@ mod tests {
                 .contains("'10.0.2.100 palisade-lab'")
         );
         assert!(rename_script("pal-fleet-01").contains("-NewName 'pal-fleet-01'"));
+        let sink = local_events_script();
+        assert!(sink.contains(r"Palisade\agent.toml"), "{sink}");
+        assert!(sink.contains("[local_events]`r`nenabled = true"), "{sink}");
+        assert!(sink.contains("throw"), "{sink}");
         let msi = msiexec_args(r"C:\PalisadeLab\palisade.msi");
         assert!(msi.iter().all(|a| !a.starts_with("ENROLL_TOKEN")));
     }

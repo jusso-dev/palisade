@@ -1058,6 +1058,10 @@ one NAT address, and `--checkin-interval` shortens the check-in interval.
 `POST /api/v1/devices/{id}/check-in` requires `devices:write`. It queues a signed
 `ForceCheckIn` command for the device, valid for 10 minutes, and nudges the device over its
 push stream. It replies `202` with the `command_id`, or `404` for an unknown or revoked device.
+`GET /api/v1/devices/{id}/commands/{command_id}` requires `devices:read` and reports where that
+command stands: `pending`, or `acknowledged` with the agent's `status` and `acked_at`, the server
+time the acknowledgement arrived. An agent fetches and acknowledges commands inside a check-in,
+so a check-in after `acked_at` came after the command ran.
 Device rows in `GET /api/v1/devices` include `last_ip`, the source address of the latest
 check-in.
 

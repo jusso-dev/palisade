@@ -170,6 +170,10 @@ pub(super) fn routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) ->
         .route("/api/v1/devices/cleanup-stale", post(cleanup_stale))
         .route("/api/v1/devices/{id}/revoke", post(revoke_device))
         .route("/api/v1/devices/{id}/check-in", post(request_checkin))
+        .route(
+            "/api/v1/devices/{id}/commands/{command}",
+            get(command_status),
+        )
         .route("/api/v1/devices/{id}/quarantine", post(quarantine_device))
         .route(
             "/api/v1/devices/{id}/unquarantine",
@@ -692,6 +696,44 @@ async fn request_checkin(
                 .into_response()
         }
     }
+}
+
+/// `GET /api/v1/devices/{id}/commands/{command}`: where a signed command
+/// queued for the device stands (#240's remote console). `pending` until
+/// the device acknowledges it; then the agent's ack `status` and
+/// `acked_at`, the server time the acknowledgement arrived. The device
+/// fetches and acknowledges commands inside a check-in, so a check-in
+/// after `acked_at` ran after the command executed. `404` for a command
+/// the server does not know.
+async fn command_status(
+    State((service, tokens)): State<AdminState>,
+    Path((id, command)): Path<(HostId, Uuid7)>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match authenticate(&headers, &tokens, &service, SCOPE_DEVICES_READ) {
+        Ok(c) => c,
+        Err(r) => return r.into_response(),
+    };
+    let body = match service.signed_command_state(caller.tenant, id, command) {
+        None => {
+            return Problem::for_status(StatusCode::NOT_FOUND)
+                .with_detail("command not found")
+                .into_response();
+        }
+        Some(super::commands::CommandState::Pending) => serde_json::json!({
+            "device_id": id,
+            "command_id": command,
+            "state": "pending",
+        }),
+        Some(super::commands::CommandState::Acknowledged(ack, acked_at)) => serde_json::json!({
+            "device_id": id,
+            "command_id": command,
+            "state": "acknowledged",
+            "status": ack.status,
+            "acked_at": acked_at,
+        }),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 async fn quarantine_device(

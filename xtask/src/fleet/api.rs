@@ -117,6 +117,31 @@ pub struct CodeSummary {
     pub active: bool,
 }
 
+/// Where a queued command stands (`GET /api/v1/devices/{id}/commands/{command}`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CommandStatus {
+    /// `pending` or `acknowledged`.
+    pub state: String,
+    /// The agent's handling status once acknowledged: `executed`,
+    /// `accepted`, `rejected` or `failed`.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// The server time the acknowledgement arrived.
+    #[serde(default)]
+    pub acked_at: Option<String>,
+}
+
+impl CommandStatus {
+    /// The time the device acknowledged running the command, if it did.
+    /// A rejected or failed command did not run.
+    pub fn executed_at(&self) -> Option<&str> {
+        (self.state == "acknowledged"
+            && matches!(self.status.as_deref(), Some("executed" | "accepted")))
+        .then_some(self.acked_at.as_deref())
+        .flatten()
+    }
+}
+
 /// A server API client.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -287,15 +312,26 @@ impl Client {
         .map(drop)
     }
 
-    /// `POST /api/v1/devices/{id}/check-in`.
-    pub fn request_checkin(&self, id: &str) -> Result<(), String> {
-        self.expect(
+    /// `POST /api/v1/devices/{id}/check-in`; returns the queued command's
+    /// ID.
+    pub fn request_checkin(&self, id: &str) -> Result<String, String> {
+        let text = self.expect(
             "POST",
             &format!("/api/v1/devices/{id}/check-in"),
             None,
             &[202],
-        )
-        .map(drop)
+        )?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v["command_id"].as_str().map(str::to_owned))
+            .ok_or_else(|| "the check-in request reply has no command_id".to_owned())
+    }
+
+    /// `GET /api/v1/devices/{id}/commands/{command}`.
+    pub fn command_status(&self, id: &str, command: &str) -> Result<CommandStatus, String> {
+        let path = format!("/api/v1/devices/{id}/commands/{command}");
+        let text = self.expect("GET", &path, None, &[200])?;
+        serde_json::from_str(&text).map_err(|e| format!("GET {path}: unexpected reply: {e}"))
     }
 
     /// `POST /api/v1/dev/policy` (a lab development server): publishes the

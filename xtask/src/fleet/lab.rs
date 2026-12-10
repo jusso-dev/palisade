@@ -22,9 +22,9 @@ use super::api::{Client, Device};
 use super::network::{self, GUEST_DIR};
 use super::report::{self, Check, ExecReport, VmOutcome};
 use super::{
-    CA_FILE, CODE_FILE, DEV_GROUP, LabState, MAX_COUNT, MAX_SMOKE_COUNT, Member, NetworkProfile,
-    PIN_FILE, ServerChoice, ServerState, TOKEN_FILE, hostname, read_secret_file, redact,
-    write_secret_file,
+    CA_FILE, CODE_FILE, DEV_GROUP, LabLock, LabState, MAX_COUNT, MAX_SMOKE_COUNT, Member,
+    NetworkProfile, PIN_FILE, ServerChoice, ServerState, TOKEN_FILE, hostname, new_lab_tag,
+    read_secret_file, redact, write_secret_file,
 };
 
 /// How often the lab polls the API.
@@ -587,6 +587,12 @@ fn provision(
             }
         }
     }
+    // `fleet exec` checks decisions against the agent's runtime events;
+    // the enrol script's restart picks the setting up.
+    ps(
+        &network::local_events_script(),
+        "enable the runtime event sink",
+    )?;
     // The code goes to the guest as a file, never on a command line.
     let staging = work.join(format!("{}.code", member.hostname));
     write_secret_file(&staging, e.code)?;
@@ -712,21 +718,30 @@ fn resolve(name: &str) -> Vec<IpAddr> {
 /// The hosts entry a guest needs to reach the server by `guest_host`: the
 /// local server's guest-side address under `nat`, otherwise the name's
 /// first resolved address. Guest DNS is blocked with the rest of egress
-/// ([`network::egress_script`]); an IP address needs no entry.
+/// ([`network::egress_script`]); an IP address needs no entry. A name this
+/// host cannot resolve is an error: extra `--allow-egress` networks do not
+/// tell the guest where the server is, so it could never enrol.
 fn hosts_entry(
     local: bool,
     network: NetworkProfile,
     guest_host: &str,
     resolved: &[IpAddr],
-) -> Option<(String, IpAddr)> {
+) -> Result<Option<(String, IpAddr)>, String> {
     match network {
-        NetworkProfile::Nat if local => Some((
+        NetworkProfile::Nat if local => Ok(Some((
             network::LAB_SERVER_NAME.to_owned(),
             IpAddr::V4(network::GUEST_SERVER_ADDR),
-        )),
-        NetworkProfile::Nat => None,
-        _ if guest_host.parse::<IpAddr>().is_ok() => None,
-        _ => resolved.first().map(|ip| (guest_host.to_owned(), *ip)),
+        ))),
+        NetworkProfile::Nat => Ok(None),
+        _ if guest_host.parse::<IpAddr>().is_ok() => Ok(None),
+        _ => resolved
+            .first()
+            .map(|ip| Some((guest_host.to_owned(), *ip)))
+            .ok_or_else(|| {
+                format!(
+                    "cannot resolve the server name `{guest_host}` on this host, and guests have no DNS under --network {network}; make the name resolve here (for example in this host's hosts file), or use the server's IP address"
+                )
+            }),
     }
 }
 
@@ -736,6 +751,7 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
     let started = Instant::now();
     std::fs::create_dir_all(&opts.lab)
         .map_err(|e| format!("cannot create {}: {e}", opts.lab.display()))?;
+    let _lock = LabLock::acquire(&opts.lab)?;
     if opts.lab.join(super::STATE_FILE).exists() {
         return Err(format!(
             "{} already has a lab; run `cargo xtask fleet down` first",
@@ -841,13 +857,9 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
         .unwrap_or_default()
         .to_owned();
     let resolved = resolve(&guest_host);
+    let hosts_entry = hosts_entry(local.is_some(), opts.network, &guest_host, &resolved)?;
     let mut server_addrs: Vec<String> = resolved.iter().map(ToString::to_string).collect();
     server_addrs.extend(opts.allow_egress.iter().cloned());
-    if opts.network != NetworkProfile::Nat && server_addrs.is_empty() {
-        return Err(format!(
-            "cannot resolve the server name `{guest_host}` for the guest egress allowlist; pass --allow-egress <addr>"
-        ));
-    }
     let enrolment = Enrolment {
         guest_url: &server.guest_url,
         pin: &pin,
@@ -856,11 +868,13 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
         msi: opts.msi.as_deref(),
         bootstrap: opts.guest_bootstrap.as_deref(),
         network: opts.network,
-        hosts_entry: hosts_entry(local.is_some(), opts.network, &guest_host, &resolved),
+        hosts_entry,
     };
+    // A fresh tag names this lab's guests apart from any other lab's.
+    let tag = new_lab_tag();
     let mut members: Vec<Member> = (1..=opts.count)
         .map(|i| Member {
-            hostname: hostname(i),
+            hostname: hostname(&tag, i),
             os: opts.os[usize::try_from(i - 1).unwrap_or(0) % opts.os.len()].to_string(),
             vm: None,
             device_id: None,
@@ -894,9 +908,13 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
     };
     // Save what exists, even on failure, so `down` can clean it up. Until
     // the save succeeds, the guards still stop the server and revoke the
-    // code.
+    // code, and the VMs are destroyed here: nothing else records them.
     state.server.pid = local.as_ref().and_then(|(srv, _, _)| srv.pid());
-    state.save(&opts.lab)?;
+    with_backend!(opts.backend, |backend| save_or_release(
+        backend.as_ref(),
+        &mut state,
+        &opts.lab
+    ))?;
     if let Some((srv, _, _)) = local {
         srv.detach();
     }
@@ -951,6 +969,53 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
             left.join("\n")
         ))
     }
+}
+
+/// Saves `state`, or, when the save fails, stops and destroys every VM in
+/// it: an unsaved VM has no handle anywhere else, so `down` could never
+/// find it.
+fn save_or_release(
+    backend: &dyn VmBackend,
+    state: &mut LabState,
+    lab: &Path,
+) -> Result<(), String> {
+    let Err(e) = state.save(lab) else {
+        return Ok(());
+    };
+    let mut left = Vec::new();
+    for m in &mut state.members {
+        if let Err(why) = release_vm(backend, m, false) {
+            left.push(why);
+        }
+    }
+    if left.is_empty() {
+        Err(format!("{e}; the lab's VMs were destroyed"))
+    } else {
+        Err(format!(
+            "{e}; these VMs could not be destroyed and must be removed by hand:\n{}",
+            left.join("\n")
+        ))
+    }
+}
+
+/// Stops `m`'s VM and, unless `keep`, destroys it and forgets its handle.
+/// A failed stop leaves the handle (and the running VM) for a retry: it is
+/// never destroyed while it may still be running.
+fn release_vm(backend: &dyn VmBackend, m: &mut Member, keep: bool) -> Result<(), String> {
+    let Some(vm) = &m.vm else {
+        return Ok(());
+    };
+    backend
+        .stop(vm)
+        .map_err(|e| format!("{}: cannot stop the VM: {e}", m.hostname))?;
+    if keep {
+        return Ok(());
+    }
+    backend
+        .destroy(vm)
+        .map_err(|e| format!("{}: cannot destroy the VM: {e}", m.hostname))?;
+    m.vm = None;
+    Ok(())
 }
 
 impl UpOptions {
@@ -1101,8 +1166,8 @@ pub fn exec(
     let state = LabState::load(lab)?;
     let kind = BackendKind::parse(&state.backend).map_err(|e| e.to_string())?;
     // Scenarios change guest state in place, so runs on one lab never
-    // overlap.
-    let _lock = RunLock::acquire(lab)?;
+    // overlap, nor run while `up` or `down` changes the lab.
+    let _lock = LabLock::acquire(lab)?;
     let secrets = lab_secrets(lab);
     let started_wall = now_rfc3339_after(0)?;
     let started = Instant::now();
@@ -1185,36 +1250,6 @@ fn new_run_dir(runs: &Path, stem: &str) -> Result<PathBuf, String> {
         }
     }
     Err(format!("too many runs named {stem} in {}", runs.display()))
-}
-
-/// `exec.lock` in the lab directory, held for one run and removed on drop.
-struct RunLock(PathBuf);
-
-impl RunLock {
-    fn acquire(lab: &Path) -> Result<Self, String> {
-        let path = lab.join("exec.lock");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map(|_| Self(path.clone()))
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    format!(
-                        "another `fleet exec` is running on this lab ({} exists; delete it if no run is)",
-                        path.display()
-                    )
-                } else {
-                    format!("cannot create {}: {e}", path.display())
-                }
-            })
-    }
-}
-
-impl Drop for RunLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 fn run_all(
@@ -1302,58 +1337,32 @@ fn scrub_dir(dir: &Path, secrets: &[&str]) {
     }
 }
 
-/// `fleet down`: deregisters the lab's devices, destroys the VMs (keeping
-/// their disks with `keep`), revokes or deletes the lab registration code,
-/// stops a local server and removes the lab's secret files.
+/// `fleet down`: closes the lab's enrolment, deregisters the lab's
+/// devices, destroys the VMs (keeping their disks with `keep`), stops a
+/// local server and removes the lab's secret files.
 ///
-/// Only the lab's own enrolments are revoked: a member's recorded device
-/// ID, or a later enrolment of its hostname in the lab's group after the
-/// lab started ([`report::lab_enrolment`]). If a remote server cannot be
-/// reached, `down` keeps `fleet.json` and the operator token, so running it
-/// again finishes the job; the local resources are released either way.
+/// A registration code the lab created is revoked, and confirmed inactive,
+/// before the final device sweep, so a guest that enrols while `down` runs
+/// is either refused or swept. Only the lab's own enrolments are revoked: a
+/// member's recorded device ID, or a later enrolment of its hostname (which
+/// carries the lab's own tag) in the lab's group ([`report::lab_enrolment`]).
+///
+/// `down` keeps `fleet.json` (and the operator token) whenever a retry is
+/// needed: a remote server it could not finish with, or a VM it could not
+/// stop or destroy. Running it again finishes the job.
 pub fn down(lab: &Path, keep: bool) -> Result<String, String> {
+    let _lock = LabLock::acquire(lab)?;
     let mut state = LabState::load(lab)?;
     let mut problems = Vec::new();
-    let mut revoked = 0;
-    let mut code_revoked = false;
-    match lab_client(lab, &state.server.admin_url) {
-        Err(e) => problems.push(format!(
-            "cannot use the server API ({e}); no device or registration code was revoked"
-        )),
-        Ok(client) => {
-            match client.devices() {
-                Ok(devices) => {
-                    for d in devices.iter().filter(|d| {
-                        !d.revoked
-                            && state.members.iter().any(|m| {
-                                Some(&d.device_id) == m.device_id.as_ref()
-                                    || report::lab_enrolment(m, &state.server, d)
-                            })
-                    }) {
-                        match client.revoke_device(&d.device_id) {
-                            Ok(()) => revoked += 1,
-                            Err(e) => problems.push(e),
-                        }
-                    }
-                }
-                Err(e) => problems.push(format!("cannot list devices: {e}")),
-            }
-            if let Some(hash) = &state.server.code_hash {
-                let revoke = client.revoke_code(hash);
-                // Confirm no lab code is left active.
-                match (revoke, client.codes()) {
-                    (Err(e), _) => problems.push(e),
-                    (Ok(()), Ok(codes)) if codes.iter().any(|c| &c.hash == hash && c.active) => {
-                        problems.push("the lab registration code is still active".to_owned());
-                    }
-                    (Ok(()), Ok(_)) => code_revoked = true,
-                    (Ok(()), Err(e)) => {
-                        problems.push(format!("cannot list registration codes: {e}"));
-                    }
-                }
-            }
+    let (revoked, code_revoked) = match lab_client(lab, &state.server.admin_url) {
+        Err(e) => {
+            problems.push(format!(
+                "cannot use the server API ({e}); no device or registration code was revoked"
+            ));
+            (0, false)
         }
-    }
+        Ok(client) => retire_remote(&client, &state, &mut problems),
+    };
     let remote_done = problems.is_empty();
     // Fake agents and the VMs.
     for m in &mut state.members {
@@ -1361,6 +1370,7 @@ pub fn down(lab: &Path, keep: bool) -> Result<String, String> {
             kill(pid);
         }
     }
+    let mut vm_failures = 0;
     match BackendKind::parse(&state.backend) {
         // A mock VM lives only in the process that made it: nothing to stop.
         Ok(BackendKind::Mock) if !keep => {
@@ -1371,19 +1381,16 @@ pub fn down(lab: &Path, keep: bool) -> Result<String, String> {
         Ok(BackendKind::Mock) => {}
         Ok(kind) => with_backend!(kind, |backend| {
             for m in &mut state.members {
-                if let Some(vm) = &m.vm {
-                    let _ = backend.stop(vm);
-                    if keep {
-                        continue;
-                    }
-                    match backend.destroy(vm) {
-                        Ok(()) => m.vm = None,
-                        Err(e) => problems.push(format!("{}: {e}", m.hostname)),
-                    }
+                if let Err(e) = release_vm(backend.as_ref(), m, keep) {
+                    vm_failures += 1;
+                    problems.push(e);
                 }
             }
         }),
-        Err(e) => problems.push(format!("unknown backend in fleet.json: {e}")),
+        Err(e) => {
+            vm_failures = state.members.iter().filter(|m| m.vm.is_some()).count();
+            problems.push(format!("unknown backend in fleet.json: {e}"));
+        }
     }
     if !keep && state.members.iter().all(|m| m.vm.is_none()) {
         let _ = std::fs::remove_dir_all(lab.join("vms"));
@@ -1395,9 +1402,9 @@ pub fn down(lab: &Path, keep: bool) -> Result<String, String> {
     }
     let _ = std::fs::remove_file(lab.join(CODE_FILE));
     let _ = std::fs::remove_dir_all(lab.join("server"));
-    let retained = !remote_done && !local;
+    let retained = (!remote_done && !local) || vm_failures > 0;
     if retained {
-        // A later `down` needs the state and the token to finish.
+        // A later `down` needs the state (and the token) to finish.
         if let Err(e) = state.save(lab) {
             problems.push(e);
         }
@@ -1407,7 +1414,7 @@ pub fn down(lab: &Path, keep: bool) -> Result<String, String> {
     }
     let summary = format!(
         "fleet down: {revoked} device(s) deregistered, {} VM(s) {}, lab registration code {}",
-        state.members.len(),
+        state.members.len() - vm_failures,
         if keep {
             "stopped (disks kept)"
         } else {
@@ -1425,7 +1432,7 @@ pub fn down(lab: &Path, keep: bool) -> Result<String, String> {
     } else {
         let retry = if retained {
             format!(
-                "\nfleet.json and the operator token are kept in {}; run `cargo xtask fleet down` again once the server is reachable",
+                "\nfleet.json and the operator token are kept in {}; fix the problem above (or wait until the server is reachable) and run `cargo xtask fleet down` again",
                 lab.display()
             )
         } else {
@@ -1436,6 +1443,76 @@ pub fn down(lab: &Path, keep: bool) -> Result<String, String> {
             problems.join("\n")
         ))
     }
+}
+
+/// The server calls `down` makes, so its order can be checked without a
+/// server.
+trait LabApi {
+    fn revoke_code(&self, hash: &str) -> Result<(), String>;
+    fn codes(&self) -> Result<Vec<super::api::CodeSummary>, String>;
+    fn devices(&self) -> Result<Vec<Device>, String>;
+    fn revoke_device(&self, id: &str) -> Result<(), String>;
+}
+
+impl LabApi for Client {
+    fn revoke_code(&self, hash: &str) -> Result<(), String> {
+        Client::revoke_code(self, hash)
+    }
+    fn codes(&self) -> Result<Vec<super::api::CodeSummary>, String> {
+        Client::codes(self)
+    }
+    fn devices(&self) -> Result<Vec<Device>, String> {
+        Client::devices(self)
+    }
+    fn revoke_device(&self, id: &str) -> Result<(), String> {
+        Client::revoke_device(self, id)
+    }
+}
+
+/// Closes the lab on the server: revokes a lab-created registration code
+/// and confirms it inactive, then sweeps and revokes the lab's devices.
+/// The sweep comes last, so a device that enrolled before the code closed
+/// is still found. Returns the devices revoked and whether the code was.
+fn retire_remote(api: &dyn LabApi, state: &LabState, problems: &mut Vec<String>) -> (usize, bool) {
+    let mut code_revoked = false;
+    if let Some(hash) = &state.server.code_hash {
+        match revoke_and_confirm_code(api, hash) {
+            Ok(()) => code_revoked = true,
+            Err(e) => problems.push(e),
+        }
+    }
+    let mut revoked = 0;
+    match api.devices() {
+        Ok(devices) => {
+            for d in devices.iter().filter(|d| {
+                !d.revoked
+                    && state.members.iter().any(|m| {
+                        Some(&d.device_id) == m.device_id.as_ref()
+                            || report::lab_enrolment(m, &state.server, d)
+                    })
+            }) {
+                match api.revoke_device(&d.device_id) {
+                    Ok(()) => revoked += 1,
+                    Err(e) => problems.push(e),
+                }
+            }
+        }
+        Err(e) => problems.push(format!("cannot list devices: {e}")),
+    }
+    (revoked, code_revoked)
+}
+
+/// Revokes the lab registration code `hash` and confirms the server lists
+/// it inactive.
+fn revoke_and_confirm_code(api: &dyn LabApi, hash: &str) -> Result<(), String> {
+    api.revoke_code(hash)?;
+    let codes = api
+        .codes()
+        .map_err(|e| format!("cannot list registration codes: {e}"))?;
+    if codes.iter().any(|c| c.hash == hash && c.active) {
+        return Err("the lab registration code is still active".to_owned());
+    }
+    Ok(())
 }
 
 fn kill(pid: u32) {
@@ -1600,32 +1677,32 @@ pub fn console_check(opts: &ConsoleOptions) -> Result<(PathBuf, bool), String> {
         });
     }
 
-    // 4. Remote check-in: every target device accepts the request and then
-    // checks in again soon after it.
-    let before: BTreeMap<String, Option<String>> = client
-        .devices()?
-        .into_iter()
-        .filter(|d| targets.contains(&d.device_id))
-        .map(|d| (d.device_id, d.last_seen))
-        .collect();
+    // 4. Remote check-in: every target device accepts the request, runs
+    // the queued ForceCheckIn command, and checks in after running it.
     let t = Instant::now();
-    let mut accepted = std::collections::BTreeSet::new();
+    let mut commands = BTreeMap::new();
     let mut rejected = Vec::new();
-    for id in before.keys() {
+    for id in &targets {
         match client.request_checkin(id) {
-            Ok(()) => {
-                accepted.insert(id.clone());
+            Ok(command) => {
+                commands.insert(id.clone(), command);
             }
             Err(e) => rejected.push(e),
         }
     }
     let target = Duration::from_secs(30);
     let mut fresh = 0;
-    let checked = if rejected.is_empty() && !accepted.is_empty() {
+    let checked = if rejected.is_empty() && !targets.is_empty() {
         poll(target, || {
             let now = client.devices()?;
-            fresh = checked_in_again(&accepted, &before, &now);
-            Ok(fresh == accepted.len())
+            let mut executed = BTreeMap::new();
+            for (id, command) in &commands {
+                if let Some(at) = client.command_status(id, command)?.executed_at() {
+                    executed.insert(id.clone(), at.to_owned());
+                }
+            }
+            fresh = checked_in_after_command(&targets, &executed, &now);
+            Ok(fresh == targets.len())
         })
     } else {
         Ok(None)
@@ -1641,15 +1718,15 @@ pub fn console_check(opts: &ConsoleOptions) -> Result<(PathBuf, bool), String> {
             .map(|()| t.elapsed().as_secs_f64()),
         detail: if rejected.is_empty() {
             format!(
-                "{} of {} accepted, {fresh} checked in",
-                accepted.len(),
-                before.len()
+                "{} of {} accepted, {fresh} checked in after running the request",
+                commands.len(),
+                targets.len()
             )
         } else {
             format!(
                 "{} of {} accepted; rejected: {}",
-                accepted.len(),
-                before.len(),
+                commands.len(),
+                targets.len(),
                 rejected.join("; ")
             )
         },
@@ -1701,16 +1778,28 @@ fn all_converged(
     })
 }
 
-/// How many `accepted` devices checked in after `before`.
-fn checked_in_again(
-    accepted: &std::collections::BTreeSet<String>,
-    before: &BTreeMap<String, Option<String>>,
+/// How many `targets` checked in after running their check-in request:
+/// `executed` maps a device to the server time its ForceCheckIn
+/// acknowledgement arrived, and the device's latest check-in must be later.
+/// A target with no executed request, or missing from `now`, does not count.
+fn checked_in_after_command(
+    targets: &std::collections::BTreeSet<String>,
+    executed: &BTreeMap<String, String>,
     now: &[Device],
 ) -> usize {
-    now.iter()
-        .filter(|d| {
-            accepted.contains(&d.device_id)
-                && before.get(&d.device_id).is_some_and(|b| d.last_seen > *b)
+    targets
+        .iter()
+        .filter(|id| {
+            let Some(acked) = executed.get(*id) else {
+                return false;
+            };
+            now.iter().any(|d| {
+                &d.device_id == *id
+                    && !d.revoked
+                    && d.last_seen
+                        .as_deref()
+                        .is_some_and(|seen| seen > acked.as_str())
+            })
         })
         .count()
 }
@@ -1766,8 +1855,9 @@ pub fn smoke(root: &Path, count: u32, out: &Path) -> Result<String, String> {
     // Every agent is guarded as soon as it starts, so a later setup failure
     // stops the ones already running.
     let mut agents = Agents(Vec::new());
+    let tag = new_lab_tag();
     for i in 1..=count {
-        let name = hostname(i);
+        let name = hostname(&tag, i);
         let spec = VmSpec::isolated(
             &name,
             "win11-24h2",
@@ -2119,7 +2209,7 @@ mod tests {
 
     fn bare(i: u32) -> Member {
         Member {
-            hostname: hostname(i),
+            hostname: hostname("0a1b2c", i),
             os: "win11-24h2".into(),
             vm: None,
             device_id: None,
@@ -2206,24 +2296,217 @@ mod tests {
         assert!(!lab.join("vms").exists());
     }
 
+    /// A server that records the calls `down` makes; `late` is a lab
+    /// device that enrolled while `down` was starting.
+    #[derive(Default)]
+    struct FakeApi {
+        calls: std::cell::RefCell<Vec<String>>,
+        code_active: std::cell::Cell<bool>,
+        late: Option<Device>,
+    }
+
+    impl LabApi for FakeApi {
+        fn revoke_code(&self, hash: &str) -> Result<(), String> {
+            self.calls.borrow_mut().push(format!("revoke_code {hash}"));
+            self.code_active.set(false);
+            Ok(())
+        }
+        fn codes(&self) -> Result<Vec<super::super::api::CodeSummary>, String> {
+            self.calls.borrow_mut().push("codes".into());
+            Ok(vec![super::super::api::CodeSummary {
+                hash: "00".repeat(32),
+                active: self.code_active.get(),
+            }])
+        }
+        fn devices(&self) -> Result<Vec<Device>, String> {
+            self.calls.borrow_mut().push("devices".into());
+            Ok(self.late.clone().into_iter().collect())
+        }
+        fn revoke_device(&self, id: &str) -> Result<(), String> {
+            self.calls.borrow_mut().push(format!("revoke_device {id}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn down_closes_enrolment_before_the_final_device_sweep() {
+        let state = lab_state(vec![bare(1)], remote_server());
+        let mut late = dev("late", 1, "audit", "2026-12-10T10:00:00.000000Z");
+        late.hostname = bare(1).hostname;
+        late.group_id = "g".into();
+        let api = FakeApi {
+            code_active: true.into(),
+            late: Some(late),
+            ..FakeApi::default()
+        };
+        let mut problems = Vec::new();
+        let (revoked, code_revoked) = retire_remote(&api, &state, &mut problems);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!((revoked, code_revoked), (1, true));
+        let calls = api.calls.borrow();
+        let pos = |c: &str| calls.iter().position(|x| x.starts_with(c)).unwrap();
+        // Revoked and confirmed closed, then swept: the late enrolment is
+        // caught.
+        assert!(pos("revoke_code") < pos("codes"));
+        assert!(pos("codes") < pos("devices"), "{calls:?}");
+        assert!(pos("devices") < pos("revoke_device late"));
+    }
+
+    #[test]
+    fn down_reports_a_code_it_cannot_confirm_closed() {
+        struct StillActive(FakeApi);
+        impl LabApi for StillActive {
+            fn revoke_code(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn codes(&self) -> Result<Vec<super::super::api::CodeSummary>, String> {
+                self.0.code_active.set(true);
+                self.0.codes()
+            }
+            fn devices(&self) -> Result<Vec<Device>, String> {
+                self.0.devices()
+            }
+            fn revoke_device(&self, id: &str) -> Result<(), String> {
+                self.0.revoke_device(id)
+            }
+        }
+        let state = lab_state(vec![bare(1)], remote_server());
+        let mut problems = Vec::new();
+        let (_, code_revoked) =
+            retire_remote(&StillActive(FakeApi::default()), &state, &mut problems);
+        assert!(!code_revoked);
+        assert!(
+            problems.iter().any(|p| p.contains("still active")),
+            "{problems:?}"
+        );
+    }
+
+    /// A QEMU-backed lab with one VM whose handle points into `lab`. QEMU
+    /// is never run: `stop` reads only the PID file, and `destroy` removes
+    /// files.
+    #[cfg(unix)]
+    fn qemu_lab(lab: &Path) -> VmHandle {
+        let work = lab.join("vms").join("m1");
+        std::fs::create_dir_all(&work).unwrap();
+        let vm = VmHandle {
+            id: "m1".into(),
+            os: "win11-24h2".into(),
+            arch: VmArch::X64,
+            overlay_disk: work.join("m1.qcow2"),
+            work_dir: work,
+            transport_port: 1,
+            transport: palisade_vmtest::backend::TransportKind::OpenSsh,
+            slow_emulation: false,
+        };
+        // A local lab: the server goes with `down`, so only VM problems
+        // can keep the state.
+        let server = ServerState {
+            dir: Some(lab.join("server")),
+            code_hash: None,
+            ..remote_server()
+        };
+        LabState {
+            backend: "qemu-kvm".into(),
+            ..lab_state(
+                vec![Member {
+                    vm: Some(vm.clone()),
+                    ..bare(1)
+                }],
+                server,
+            )
+        }
+        .save(lab)
+        .unwrap();
+        vm
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn down_keep_reports_a_vm_it_cannot_stop_and_keeps_its_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let lab = dir.path();
+        let vm = qemu_lab(lab);
+        // An unreadable PID file: QEMU's stop fails before signalling.
+        std::fs::create_dir_all(vm.work_dir.join("m1.pid")).unwrap();
+        let err = down(lab, true).unwrap_err();
+        assert!(err.contains("cannot stop the VM"), "{err}");
+        assert!(err.contains("0 VM(s) stopped"), "{err}");
+        let kept = LabState::load(lab).unwrap();
+        assert_eq!(kept.members[0].vm.as_ref(), Some(&vm));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn down_keeps_the_state_while_a_vm_cannot_be_destroyed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lab = dir.path();
+        let vm = qemu_lab(lab);
+        // The overlay cannot be removed (a non-empty directory).
+        std::fs::create_dir_all(vm.overlay_disk.join("x")).unwrap();
+        let err = down(lab, false).unwrap_err();
+        assert!(err.contains("cannot destroy the VM"), "{err}");
+        assert!(err.contains("run `cargo xtask fleet down` again"), "{err}");
+        let kept = LabState::load(lab).unwrap();
+        assert_eq!(kept.members[0].vm.as_ref(), Some(&vm));
+        // Once the problem is fixed, a retry finishes and drops the state.
+        std::fs::remove_dir_all(&vm.overlay_disk).unwrap();
+        let _ = down(lab, false);
+        assert!(!lab.join(crate::fleet::STATE_FILE).exists());
+        assert!(!lab.join("vms").exists());
+    }
+
+    #[test]
+    fn vms_whose_state_cannot_be_saved_are_destroyed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = MockVmBackend::new();
+        let vm = mock
+            .create(&VmSpec::isolated(
+                "m1",
+                "win11-24h2",
+                VmArch::X64,
+                dir.path().join("base.mock"),
+                dir.path().join("vms/m1"),
+            ))
+            .unwrap();
+        mock.start(&vm).unwrap();
+        let mut state = lab_state(
+            vec![Member {
+                vm: Some(vm),
+                ..bare(1)
+            }],
+            remote_server(),
+        );
+        // The lab path is a file: no state can be written there.
+        let not_a_dir = dir.path().join("file");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let err = save_or_release(&mock, &mut state, &not_a_dir).unwrap_err();
+        assert!(err.contains("destroyed"), "{err}");
+        assert_eq!(mock.destroyed_ids(), ["m1"]);
+        assert!(state.members[0].vm.is_none());
+    }
+
     #[test]
     fn hosts_entries_name_the_server_for_guests_without_dns() {
         let ip: IpAddr = "192.0.2.10".parse().unwrap();
         assert_eq!(
             hosts_entry(true, NetworkProfile::Nat, "palisade-lab", &[]),
-            Some((
+            Ok(Some((
                 "palisade-lab".into(),
                 IpAddr::V4(network::GUEST_SERVER_ADDR)
-            ))
+            )))
         );
         assert_eq!(
             hosts_entry(false, NetworkProfile::Bridged, "lab.example", &[ip]),
-            Some(("lab.example".into(), ip))
+            Ok(Some(("lab.example".into(), ip)))
         );
         assert_eq!(
-            hosts_entry(false, NetworkProfile::Overlay, "192.0.2.10", &[ip]),
-            None
+            hosts_entry(false, NetworkProfile::Overlay, "192.0.2.10", &[]),
+            Ok(None)
         );
+        // An unresolvable name is refused, whatever `--allow-egress` adds:
+        // the guest has no DNS, so it could never find the server.
+        let err = hosts_entry(false, NetworkProfile::Overlay, "lab.example", &[]).unwrap_err();
+        assert!(err.contains("cannot resolve"), "{err}");
     }
 
     #[test]
@@ -2245,10 +2528,20 @@ mod tests {
         let b = new_run_dir(&runs, "s-2026").unwrap();
         assert_ne!(a, b);
         assert!(b.ends_with("s-2026-2"));
-        let lock = RunLock::acquire(dir.path()).unwrap();
-        assert!(RunLock::acquire(dir.path()).is_err());
+        // `exec` refuses a lab that `up` or `down` is changing.
+        let lock = LabLock::acquire(dir.path()).unwrap();
+        let err = exec(
+            dir.path(),
+            &find_scenario(
+                Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+                "block-unsigned-exe-in-temp-standard-user",
+            )
+            .unwrap(),
+            None,
+            None,
+        );
+        assert!(err.is_err());
         drop(lock);
-        assert!(RunLock::acquire(dir.path()).is_ok());
     }
 
     #[test]
@@ -2310,19 +2603,60 @@ mod tests {
     }
 
     #[test]
-    fn only_accepted_check_in_requests_count() {
-        let before: BTreeMap<String, Option<String>> = [
-            ("a".to_owned(), Some("2026-12-10T10:00:00Z".to_owned())),
-            ("b".to_owned(), Some("2026-12-10T10:00:00Z".to_owned())),
+    fn a_check_in_counts_only_after_the_request_ran_on_every_target() {
+        let targets: std::collections::BTreeSet<String> =
+            ["a", "b", "c"].iter().map(|s| (*s).to_owned()).collect();
+        let now = [
+            // Checked in after its request ran.
+            dev("a", 1, "audit", "2026-12-10T10:00:30.000000Z"),
+            // A periodic check-in before its request ran: not confirmation.
+            dev("b", 1, "audit", "2026-12-10T10:00:10.000000Z"),
+            // `c` is absent from the device list.
+        ];
+        let executed: BTreeMap<String, String> = [
+            ("a".to_owned(), "2026-12-10T10:00:20.000000Z".to_owned()),
+            ("b".to_owned(), "2026-12-10T10:00:20.000000Z".to_owned()),
         ]
         .into();
+        assert_eq!(checked_in_after_command(&targets, &executed, &now), 1);
+        // Even with every present device confirmed, the missing target keeps
+        // the step from passing: the denominator is the full target set.
         let now = [
-            dev("a", 1, "audit", "2026-12-10T10:00:30Z"),
-            dev("b", 1, "audit", "2026-12-10T10:00:30Z"),
+            dev("a", 1, "audit", "2026-12-10T10:00:30.000000Z"),
+            dev("b", 1, "audit", "2026-12-10T10:00:30.000000Z"),
         ];
-        // `b` was rejected: its periodic check-in is not counted.
-        let accepted: std::collections::BTreeSet<String> = ["a".to_owned()].into();
-        assert_eq!(checked_in_again(&accepted, &before, &now), 1);
+        assert_eq!(checked_in_after_command(&targets, &executed, &now), 2);
+        assert_ne!(
+            checked_in_after_command(&targets, &executed, &now),
+            targets.len()
+        );
+        // A target whose request never ran does not count, however fresh.
+        let none = BTreeMap::new();
+        assert_eq!(checked_in_after_command(&targets, &none, &now), 0);
+    }
+
+    #[test]
+    fn only_an_executed_request_confirms_a_check_in() {
+        let status = |state: &str, status: Option<&str>| super::super::api::CommandStatus {
+            state: state.into(),
+            status: status.map(Into::into),
+            acked_at: Some("2026-12-10T10:00:20.000000Z".into()),
+        };
+        assert!(status("pending", None).executed_at().is_none());
+        assert!(
+            status("acknowledged", Some("rejected"))
+                .executed_at()
+                .is_none()
+        );
+        assert!(
+            status("acknowledged", Some("failed"))
+                .executed_at()
+                .is_none()
+        );
+        assert_eq!(
+            status("acknowledged", Some("executed")).executed_at(),
+            Some("2026-12-10T10:00:20.000000Z")
+        );
     }
 
     #[test]
@@ -2376,7 +2710,7 @@ mod tests {
         ));
         let members: Vec<Member> = (1..=3)
             .map(|i| {
-                let name = hostname(i);
+                let name = hostname("0a1b2c", i);
                 let spec = VmSpec::isolated(
                     &name,
                     "win11-24h2",
@@ -2421,7 +2755,11 @@ mod tests {
         assert!(passed, "{md}");
         assert!(md.contains("| VMs (N) | 3 |"), "{md}");
         for i in 1..=3 {
-            let evidence = report.parent().unwrap().join("evidence").join(hostname(i));
+            let evidence = report
+                .parent()
+                .unwrap()
+                .join("evidence")
+                .join(hostname("0a1b2c", i));
             assert!(
                 evidence.join("agent.log").is_file(),
                 "{}",

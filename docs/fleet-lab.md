@@ -24,10 +24,10 @@ cargo xtask fleet down
 
 | Command | What it does |
 |---|---|
-| `fleet up --count N [--os win11-24h2[,server2025]] [--server local\|<url>] [--network nat\|bridged\|overlay]` | Clones N VMs from the harness image (the disk its `clean` snapshot was captured from) as copy-on-write overlays. Names them `pal-fleet-01` to `pal-fleet-NN`, installs the agent package silently and enrols it with a lab registration code. Then waits until the API shows every device online (default `--timeout 900` seconds). `--os` takes a comma-separated list and assigns the images in turn |
+| `fleet up --count N [--os win11-24h2[,server2025]] [--server local\|<url>] [--network nat\|bridged\|overlay]` | Clones N VMs from the harness image (the disk its `clean` snapshot was captured from) as copy-on-write overlays. Names them `pal-<tag>-01` to `pal-<tag>-NN`, where `<tag>` is six random hex digits unique to the lab, so two labs in one group never share a hostname. Installs the agent package silently, turns on its runtime event sink (`[local_events] enabled = true` in `agent.toml`) and enrols it with a lab registration code. Then waits until the API shows every device online (default `--timeout 900` seconds). `--os` takes a comma-separated list and assigns the images in turn |
 | `fleet status` | A table of hostname, device ID, agent version, policy revision, mode, connected-via (network profile and the source address the server saw) and last check-in. It exits non-zero unless every device is online |
-| `fleet exec <scenario>` | Runs a harness scenario (from `tests/vm/scenarios/`, or a YAML path) on every lab VM in parallel, in place. Writes `runs/<scenario>-<time>/report.md` (a new directory for every run) with the network profile, N, timings and a link to each VM's evidence folder. A member without a VM fails the run. Only one `exec` runs on a lab at a time |
-| `fleet down [--keep]` | Deregisters the lab's own devices (`POST /api/v1/devices/{id}/revoke`, the same revocation the #57 uninstall flow ends in): the recorded device IDs, and later enrolments of a lab hostname in the lab's group, never an older or another lab's device of the same name. Then it destroys the clones, revokes the lab registration code and checks that it is no longer active, stops a local server and deletes the lab's secret files. If a remote server cannot be reached, it says so, exits non-zero and keeps `fleet.json` and the operator token so you can run it again. `--keep` stops the VMs but keeps their disks |
+| `fleet exec <scenario>` | Runs a harness scenario (from `tests/vm/scenarios/`, or a YAML path) on every lab VM in parallel, in place. Writes `runs/<scenario>-<time>/report.md` (a new directory for every run) with the network profile, N, timings and a link to each VM's evidence folder. A member without a VM fails the run. `up`, `exec` and `down` hold `lab.lock` in the lab directory, so only one of them uses a lab at a time |
+| `fleet down [--keep]` | First revokes the lab registration code it created and checks that it is no longer active, so no lab device can enrol after that. Then it deregisters the lab's own devices (`POST /api/v1/devices/{id}/revoke`, the same revocation the #57 uninstall flow ends in): the recorded device IDs, and later enrolments of a lab hostname (which carries the lab's tag) in the lab's group, never an older or another lab's device. Then it destroys the clones, stops a local server and deletes the lab's secret files. If a remote server cannot be reached, or a VM cannot be stopped or destroyed, it says so, exits non-zero and keeps `fleet.json` (and the operator token) so you can run it again. `--keep` stops the VMs but keeps their disks |
 | `fleet console-check` | The remote console check ([below](#remote-console)) |
 | `fleet smoke [--count N]` | The hosted-runner smoke test ([below](#hosted-runner-smoke-test)) |
 
@@ -58,7 +58,7 @@ registration code for the development group, limited to N enrolments and valid f
 | `--network` | Guests reach | Use it for |
 |---|---|---|
 | `nat` (default) | Only the local server's two ports. The hypervisor's restricted user network (`restrict=on`, no egress) forwards `palisade-lab:<port>` in the guest to the server on the host's loopback | One host. Only works with `--server local` |
-| `bridged` | A host bridge (`--bridge br0`) on the LAN. Windows Firewall in each guest blocks every outbound connection except to the server's addresses and any `--allow-egress` networks. Outbound allow rules already in the image are disabled first, except DHCP and IPv6 neighbour discovery, and guest DNS is blocked: a hosts entry names the server | A server or console on another machine. A local server needs `--bind <addr>` and `--server-name <name>` so other hosts can reach it by a name in its certificate |
+| `bridged` | A host bridge (`--bridge br0`) on the LAN. Windows Firewall in each guest blocks every outbound connection except to the server's addresses and any `--allow-egress` networks. Outbound allow rules already in the image are disabled first, except DHCP and IPv6 neighbour discovery, and guest DNS is blocked: a hosts entry names the server, so the server's name must resolve on the host running `fleet up` (or use its IP address); `--allow-egress` networks are no substitute. Provisioning then checks the effective policy, Group Policy included, and stops if any profile allows outbound or any other outbound allow rule is in force. Each guest's bridge NIC gets its own random, locally administered MAC address, kept across restarts | A server or console on another machine. A local server needs `--bind <addr>` and `--server-name <name>` so other hosts can reach it by a name in its certificate |
 | `overlay` | As `bridged`, on a bridge connected to an overlay network you have already set up, such as a WireGuard-based mesh VPN. Add the overlay's range with `--allow-egress 100.64.0.0/10` | A server reachable only on its overlay address |
 
 `--bridge` is refused with `nat`, which joins no host network.
@@ -85,7 +85,7 @@ the server API and checks each against its target:
 | List devices | `--sla` (60 s) | `--expect` devices are online |
 | Set group mode to audit | `--sla` | Every device reports the new revision, in audit |
 | Publish a deny rule | `--sla` | Every device reports the next revision, in enforce. The rule denies the SHA-256 of the benign lab fixture |
-| Remote check-in | 30 s | Every device checks in again after `POST /api/v1/devices/{id}/check-in` queues a signed `ForceCheckIn` command and the server nudges the device over its push stream |
+| Remote check-in | 30 s | Every device runs the signed `ForceCheckIn` command that `POST /api/v1/devices/{id}/check-in` queues (the server nudges it over its push stream), and checks in after running it. The check follows each returned `command_id` with `GET /api/v1/devices/{id}/commands/{command_id}`: a check-in counts only once it is later than the server time the device acknowledged running the command, so a periodic check-in that happened first does not |
 
 ```sh
 cargo xtask fleet console-check --server https://lab.example:8443 \
@@ -98,7 +98,8 @@ A machine with the lab's `fleet.json` reads the group from it. On any other mach
 at the development group and does not see the lab's devices.
 
 The devices online at the first step are the ones every later step must reach: each must
-converge, and each must accept its check-in request before its next check-in counts.
+converge, and each must run its check-in request and check in after it. A device missing from a
+later listing fails the step: it is never dropped from the count.
 
 On a development server, it publishes with `POST /api/v1/dev/policy`, which needs a
 `policy:write` token and targets the development group only: for any other `--group` the
@@ -112,14 +113,16 @@ online. Set the lab group's mode under **Groups**. Publish the policy with the d
 change.
 
 Then `cargo xtask fleet exec fleet-block-fixture` runs on every VM. It drops the benign lab
-fixture as a standard user, runs it and expects it to be blocked, with a deny decision in
-`pal agent events tail --json` and no marker file. The report links each VM's evidence: agent log, event queue and event logs.
+fixture as a standard user, runs it and expects it to be blocked, with a `blocked` decision in
+the agent's runtime event sink (`%ProgramData%\Palisade\events\events.jsonl`) and no marker
+file. The sink records what the agent decided at run time; `pal agent events tail` lists only
+`explain` traces, so it is not evidence that the fixture ran. The report links each VM's evidence: agent log, event queue and event logs.
 
 ## Hosted-runner smoke test
 
 `cargo xtask fleet smoke --count 5` runs in the CI `e2e` job on `ubuntu-latest` (never on a
 cloud build service). It starts a dev server and five fake agents
-(`palisade-agent --console` with `COMPUTERNAME=pal-fleet-NN`, enrolling through the same
+(`palisade-agent --console` with `COMPUTERNAME=pal-<tag>-NN`, enrolling through the same
 environment the service gets). Mock VMs stand in for the guests. It then checks:
 
 1. `up`: all five are online, with distinct device IDs.

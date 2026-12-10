@@ -63,9 +63,23 @@ pub const PIN_FILE: &str = "ca.pin";
 /// The server's root certificate, not secret.
 pub const CA_FILE: &str = "root.crt";
 
-/// The `pal-fleet-NN` hostname of VM `index` (from 1).
-pub fn hostname(index: u32) -> String {
-    format!("pal-fleet-{index:02}")
+/// The `pal-<tag>-NN` hostname of VM `index` (from 1) in the lab tagged
+/// `tag`. The tag makes the name the lab's own: two labs enrolling into
+/// one group never share a hostname, so matching a device by its hostname
+/// cannot pick up another lab's device. Windows takes at most 15
+/// characters.
+pub fn hostname(tag: &str, index: u32) -> String {
+    format!("pal-{tag}-{index:02}")
+}
+
+/// A fresh lab tag: six lowercase hex digits from a randomly seeded
+/// hasher (a new seed per process, and a new key per call). Not a secret,
+/// only unique.
+pub fn new_lab_tag() -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    format!("{:06x}", h.finish() & 0x00ff_ffff)
 }
 
 /// How guests reach the server (`--network`).
@@ -218,16 +232,43 @@ impl LabState {
 
     /// Writes `dir/fleet.json` atomically: the new state goes to a sibling
     /// file first and replaces the old one only once it is complete, so a
-    /// failed write leaves the previous state usable by `down`.
+    /// failed write leaves the previous state usable by `down`. Every save
+    /// creates its own sibling (`create_new`), so no other writer can hold
+    /// it open and change the published file through it. The lab's
+    /// lifecycle commands also hold [`LabLock`], so saves never interleave.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         use std::io::Write as _;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SAVES: AtomicU32 = AtomicU32::new(0);
         let path = dir.join(STATE_FILE);
-        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
-        let written = std::fs::File::create(&tmp).and_then(|mut f| {
-            f.write_all(text.as_bytes())?;
-            f.sync_all()
-        });
+        let (tmp, mut file) = (0..100)
+            .find_map(|_| {
+                let tmp = dir.join(format!(
+                    "{STATE_FILE}.{}.{}.tmp",
+                    std::process::id(),
+                    SAVES.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)
+                {
+                    Ok(f) => Some(Ok((tmp, f))),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(format!("cannot create {}: {e}", tmp.display()))),
+                }
+            })
+            .unwrap_or_else(|| {
+                Err(format!(
+                    "cannot create a temporary state file in {}",
+                    dir.display()
+                ))
+            })?;
+        let written = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
         if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("cannot write {}: {e}", tmp.display()));
@@ -236,6 +277,40 @@ impl LabState {
             let _ = std::fs::remove_file(&tmp);
             format!("cannot replace {}: {e}", path.display())
         })
+    }
+}
+
+/// `lab.lock` in the lab directory: held by `up`, `exec` and `down` for
+/// their whole run, so two of them never read and update one lab's state
+/// at once. Removed on drop.
+#[derive(Debug)]
+pub struct LabLock(PathBuf);
+
+impl LabLock {
+    /// Takes the lock, or says which file holds it.
+    pub fn acquire(lab: &Path) -> Result<Self, String> {
+        let path = lab.join("lab.lock");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map(|_| Self(path.clone()))
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "another `fleet up`, `exec` or `down` is using this lab ({} exists; delete it if none is running)",
+                        path.display()
+                    )
+                } else {
+                    format!("cannot create {}: {e}", path.display())
+                }
+            })
+    }
+}
+
+impl Drop for LabLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -322,11 +397,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hostnames_are_numbered_from_one_with_two_digits() {
-        assert_eq!(hostname(1), "pal-fleet-01");
-        assert_eq!(hostname(10), "pal-fleet-10");
+    fn hostnames_carry_the_lab_tag_and_are_numbered_from_one() {
+        assert_eq!(hostname("0a1b2c", 1), "pal-0a1b2c-01");
+        assert_eq!(hostname("0a1b2c", 10), "pal-0a1b2c-10");
+        let tag = new_lab_tag();
+        assert_eq!(tag.len(), 6);
+        assert!(tag.bytes().all(|b| b.is_ascii_hexdigit()), "{tag}");
         // Windows NetBIOS names are at most 15 characters.
-        assert!(hostname(MAX_COUNT).len() <= 15);
+        assert!(hostname(&tag, MAX_COUNT).len() <= 15);
+        // Two labs started together still name their members apart.
+        assert_ne!(hostname(&tag, 1), hostname(&new_lab_tag(), 1));
+    }
+
+    #[test]
+    fn lifecycle_commands_hold_the_lab_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = LabLock::acquire(dir.path()).unwrap();
+        let err = LabLock::acquire(dir.path()).unwrap_err();
+        assert!(err.contains("lab.lock"), "{err}");
+        drop(lock);
+        assert!(LabLock::acquire(dir.path()).is_ok());
     }
 
     #[test]
@@ -380,23 +470,38 @@ mod tests {
         );
     }
 
+    fn temporaries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
     #[test]
-    fn a_failed_save_keeps_the_previous_state() {
+    fn every_save_writes_its_own_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = sample_state();
+        // A file at the old shared temporary name, as another writer might
+        // hold open, is never reused.
+        let shared = dir.path().join(format!("{STATE_FILE}.tmp"));
+        std::fs::write(&shared, "another writer").unwrap();
         state.save(dir.path()).unwrap();
-        // The temporary sibling cannot be created: the save fails, and the
-        // previous state is still there and whole.
-        std::fs::create_dir(dir.path().join(format!("{STATE_FILE}.tmp"))).unwrap();
         state.up_seconds = Some(1.0);
-        assert!(state.save(dir.path()).is_err());
-        let loaded = LabState::load(dir.path()).unwrap();
-        assert_eq!(loaded.up_seconds, None);
-        // Once the obstacle is gone, a save replaces it.
-        std::fs::remove_dir(dir.path().join(format!("{STATE_FILE}.tmp"))).unwrap();
         state.save(dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "another writer");
         assert_eq!(LabState::load(dir.path()).unwrap().up_seconds, Some(1.0));
-        assert!(!dir.path().join(format!("{STATE_FILE}.tmp")).exists());
+        assert_eq!(temporaries(dir.path()), [format!("{STATE_FILE}.tmp")]);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The destination cannot be replaced: the save fails and cleans up.
+        std::fs::create_dir_all(dir.path().join(STATE_FILE).join("x")).unwrap();
+        assert!(sample_state().save(dir.path()).is_err());
+        assert!(temporaries(dir.path()).is_empty());
     }
 
     #[test]
@@ -425,7 +530,7 @@ mod tests {
                 enrolled_after: None,
             },
             members: vec![Member {
-                hostname: hostname(1),
+                hostname: hostname("0a1b2c", 1),
                 os: "win11-24h2".into(),
                 vm: None,
                 device_id: None,

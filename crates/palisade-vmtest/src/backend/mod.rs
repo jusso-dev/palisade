@@ -167,6 +167,11 @@ pub struct VmSpec {
     /// on its isolated network only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<String>,
+    /// The MAC address of the bridge NIC. Guests sharing a bridge need
+    /// distinct addresses, and a guest keeps its address across restarts.
+    /// `None` lets the backend choose one when the VM is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_mac: Option<[u8; 6]>,
 }
 
 /// One guest-to-host TCP forward: a connection from the guest to
@@ -211,6 +216,7 @@ impl VmSpec {
             credentials_file: None,
             guest_forwards: Vec::new(),
             bridge: None,
+            bridge_mac: None,
         }
     }
 }

@@ -30,8 +30,10 @@ pub struct Row {
 
 /// Whether `device` is an enrolment the lab made for `member`: its
 /// hostname, in the lab's group (when known), enrolled after the newest
-/// device the server had when the lab started. A same-named device of
-/// another lab, or one left from an earlier run, is not.
+/// device the server had when the lab started. A member's hostname carries
+/// the lab's own random tag ([`super::hostname`]), so another lab, even one
+/// started at the same time in the same group, never enrols that name; and
+/// a device left from an earlier run is older than the lab.
 pub fn lab_enrolment(member: &Member, server: &ServerState, device: &Device) -> bool {
     device.hostname.eq_ignore_ascii_case(&member.hostname)
         && (server.group.is_empty() || device.group_id == server.group)
@@ -317,7 +319,7 @@ mod tests {
             },
             members: (1..=2)
                 .map(|i| Member {
-                    hostname: crate::fleet::hostname(i),
+                    hostname: crate::fleet::hostname("fleet", i),
                     os: "win11-24h2".into(),
                     vm: None,
                     device_id: None,
@@ -372,6 +374,19 @@ mod tests {
                 .device_id,
             "ours"
         );
+    }
+
+    #[test]
+    fn another_labs_devices_never_match_even_in_the_same_group() {
+        // Two labs in one group start before either enrols: their members
+        // carry different tags, so neither matches the other's device.
+        let s = state();
+        let mine = crate::fleet::hostname("fleet", 1);
+        let theirs = crate::fleet::hostname("0a1b2c", 1);
+        assert_ne!(mine, theirs);
+        let other_lab = device("other", &theirs, "2026-12-10T11:00:00.000000Z");
+        assert!(!lab_enrolment(&s.members[0], &s.server, &other_lab));
+        assert!(match_device(&s.members[0], &s.server, &[other_lab]).is_none());
     }
 
     #[test]
