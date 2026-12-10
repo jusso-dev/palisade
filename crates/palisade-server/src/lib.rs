@@ -7,6 +7,7 @@ pub mod baseline;
 pub mod catalogue;
 pub mod cli;
 pub mod clock;
+pub mod compliance;
 pub mod config;
 pub mod console;
 pub mod db;
