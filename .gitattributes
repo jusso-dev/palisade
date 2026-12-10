@@ -1,2 +1,4 @@
 # Keep the frozen cohort digest portable across Windows and offline replay hosts.
 crates/palisade-server/tests/fixtures/recommend/hosted-cohort.json text eol=lf
+# Compiled in with include_str!; keep LF so builds and tests match on Windows.
+compliance/**/*.yaml text eol=lf

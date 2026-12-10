@@ -205,9 +205,51 @@ fn alternate_control_evaluator_is_declared_for_child_process_controls() {
     assert!(c.alternates_for(&ism("ISM-0843")).is_empty());
 }
 
+/// Converts LF line endings to CRLF, as a Windows checkout with
+/// `core.autocrlf` would.
+fn crlf(source: &str) -> String {
+    source.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// Applies one edit to `source` and returns the loader's errors. Line endings
+/// are normalised first so the `\n` in `from` and `to` match on any checkout.
+fn broken_in(source: &str, from: &str, to: &str) -> Vec<String> {
+    let source = source.replace("\r\n", "\n");
+    assert!(source.contains(from), "{from}");
+    Catalogue::from_yaml(&source.replacen(from, to, 1)).unwrap_err()
+}
+
 fn broken(from: &str, to: &str) -> Vec<String> {
-    assert!(BUILTIN_E8_ISM.contains(from), "{from}");
-    Catalogue::from_yaml(&BUILTIN_E8_ISM.replacen(from, to, 1)).unwrap_err()
+    broken_in(BUILTIN_E8_ISM, from, to)
+}
+
+#[test]
+fn loader_reads_crlf_sources_identically() {
+    let crlf_source = crlf(BUILTIN_E8_ISM);
+    assert!(crlf_source.contains("\r\n"));
+    assert_eq!(Catalogue::from_yaml(&crlf_source).unwrap(), catalogue());
+}
+
+#[test]
+fn negative_edits_apply_to_crlf_sources() {
+    let source = crlf(BUILTIN_E8_ISM);
+    assert_eq!(
+        broken_in(
+            &source,
+            "evaluators:\n  - id: coverage.enforcement",
+            "evaluators:\n  - id: coverage.orphan\n    kind: probe\n    cadence: daily\n    description: x\n  - id: coverage.enforcement",
+        ),
+        ["evaluator `coverage.orphan` is not used by any control"]
+    );
+    assert_eq!(
+        broken_in(
+            &source,
+            "e8_levels: [ML1, ML2, ML3]\n    baseline: e8\n    scope: [workstation]",
+            "e8_levels: [ML1, ML3]\n    baseline: ism_non_e8\n    scope: [workstation, organisation]",
+        )
+        .len(),
+        3
+    );
 }
 
 #[test]
