@@ -1450,7 +1450,7 @@
 <a href=#1450 id=1450 data-nosnippet>1450</a>            </span>.unwrap();
 <a href=#1451 id=1451 data-nosnippet>1451</a>        <span class="kw">let </span>proxy = Proxy::parse(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"http://{}"</span>, listener.local_addr().unwrap())).unwrap();
 <a href=#1452 id=1452 data-nosnippet>1452</a>        <span class="kw">let </span>tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-<a href=#1453 id=1453 data-nosnippet>1453</a>            rustls::crypto::ring::default_provider(),
+<a href=#1453 id=1453 data-nosnippet>1453</a>            <span class="kw">crate</span>::comms::tls::ring_provider(),
 <a href=#1454 id=1454 data-nosnippet>1454</a>        ))
 <a href=#1455 id=1455 data-nosnippet>1455</a>        .with_safe_default_protocol_versions()
 <a href=#1456 id=1456 data-nosnippet>1456</a>        .unwrap()

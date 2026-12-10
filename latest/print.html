@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-1444581f.js";
+            window.path_to_searchindex_js = "searchindex-df957328.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-e1e50b9a.js"></script>
@@ -26261,6 +26261,7 @@ Dependabot's <code>clap</code> 4.6.10, <code>toml</code> 1.2.3 (#406) and <code>
 Enrolment and check-in (#223) made <code>base64</code> (already vetted through imported audits) and <code>zeroize</code>
 normal dependencies of <code>palisade-proto</code>, and so of the agent.
 <code>base64</code> 0.23.1 (#463, replacing Dependabot #436–#438) is exempted with a note: its new SIMD <code>unsafe</code> sits behind the default <code>simd-unsafe</code> feature, which the workspace leaves off; <code>sqlx-core</code> still pulls 0.22.1, so <code>base64</code> is in two versions until sqlx moves.
+Dependabot's minor and patch group #598 moved the exemptions of <code>jiff</code>, <code>jiff-core</code>, <code>jiff-static</code>, <code>prost</code>, <code>prost-derive</code>, <code>rcgen</code>, <code>rustls</code>, <code>tonic</code> and <code>tonic-prost</code> to the new versions, with a note that names the PR; none adds <code>unsafe</code> or changes a build script. <code>rustls</code> 0.23.48 deprecates its <code>ring</code> provider for lacking post-quantum key exchange. Palisade keeps <code>ring</code> (ADR 0008), so each crate calls the deprecated function once, in a helper marked <code>#[expect(deprecated)]</code>.
 The exemptions are the backlog.
 Each one is removed when the crate is audited, or when an imported audit covers it
 (<code>cargo vet prune</code> removes exemptions that are no longer needed).</p>

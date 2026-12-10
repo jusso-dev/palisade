@@ -542,7 +542,7 @@
 <a href=#542 id=542 data-nosnippet>542</a>        <span class="kw">let </span>endpoint = Endpoint::parse(<span class="string">"https://test.invalid"</span>).unwrap();
 <a href=#543 id=543 data-nosnippet>543</a>        <span class="kw">let </span>tls = Arc::new(
 <a href=#544 id=544 data-nosnippet>544</a>            rustls::ClientConfig::builder_with_provider(Arc::new(
-<a href=#545 id=545 data-nosnippet>545</a>                rustls::crypto::ring::default_provider(),
+<a href=#545 id=545 data-nosnippet>545</a>                <span class="kw">crate</span>::comms::tls::ring_provider(),
 <a href=#546 id=546 data-nosnippet>546</a>            ))
 <a href=#547 id=547 data-nosnippet>547</a>            .with_safe_default_protocol_versions()
 <a href=#548 id=548 data-nosnippet>548</a>            .unwrap()
