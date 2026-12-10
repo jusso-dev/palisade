@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use palisade_policy::analysis::guardrails::{
     RuleGuardFinding, RuleGuardSettings, RuleGuardSeverity, lint_document,
 };
@@ -25,10 +25,16 @@ use crate::output::{self, Format, escape};
 pub struct LintArgs {
     /// Policy YAML or JSON file to lint.
     pub file: PathBuf,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
+    /// Emit machine-readable JSON output (the same as `--format json`).
+    #[arg(long, conflicts_with = "format")]
     pub json: bool,
-    /// Treat warnings and guardrail holds as failures (exit code 8).
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = LintFormat::Text)]
+    pub format: LintFormat,
+    /// Fail on errors only (exit 10), or on warnings and guardrail holds too (exit 11).
+    #[arg(long, value_enum, default_value_t = FailOn::Error)]
+    pub fail_on: FailOn,
+    /// Treat warnings and guardrail holds as failures (the same as `--fail-on warning`).
     #[arg(long)]
     pub strict: bool,
     /// Additional user-writable directories to check for `G001` and static analysis.
@@ -40,6 +46,26 @@ pub struct LintArgs {
     /// Trusted network share roots exempt from `G002` untrusted-share blocks.
     #[arg(long = "trusted-share", value_name = "UNC")]
     pub trusted_shares: Vec<String>,
+}
+
+/// `pal policy lint --format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LintFormat {
+    /// One line per finding.
+    Text,
+    /// The report as JSON.
+    Json,
+    /// SARIF 2.1.0, for code-scanning tools.
+    Sarif,
+}
+
+/// `pal policy lint --fail-on`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FailOn {
+    /// Fail on errors and guardrail blocks only.
+    Error,
+    /// Also fail on warnings and guardrail holds.
+    Warning,
 }
 
 #[derive(Serialize)]
@@ -64,6 +90,10 @@ struct LintFinding {
 struct LintReport {
     clean: bool,
     blocking: bool,
+    /// Errors or guardrail blocks, as opposed to warnings failing under
+    /// `--fail-on warning`.
+    #[serde(skip)]
+    has_errors: bool,
     findings: Vec<LintFinding>,
 }
 
@@ -91,6 +121,7 @@ fn lint_source(source: &str, args: &LintArgs) -> LintReport {
             return LintReport {
                 clean: false,
                 blocking: true,
+                has_errors: true,
                 findings,
             };
         }
@@ -140,6 +171,7 @@ fn lint_source(source: &str, args: &LintArgs) -> LintReport {
             return LintReport {
                 clean: false,
                 blocking: true,
+                has_errors: true,
                 findings,
             };
         }
@@ -189,11 +221,13 @@ fn lint_source(source: &str, args: &LintArgs) -> LintReport {
     let has_warning_or_hold = findings
         .iter()
         .any(|f| matches!(f.severity, "warning" | "hold"));
-    let blocking = has_blocking || (args.strict && has_warning_or_hold);
+    let fail_on_warning = args.strict || args.fail_on == FailOn::Warning;
+    let blocking = has_blocking || (fail_on_warning && has_warning_or_hold);
     let clean = findings.is_empty();
     LintReport {
         clean,
         blocking,
+        has_errors: has_blocking,
         findings,
     }
 }
@@ -233,6 +267,7 @@ pub fn run(args: LintArgs) -> ExitCode {
         Err(e) => LintReport {
             clean: false,
             blocking: true,
+            has_errors: true,
             findings: vec![LintFinding {
                 source: "parse",
                 code: "invalid_utf8".to_owned(),
@@ -246,8 +281,16 @@ pub fn run(args: LintArgs) -> ExitCode {
             }],
         },
     };
-    if args.json {
+    let format = if args.json {
+        LintFormat::Json
+    } else {
+        args.format
+    };
+    if format == LintFormat::Json {
         let value = serde_json::to_value(&report).unwrap_or_default();
+        print!("{}", output::render(&value, Format::Json, false));
+    } else if format == LintFormat::Sarif {
+        let value = sarif(&report, &args.file.to_string_lossy());
         print!("{}", output::render(&value, Format::Json, false));
     } else {
         for f in &report.findings {
@@ -274,11 +317,85 @@ pub fn run(args: LintArgs) -> ExitCode {
             );
         }
     }
-    if report.blocking {
-        ExitCode::from(8)
+    crate::exit::code(exit_code(&report))
+}
+
+/// 0 when nothing blocks, 10 for errors, 11 for warnings that fail only
+/// under `--fail-on warning`.
+fn exit_code(report: &LintReport) -> u8 {
+    if !report.blocking {
+        0
+    } else if report.has_errors {
+        crate::exit::LINT_ERRORS
     } else {
-        ExitCode::SUCCESS
+        crate::exit::LINT_WARNINGS
     }
+}
+
+/// The SARIF level of a finding severity.
+fn sarif_level(severity: &str) -> &'static str {
+    match severity {
+        "error" | "block" => "error",
+        "warning" | "hold" => "warning",
+        _ => "note",
+    }
+}
+
+/// The report as a SARIF 2.1.0 log with one run.
+fn sarif(report: &LintReport, file: &str) -> serde_json::Value {
+    use serde_json::json;
+    let uri = file.replace('\\', "/");
+    let mut rules: Vec<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+    rules.sort_unstable();
+    rules.dedup();
+    let results: Vec<serde_json::Value> = report
+        .findings
+        .iter()
+        .map(|f| {
+            let mut location = json!({
+                "physicalLocation": { "artifactLocation": { "uri": uri } }
+            });
+            if let Some(line) = f.line.filter(|l| *l > 0) {
+                let mut region = json!({ "startLine": line });
+                if let Some(column) = f.column.filter(|c| *c > 0) {
+                    region["startColumn"] = json!(column);
+                }
+                location["physicalLocation"]["region"] = region;
+            }
+            let mut logical = Vec::new();
+            if let Some(rule) = &f.rule_id {
+                logical.push(json!({ "fullyQualifiedName": rule, "kind": "member" }));
+            }
+            if !logical.is_empty() {
+                location["logicalLocations"] = json!(logical);
+            }
+            let mut result = json!({
+                "ruleId": f.code,
+                "ruleIndex": rules.binary_search(&f.code.as_str()).unwrap_or(0),
+                "level": sarif_level(f.severity),
+                "message": { "text": f.message },
+                "locations": [location],
+                "properties": { "source": f.source, "severity": f.severity },
+            });
+            if let Some(pointer) = &f.pointer {
+                result["properties"]["pointer"] = json!(pointer);
+            }
+            result
+        })
+        .collect();
+    json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": { "driver": {
+                "name": "pal policy lint",
+                "version": env!("CARGO_PKG_VERSION"),
+                "informationUri": "https://github.com/jusso-dev/palisade",
+                "rules": rules.iter().map(|r| json!({ "id": r })).collect::<Vec<_>>(),
+            }},
+            "results": results,
+        }],
+    })
 }
 
 #[cfg(test)]
@@ -289,6 +406,8 @@ mod tests {
         LintArgs {
             file: PathBuf::from("policy.yaml"),
             json: false,
+            format: LintFormat::Text,
+            fail_on: FailOn::Error,
             strict: false,
             writable_paths: Vec::new(),
             restricted_publishers: vec!["RestrictedVendor".to_owned()],
@@ -392,5 +511,100 @@ rule_sets:
             report.findings.iter().map(|f| &f.code).collect::<Vec<_>>()
         );
         assert!(!report.blocking);
+    }
+
+    #[test]
+    fn sarif_log_has_the_required_shape() {
+        let report = LintReport {
+            clean: false,
+            blocking: true,
+            has_errors: true,
+            findings: vec![
+                LintFinding {
+                    source: "validate",
+                    code: "B".to_owned(),
+                    severity: "error",
+                    rule_set_id: None,
+                    rule_id: Some("r1".to_owned()),
+                    pointer: Some("/rules/0".to_owned()),
+                    line: Some(3),
+                    column: Some(5),
+                    message: "bad".to_owned(),
+                },
+                LintFinding {
+                    source: "guardrail",
+                    code: "A".to_owned(),
+                    severity: "hold",
+                    rule_set_id: None,
+                    rule_id: None,
+                    pointer: None,
+                    line: None,
+                    column: None,
+                    message: "held".to_owned(),
+                },
+            ],
+        };
+        let log = sarif(&report, "dir\\policy.yaml");
+        assert_eq!(log["version"], "2.1.0");
+        let run = &log["runs"][0];
+        assert_eq!(
+            run["tool"]["driver"]["rules"],
+            serde_json::json!([{"id": "A"}, {"id": "B"}])
+        );
+        let r0 = &run["results"][0];
+        assert_eq!(r0["ruleId"], "B");
+        assert_eq!(r0["ruleIndex"], 1);
+        assert_eq!(r0["level"], "error");
+        assert_eq!(r0["message"]["text"], "bad");
+        let loc = &r0["locations"][0]["physicalLocation"];
+        assert_eq!(loc["artifactLocation"]["uri"], "dir/policy.yaml");
+        assert_eq!(
+            loc["region"],
+            serde_json::json!({"startLine": 3, "startColumn": 5})
+        );
+        let r1 = &run["results"][1];
+        assert_eq!(r1["level"], "warning");
+        assert!(
+            r1["locations"][0]["physicalLocation"]
+                .get("region")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fail_on_warning_turns_warnings_into_exit_11() {
+        let warning = || LintFinding {
+            source: "analysis",
+            code: "W".to_owned(),
+            severity: "warning",
+            rule_set_id: None,
+            rule_id: None,
+            pointer: None,
+            line: None,
+            column: None,
+            message: "w".to_owned(),
+        };
+        let mut a = args();
+        let report = |a: &LintArgs, findings: Vec<LintFinding>| {
+            let errors = findings
+                .iter()
+                .any(|f| matches!(f.severity, "error" | "block"));
+            let warnings = findings
+                .iter()
+                .any(|f| matches!(f.severity, "warning" | "hold"));
+            let fail_on_warning = a.strict || a.fail_on == FailOn::Warning;
+            LintReport {
+                clean: findings.is_empty(),
+                blocking: errors || (fail_on_warning && warnings),
+                has_errors: errors,
+                findings,
+            }
+        };
+        assert_eq!(exit_code(&report(&a, vec![warning()])), 0);
+        a.fail_on = FailOn::Warning;
+        assert_eq!(exit_code(&report(&a, vec![warning()])), 11);
+        let mut error = warning();
+        error.severity = "block";
+        assert_eq!(exit_code(&report(&a, vec![warning(), error])), 10);
     }
 }

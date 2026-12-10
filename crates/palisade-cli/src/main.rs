@@ -12,9 +12,11 @@ mod diagnostics;
 mod discover;
 mod enrol;
 mod evidence;
+mod exit;
 mod fileid;
 mod inbox;
 mod local_file;
+mod mgmt;
 mod native;
 #[cfg(windows)]
 mod os_ids;
@@ -124,6 +126,109 @@ enum Command {
     Selftest {
         #[command(subcommand)]
         command: SelftestCommand,
+    },
+    /// Log in to a management server with a token read from stdin, and save the profile.
+    Login {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(flatten)]
+        args: mgmt::session::LoginArgs,
+    },
+    /// Forget the stored token of the selected profile.
+    Logout {
+        #[command(flatten)]
+        global: mgmt::Global,
+    },
+    /// Show who the current token authenticates as.
+    Whoami {
+        #[command(flatten)]
+        global: mgmt::Global,
+    },
+    /// Print credentials for use by other tools.
+    Auth {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(subcommand)]
+        command: mgmt::session::AuthCommand,
+    },
+    /// Manage connection profiles in the config file.
+    Profile {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(subcommand)]
+        command: mgmt::session::ProfileCommand,
+    },
+    /// Print the CLI version and, when a server is configured, its version and API compatibility.
+    Version {
+        #[command(flatten)]
+        global: mgmt::Global,
+    },
+    /// Print a shell completion script (bash, zsh, fish, powershell or elvish).
+    Completion(mgmt::session::CompletionArgs),
+    /// List, inspect, quarantine and revoke enrolled devices.
+    #[command(visible_alias = "computer")]
+    Device {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(subcommand)]
+        command: mgmt::resources::DeviceCommand,
+    },
+    /// List, approve, deny, escalate and expire approval requests.
+    #[command(visible_alias = "request")]
+    Approval {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(subcommand)]
+        command: mgmt::resources::ApprovalCommand,
+    },
+    /// List and control staged policy deployments.
+    Deployment {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(subcommand)]
+        command: mgmt::resources::DeploymentCommand,
+    },
+    /// List, wait for and cancel background jobs.
+    Job {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(subcommand)]
+        command: mgmt::resources::JobCommand,
+    },
+    /// List and inspect tenants.
+    Tenant {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(subcommand)]
+        command: mgmt::resources::TenantCommand,
+    },
+    /// Search and stream execution events.
+    Events {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(subcommand)]
+        command: mgmt::resources::EventsCommand,
+    },
+    /// List, pull and verify the admin audit log.
+    Audit {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(subcommand)]
+        command: mgmt::resources::AuditCommand,
+    },
+    /// Compliance evidence: the audit chain and enforcement-readiness reports.
+    Compliance {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(subcommand)]
+        command: mgmt::resources::ComplianceCommand,
+    },
+    /// Send an authenticated, tenant-aware request to any API path.
+    Api {
+        #[command(flatten)]
+        global: mgmt::Global,
+        #[command(flatten)]
+        args: mgmt::resources::ApiArgs,
     },
 }
 
@@ -591,6 +696,8 @@ enum PolicyCommand {
     Convert(Box<policy_convert::ConvertArgs>),
     /// Export a policy as canonical YAML or as one CSV row per rule (#194).
     Export(policy_convert::ExportArgs),
+    #[command(flatten)]
+    Remote(mgmt::resources::PolicyRemoteCommand),
 }
 
 fn spawn_agent(args: &[OsString]) -> std::io::Result<ExitCode> {
@@ -919,6 +1026,7 @@ fn run_agent(command: AgentCommand) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // clap exits 2 on a usage error, the documented code.
     let cli = Cli::parse();
     match cli.command {
         Command::Capture { command } => capture::run(command),
@@ -946,6 +1054,47 @@ fn main() -> ExitCode {
         Command::Policy {
             command: PolicyCommand::Export(args),
         } => policy_convert::run_export(&args),
+        Command::Policy {
+            command: PolicyCommand::Remote(command),
+        } => mgmt::run(|| mgmt::resources::policy(&command)),
+        Command::Login { global, args } => mgmt::run(|| mgmt::session::login(&global, &args)),
+        Command::Logout { global } => mgmt::run(|| mgmt::session::logout(&global)),
+        Command::Whoami { global } => mgmt::run(|| mgmt::session::whoami(&global)),
+        Command::Auth {
+            global,
+            command: mgmt::session::AuthCommand::Token,
+        } => mgmt::run(|| mgmt::session::auth_token(&global)),
+        Command::Profile { global, command } => {
+            mgmt::run(|| mgmt::session::profile(&global, &command))
+        }
+        Command::Version { global } => mgmt::run(|| mgmt::session::version(&global)),
+        Command::Completion(args) => {
+            mgmt::session::completion(&args);
+            ExitCode::SUCCESS
+        }
+        Command::Device { global, command } => {
+            mgmt::run(|| mgmt::resources::device(&global, &command))
+        }
+        Command::Approval { global, command } => {
+            mgmt::run(|| mgmt::resources::approval(&global, &command))
+        }
+        Command::Deployment { global, command } => {
+            mgmt::run(|| mgmt::resources::deployment(&global, &command))
+        }
+        Command::Job { global, command } => mgmt::run(|| mgmt::resources::job(&global, &command)),
+        Command::Tenant { global, command } => {
+            mgmt::run(|| mgmt::resources::tenant(&global, &command))
+        }
+        Command::Events { global, command } => {
+            mgmt::run(|| mgmt::resources::events(&global, &command))
+        }
+        Command::Audit { global, command } => {
+            mgmt::run(|| mgmt::resources::audit(&global, &command))
+        }
+        Command::Compliance { global, command } => {
+            mgmt::run(|| mgmt::resources::compliance(&global, &command))
+        }
+        Command::Api { global, args } => mgmt::run(|| mgmt::resources::api(&global, &args)),
         Command::Native { command } => native::run(command),
         Command::Explain(args) => agent_command(
             "--explain",
