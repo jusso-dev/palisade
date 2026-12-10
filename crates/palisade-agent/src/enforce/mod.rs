@@ -19,12 +19,16 @@
 //! - [`storage`]: storage, USB and removable device control: volume
 //!   classification, per-volume verdict cache, device-install deny list and
 //!   storage events (#178).
+//! - [`containment_access`]: `containment.decision` events for the file,
+//!   registry and process-access containment sections, and the driver-absent
+//!   audit-only fallback (#174).
 
 #![forbid(unsafe_code)]
 
 pub mod callbacks;
 pub mod capabilities;
 pub mod com;
+pub mod containment_access;
 pub mod dll;
 pub mod dotnet;
 pub mod packaged;

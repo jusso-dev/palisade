@@ -5,6 +5,7 @@ pub mod analysis;
 pub mod bundle;
 pub mod condition;
 pub mod containment;
+pub mod containment_access;
 pub mod context;
 pub mod decision;
 pub mod demand;
