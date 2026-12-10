@@ -1429,6 +1429,7 @@ async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
                 malicious_files: None,
                 provenance: None,
                 reference_baseline: None,
+                reputation: None,
             };
             let guardrails = crate::recommend::guard::check(rec, &context, &settings);
             assert!(guardrails.is_empty(), "{guardrails:?}");

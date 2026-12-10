@@ -29,8 +29,9 @@
 //! or grandparent trust criteria, custom tenant guardrails evaluate
 //! organisation-defined E02 match trees and catalogue categories, and
 //! [`Settings::require_dual_approval_for`] configures two-person review per
-//! guardrail ID. External advisory reputation providers arrive with E16
-//! (`G006` checks the masquerade score today).
+//! guardrail ID. `G006` checks the masquerade score and, when looked up,
+//! advisory file reputation ([`crate::reputation`], #206), which can only
+//! hold a recommendation, never let one through.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -83,7 +84,8 @@ pub enum GuardId {
     /// `G005b`: a publisher rule without a product for a restricted
     /// publisher.
     RestrictedPublisher,
-    /// `G006`: a covered file looks like a masquerade.
+    /// `G006`: a covered file looks like a masquerade, or has a suspicious
+    /// or malicious advisory reputation (#206).
     ReputationRisk,
     /// `G007`: the rule would allow something the policy in force denies.
     BlocklistConflict,
@@ -243,7 +245,9 @@ impl GuardId {
             Self::RestrictedPublisher => {
                 "this publisher signs system tools that can run arbitrary code"
             }
-            Self::ReputationRisk => "a covered file looks like it imitates another",
+            Self::ReputationRisk => {
+                "a covered file looks like it imitates another, or reputation flags it"
+            }
             Self::BlocklistConflict => {
                 "blocklists win anyway; an allow that overlaps one only confuses (ISM-1544)"
             }
@@ -930,6 +934,11 @@ pub struct Context<'a> {
     /// lowered from the default `Hold` to `Warn` (unless the tenant explicitly
     /// configured a severity for `G013`).
     pub reference_baseline: Option<&'a BTreeSet<Sha256Hex>>,
+    /// Combined advisory reputation by file, when looked up (#206). A
+    /// suspicious or malicious file holds the recommendation under `G006`.
+    /// Reputation only ever adds a result: a clean verdict never removes
+    /// one, and nothing here can make a rule pass.
+    pub reputation: Option<&'a BTreeMap<Sha256Hex, crate::reputation::Aggregate>>,
 }
 
 /// Checks the chosen rules of a recommendation.
@@ -1029,6 +1038,26 @@ pub(super) fn check_evidence(
                 f.masquerade
             ),
         ));
+    }
+    // G006 from advisory reputation (#206): a suspicious or malicious
+    // verdict on any covered file holds the recommendation for manual review.
+    if let Some(rep) = ctx.reputation {
+        for a in e
+            .files
+            .iter()
+            .chain(also_allows)
+            .filter_map(|s| rep.get(s))
+            .filter(|a| a.needs_review())
+        {
+            let ratio = a
+                .detections
+                .map(|d| format!(", {} detections", d.ratio()))
+                .unwrap_or_default();
+            out.push(settings.result(
+                GuardId::ReputationRisk,
+                format!("{} has advisory reputation {}{ratio}", a.hash, a.status),
+            ));
+        }
     }
 
     // G007: nothing the rules allow may be denied by the policy in force.

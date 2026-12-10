@@ -292,6 +292,7 @@ fn ctx<'a>(
         malicious_files: None,
         provenance: None,
         reference_baseline: None,
+        reputation: None,
     }
 }
 
@@ -494,6 +495,59 @@ fn g006_masquerades_are_held() {
         &Settings::default(),
     );
     assert_eq!(ids_of(&r), [GuardId::ReputationRisk]);
+}
+
+#[test]
+fn g006_holds_suspicious_or_malicious_reputation_and_clean_never_clears() {
+    use crate::reputation::{Aggregate, Detections, ProviderId, Status};
+    let agg = |status| Aggregate {
+        hash: sha(1),
+        status,
+        confidence: 80,
+        decided_by: vec![ProviderId::new("mock").unwrap()],
+        disagreements: BTreeMap::new(),
+        ignored: Vec::new(),
+        detections: Some(Detections {
+            matched: 7,
+            total: 70,
+        }),
+        threat_names: Vec::new(),
+    };
+    let ev = signed_ev(&[1, 2], 3);
+    let rec = rec_of(&ev);
+    let dest = Destination::default();
+    let sim = replayed();
+    for (status, held) in [
+        (Status::Clean, false),
+        (Status::Unknown, false),
+        (Status::Pua, false),
+        (Status::Suspicious, true),
+        (Status::Malicious, true),
+    ] {
+        let rep = BTreeMap::from([(sha(1), agg(status))]);
+        let mut c = ctx(&ev, &dest, Some(&sim), None);
+        c.reputation = Some(&rep);
+        let r = check(&rec, &c, &Settings::default());
+        if held {
+            assert_eq!(ids_of(&r), [GuardId::ReputationRisk], "{status}");
+            assert_eq!(worst(&r), Some(Severity::Hold));
+            assert!(r[0].message.contains("7/70"), "{}", r[0].message);
+        } else {
+            assert!(r.is_empty(), "{status}: {r:#?}");
+        }
+    }
+    // A clean verdict never removes another guardrail's result.
+    let mut masked = ev.clone();
+    masked.files.get_mut(&sha(1)).unwrap().masquerade = 80;
+    let rep = BTreeMap::from([(sha(1), agg(Status::Clean))]);
+    let mut c = ctx(&masked, &dest, Some(&sim), None);
+    c.reputation = Some(&rep);
+    assert_eq!(
+        ids_of(&check(&rec, &c, &Settings::default())),
+        [GuardId::ReputationRisk]
+    );
+    // G006 cannot be lowered below Hold.
+    assert_eq!(GuardId::ReputationRisk.floor(), Severity::Hold);
 }
 
 #[test]

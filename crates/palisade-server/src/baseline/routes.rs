@@ -717,6 +717,7 @@ async fn recommendations(
                     malicious_files: None,
                     provenance: None,
                     reference_baseline: None,
+                    reputation: None,
                 };
                 json!({
                     "proposal": p,

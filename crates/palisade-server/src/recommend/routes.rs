@@ -403,6 +403,7 @@ impl DevRecommendations {
                         malicious_files: Some(&matching.malicious_files),
                         provenance: None,
                         reference_baseline: None,
+                        reputation: None,
                     },
                     &settings,
                 );
@@ -1253,6 +1254,7 @@ async fn investigate_recommendation(
                     malicious_files: Some(&matching.malicious_files),
                     provenance: None,
                     reference_baseline: None,
+                    reputation: None,
                 },
                 &profile.guardrails,
             );

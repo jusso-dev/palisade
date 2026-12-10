@@ -1463,7 +1463,7 @@ in this test.
 | G004 | Block | Filename, unsigned version text or package family alone | Publisher and product together |
 | G005 | Hold | Bare publisher | Publisher with product, or a broad-trust exception |
 | G005b | Block | Restricted bare publisher, including one also on the broad-trust list | Same broad-trust publisher before restriction |
-| G006 | Hold | Masquerade score of 50 on an additional file matched by a publisher proposal | Same proposal at 49, or exact hash excluding the flagged file |
+| G006 | Hold | Masquerade score of 50 on an additional file matched by a publisher proposal, or a suspicious or malicious combined reputation on a covered file | Same proposal at 49, or exact hash excluding the flagged file; reputation clean, unknown or pua |
 | G007 | Block | Proposed hash denied by the current policy | Current deny names a different hash |
 | G008 | Warn | Other product or more additional matches than the limit | Same product with additional matches exactly at the limit |
 | G009 | Block | MD5 or SHA-1 alone | SHA-256 |
