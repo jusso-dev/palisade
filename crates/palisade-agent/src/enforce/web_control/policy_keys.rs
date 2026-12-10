@@ -5,8 +5,8 @@
 //! `browser-policy-keys.toml`, so adding or correcting a key is a data
 //! change. The root key of each browser (which names its publisher and
 //! product) comes from the agent's settings, never from this crate.
-//! [`plan`] is pure: it returns the writes, and the Windows registry back
-//! end applies them under `HKLM`.
+//! [`PolicyKeyMap::plan`] is pure: it returns the writes, and the Windows
+//! registry back end applies them under `HKLM`.
 
 use std::collections::BTreeMap;
 

@@ -246,4 +246,26 @@ mod tests {
         let p = CsvCategoryProvider::parse(text).unwrap();
         assert!(!p.is_empty());
     }
+
+    #[test]
+    fn providers_name_themselves_and_errors_display() {
+        assert_eq!(NoCategories.name(), "none");
+        assert_eq!(
+            NoCategories.categorise(&url("https://example.com/")),
+            CategoryLookup::Unknown
+        );
+        let p = CsvCategoryProvider::parse("").unwrap();
+        assert_eq!(p.name(), "csv");
+        assert!(p.is_empty());
+        let e = CsvCategoryProvider::parse("bad host!,x\n").unwrap_err();
+        assert_eq!(e.line, 1);
+        assert_eq!(e.to_string(), format!("line 1: {}", e.message));
+    }
+
+    #[test]
+    fn csv_refuses_more_than_the_line_limit() {
+        let text = "\n".repeat(MAX_CSV_LINES + 1);
+        let e = CsvCategoryProvider::parse(&text).unwrap_err();
+        assert_eq!(e.line, MAX_CSV_LINES + 1);
+    }
 }

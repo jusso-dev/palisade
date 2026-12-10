@@ -532,4 +532,79 @@ mod tests {
         assert!(!domain_matches("a.example.com", "example.com", false));
         assert!(!domain_matches("badexample.com", "example.com", true));
     }
+
+    #[test]
+    fn host_forms_and_accessors() {
+        assert_eq!(
+            Host::parse("::1"),
+            Ok(Host::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)))
+        );
+        assert_eq!(Host::parse("::zz"), Err(UrlError::BadHost));
+        assert_eq!(Host::parse("[::zz]"), Err(UrlError::BadHost));
+        assert_eq!(Host::parse("a..b"), Err(UrlError::BadHost));
+        assert_eq!(Host::parse(&"a".repeat(64)), Err(UrlError::BadHost));
+        // A bare `0x` is the number 0, as browsers read it.
+        assert_eq!(
+            Host::parse("0x"),
+            Ok(Host::Ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
+        );
+        // The last part may not overflow the bytes left for it, and no part
+        // may have more than 12 digits.
+        assert_eq!(Host::parse("1.16777216"), Err(UrlError::BadHost));
+        assert_eq!(Host::parse("1.99999999999999"), Err(UrlError::BadHost));
+        assert_eq!(parse_ipv4_number(""), None);
+        assert_eq!(Host::Domain("x.test".into()).ip(), None);
+        assert_eq!(Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)).domain(), None);
+        assert_eq!(Host::Domain("x.test".into()).to_string(), "x.test");
+    }
+
+    #[test]
+    fn every_error_displays() {
+        for e in [
+            UrlError::TooLong,
+            UrlError::NoScheme,
+            UrlError::BadScheme,
+            UrlError::BadHost,
+            UrlError::BadPort,
+            UrlError::BadCharacter,
+        ] {
+            assert!(!e.to_string().is_empty(), "{e:?}");
+        }
+        assert_eq!(ParsedUrl::parse("1http://h/"), Err(UrlError::BadScheme));
+        assert_eq!(ParsedUrl::parse("ht_tp://h/"), Err(UrlError::BadScheme));
+    }
+
+    #[test]
+    fn ports_queries_and_ipv6_authorities() {
+        let u = ParsedUrl::parse("ftp://h:21/x?a=1").unwrap();
+        assert_eq!(u.port(), Some(21));
+        assert_eq!(u.path_and_query(), "/x?a=1");
+        assert!(!u.is_web());
+        let u = ParsedUrl::parse("http://h:/").unwrap();
+        assert_eq!(u.port(), None);
+        assert_eq!(u.path_and_query(), "/");
+        assert_eq!(ParsedUrl::parse("http://[::1/"), Err(UrlError::BadHost));
+        assert_eq!(ParsedUrl::parse("http://[::1]x/"), Err(UrlError::BadHost));
+        assert_eq!(ParsedUrl::parse("http://[::1]/").unwrap().port(), None);
+        assert_eq!(
+            ParsedUrl::parse("http://h%zz/"),
+            Err(UrlError::BadCharacter)
+        );
+        assert_eq!(ParsedUrl::parse("http://h%ff/"), Err(UrlError::BadHost));
+    }
+
+    #[test]
+    fn path_dot_segments_and_non_ascii() {
+        assert_eq!(ParsedUrl::parse("http://h/a/b/..").unwrap().path(), "/a/");
+        assert_eq!(ParsedUrl::parse("http://h/a/.").unwrap().path(), "/a/");
+        assert_eq!(ParsedUrl::parse("http://h/../..").unwrap().path(), "/");
+        assert_eq!(
+            ParsedUrl::parse("http://h/%C3%A9").unwrap().path(),
+            "/%C3%A9"
+        );
+        assert_eq!(
+            ParsedUrl::parse("http://h/caf\u{e9}").unwrap().path(),
+            "/caf\u{e9}"
+        );
+    }
 }

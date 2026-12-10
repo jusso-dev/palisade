@@ -331,4 +331,29 @@ mod tests {
         assert!(valid_colour("#a1B2c3"));
         assert!(!valid_colour("#a1B2c"));
     }
+
+    #[test]
+    fn minimal_context_and_https_request_form() {
+        assert_eq!(escape_html("a&b`c\u{7}\n"), "a&amp;b&#96;c\u{fffd}\n");
+        let html = render(
+            &BlockPage::default(),
+            &BlockPageContext {
+                url: "https://example.com/",
+                rule: "r",
+                category: None,
+                user: None,
+                host: None,
+                reason: Some("Denied"),
+                request_action: Some("https://requests.example.org/new"),
+                request_token: None,
+            },
+        );
+        assert!(html.contains("<title>Page blocked</title>"));
+        assert!(html.contains("action=\"https://requests.example.org/new\""));
+        assert!(html.contains("<dt>Reason</dt><dd>Denied</dd>"));
+        assert!(!html.contains("name=\"token\""));
+        assert!(!html.contains("<dt>User</dt>"));
+        assert!(!html.contains("<dt>Device</dt>"));
+        assert!(!html.contains("<dt>Category</dt>"));
+    }
 }

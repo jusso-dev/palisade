@@ -479,3 +479,225 @@ fn branded_block_page_for_a_denied_address() {
     assert!(html.contains("href=\"https://help.example.org/\""));
     assert!(html.contains("script-src") || html.contains("default-src 'none'"));
 }
+
+#[test]
+fn verdicts_events_mode_and_error_display() {
+    assert!(!WebVerdict::Allow.restricts());
+    assert!(WebVerdict::Deny.restricts());
+    assert!(WebVerdict::Redirect(None).restricts());
+    assert_eq!(WebEventKind::Denied.event_type(), "web.denied");
+    assert_eq!(WebEventKind::Redirected.event_type(), "web.redirected");
+    let p = CompiledWebPolicy::compile(&policy(Vec::new())).unwrap();
+    assert_eq!(p.mode(), WebMode::Enforce);
+    let e = WebPolicyError {
+        pointer: "/rules/0/value".into(),
+        message: "bad".into(),
+    };
+    assert_eq!(e.to_string(), "/rules/0/value: bad");
+}
+
+#[test]
+fn rest_provider_defaults_its_cache_and_needs_https() {
+    let p = WebPolicy::from_json(
+        r#"{"categories_provider":{"type":"rest","endpoint":"https://cat.example/"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        p.categories_provider,
+        Some(CategoriesProvider::Rest {
+            endpoint: "https://cat.example/".into(),
+            cache_secs: 3600,
+        })
+    );
+    p.validate().unwrap();
+    let p = WebPolicy {
+        categories_provider: Some(CategoriesProvider::Rest {
+            endpoint: "http://cat.example/".into(),
+            cache_secs: 60,
+        }),
+        ..WebPolicy::default()
+    };
+    let errors = p.validate().unwrap_err();
+    assert_eq!(errors[0].pointer, "/categories_provider/endpoint");
+}
+
+#[test]
+fn url_prefix_schemes_wildcards_and_ip_hosts() {
+    let mut p = policy(vec![
+        rule(
+            "plain",
+            WebAction::Deny,
+            MatchKind::UrlPrefix,
+            "http://plain.test/",
+        ),
+        rule(
+            "wild",
+            WebAction::Deny,
+            MatchKind::UrlPrefix,
+            "*.wild.test/admin",
+        ),
+        rule(
+            "ip",
+            WebAction::Deny,
+            MatchKind::UrlPrefix,
+            "10.0.0.1/admin",
+        ),
+    ]);
+    p.default = WebDefault::Allow;
+    let p = CompiledWebPolicy::compile(&p).unwrap();
+    let id = |url: &str| decide(&p, url).rule.map(|r| r.id);
+    // A scheme-pinned prefix covers its WebSocket twin, not the other scheme.
+    assert_eq!(id("http://plain.test/x").as_deref(), Some("plain"));
+    assert_eq!(id("ws://plain.test/x").as_deref(), Some("plain"));
+    assert_eq!(id("https://plain.test/x"), None);
+    // `*.` covers the name and every name under it; the path ends at a
+    // segment boundary.
+    assert_eq!(id("https://a.wild.test/admin").as_deref(), Some("wild"));
+    assert_eq!(id("https://wild.test/admin/x").as_deref(), Some("wild"));
+    assert_eq!(id("https://wild.test/adminx"), None);
+    // An address prefix matches only that address.
+    assert_eq!(id("https://10.0.0.1/admin/x").as_deref(), Some("ip"));
+    assert_eq!(id("https://10.0.0.2/admin/x"), None);
+    assert_eq!(id("https://ten.test/admin/x"), None);
+
+    let query = rule(
+        "q",
+        WebAction::Deny,
+        MatchKind::UrlPrefix,
+        "example.com/a?b=1",
+    );
+    let errors = CompiledWebPolicy::compile(&policy(vec![query])).unwrap_err();
+    assert!(errors[0].message.contains("query"), "{errors:?}");
+}
+
+#[test]
+fn equal_rules_tie_break_on_id_and_category_falls_back_to_provider() {
+    let csv = CsvCategoryProvider::parse("news.test,news;media\n").unwrap();
+    let p = CompiledWebPolicy::compile(&policy(vec![
+        rule("b", WebAction::Deny, MatchKind::Domain, "news.test"),
+        rule("a", WebAction::Deny, MatchKind::Domain, "news.test"),
+    ]))
+    .unwrap();
+    let parsed = ParsedUrl::parse("https://news.test/").unwrap();
+    let d = p.evaluate(
+        &WebRequest {
+            url: Some(&parsed),
+            ..WebRequest::default()
+        },
+        &csv,
+    );
+    assert_eq!(d.rule.unwrap().id, "a");
+    // No category rule matched, so the provider's first category is shown.
+    assert_eq!(d.category.as_deref(), Some("media"));
+}
+
+#[test]
+fn group_membership_and_uncollected_groups() {
+    let mut by_group = rule("g", WebAction::Allow, MatchKind::Domain, "g.test");
+    by_group.users = vec!["S-1-5-21-9-9-9-513".into()];
+    let mut by_name = rule("n", WebAction::Allow, MatchKind::Domain, "n.test");
+    by_name.users = vec!["CORP\\ada".into()];
+    let mut deny_group = rule("dg", WebAction::Deny, MatchKind::Domain, "dg.test");
+    deny_group.users = vec!["S-1-5-21-9-9-9-513".into()];
+    let mut p = policy(vec![by_group, by_name, deny_group]);
+    p.default = WebDefault::Deny;
+    let p = CompiledWebPolicy::compile(&p).unwrap();
+    let groups = vec!["s-1-5-21-9-9-9-513".to_owned()];
+    let as_bob = |url: &str, collected: bool| {
+        let parsed = ParsedUrl::parse(url).unwrap();
+        let request = WebRequest {
+            url: Some(&parsed),
+            user_name: Some("CORP\\bob"),
+            user_groups: collected.then_some(groups.as_slice()),
+            ..WebRequest::default()
+        };
+        p.evaluate(&request, &NoCategories)
+    };
+    // In the group through its collected memberships.
+    assert_eq!(as_bob("https://g.test/", true).verdict, WebVerdict::Allow);
+    // Memberships not collected: a group allow cannot apply, but a group
+    // deny can.
+    assert_eq!(as_bob("https://g.test/", false).reason, WebReason::Default);
+    assert_eq!(as_bob("https://dg.test/", false).rule.unwrap().id, "dg");
+    // A name-only rule is ruled out without memberships.
+    assert_eq!(as_bob("https://n.test/", false).reason, WebReason::Default);
+}
+
+#[test]
+fn validation_covers_lists_block_page_and_rule_fields() {
+    let schedule: crate::scope::model::Schedule = serde_json::from_str(
+        r#"{"windows":[{"days":["mon"],"start":"09:00","end":"17:00"}],"grace_secs":999999}"#,
+    )
+    .unwrap();
+    let mut scheduled = rule("s", WebAction::Deny, MatchKind::Domain, "s.test");
+    scheduled.schedule = Some(schedule);
+    let mut blank_user = rule("u", WebAction::Deny, MatchKind::Domain, "u.test");
+    blank_user.users = vec!["  ".into()];
+    let mut deny_with_redirect = rule("r", WebAction::Deny, MatchKind::Domain, "r.test");
+    deny_with_redirect.redirect_url = Some("https://elsewhere.test/".into());
+    let mut p = policy(vec![
+        rule("", WebAction::Deny, MatchKind::Domain, "x.test"),
+        rule("empty", WebAction::Deny, MatchKind::Domain, ""),
+        deny_with_redirect,
+        rule("ip", WebAction::Deny, MatchKind::Ip, "not-an-ip"),
+        scheduled,
+        blank_user,
+    ]);
+    p.tag_lists = BTreeMap::from([
+        ("Bad Name".to_owned(), vec!["ok.test".to_owned()]),
+        ("bad-entry".to_owned(), vec!["no host!".to_owned()]),
+    ]);
+    p.custom_categories = BTreeMap::from([
+        ("Bad Name".to_owned(), vec!["bad-entry".to_owned()]),
+        ("empty".to_owned(), Vec::new()),
+    ]);
+    p.block_page.accent_colour = Some("red".into());
+    p.block_page.logo_url = Some("javascript:x".into());
+    let errors = p.validate().unwrap_err();
+    let pointers: Vec<&str> = errors.iter().map(|e| e.pointer.as_str()).collect();
+    for expected in [
+        "/tag_lists/Bad Name",
+        "/tag_lists/bad-entry/0",
+        "/custom_categories/Bad Name",
+        "/custom_categories/empty",
+        "/block_page/accent_colour",
+        "/block_page/logo_url",
+        "/rules/0/id",
+        "/rules/1/value",
+        "/rules/2/redirect_url",
+        "/rules/3/value",
+        "/rules/4/schedule",
+        "/rules/5/users/0",
+    ] {
+        assert!(
+            pointers.contains(&expected),
+            "{expected} missing from {pointers:?}"
+        );
+    }
+}
+
+#[test]
+fn validation_limits_rule_and_tag_list_sizes() {
+    let rules = (0..=model::MAX_RULES)
+        .map(|i| {
+            rule(
+                &format!("r{i}"),
+                WebAction::Deny,
+                MatchKind::Domain,
+                "x.test",
+            )
+        })
+        .collect();
+    let errors = policy(rules).validate().unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].pointer, "/rules");
+
+    let mut p = policy(Vec::new());
+    p.tag_lists = BTreeMap::from([(
+        "big".to_owned(),
+        vec!["x.test".to_owned(); model::MAX_TAG_ENTRIES + 1],
+    )]);
+    let errors = p.validate().unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].pointer, "/tag_lists/big");
+}

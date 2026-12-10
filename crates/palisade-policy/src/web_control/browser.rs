@@ -737,4 +737,88 @@ mod tests {
         assert_eq!(compare_versions("1.0.0", "1"), Some(Equal));
         assert_eq!(compare_versions("1.a", "1"), None);
     }
+
+    #[test]
+    fn extension_defaults_events_and_lenient_tamper_handling() {
+        let p: ExtensionPolicy = serde_json::from_str(r#"{"mode":"enforce"}"#).unwrap();
+        assert!(p.block_tampered);
+        assert_eq!(
+            ExtensionVerdict::Allowed.event_type(),
+            "browser.extension.allowed"
+        );
+        assert_eq!(
+            ExtensionVerdict::Audited.event_type(),
+            "browser.extension.audited"
+        );
+        let open = ExtensionPolicy {
+            default: ExtensionDefault::Allow,
+            ..ext_policy(WebMode::Enforce)
+        };
+        let other = InstalledExtension {
+            id: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".into(),
+            ..installed()
+        };
+        assert_eq!(open.decide(&other).reason, ExtensionReason::DefaultAllow);
+        // With `block_tampered` off, a changed or unknown hash still runs.
+        let lenient = ExtensionPolicy {
+            block_tampered: false,
+            ..ext_policy(WebMode::Enforce)
+        };
+        for hash in [Some("bb".repeat(32)), None] {
+            let ext = InstalledExtension {
+                manifest_sha256: hash,
+                ..installed()
+            };
+            assert_eq!(lenient.decide(&ext).reason, ExtensionReason::Listed);
+        }
+        // In audit mode a tampered extension is only audited.
+        let tampered = InstalledExtension {
+            manifest_sha256: Some("bb".repeat(32)),
+            ..installed()
+        };
+        let d = ext_policy(WebMode::Audit).decide(&tampered);
+        assert_eq!(d.verdict, ExtensionVerdict::Audited);
+        assert_eq!(d.reason, ExtensionReason::HashMismatch);
+    }
+
+    #[test]
+    fn browser_off_legacy_report_and_unknown_binaries() {
+        let p: BrowserPolicy = serde_json::from_str(r#"{"mode":"enforce"}"#).unwrap();
+        assert!(p.block_portable && p.block_retired);
+        let off = BrowserPolicy {
+            mode: WebMode::Off,
+            ..browser_policy()
+        };
+        assert_eq!(off.decide(&binary()).reason, BrowserReason::Off);
+        let report = BrowserPolicy {
+            legacy_engine: LegacyEngine::Report,
+            ..browser_policy()
+        };
+        let legacy = BrowserBinary {
+            family: Some(BrowserFamily::Legacy),
+            ..binary()
+        };
+        let d = report.decide(&legacy);
+        assert!(d.allowed);
+        assert_eq!(d.reason, BrowserReason::LegacyEngine);
+        let tool = BrowserBinary {
+            original_filename: Some("tool.exe".into()),
+            family: None,
+            ..binary()
+        };
+        assert_eq!(
+            browser_policy().decide(&tool).reason,
+            BrowserReason::NotABrowser
+        );
+        // Without `block_retired`, an old copy in place still runs.
+        let lenient = BrowserPolicy {
+            block_retired: false,
+            ..browser_policy()
+        };
+        let old = BrowserBinary {
+            version: Some("1.0".into()),
+            ..binary()
+        };
+        assert_eq!(lenient.decide(&old).reason, BrowserReason::Approved);
+    }
 }
