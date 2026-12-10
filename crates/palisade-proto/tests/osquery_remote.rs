@@ -15,7 +15,7 @@ fn seeds() -> Vec<(u8, String)> {
             0,
             r#"{"enroll_secret":"tenant-secret-123456","host_identifier":"ws-1","host_details":{"system_info":{"uuid":"4c4c4544-0042-3510-8051-b4c04f4a3132","hardware_serial":"SN1","hostname":"ws-1"},"osquery_info":{"version":"5.12.1"},"os_version":{"platform":"windows"}}}"#.to_owned(),
         ),
-        (1, r#"{"node_key":"0123456789abcdef"}"#.to_owned()),
+        (1, r#"{"node_key":"test-node-key"}"#.to_owned()),
         (
             2,
             format!(
@@ -61,7 +61,7 @@ fn the_osquery_remote_seeds_parse() {
     );
     assert_eq!(
         parse_node_key(s[1].1.as_bytes(), &l).unwrap(),
-        "0123456789abcdef"
+        "test-node-key"
     );
     assert_eq!(
         parse_distributed_write(s[2].1.as_bytes(), &l)
