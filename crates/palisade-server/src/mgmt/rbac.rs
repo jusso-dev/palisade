@@ -2351,29 +2351,18 @@ impl RbacStore {
             return Err(RbacError::GrantCeilingViolated { missing });
         }
 
-        if let Some(caller_id) = granter_id {
-            // Check scope ceiling against the granter's active bindings in this
-            // tenant (when the caller is a session user with RBAC bindings).
-            let caller_bindings: Vec<&RoleBinding> = guard
-                .bindings
-                .values()
-                .filter(|b| {
-                    b.principal_id == caller_id
-                        && binding_is_active(b, now_secs)
-                        && scope_matches_tenant(
-                            &b.scope,
-                            &binding.scope.tenant_id,
-                            binding_tenant_ancestors,
-                        )
-                })
-                .collect();
-            if !caller_bindings.is_empty()
-                && !scope_within_caller_bindings(&binding.scope, &caller_bindings)
-            {
-                return Err(RbacError::GrantCeilingViolated {
-                    missing: vec!["scope_exceeds_granter_bindings".to_owned()],
-                });
-            }
+        if let Some(caller_id) = granter_id
+            && !scope_within_granter(
+                &guard,
+                caller_id,
+                &binding.scope,
+                binding_tenant_ancestors,
+                now_secs,
+            )
+        {
+            return Err(RbacError::GrantCeilingViolated {
+                missing: vec!["scope_exceeds_granter_bindings".to_owned()],
+            });
         }
 
         let mut stored = binding;
@@ -2410,6 +2399,95 @@ impl RbacStore {
     /// Revokes a role binding by ID.
     pub fn revoke_binding(&self, binding_id: &str) -> bool {
         self.lock().bindings.remove(binding_id).is_some()
+    }
+
+    /// Atomically replaces every binding of `principal_id` in `tenant_id`
+    /// whose source is `source` (directory-managed: [`BindingSource::Idp`] or
+    /// [`BindingSource::Scim`]) with `bindings` (#204). Manual bindings are
+    /// never touched. Each new binding's role must be visible to its scope
+    /// tenant. Returns the stored bindings.
+    pub fn replace_managed_bindings(
+        &self,
+        principal_id: &str,
+        tenant_id: &str,
+        source: BindingSource,
+        bindings: Vec<RoleBinding>,
+        tenant_ancestors: &BTreeSet<String>,
+    ) -> Result<Vec<RoleBinding>, RbacError> {
+        if source == BindingSource::Manual {
+            return Err(RbacError::NotFound(
+                "manual bindings cannot be replaced by directory sync".to_owned(),
+            ));
+        }
+        let mut guard = self.lock();
+        let mut resolved = Vec::with_capacity(bindings.len());
+        for mut b in bindings {
+            if b.principal_id != principal_id || b.source != source {
+                return Err(RbacError::NotFound(
+                    "managed binding does not match its principal or source".to_owned(),
+                ));
+            }
+            let role =
+                resolve_enabled_role(&guard, &b.role_id, &b.scope.tenant_id, tenant_ancestors)
+                    .ok_or_else(|| RbacError::NotFound(format!("role {} not found", b.role_id)))?;
+            b.role_id = role.id.clone();
+            resolved.push(b);
+        }
+        guard.bindings.retain(|_, b| {
+            !(b.principal_id == principal_id
+                && b.scope.tenant_id == tenant_id
+                && b.source == source)
+        });
+        for b in &resolved {
+            guard.bindings.insert(b.id.clone(), b.clone());
+        }
+        Ok(resolved)
+    }
+
+    /// Resolves `id_or_name` to the enabled role a managed binding in
+    /// `tenant_id` would receive: an exact visible ID first, else a visible
+    /// role with that name (case-insensitive). Role-mapping saves and
+    /// sign-in share this, so the ceiling check sees the role that is
+    /// actually granted.
+    #[must_use]
+    pub fn resolve_enabled_role(
+        &self,
+        id_or_name: &str,
+        tenant_id: &str,
+        tenant_ancestors: &BTreeSet<String>,
+    ) -> Option<Role> {
+        resolve_enabled_role(&self.lock(), id_or_name, tenant_id, tenant_ancestors).cloned()
+    }
+
+    /// Whether `principal_id`'s active bindings let them delegate `scope`
+    /// (the scope grant ceiling used for manual grants). A principal with no
+    /// bindings in the tenant (for example an API token) is not limited here.
+    #[must_use]
+    pub fn scope_within_principal_bindings(
+        &self,
+        principal_id: &str,
+        scope: &RoleScope,
+        tenant_ancestors: &BTreeSet<String>,
+        now_secs: i64,
+    ) -> bool {
+        scope_within_granter(
+            &self.lock(),
+            principal_id,
+            scope,
+            tenant_ancestors,
+            now_secs,
+        )
+    }
+
+    /// Lists every binding held by `principal_id`.
+    #[must_use]
+    pub fn bindings_for_principal(&self, principal_id: &str) -> Vec<RoleBinding> {
+        self.lock()
+            .bindings
+            .values()
+            .filter(|b| b.principal_id == principal_id)
+            .cloned()
+            .collect()
     }
 
     /// Lists all role bindings for a tenant.
@@ -2704,6 +2782,43 @@ fn role_visible_to_tenant(
     role.kind == RoleKind::Builtin
         || role.tenant_id == tenant_id
         || (role.shareable && tenant_ancestors.contains(&role.tenant_id))
+}
+
+fn resolve_enabled_role<'a>(
+    inner: &'a RbacInner,
+    id_or_name: &str,
+    tenant_id: &str,
+    tenant_ancestors: &BTreeSet<String>,
+) -> Option<&'a Role> {
+    let eligible = |r: &&Role| r.enabled && role_visible_to_tenant(r, tenant_id, tenant_ancestors);
+    inner.roles.get(id_or_name).filter(eligible).or_else(|| {
+        inner
+            .roles
+            .values()
+            .filter(eligible)
+            .find(|r| r.name.eq_ignore_ascii_case(id_or_name))
+    })
+}
+
+fn scope_within_granter(
+    inner: &RbacInner,
+    granter_id: &str,
+    scope: &RoleScope,
+    tenant_ancestors: &BTreeSet<String>,
+    now_secs: i64,
+) -> bool {
+    // Check scope ceiling against the granter's active bindings in this
+    // tenant (when the caller is a session user with RBAC bindings).
+    let caller_bindings: Vec<&RoleBinding> = inner
+        .bindings
+        .values()
+        .filter(|b| {
+            b.principal_id == granter_id
+                && binding_is_active(b, now_secs)
+                && scope_matches_tenant(&b.scope, &scope.tenant_id, tenant_ancestors)
+        })
+        .collect();
+    caller_bindings.is_empty() || scope_within_caller_bindings(scope, &caller_bindings)
 }
 
 fn is_object_scoped(scope: &RoleScope) -> bool {

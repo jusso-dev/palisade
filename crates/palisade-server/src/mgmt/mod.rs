@@ -46,6 +46,7 @@ pub mod audit;
 pub mod auth;
 pub mod deploy;
 pub mod groups;
+pub mod identity;
 pub mod m2_controls;
 pub mod osquery;
 pub mod policy_lifecycle;
@@ -94,6 +95,8 @@ pub struct MgmtState {
     pub osquery: Arc<osquery::OsqueryStore>,
     /// Ruleset governance: campaigns, attestations and settings (#211).
     pub governance: Arc<crate::governance::GovernanceStore>,
+    /// Directory and identity integration: SSO, SCIM, LDAP data, role mapping (#204).
+    pub identity: Arc<identity::IdentityStore>,
     /// Bounded broadcast channel for `/api/v1/stream` Server-Sent Events (#136).
     pub events_tx: tokio::sync::broadcast::Sender<LiveEvent>,
     /// Async background job queue.
@@ -186,6 +189,7 @@ impl MgmtState {
             m2_controls,
             osquery: Arc::new(osquery::OsqueryStore::default()),
             governance: Arc::new(crate::governance::GovernanceStore::default()),
+            identity: Arc::new(identity::IdentityStore::default()),
             events_tx,
             jobs: Arc::new(api::JobStore::default()),
             idempotency: Arc::new(api::IdempotencyStore::default()),

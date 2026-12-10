@@ -1050,6 +1050,91 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Accept residual risk on a pending high-risk exception",
         access: perm("risk.accept"),
     },
+    // Directory and identity integration (#204)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/connections",
+        summary: "List OIDC, SAML, LDAP and SCIM identity connections (secrets redacted)",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/identity/connections",
+        summary: "Create an identity connection",
+        access: perm_step_up("idp.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/connections/{id}",
+        summary: "Get one identity connection (secrets redacted)",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/identity/connections/{id}",
+        summary: "Replace an identity connection's settings",
+        access: perm_step_up("idp.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/identity/connections/{id}",
+        summary: "Delete an identity connection",
+        access: perm_step_up("idp.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/identity/connections/{id}/scim-token",
+        summary: "Issue or rotate a SCIM bearer token (shown once)",
+        access: perm_step_up("scim.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/connections/{id}/directory-sync",
+        summary: "Directory sync status and synced groups",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/identity/connections/{id}/directory-sync",
+        summary: "Ingest an LDAP / Active Directory sync batch (full or delta)",
+        access: perm_step_up("directory_connector.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/connections/{id}/privileged-accounts",
+        summary: "Privileged directory account findings (ISM-1647/1648 evidence)",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/role-mappings",
+        summary: "List ordered group-to-role mapping rules",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/identity/role-mappings",
+        summary: "Replace ordered group-to-role mapping rules",
+        access: perm_step_up("role_binding.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/identity/role-mappings/preview",
+        summary: "Preview which roles a user or claim set would receive",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/sso-policy",
+        summary: "Get the tenant console SSO policy",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/identity/sso-policy",
+        summary: "Update the tenant console SSO policy",
+        access: perm_step_up("idp.manage"),
+    },
     // Live SSE event stream (#136)
     RouteSpec {
         method: "GET",
@@ -1202,6 +1287,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(super::m2_controls::routes())
         .merge(super::osquery::routes())
         .merge(crate::governance::routes::routes())
+        .merge(super::identity::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             resolve_client_ip_middleware,
@@ -2272,7 +2358,9 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/deployments"
             | "/api/v1/emergency-lockdown"
             | "/api/v1/saved-searches"
-            | "/api/v1/privacy/legal-holds",
+            | "/api/v1/privacy/legal-holds"
+            | "/api/v1/identity/connections"
+            | "/api/v1/identity/connections/{id}/scim-token",
         ) => ("201", "Created"),
         (
             "DELETE",
@@ -2281,7 +2369,8 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/groups/{group}"
             | "/api/v1/policies/{id}/lock"
             | "/api/v1/rule-groups/{id}"
-            | "/api/v1/saved-searches/{id}",
+            | "/api/v1/saved-searches/{id}"
+            | "/api/v1/identity/connections/{id}",
         ) => ("204", "No Content"),
         _ => ("200", "Success"),
     }
@@ -2302,6 +2391,28 @@ fn openapi_path_parameters(path: &str) -> Vec<Value> {
         }
     }
     params
+}
+
+/// Permissions a handler checks on top of the route's
+/// `x-palisade-permission` (always required) or depending on the request
+/// body (described in prose), so clients provisioned from the spec are not
+/// surprised by a 403.
+fn openapi_additional_permissions(
+    method: &str,
+    path: &str,
+) -> Option<(&'static [&'static str], &'static str)> {
+    const CONN_KIND: &str = "Also requires scim.manage for SCIM connections and directory_connector.manage for LDAP connections.";
+    match (method, path) {
+        ("PUT", "/api/v1/identity/role-mappings") => Some((
+            &["idp.manage"],
+            "Also requires idp.manage. Mapped roles must not exceed the caller's permissions or scope.",
+        )),
+        (
+            "POST" | "PUT" | "DELETE",
+            "/api/v1/identity/connections" | "/api/v1/identity/connections/{id}",
+        ) => Some((&[], CONN_KIND)),
+        _ => None,
+    }
 }
 
 /// Generates the OpenAPI 3.1.0 JSON document covering every route in
@@ -2338,6 +2449,12 @@ pub fn generate_openapi_spec() -> Value {
                     op.insert("x-palisade-permission".to_owned(), json!(perm));
                     if step_up {
                         op.insert("x-palisade-step-up".to_owned(), json!(true));
+                    }
+                    if let Some((extra, note)) =
+                        openapi_additional_permissions(spec.method, spec.path)
+                    {
+                        op.insert("x-palisade-additional-permissions".to_owned(), json!(extra));
+                        op.insert("description".to_owned(), json!(note));
                     }
                 }
             }
