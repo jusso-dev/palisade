@@ -12,11 +12,15 @@
 //!   detector, and `rundll32`/`regsvr32`/`control.exe` loader-proxy extractors (#107).
 //! - [`dotnet`]: `.NET` reflective/dynamic assembly load policy evaluator, native
 //!   event `3114` deduplication, and NGEN native-image cache detector (#109).
+//! - [`containment_access`]: `containment.decision` events for the file,
+//!   registry and process-access containment sections, and the driver-absent
+//!   audit-only fallback (#174).
 
 #![forbid(unsafe_code)]
 
 pub mod capabilities;
 pub mod com;
+pub mod containment_access;
 pub mod dll;
 pub mod dotnet;
 pub mod packaged;
