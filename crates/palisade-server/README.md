@@ -431,6 +431,14 @@ The certificate must name every `public_url` host (the overlay DNS name or overl
 `check-config` fails otherwise. The overlay is transport only: TLS and client certificates stay
 mandatory over it.
 
+Registration code `allowed_sources` and tenant console `ip_allowlist` / `ip_blocklist` entries
+accept the presets `overlay-cgnat` (`100.64.0.0/10`) and `overlay-ula` (`fc00::/7`). Every overlay
+node shares those ranges, so they only keep out machines that are not on the overlay. Duplicate
+detection does not treat a move between an overlay and a direct address as a clone. The device
+list reports `via`, `source_address` and `connectivity` (see
+[Connectivity on the device list](#connectivity-on-the-device-list)). The deployment guide is
+[docs/deploy/overlay-network.md](../../docs/deploy/overlay-network.md).
+
 ## Logs
 
 `serve` writes one JSON object per line to standard error: `timestamp`, `level`, `target`,
@@ -1127,6 +1135,19 @@ from older agents and built-in policies. A newer receipt supersedes older class
 evidence even when it contains aggregate mode alone. Migration 0029 stores
 class defaults alongside the aggregate, tied to the same receipt. Apply it
 before starting the updated server.
+
+### Connectivity on the device list
+
+Each row of `GET /api/v1/devices` also carries:
+
+- **`via`**: `overlay` when the last authenticated connection (enrolment or check-in) came from an
+  overlay address (`100.64.0.0/10` or `fc00::/7`), otherwise `direct`. A relayed connection
+  arrives from the relay's address. Null before any connection is recorded.
+- **`source_address`**: that connection's source address.
+- **`connectivity`**: `online` while the device holds a gRPC push stream, `polling` while its
+  check-ins arrive within three check-in intervals, `offline` after that (or before the first
+  check-in), and `stale` once the cleanup policy has marked it. Revoked devices are never
+  `online`.
 
 ### Device health
 

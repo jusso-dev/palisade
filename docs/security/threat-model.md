@@ -479,7 +479,7 @@ Summary by status:
 | `cache` | 11 | 10 | 1 | 0 |
 | `events` | 7 | 7 | 0 | 0 |
 | `update` | 8 | 5 | 3 | 0 |
-| `api` | 12 | 11 | 1 | 0 |
+| `api` | 15 | 11 | 4 | 0 |
 | `console` | 10 | 10 | 0 | 0 |
 | `db` | 8 | 6 | 2 | 0 |
 | `signer` | 6 | 4 | 2 | 0 |
@@ -489,7 +489,7 @@ Summary by status:
 | `script` | 8 | 8 | 0 | 0 |
 | `ci` | 11 | 6 | 5 | 0 |
 | `engine` | 16 | 8 | 8 | 0 |
-| **Total** | **178** | **154** | **24** | **0** |
+| **Total** | **181** | **154** | **27** | **0** |
 
 ### Kernel driver (`palisade-driver`, optional minifilter)
 
@@ -657,6 +657,9 @@ gRPC and HTTPS fallback agent endpoints (ADR 0005), and the REST API used by the
 | T-api-10 | E | A user grants themselves or others permissions they do not hold. | Authenticated admin with some permissions | H | M | #131, #229 | planned | None. |
 | T-api-11 | E | SQL injection reaches the database. | Any caller | H | L | #127, #229 | planned | None. |
 | T-api-12 | I | A compromised server or console administrator uses on-demand file retrieval to pull secrets or personal files from endpoints. | Control of the server, or an administrator account | H | M | #64, #229 | implemented | Executable content under any location outside the exclusions can be pulled until #62's signed commands and #229's audit and approval land. |
+| T-api-13 | S | A compromised peer on a private overlay network (mesh VPN, site-to-site VPN or cloud private network) poses as the server, or intercepts agent and console traffic, because overlay membership is treated as trust. | A node joined to the same overlay as the fleet | H | M | #239, #223, #229 | implemented | The overlay is transport only. An attacker on it can still deny service by dropping traffic; the agent keeps enforcing from its cache (ADR 0009). |
+| T-api-14 | T | An overlay control-plane compromise re-routes the server's overlay name or address to an attacker, or hands a clone the same overlay address as a real device. | Control of the overlay coordination service or its DNS | H | L | #239, #223 | implemented | Traffic can be blackholed; overlay CIDR allowlists are coarse, because every overlay node shares the range. |
+| T-api-15 | E | A stolen overlay node key gives an outside attacker a foothold on the overlay, and with it the console and agent ports. | Theft of one node's overlay key | M | M | #239, #229, #130 | implemented | Reaching a port is not reaching the service; the console still needs authentication and MFA, and the agent port a device certificate. |
 
 ### Web console (`palisade-console`)
 
@@ -1217,6 +1220,9 @@ One row per threat, in the same order as the STRIDE tables. `N/A` rows are omitt
 | T-api-10 | Privilege-escalation guard: a role can only grant permissions it holds; RBAC checks are server-side. | #131, #229 | TEST-rbac-escalation (#131) |
 | T-api-11 | Compile-time checked, parameterised `sqlx` queries only; CI check for string-built SQL; RLS limits the blast radius (ADR 0006). | #127, #229 | TEST-sql-lint (#229) |
 | T-api-12 | The agent decides, not the server: built-in exclusions for credential stores, browser profiles, profile dot-folders, registry hives and personal folders that no policy lifts; executable content only by default; size and hourly limits; a request needing a user notice is refused until the tray can show one; every request logged on both sides with who asked. | #64, #229 | TEST: `palisade-agent` `comms::repo::tests::excluded_paths_are_refused_even_when_commanded_and_logged` `comms::repo::policy::tests::secret_and_personal_locations_are_excluded_on_any_drive_and_case`; fuzz: `comms_messages` |
+| T-api-13 | TLS stays mandatory over the overlay: the agent verifies the server chain against the pinned Palisade CA and the host name and stops at the handshake with `transport.pin_mismatch` before any request; the agent listener requires a device certificate; the console keeps `__Host-` `Secure` cookies; `pal agent diag connectivity` reports a pin mismatch per endpoint. | #239, #223, #229 | TEST: `palisade-agent` `comms::tests::connectivity::a_server_outside_the_pins_stops_at_tls_with_no_request_sent` `comms::tests::connectivity::before_enrolment_the_install_pin_is_checked_and_mtls_is_reported_missing` |
+| T-api-14 | Pinning and host-name checks make a re-routed name fail closed; clone detection keys on the SMBIOS UUID, MACs and the device key, and a move between overlay and direct routes is failover, not evidence; revocation is immediate. | #239, #223 | TEST: `palisade-server` `enrol::store::tests::clone_detection_does_not_trust_overlay_source_addresses`; TEST: `palisade-agent` `comms::tests::connectivity::a_revoked_device_certificate_fails_the_mtls_step` |
+| T-api-15 | Listeners bind to the overlay interface only under `deployment.profile = "overlay"`, with a startup warning and a readiness flag for public exposure; console authentication and MFA, per-tenant allowlists with the `overlay-cgnat` and `overlay-ula` presets, and mTLS on the agent port stay in force; overlay ACLs limit the console port to admin devices. | #239, #229, #130 | TEST: `palisade-server` `mgmt::tenants::tests::overlay_presets_in_console_allowlists` `enrol::store::tests::overlay_presets_restrict_enrolment_sources` |
 | T-console-01 | SSO with MFA, local accounts with TOTP, breached-password check, lockout and throttling, generic errors. | #130, #229 | TEST-login-lockout (#229) |
 | T-console-02 | `__Host-` cookies with `Secure`, `HttpOnly` and `SameSite=Strict`, idle and absolute timeouts, optional address binding, re-authentication for sensitive actions. | #229 | TEST-session (#229) |
 | T-console-03 | `SameSite=Strict` plus a synchroniser or double-submit token on state-changing requests. | #229 | TEST-csrf (#229) |
@@ -1412,3 +1418,4 @@ needs an actor this model says Palisade does not resist.
 | 0.2.2 | 2026-11-25 | T-engine-08 cites the evaluation budget of #42: candidate indexes and the per-decision watchdog, under which a mandatory deny still decides. | Author only; independent review pending |
 | 0.2.3 | 2026-12-06 | Update client threats T-update-07 through T-update-09 move from `planned` to `implemented` (#66, #226), citing endless-data, rollback-recovery, and pre-install verification tests in `palisade-agent`. Threats T-update-01 through T-update-05 cite their library/history tests (`plan_tuf`, pre-install swap, local update history) and remain `planned` pending live check-in `plan_tuf` integration, a deny-write handle held through `msiexec`, and production update-event sink + check-in package-hash reporting. | Author only; independent review pending |
 | 0.2.4 | 2026-12-11 | R-06 updated for [ADR 0021](../adr/0021-protected-process-light.md) (#221), which supersedes ADR 0013: protected process light is rejected as a default because its ELAM signing route is closed to this project, driver-backed handle protection (#220) stays the default, and an opt-in `ppl` build with `PALISADE_ENABLE_PPL=1` narrows R-06 to kernel-level attackers for organisations that can sign their own ELAM driver. AC-03 links ADR 0021. | Author only; independent review pending |
+| 0.2.5 | 2026-12-11 | New threats T-api-13 (a compromised overlay peer), T-api-14 (an overlay control-plane compromise) and T-api-15 (a stolen overlay node key), all `implemented` (#239): the overlay is untrusted transport, and mTLS, pinning, revocation and console MFA stay the controls. | Author only; independent review pending |

@@ -15,6 +15,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use palisade_policy::bundle::{Target, TargetScope};
 use palisade_policy::model::{Mode, ObjectType};
+use palisade_proto::comms::overlay::Via;
 use palisade_proto::comms::{KeyProtection, ModeReport, code};
 use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::policy_bundle::content_hash;
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::DeviceStore;
 use super::EnrolService;
+use super::connectivity::{self, Connectivity};
 use super::store::{CodeRecord, DeviceRecord, DeviceStatus, IpNet};
 use crate::problem::Problem;
 use crate::token::{TokenStore, VerifiedToken, VerifyRejection};
@@ -286,6 +288,13 @@ struct DeviceView {
     replaced_by: Option<HostId>,
     last_reported_mode: Option<ReportedMode>,
     desired_policy_mode: Option<DesiredMode>,
+    /// Route of the last authenticated connection, from its source address
+    /// (`direct` or `overlay`, #239).
+    via: Option<Via>,
+    /// Source address of the last authenticated check-in.
+    source_address: Option<std::net::IpAddr>,
+    /// `online` (push channel up), `polling`, `offline` or `stale` (#239).
+    connectivity: Connectivity,
 }
 
 #[derive(Debug, Serialize)]
@@ -325,6 +334,13 @@ impl From<DeviceRecord> for DeviceView {
             replaced_by: d.replaced_by,
             last_reported_mode: None,
             desired_policy_mode: None,
+            via: connectivity::via(d.last_ip),
+            source_address: d.last_ip,
+            connectivity: if status == DeviceStatus::Stale {
+                Connectivity::Stale
+            } else {
+                Connectivity::Offline
+            },
         }
     }
 }
@@ -505,6 +521,13 @@ async fn list_devices(State((service, tokens)): State<AdminState>, headers: Head
     let can_read_policy = caller.has_scope("policy:read");
     let mut policies = BTreeMap::new();
     for device in &mut devices {
+        device.connectivity = connectivity::classify(
+            !device.revoked && service.push_streams.connected(device.device_id),
+            device.last_seen,
+            device.status == DeviceStatus::Stale,
+            now,
+            service.settings.checkin_interval_s,
+        );
         // A check-in racing the list may belong to a newer group membership.
         if let Some((received_at, report)) = observations.remove(&device.device_id)
             && Some(received_at) <= device.last_seen

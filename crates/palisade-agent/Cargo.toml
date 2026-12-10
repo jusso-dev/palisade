@@ -90,6 +90,9 @@ jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+# Reads the TCP maximum segment size for the path MTU estimate in
+# `pal agent diag connectivity` (#239).
+socket2 = { workspace = true, features = ["all"] }
 
 [target.'cfg(windows)'.dependencies]
 # Frame multi-round CONNECT exchanges on a single proxy connection.

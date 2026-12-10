@@ -97,6 +97,10 @@ async fn start_with_agent_routes(
         .with_routes(config::ListenerKind::Admin, dev.update_routes())
         .with_routes(config::ListenerKind::Admin, dev.unlock_routes())
         .with_routes(
+            config::ListenerKind::Admin,
+            dev.service.operator_routes(dev.unlock_tokens.clone()),
+        )
+        .with_routes(
             config::ListenerKind::Agent,
             agent_routes(dev.service.agent_routes()),
         )
@@ -711,6 +715,93 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
     }
     drop(nudges);
     drop(rpc);
+    env.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_list_reports_route_source_and_push_connectivity() {
+    use palisade_proto::comms::grpc::Subscribe;
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 81).await;
+    let token = env
+        .dev
+        .unlock_tokens
+        .issue(
+            CreateTokenRequest {
+                tenant: TenantId(DEV_TENANT.parse().unwrap()),
+                env: "test".into(),
+                scopes: vec![palisade_server::enrol::admin::SCOPE_DEVICES_READ.into()],
+                description: "connectivity integration".into(),
+                created_by: "operator".into(),
+                expires_at: None,
+            },
+            now(),
+        )
+        .unwrap();
+    let list = || {
+        let cfg = client(&env, None);
+        let port = env.admin;
+        let req = format!(
+            "GET /api/v1/devices HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            token.token.expose()
+        );
+        async move {
+            let r = send(cfg, port, req.as_bytes()).await.unwrap();
+            assert_eq!(r.status, 200, "{}", r.body);
+            let json = r.json();
+            json["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["device_id"] == device.0.to_string())
+                .cloned()
+                .unwrap()
+        }
+    };
+
+    // Enrolment records its source; with no push stream the device is not online.
+    let fresh = list().await;
+    assert_eq!(fresh["via"], "direct");
+    assert_eq!(fresh["source_address"], "127.0.0.1");
+    assert_eq!(fresh["connectivity"], "offline", "never checked in");
+
+    // A check-in from loopback is a direct route, polling without push.
+    let r = send(
+        mtls.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let polled = list().await;
+    assert_eq!(polled["via"], "direct");
+    assert_eq!(polled["source_address"], "127.0.0.1");
+    assert_eq!(polled["connectivity"], "polling");
+
+    // An open push stream makes the device online; closing it falls back.
+    let mut rpc = grpc_client(&mtls, env.agent).await;
+    let stream = rpc
+        .stream_push(Subscribe {
+            policy_version: None,
+            bundle_sha256: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(list().await["connectivity"], "online");
+    drop(stream);
+    drop(rpc);
+    let mut state = serde_json::Value::Null;
+    for _ in 0..200 {
+        state = list().await["connectivity"].clone();
+        if state == "polling" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(state, "polling", "a closed push stream is no longer online");
     env.running.shutdown().await;
 }
 

@@ -704,6 +704,22 @@ impl Subsystem for CommsSubsystem {
             ctx.set_ready();
             let mut failures = 0u32;
             let health = self.health_source(&ctx);
+            // At boot the overlay link, its DNS name or its route can come up
+            // after the service starts. A failed start keeps enforcing from
+            // the cache and retries on the next interface change as well as
+            // on the backoff timer (#239).
+            let monitor: Arc<dyn NetworkMonitor> =
+                self.network_monitor.clone().unwrap_or_else(|| {
+                    Arc::new(super::network::PlatformNetworkMonitor::new(Arc::new(
+                        crate::platform::StdEnvironment::for_check_in(),
+                    )))
+                });
+            let mut network = monitor
+                .subscribe()
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "interface-change notifications unavailable at start-up");
+                })
+                .ok();
             let mut check_in = loop {
                 match self.start().await {
                     Ok(c) => break c,
@@ -738,11 +754,19 @@ impl Subsystem for CommsSubsystem {
                         failures = failures.saturating_add(1);
                         tokio::select! {
                             () = tokio::time::sleep(wait) => {}
+                            () = network_changed(network.as_mut()) => {
+                                tracing::info!(
+                                    event = "comms.network_changed",
+                                    "network interface changed; retrying start-up now"
+                                );
+                            }
                             _ = ctx.stopped() => return Ok(()),
                         }
                     }
                 }
             };
+            // The check-in loop holds its own interface subscription.
+            drop(network);
             check_in.health = Some(health);
             {
                 let mut st = self
@@ -817,6 +841,55 @@ impl Subsystem for CommsSubsystem {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+}
+
+/// Resolves on the next interface change, or never without a subscription.
+async fn network_changed(subscription: Option<&mut super::network::NetworkSubscription>) {
+    match subscription {
+        Some(sub) => {
+            if sub.changes.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod network_retry_tests {
+    use super::network_changed;
+    use crate::comms::network::{MockNetworkMonitor, NetworkLocation, NetworkMonitor as _};
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn start_up_retry_wakes_on_interface_change_not_only_backoff() {
+        let monitor = MockNetworkMonitor::new(NetworkLocation::Offline);
+        let mut sub = monitor.subscribe().unwrap();
+        // Nothing changed: the wait would last for the whole backoff.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(60), network_changed(Some(&mut sub)))
+                .await
+                .is_err()
+        );
+        // The overlay interface comes up: the retry runs at once.
+        monitor.set_location(NetworkLocation::Private);
+        tokio::time::timeout(Duration::from_millis(1), network_changed(Some(&mut sub)))
+            .await
+            .unwrap();
+        // Without a subscription only the backoff wakes the loop.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(60), network_changed(None))
+                .await
+                .is_err()
+        );
+        // A closed source never spins.
+        drop(monitor);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(60), network_changed(Some(&mut sub)))
+                .await
+                .is_err()
+        );
     }
 }
 

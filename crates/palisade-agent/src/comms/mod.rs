@@ -26,6 +26,7 @@
 pub mod checkin;
 mod clone_policy;
 pub mod deregister;
+pub mod diag;
 pub mod enrol;
 pub mod events;
 pub mod identity;

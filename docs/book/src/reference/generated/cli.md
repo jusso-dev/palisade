@@ -226,6 +226,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --status [--json] | --show-config [--json] [--config <path>]
        palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config <path>]
+       palisade-agent --diag-connectivity [--json] [--config <path>]
        palisade-agent --selftest-e8 [--json] [--signing-key-file <path|->] [--force-non-representative] [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
@@ -280,6 +281,11 @@ Modes:
                      scans in progress in the committed local store.
   --selftest         Run agent self-tests (ETW, Code Integrity, policy vectors,
                      spool R/W, store integrity, server reachability, cert).
+  --diag-connectivity
+                     For each configured endpoint, in route order: DNS
+                     result, TCP connect, TLS handshake and pin check, mTLS,
+                     one request round trip and the path MTU estimate. Exit
+                     0 first endpoint reachable, 1 only a fallback, 3 none.
   --explain <file|pid>
                      Explain a file or a running Windows process. A bare
                      decimal selects a PID. Use a path for a numeric filename.
@@ -294,7 +300,8 @@ Options:
   --config <path>    Configuration file. Without it, the agent reads
                      %ProgramData%\Palisade\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
-  --json             Format --status, --show-config or --explain output as JSON.
+  --json             Format --status, --show-config, --diag-connectivity or
+                     --explain output as JSON.
   --user <sid>       Evaluate --explain with this user SID. Token groups,
                      elevation and other session facts remain unknown.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
@@ -964,8 +971,9 @@ Collect redacted and encrypted diagnostics support bundles (mutating; audited)
 Usage: pal agent diag <COMMAND>
 
 Commands:
-  collect  Collect diagnostics. Local output prompts for a passphrase unless an encryption option is supplied
-  help     Print this message or the help of the given subcommand(s)
+  connectivity  Probe every configured endpoint: DNS, TCP, TLS and pin, mTLS, a request round trip and the path MTU (exit 0 first endpoint ok, 1 fallback only, 3 none)
+  collect       Collect diagnostics. Local output prompts for a passphrase unless an encryption option is supplied
+  help          Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
