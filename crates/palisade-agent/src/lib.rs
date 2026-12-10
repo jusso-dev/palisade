@@ -44,6 +44,7 @@ pub mod policy_cache;
 pub mod ppl;
 pub mod probes;
 pub mod profile;
+pub mod ransomware;
 pub mod scripts;
 #[cfg(windows)]
 pub mod service;

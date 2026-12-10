@@ -65,6 +65,9 @@ rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 tokio-rustls = { workspace = true }
 serde_json = { workspace = true }
+# Decoding PowerShell `-EncodedCommand` payloads for the ransomware
+# recovery-tamper rules (#180), and the proxy's Basic credentials on Windows.
+base64 = { workspace = true }
 rusqlite = { workspace = true }
 # Wipes the device key, the enrolment token (#57) and other secrets from
 # memory once they are no longer needed.
@@ -97,7 +100,6 @@ socket2 = { workspace = true, features = ["all"] }
 [target.'cfg(windows)'.dependencies]
 # Frame multi-round CONNECT exchanges on a single proxy connection.
 hyper = { workspace = true, features = ["client", "http1"] }
-base64 = { workspace = true }
 # Account names and the file-system context through `palisade_fileid::win`
 # (ADR 0003: only the agent enables `os-trust`).
 palisade-fileid = { workspace = true, features = ["os-trust"] }
@@ -174,7 +176,6 @@ jiff = { workspace = true }
 criterion = { workspace = true }
 # Exercise the same CONNECT state machine with synthetic tokens on every OS.
 hyper = { workspace = true, features = ["client", "http1"] }
-base64 = { workspace = true }
 # The comms tests run a stand-in server that issues device certificates
 # with the internal CA (#223). Test builds only: the shipped agent never
 # links the issuance code.

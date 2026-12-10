@@ -89,3 +89,4 @@ allow crates/palisade-vmtest/src/os_ids.rs Windows autounattend.xml schema names
 allow crates/palisade-server/tests/fixtures/recommend/windows-2022-sources.json Exact certificate subjects, package identifiers and upstream source URLs for the frozen native inventory comparison (#74)
 allow crates/palisade-core/src/codeintegrity/os_ids.rs Code integrity policy XML namespace and option literals matched byte for byte by the OS schema (#80)
 allow crates/palisade-policy/src/native/os_ids.rs OS-mandated native XML schema element names, namespaces, hardware-certification EKU value and writable OS folder path (#80, #82, #86)
+allow crates/palisade-agent/src/ransomware/os_ids.rs Cloud sync-root registry path and the OS image publisher and product, which the OS matches byte for byte (#180)
