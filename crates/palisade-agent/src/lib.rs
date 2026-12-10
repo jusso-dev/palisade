@@ -32,6 +32,7 @@ pub mod lineage;
 pub mod logfile;
 pub mod mode;
 pub mod native;
+pub mod netctl;
 pub mod origin;
 pub mod override_session;
 #[path = "ffi/passphrase.rs"]

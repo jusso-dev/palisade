@@ -23,6 +23,7 @@ pub mod migrate;
 pub mod mode;
 pub mod model;
 pub mod native;
+pub mod netapp;
 pub mod ops;
 pub mod precedence;
 #[doc(hidden)]
