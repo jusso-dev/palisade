@@ -1172,3 +1172,340 @@ fn macro_surface_assessment_reports_without_enforcing() {
     let unknown = assess_macro_surface(&MacroSurfaceObservation::default());
     assert_eq!(unknown.iter().filter(|f| !f.compliant).count(), 3);
 }
+
+// --- Model helpers and remaining branches ------------------------------------
+
+fn codes(issues: &[crate::trust::TrustValidationIssue], severity: ValidationSeverity) -> Vec<&str> {
+    issues
+        .iter()
+        .filter(|i| i.severity == severity)
+        .map(|i| i.code.as_str())
+        .collect()
+}
+
+#[test]
+fn enum_names_and_identity_helpers() {
+    assert_eq!(TapStrength::Flexibility.as_str(), "flexibility");
+    assert_eq!(TapStrength::Security.as_str(), "security");
+    assert_eq!(TapControl::ChildProcess.as_str(), "child");
+    assert_eq!(TapControl::ExecutableContent.as_str(), "exe_content");
+    assert_eq!(TapControl::Injection.as_str(), "injection");
+    assert_eq!(TapControl::DllLoad.as_str(), "dll");
+    assert!(TapOutcome::Block.stops());
+    assert!(!TapOutcome::Audit.stops() && !TapOutcome::Allow.stops());
+
+    let unsigned = ImageIdentity::from_path(r"C:\Tools\tool.exe");
+    assert!(!unsigned.is_signed());
+    assert_eq!(unsigned.label(), "tool.exe");
+    assert!(cmd().is_signed());
+    assert!(img(r"C:\a.exe", None, Some("Vendor"), None).is_signed());
+}
+
+#[test]
+fn publisher_product_pins_product_when_set() {
+    let pp = PublisherProduct {
+        publisher: SUITE_PUB.to_owned(),
+        product: Some(SUITE_PRODUCT.to_owned()),
+    };
+    assert!(pp.matches(&word()));
+    let other_product = img(r"C:\x.exe", None, Some(SUITE_PUB), Some("Other"));
+    assert!(!pp.matches(&other_product));
+    let no_product = img(r"C:\x.exe", None, Some(SUITE_PUB), None);
+    assert!(!pp.matches(&no_product));
+}
+
+#[test]
+fn protected_app_enabled_defaults_to_true_when_omitted() {
+    let app: ProtectedApp = serde_json::from_str(
+        r#"{"id":"x","category":"pdf_reader","role":"pdf_reader","original_filenames":["x.exe"]}"#,
+    )
+    .unwrap();
+    assert!(app.enabled);
+    assert!(app.identifies(&ImageIdentity::from_path(r"C:\x.exe")));
+}
+
+#[test]
+fn subject_match_checks_every_field() {
+    let app = word();
+    let sha = "ab".repeat(32);
+    let mut subject = img(
+        r"C:\Program Files\Helper\helper.exe",
+        Some("helper.exe"),
+        Some(SUITE_PUB),
+        Some(SUITE_PRODUCT),
+    );
+    subject.sha256 = Some(sha.to_uppercase());
+
+    let by_publisher = SubjectMatch {
+        publisher: Some(SUITE_PUB.to_owned()),
+        product: Some(SUITE_PRODUCT.to_owned()),
+        ..SubjectMatch::default()
+    };
+    assert!(by_publisher.has_crypto_anchor());
+    assert!(by_publisher.matches(&subject, &app, None));
+    let wrong_pub = SubjectMatch {
+        publisher: Some("Someone Else".to_owned()),
+        ..SubjectMatch::default()
+    };
+    assert!(!wrong_pub.matches(&subject, &app, None));
+    let wrong_product = SubjectMatch {
+        product: Some("Other".to_owned()),
+        ..SubjectMatch::default()
+    };
+    assert!(!wrong_product.matches(&subject, &app, None));
+
+    // A blank publisher is not an anchor.
+    let blank = SubjectMatch {
+        publisher: Some("  ".to_owned()),
+        ..SubjectMatch::default()
+    };
+    assert!(!blank.has_crypto_anchor());
+
+    let same_product = SubjectMatch {
+        same_product_as_app: true,
+        ..SubjectMatch::default()
+    };
+    assert!(same_product.matches(&subject, &app, None));
+    let browser_app = browser();
+    assert!(!same_product.matches(&subject, &browser_app, None));
+    let unbranded = img(r"C:\h.exe", None, None, None);
+    assert!(!same_product.matches(&unbranded, &app, None));
+
+    // Hashes compare case-insensitively; a missing or different hash fails.
+    let by_hash = SubjectMatch {
+        sha256: vec![sha.clone()],
+        ..SubjectMatch::default()
+    };
+    assert!(by_hash.has_crypto_anchor());
+    assert!(by_hash.matches(&subject, &app, None));
+    assert!(!by_hash.matches(&unbranded, &app, None));
+    let mut other_hash = subject.clone();
+    other_hash.sha256 = Some("cd".repeat(32));
+    assert!(!by_hash.matches(&other_hash, &app, None));
+
+    let by_path = SubjectMatch {
+        path_patterns: vec![r"C:\Program Files\Helper\*".to_owned()],
+        ..SubjectMatch::default()
+    };
+    assert!(by_path.matches(&subject, &app, None));
+    assert!(!by_path.matches(&unbranded, &app, None));
+
+    let by_cmdline = SubjectMatch {
+        command_line: vec!["*--print*".to_owned()],
+        ..SubjectMatch::default()
+    };
+    assert!(by_cmdline.matches(&subject, &app, Some("helper.exe --print a.docx")));
+    assert!(!by_cmdline.matches(&subject, &app, Some("helper.exe --run")));
+    assert!(!by_cmdline.matches(&subject, &app, None));
+}
+
+#[test]
+fn dll_allow_entry_publisher_and_path_narrowing() {
+    let entry = DllAllowEntry {
+        id: "vendor_plugins".to_owned(),
+        sha256: None,
+        publisher: Some("Plugin Vendor".to_owned()),
+        path_pattern: Some(r"C:\Plugins\*".to_owned()),
+    };
+    assert!(entry.matches(&img(r"C:\Plugins\p.dll", None, Some("Plugin Vendor"), None)));
+    assert!(!entry.matches(&img(r"C:\Temp\p.dll", None, Some("Plugin Vendor"), None)));
+    assert!(!entry.matches(&img(r"C:\Plugins\p.dll", None, Some("Other"), None)));
+    assert!(!entry.matches(&img(r"C:\Plugins\p.dll", None, None, None)));
+}
+
+#[test]
+fn validation_rejects_duplicates_missing_identities_and_bad_hashes() {
+    let mut cfg = TrustedAppProtection::default();
+    let dup_app = cfg.protected_apps[0].clone();
+    cfg.protected_apps.push(dup_app);
+    cfg.protected_apps[1].original_filenames = vec![" ".to_owned()];
+    let dup_ex = cfg.exploitables[0].clone();
+    cfg.exploitables.push(dup_ex);
+    cfg.exploitables.push(Exploitable {
+        id: "nameless".to_owned(),
+        file_names: vec![String::new()],
+        note: String::new(),
+    });
+    cfg.removed_exploitables.insert("never_listed".to_owned());
+    let dup_exc = cfg.exceptions[0].clone();
+    cfg.exceptions.push(dup_exc);
+    cfg.exceptions.push(TapException {
+        id: "bad_hash".to_owned(),
+        control: TapControl::DllLoad,
+        categories: Vec::new(),
+        app_ids: Vec::new(),
+        subject: SubjectMatch {
+            sha256: vec!["not-a-hash".to_owned()],
+            ..SubjectMatch::default()
+        },
+        builtin: false,
+        comment: "legacy plugin".to_owned(),
+    });
+    cfg.trusted_addin_folders.push(TrustedAddinFolder {
+        path_pattern: r"C:\AddIns\*".to_owned(),
+        publisher: " ".to_owned(),
+        categories: Vec::new(),
+    });
+    cfg.evaluate_first = false;
+
+    let issues = cfg.validate();
+    let errors = codes(&issues, ValidationSeverity::Error);
+    for code in [
+        "tap_duplicate_app",
+        "tap_app_no_identity",
+        "tap_duplicate_exploitable",
+        "tap_exploitable_no_identity",
+        "tap_duplicate_exception",
+        "tap_exception_bad_hash",
+        "tap_exception_unanchored",
+        "tap_addin_folder_unanchored",
+    ] {
+        assert!(errors.contains(&code), "missing {code} in {errors:?}");
+    }
+    let warnings = codes(&issues, ValidationSeverity::Warning);
+    for code in ["tap_removed_unknown_exploitable", "tap_not_evaluated_first"] {
+        assert!(warnings.contains(&code), "missing {code} in {warnings:?}");
+    }
+    assert!(TapEvaluator::new(cfg).is_err());
+}
+
+#[test]
+fn evaluator_exposes_config_and_normalises_extra_extensions() {
+    let cfg = TrustedAppProtection {
+        extra_script_extensions: vec![".".to_owned(), String::new(), ".AHK".to_owned()],
+        ..TrustedAppProtection::default()
+    };
+    let eval = TapEvaluator::new(cfg.clone()).unwrap();
+    assert_eq!(eval.config(), &cfg);
+    assert_eq!(
+        eval.classify_content(r"C:\t\x.ahk", b"", None),
+        Some(ExeContentKind::Script)
+    );
+    // No extension, or a document extension, is not executable content.
+    assert_eq!(eval.classify_content(r"C:\t\README", b"text", None), None);
+    assert_eq!(eval.classify_content(r"C:\t\a.docx", b"PK", None), None);
+}
+
+#[test]
+fn write_controls_off_disabled_or_unprotected_writer_allow() {
+    let pe = pe_head();
+    let w = word();
+    let write = FileWrite {
+        writer: &w,
+        path: r"C:\Users\u\AppData\Local\Temp\payload.exe",
+        head: &pe,
+        shortcut_target: None,
+        remote_session: false,
+    };
+    let off = TapEvaluator::new(TrustedAppProtection {
+        mode: ControlLevel::Off,
+        ..TrustedAppProtection::default()
+    })
+    .unwrap();
+    let v = off.evaluate_write(&write);
+    assert_eq!(v.outcome, TapOutcome::Allow);
+    assert!(v.app_id.is_none());
+
+    let disabled = TapEvaluator::new(TrustedAppProtection {
+        mode: ControlLevel::Enforce,
+        block_exe_content: false,
+        ..TrustedAppProtection::default()
+    })
+    .unwrap();
+    assert_eq!(disabled.evaluate_write(&write).outcome, TapOutcome::Allow);
+
+    let eval = enforce(TapStrength::Flexibility);
+    let other = img(r"C:\Apps\tool.exe", None, None, None);
+    let v = eval.evaluate_write(&FileWrite {
+        writer: &other,
+        ..write
+    });
+    assert_eq!(v.outcome, TapOutcome::Allow);
+    assert!(v.app_id.is_none());
+}
+
+#[test]
+fn pdf_reader_payload_write_blocks_without_office_ism_reference() {
+    let eval = enforce(TapStrength::Flexibility);
+    let reader = pdf_reader();
+    let pe = pe_head();
+    let v = eval.evaluate_write(&FileWrite {
+        writer: &reader,
+        path: r"C:\Users\u\AppData\Local\Temp\drop.exe",
+        head: &pe,
+        shortcut_target: None,
+        remote_session: false,
+    });
+    assert_eq!(v.outcome, TapOutcome::Block);
+    assert_eq!(v.reason, Some(TapReason::PeContent));
+    assert_eq!(v.app_category, Some(AppCategory::PdfReader));
+    assert!(v.ism_refs.is_empty());
+}
+
+#[test]
+fn audit_mode_injection_keeps_requested_access() {
+    let eval = TapEvaluator::new(TrustedAppProtection::default()).unwrap();
+    let w = word();
+    let target = img(r"C:\Apps\victim.exe", None, None, None);
+    let desired = INJECTION_PROCESS_ACCESS | 0x0400;
+    let v = eval.evaluate_access(&ProcessAccess {
+        source: &w,
+        target: &target,
+        desired_access: desired,
+        kind: AccessKind::OpenProcess,
+        target_is_self: false,
+    });
+    assert_eq!(v.outcome, TapOutcome::Audit);
+    assert_eq!(v.event.as_deref(), Some("tap.injection.audited"));
+    assert_eq!(v.granted_access, Some(desired));
+    assert_eq!(v.delivery, TapDelivery::None);
+}
+
+#[test]
+fn dll_exception_relaxes_untrusted_dll() {
+    let sha = "e".repeat(64);
+    let mut cfg = TrustedAppProtection {
+        dll_trust: ControlLevel::Enforce,
+        ..TrustedAppProtection::default()
+    };
+    cfg.exceptions.push(TapException {
+        id: "reader_legacy_plugin".to_owned(),
+        control: TapControl::DllLoad,
+        categories: vec![AppCategory::PdfReader],
+        app_ids: Vec::new(),
+        subject: SubjectMatch {
+            sha256: vec![sha.clone()],
+            ..SubjectMatch::default()
+        },
+        builtin: false,
+        comment: "unsigned legacy plugin, pinned by hash".to_owned(),
+    });
+    let eval = TapEvaluator::new(cfg).unwrap();
+    let reader = pdf_reader();
+    let mut plugin = img(
+        r"C:\Program Files\Reader\plug_ins\legacy.api",
+        None,
+        None,
+        None,
+    );
+    plugin.sha256 = Some(sha);
+    let v = eval.evaluate_dll(&DllLoad {
+        process: &reader,
+        dll: &plugin,
+        stage: LoadStage::SectionSync,
+    });
+    assert_eq!(v.outcome, TapOutcome::Allow);
+    assert_eq!(v.exception_id.as_deref(), Some("reader_legacy_plugin"));
+    assert_eq!(
+        v.lineage,
+        vec!["AcroRd32.exe".to_owned(), plugin.path.clone()]
+    );
+    // The exception is scoped to the PDF reader: the same DLL in the word processor is blocked.
+    let w = word();
+    let v = eval.evaluate_dll(&DllLoad {
+        process: &w,
+        dll: &plugin,
+        stage: LoadStage::SectionSync,
+    });
+    assert_eq!(v.outcome, TapOutcome::Block);
+}
