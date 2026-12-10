@@ -449,6 +449,11 @@ pub const PROJECTS: &[Project] = &[
                 dict: None,
                 seeds: &[HASH_SET_SEEDS],
             },
+            Target {
+                name: "fuzz_child_cmdline_normalize",
+                dict: None,
+                seeds: &[CMDLINE_SEEDS],
+            },
         ],
     },
 ];

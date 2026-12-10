@@ -3,6 +3,7 @@
 
 pub mod analysis;
 pub mod bundle;
+pub mod child_process;
 pub mod condition;
 pub mod context;
 pub mod decision;

@@ -1,5 +1,8 @@
 //! User-mode Epic #8 enforcement evaluators and driver-absent fallback (#104–#107, #109, #113).
 //!
+//! - [`child_process`]: `child_process` and `app_interaction` containment
+//!   sections, brokered-launch attribution, decision cache and
+//!   `containment.decision` events (#175).
 //! - [`capabilities`]: runtime [`palisade_proto::driver::EnforcementCapabilities`]
 //!   matrix, fail-safe/fail-secure state machine, Safe Mode policy, and coexistence
 //!   interop table (#113).
@@ -16,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod capabilities;
+pub mod child_process;
 pub mod com;
 pub mod dll;
 pub mod dotnet;
