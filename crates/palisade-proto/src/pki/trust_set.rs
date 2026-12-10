@@ -155,7 +155,8 @@ impl List {
             | Domain::OfflineScan
             | Domain::Capture
             | Domain::ChainReset
-            | Domain::Attestation => None,
+            | Domain::Attestation
+            | Domain::EvidencePack => None,
         }
     }
 }

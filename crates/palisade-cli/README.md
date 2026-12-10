@@ -39,6 +39,7 @@ pal inbox --token-file <file> show <item-uuid>
 pal inbox --token-file <file> act --bulk-file <actions.json>
 pal verify <release.msi> --key <update-signing.pem>... [--threshold N]
                          --bundle <attestations.jsonl> --trusted-root <trusted-root.jsonl> [--json]
+pal evidence verify <pack.zip> [--key <evidence-signing.pem>]... [--require-signature] [--json]
 pal update keygen  --private <file> --public <file.pem>
 pal update sign    <dir> --version <v> --manifest-version <n> [--expires-days 7]
                          [--channel stable|lts|preview] [--min-from-version <v>]
@@ -56,6 +57,11 @@ pal pki emergency-rotate --scope issuing,policy,unlock --root-key <file.plsk> --
                          --root-passphrase-file <file|-> --out-dir <dir> [--previous-trust-set <bin>]
                          [--compromised-issuing-cert <cert>]
 ```
+
+`pal evidence verify` checks an assessor evidence pack offline (#216): every file's SHA-256 and
+size against `manifest.json`, that no file was added or removed, and the detached `manifest.sig`.
+With `--key`, the signer must be one of the given keys, which you should obtain independently of
+the pack. Any altered file fails verification.
 
 `pal verify` checks a release MSI, signed update manifest, provenance and CycloneDX SBOM
 offline. For required files and trust anchors see [Verifying a download](../../docs/releasing.md#offline-verification-of-a-release-msi).

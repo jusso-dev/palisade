@@ -1,4 +1,5 @@
-//! Essential Eight and ISM compliance evaluation (#208).
+//! Essential Eight and ISM compliance evaluation (#208) and assessor
+//! evidence packs (#216).
 //!
 //! The backbone of Essential Eight reporting (epic #17):
 //!
@@ -36,9 +37,12 @@
 pub mod catalogue;
 pub mod engine;
 pub mod evaluators;
+pub mod evidence;
+pub mod evidence_catalogue;
 pub mod framework;
 pub mod policy_inspection;
 pub mod risk;
+pub(crate) mod routes;
 
 #[cfg(test)]
 mod tests;

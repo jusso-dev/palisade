@@ -260,6 +260,10 @@ fn domain_prefixes_are_distinct_and_nul_terminated() {
             Domain::Attestation.signed_by(p),
             p == KeyPurpose::ContentSigning
         );
+        assert_eq!(
+            Domain::EvidencePack.signed_by(p),
+            p == KeyPurpose::ContentSigning
+        );
     }
 }
 

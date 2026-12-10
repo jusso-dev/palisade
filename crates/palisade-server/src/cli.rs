@@ -1048,6 +1048,7 @@ async fn serve_async(config: Config) -> ExitCode {
         }
         set.into_iter().collect()
     };
+    let evidence_settings = config.evidence.clone();
     let mut server = Server::new(config, prepared);
     if database.is_some() {
         server = server.with_database();
@@ -1065,6 +1066,26 @@ async fn serve_async(config: Config) -> ExitCode {
         mgmt_state.osquery.attach_import_store(std::sync::Arc::new(
             crate::discovery::store::PgImports::new(db.clone()),
         ));
+    }
+    mgmt_state.evidence = std::sync::Arc::new(
+        crate::compliance::evidence::EvidenceStore::with_retention_days(
+            evidence_settings.retention_days,
+        ),
+    );
+    if let Some(path) = &evidence_settings.signing_key_file {
+        match crate::compliance::evidence::load_signer(path) {
+            Ok(signer) => {
+                tracing::info!(kid = %signer.kid, "evidence pack signing key loaded");
+                mgmt_state.evidence.set_signer(signer);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "evidence pack signing key failed to load; not starting");
+                if let Some(db) = &database {
+                    db.close().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        }
     }
     if !seed_tenants.is_empty() && database.is_some() {
         match mgmt_state.hydrate_from_postgres(&seed_tenants).await {

@@ -119,7 +119,7 @@ labelled_enum! {
         Escrow = (8, "escrow"),
         /// Anchors the admin audit hash chain (#229).
         AuditChain = (9, "audit-chain"),
-        /// Signs application catalogues and baseline exports under separate domains.
+        /// Signs application catalogues, baseline exports and evidence packs under separate domains.
         ContentSigning = (10, "content-signing"),
     }
 }

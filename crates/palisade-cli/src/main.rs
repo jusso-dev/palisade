@@ -11,6 +11,7 @@ mod cr;
 mod diagnostics;
 mod discover;
 mod enrol;
+mod evidence;
 mod fileid;
 mod inbox;
 mod local_file;
@@ -83,6 +84,11 @@ enum Command {
     Recommend(recommend::Recommend),
     /// Verify a release MSI or inspect and verify a script offline (`pal verify script`).
     Verify(verify::Args),
+    /// Verify assessor evidence packs offline (`pal evidence verify pack.zip`).
+    Evidence {
+        #[command(subcommand)]
+        command: evidence::Command,
+    },
     /// List and inspect built-in and custom script types and processors (#92).
     ScriptTypes {
         #[command(subcommand)]
@@ -958,6 +964,7 @@ fn main() -> ExitCode {
         Command::Recommend(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Verify(args) => verify::run(args),
+        Command::Evidence { command } => evidence::run(command),
         Command::ScriptTypes { command } => scripts::run_script_types(command),
         Command::Rule { command } => scripts::run_rule(command),
         Command::Update { command } => update::run(command),

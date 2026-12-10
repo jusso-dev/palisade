@@ -35,6 +35,7 @@ fn glyph_index(ch: char) -> Option<u16> {
 }
 
 pub(crate) struct Document {
+    title: &'static [u8],
     pdf: Pdf,
     used: BTreeMap<u16, char>,
     pages: Vec<Ref>,
@@ -45,6 +46,11 @@ pub(crate) struct Document {
 
 impl Document {
     pub(crate) fn new() -> Result<Self, &'static str> {
+        Self::with_title(b"Baseline drift report")
+    }
+
+    /// A document whose pages carry `title` as their heading.
+    pub(crate) fn with_title(title: &'static [u8]) -> Result<Self, &'static str> {
         let mut pdf = Pdf::new();
         pdf.catalog(CATALOG).pages(PAGES);
         pdf.type1_font(HEADING).base_font(Name(b"Helvetica-Bold"));
@@ -78,6 +84,7 @@ impl Document {
                 i32::try_from(FONT.len()).map_err(|_| "Invalid PDF font length")?,
             );
         Ok(Self {
+            title,
             pdf,
             used: BTreeMap::new(),
             pages: Vec::new(),
@@ -162,7 +169,7 @@ impl Document {
             .begin_text()
             .set_font(Name(b"Title"), 16.0)
             .next_line(40.0, 802.0)
-            .show(Str(b"Baseline drift report"))
+            .show(Str(self.title))
             .end_text();
         self.content
             .begin_text()

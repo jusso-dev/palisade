@@ -78,7 +78,7 @@ pub fn redact_line(line: &str) -> String {
     }
 }
 
-fn redact_value(value: &mut Value) {
+pub(crate) fn redact_value(value: &mut Value) {
     match value {
         Value::Object(map) => {
             for (name, v) in map.iter_mut() {

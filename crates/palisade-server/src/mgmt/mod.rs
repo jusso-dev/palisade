@@ -135,6 +135,8 @@ pub struct MgmtState {
     /// are forwarded as they are appended, and `/api/v1/integrations/syslog`
     /// reports on it.
     pub syslog_output: Arc<OnceLock<Arc<crate::forward::Forwarder>>>,
+    /// Assessor evidence packs and manual attestations (#216).
+    pub evidence: Arc<crate::compliance::evidence::EvidenceStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -212,6 +214,7 @@ impl MgmtState {
             root_tenant_id: root_id,
             clock,
             syslog_output: Arc::new(OnceLock::new()),
+            evidence: Arc::new(crate::compliance::evidence::EvidenceStore::default()),
         }
     }
 
