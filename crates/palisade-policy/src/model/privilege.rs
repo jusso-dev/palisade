@@ -668,5 +668,39 @@ mod tests {
         ] {
             assert_eq!(preserve_from_csv(csv).unwrap_err().line, line, "{csv}");
         }
+        let long = "a".repeat(limits::MAX_PATTERN_CHARS + 1);
+        let e = preserve_from_csv(&long).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "line 1: the principal is too long or has control characters"
+        );
+        let many: String = (0..=limits::MAX_PRESERVE)
+            .map(|i| format!("p{i}\n"))
+            .collect();
+        let e = preserve_from_csv(&many).unwrap_err();
+        assert_eq!((e.line, e.message.as_str()), (1025, "too many rows"));
+    }
+
+    #[test]
+    fn csv_import_unescapes_doubled_quotes() {
+        let rows = preserve_from_csv(r#""CORP\""odd""",,"say ""hi""""#).unwrap();
+        assert_eq!(rows[0].principal, r#"CORP\"odd""#);
+        assert_eq!(
+            rows[0].preserve_justification.as_deref(),
+            Some(r#"say "hi""#)
+        );
+    }
+
+    #[test]
+    fn constructors_and_defaults_match_serde() {
+        let p = PreservedPrincipal::new("CORP\\it-ops");
+        let parsed: PreservedPrincipal =
+            serde_json::from_str(r#"{"principal":"CORP\\it-ops"}"#).unwrap();
+        assert_eq!(p, parsed);
+        let g: PrivilegedGroupProtection = serde_json::from_str("{}").unwrap();
+        assert_eq!(PrivilegedGroupProtection::default(), g);
+        let h: AdminHygieneSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(AdminHygieneSettings::default(), h);
+        assert!(h.enabled && h.require_password_solution);
     }
 }

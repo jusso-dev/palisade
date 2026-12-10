@@ -323,6 +323,91 @@ mod tests {
             && p == "/policy/settings/admin_removal/custom_groups/1"));
     }
 
+    fn has(f: &[(E, String)], code: E, path: &str) -> bool {
+        f.iter()
+            .any(|(c, p)| *c == code && p == &format!("/policy/settings/{path}"))
+    }
+
+    #[test]
+    fn hygiene_limits_are_enforced() {
+        for (inactive, age) in [(0, 0), (3651, 366)] {
+            let f = findings(json!({"admin_hygiene": {
+                "inactive_days": inactive, "builtin_admin_password_max_age_days": age
+            }}));
+            assert!(has(&f, E::SettingOutOfRange, "admin_hygiene/inactive_days"));
+            assert!(has(
+                &f,
+                E::SettingOutOfRange,
+                "admin_hygiene/builtin_admin_password_max_age_days"
+            ));
+        }
+    }
+
+    #[test]
+    fn removal_lists_and_text_are_bounded() {
+        let preserve: Vec<Value> = (0..=crate::model::privilege::limits::MAX_PRESERVE)
+            .map(|i| json!({"principal": format!("p{i}")}))
+            .collect();
+        let f = findings(json!({"admin_removal": {
+            "mode": "enforce", "groups": [], "break_glass_account": "S-1-x",
+            "preserve": preserve
+        }}));
+        assert!(has(&f, E::InvalidPrivilegeSettings, "admin_removal/groups"));
+        assert!(has(
+            &f,
+            E::InvalidPrivilegeSettings,
+            "admin_removal/break_glass_account"
+        ));
+        assert!(has(&f, E::SettingOutOfRange, "admin_removal/preserve"));
+
+        let hosts: Vec<String> = (0..=64).map(|i| format!("h{i}")).collect();
+        let mut bad_hosts = hosts.clone();
+        bad_hosts[0] = String::new();
+        let f = findings(json!({"admin_removal": {
+            "mode": "report_only",
+            "preserve": [
+                {"principal": "a", "hosts": bad_hosts, "preserve_justification": " ",
+                    "preserve_owner": "o", "preserve_review_by": "2027-01-01"},
+                {"principal": "b", "preserve_owner": "x".repeat(257)},
+            ]
+        }}));
+        assert!(has(
+            &f,
+            E::SettingOutOfRange,
+            "admin_removal/preserve/0/hosts"
+        ));
+        assert!(has(
+            &f,
+            E::InvalidPrivilegeSettings,
+            "admin_removal/preserve/0/hosts/0"
+        ));
+        assert!(has(
+            &f,
+            E::InvalidText,
+            "admin_removal/preserve/0/preserve_justification"
+        ));
+        assert!(has(
+            &f,
+            E::InvalidText,
+            "admin_removal/preserve/1/preserve_owner"
+        ));
+    }
+
+    #[test]
+    fn group_lists_are_bounded() {
+        let groups = vec!["administrators"; 12];
+        let custom: Vec<String> = (0..=32).map(|i| format!("Group {i}")).collect();
+        let f = findings(json!({"privileged_groups": {
+            "mode": "elevated_apps", "groups": groups, "custom_groups": custom
+        }}));
+        assert!(has(&f, E::SettingOutOfRange, "privileged_groups/groups"));
+        assert!(has(
+            &f,
+            E::SettingOutOfRange,
+            "privileged_groups/custom_groups"
+        ));
+    }
+
     #[test]
     fn no_recovery_principal_is_a_warning() {
         let f = findings(

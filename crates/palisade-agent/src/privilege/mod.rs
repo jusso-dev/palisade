@@ -5,7 +5,7 @@
 //!
 //! - [`LocalAccounts`], the seam to the OS: list, add and remove local
 //!   group members, read and disable local users. On Windows it is
-//!   [`windows::NetApiAccounts`] (the network management API).
+//!   `windows::NetApiAccounts` (the network management API).
 //! - [`plan`]: from the policy and the current membership, the exact
 //!   change list. `report_only` stops here and reports it (the "backup
 //!   report").
