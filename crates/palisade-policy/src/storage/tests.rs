@@ -851,6 +851,279 @@ fn attach_history_is_bounded() {
 }
 
 // ---------------------------------------------------------------------------
+// Edge cases: errors, wraps and bounds
+// ---------------------------------------------------------------------------
+
+#[test]
+fn access_kind_names() {
+    assert_eq!(AccessKind::Read.as_str(), "read");
+    assert_eq!(AccessKind::Write.as_str(), "write");
+    assert_eq!(AccessKind::Execute.as_str(), "execute");
+}
+
+#[test]
+fn empty_patterns_match_nothing_and_hashes_ignore_case() {
+    assert!(!DevicePattern::default().matches(&stick("A")));
+    let program = ProgramIdentity {
+        path: Some(r"C:\Tools\burn.exe".to_owned()),
+        sha256: Some("ABCDEF".to_owned()),
+    };
+    assert!(!ProgramPattern::default().matches(&program));
+    let by_hash = ProgramPattern {
+        path: None,
+        sha256: Some("abcdef".to_owned()),
+    };
+    assert!(by_hash.matches(&program));
+    assert!(!by_hash.matches(&ProgramIdentity::default()));
+}
+
+#[test]
+fn overnight_window_belongs_to_the_day_it_opened_on_every_weekday() {
+    let week = [
+        Weekday::Mon,
+        Weekday::Tue,
+        Weekday::Wed,
+        Weekday::Thu,
+        Weekday::Fri,
+        Weekday::Sat,
+        Weekday::Sun,
+    ];
+    for (i, &opened) in week.iter().enumerate() {
+        let next = week[(i + 1) % week.len()];
+        let night = StorageSchedule {
+            days: vec![opened],
+            start_minute: 22 * 60,
+            end_minute: 2 * 60,
+        };
+        let early = |weekday| {
+            night.is_open(LocalTime {
+                weekday,
+                minute: 60,
+            })
+        };
+        assert!(early(next), "{opened:?} night runs into {next:?}");
+        assert!(
+            !early(opened),
+            "{opened:?} early morning is the previous night"
+        );
+    }
+}
+
+#[test]
+fn validation_rejects_remaining_bad_shapes() {
+    let ok = policy("p", StorageAction::Permit, StorageAccess::Read);
+    let program = ProgramPattern {
+        path: Some(r"C:\Tools\*.exe".to_owned()),
+        sha256: None,
+    };
+    let device = DevicePattern {
+        vendor_id: Some(VID),
+        ..DevicePattern::default()
+    };
+    let cases: Vec<(StoragePolicy, StoragePolicyError)> = vec![
+        (
+            StoragePolicy {
+                name: "x".repeat(model::MAX_STORAGE_TEXT + 1),
+                ..ok.clone()
+            },
+            StoragePolicyError::BadText("name"),
+        ),
+        (
+            StoragePolicy {
+                users: vec!["  ".to_owned()],
+                ..ok.clone()
+            },
+            StoragePolicyError::BadText("users"),
+        ),
+        (
+            StoragePolicy {
+                devices: DeviceScope::Selected(vec![device; MAX_LIST + 1]),
+                ..ok.clone()
+            },
+            StoragePolicyError::TooMany("devices"),
+        ),
+        (
+            StoragePolicy {
+                programs: ProgramScope::Selected(Vec::new()),
+                ..ok.clone()
+            },
+            StoragePolicyError::EmptySelection("programs"),
+        ),
+        (
+            StoragePolicy {
+                programs: ProgramScope::Selected(vec![program.clone(); MAX_LIST + 1]),
+                ..ok.clone()
+            },
+            StoragePolicyError::TooMany("programs"),
+        ),
+    ];
+    for (p, want) in cases {
+        assert_eq!(p.validate(), Err(want.clone()), "{want}");
+    }
+    StoragePolicy {
+        programs: ProgramScope::Selected(vec![program]),
+        ..ok
+    }
+    .validate()
+    .unwrap();
+}
+
+#[test]
+fn policy_error_messages() {
+    let cases = [
+        (
+            StoragePolicyError::BadText("id"),
+            "`id` is empty or too long",
+        ),
+        (
+            StoragePolicyError::NoInterfaces,
+            "`interfaces` must name at least one interface",
+        ),
+        (
+            StoragePolicyError::TooMany("paths"),
+            "`paths` has more than 256 entries",
+        ),
+        (
+            StoragePolicyError::EmptyPattern("devices"),
+            "a `devices` pattern sets no field",
+        ),
+        (
+            StoragePolicyError::EmptySelection("programs"),
+            "`programs` selects nothing",
+        ),
+        (
+            StoragePolicyError::BadSchedule,
+            "`schedule` is empty or out of range",
+        ),
+    ];
+    for (err, want) in cases {
+        assert_eq!(err.to_string(), want);
+        let _: &dyn std::error::Error = &err;
+    }
+}
+
+#[test]
+fn approval_error_messages() {
+    let cases = [
+        (
+            ApprovalError::NoSerial,
+            "the device reports no serial number",
+        ),
+        (
+            ApprovalError::BadText("approver"),
+            "`approver` is empty or too long",
+        ),
+        (
+            ApprovalError::BadDuration,
+            "duration must be between 300 and 2592000 seconds",
+        ),
+        (
+            ApprovalError::ExecuteNotGrantable,
+            "execute access is not granted through storage requests",
+        ),
+        (
+            ApprovalError::Widened,
+            "an approval may narrow a request but not widen it",
+        ),
+        (ApprovalError::BadExpiry, "the expiry is out of range"),
+    ];
+    for (err, want) in cases {
+        assert_eq!(err.to_string(), want);
+        let _: &dyn std::error::Error = &err;
+    }
+}
+
+#[test]
+fn approver_and_granted_duration_are_checked() {
+    let r = request_for("AA11");
+    let mut d = approve(NOW);
+    d.approver = " ".to_owned();
+    assert_eq!(
+        grant_policy(&r, &d),
+        Err(ApprovalError::BadText("approver"))
+    );
+    let mut d = approve(NOW);
+    d.duration_secs = Some(MIN_GRANT_SECS - 1);
+    assert_eq!(grant_policy(&r, &d), Err(ApprovalError::BadDuration));
+}
+
+#[test]
+fn request_covers_matches_the_asked_access() {
+    use approval::request_covers;
+    assert!(request_covers(StorageAccess::ReadWrite, AccessKind::Write));
+    assert!(request_covers(StorageAccess::Read, AccessKind::Read));
+    assert!(!request_covers(StorageAccess::Read, AccessKind::Write));
+}
+
+#[test]
+fn prune_expired_drops_only_expired_grants() {
+    let grant = grant_policy(&request_for("AA11"), &approve(NOW)).unwrap();
+    let expiry = grant.expires_at.unwrap();
+    let mut hand_made = policy("manual", StorageAction::Permit, StorageAccess::Read);
+    hand_made.expires_at = Some(NOW);
+    let mut policies = vec![grant, hand_made, exe_block()];
+
+    assert_eq!(prune_expired(&mut policies, NOW), 0);
+    assert_eq!(policies.len(), 3);
+    assert_eq!(prune_expired(&mut policies, expiry), 1);
+    assert_eq!(
+        policies.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["manual", "block-exe"],
+        "only `grant:` policies are pruned"
+    );
+}
+
+#[test]
+fn audited_deny_still_applies_device_state_rules() {
+    let mut deny = policy("d", StorageAction::Deny, StorageAccess::Write);
+    deny.mode = StoragePolicyMode::Audit;
+    let d = eval(
+        &[deny],
+        &DeviceRules::default(),
+        &req(stick("A"), AccessKind::Write),
+    );
+    assert_eq!(d.verdict, StorageVerdict::Deny);
+    assert_eq!(d.reason, StorageReason::DeviceUnapproved);
+}
+
+#[test]
+fn every_pass_through_code_is_recognised() {
+    let write10 = [0x2A, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    for code in [0x0004_D004, 0x0004_D014, 0x0004_D040, 0x0004_D044] {
+        assert!(block_pass_through(code, &write10, true), "{code:#x}");
+    }
+}
+
+#[test]
+fn computers_per_device_are_capped() {
+    let mut cat = DeviceCatalogue::new();
+    let cap = catalogue::MAX_COMPUTERS_PER_DEVICE;
+    let mut key = String::new();
+    for i in 0..=cap {
+        key = cat.record_attach(attach("AA11", &format!("WS{i:04}"), 100));
+    }
+    let entry = cat.entry(&key).unwrap();
+    assert_eq!(entry.computers.len(), cap);
+    assert!(!entry.computers.contains(&format!("WS{cap:04}")));
+
+    // A computer already listed is still recorded once the cap is reached.
+    cat.record_attach(attach("AA11", "WS0000", 200));
+    let entry = cat.entry(&key).unwrap();
+    assert_eq!(entry.computers.len(), cap);
+    assert_eq!(entry.last_seen, Timestamp(200));
+}
+
+#[test]
+fn detaching_an_unknown_device_changes_nothing() {
+    let mut cat = DeviceCatalogue::new();
+    cat.record_attach(attach("AA11", "WS01", 100));
+    assert!(!cat.record_detach("WS01", &stick("ZZ99"), Timestamp(200)));
+    assert_eq!(cat.entries().count(), 1);
+    let h: Vec<_> = cat.history("WS01").collect();
+    assert_eq!(h[0].detached_at, None);
+}
+
+// ---------------------------------------------------------------------------
 // Properties
 // ---------------------------------------------------------------------------
 
