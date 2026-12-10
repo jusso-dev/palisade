@@ -177,6 +177,16 @@ checked_conversions = "warn"
 [profile.dev]
 overflow-checks = true
 
+# Argon2id at production cost (64 MiB) takes about a second unoptimised, and
+# `serve` hashes once before binding its listeners (the unknown-user timing
+# equaliser). Optimise just the hash so debug-built servers start promptly
+# in tests (#594).
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -45,7 +45,10 @@ async fn start(path: &Path, agent: u16) -> Process {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("serve did not bind agent listener")
+    panic!(
+        "serve did not bind agent listener; server log:\n{}",
+        std::fs::read_to_string(path.with_extension("log")).unwrap_or_default()
+    )
 }
 
 #[tokio::test]
