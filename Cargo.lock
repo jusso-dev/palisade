@@ -1564,6 +1564,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "palisade-harness"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "palisade-core",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "palisade-policy"
 version = "0.1.0"
 dependencies = [

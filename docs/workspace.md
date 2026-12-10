@@ -8,7 +8,7 @@ check enforces it. All the checks run in CI ([ci.md](ci.md)).
 
 ## Crates
 
-The members are the ten crates under `crates/` plus `xtask`. `palisade-driver` is left out of
+The members are the twelve crates under `crates/` plus `xtask`. `palisade-driver` is left out of
 `default-members`, so a plain `cargo build` at the root does not build it. `--workspace` still
 includes it. Every crate has a README with its purpose, allowed dependencies, platform support,
 feature flags and stability level. `cargo xtask check-manifests` fails if the purpose paragraph

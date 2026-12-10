@@ -44,6 +44,7 @@ pub const SAFE_TO_DEPLOY: &[&str] = &[
     "palisade-console",
     "palisade-cli",
     "palisade-driver",
+    "palisade-harness",
 ];
 
 /// Workspace crates that only run on developer machines and in CI.

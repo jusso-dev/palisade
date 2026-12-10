@@ -1,0 +1,26 @@
+[package]
+name = "palisade-harness"
+description = "Assessor-style Essential Eight application control test harness, shared by the agent and the standalone `pal-harness` tool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pal-harness"
+path = "src/bin/pal-harness.rs"
+
+[dependencies]
+clap = { workspace = true }
+# `Clock` for timestamps and the runtime cap (#29).
+palisade-core = { workspace = true, features = ["std"] }
+# SHA-256 artefact pins, HMAC run tokens and report signatures (ADR 0017).
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
