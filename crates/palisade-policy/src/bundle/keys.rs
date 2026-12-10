@@ -224,6 +224,12 @@ pub const KEYS: &[Key] = &[
     k2(832, "script"), k2(833, "signal_lockdown_via_probe"), k2(834, "standard"), k2(835, "strict"), k2(836, "strict_script_signers"),
     k2(837, "token_sequence"), k2(838, "tokens"), k2(839, "vba"), k2(840, "verify_script_signatures"), k2(841, "wmi"),
     k2(842, "wsh"), k2(843, "wsh_logging"), k2(844, "path.requested"),
+    k2(845, "memory_protection"), k2(846, "features"), k2(847, "overrides"), k2(848, "compatibility"), k2(849, "hijack_parents"),
+    k2(850, "shellcode_apis"), k2(851, "never_kill"), k2(852, "file_name"), k2(853, "path_glob"), k2(854, "publisher"),
+    k2(855, "product"), k2(856, "nx_enforce"), k2(857, "force_relocate_images"), k2(858, "bottom_up_randomisation"), k2(859, "high_entropy"),
+    k2(860, "control_flow_guard"), k2(861, "shellcode_api_guard"), k2(862, "dynamic_code_prohibit"), k2(863, "signed_images_only"), k2(864, "block_remote_images"),
+    k2(865, "block_low_integrity_images"), k2(866, "child_process_block"), k2(867, "image_hijack_detect"), k2(868, "kill_on_ban"), k2(869, "process_create"),
+    k2(870, "remote_thread_create"), k2(871, "file_delete"), k2(872, "file_write"), k2(873, "image_map"),
     k(-1, "description"), k(-2, "hidden"), k(-3, "category_path"), k(-4, "version"), k(-5, "allow_child_suppress"),
 ];
 

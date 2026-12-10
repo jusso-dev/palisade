@@ -1028,6 +1028,9 @@ default_struct!(
         /// Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100).
         #[serde(skip_serializing_if = "Option::is_none")]
         scripts: Option<crate::scripts::ScriptSettings> = None,
+        /// Optional memory protection and exploit-mitigation settings (#108).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        memory_protection: Option<crate::memory::MemoryProtectionSettings> = None,
         /// Control level for scripts of a kind not listed in `script_control_by_kind`.
         script_control: ControlLevel = ControlLevel::Enforce,
         /// Control level per script kind, overriding `script_control`.

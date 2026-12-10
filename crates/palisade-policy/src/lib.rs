@@ -18,6 +18,7 @@ pub mod learning;
 pub mod lenient;
 pub mod library;
 pub mod lifecycle;
+pub mod memory;
 pub mod migrate;
 pub mod mode;
 pub mod model;

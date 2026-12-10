@@ -12,6 +12,9 @@
 //!   detector, and `rundll32`/`regsvr32`/`control.exe` loader-proxy extractors (#107).
 //! - [`dotnet`]: `.NET` reflective/dynamic assembly load policy evaluator, native
 //!   event `3114` deduplication, and NGEN native-image cache detector (#109).
+//! - [`memory`]: memory protection and exploit mitigations: per-image OS
+//!   mitigation configuration, launch-time attributes, kill-on-ban with the
+//!   never-kill guard, and runtime verdicts for driver observations (#108).
 
 #![forbid(unsafe_code)]
 
@@ -19,4 +22,5 @@ pub mod capabilities;
 pub mod com;
 pub mod dll;
 pub mod dotnet;
+pub mod memory;
 pub mod packaged;

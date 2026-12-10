@@ -18,6 +18,7 @@ mod actions;
 mod catch_all;
 mod lifecycle;
 pub(crate) use lifecycle::{governance_mode, governance_problems};
+mod memory;
 mod mode;
 mod perf;
 mod precedence;
@@ -248,6 +249,10 @@ error_codes! {
     LogonGraceEnabled => "logon_grace_enabled" [warn],
     /// Script control settings are malformed or missing a required risk acknowledgement.
     InvalidScriptSettings => "invalid_script_settings",
+    /// Memory protection settings are malformed (#108).
+    InvalidMemoryProtection => "invalid_memory_protection",
+    /// A memory protection setting is risky or has no effect (#108).
+    MemoryProtectionAdvice => "memory_protection_advice" [warn],
     /// A custom script type overlaps an extension owned by a built-in script type.
     CustomScriptTypeExtensionOverlap => "custom_script_type_extension_overlap" [warn],
     /// A script allow rule pins a publisher/issuer/root without product, leaf thumbprint, or hash (ISM-1471).
@@ -481,6 +486,7 @@ impl Validator {
         self.lifecycle(doc);
         self.perf_and_exclusions(doc);
         self.scripts(doc);
+        self.memory_protection(doc);
         if policy.precedence_model == PrecedenceModel::AllowWins {
             self.push(
                 ErrorCode::AllowWinsNotRecommended,

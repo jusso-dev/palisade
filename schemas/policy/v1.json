@@ -699,6 +699,38 @@
       },
       "type": "object"
     },
+    "CompatibilityEntry": {
+      "additionalProperties": false,
+      "description": "A compatibility exclusion: a known sandboxed or JIT application that a\nfeature must not touch (#108).",
+      "properties": {
+        "features": {
+          "description": "The features it is excluded from. Empty excludes every feature\nexcept `kill_on_ban`, which never takes compatibility exclusions.",
+          "items": {
+            "$ref": "#/$defs/MemoryFeature"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "id": {
+          "description": "Stable ID, for traces and events.",
+          "type": "string"
+        },
+        "matcher": {
+          "$ref": "#/$defs/ImageMatcher",
+          "description": "Hash- or publisher-based identity of the application."
+        },
+        "reason": {
+          "description": "Why it is excluded.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "matcher",
+        "reason"
+      ],
+      "type": "object"
+    },
     "CompliancePreset": {
       "description": "A compliance preset: a named starting configuration. Changes that make\nthe policy weaker than its preset raise a compliance warning (#17).\nOrdered from the least to the most demanding.",
       "oneOf": [
@@ -1743,6 +1775,26 @@
         }
       ]
     },
+    "FeatureMode": {
+      "description": "How a feature runs (#108).",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Not applied.",
+          "type": "string"
+        },
+        {
+          "const": "audit",
+          "description": "Violations are reported, nothing is blocked or terminated. For\n`kill_on_ban` this is report-only.",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Violations are blocked, or the process is terminated.",
+          "type": "string"
+        }
+      ]
+    },
     "Field": {
       "description": "The identity facts a criterion can test (#31).\n\nThis is the part of the #31 catalogue that has a matcher: hashes, the\nsigner and its certificates, the path and the version resource. The\nother families (packaged apps, installers, ownership, origin and process\nrelationships) arrive in later minor versions, each with its facts and\nmatcher.",
       "oneOf": [
@@ -2583,6 +2635,94 @@
         }
       ]
     },
+    "ImageMatcher": {
+      "description": "Identifies a process image for overrides, compatibility entries,\nbypasses and the never-kill list.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The image file name, case-insensitive (`browser.exe`). This is the\nonly matcher the per-image registry fallback can apply, because the\nOS keys that configuration by file name.",
+          "properties": {
+            "kind": {
+              "const": "file_name",
+              "type": "string"
+            },
+            "name": {
+              "description": "File name without a directory.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The full image path, case-insensitive, with `*` and `?` wildcards.",
+          "properties": {
+            "kind": {
+              "const": "path_glob",
+              "type": "string"
+            },
+            "pattern": {
+              "description": "Path pattern (`C:\\Program Files\\App\\*.exe`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The whole-file SHA-256 of the image, as hex.",
+          "properties": {
+            "digest": {
+              "description": "64 hex digits, either case.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "sha256",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "digest"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A verified publisher, and optionally its product name.",
+          "properties": {
+            "kind": {
+              "const": "publisher",
+              "type": "string"
+            },
+            "product": {
+              "description": "Version-resource product name, case-insensitive.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "subject": {
+              "description": "Leaf certificate subject publisher, case-insensitive.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "subject"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ImplicitBaselineOnEnforce": {
       "description": "Whether files on a device become visible, time-bounded device-local allows\nwhen the device transitions into `enforce` mode (#69).",
       "oneOf": [
@@ -3116,6 +3256,126 @@
           "type": "object"
         }
       ]
+    },
+    "MemoryFeature": {
+      "description": "One memory-protection feature (#108).",
+      "oneOf": [
+        {
+          "const": "nx_enforce",
+          "description": "Data pages (stack and heap) cannot execute.",
+          "type": "string"
+        },
+        {
+          "const": "force_relocate_images",
+          "description": "Rebase images that opted out of address randomisation, and refuse\nimages without relocations.",
+          "type": "string"
+        },
+        {
+          "const": "bottom_up_randomisation",
+          "description": "Randomise stack and heap bases.",
+          "type": "string"
+        },
+        {
+          "const": "high_entropy",
+          "description": "High-entropy (64-bit) randomisation of stack and heap bases.",
+          "type": "string"
+        },
+        {
+          "const": "control_flow_guard",
+          "description": "Control-flow integrity checks on indirect calls.",
+          "type": "string"
+        },
+        {
+          "const": "shellcode_api_guard",
+          "description": "Block sensitive API calls from private executable memory.",
+          "type": "string"
+        },
+        {
+          "const": "dynamic_code_prohibit",
+          "description": "Block creation of new executable memory. Opt-in per process: it\nbreaks just-in-time compilers.",
+          "type": "string"
+        },
+        {
+          "const": "signed_images_only",
+          "description": "Only images signed by the OS vendor or its app store may load.\nOpt-in per process.",
+          "type": "string"
+        },
+        {
+          "const": "block_remote_images",
+          "description": "Images may not load from remote (network) locations.",
+          "type": "string"
+        },
+        {
+          "const": "block_low_integrity_images",
+          "description": "Images with a low mandatory integrity label may not load.",
+          "type": "string"
+        },
+        {
+          "const": "child_process_block",
+          "description": "The process may not create children. Opt-in per process.",
+          "type": "string"
+        },
+        {
+          "const": "image_hijack_detect",
+          "description": "Verify a listed parent's child maps the image it asked for.",
+          "type": "string"
+        },
+        {
+          "const": "kill_on_ban",
+          "description": "Terminate processes running, or that loaded, a newly banned image.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryProtectionSettings": {
+      "additionalProperties": false,
+      "description": "The `MemoryProtection` policy section (#108).",
+      "properties": {
+        "compatibility": {
+          "description": "Compatibility exclusions.",
+          "items": {
+            "$ref": "#/$defs/CompatibilityEntry"
+          },
+          "type": "array"
+        },
+        "features": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FeatureMode"
+          },
+          "description": "The fleet-wide mode of each feature. A missing feature is `off`;\n`kill_on_ban` is always off in a new policy.",
+          "type": "object"
+        },
+        "hijack_parents": {
+          "description": "Parents whose children `image_hijack_detect` verifies. Empty\nverifies every child while the feature is on.",
+          "items": {
+            "$ref": "#/$defs/ImageMatcher"
+          },
+          "type": "array"
+        },
+        "never_kill": {
+          "description": "Images `kill_on_ban` never terminates, on top of the agent's own\nnever-kill list. A match raises an alert instead.",
+          "items": {
+            "$ref": "#/$defs/ImageMatcher"
+          },
+          "type": "array"
+        },
+        "overrides": {
+          "description": "Per-process overrides, in order.",
+          "items": {
+            "$ref": "#/$defs/ProcessOverride"
+          },
+          "type": "array"
+        },
+        "shellcode_apis": {
+          "description": "The API calls `shellcode_api_guard` checks. Empty means the\nlow-false-positive default: process and remote-thread creation.",
+          "items": {
+            "$ref": "#/$defs/SensitiveApi"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "type": "object"
     },
     "Metadata": {
       "additionalProperties": false,
@@ -4734,6 +4994,17 @@
           "minimum": 1,
           "type": "integer"
         },
+        "memory_protection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryProtectionSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional memory protection and exploit-mitigation settings (#108)."
+        },
         "override_durations": {
           "description": "Durations, in minutes, offered for override sessions (#9). At most 5\nslots, each at most 10080. `0` marks a disabled slot.",
           "items": {
@@ -5122,6 +5393,33 @@
           "type": "string"
         }
       ]
+    },
+    "ProcessOverride": {
+      "additionalProperties": false,
+      "description": "Per-process feature modes (#108). The first matching override wins for\neach feature it lists.",
+      "properties": {
+        "features": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FeatureMode"
+          },
+          "description": "The modes it sets.",
+          "type": "object"
+        },
+        "id": {
+          "description": "Stable ID, for traces and events.",
+          "type": "string"
+        },
+        "matcher": {
+          "$ref": "#/$defs/ImageMatcher",
+          "description": "Which processes it applies to."
+        }
+      },
+      "required": [
+        "id",
+        "matcher",
+        "features"
+      ],
+      "type": "object"
     },
     "ProcessScope": {
       "additionalProperties": false,
@@ -6386,6 +6684,36 @@
         }
       },
       "type": "object"
+    },
+    "SensitiveApi": {
+      "description": "A sensitive API call `shellcode_api_guard` checks the origin of.",
+      "oneOf": [
+        {
+          "const": "process_create",
+          "description": "Creating a process.",
+          "type": "string"
+        },
+        {
+          "const": "remote_thread_create",
+          "description": "Creating a thread in another process.",
+          "type": "string"
+        },
+        {
+          "const": "file_delete",
+          "description": "Deleting a file.",
+          "type": "string"
+        },
+        {
+          "const": "file_write",
+          "description": "Writing a file.",
+          "type": "string"
+        },
+        {
+          "const": "image_map",
+          "description": "Mapping an image section.",
+          "type": "string"
+        }
+      ]
     },
     "SessionFilter": {
       "additionalProperties": false,
