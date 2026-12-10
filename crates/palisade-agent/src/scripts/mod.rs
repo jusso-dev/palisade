@@ -1,6 +1,6 @@
 //! Agent-side script enforcement adapters, PowerShell lockdown planner,
 //! pure-Rust AMSI inspection engine, OS script-logging applier & redactor,
-//! LOLBin runtime guard, and native ↔ agent event correlation (#93, #94, #96,
+//! LOLBin runtime guard, trusted-application protection guard (#182), and native ↔ agent event correlation (#93, #94, #96,
 //! #97, #98, #100, #103).
 
 #![forbid(unsafe_code)]
@@ -12,6 +12,7 @@ pub mod facts_bridge;
 pub mod lolbin_guard;
 pub mod os_logging;
 pub mod powershell;
+pub mod tap_guard;
 
 pub use adapters::{
     AdapterAction, AdapterExtraction, AdapterGuardFinding, AdapterVerdictInput, CmdAdapter,
@@ -55,3 +56,4 @@ pub use powershell::{
     PowerShellHardeningReport, PowerShellRemediationAction, ProbeFileDecision, SystemProbeBackend,
     WldpLockdownState, detect_custom_sma_hosts, evaluate_ps_policy_probe_file,
 };
+pub use tap_guard::TapRuntimeGuard;
