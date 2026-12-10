@@ -1340,3 +1340,105 @@ fn posture_report_serialises() {
     let back: PostureReport = serde_json::from_value(json).unwrap();
     assert_eq!(back, r);
 }
+
+#[test]
+fn dev_features_have_stable_labels_and_detected_state() {
+    let features = [
+        (DevFeature::DeveloperMode, "developer_mode"),
+        (DevFeature::TestSigning, "test_signing"),
+        (DevFeature::KernelDebug, "kernel_debug"),
+        (DevFeature::BootDebug, "boot_debug"),
+        (
+            DevFeature::OptionalFeature("Example-Hypervisor".into()),
+            "optional_feature:Example-Hypervisor",
+        ),
+    ];
+    for (feature, label) in &features {
+        assert_eq!(feature.label(), *label);
+        assert_eq!(feature.to_string(), *label);
+    }
+    let posture = DevFeaturePosture {
+        developer_mode: Some(true),
+        test_signing: Some(false),
+        kernel_debug: None,
+        boot_debug: Some(true),
+        ..DevFeaturePosture::default()
+    };
+    assert_eq!(posture.is_on(&DevFeature::DeveloperMode), Some(true));
+    assert_eq!(posture.is_on(&DevFeature::TestSigning), Some(false));
+    assert_eq!(posture.is_on(&DevFeature::KernelDebug), None);
+    assert_eq!(posture.is_on(&DevFeature::BootDebug), Some(true));
+    assert_eq!(
+        posture.is_on(&DevFeature::OptionalFeature("Example-Hypervisor".into())),
+        None
+    );
+}
+
+#[test]
+fn builtin_profile_set_iterates_every_builtin() {
+    let set = ProfileSet::builtin();
+    let mut names: Vec<&str> = set.iter().map(|p| p.name.as_str()).collect();
+    names.sort_unstable();
+    let mut expected = BUILTIN_PROFILE_NAMES.to_vec();
+    expected.sort_unstable();
+    assert_eq!(names, expected);
+}
+
+#[test]
+fn errors_display_a_reason() {
+    let toggle = [
+        ToggleError::MissingJustification,
+        ToggleError::BadDuration { max_secs: 3600 },
+        ToggleError::DeviceNotInGroup("driver_dev".into()),
+        ToggleError::OptionalFeatureNotAllowed("Example-Feature".into()),
+        ToggleError::ApprovalRequired,
+        ToggleError::SelfApproval,
+        ToggleError::MfaRequired,
+        ToggleError::InvalidTransition("already on"),
+    ];
+    let toggle: Vec<String> = toggle.iter().map(ToString::to_string).collect();
+    assert!(toggle[1].contains("3600"));
+    assert!(toggle[2].contains("`driver_dev`"));
+    assert!(toggle[3].contains("`Example-Feature`"));
+    assert!(toggle[7].ends_with("already on"));
+
+    let task = [
+        DevTaskError::BadUrlPrefix("ftp://x/".into()),
+        DevTaskError::HostNotLocal("example.com".into()),
+        DevTaskError::CertificateNotLocal("example.com".into()),
+        DevTaskError::BadThumbprint,
+        DevTaskError::JustificationRequired,
+        DevTaskError::BadServiceControl("empty service name"),
+    ];
+    let task: Vec<String> = task.iter().map(ToString::to_string).collect();
+    assert!(task[0].contains("`ftp://x/`"));
+    assert!(task[1].contains("`example.com`"));
+    assert!(task[2].contains("`example.com`"));
+    assert!(task[5].ends_with("empty service name"));
+
+    let finding = LintFinding {
+        code: LintCode::ZeroRunDuration,
+        severity: LintSeverity::Error,
+        at: "children/0".into(),
+    };
+    assert_eq!(finding.to_string(), "Error at children/0: ZeroRunDuration");
+
+    let start = [
+        StartError::Lint(vec![finding]),
+        StartError::NotTarget,
+        StartError::MfaNotPassed,
+        StartError::ReauthNotPassed,
+        StartError::MissingJustification,
+        StartError::NotDevModeSession,
+        StartError::DeviceNotInGroup("driver_dev".into()),
+    ];
+    let start: Vec<String> = start.iter().map(ToString::to_string).collect();
+    assert!(start[0].contains("(1 findings)"));
+    assert!(start[6].contains("`driver_dev`"));
+
+    // Every variant has its own message.
+    for messages in [&toggle, &task, &start] {
+        let unique: std::collections::BTreeSet<&String> = messages.iter().collect();
+        assert_eq!(unique.len(), messages.len());
+    }
+}
