@@ -13,6 +13,8 @@ Commands:
   checksums         Write SHA256SUMS for every file in a directory
   verify-checksums  Check every file in a directory against its SHA256SUMS
   provenance        Check the release's provenance inputs: an SBOM for every artefact set, listed in SHA256SUMS
+  verify-sboms      Regenerate the SBOMs from this checkout and check those in a directory match byte for byte
+  compare-builds    Compare two builds of one commit file by file; packages are known not to reproduce
   verify            Verify every signature in a directory, including inside packages
   help              Print this message or the help of the given subcommand(s)
 

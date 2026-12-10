@@ -9,6 +9,9 @@
 //! cargo xtask release checksums <dir>      write <dir>/SHA256SUMS
 //! cargo xtask release verify-checksums <dir>
 //! cargo xtask release provenance <dir>     every artefact set has its SBOM, listed in SHA256SUMS (#226)
+//! cargo xtask release verify-sboms <dir>   the SBOMs in <dir> are the ones this checkout generates (#226)
+//! cargo xtask release compare-builds <a> <b> [--advisory]
+//!                                          two builds of one commit are byte for byte the same (#226)
 //! cargo xtask release verify <dir> [--allow-untimestamped]
 //!                                          every PE and package in <dir>, and every PE inside
 //!                                          each package, has a valid timestamped signature
@@ -17,6 +20,7 @@
 
 pub mod changelog;
 pub mod checksums;
+pub mod reproducible;
 pub mod sign;
 
 use std::path::Path;
@@ -344,6 +348,49 @@ pub fn provenance(dir: &Path, version: &str) -> Result<usize, String> {
     }
 }
 
+/// `release verify-sboms <dir>`: regenerates every SBOM from this checkout
+/// (which must be the release's commit) and checks that each one in `dir`
+/// is byte for byte the same (#226). The SBOMs are deterministic, so a
+/// published SBOM that differs was not generated from this source and
+/// `Cargo.lock`. Returns how many SBOMs matched.
+pub fn verify_sboms(root: &Path, dir: &Path) -> Result<usize, String> {
+    let work = tempfile::tempdir().map_err(|e| format!("cannot create a work directory: {e}"))?;
+    let generated = crate::sbom::run(root, &[], Some(work.path()))?;
+    let names: Vec<String> = generated
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    compare_sboms(work.path(), dir, &names)
+}
+
+/// Compares each of `names` in `generated` with the same file in `published`.
+pub fn compare_sboms(
+    generated: &Path,
+    published: &Path,
+    names: &[String],
+) -> Result<usize, String> {
+    if names.is_empty() {
+        return Err("no SBOMs to compare".to_owned());
+    }
+    let mut problems = Vec::new();
+    for name in names {
+        let want = std::fs::read(generated.join(name))
+            .map_err(|e| format!("cannot read the regenerated {name}: {e}"))?;
+        match std::fs::read(published.join(name)) {
+            Ok(got) if got == want => {}
+            Ok(_) => problems.push(format!(
+                "{name}: differs from the SBOM this checkout generates; it was not built from this source and Cargo.lock"
+            )),
+            Err(e) => problems.push(format!("{name}: {e}")),
+        }
+    }
+    if problems.is_empty() {
+        Ok(names.len())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
 /// The files `release verify` checks: every signable file in `dir`, and
 /// every PE inside each package, extracted with an administrative install
 /// (`msiexec /a`, which only unpacks) into `work`.
@@ -654,6 +701,40 @@ mod tests {
         std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
         std::fs::remove_file(dir.join(&sets[1].file)).unwrap();
         assert!(provenance(&dir, "0.2.0").is_err());
+    }
+
+    #[test]
+    fn published_sboms_must_match_the_regenerated_ones() {
+        let base = tempfile::tempdir().unwrap();
+        let (generated, published) = (base.path().join("g"), base.path().join("p"));
+        std::fs::create_dir_all(&generated).unwrap();
+        std::fs::create_dir_all(&published).unwrap();
+        let names = ["a.cdx.json".to_owned(), "b.cdx.json".to_owned()];
+        for name in &names {
+            std::fs::write(generated.join(name), b"{\"bomFormat\":\"CycloneDX\"}\n").unwrap();
+            std::fs::write(published.join(name), b"{\"bomFormat\":\"CycloneDX\"}\n").unwrap();
+        }
+        assert_eq!(compare_sboms(&generated, &published, &names).unwrap(), 2);
+
+        // One tampered byte fails, naming the file.
+        std::fs::write(
+            published.join("b.cdx.json"),
+            b"{\"bomFormat\":\"CycloneDx\"}\n",
+        )
+        .unwrap();
+        let error = compare_sboms(&generated, &published, &names).unwrap_err();
+        assert!(
+            error.contains("b.cdx.json") && error.contains("differs"),
+            "{error}"
+        );
+        assert!(!error.contains("a.cdx.json"), "{error}");
+
+        // A missing SBOM fails too.
+        std::fs::remove_file(published.join("a.cdx.json")).unwrap();
+        let error = compare_sboms(&generated, &published, &names).unwrap_err();
+        assert!(error.contains("a.cdx.json"), "{error}");
+
+        assert!(compare_sboms(&generated, &published, &[]).is_err());
     }
 }
 
