@@ -1450,7 +1450,7 @@ mod tests {
             .unwrap();
         let proxy = Proxy::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::comms::tls::ring_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

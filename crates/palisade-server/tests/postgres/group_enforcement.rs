@@ -217,11 +217,10 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
     roots
         .add(CertificateDer::from(dev.authority.root_der().to_vec()))
         .unwrap();
-    let tls =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots);
+    let tls = ClientConfig::builder_with_provider(Arc::new(palisade_server::tls::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
     let admin_tls = Arc::new(tls.clone().with_no_client_auth());
     let issue = |owner, scope: String, actor: &str| {
         dev.unlock_tokens

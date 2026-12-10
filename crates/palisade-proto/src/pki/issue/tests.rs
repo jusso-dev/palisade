@@ -6,7 +6,6 @@ use std::sync::Arc;
 use palisade_fileid::authenticode::{CertSummary, Curve, DigestAlgorithm, KeyAlgorithm};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
-use rustls::crypto::ring::default_provider;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{CertificateError, Error as TlsError, RootCertStore};
@@ -14,6 +13,17 @@ use rustls::{CertificateError, Error as TlsError, RootCertStore};
 use super::*;
 use crate::events::{HostId, TenantId, Uuid7};
 use crate::pki::{KeyPurpose, SignatureAlgorithm, SoftwareSigner};
+
+/// The full `ring` provider. rustls 0.23.48 deprecates it for lacking
+/// post-quantum key exchange; ADR 0008 keeps `ring`, and these tests only
+/// verify certificate chains, which no key exchange group affects.
+#[expect(
+    deprecated,
+    reason = "ADR 0008 keeps ring; chain checks use no key exchange"
+)]
+fn default_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
 
 const P384: SignatureAlgorithm = SignatureAlgorithm::EcdsaP384Sha384;
 const SECOND: i64 = 1_000_000;

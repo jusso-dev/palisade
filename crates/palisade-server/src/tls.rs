@@ -36,11 +36,28 @@ const MAX_CERT_FILE: u64 = 1024 * 1024;
 /// Largest private key file accepted, in bytes.
 const MAX_KEY_FILE: usize = 64 * 1024;
 
+/// The full `ring` provider, before any profile restricts it.
+///
+/// rustls 0.23.48 deprecates `ring::default_provider` because `ring` has no
+/// post-quantum key exchange. ADR 0008 keeps `ring` as the provider, and every
+/// profile names its key exchange groups explicitly, so the deprecation does
+/// not change what Palisade negotiates. Adding a post-quantum group needs a
+/// superseding ADR. This is the only call to the deprecated function in the
+/// server; its tests use it too.
+#[expect(
+    deprecated,
+    reason = "ADR 0008 keeps ring; key exchange groups are an explicit allowlist"
+)]
+#[must_use]
+pub fn ring_provider() -> CryptoProvider {
+    ring::default_provider()
+}
+
 /// The restricted `ring` provider for `profile`.
 pub fn provider(profile: CryptoProfile) -> CryptoProvider {
     use ring::cipher_suite as cs;
     use ring::kx_group as kx;
-    let base = ring::default_provider();
+    let base = ring_provider();
     let (cipher_suites, kx_groups) = match profile {
         CryptoProfile::Default => (
             vec![
@@ -193,7 +210,7 @@ pub fn fill_random(buf: &mut [u8]) -> Result<(), String> {
     static RANDOM: std::sync::OnceLock<&'static dyn rustls::crypto::SecureRandom> =
         std::sync::OnceLock::new();
     RANDOM
-        .get_or_init(|| ring::default_provider().secure_random)
+        .get_or_init(|| ring_provider().secure_random)
         .fill(buf)
         .map_err(|_| "the system random source failed".to_owned())
 }

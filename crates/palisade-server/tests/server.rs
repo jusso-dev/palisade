@@ -165,7 +165,7 @@ async fn chacha_only_client_is_rejected() {
     let (cfg, ports) = base_config(&pki, "");
     let running = start(cfg, None);
     wait_ready(&running).await;
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = palisade_server::tls::ring_provider();
     provider.cipher_suites = vec![
         cs::TLS13_CHACHA20_POLY1305_SHA256,
         cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
@@ -184,7 +184,7 @@ async fn strict_profile_rejects_aes128_x25519_and_p256() {
     let running = start(cfg, None);
     wait_ready(&running).await;
 
-    let mut aes128 = rustls::crypto::ring::default_provider();
+    let mut aes128 = palisade_server::tls::ring_provider();
     aes128.cipher_suites = vec![cs::TLS13_AES_128_GCM_SHA256];
     assert!(
         connect(
@@ -196,7 +196,7 @@ async fn strict_profile_rejects_aes128_x25519_and_p256() {
         .is_err()
     );
 
-    let mut x25519 = rustls::crypto::ring::default_provider();
+    let mut x25519 = palisade_server::tls::ring_provider();
     x25519.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
     assert!(
         connect(
@@ -208,7 +208,7 @@ async fn strict_profile_rejects_aes128_x25519_and_p256() {
         .is_err()
     );
 
-    let mut p256 = rustls::crypto::ring::default_provider();
+    let mut p256 = palisade_server::tls::ring_provider();
     p256.kx_groups = vec![rustls::crypto::ring::kx_group::SECP256R1];
     assert!(
         connect(

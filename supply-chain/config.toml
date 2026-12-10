@@ -706,19 +706,19 @@ criteria = "safe-to-deploy"
 notes = "Baseline when cargo-vet was adopted (#23). Audit, or import an audit, before bumping."
 
 [[exemptions.jiff]]
-version = "1.0.3"
+version = "1.1.0"
 criteria = "safe-to-deploy"
-notes = "Added by #38 (palisade-policy rule scoping: civil time and the bundled time zone database for schedules) when cargo-vet was already in place. Audit, or import an audit, before bumping."
+notes = "Added by #38 (palisade-policy rule scoping: civil time and the bundled time zone database for schedules) when cargo-vet was already in place. Moved to 1.1.0 for #598 (Dependabot minor/patch bump: date arithmetic, rounding and POSIX time zone fixes, and `TimeZone::try_system_with_custom_tz`; no new `unsafe`, no build script change). Audit, or import an audit, before bumping."
 
 [[exemptions.jiff-core]]
-version = "1.0.2"
+version = "1.1.0"
 criteria = "safe-to-deploy"
-notes = "Added by #38 (palisade-policy rule scoping: civil time and the bundled time zone database for schedules) when cargo-vet was already in place. Audit, or import an audit, before bumping."
+notes = "Added by #38 (palisade-policy rule scoping: civil time and the bundled time zone database for schedules) when cargo-vet was already in place. Moved to 1.1.0 for #598 (Dependabot minor/patch bump: the shared time zone code for the jiff 1.1.0 fixes; no new `unsafe`, no build script change). Audit, or import an audit, before bumping."
 
 [[exemptions.jiff-static]]
-version = "1.0.3"
+version = "1.1.0"
 criteria = "safe-to-deploy"
-notes = "Added by #38 (palisade-policy rule scoping: civil time and the bundled time zone database for schedules) when cargo-vet was already in place. Audit, or import an audit, before bumping."
+notes = "Added by #38 (palisade-policy rule scoping: civil time and the bundled time zone database for schedules) when cargo-vet was already in place. Moved to 1.1.0 for #598 (Dependabot minor/patch bump: version requirement only; no new `unsafe`, no build script change). Audit, or import an audit, before bumping."
 
 [[exemptions.jiff-tzdb]]
 version = "1.0.0"
@@ -946,14 +946,14 @@ criteria = "safe-to-run"
 notes = "Bumped by #308 (Dependabot cargo-minor-and-patch group), merged before cargo-vet passed; exempted after the fact in the follow-up. Audit, or import an audit, before bumping."
 
 [[exemptions.prost]]
-version = "0.14.4"
+version = "0.14.6"
 criteria = "safe-to-deploy"
-notes = "Added by #62 for the protobuf message codec. The imported sets have no deploy audit covering this version; source audit pending."
+notes = "Added by #62 for the protobuf message codec. The imported sets have no deploy audit covering this version; source audit pending. Moved to 0.14.6 for #598 (Dependabot minor/patch bump: version requirement only; no new `unsafe`, no build script change). Audit, or import an audit, before bumping."
 
 [[exemptions.prost-derive]]
-version = "0.14.4"
+version = "0.14.6"
 criteria = "safe-to-deploy"
-notes = "Added by #62 for the protobuf message derive macro. The imported sets have no deploy audit covering this version; source audit pending."
+notes = "Added by #62 for the protobuf message derive macro. The imported sets have no deploy audit covering this version; source audit pending. Moved to 0.14.6 for #598 (Dependabot minor/patch bump: generated map fields now check the wire type, and a non-ASCII attribute no longer panics the derive; no new `unsafe`, no build script change). Audit, or import an audit, before bumping."
 
 [[exemptions.quick-xml]]
 version = "0.42.0"
@@ -1001,9 +1001,9 @@ criteria = "safe-to-run"
 notes = "Bumped by #308 (Dependabot cargo-minor-and-patch group), merged before cargo-vet passed; exempted after the fact in the follow-up. Audit, or import an audit, before bumping."
 
 [[exemptions.rcgen]]
-version = "0.14.10"
+version = "0.14.12"
 criteria = "safe-to-deploy"
-notes = "Added by #224 (X.509 issuance for the internal CA, behind palisade-proto's off-by-default `issuance` feature; used without its ring or aws-lc-rs back end). Audit, or import an audit, before bumping."
+notes = "Added by #224 (X.509 issuance for the internal CA, behind palisade-proto's off-by-default `issuance` feature; used without its ring or aws-lc-rs back end). Moved to 0.14.12 for #598 (Dependabot minor/patch bump: key pair changes behind the cryptography back ends, which Palisade leaves off; no new `unsafe`, no build script change). Audit, or import an audit, before bumping."
 
 [[exemptions.redox_syscall]]
 version = "0.5.18"
@@ -1056,9 +1056,9 @@ criteria = "safe-to-run"
 notes = "Added by #25 (insta snapshot tests, a dev-dependency of palisade-policy and palisade-proto only) when cargo-vet was already in place. Audit, or import an audit, before bumping."
 
 [[exemptions.rustls]]
-version = "0.23.46"
+version = "0.23.48"
 criteria = "safe-to-deploy"
-notes = "Added by #126 (palisade-server process skeleton: HTTP stack, TLS, command line and interface lookup) when cargo-vet was already in place. Audit, or import an audit, before bumping."
+notes = "Added by #126 (palisade-server process skeleton: HTTP stack, TLS, command line and interface lookup) when cargo-vet was already in place. Moved to 0.23.48 for #598 (Dependabot minor/patch bump: deprecates `crypto::ring::default_provider` for lacking post-quantum key exchange, and reports early-data write failures as errors; Palisade keeps `ring` (ADR 0008); no new `unsafe`, no build script change). Audit, or import an audit, before bumping."
 
 [[exemptions.rustls-native-certs]]
 version = "0.8.5"
@@ -1396,14 +1396,14 @@ criteria = "safe-to-deploy"
 notes = "Baseline when cargo-vet was adopted (#23). Audit, or import an audit, before bumping."
 
 [[exemptions.tonic]]
-version = "0.14.6"
+version = "0.14.9"
 criteria = "safe-to-deploy"
-notes = "Added by #62 for the ADR 0015 gRPC channel and server. The imported sets have no deploy audit covering this version; source audit pending."
+notes = "Added by #62 for the ADR 0015 gRPC channel and server. The imported sets have no deploy audit covering this version; source audit pending. Moved to 0.14.9 for #598 (Dependabot minor/patch bump: HTTP/1 header read timeout, listener drop before drain, codec unwind fix that removes one `unsafe` block, and a new `tokio-util` dependency that is already vetted; no new `unsafe`, no build script change). Audit, or import an audit, before bumping."
 
 [[exemptions.tonic-prost]]
-version = "0.14.6"
+version = "0.14.9"
 criteria = "safe-to-deploy"
-notes = "Added by #62 for the generated service message codec. The imported sets have no deploy audit covering this version; source audit pending."
+notes = "Added by #62 for the generated service message codec. The imported sets have no deploy audit covering this version; source audit pending. Moved to 0.14.9 for #598 (Dependabot minor/patch bump: version requirement only; no new `unsafe`, no build script change). Audit, or import an audit, before bumping."
 
 [[exemptions.tower]]
 version = "0.5.3"
