@@ -210,6 +210,11 @@ const CMDLINE_SEEDS: Seed = Seed {
     name: "write_cmdline_fuzz_seeds",
 };
 
+const OSQUERY_REPLY_SEEDS: Seed = Seed {
+    test: "fuzz_seeds",
+    name: "write_osquery_reply_fuzz_seeds",
+};
+
 const KERNEL_SEEDS: Seed = Seed {
     test: "telemetry",
     name: "write_kernel_fuzz_seeds",
@@ -409,6 +414,15 @@ pub const PROJECTS: &[Project] = &[
                 seeds: &[LOCAL_IPC_SEEDS],
             },
         ],
+    },
+    Project {
+        dir: "crates/palisade-osquery-ext/fuzz",
+        package: "palisade-osquery-ext",
+        targets: &[Target {
+            name: "osquery_reply_parse",
+            dict: None,
+            seeds: &[OSQUERY_REPLY_SEEDS],
+        }],
     },
     Project {
         dir: "crates/palisade-policy/fuzz",

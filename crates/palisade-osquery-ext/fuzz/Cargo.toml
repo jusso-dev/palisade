@@ -1,0 +1,28 @@
+# Coverage-guided fuzz target for the palisade-osquery-ext reply parser
+# (cargo-fuzz, libFuzzer). This is a separate workspace, so the main build,
+# tests and lint checks never compile it and nightly is needed only here.
+#
+#   cargo +nightly fuzz run osquery_reply_parse   # from crates/palisade-osquery-ext
+[package]
+name = "palisade-osquery-ext-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+palisade-osquery-ext = { path = ".." }
+palisade-proto = { path = "../../palisade-proto", features = ["local-ipc"] }
+
+[[bin]]
+name = "osquery_reply_parse"
+path = "fuzz_targets/osquery_reply_parse.rs"
+test = false
+doc = false
+bench = false

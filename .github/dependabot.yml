@@ -113,6 +113,26 @@ updates:
     commit-message:
       prefix: "chore(deps)"
 
+  - package-ecosystem: cargo
+    directory: /crates/palisade-osquery-ext/fuzz
+    # The `windows` 0.100 family needs Rust 1.95, above the 1.94 MSRV
+    # (ADR 0011). Held back until the MSRV and every `windows*` crate move
+    # together (owner decision 2026-11-29; see #403 and #404).
+    ignore:
+      - dependency-name: "windows"
+        versions: [">=0.100"]
+      - dependency-name: "windows-*"
+        versions: [">=0.100"]
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      fuzz-cargo-minor-and-patch:
+        update-types: [minor, patch]
+    labels: ["area:security"]
+    commit-message:
+      prefix: "chore(deps)"
+
   # Bumps the pinned action SHAs and their version comments.
   - package-ecosystem: github-actions
     directory: /

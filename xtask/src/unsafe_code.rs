@@ -66,6 +66,7 @@ pub const FORBID_AT_ROOT: &[&str] = &[
     "palisade-console",
     "palisade-cli",
     "palisade-harness",
+    "palisade-osquery-ext",
     "palisade-vmtest",
     "xtask",
 ];
