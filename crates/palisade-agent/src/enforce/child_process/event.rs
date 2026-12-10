@@ -7,8 +7,15 @@
 //! the match was inside a `cmd /c` command, and `operation` for an
 //! interaction. The process field set carries the child (or target) and,
 //! as its parent, the process that acted, each with its command line; the
-//! pipeline redacts command lines as the policy says (#228).
-//! `deny_and_kill_parent` raises the severity so it stands out.
+//! pipeline redacts command lines as the policy says (#228), and
+//! `shell_segment` ([`SHELL_SEGMENT_LABEL`]) with them, since it is part of
+//! the child's command line. `deny_and_kill_parent` raises the severity so
+//! it stands out, and records the termination as requested
+//! (`parent_termination=requested`): the executor that terminates the
+//! process reports the result.
+//!
+//! A disabled device reports nothing, and a launch an entry or library
+//! override let through is reported even when the section default decided.
 
 use std::collections::BTreeMap;
 
@@ -25,6 +32,10 @@ use crate::pipeline::core::new_event;
 
 /// Severity of a decision that terminates the requesting process.
 pub const KILL_PARENT_SEVERITY: u8 = 8;
+
+/// The label holding the `cmd /c` segment that matched: command-line text,
+/// redacted or dropped with `process.cmdline`.
+pub const SHELL_SEGMENT_LABEL: &str = "shell_segment";
 
 /// Which section decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,13 +118,19 @@ pub fn outcome(d: &Decision, mode: Mode, enforceable: bool) -> Outcome {
     }
 }
 
-/// The `containment.decision` event for a decision. `None` when nothing
-/// matched under `allow_all_except` (no event), or if a value could not be
-/// represented.
+/// The `containment.decision` event for a decision. `None` on a disabled
+/// device, when nothing matched under `allow_all_except` and no library
+/// rule was overridden (no event), or if a value could not be represented.
 #[must_use]
 pub fn containment_decision_event(input: &DecisionInput<'_>) -> Option<Event> {
     let d = input.decision;
-    if d.source == RuleSource::Default && d.action == EntryAction::Allow {
+    if input.mode == Mode::Disabled {
+        return None;
+    }
+    if d.source == RuleSource::Default
+        && d.action == EntryAction::Allow
+        && d.overridden_library_rules.is_empty()
+    {
         return None;
     }
     let outcome = outcome(d, input.mode, input.enforceable);
@@ -124,7 +141,7 @@ pub fn containment_decision_event(input: &DecisionInput<'_>) -> Option<Event> {
     };
     let description = match (input.section, outcome, killed) {
         (Section::ChildProcess, Outcome::Blocked, true) => {
-            "A contained application's child process was blocked and the requesting process terminated."
+            "A contained application's child process was blocked and termination of the requesting process was requested."
         }
         (Section::ChildProcess, Outcome::Blocked, false) => {
             "A contained application's child process was blocked."
@@ -212,13 +229,13 @@ pub fn containment_decision_event(input: &DecisionInput<'_>) -> Option<Event> {
         );
     }
     if let Some(seg) = &d.shell_segment {
-        label(&mut labels, "shell_segment", seg);
+        label(&mut labels, SHELL_SEGMENT_LABEL, seg);
     }
     if let Some(op) = input.operation {
         label(&mut labels, "operation", op.as_str());
     }
     if killed {
-        label(&mut labels, "parent_terminated", "true");
+        label(&mut labels, "parent_termination", "requested");
     }
     if !d.overridden_library_rules.is_empty() {
         label(

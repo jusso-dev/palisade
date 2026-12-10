@@ -212,3 +212,82 @@ proptest! {
         prop_assert_eq!(once.canonical(), twice.canonical());
     }
 }
+
+// --- Review regressions (#632) -------------------------------------------------
+
+#[test]
+fn cmd_keeps_text_after_the_closing_quote() {
+    let l = parse(
+        r#"cmd /d /c "C:\Program Files\Vendor\host.exe" a \\.\pipe\x.nativeMessaging & powershell -c whoami"#,
+    );
+    let images: Vec<&str> = l.segments().iter().map(LaunchCommandLine::image).collect();
+    assert_eq!(images, ["host", "powershell"]);
+    // `cmd /c "a b" c` (not one executable path): the outer quotes go,
+    // the tail stays.
+    let l = parse(r#"cmd /c "whoami & net user" & certutil -urlcache"#);
+    let images: Vec<&str> = l.segments().iter().map(LaunchCommandLine::image).collect();
+    assert_eq!(images, ["whoami", "net", "certutil"]);
+}
+
+#[test]
+fn cmd_keeps_a_lone_quoted_executable_path() {
+    // Exactly two quotes around an executable path with a space: kept, so
+    // the path is one argument.
+    let l = parse(r#"cmd /c "C:\Program Files\Vendor\tool.exe""#);
+    assert_eq!(l.segments().len(), 1);
+    assert_eq!(l.segments()[0].image_name(), "tool.exe");
+    // No space inside: the quotes go.
+    let l = parse(r#"cmd /c "C:\Tools\tool.exe""#);
+    assert_eq!(l.segments()[0].image_name(), "tool.exe");
+    // A special character inside: the quotes go, and it splits.
+    let l = parse(r#"cmd /c "C:\Program Files\a.exe & b.exe""#);
+    let images: Vec<&str> = l.segments().iter().map(LaunchCommandLine::image).collect();
+    assert_eq!(images, ["program", "b"]);
+    // Not an executable name: the quotes go.
+    let l = parse(r#"cmd /c "C:\Program Files\notes.txt""#);
+    assert_ne!(l.segments()[0].image_name(), "notes.txt");
+    // An unpaired quote is left alone.
+    assert_eq!(parse(r#"cmd /c "whoami"#).segments()[0].image(), "whoami");
+}
+
+#[test]
+fn dropped_segments_are_recorded() {
+    let within = format!("cmd /c {}", "a&".repeat(MAX_SEGMENTS - 1) + "a");
+    let l = parse(&within);
+    assert_eq!(l.segments().len(), MAX_SEGMENTS);
+    assert!(!l.segments_truncated());
+    let over = format!("cmd /c {}", "a&".repeat(MAX_SEGMENTS) + "a");
+    let l = parse(&over);
+    assert_eq!(l.segments().len(), MAX_SEGMENTS);
+    assert!(l.segments_truncated());
+    // Through an operator at the end, too.
+    let over_amp = format!("cmd /c {}", "a&".repeat(MAX_SEGMENTS + 1));
+    assert!(parse(&over_amp).segments_truncated());
+    // Not a `cmd`: nothing to drop.
+    assert!(!parse(&format!("tool {}", "a&".repeat(40))).segments_truncated());
+}
+
+#[test]
+fn nesting_past_the_cap_is_recorded() {
+    let mut line = "whoami".to_owned();
+    for _ in 0..MAX_NESTING {
+        line = format!("cmd /c {line}");
+    }
+    assert!(!parse(&line).segments_truncated(), "at the cap");
+    let deeper = format!("cmd /c {line}");
+    assert!(parse(&deeper).segments_truncated(), "past the cap");
+    // A bare `cmd` at the cap runs nothing.
+    let mut bare = "cmd".to_owned();
+    for _ in 0..MAX_NESTING {
+        bare = format!("cmd /c {bare}");
+    }
+    assert!(!parse(&bare).segments_truncated());
+}
+
+#[test]
+fn a_cut_cmd_line_is_recorded() {
+    let line = format!("cmd /c whoami & {}", "a".repeat(MAX_COMMAND_LINE_CHARS));
+    let l = parse(&line);
+    assert!(l.truncated());
+    assert!(l.segments_truncated());
+}

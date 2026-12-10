@@ -21,7 +21,16 @@
 //! `ShellExecute` has the broker as its parent. When #173 attribution names
 //! the process that asked for it, the launch is evaluated twice: against
 //! the requester's lineage and against the broker's; the more restrictive
-//! result wins, and the decision records which lineage gave it.
+//! result wins, and the decision records which lineage gave it. Library
+//! rules a policy entry overrode on either lineage are kept on the result.
+//!
+//! # Unread `cmd /c` commands
+//!
+//! Commands past the segment or nesting cap of
+//! [`LaunchCommandLine::segments_truncated`] are not read. A through-shell
+//! entry that tests image names only, with no command-line test, matches
+//! such a launch as if an unread command were its image, with
+//! [`UNREAD_SHELL_SEGMENT`] as the segment; `runs_none_of` never holds.
 
 use super::library::{LIBRARY_VERSION, LibraryRule, library_rules};
 use super::matcher::{CompileError, CompiledCmdline, CompiledImage, ImageFacts, user_matches};
@@ -31,6 +40,10 @@ use super::model::{
 };
 use super::normalize::LaunchCommandLine;
 use crate::context::{MAX_ANCESTOR_DEPTH, UserContext};
+
+/// The [`Decision::shell_segment`] of a through-shell match on commands a
+/// `cmd /c` line runs past the segment or nesting cap, which were not read.
+pub const UNREAD_SHELL_SEGMENT: &str = "<unread cmd segments>";
 
 /// Where a matching rule came from.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -133,7 +146,9 @@ pub struct Decision {
     pub depth: Depth,
     /// Which lineage matched: the requester's, for a brokered launch.
     pub attributed_to_requester: bool,
-    /// The `cmd /c` segment that matched, if the match was inside one.
+    /// The `cmd /c` segment that matched, if the match was inside one, or
+    /// [`UNREAD_SHELL_SEGMENT`]. It is command-line text: treat it as the
+    /// command line is treated (redacted or dropped) wherever it is shown.
     pub shell_segment: Option<String>,
     /// The message to show the user.
     pub message: Option<String>,
@@ -170,17 +185,17 @@ impl Decision {
         matches!(self.action, EntryAction::DenyAndKillParent)
     }
 
-    /// What happens under `mode`: outside enforce mode nothing is blocked,
-    /// and a would-block decision is reported as audited.
+    /// What happens under `mode`: a disabled device allows and reports
+    /// nothing, outside enforce mode nothing is blocked, and a would-block
+    /// decision is reported as audited.
     #[must_use]
     pub const fn effect(&self, mode: palisade_core::Mode) -> Effect {
         match (self.action, mode) {
-            (EntryAction::Allow, _) => Effect::Allowed,
+            (_, palisade_core::Mode::Disabled) | (EntryAction::Allow, _) => Effect::Allowed,
             (EntryAction::Audit, _) => Effect::Audited,
             (_, palisade_core::Mode::Enforce) => Effect::Blocked {
                 kill_parent: self.kills_parent(),
             },
-            (_, palisade_core::Mode::Disabled) => Effect::Allowed,
             _ => Effect::Audited,
         }
     }
@@ -299,6 +314,12 @@ impl CompiledEntry {
                     if self.child.matches_name(seg.image_name()) && cmd_ok(Some(seg)) {
                         return Some(Some(seg.raw().to_owned()));
                     }
+                }
+                // An unread command may be any image; its command line is
+                // unknown, so only an entry without a command-line test
+                // matches it.
+                if line.segments_truncated() && cmd_ok(None) {
+                    return Some(Some(UNREAD_SHELL_SEGMENT.to_owned()));
                 }
             }
         }
@@ -449,19 +470,28 @@ impl ChildProcessPolicy {
         });
 
         let mut best: Option<Decision> = None;
+        let mut overridden: Vec<String> = Vec::new();
         // The requester's lineage first, so a tie names the requester.
         for (lineage, attributed) in brokered
             .iter()
             .map(|l| (l.as_slice(), true))
             .chain(std::iter::once((direct.as_slice(), false)))
         {
-            let d = self.evaluate_lineage(req, line.as_ref(), lineage, attributed);
+            let mut d = self.evaluate_lineage(req, line.as_ref(), lineage, attributed);
+            // Overrides apply to the launch, whichever lineage's verdict wins.
+            for id in d.overridden_library_rules.drain(..) {
+                if !overridden.contains(&id) {
+                    overridden.push(id);
+                }
+            }
             best = Some(match best {
                 Some(b) if b.action.severity() >= d.action.severity() => b,
                 _ => d,
             });
         }
-        best.unwrap_or_else(Decision::allow_default)
+        let mut d = best.unwrap_or_else(Decision::allow_default);
+        d.overridden_library_rules = overridden;
+        d
     }
 
     fn evaluate_lineage(
@@ -556,6 +586,27 @@ pub struct AppInteractionPolicy {
     entries: Vec<CompiledEntry>,
 }
 
+/// An open-process request to decide (`app_interaction`).
+#[derive(Clone, Copy, Debug)]
+pub struct OpenProcessRequest<'a> {
+    /// The access mask asked for.
+    pub mask: u32,
+    /// The process opening the handle.
+    pub source: &'a ImageFacts,
+    /// Its ancestors, nearest first.
+    pub source_ancestors: &'a [ImageFacts],
+    /// The process being opened.
+    pub target: &'a ImageFacts,
+    /// The target's command line, if the caller captured it.
+    pub target_command_line: Option<&'a str>,
+    /// The user the source runs as.
+    pub user: &'a UserContext,
+}
+
+fn parse_target_line(line: Option<&str>, target: &ImageFacts) -> Option<LaunchCommandLine> {
+    line.map(|c| LaunchCommandLine::parse(c, target.path.as_deref()))
+}
+
 /// The result of an open-process request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenProcessDecision {
@@ -591,18 +642,26 @@ impl AppInteractionPolicy {
     /// Decides one interaction.
     #[must_use]
     pub fn evaluate(&self, req: &InteractionRequest) -> Decision {
-        let line = req
-            .target_command_line
-            .as_deref()
-            .map(|c| LaunchCommandLine::parse(c, req.target.path.as_deref()));
+        let line = parse_target_line(req.target_command_line.as_deref(), &req.target);
         let lineage: Vec<&ImageFacts> = std::iter::once(&req.source)
             .chain(req.source_ancestors.iter())
             .collect();
+        self.decide(req.op, &lineage, &req.user, &req.target, line.as_ref())
+    }
+
+    fn decide(
+        &self,
+        op: InteractionOp,
+        lineage: &[&ImageFacts],
+        user: &UserContext,
+        target: &ImageFacts,
+        line: Option<&LaunchCommandLine>,
+    ) -> Decision {
         let hit = self.entries.iter().find(|e| {
-            (e.operations.is_empty() || e.operations.contains(&req.op))
-                && e.parent_matches(&lineage)
-                && e.user_matches(&req.user)
-                && e.child_matches(&req.target, line.as_ref()) == Some(None)
+            (e.operations.is_empty() || e.operations.contains(&op))
+                && e.parent_matches(lineage)
+                && e.user_matches(user)
+                && e.child_matches(target, line) == Some(None)
         });
         match hit {
             Some(e) => Decision {
@@ -624,30 +683,25 @@ impl AppInteractionPolicy {
         }
     }
 
-    /// Decides an open-process request: each controlled right in `mask` is
-    /// decided on its own, and denied rights are removed from the mask when
-    /// `enforce`.
+    /// Decides an open-process request: each controlled right in the mask
+    /// is decided on its own, and denied rights are removed from the mask
+    /// when `enforce`. The target's command line, when the caller captured
+    /// it, is what `cmdline_match` tests; without it such a test never holds.
     #[must_use]
     pub fn evaluate_open_process(
         &self,
-        mask: u32,
-        source: &ImageFacts,
-        source_ancestors: &[ImageFacts],
-        target: &ImageFacts,
-        user: &UserContext,
+        req: &OpenProcessRequest<'_>,
         enforce: bool,
     ) -> OpenProcessDecision {
+        let line = parse_target_line(req.target_command_line, req.target);
+        let lineage: Vec<&ImageFacts> = std::iter::once(req.source)
+            .chain(req.source_ancestors.iter())
+            .collect();
+        let mask = req.mask;
         let mut granted = mask;
         let mut decisions = Vec::new();
         for op in InteractionOp::from_access_mask(mask) {
-            let d = self.evaluate(&InteractionRequest {
-                op,
-                source: source.clone(),
-                source_ancestors: source_ancestors.to_vec(),
-                target: target.clone(),
-                target_command_line: None,
-                user: user.clone(),
-            });
+            let d = self.decide(op, &lineage, req.user, req.target, line.as_ref());
             if enforce
                 && d.blocks()
                 && let Some(right) = op.access_right()

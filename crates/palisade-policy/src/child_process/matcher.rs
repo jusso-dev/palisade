@@ -164,16 +164,16 @@ impl CompiledImage {
             patterns.is_empty()
                 || value.is_some_and(|v| patterns.iter().any(|p| wildcard_match_ci(p, v)))
         };
+        // Folded as the compiled patterns are (Unicode lower case), so a
+        // non-ASCII capital in a path still matches its pattern.
+        let path = facts
+            .path
+            .as_deref()
+            .map(|p| p.replace('/', "\\").to_lowercase());
+        let original = facts.original_filename.as_deref().map(str::to_lowercase);
         any(&self.names, name.as_deref())
-            && any(
-                &self.paths,
-                facts
-                    .path
-                    .as_deref()
-                    .map(|p| p.replace('/', "\\"))
-                    .as_deref(),
-            )
-            && any(&self.original_filenames, facts.original_filename.as_deref())
+            && any(&self.paths, path.as_deref())
+            && any(&self.original_filenames, original.as_deref())
             && (self.sha256.is_empty()
                 || facts
                     .sha256
@@ -300,16 +300,17 @@ fn switch_fold(token: &str, case_sensitive: bool) -> String {
     }
 }
 
-/// A switch read loosely from any token: `(name, inline value)`.
+/// A switch read loosely from any token: `(name, inline value)`. The name
+/// is lower case; the value keeps its case.
 fn loose_switch(token: &str) -> Option<(String, Option<String>)> {
-    let t = switch_fold(token, false);
+    let t = switch_fold(token, true);
     let rest = t.strip_prefix('-')?;
     if rest.is_empty() {
         return None;
     }
     Some(match rest.split_once([':', '=']) {
-        Some((n, v)) => (n.to_owned(), Some(v.to_owned())),
-        None => (rest.to_owned(), None),
+        Some((n, v)) => (n.to_lowercase(), Some(v.to_owned())),
+        None => (rest.to_lowercase(), None),
     })
 }
 
@@ -383,20 +384,26 @@ impl CompiledCmdline {
         if !self.args_in_order.is_empty() && !self.args_in_order_match(line) {
             return false;
         }
-        if !self.present.is_empty() && !self.present.iter().any(|p| switch_present(line, p)) {
+        let cs = self.case_sensitive;
+        if !self.present.is_empty() && !self.present.iter().any(|p| switch_present(line, p, cs)) {
             return false;
         }
-        if self.absent.iter().any(|p| switch_present(line, p)) {
+        if self.absent.iter().any(|p| switch_present(line, p, cs)) {
             return false;
         }
-        if !self.runs_none_of.is_empty()
-            && line.launches().iter().skip(1).any(|seg| {
+        if !self.runs_none_of.is_empty() {
+            // Commands past the segment or nesting cap are unseen: they may
+            // be any of these images, so the test fails closed.
+            if line.segments_truncated() {
+                return false;
+            }
+            if line.launches().iter().skip(1).any(|seg| {
                 self.runs_none_of
                     .iter()
                     .any(|n| wildcard_match_ci(n, seg.image_name()))
-            })
-        {
-            return false;
+            }) {
+                return false;
+            }
         }
         true
     }
@@ -418,23 +425,34 @@ impl CompiledCmdline {
     }
 }
 
+/// A wildcard match (`*`, `?`) that compares characters exactly.
 fn wildcard_case_sensitive(pattern: &str, text: &str) -> bool {
-    if pattern.contains(['*', '?']) {
-        // Case only differs for letters; the wildcard engine folds ASCII,
-        // so require an exact match of the non-wildcard text as well.
-        wildcard_match_ci(pattern, text)
-            && pattern
-                .split(['*', '?'])
-                .filter(|lit| !lit.is_empty())
-                .all(|lit| text.contains(lit))
-    } else {
-        pattern == text
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0_usize, 0_usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
     }
+    p[pi..].iter().all(|&c| c == '*')
 }
 
 /// Whether a switch pattern is present, with a value pattern checked
-/// against the inline value or, failing that, the next argument.
-fn switch_present(line: &LaunchCommandLine, p: &SwitchPattern) -> bool {
+/// against the inline value or, failing that, the next argument. Switch
+/// names always compare case-insensitively; values honour `case_sensitive`.
+fn switch_present(line: &LaunchCommandLine, p: &SwitchPattern, case_sensitive: bool) -> bool {
     let edition = PowerShellEdition::from_image(line.image_name());
     let wanted = match edition {
         Some(ed) => canonicalize_powershell_param(&format!("-{}", p.name), ed)
@@ -455,7 +473,13 @@ fn switch_present(line: &LaunchCommandLine, p: &SwitchPattern) -> bool {
                 let value = inline
                     .filter(|v| !v.is_empty())
                     .or_else(|| tokens.get(i + 1).cloned());
-                value.is_some_and(|v| wildcard_match_ci(vp, &v))
+                value.is_some_and(|v| {
+                    if case_sensitive {
+                        wildcard_case_sensitive(vp, &v)
+                    } else {
+                        wildcard_match_ci(vp, &v)
+                    }
+                })
             }
         }
     })

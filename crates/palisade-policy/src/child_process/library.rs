@@ -36,7 +36,9 @@ pub struct LibraryRule {
     pub chains: Vec<ControlEntry>,
     /// Launches that match a chain but are allowed: shipped exceptions.
     pub exceptions: Vec<ControlEntry>,
-    /// Child images never matched, such as a reader's own updater.
+    /// Child image names a chain never matches, whatever else is known. A
+    /// name is chosen by whoever writes the file, so prefer an exception
+    /// that also tests identity (signature, location).
     pub except_children: &'static [&'static str],
     /// Essential Eight / ISM controls the rule implements.
     pub ism: &'static [&'static str],
@@ -104,7 +106,9 @@ pub const PDF_READERS: &[&str] = &[
     "pdfxedit.exe",
 ];
 
-/// Updaters PDF readers may start.
+/// Updaters PDF readers may start, by image name. A name alone is not an
+/// identity: [`pdf_reader_updater_exception`] also requires a trusted
+/// signature and a location a standard user cannot write to.
 pub const PDF_READER_UPDATERS: &[&str] = &[
     "armsvc.exe",
     "adobearm.exe",
@@ -194,7 +198,9 @@ pub fn library_rules() -> Vec<LibraryRule> {
             id: "pdf_reader_children",
             title: "PDF reader launching any child process",
             description: "A malicious PDF exploits the reader and starts a process. Readers need no \
-                          children except their own updater (ISM-1670).",
+                          children except their own updater, which must carry a trusted signature \
+                          and live where a standard user cannot write (ISM-1670). Pin a \
+                          particular publisher with a policy `allow` entry that overrides this rule.",
             since: "1.0.0",
             default_state: RuleState::Enforce,
             kill_parent_eligible: true,
@@ -204,8 +210,8 @@ pub fn library_rules() -> Vec<LibraryRule> {
                 ImageMatch::names(["*"]),
                 Depth::Immediate,
             )],
-            exceptions: Vec::new(),
-            except_children: PDF_READER_UPDATERS,
+            exceptions: vec![pdf_reader_updater_exception()],
+            except_children: &[],
             ism: &["ISM-1670"],
         },
         LibraryRule {
@@ -328,7 +334,16 @@ pub fn library_rules() -> Vec<LibraryRule> {
                     Depth::Immediate,
                 ),
             ],
-            exceptions: Vec::new(),
+            // The path chain is a stand-in for an unknown writability fact;
+            // a known one wins, so an ACL-protected path is not denied.
+            exceptions: vec![ControlEntry::new(
+                "script_host_user_writable/known_protected",
+                EntryAction::Allow,
+                ImageMatch {
+                    user_writable: Some(false),
+                    ..ImageMatch::default()
+                },
+            )],
             except_children: &[],
             ism: &["ISM-1657"],
         },
@@ -416,6 +431,29 @@ pub fn library_rules() -> Vec<LibraryRule> {
             ism: &["ISM-1657"],
         },
     ]
+}
+
+/// The PDF-reader updater exception: a reader starting one of
+/// [`PDF_READER_UPDATERS`] that carries a trusted signature (any
+/// publisher; the library names none, `docs/NAMING.md`) and lives in a
+/// location a standard user cannot write to. An unknown fact does not
+/// match, so an updater whose signature or location is not known is
+/// denied.
+#[must_use]
+pub fn pdf_reader_updater_exception() -> ControlEntry {
+    ControlEntry {
+        parent_match: Some(names(PDF_READERS)),
+        ..ControlEntry::new(
+            "pdf_reader_updater",
+            EntryAction::Allow,
+            ImageMatch {
+                names: strs(PDF_READER_UPDATERS),
+                publisher: Some("*".to_owned()),
+                user_writable: Some(false),
+                ..ImageMatch::default()
+            },
+        )
+    }
 }
 
 /// The native-messaging exception: `cmd /d /c` starting an extension's

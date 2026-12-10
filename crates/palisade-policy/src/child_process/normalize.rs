@@ -16,7 +16,10 @@
 //!   arguments, for `contains` and regex matching;
 //! - splits the command a `cmd /c`, `/k` or `/r` runs into its `&`, `&&`,
 //!   `|` and `||` segments, each normalised again as a launch of its own
-//!   ([`LaunchCommandLine::segments`]), up to [`MAX_NESTING`] levels.
+//!   ([`LaunchCommandLine::segments`]), up to [`MAX_NESTING`] levels and
+//!   [`MAX_SEGMENTS`] commands each. Commands past either cap are not read;
+//!   [`LaunchCommandLine::segments_truncated`] says so, and the matchers
+//!   fail closed on it.
 //!
 //! The command line is chosen by whoever starts the process, so it is
 //! untrusted: normalisation never panics, reads at most
@@ -87,6 +90,7 @@ impl Switch {
 pub struct LaunchCommandLine {
     raw: String,
     truncated: bool,
+    segments_truncated: bool,
     image: String,
     image_name: String,
     tokens: Vec<String>,
@@ -138,18 +142,29 @@ impl LaunchCommandLine {
         }
         let canonical_folded = canonical.to_lowercase();
 
-        let segments = if image == "cmd" && level < MAX_NESTING {
-            cmd_segments(&line)
-                .into_iter()
-                .map(|seg| Self::parse_at(&seg, None, level + 1))
-                .collect()
+        let (segments, segments_truncated) = if image == "cmd" {
+            let (split, dropped) = cmd_segments(&line);
+            if level < MAX_NESTING {
+                let parsed: Vec<Self> = split
+                    .into_iter()
+                    .map(|seg| Self::parse_at(&seg, None, level + 1))
+                    .collect();
+                let nested = parsed.iter().any(|s| s.segments_truncated);
+                // A cut line may have lost commands after its last segment.
+                let cut = truncated && !parsed.is_empty();
+                (parsed, dropped || nested || cut)
+            } else {
+                // Past the nesting cap: whatever this runs is not read.
+                (Vec::new(), !split.is_empty())
+            }
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
 
         Self {
             raw: command_line.to_owned(),
             truncated,
+            segments_truncated,
             image,
             image_name,
             tokens,
@@ -172,6 +187,16 @@ impl LaunchCommandLine {
     #[must_use]
     pub const fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// Whether a `cmd` command line, here or in a nested `cmd`, runs commands
+    /// that were not read: more than [`MAX_SEGMENTS`] of them, nesting deeper
+    /// than [`MAX_NESTING`], or a line longer than
+    /// [`MAX_COMMAND_LINE_CHARS`]. Rules must not treat what was read as all
+    /// it runs.
+    #[must_use]
+    pub const fn segments_truncated(&self) -> bool {
+        self.segments_truncated
     }
 
     /// The image stem, lower case, without directory or `.exe`: `certutil`.
@@ -316,21 +341,15 @@ fn canonical_switch(
 }
 
 /// The commands a `cmd` command line runs with `/c`, `/k` or `/r`, split on
-/// `&`, `&&`, `|` and `||` outside quotes. As `cmd.exe` does, a caret
-/// outside quotes escapes the next character (so `^&` is a literal `&`)
-/// and is removed, and an empty `""` outside quotes is removed.
-fn cmd_segments(line: &str) -> Vec<String> {
+/// `&`, `&&`, `|` and `||` outside quotes, and whether commands past
+/// [`MAX_SEGMENTS`] were dropped. As `cmd.exe` does, a caret outside quotes
+/// escapes the next character (so `^&` is a literal `&`) and is removed, and
+/// an empty `""` outside quotes is removed.
+fn cmd_segments(line: &str) -> (Vec<String>, bool) {
     let Some(start) = run_switch_end(line) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let mut rest = line[start..].trim();
-    // `cmd /c "a b" c`: cmd.exe removes the first and the last quote.
-    if rest.starts_with('"')
-        && let Some(last) = rest.rfind('"')
-        && last > 0
-    {
-        rest = &rest[1..last];
-    }
+    let rest = strip_outer_quotes(line[start..].trim());
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
@@ -359,16 +378,57 @@ fn cmd_segments(line: &str) -> Vec<String> {
             }
             '&' | '|' | '\n' | '\r' if !quoted => {
                 push_segment(&mut segments, &mut current);
-                if segments.len() >= MAX_SEGMENTS {
-                    return segments;
+                if segments.len() > MAX_SEGMENTS {
+                    segments.truncate(MAX_SEGMENTS);
+                    return (segments, true);
                 }
             }
             _ => current.push(c),
         }
     }
     push_segment(&mut segments, &mut current);
+    let dropped = segments.len() > MAX_SEGMENTS;
     segments.truncate(MAX_SEGMENTS);
-    segments
+    (segments, dropped)
+}
+
+/// Executable extensions `cmd.exe` runs directly.
+const EXECUTABLE_EXTENSIONS: &[&str] = &[".exe", ".com", ".bat", ".cmd"];
+
+/// The text after `cmd /c`, with `cmd.exe`'s quote rule applied. When the
+/// text has exactly two quotes, with no `&<>()@^|` and some whitespace
+/// between them, and between them is an executable path, it is kept as is.
+/// Otherwise a leading quote and the last quote are removed and the text
+/// after the last quote is kept.
+fn strip_outer_quotes(rest: &str) -> Cow<'_, str> {
+    if !rest.starts_with('"') {
+        return Cow::Borrowed(rest);
+    }
+    let Some(last) = rest.rfind('"').filter(|&l| l > 0) else {
+        return Cow::Borrowed(rest);
+    };
+    let inner = &rest[1..last];
+    let two_quotes = !inner.contains('"');
+    if two_quotes
+        && !inner.contains(['&', '<', '>', '(', ')', '@', '^', '|'])
+        && inner.contains(char::is_whitespace)
+        && is_executable_path(inner)
+    {
+        return Cow::Borrowed(rest);
+    }
+    Cow::Owned(format!("{inner}{}", &rest[last + 1..]))
+}
+
+/// Whether `text` reads as one executable path: its file name has no
+/// whitespace and ends in an executable extension. `cmd.exe` checks the
+/// file exists; a policy engine cannot, so this is the shape test.
+fn is_executable_path(text: &str) -> bool {
+    let name = text.rsplit(['\\', '/']).next().unwrap_or(text);
+    let lower = name.to_ascii_lowercase();
+    !name.contains(char::is_whitespace)
+        && EXECUTABLE_EXTENSIONS
+            .iter()
+            .any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
 }
 
 fn push_segment(segments: &mut Vec<String>, current: &mut String) {

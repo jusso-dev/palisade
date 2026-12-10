@@ -7,9 +7,9 @@
 //!   callback: it asks the [`RequesterAttribution`] hook who asked a broker
 //!   for the launch (#173), caches the decision per
 //!   `(parent image id, child image id, command-line hash)` ([`cache`]),
-//!   and turns it into a driver verdict. With no driver the verdict is
-//!   always allow, and decisions are reported as audited from the kernel
-//!   process ETW provider.
+//!   combines it with any `app_interaction` `spawn` decision, and turns
+//!   it into a driver verdict. With no driver the verdict is always allow,
+//!   and decisions are reported as audited.
 //! - [`event`] builds the `containment.decision` event for each match.
 //! - [`block_notification`] builds the tray notification for a block,
 //!   with the "request exception" button when the policy allows it.
@@ -27,7 +27,8 @@ use palisade_core::Mode;
 use palisade_core::driver_abi::VerdictAction;
 use palisade_policy::child_process::{
     AppInteractionPolicy, BrokerKind, BrokeredRequester, ChildProcessPolicy, Decision, Effect,
-    ImageFacts, LaunchRequest, OpenProcessDecision,
+    ImageFacts, InteractionOp, InteractionRequest, LaunchRequest, OpenProcessDecision,
+    OpenProcessRequest, RuleSource,
 };
 use palisade_policy::context::UserContext;
 use palisade_proto::events::{Event, Timestamp};
@@ -104,6 +105,8 @@ pub struct LaunchVerdict {
     /// (`STATUS_ACCESS_DENIED`).
     pub verdict: VerdictAction,
     /// Terminate the requesting process (`deny_and_kill_parent`, enforced).
+    /// The event records the termination as requested; the executor reports
+    /// whether it happened.
     pub kill_requester: bool,
     /// The decision.
     pub decision: Decision,
@@ -161,10 +164,12 @@ impl ChildProcessEnforcer {
         self
     }
 
-    /// Replaces the policy, dropping cached decisions.
+    /// Replaces the policy, dropping cached decisions, whatever the
+    /// generation: a replaced policy never answers from the old one's cache.
     pub fn set_policy(&mut self, child_process: ChildProcessPolicy, generation: u64) {
         self.child_process = child_process;
         self.cache.set_generation(generation);
+        self.cache.clear();
     }
 
     /// Sets the mode and whether decisions can be enforced. Cached
@@ -206,9 +211,22 @@ impl ChildProcessEnforcer {
             user: c.user.clone(),
         };
         let policy = &self.child_process;
-        let decision = self
+        let child_decision = self
             .cache
             .get_or_insert_with(CacheKey::of(&req), || policy.evaluate(&req));
+        let (decision, operation) = match self.spawn_decision(&req) {
+            // The interaction decides only when strictly more restrictive,
+            // so its `allow` never weakens a child-process decision.
+            Some(spawn) if spawn.action.severity() > child_decision.action.severity() => {
+                (spawn, Some(InteractionOp::Spawn))
+            }
+            _ => (child_decision, None),
+        };
+        let section = if operation.is_some() {
+            Section::AppInteraction
+        } else {
+            Section::ChildProcess
+        };
         let effect = self.effect(&decision);
         let (verdict, kill_requester) = match effect {
             Effect::Allowed => (VerdictAction::Allow, false),
@@ -216,7 +234,7 @@ impl ChildProcessEnforcer {
             Effect::Blocked { kill_parent } => (VerdictAction::Deny, kill_parent),
         };
         let event = containment_decision_event(&DecisionInput {
-            section: Section::ChildProcess,
+            section,
             decision: &decision,
             mode: self.mode,
             enforceable: self.enforceable,
@@ -228,7 +246,7 @@ impl ChildProcessEnforcer {
                 .requester
                 .as_ref()
                 .map(|r| (r.broker.as_str(), &r.requester)),
-            operation: None,
+            operation,
             at,
         });
         LaunchVerdict {
@@ -239,21 +257,41 @@ impl ChildProcessEnforcer {
         }
     }
 
+    /// The `app_interaction` decision for starting the child: `spawn` has
+    /// no access right, so it is decided here, before the launch.
+    fn spawn_decision(&self, req: &LaunchRequest) -> Option<Decision> {
+        let policy = self.app_interaction.as_ref()?;
+        // The requester's lineage stands in for the broker's, when known.
+        let (source, source_ancestors) = req.requester.as_ref().map_or_else(
+            || (req.parent.clone(), req.ancestors.clone()),
+            |r| (r.requester.clone(), r.ancestors.clone()),
+        );
+        let d = policy.evaluate(&InteractionRequest {
+            op: InteractionOp::Spawn,
+            source,
+            source_ancestors,
+            target: req.child.clone(),
+            target_command_line: req.command_line.clone(),
+            user: req.user.clone(),
+        });
+        Some(Decision {
+            attributed_to_requester: req.requester.is_some() && d.source != RuleSource::Default,
+            ..d
+        })
+    }
+
     /// Decides an open-process request, returning the rights to grant and
     /// an event per controlled right asked for. Rights are removed only
-    /// when enforced.
+    /// when enforced. `req.target_command_line`, when captured, is what
+    /// `cmdline_match` tests.
     pub fn on_open_process(
         &self,
-        mask: u32,
-        source: &ImageFacts,
-        source_ancestors: &[ImageFacts],
-        target: &ImageFacts,
-        user: &UserContext,
+        req: &OpenProcessRequest<'_>,
         at: Timestamp,
     ) -> Option<(OpenProcessDecision, Vec<Event>)> {
         let policy = self.app_interaction.as_ref()?;
         let enforce = self.enforceable && self.mode == Mode::Enforce;
-        let r = policy.evaluate_open_process(mask, source, source_ancestors, target, user, enforce);
+        let r = policy.evaluate_open_process(req, enforce);
         let events = r
             .decisions
             .iter()
@@ -263,9 +301,9 @@ impl ChildProcessEnforcer {
                     decision: d,
                     mode: self.mode,
                     enforceable: self.enforceable,
-                    subject: target,
-                    subject_command_line: None,
-                    actor: source,
+                    subject: req.target,
+                    subject_command_line: req.target_command_line,
+                    actor: req.source,
                     actor_command_line: None,
                     broker: None,
                     operation: Some(*op),

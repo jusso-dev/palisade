@@ -19,9 +19,11 @@
 //! [`crate::context::cmdline`], the parser the command-line criteria
 //! (#329, #99) use, so the two never disagree on how a line splits.
 //!
-//! Enforcement lives in the agent (`palisade-agent::enforce::child_process`):
-//! the driver's process-creation callback fails a denied launch; without
-//! the driver decisions are audit-only from the kernel process ETW provider.
+//! The agent (`palisade-agent::enforce::child_process`) computes verdicts
+//! from these decisions and builds their events. It is not yet connected to
+//! the driver's process-creation callback or the kernel process ETW
+//! provider, so nothing is blocked or reported live until that follow-up
+//! work lands.
 //!
 //! ```
 //! use palisade_policy::child_process::{
@@ -49,7 +51,8 @@ pub mod normalize;
 
 pub use evaluate::{
     AppInteractionPolicy, BrokerKind, BrokeredRequester, ChildProcessPolicy, Decision, Effect,
-    InteractionRequest, LaunchRequest, OpenProcessDecision, RuleSource,
+    InteractionRequest, LaunchRequest, OpenProcessDecision, OpenProcessRequest, RuleSource,
+    UNREAD_SHELL_SEGMENT,
 };
 pub use library::{LIBRARY_VERSION, LibraryRule, library_rule, library_rules};
 pub use lint::{LintCode, LintWarning, lint_app_interaction, lint_child_process};

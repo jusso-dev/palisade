@@ -1,7 +1,7 @@
 //! Warnings for `child_process` and `app_interaction` sections that compile
 //! but are probably wrong (#175).
 
-use super::library::{LIBRARY_VERSION, compare_versions, library_rule};
+use super::library::{LIBRARY_VERSION, compare_versions, library_rules};
 use super::model::{
     AppInteractionSection, ChildProcessSection, ControlEntry, Depth, EntryAction, ListMode,
     RuleState,
@@ -18,7 +18,8 @@ pub enum LintCode {
     /// An `allow` that rests only on the command line, which the caller
     /// chooses.
     AllowByCommandLineOnly,
-    /// `deny_all_except` with no `allow` entry: every launch is denied.
+    /// `deny_all_except` with no `allow` or `audit` entry: every launch is
+    /// denied.
     DenyAllWithoutAllows,
     /// `deny_and_kill_parent` on a broad entry.
     BroadKillParent,
@@ -30,8 +31,9 @@ pub enum LintCode {
     LibraryOff,
     /// The policy names a library version newer than this agent's.
     LibraryVersionNewer,
-    /// An entry that can never match: an earlier entry with the same or a
-    /// lower priority matches everything it does.
+    /// An entry whose action never applies: an earlier entry with the same
+    /// or a lower priority matches everything it does. An `allow` entry's
+    /// `overrides_library` still applies.
     Shadowed,
 }
 
@@ -134,17 +136,32 @@ fn entry_warnings(section: &'static str, entries: &[ControlEntry], out: &mut Vec
             && e.operations.is_empty()
     }) {
         for later in &order[pos + 1..] {
-            out.push(warn(
-                LintCode::Shadowed,
-                section,
-                Some(&later.id),
+            let message = if later.action == EntryAction::Allow
+                && !later.overrides_library.is_empty()
+            {
+                format!(
+                    "entry `{}`'s action never applies: entry `{}` matches every request first; its library overrides ({}) still apply",
+                    later.id,
+                    order[pos].id,
+                    later.overrides_library.join(", ")
+                )
+            } else {
                 format!(
                     "entry `{}` never matches: entry `{}` matches every request first",
                     later.id, order[pos].id
-                ),
-            ));
+                )
+            };
+            out.push(warn(LintCode::Shadowed, section, Some(&later.id), message));
         }
     }
+}
+
+/// Whether an enabled entry can permit a request: `allow`, or `audit`
+/// (permitted, and reported).
+fn any_permitting(entries: &[ControlEntry]) -> bool {
+    entries
+        .iter()
+        .any(|e| e.enabled && matches!(e.action, EntryAction::Allow | EntryAction::Audit))
 }
 
 /// Warnings for a `child_process` section.
@@ -153,17 +170,12 @@ pub fn lint_child_process(s: &ChildProcessSection) -> Vec<LintWarning> {
     const SECTION: &str = "child_process";
     let mut out = Vec::new();
     entry_warnings(SECTION, &s.entries, &mut out);
-    if s.default == ListMode::DenyAllExcept
-        && !s
-            .entries
-            .iter()
-            .any(|e| e.enabled && e.action == EntryAction::Allow)
-    {
+    if s.default == ListMode::DenyAllExcept && !any_permitting(&s.entries) {
         out.push(warn(
             LintCode::DenyAllWithoutAllows,
             SECTION,
             None,
-            "`deny_all_except` with no `allow` entry denies every launch".to_owned(),
+            "`deny_all_except` with no `allow` or `audit` entry denies every launch".to_owned(),
         ));
     }
     if !s.library.enabled {
@@ -174,13 +186,26 @@ pub fn lint_child_process(s: &ChildProcessSection) -> Vec<LintWarning> {
             "the attack-chain library is off: office-suite and PDF-reader child-process controls (ISM-1667, ISM-1670) need their own entries".to_owned(),
         ));
     } else {
-        for (id, state) in &s.library.rules {
-            if *state == RuleState::Off && library_rule(id).is_some_and(|r| !r.ism.is_empty()) {
+        // The effective state, resolved as compilation does: the rule's own
+        // setting, then the section default, then the shipped default.
+        for rule in library_rules() {
+            let explicit = s.library.rules.get(rule.id).copied();
+            let state = explicit
+                .or(s.library.default_state)
+                .unwrap_or(rule.default_state);
+            if state == RuleState::Off && !rule.ism.is_empty() {
+                let why = if explicit.is_some() {
+                    ""
+                } else if s.library.default_state.is_some() {
+                    " (by the library `default_state`)"
+                } else {
+                    " (by its shipped default)"
+                };
                 out.push(warn(
                     LintCode::LibraryRuleOff,
                     SECTION,
-                    Some(id),
-                    format!("library rule `{id}` is off"),
+                    Some(rule.id),
+                    format!("library rule `{}` is off{why}", rule.id),
                 ));
             }
         }
@@ -204,17 +229,13 @@ pub fn lint_app_interaction(s: &AppInteractionSection) -> Vec<LintWarning> {
     const SECTION: &str = "app_interaction";
     let mut out = Vec::new();
     entry_warnings(SECTION, &s.entries, &mut out);
-    if s.default == ListMode::DenyAllExcept
-        && !s
-            .entries
-            .iter()
-            .any(|e| e.enabled && e.action == EntryAction::Allow)
-    {
+    if s.default == ListMode::DenyAllExcept && !any_permitting(&s.entries) {
         out.push(warn(
             LintCode::DenyAllWithoutAllows,
             SECTION,
             None,
-            "`deny_all_except` with no `allow` entry denies every interaction".to_owned(),
+            "`deny_all_except` with no `allow` or `audit` entry denies every interaction"
+                .to_owned(),
         ));
     }
     out
