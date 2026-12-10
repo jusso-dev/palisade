@@ -52,9 +52,9 @@ level = "info"                        # "error" | "warn" | "info" | "debug" | "t
 files = 10                            # 1..=100; log files kept, the current one included
 file_size_mib = 10                    # 1..=1024; size limit of one log file
 
-[compliance]
+[compliance]                          # install-time only; applies at restart
 enabled = true                        # endpoint compliance probes (#210)
-interval_hours = 12                   # 1..=168; also run at start and on demand
+interval_hours = 12                   # 1..=168; also run at agent start
 ```
 
 For server-requested diagnostics, provision a `[support_bundle]` table in the installed `agent.toml`. Set `tenant` to the enrolled tenant UUID and `public_key` to its X25519 support public key (`pal-support-pub1:<base64>`). Restart the agent after provisioning or rotation. A `CollectDiagnostics` request must carry that same key and the agent must be enrolled in that tenant. A missing or mismatched recipient produces a refusal before collection. Only the public key belongs on the endpoint.
@@ -386,8 +386,22 @@ Most probes are data (`probes::registry::catalogue`): a registry path, a value n
 the expected value, so a new check needs no new code. The probes read the device only
 through `Registry`, `IdentityProvider` and `AuditSubcategoryReader`, so the whole
 catalogue is tested on mocks on every OS. On Windows the `compliance` subsystem runs them
-at start, every `compliance.interval_hours` and on demand, and offers one
-`compliance.probe.result` event per result to the event pipeline.
+at agent start and every `compliance.interval_hours`, and offers one
+`compliance.probe.result` event per result to the event pipeline. On-demand runs are
+not available in this release: no operator command triggers one yet.
+
+`[compliance]` is install-time configuration, set only in `agent.toml`. Policy-delivered
+agent settings cannot carry it, and a local `overrides.toml` that sets it is rejected as
+invalid (none of its settings apply). A changed `agent.toml` takes effect when the agent
+restarts; a configuration reload logs a warning and keeps the running schedule.
+
+Results that read only a configuration request, not the running state, say so: the
+legacy `__PSLockdownPolicy` setting (not the effective PowerShell language mode),
+virtualisation-based security and memory integrity are reported as configuration
+evidence. The attack-surface-reduction probes read the Group Policy rule states and
+require the policy's rules switch to be on; rules set through device management or local
+preferences are not read. Office suite application probes apply only where that
+application is installed; shared settings apply wherever the suite is.
 
 ## Stability
 

@@ -178,8 +178,14 @@ pub struct RegistryProbe {
     pub combine: Combine,
     /// `HKLM` keys of which at least one must exist for the probe to apply
     /// (such as the install key of the software it checks). Empty: always.
-    pub applies_if_any_key: Vec<&'static str>,
+    pub applies_if_any_key: Vec<String>,
+    /// Whether the values are configuration only: they request a protection
+    /// but do not show that it is running. Results say so in their note.
+    pub configuration_only: bool,
 }
+
+/// The note on a configuration-only result.
+pub const CONFIGURATION_ONLY_NOTE: &str = "Configuration evidence only: the registry requests this protection; whether it is running is not measured.";
 
 impl RegistryProbe {
     fn result(&self, status: ProbeStatus) -> ProbeResult {
@@ -217,7 +223,9 @@ impl RegistryProbe {
             expected,
             source,
             user_sid: None,
-            note: None,
+            note: self
+                .configuration_only
+                .then(|| CONFIGURATION_ONLY_NOTE.to_owned()),
         }
     }
 
@@ -247,6 +255,24 @@ impl RegistryProbe {
                     if check.required {
                         errors.push(format!("{key}: {e}"));
                     }
+                }
+            }
+        }
+        // A user hive can unload (sign-out) between listing and reading. Its
+        // values then read as missing, which says nothing about the user's
+        // policy, so the result must not claim noncompliance.
+        if let Some(sid) = user_sid {
+            match registry.key_exists(Hive::Users, sid) {
+                Ok(true) => {}
+                Ok(false) => {
+                    result.status = ProbeStatus::NotApplicable;
+                    result.note = Some("The user's hive was unloaded during the probe.".to_owned());
+                    return result;
+                }
+                Err(e) => {
+                    result.status = ProbeStatus::Error;
+                    result.note = Some(format!("Could not check that {label} is loaded: {e}."));
+                    return result;
                 }
             }
         }
@@ -283,13 +309,21 @@ impl RegistryProbe {
     }
 }
 
-/// The loaded user hives: the SIDs of local and domain user accounts.
+/// SID prefixes of user accounts whose hives are probed: local and domain
+/// accounts (`S-1-5-21-`) and cloud-only directory accounts (`S-1-12-1-`).
+const USER_SID_PREFIXES: [&str; 2] = ["S-1-5-21-", "S-1-12-1-"];
+
+/// The loaded user hives: the SIDs of local, domain and cloud-only user
+/// accounts. Class hives (`<sid>_Classes`) and service hives are skipped.
 fn user_sids(registry: &dyn Registry) -> Result<Vec<String>, String> {
     let mut sids: Vec<String> = registry
         .subkeys(Hive::Users, "")
         .map_err(|e| format!("Could not list the loaded user hives: {e}."))?
         .into_iter()
-        .filter(|k| k.to_ascii_uppercase().starts_with("S-1-5-21-") && !k.contains('_'))
+        .filter(|k| {
+            let upper = k.to_ascii_uppercase();
+            USER_SID_PREFIXES.iter().any(|p| upper.starts_with(p)) && !k.contains('_')
+        })
         .collect();
     sids.sort();
     sids.dedup();
@@ -358,6 +392,22 @@ fn machine(
         checks,
         combine,
         applies_if_any_key: Vec::new(),
+        configuration_only: false,
+    }
+}
+
+/// A machine probe whose values request a protection without showing that
+/// it runs.
+fn machine_configuration(
+    id: &str,
+    description: &str,
+    ism_ids: &[&'static str],
+    combine: Combine,
+    checks: Vec<RegistryCheck>,
+) -> RegistryProbe {
+    RegistryProbe {
+        configuration_only: true,
+        ..machine(id, description, ism_ids, combine, checks)
     }
 }
 
@@ -408,19 +458,93 @@ pub const ASR_RULES: [(&str, &str, &str, &[&str]); 7] = [
     ),
 ];
 
-/// Office suite applications whose macro and packager settings are probed,
-/// as `(neutral name, per-user policy key, has an OLE packager setting)`.
-const OFFICE_APPS: [(&str, &str, bool); 5] = [
-    ("word_processor", os_ids::OFFICE_WORD_SECURITY_POLICY, true),
-    ("spreadsheet", os_ids::OFFICE_EXCEL_SECURITY_POLICY, true),
-    (
-        "presentation",
-        os_ids::OFFICE_POWERPOINT_SECURITY_POLICY,
-        true,
-    ),
-    ("database", os_ids::OFFICE_ACCESS_SECURITY_POLICY, false),
-    ("diagramming", os_ids::OFFICE_VISIO_SECURITY_POLICY, false),
+/// An office suite application whose macro and packager settings are probed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OfficeApp {
+    /// Neutral name, used in probe IDs.
+    pub name: &'static str,
+    /// The application's key name under the suite's `16.0` key.
+    pub key: &'static str,
+    /// The executable registered under `App Paths`.
+    pub exe: &'static str,
+    /// The per-user policy key.
+    pub policy: &'static str,
+    /// Whether it has an OLE packager setting.
+    pub packager: bool,
+}
+
+/// Office suite applications whose macro and packager settings are probed.
+pub const OFFICE_APPS: [OfficeApp; 5] = [
+    OfficeApp {
+        name: "word_processor",
+        key: "Word",
+        exe: "winword.exe",
+        policy: os_ids::OFFICE_WORD_SECURITY_POLICY,
+        packager: true,
+    },
+    OfficeApp {
+        name: "spreadsheet",
+        key: "Excel",
+        exe: "excel.exe",
+        policy: os_ids::OFFICE_EXCEL_SECURITY_POLICY,
+        packager: true,
+    },
+    OfficeApp {
+        name: "presentation",
+        key: "PowerPoint",
+        exe: "powerpnt.exe",
+        policy: os_ids::OFFICE_POWERPOINT_SECURITY_POLICY,
+        packager: true,
+    },
+    OfficeApp {
+        name: "database",
+        key: "Access",
+        exe: "msaccess.exe",
+        policy: os_ids::OFFICE_ACCESS_SECURITY_POLICY,
+        packager: false,
+    },
+    OfficeApp {
+        name: "diagramming",
+        key: "Visio",
+        exe: "visio.exe",
+        policy: os_ids::OFFICE_VISIO_SECURITY_POLICY,
+        packager: false,
+    },
 ];
+
+/// `HKLM` keys of which one exists when the office suite is installed, by
+/// MSI (64-bit or 32-bit) or streaming install.
+#[must_use]
+pub fn office_suite_installed() -> Vec<String> {
+    [
+        os_ids::OFFICE_INSTALL_ROOT,
+        os_ids::OFFICE_INSTALL_ROOT_WOW64,
+        os_ids::OFFICE_STREAMING_INSTALL,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// `HKLM` keys of which one exists when `app` itself is installed: its
+/// registered executable, its MSI install root, or its key in the streaming
+/// install's machine hive, in both registry views.
+#[must_use]
+pub fn office_app_installed(app: &OfficeApp) -> Vec<String> {
+    let mut keys = vec![
+        format!("{}\\{}", os_ids::APP_PATHS, app.exe),
+        format!("{}\\{}", os_ids::APP_PATHS_WOW64, app.exe),
+    ];
+    for root in [os_ids::OFFICE_APP_ROOT, os_ids::OFFICE_APP_ROOT_WOW64] {
+        keys.push(format!("{root}\\{}\\InstallRoot", app.key));
+    }
+    for root in [
+        os_ids::OFFICE_STREAMING_APP_ROOT,
+        os_ids::OFFICE_STREAMING_APP_ROOT_WOW64,
+    ] {
+        keys.push(format!("{root}\\{}", app.key));
+    }
+    keys
+}
 
 /// The built-in registry probes.
 #[must_use]
@@ -544,11 +668,12 @@ pub fn catalogue() -> Vec<RegistryProbe> {
                 ON,
             )],
         ),
-        machine(
+        machine_configuration(
             "powershell_constrained_language",
-            "The system lockdown contract puts PowerShell in Constrained Language Mode. \
-             OS-native script enforcement also does this; the per-session language mode \
-             is measured separately.",
+            "The legacy system lockdown setting (__PSLockdownPolicy = 4) requests PowerShell \
+             Constrained Language Mode. This is configuration evidence, not the effective \
+             language mode: OS-native application control enforces Constrained Language Mode \
+             without this setting, and the per-session language mode is not measured here.",
             &["ISM-1622"],
             All,
             vec![RegistryCheck::required(
@@ -591,9 +716,10 @@ pub fn catalogue() -> Vec<RegistryProbe> {
             )],
         ),
         // --- Virtualisation-based protections ------------------------------
-        machine(
+        machine_configuration(
             "virtualization_based_security",
-            "Virtualisation-based security is on.",
+            "Virtualisation-based security is configured on. Configuration evidence: whether \
+             it is running is not measured.",
             &["ISM-1896", "ISM-1686"],
             Any,
             vec![
@@ -609,9 +735,10 @@ pub fn catalogue() -> Vec<RegistryProbe> {
                 ),
             ],
         ),
-        machine(
+        machine_configuration(
             "memory_integrity",
-            "Memory integrity (hypervisor-enforced code integrity) is on with a UEFI lock.",
+            "Memory integrity (hypervisor-enforced code integrity) is configured on with a \
+             UEFI lock. Configuration evidence: whether it is running is not measured.",
             &["ISM-1896"],
             All,
             vec![
@@ -676,10 +803,17 @@ pub fn catalogue() -> Vec<RegistryProbe> {
     ];
 
     // --- OS attack-surface-reduction rules ---------------------------------
+    // Group Policy applies the rule states only while its switch is on;
+    // disabled or not configured, it configures no rules. Rules set through
+    // device management or local preferences are not read here.
     for (id, guid, description, ism) in ASR_RULES {
         probes.push(machine(
             id,
-            &format!("{description} State: 1 block, 2 audit, 6 warn, 0 off."),
+            &format!(
+                "{description} Set to block (1) by Group Policy, with the policy's rules switch on. \
+                 State: 1 block, 2 audit, 6 warn, 0 off. Rules set by device management or local \
+                 preferences are not read."
+            ),
             ism,
             All,
             vec![
@@ -688,17 +822,17 @@ pub fn catalogue() -> Vec<RegistryProbe> {
                     guid,
                     Expect::Text { any_of: &["1"] },
                 ),
-                RegistryCheck::evidence(os_ids::ASR_POLICY, "ExploitGuard_ASR_Rules", ON),
+                RegistryCheck::required(os_ids::ASR_POLICY, "ExploitGuard_ASR_Rules", ON),
             ],
         ));
     }
 
     // --- Office suite macros and OLE packager, per user --------------------
-    let office_installed = vec![
-        os_ids::OFFICE_INSTALL_ROOT,
-        os_ids::OFFICE_STREAMING_INSTALL,
-    ];
-    for (app, key, packager) in OFFICE_APPS {
+    // Application settings apply only where that application is installed;
+    // shared settings apply wherever the suite is.
+    for office_app in &OFFICE_APPS {
+        let (app, key, packager) = (office_app.name, office_app.policy, office_app.packager);
+        let installed = office_app_installed(office_app);
         let per_user =
             |id: String, description: String, ism: &[&'static str], checks| RegistryProbe {
                 id,
@@ -707,7 +841,8 @@ pub fn catalogue() -> Vec<RegistryProbe> {
                 scope: Scope::PerUser,
                 checks,
                 combine: All,
-                applies_if_any_key: office_installed.clone(),
+                applies_if_any_key: installed.clone(),
+                configuration_only: false,
             };
         probes.push(per_user(
             format!("office_{app}_macros_disabled"),
@@ -772,7 +907,8 @@ pub fn catalogue() -> Vec<RegistryProbe> {
             },
         )],
         combine: All,
-        applies_if_any_key: office_installed,
+        applies_if_any_key: office_suite_installed(),
+        configuration_only: false,
     });
     probes
 }

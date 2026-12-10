@@ -11,7 +11,7 @@ use palisade_proto::events::{Event, EventType, ProbeStatus};
 
 use super::audit::{AUDIT_PROBES, MockAuditReader, UnsupportedAuditReader};
 use super::identity::{ADMINISTRATORS, MemberKind, classify};
-use super::registry::{ASR_RULES, Expect};
+use super::registry::{ASR_RULES, CONFIGURATION_ONLY_NOTE, Expect, OFFICE_APPS};
 use super::subsystem::{ComplianceSubsystem, ProbeBackends, ProbeSink};
 use super::*;
 use crate::profile::os_ids;
@@ -50,12 +50,20 @@ fn sam(reg: &mut MockRegistry, rid: u32, disabled: bool) {
     );
 }
 
-/// What every device has: the machine SID, a built-in Administrator
-/// record, the office suite installed and two signed-in users.
+/// What every device has: the machine SID, a workstation product type,
+/// the office suite with every probed application installed and two
+/// signed-in users.
 fn base_device() -> MockRegistry {
     let mut reg = MockRegistry::new();
     string(&mut reg, os_ids::ACCOUNT_DOMAIN_SID, "", MACHINE);
+    string(&mut reg, os_ids::PRODUCT_OPTIONS, "ProductType", "WinNT");
     reg.create_key(Hive::LocalMachine, os_ids::OFFICE_INSTALL_ROOT);
+    for app in &OFFICE_APPS {
+        reg.create_key(
+            Hive::LocalMachine,
+            &format!("{}\\{}\\InstallRoot", os_ids::OFFICE_APP_ROOT, app.key),
+        );
+    }
     reg.create_key(Hive::Users, ALICE);
     reg.create_key(Hive::Users, &format!("{ALICE}_Classes"));
     reg.create_key(Hive::Users, BOB);
@@ -176,6 +184,7 @@ fn hardened_registry() -> MockRegistry {
         "UEFISecureBootEnabled",
         1,
     );
+    dword(&mut reg, os_ids::ASR_POLICY, "ExploitGuard_ASR_Rules", 1);
     for (_, guid, _, _) in ASR_RULES {
         string(&mut reg, os_ids::ASR_RULES_POLICY, guid, "1");
     }
@@ -264,8 +273,14 @@ fn a_hardened_device_passes_every_probe() {
     let reg = hardened_registry();
     let id = identity(&[&format!("{MACHINE}-500"), DOMAIN_ADMINS]);
     let results = run(&reg, &id, &hardened_audit());
+    // Computer account auditing only applies to a domain controller.
+    assert_eq!(
+        find(&results, "audit_computer_account_management", None).status,
+        ProbeStatus::NotApplicable
+    );
     let failed: Vec<_> = results
         .iter()
+        .filter(|r| r.id != "audit_computer_account_management")
         .filter(|r| r.status != ProbeStatus::Pass)
         .map(|r| (&r.id, &r.user_sid, r.status, &r.observed, &r.note))
         .collect();
@@ -557,7 +572,9 @@ fn the_subsystem_runs_every_probe_and_keeps_the_latest_results() {
     let latest = subsystem.latest();
     assert!(!latest.is_empty());
     assert_eq!(sink.0.lock().unwrap().len(), latest.len());
-    assert!(latest.iter().all(|r| r.status == ProbeStatus::Pass));
+    assert!(latest.iter().all(|r| r.status == ProbeStatus::Pass
+        || (r.id == "audit_computer_account_management"
+            && r.status == ProbeStatus::NotApplicable)));
 }
 
 /// A clock stopped at one instant.
@@ -570,4 +587,390 @@ impl palisade_core::platform::Clock for FixedClock {
     fn monotonic(&self) -> palisade_core::platform::MonotonicTime {
         palisade_core::platform::MonotonicTime(0)
     }
+}
+
+#[test]
+fn cloud_only_directory_users_are_probed() {
+    const CAROL: &str = "S-1-12-1-111-222-333-444";
+    let mut reg = hardened_registry();
+    reg.create_key(Hive::Users, CAROL);
+    reg.create_key(Hive::Users, &format!("{CAROL}_Classes"));
+    let results = run(&reg, &identity(&[DOMAIN_ADMINS]), &hardened_audit());
+    let carol = find(
+        &results,
+        "office_word_processor_macros_disabled",
+        Some(CAROL),
+    );
+    assert_eq!(carol.status, ProbeStatus::Fail);
+    harden_user(&mut reg, CAROL);
+    let results = run(&reg, &identity(&[DOMAIN_ADMINS]), &hardened_audit());
+    let users: BTreeSet<_> = results.iter().filter_map(|r| r.user_sid.clone()).collect();
+    assert_eq!(
+        users,
+        BTreeSet::from([ALICE.to_owned(), BOB.to_owned(), CAROL.to_owned()])
+    );
+    assert_eq!(
+        find(
+            &results,
+            "office_word_processor_macros_disabled",
+            Some(CAROL)
+        )
+        .status,
+        ProbeStatus::Pass
+    );
+}
+
+#[test]
+fn asr_rules_need_the_group_policy_switch_on() {
+    for switch in [None, Some(0)] {
+        let mut reg = hardened_registry();
+        match switch {
+            Some(v) => dword(&mut reg, os_ids::ASR_POLICY, "ExploitGuard_ASR_Rules", v),
+            None => {
+                let mut fresh = base_device();
+                for (k, v) in [(os_ids::ASR_RULES_POLICY, "1")] {
+                    for (_, guid, _, _) in ASR_RULES {
+                        string(&mut fresh, k, guid, v);
+                    }
+                }
+                reg = fresh;
+            }
+        }
+        let results = run(&reg, &identity(&[]), &hardened_audit());
+        let r = find(&results, ASR_RULES[0].0, None);
+        assert_eq!(r.status, ProbeStatus::Fail, "switch {switch:?}");
+        assert!(
+            r.expected["all_of"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|k| k.ends_with("ExploitGuard_ASR_Rules"))
+        );
+    }
+}
+
+#[test]
+fn a_32_bit_msi_office_install_is_detected() {
+    let mut reg = MockRegistry::new();
+    string(&mut reg, os_ids::ACCOUNT_DOMAIN_SID, "", MACHINE);
+    reg.create_key(Hive::LocalMachine, os_ids::OFFICE_INSTALL_ROOT_WOW64);
+    reg.create_key(
+        Hive::LocalMachine,
+        &format!("{}\\Word\\InstallRoot", os_ids::OFFICE_APP_ROOT_WOW64),
+    );
+    reg.create_key(Hive::Users, ALICE);
+    let results = run(&reg, &identity(&[]), &hardened_audit());
+    for id in [
+        "office_word_processor_macros_disabled",
+        "office_macro_runtime_scanning",
+    ] {
+        assert_eq!(
+            find(&results, id, Some(ALICE)).status,
+            ProbeStatus::Fail,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn office_application_probes_apply_only_to_installed_applications() {
+    // A streaming install with only the word processor.
+    let mut reg = MockRegistry::new();
+    string(&mut reg, os_ids::ACCOUNT_DOMAIN_SID, "", MACHINE);
+    reg.create_key(Hive::LocalMachine, os_ids::OFFICE_STREAMING_INSTALL);
+    reg.create_key(
+        Hive::LocalMachine,
+        &format!("{}\\Word", os_ids::OFFICE_STREAMING_APP_ROOT),
+    );
+    reg.create_key(Hive::Users, ALICE);
+    harden_user(&mut reg, ALICE);
+    let results = run(&reg, &identity(&[]), &hardened_audit());
+    assert_eq!(
+        find(
+            &results,
+            "office_word_processor_macros_disabled",
+            Some(ALICE)
+        )
+        .status,
+        ProbeStatus::Pass
+    );
+    // Shared settings apply wherever the suite is.
+    assert_eq!(
+        find(&results, "office_macro_runtime_scanning", Some(ALICE)).status,
+        ProbeStatus::Pass
+    );
+    for id in [
+        "office_diagramming_macros_disabled",
+        "office_database_internet_macros_blocked",
+        "office_spreadsheet_packager_prompt",
+    ] {
+        let r = find(&results, id, None);
+        assert_eq!(r.status, ProbeStatus::NotApplicable, "{id}");
+    }
+    // A registered executable is evidence on its own.
+    reg.create_key(
+        Hive::LocalMachine,
+        &format!("{}\\visio.exe", os_ids::APP_PATHS),
+    );
+    let results = run(&reg, &identity(&[]), &hardened_audit());
+    assert_eq!(
+        find(&results, "office_diagramming_macros_disabled", Some(ALICE)).status,
+        ProbeStatus::Pass
+    );
+}
+
+/// A registry whose user hive disappears after the hives are listed, as at
+/// sign-out between enumeration and the per-user reads.
+struct UnloadsAfterListing {
+    inner: MockRegistry,
+    listed: std::sync::atomic::AtomicBool,
+}
+
+impl palisade_core::platform::Registry for UnloadsAfterListing {
+    fn key_exists(&self, hive: Hive, path: &str) -> palisade_core::platform::Result<bool> {
+        if hive == Hive::Users && self.listed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.inner.key_exists(hive, path)
+    }
+    fn value(
+        &self,
+        hive: Hive,
+        path: &str,
+        name: &str,
+    ) -> palisade_core::platform::Result<Option<RegistryValue>> {
+        if hive == Hive::Users && self.listed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.inner.value(hive, path, name)
+    }
+    fn subkeys(&self, hive: Hive, path: &str) -> palisade_core::platform::Result<Vec<String>> {
+        let keys = self.inner.subkeys(hive, path);
+        if hive == Hive::Users && path.is_empty() {
+            self.listed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        keys
+    }
+}
+
+#[test]
+fn a_user_hive_unloaded_mid_run_is_not_a_fail() {
+    let reg = UnloadsAfterListing {
+        inner: base_device(),
+        listed: std::sync::atomic::AtomicBool::new(false),
+    };
+    let results = run_all(
+        &builtin_probes(),
+        &ProbeContext {
+            registry: &reg,
+            identity: &identity(&[]),
+            audit: &hardened_audit(),
+        },
+    );
+    let r = find(
+        &results,
+        "office_word_processor_macros_disabled",
+        Some(ALICE),
+    );
+    assert_eq!(r.status, ProbeStatus::NotApplicable);
+    assert!(r.note.as_deref().unwrap().contains("unloaded"));
+    // A loaded hive without the policy still fails.
+    let results = run(&base_device(), &identity(&[]), &hardened_audit());
+    assert_eq!(
+        find(
+            &results,
+            "office_word_processor_macros_disabled",
+            Some(ALICE)
+        )
+        .status,
+        ProbeStatus::Fail
+    );
+}
+
+#[test]
+fn registry_only_protections_are_labelled_configuration_evidence() {
+    let results = run(&hardened_registry(), &identity(&[]), &hardened_audit());
+    for id in [
+        "powershell_constrained_language",
+        "virtualization_based_security",
+        "memory_integrity",
+    ] {
+        let r = find(&results, id, None);
+        assert_eq!(r.status, ProbeStatus::Pass, "{id}");
+        assert_eq!(r.note.as_deref(), Some(CONFIGURATION_ONLY_NOTE), "{id}");
+        let event = r.to_event(palisade_proto::events::Timestamp::MIN).unwrap();
+        assert!(
+            event
+                .probe
+                .unwrap()
+                .detail
+                .unwrap()
+                .as_str()
+                .contains("Configuration evidence only"),
+            "{id}"
+        );
+    }
+    // The language mode probe does not claim the effective mode.
+    let r = find(&results, "powershell_constrained_language", None);
+    assert!(r.description.contains("not the effective"));
+    // Probes that read state rather than a request carry no such note.
+    assert_eq!(find(&results, "secure_boot", None).note, None);
+}
+
+#[test]
+fn audit_descriptions_follow_the_required_flags() {
+    let failure_only = audit::AuditProbe {
+        id: "audit_test",
+        name: "Test",
+        guid: "0cce9215-69ae-11d9-bed3-505054503030",
+        required: AuditFlags {
+            success: false,
+            failure: true,
+        },
+        ism_ids: &[],
+        baseline: None,
+        domain_controller_only: false,
+    };
+    let mut reader = MockAuditReader::new();
+    reader.set(failure_only.guid, false, true);
+    let ctx = ProbeContext {
+        registry: &MockRegistry::new(),
+        identity: &identity(&[]),
+        audit: &reader,
+    };
+    let r = &failure_only.collect(&ctx)[0];
+    assert_eq!(
+        r.description,
+        "The \"Test\" audit subcategory audits failure."
+    );
+    assert_eq!(r.expected, "failure");
+    assert_eq!(r.status, ProbeStatus::Pass);
+
+    let results = run(&hardened_registry(), &identity(&[]), &hardened_audit());
+    assert!(
+        find(&results, "audit_process_creation", None)
+            .description
+            .ends_with("audits success.")
+    );
+    let special = find(&results, "audit_special_logon", None);
+    assert!(special.description.contains("success and failure, as"));
+    assert!(special.description.contains("hardening guide"));
+}
+
+#[test]
+fn computer_account_auditing_applies_to_domain_controllers_only() {
+    let id = "audit_computer_account_management";
+    let guid = "0cce9236-69ae-11d9-bed3-505054503030";
+    let mut nothing = MockAuditReader::new();
+    nothing.set(guid, false, false);
+    // A workstation or member server: not applicable, whatever the policy.
+    for product in ["WinNT", "ServerNT"] {
+        let mut reg = hardened_registry();
+        string(&mut reg, os_ids::PRODUCT_OPTIONS, "ProductType", product);
+        let r = find(&run(&reg, &identity(&[]), &nothing), id, None).clone();
+        assert_eq!(r.status, ProbeStatus::NotApplicable, "{product}");
+    }
+    // A domain controller needs success auditing; failure is not required.
+    let mut dc = hardened_registry();
+    string(&mut dc, os_ids::PRODUCT_OPTIONS, "ProductType", "LanmanNT");
+    assert_eq!(
+        find(&run(&dc, &identity(&[]), &nothing), id, None).status,
+        ProbeStatus::Fail
+    );
+    let mut success = MockAuditReader::new();
+    success.set(guid, true, false);
+    assert_eq!(
+        find(&run(&dc, &identity(&[]), &success), id, None).status,
+        ProbeStatus::Pass
+    );
+    // Unknown role: an error, not a guess.
+    for product in [None, Some("Unexpected")] {
+        let mut reg = MockRegistry::new();
+        if let Some(p) = product {
+            string(&mut reg, os_ids::PRODUCT_OPTIONS, "ProductType", p);
+        }
+        let r = find(&run(&reg, &identity(&[]), &success), id, None).clone();
+        assert_eq!(r.status, ProbeStatus::Error, "{product:?}");
+        assert!(r.note.unwrap().contains("host role"));
+    }
+}
+
+#[test]
+fn oversized_evidence_is_bounded_not_dropped() {
+    let mut reg = hardened_registry();
+    // A module list longer than an event string allows.
+    string(
+        &mut reg,
+        os_ids::PS_MODULE_LOGGING_NAMES_POLICY,
+        "*",
+        &"x".repeat(5000),
+    );
+    let results = run(&reg, &identity(&[]), &hardened_audit());
+    let r = find(&results, "powershell_module_logging", None);
+    let event = r.to_event(palisade_proto::events::Timestamp::MIN).unwrap();
+    let observed = event.probe.unwrap().observed.unwrap().to_json();
+    let switch = format!(
+        "HKLM\\{}\\EnableModuleLogging",
+        os_ids::PS_MODULE_LOGGING_POLICY
+    );
+    let names = format!("HKLM\\{}\\*", os_ids::PS_MODULE_LOGGING_NAMES_POLICY);
+    assert_eq!(observed[&switch], 1);
+    assert_eq!(
+        observed[&names].as_str().unwrap().chars().count(),
+        palisade_proto::events::JsonValue::MAX_STRING
+    );
+    assert_eq!(observed[TRUNCATED_KEY], serde_json::json!([names]));
+}
+
+#[test]
+fn a_huge_administrators_list_keeps_the_other_evidence() {
+    let members: Vec<String> = (0..2000)
+        .map(|i| format!("S-1-5-21-9-9-9-{}", 5000 + i))
+        .collect();
+    let refs: Vec<&str> = members.iter().map(String::as_str).collect();
+    let results = run(&hardened_registry(), &identity(&refs), &hardened_audit());
+    let r = find(&results, "local_administrators", None);
+    let event = r.to_event(palisade_proto::events::Timestamp::MIN).unwrap();
+    let observed = event.probe.unwrap().observed.unwrap().to_json();
+    assert_eq!(observed["built_in_administrator"], "disabled");
+    assert!(observed["other_local_members"].is_number());
+    assert!(observed["members"].as_array().unwrap().len() < members.len());
+    assert!(
+        observed[TRUNCATED_KEY]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("members"))
+            || observed[OMITTED_KEY]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("members"))
+    );
+}
+
+#[test]
+fn bounded_evidence_marks_what_was_left_out() {
+    let mut observed = serde_json::Map::new();
+    for i in 0..1500 {
+        observed.insert(format!("k{i:04}"), serde_json::json!(i));
+    }
+    observed.insert("z_null".to_owned(), serde_json::Value::Null);
+    let bounded = bounded_observed(&observed);
+    let value = palisade_proto::events::JsonValue::new(bounded.clone())
+        .expect("bounded evidence fits an event");
+    let json = value.to_json();
+    assert_eq!(json["k0000"], 0);
+    let omitted = json[OMITTED_KEY].as_array().unwrap();
+    assert_eq!(omitted.len(), 17);
+    assert!(
+        omitted
+            .last()
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("and ")
+    );
+    // Small evidence passes through unchanged and unmarked.
+    let mut small = serde_json::Map::new();
+    small.insert("a".to_owned(), serde_json::json!("b"));
+    assert_eq!(bounded_observed(&small), serde_json::Value::Object(small));
 }

@@ -214,8 +214,28 @@ pub const ASR_POLICY: &str =
     r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR";
 /// Office suite install root, present when the suite is installed (#210).
 pub const OFFICE_INSTALL_ROOT: &str = r"SOFTWARE\Microsoft\Office\16.0\Common\InstallRoot";
+/// Office suite install root of a 32-bit MSI install on 64-bit Windows (#210).
+pub const OFFICE_INSTALL_ROOT_WOW64: &str =
+    r"SOFTWARE\WOW6432Node\Microsoft\Office\16.0\Common\InstallRoot";
 /// Office suite streaming-install configuration key (#210).
 pub const OFFICE_STREAMING_INSTALL: &str = r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration";
+/// Office suite MSI per-application key root; an installed application has
+/// `<root>\<App>\InstallRoot` (#210).
+pub const OFFICE_APP_ROOT: &str = r"SOFTWARE\Microsoft\Office\16.0";
+/// Office suite 32-bit MSI per-application key root on 64-bit Windows (#210).
+pub const OFFICE_APP_ROOT_WOW64: &str = r"SOFTWARE\WOW6432Node\Microsoft\Office\16.0";
+/// Office suite streaming-install per-application key root, in the
+/// streaming install's virtual machine hive (#210).
+pub const OFFICE_STREAMING_APP_ROOT: &str =
+    r"SOFTWARE\Microsoft\Office\ClickToRun\REGISTRY\MACHINE\Software\Microsoft\Office\16.0";
+/// Office suite 32-bit streaming-install per-application key root (#210).
+pub const OFFICE_STREAMING_APP_ROOT_WOW64: &str = r"SOFTWARE\Microsoft\Office\ClickToRun\REGISTRY\MACHINE\Software\Wow6432Node\Microsoft\Office\16.0";
+/// Registered application paths; an installed application's executable has
+/// a subkey here, whatever the install technology (#210).
+pub const APP_PATHS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
+/// Registered application paths of 32-bit applications on 64-bit Windows (#210).
+pub const APP_PATHS_WOW64: &str =
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths";
 /// Local account records in the security accounts database, by RID in
 /// eight-digit uppercase hex (SYSTEM only; #210).
 pub const SAM_ACCOUNT_USERS: &str = r"SAM\SAM\Domains\Account\Users";

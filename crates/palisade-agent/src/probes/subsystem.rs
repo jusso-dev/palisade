@@ -1,7 +1,11 @@
-//! The `compliance` subsystem (#210): runs the compliance probes at start,
-//! every `compliance.interval_hours` and on demand, keeps the latest
-//! results, and offers each result to the event pipeline as a
-//! `compliance.probe.result` event.
+//! The `compliance` subsystem (#210): runs the compliance probes at start
+//! and every `compliance.interval_hours`, keeps the latest results, and
+//! offers each result to the event pipeline as a `compliance.probe.result`
+//! event.
+//!
+//! `[compliance]` is install-time configuration: the host reads it once
+//! when it builds the subsystem, and a change applies when the agent
+//! restarts. No operator trigger for an on-demand run exists yet.
 
 #![forbid(unsafe_code)]
 
@@ -10,7 +14,6 @@ use std::time::Duration;
 
 use palisade_core::platform::{Clock, IdentityProvider, Registry};
 use palisade_proto::events::Event;
-use tokio::sync::Notify;
 
 use super::{AuditSubcategoryReader, ComplianceProbe, ProbeContext, ProbeResult, builtin_probes};
 use crate::subsystem::{BoxFuture, Criticality, Subsystem, SubsystemContext, SubsystemError};
@@ -65,7 +68,6 @@ pub struct ComplianceSubsystem {
     sink: Arc<dyn ProbeSink>,
     clock: Arc<dyn Clock + Send + Sync>,
     interval: Duration,
-    on_demand: Arc<Notify>,
     latest: Mutex<Vec<ProbeResult>>,
 }
 
@@ -96,15 +98,8 @@ impl ComplianceSubsystem {
             sink,
             clock,
             interval: Duration::from_secs(u64::from(interval_hours.max(1)) * 3600),
-            on_demand: Arc::new(Notify::new()),
             latest: Mutex::new(Vec::new()),
         }
-    }
-
-    /// A handle that runs the probes now when notified.
-    #[must_use]
-    pub fn on_demand(&self) -> Arc<Notify> {
-        Arc::clone(&self.on_demand)
     }
 
     /// The results of the last run.
@@ -164,7 +159,6 @@ impl Subsystem for ComplianceSubsystem {
                 tokio::select! {
                     _ = ctx.stopped() => return Ok(()),
                     _ = ticks.tick() => {}
-                    () = self.on_demand.notified() => {}
                 }
                 let this = Arc::clone(&self);
                 tokio::select! {

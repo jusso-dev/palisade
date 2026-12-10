@@ -9,10 +9,12 @@
 use std::collections::BTreeMap;
 use std::io;
 
+use palisade_core::platform::{Hive, RegistryValue};
 use palisade_proto::events::ProbeStatus;
 use serde_json::json;
 
 use super::{ComplianceProbe, ProbeContext, ProbeResult};
+use crate::profile::os_ids;
 
 /// What a subcategory audits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,6 +26,16 @@ pub struct AuditFlags {
 }
 
 impl AuditFlags {
+    /// What the flags audit, in words.
+    fn describe(self) -> &'static str {
+        match (self.success, self.failure) {
+            (true, true) => "success and failure",
+            (true, false) => "success",
+            (false, true) => "failure",
+            (false, false) => "nothing",
+        }
+    }
+
     fn label(self) -> &'static str {
         match (self.success, self.failure) {
             (true, true) => "success_and_failure",
@@ -126,6 +138,12 @@ pub struct AuditProbe {
     pub required: AuditFlags,
     /// The ISM controls it evidences.
     pub ism_ids: &'static [&'static str],
+    /// The hardening baseline that sets [`Self::required`], when the ISM
+    /// controls only require the events to be logged.
+    pub baseline: Option<&'static str>,
+    /// Whether the subcategory only produces events on a domain controller.
+    /// On any other host role the probe does not apply.
+    pub domain_controller_only: bool,
 }
 
 const BOTH: AuditFlags = AuditFlags {
@@ -136,7 +154,17 @@ const SUCCESS: AuditFlags = AuditFlags {
     success: true,
     failure: false,
 };
+/// ISM-1509 and ISM-1650 require privileged access and account management
+/// events to be logged; they do not say which audit flags. [`HARDENING`]
+/// sets success and failure for these subcategories.
 const LOGGING: &[&str] = &["ISM-1509", "ISM-1650"];
+/// The baseline that sets success and failure auditing for the
+/// subcategories that cite [`LOGGING`]: the national workstation hardening
+/// guidance (Advanced Audit Policy Configuration).
+const HARDENING: Option<&str> = Some("the ASD workstation hardening guide");
+/// The baseline that sets success and failure auditing for Sensitive
+/// Privilege Use, which [`HARDENING`] does not list.
+const VENDOR_BASELINE: Option<&str> = Some("the OS vendor's security baseline");
 
 /// The subcategories assessors check.
 pub const AUDIT_PROBES: [AuditProbe; 8] = [
@@ -146,6 +174,8 @@ pub const AUDIT_PROBES: [AuditProbe; 8] = [
         guid: "0cce922b-69ae-11d9-bed3-505054503030",
         required: SUCCESS,
         ism_ids: &["ISM-1889"],
+        baseline: None,
+        domain_controller_only: false,
     },
     AuditProbe {
         id: "audit_sensitive_privilege_use",
@@ -153,6 +183,8 @@ pub const AUDIT_PROBES: [AuditProbe; 8] = [
         guid: "0cce9228-69ae-11d9-bed3-505054503030",
         required: BOTH,
         ism_ids: LOGGING,
+        baseline: VENDOR_BASELINE,
+        domain_controller_only: false,
     },
     AuditProbe {
         id: "audit_logon",
@@ -160,6 +192,8 @@ pub const AUDIT_PROBES: [AuditProbe; 8] = [
         guid: "0cce9215-69ae-11d9-bed3-505054503030",
         required: BOTH,
         ism_ids: LOGGING,
+        baseline: HARDENING,
+        domain_controller_only: false,
     },
     AuditProbe {
         id: "audit_other_logon_logoff",
@@ -167,6 +201,8 @@ pub const AUDIT_PROBES: [AuditProbe; 8] = [
         guid: "0cce921c-69ae-11d9-bed3-505054503030",
         required: BOTH,
         ism_ids: LOGGING,
+        baseline: HARDENING,
+        domain_controller_only: false,
     },
     AuditProbe {
         id: "audit_special_logon",
@@ -174,6 +210,8 @@ pub const AUDIT_PROBES: [AuditProbe; 8] = [
         guid: "0cce921b-69ae-11d9-bed3-505054503030",
         required: BOTH,
         ism_ids: LOGGING,
+        baseline: HARDENING,
+        domain_controller_only: false,
     },
     AuditProbe {
         id: "audit_user_account_management",
@@ -181,13 +219,18 @@ pub const AUDIT_PROBES: [AuditProbe; 8] = [
         guid: "0cce9235-69ae-11d9-bed3-505054503030",
         required: BOTH,
         ism_ids: LOGGING,
+        baseline: HARDENING,
+        domain_controller_only: false,
     },
     AuditProbe {
         id: "audit_computer_account_management",
         name: "Computer Account Management",
         guid: "0cce9236-69ae-11d9-bed3-505054503030",
-        required: BOTH,
+        // The subcategory has no failure events, so success is what counts.
+        required: SUCCESS,
         ism_ids: LOGGING,
+        baseline: None,
+        domain_controller_only: true,
     },
     AuditProbe {
         id: "audit_security_group_management",
@@ -195,6 +238,8 @@ pub const AUDIT_PROBES: [AuditProbe; 8] = [
         guid: "0cce9237-69ae-11d9-bed3-505054503030",
         required: BOTH,
         ism_ids: LOGGING,
+        baseline: HARDENING,
+        domain_controller_only: false,
     },
 ];
 
@@ -210,17 +255,21 @@ impl ComplianceProbe for AuditProbe {
     }
 
     fn collect(&self, ctx: &ProbeContext<'_>) -> Vec<ProbeResult> {
+        let mut description = format!(
+            "The \"{}\" audit subcategory audits {}",
+            self.name,
+            self.required.describe()
+        );
+        if let Some(baseline) = self.baseline {
+            description.push_str(&format!(", as {baseline} sets"));
+        }
+        description.push('.');
+        if self.domain_controller_only {
+            description.push_str(" It only produces events on a domain controller.");
+        }
         let mut result = ProbeResult {
             id: self.id.to_owned(),
-            description: format!(
-                "The \"{}\" audit subcategory audits {}.",
-                self.name,
-                if self.required.failure {
-                    "success and failure"
-                } else {
-                    "success"
-                }
-            ),
+            description,
             ism_ids: self.ism_ids.iter().map(|s| (*s).to_owned()).collect(),
             status: ProbeStatus::Fail,
             observed: serde_json::Map::new(),
@@ -229,6 +278,21 @@ impl ComplianceProbe for AuditProbe {
             user_sid: None,
             note: None,
         };
+        if self.domain_controller_only {
+            match domain_controller(ctx) {
+                Ok(true) => {}
+                Ok(false) => {
+                    result.status = ProbeStatus::NotApplicable;
+                    result.note = Some("This host is not a domain controller.".to_owned());
+                    return vec![result];
+                }
+                Err(note) => {
+                    result.status = ProbeStatus::Error;
+                    result.note = Some(note);
+                    return vec![result];
+                }
+            }
+        }
         match ctx.audit.subcategory(self.guid) {
             Ok(flags) => {
                 result
@@ -252,5 +316,29 @@ impl ComplianceProbe for AuditProbe {
             }
         }
         vec![result]
+    }
+}
+
+/// Whether the host is a domain controller, from the OS product type.
+/// `Err` carries the note when the role cannot be told.
+fn domain_controller(ctx: &ProbeContext<'_>) -> Result<bool, String> {
+    let source = format!("HKLM\\{}\\ProductType", os_ids::PRODUCT_OPTIONS);
+    match ctx
+        .registry
+        .value(Hive::LocalMachine, os_ids::PRODUCT_OPTIONS, "ProductType")
+    {
+        Ok(Some(RegistryValue::String(t))) if t.eq_ignore_ascii_case("LanmanNT") => Ok(true),
+        Ok(Some(RegistryValue::String(t)))
+            if t.eq_ignore_ascii_case("WinNT") || t.eq_ignore_ascii_case("ServerNT") =>
+        {
+            Ok(false)
+        }
+        Ok(Some(_)) => Err(format!(
+            "Could not tell the host role: {source} has an unknown value."
+        )),
+        Ok(None) => Err(format!(
+            "Could not tell the host role: {source} is missing."
+        )),
+        Err(e) => Err(format!("Could not tell the host role: {source}: {e}.")),
     }
 }

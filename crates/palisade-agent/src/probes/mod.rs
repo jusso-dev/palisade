@@ -16,10 +16,11 @@
 //! new check needs no new code. Each result names the exact source it was
 //! read from, so the evidence shows *how* a value was obtained.
 //!
-//! [`subsystem::ComplianceSubsystem`] runs the catalogue at agent start,
-//! every [`DEFAULT_INTERVAL_HOURS`] hours (configurable) and on demand, and
-//! offers one `compliance.probe.result` event per result to the event
-//! pipeline. The pipeline hash-chains the events and uploads them over the
+//! [`subsystem::ComplianceSubsystem`] runs the catalogue at agent start and
+//! every [`DEFAULT_INTERVAL_HOURS`] hours (the install-time
+//! `compliance.interval_hours`), and offers one `compliance.probe.result`
+//! event per result to the event pipeline. There is no operator trigger for
+//! an on-demand run yet. The pipeline hash-chains the events and uploads them over the
 //! device-authenticated channel, which is what binds them to the agent.
 
 #![forbid(unsafe_code)]
@@ -130,7 +131,7 @@ impl ProbeResult {
                 .flatten(),
             status: Some(self.status),
             expected: JsonValue::new(self.expected.clone()).ok(),
-            observed: JsonValue::new(serde_json::Value::Object(self.observed.clone())).ok(),
+            observed: JsonValue::new(bounded_observed(&self.observed)).ok(),
             detail: Description::new(clip(&detail, 1024)).ok(),
         });
         event.user = self
@@ -142,6 +143,142 @@ impl ProbeResult {
                 ..User::default()
             });
         Some(event)
+    }
+}
+
+/// Key in bounded evidence listing the observations that were cut short.
+pub const TRUNCATED_KEY: &str = "_evidence_truncated";
+/// Key in bounded evidence listing the observations that were left out.
+pub const OMITTED_KEY: &str = "_evidence_omitted";
+/// Nodes kept back for the truncated and omitted lists.
+const MARKER_NODES: usize = 2 * (MARKER_ITEMS + 2);
+/// Most keys named in each marker list; the rest are counted.
+const MARKER_ITEMS: usize = 16;
+/// Deepest nesting kept inside one observation (the evidence map adds one).
+const MAX_OBSERVED_DEPTH: usize = JsonValue::MAX_DEPTH - 2;
+
+/// The observed evidence, cut to fit a [`JsonValue`]: long strings and
+/// keys are clipped, long arrays and deep values are cut, and observations
+/// that no longer fit are left out. Smaller observations are kept first, so
+/// one oversized observation does not lose the others. Keys of observations cut short are listed
+/// under [`TRUNCATED_KEY`], keys left out under [`OMITTED_KEY`].
+#[must_use]
+pub fn bounded_observed(
+    observed: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    // The root object is one node; the marker lists are kept back.
+    let mut budget = JsonValue::MAX_NODES - 1 - MARKER_NODES;
+    let mut out = serde_json::Map::new();
+    let mut truncated = Vec::new();
+    let mut omitted = Vec::new();
+    let mut by_size: Vec<_> = observed.iter().collect();
+    by_size.sort_by_key(|(_, v)| node_count(v));
+    for (key, value) in by_size {
+        let bounded_key = clip(key, JsonValue::MAX_KEY);
+        if budget == 0 {
+            omitted.push(bounded_key);
+            continue;
+        }
+        let mut cut = bounded_key.len() != key.len();
+        let value = bound(value, 1, &mut budget, &mut cut);
+        if cut {
+            truncated.push(bounded_key.clone());
+        }
+        out.insert(bounded_key, value);
+    }
+    for (marker, keys) in [(TRUNCATED_KEY, truncated), (OMITTED_KEY, omitted)] {
+        if !keys.is_empty() {
+            out.insert(marker.to_owned(), marker_list(keys));
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
+/// How many [`JsonValue`] nodes `value` holds, saturating.
+fn node_count(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .fold(1_usize, |n, v| n.saturating_add(node_count(v))),
+        serde_json::Value::Object(map) => map
+            .values()
+            .fold(1_usize, |n, v| n.saturating_add(node_count(v))),
+        _ => 1,
+    }
+}
+
+/// At most [`MARKER_ITEMS`] keys, then a count of the rest.
+fn marker_list(mut keys: Vec<String>) -> serde_json::Value {
+    let more = keys.len().saturating_sub(MARKER_ITEMS);
+    keys.truncate(MARKER_ITEMS);
+    let mut items: Vec<serde_json::Value> = keys
+        .into_iter()
+        .map(|k| serde_json::Value::String(clip(&k, JsonValue::MAX_STRING)))
+        .collect();
+    if more > 0 {
+        items.push(serde_json::Value::String(format!("and {more} more")));
+    }
+    serde_json::Value::Array(items)
+}
+
+/// `value` within the node `budget` (at least one node is left on entry),
+/// at nesting `depth`. Sets `cut` when anything was clipped or dropped.
+fn bound(
+    value: &serde_json::Value,
+    depth: usize,
+    budget: &mut usize,
+    cut: &mut bool,
+) -> serde_json::Value {
+    use serde_json::Value;
+    *budget = budget.saturating_sub(1);
+    match value {
+        Value::String(s) => {
+            let clipped = clip(s, JsonValue::MAX_STRING);
+            if clipped.len() != s.len() {
+                *cut = true;
+            }
+            Value::String(clipped)
+        }
+        Value::Array(_) | Value::Object(_) if depth >= MAX_OBSERVED_DEPTH => {
+            *cut = true;
+            Value::String("nested too deeply; left out".to_owned())
+        }
+        Value::Array(items) => {
+            let mut kept = Vec::new();
+            for item in items {
+                if *budget == 0 {
+                    *cut = true;
+                    break;
+                }
+                kept.push(bound(item, depth + 1, budget, cut));
+            }
+            Value::Array(kept)
+        }
+        Value::Object(map) => {
+            let mut kept = serde_json::Map::new();
+            for (k, v) in map {
+                if *budget == 0 {
+                    *cut = true;
+                    break;
+                }
+                let key = clip(k, JsonValue::MAX_KEY);
+                if key.len() != k.len() {
+                    *cut = true;
+                }
+                kept.insert(key, bound(v, depth + 1, budget, cut));
+            }
+            Value::Object(kept)
+        }
+        // Events carry integers only and no null.
+        Value::Null => {
+            *cut = true;
+            Value::String("null; left out".to_owned())
+        }
+        Value::Number(n) if !(n.is_i64() || n.is_u64()) => {
+            *cut = true;
+            Value::String(n.to_string())
+        }
+        other => other.clone(),
     }
 }
 

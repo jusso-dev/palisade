@@ -402,6 +402,9 @@ impl ConfigSubsystem {
                 "runtime sizes or log rotation changed; they apply when the agent restarts"
             );
         }
+        if next.config.compliance != previous.config.compliance {
+            tracing::warn!("compliance probe settings changed; they apply when the agent restarts");
+        }
         if next.config.log_level != previous.config.log_level {
             set_log_level(next.config.log_level);
         }
@@ -789,6 +792,9 @@ fn with_events(
         health,
     ];
     // Endpoint compliance probes (#210): read-only, Windows OS backends.
+    // `[compliance]` is install-time only (overrides and policy cannot set
+    // it), so the loaded file is the effective value; a reload that changes
+    // it warns and applies at restart.
     #[cfg(windows)]
     if monitor_os && loaded.config.compliance.enabled {
         subsystems.push(Arc::new(

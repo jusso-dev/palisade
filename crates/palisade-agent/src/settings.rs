@@ -110,7 +110,6 @@ struct PolicySettingsToml {
     runtime: Option<crate::config::RuntimeLayer>,
     log: Option<crate::config::LogLayer>,
     local_events: Option<crate::config::LocalEventsLayer>,
-    compliance: Option<crate::config::ComplianceLayer>,
 }
 
 impl PolicySettings {
@@ -179,7 +178,8 @@ impl PolicySettings {
                 log: parsed.log,
                 local_events: parsed.local_events,
                 capture_station: None,
-                compliance: parsed.compliance,
+                // Install-time only (#210): not policy-delivered.
+                compliance: None,
             },
             allow_local_overrides: parsed.allow_local_overrides,
             advanced: parsed.advanced,
@@ -340,13 +340,14 @@ pub fn resolve(
                 if layer.policy.is_some()
                     || layer.tamper.is_some()
                     || layer.offline.is_some()
+                    || layer.compliance.is_some()
                     || layer
                         .inventory
                         .as_ref()
                         .is_some_and(|i| i.clone_mode.is_some()) =>
             {
                 OverrideStatus::Invalid(
-                    "policy cache protection, offline mode, and inventory clone_mode must be set in the install configuration".into(),
+                    "policy cache protection, offline mode, compliance probe settings, and inventory clone_mode must be set in the install configuration".into(),
                 )
             }
             Ok(layer) => {
@@ -448,6 +449,14 @@ fn file_sources(base: &LoadedConfig) -> Vec<&'static str> {
     check(
         c.log_files.file_size_mib != d.log_files.file_size_mib,
         "log.file_size_mib",
+    );
+    check(
+        c.compliance.enabled != d.compliance.enabled,
+        "compliance.enabled",
+    );
+    check(
+        c.compliance.interval_hours != d.compliance.interval_hours,
+        "compliance.interval_hours",
     );
     keys
 }
@@ -587,6 +596,11 @@ impl Effective {
             (
                 "local_events.max_file_bytes",
                 c.local_events.max_file_bytes.to_string(),
+            ),
+            ("compliance.enabled", c.compliance.enabled.to_string()),
+            (
+                "compliance.interval_hours",
+                c.compliance.interval_hours.to_string(),
             ),
         ];
         let mut out = String::new();
@@ -867,6 +881,46 @@ mod tests {
         assert_eq!(eff.sources["safe_mode_behaviour"], Source::File);
         assert_eq!(eff.sources["log.level"], Source::Override);
         assert!(!eff.sources.contains_key("log.files"));
+    }
+
+    #[test]
+    fn compliance_settings_are_install_time_only() {
+        // The install file sets them, and `config show` reports its source.
+        let installed = base("[compliance]\nenabled = false\ninterval_hours = 24\n");
+        let allowed = PolicySettings {
+            allow_local_overrides: true,
+            ..PolicySettings::default()
+        };
+        let eff = resolve(&installed, Some(&allowed), None);
+        assert!(!eff.config.compliance.enabled);
+        assert_eq!(eff.config.compliance.interval_hours, 24);
+        assert_eq!(eff.sources["compliance.enabled"], Source::File);
+        assert!(
+            eff.render()
+                .contains("compliance.interval_hours = 24  # file"),
+            "{}",
+            eff.render()
+        );
+
+        // A local override cannot change them: the whole file is rejected,
+        // so the effective value is the one the scheduler uses.
+        let eff = resolve(
+            &installed,
+            Some(&allowed),
+            Some(&overrides(
+                "[compliance]\nenabled = true\n[log]\nlevel = \"trace\"\n",
+                true,
+            )),
+        );
+        assert!(
+            matches!(eff.overrides, OverrideStatus::Invalid(ref e) if e.contains("compliance"))
+        );
+        assert!(!eff.config.compliance.enabled);
+        assert_eq!(eff.config.log_level, base("").config.log_level);
+        assert_eq!(eff.sources["compliance.enabled"], Source::File);
+
+        // Policy-delivered settings cannot carry them.
+        assert!(PolicySettings::from_toml("[compliance]\nenabled = false\n").is_err());
     }
 
     #[test]

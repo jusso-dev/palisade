@@ -435,13 +435,15 @@ pub struct AgentConfig {
     pub compliance: ComplianceConfig,
 }
 
-/// Endpoint compliance probe settings (#210).
+/// Endpoint compliance probe settings (#210). Install-time only: local
+/// overrides that set them are rejected, policy-delivered settings cannot
+/// carry them, and a changed install file applies when the agent restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComplianceConfig {
     /// Whether the probes run at all.
     pub enabled: bool,
-    /// Hours between scheduled runs, `1..=168`. The probes also run at start
-    /// and on demand.
+    /// Hours between scheduled runs, `1..=168`. The probes also run at
+    /// agent start.
     pub interval_hours: u32,
 }
 
@@ -500,7 +502,7 @@ pub struct ConfigLayer {
     pub local_events: Option<LocalEventsLayer>,
     /// `capture_station`.
     pub capture_station: Option<bool>,
-    /// `[compliance]` (#210).
+    /// `[compliance]` (#210, install-time only).
     pub compliance: Option<ComplianceLayer>,
 }
 
