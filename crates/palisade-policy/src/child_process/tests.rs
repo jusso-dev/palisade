@@ -861,3 +861,428 @@ fn lint_quiet_on_defaults() {
     assert!(lint_child_process(&ChildProcessSection::default()).is_empty());
     assert!(lint_app_interaction(&AppInteractionSection::default()).is_empty());
 }
+
+// --- Edge cases: tokens, effects, compile limits, matchers -----------------------
+
+fn no_library(entries: Vec<ControlEntry>) -> ChildProcessSection {
+    ChildProcessSection {
+        entries,
+        library: LibrarySelection {
+            enabled: false,
+            ..LibrarySelection::default()
+        },
+        ..ChildProcessSection::default()
+    }
+}
+
+#[test]
+fn event_tokens() {
+    assert_eq!(
+        [
+            BrokerKind::Wmi,
+            BrokerKind::TaskScheduler,
+            BrokerKind::Com,
+            BrokerKind::ShellExecute,
+        ]
+        .map(BrokerKind::as_str),
+        ["wmi", "task_scheduler", "com", "shell_execute"]
+    );
+    assert_eq!(
+        [
+            EntryAction::Allow,
+            EntryAction::Audit,
+            EntryAction::Deny,
+            EntryAction::DenyAndKillParent,
+        ]
+        .map(EntryAction::as_str),
+        ["allow", "audit", "deny", "deny_and_kill_parent"]
+    );
+    assert_eq!(
+        [Depth::Immediate, Depth::AnyDescendant].map(Depth::as_str),
+        ["immediate", "any_descendant"]
+    );
+    assert_eq!(
+        [
+            InteractionOp::Spawn,
+            InteractionOp::Terminate,
+            InteractionOp::VmRead,
+            InteractionOp::VmWrite,
+            InteractionOp::VmOperation,
+            InteractionOp::CreateThread,
+            InteractionOp::SendInput,
+            InteractionOp::PostMessage,
+        ]
+        .map(InteractionOp::as_str),
+        [
+            "spawn",
+            "terminate",
+            "vm_read",
+            "vm_write",
+            "vm_operation",
+            "create_thread",
+            "send_input",
+            "post_message",
+        ]
+    );
+    assert_eq!(ChildProcessPolicy::library_version(), LIBRARY_VERSION);
+}
+
+#[test]
+fn effect_under_every_mode() {
+    let allow = default_policy().evaluate(&launch(
+        r"C:\Windows\explorer.exe",
+        r"C:\Windows\notepad.exe",
+        "notepad",
+    ));
+    assert_eq!(allow.action, EntryAction::Allow);
+    for mode in [Mode::Disabled, Mode::Audit, Mode::Enforce] {
+        assert_eq!(allow.effect(mode), Effect::Allowed, "{mode:?}");
+    }
+    let deny = default_policy().evaluate(&launch(WORD, CMD, "cmd.exe /c whoami"));
+    assert_eq!(deny.effect(Mode::Disabled), Effect::Allowed);
+    assert_eq!(deny.effect(Mode::Monitor), Effect::Audited);
+    assert_eq!(deny.effect(Mode::Learning), Effect::Audited);
+}
+
+#[test]
+fn image_facts_from_a_process_ancestor() {
+    let a = crate::context::ProcessAncestor {
+        path: Some(WORD.to_owned()),
+        file_name: Some("WINWORD.EXE".to_owned()),
+        sha256: Some("ab".repeat(32)),
+        publisher: Some("O=Example Corp".to_owned()),
+    };
+    let f = ImageFacts::from(&a);
+    assert_eq!(f.path.as_deref(), Some(WORD));
+    assert_eq!(f.name().as_deref(), Some("winword.exe"));
+    assert_eq!(f.sha256, a.sha256);
+    assert_eq!(f.publisher, a.publisher);
+    assert_eq!(f.product, None);
+}
+
+#[test]
+fn more_compile_errors() {
+    let bad = |section: ChildProcessSection| ChildProcessPolicy::compile(&section).unwrap_err();
+
+    let e = bad(no_library(vec![entry("  ", EntryAction::Deny, &["x.exe"])]));
+    assert!(e.message.contains("no ID"), "{e}");
+
+    let mut p = entry("bad-parent", EntryAction::Deny, &["x.exe"]);
+    p.parent_match = Some(ImageMatch::default());
+    let e = bad(no_library(vec![p]));
+    assert_eq!(e.entry, "bad-parent");
+    assert!(e.message.starts_with("parent_match:"), "{e}");
+    assert_eq!(
+        e.to_string(),
+        format!("entry `bad-parent`: {}", e.message),
+        "Display names the entry"
+    );
+
+    let many = (0..=model::MAX_ENTRIES)
+        .map(|i| entry(&format!("e{i}"), EntryAction::Deny, &["x.exe"]))
+        .collect();
+    assert!(bad(no_library(many)).message.contains("entries"));
+
+    let mut o = entry("o", EntryAction::Allow, &["cmd.exe"]);
+    o.overrides_library = vec!["no_such_rule".to_owned()];
+    let e = bad(no_library(vec![o]));
+    assert!(
+        e.message.contains("unknown library rule `no_such_rule`"),
+        "{e}"
+    );
+
+    let mut c = entry("empty-cmdline", EntryAction::Deny, &["x.exe"]);
+    c.cmdline_match = Some(CmdlineMatch {
+        case_sensitive: true,
+        ..CmdlineMatch::default()
+    });
+    assert!(bad(no_library(vec![c])).message.contains("empty"));
+
+    let mut big = entry("big-regex", EntryAction::Deny, &["x.exe"]);
+    big.cmdline_match = Some(CmdlineMatch {
+        regex: vec![r"\w{5000}".to_owned()],
+        ..CmdlineMatch::default()
+    });
+    let e = bad(no_library(vec![big]));
+    assert!(e.message.contains("too large"), "{e}");
+}
+
+#[test]
+fn image_match_value_limits() {
+    let compile = |m: ImageMatch| {
+        ChildProcessPolicy::compile(&no_library(vec![ControlEntry::new(
+            "m",
+            EntryAction::Deny,
+            m,
+        )]))
+    };
+    let e = compile(ImageMatch::names(
+        (0..=model::MAX_VALUES).map(|i| format!("{i}.exe")),
+    ))
+    .unwrap_err();
+    assert!(e.message.contains("more than"), "{e}");
+    let e = compile(ImageMatch::names(["a".repeat(model::MAX_VALUE_CHARS + 1)])).unwrap_err();
+    assert!(e.message.contains("longer than"), "{e}");
+    let e = compile(ImageMatch::names([" "])).unwrap_err();
+    assert!(e.message.contains("empty value"), "{e}");
+    let e = compile(ImageMatch {
+        product: Some("Updater".to_owned()),
+        ..ImageMatch::default()
+    })
+    .unwrap_err();
+    assert!(e.message.contains("needs `publisher`"), "{e}");
+    let e = compile(ImageMatch {
+        sha256: vec!["not-a-digest".to_owned()],
+        ..ImageMatch::default()
+    })
+    .unwrap_err();
+    assert!(e.message.contains("SHA-256"), "{e}");
+}
+
+#[test]
+fn sha256_publisher_and_product_matching() {
+    let digest = "AB".repeat(32);
+    let by_hash = ControlEntry::new(
+        "deny-hash",
+        EntryAction::Deny,
+        ImageMatch {
+            sha256: vec![format!(" {digest} ")],
+            ..ImageMatch::default()
+        },
+    );
+    let by_signer = ControlEntry::new(
+        "deny-signed-tool",
+        EntryAction::Deny,
+        ImageMatch {
+            publisher: Some("O=Example Corp*".to_owned()),
+            product: Some("Remote*".to_owned()),
+            ..ImageMatch::default()
+        },
+    );
+    let p = ChildProcessPolicy::compile(&no_library(vec![by_hash, by_signer])).unwrap();
+    let decide = |child: ImageFacts| {
+        p.evaluate(&LaunchRequest {
+            parent: img(r"C:\Windows\explorer.exe"),
+            child,
+            ..LaunchRequest::default()
+        })
+    };
+
+    let mut f = img(r"C:\Tools\x.exe");
+    assert!(!decide(f.clone()).blocks(), "unknown facts never match");
+    f.sha256 = Some("ab".repeat(32));
+    assert_eq!(decide(f.clone()).rule_id.as_deref(), Some("deny-hash"));
+    f.sha256 = Some("cd".repeat(32));
+    assert!(!decide(f.clone()).blocks());
+
+    f.publisher = Some("O=Example Corp, C=AU".to_owned());
+    assert!(!decide(f.clone()).blocks(), "product unknown");
+    f.product = Some("remote desktop".to_owned());
+    assert_eq!(
+        decide(f.clone()).rule_id.as_deref(),
+        Some("deny-signed-tool")
+    );
+    f.product = Some("Updater".to_owned());
+    assert!(!decide(f.clone()).blocks());
+    f.publisher = Some("O=Other".to_owned());
+    f.product = Some("Remote".to_owned());
+    assert!(!decide(f).blocks());
+}
+
+#[test]
+fn user_match_by_sid_and_group() {
+    let mut e = entry("deny-for-user", EntryAction::Deny, &["x.exe"]);
+    e.user_match = Some(UserMatch {
+        sids: vec!["S-1-5-21-1-2-3-1001".to_owned()],
+        groups: vec!["S-1-5-32-545".to_owned()],
+        elevated: Some(false),
+        ..UserMatch::default()
+    });
+    let p = ChildProcessPolicy::compile(&no_library(vec![e])).unwrap();
+    let mut req = launch(r"C:\Windows\explorer.exe", r"C:\x.exe", "x");
+    req.user = UserContext {
+        sid: Some("s-1-5-21-1-2-3-1001".to_owned()),
+        groups: Some(vec!["S-1-1-0".to_owned(), "S-1-5-32-545".to_owned()]),
+        is_elevated: Some(false),
+        ..UserContext::default()
+    };
+    assert!(p.evaluate(&req).blocks());
+
+    let mut other_sid = req.clone();
+    other_sid.user.sid = Some("S-1-5-21-1-2-3-1002".to_owned());
+    assert!(!p.evaluate(&other_sid).blocks());
+    let mut no_group = req.clone();
+    no_group.user.groups = Some(vec!["S-1-1-0".to_owned()]);
+    assert!(!p.evaluate(&no_group).blocks());
+    let mut unknown = req.clone();
+    unknown.user.sid = None;
+    unknown.user.groups = None;
+    assert!(!p.evaluate(&unknown).blocks());
+    req.user.is_elevated = Some(true);
+    assert!(!p.evaluate(&req).blocks());
+
+    // A user match with only `elevated` is not empty.
+    assert!(
+        !UserMatch {
+            elevated: Some(true),
+            ..UserMatch::default()
+        }
+        .is_empty()
+    );
+}
+
+fn cmdline_policy(m: CmdlineMatch) -> ChildProcessPolicy {
+    let mut e = entry("deny", EntryAction::Deny, &["*"]);
+    e.cmdline_match = Some(m);
+    ChildProcessPolicy::compile(&no_library(vec![e])).unwrap()
+}
+
+fn blocks_line(p: &ChildProcessPolicy, child: &str, line: &str) -> bool {
+    p.evaluate(&launch(r"C:\Windows\explorer.exe", child, line))
+        .blocks()
+}
+
+#[test]
+fn cmdline_case_sensitive_contains_and_decoded_payload() {
+    let tool = r"C:\Tools\tool.exe";
+    let p = cmdline_policy(CmdlineMatch {
+        contains: vec!["Write-Host".to_owned()],
+        case_sensitive: true,
+        ..CmdlineMatch::default()
+    });
+    assert!(blocks_line(&p, tool, "tool Write-Host"));
+    assert!(!blocks_line(&p, tool, "tool write-host"));
+    // "Write-Host Hello", UTF-16LE base64: found in the decoded payload.
+    let enc = "powershell -enc VwByAGkAdABlAC0ASABvAHMAdAAgAEgAZQBsAGwAbwA=";
+    assert!(blocks_line(&p, PS, enc));
+    let lower = cmdline_policy(CmdlineMatch {
+        contains: vec!["write-host".to_owned()],
+        case_sensitive: true,
+        ..CmdlineMatch::default()
+    });
+    assert!(!blocks_line(&lower, PS, enc));
+}
+
+#[test]
+fn cmdline_not_contains() {
+    let p = cmdline_policy(CmdlineMatch {
+        not_contains: vec!["--safe-mode".to_owned()],
+        ..CmdlineMatch::default()
+    });
+    let tool = r"C:\Tools\tool.exe";
+    assert!(blocks_line(&p, tool, "tool --run"));
+    assert!(!blocks_line(&p, tool, "tool --run --SAFE-MODE"));
+}
+
+#[test]
+fn cmdline_args_in_order_case_sensitive() {
+    let p = cmdline_policy(CmdlineMatch {
+        args_in_order: vec!["/Run".to_owned(), "Fo?bar*".to_owned()],
+        case_sensitive: true,
+        ..CmdlineMatch::default()
+    });
+    let tool = r"C:\Tools\tool.exe";
+    assert!(blocks_line(&p, tool, "tool -Run x Foobar.txt"));
+    assert!(
+        !blocks_line(&p, tool, "tool -run x Foobar.txt"),
+        "switch case"
+    );
+    assert!(
+        !blocks_line(&p, tool, "tool -Run x foobar.txt"),
+        "literal case"
+    );
+    assert!(!blocks_line(&p, tool, "tool Foobar.txt -Run"), "order");
+}
+
+#[test]
+fn present_switch_skips_bare_dashes() {
+    let p = cmdline_policy(CmdlineMatch {
+        present: vec!["f".to_owned()],
+        ..CmdlineMatch::default()
+    });
+    let tool = r"C:\Tools\tool.exe";
+    assert!(!blocks_line(&p, tool, "tool - out"));
+    assert!(blocks_line(&p, tool, "tool - -f out"));
+}
+
+#[test]
+fn cmdline_runs_none_of_alone() {
+    let m = CmdlineMatch {
+        runs_none_of: vec!["*.bat".to_owned()],
+        ..CmdlineMatch::default()
+    };
+    assert!(!m.is_empty());
+    // Named `cmd.exe`: a `*` child would also match the segment itself.
+    let mut e = entry("deny-cmd-unless-batch", EntryAction::Deny, &["cmd.exe"]);
+    e.cmdline_match = Some(m);
+    let p = ChildProcessPolicy::compile(&no_library(vec![e])).unwrap();
+    assert!(blocks_line(&p, CMD, "cmd /c whoami"));
+    assert!(!blocks_line(&p, CMD, "cmd /c build.bat"));
+    let absent_only = CmdlineMatch {
+        absent: vec!["x".to_owned()],
+        ..CmdlineMatch::default()
+    };
+    assert!(!absent_only.is_empty());
+}
+
+#[test]
+fn app_interaction_target_command_line_and_default_deny() {
+    let mut e = ControlEntry::new(
+        "allow-browser-without-debugging",
+        EntryAction::Allow,
+        ImageMatch::names(["chrome.exe"]),
+    );
+    e.cmdline_match = Some(CmdlineMatch {
+        not_contains: vec!["--remote-debugging-port".to_owned()],
+        ..CmdlineMatch::default()
+    });
+    e.message = Some("ok".to_owned());
+    let p = AppInteractionPolicy::compile(&AppInteractionSection {
+        default: ListMode::DenyAllExcept,
+        entries: vec![e],
+    })
+    .unwrap();
+    let req = |line: Option<&str>| InteractionRequest {
+        op: InteractionOp::SendInput,
+        source: img(WORD),
+        source_ancestors: Vec::new(),
+        target: img(BROWSER),
+        target_command_line: line.map(str::to_owned),
+        user: UserContext::default(),
+    };
+    let ok = p.evaluate(&req(Some("chrome.exe --profile-directory=Default")));
+    assert_eq!(ok.action, EntryAction::Allow);
+    assert_eq!(
+        ok.rule_id.as_deref(),
+        Some("allow-browser-without-debugging")
+    );
+    assert_eq!(ok.message.as_deref(), Some("ok"));
+
+    for line in [Some("chrome.exe --remote-debugging-port=9222"), None] {
+        let d = p.evaluate(&req(line));
+        assert!(d.blocks(), "{line:?}");
+        assert_eq!(d.rule_id.as_deref(), Some("default"));
+        assert_eq!(d.source, RuleSource::Default);
+    }
+}
+
+#[test]
+fn lint_broad_allow_any_parent_and_app_interaction_deny_all() {
+    let w = lint_child_process(&ChildProcessSection {
+        entries: vec![entry("allow-all", EntryAction::Allow, &["*"])],
+        library: LibrarySelection {
+            rules: BTreeMap::from([("office_to_script_hosts".to_owned(), RuleState::Audit)]),
+            ..LibrarySelection::default()
+        },
+        ..ChildProcessSection::default()
+    });
+    assert_eq!(codes(&w), [LintCode::BroadAllowAnyParent]);
+    assert_eq!(w[0].entry.as_deref(), Some("allow-all"));
+
+    let w = lint_app_interaction(&AppInteractionSection {
+        default: ListMode::DenyAllExcept,
+        entries: vec![entry("deny-cmd", EntryAction::Deny, &["cmd.exe"])],
+    });
+    assert_eq!(codes(&w), [LintCode::DenyAllWithoutAllows]);
+    assert_eq!(w[0].section, "app_interaction");
+}

@@ -154,6 +154,24 @@ fn encoded_command_is_decoded_by_the_shared_parser() {
     assert_eq!(l.base().decoded_text.as_deref(), Some("whoami"));
 }
 
+#[test]
+fn powershell_inline_parameter_values() {
+    let l = parse("powershell -ExecutionPolicy:Bypass -NoProfile -File: x.ps1");
+    let sw: Vec<(&str, Option<&str>)> = l
+        .switches()
+        .iter()
+        .map(|s| (s.name.as_str(), s.value.as_deref()))
+        .collect();
+    assert_eq!(
+        sw,
+        [
+            ("executionpolicy", Some("Bypass")),
+            ("noprofile", None),
+            ("file", None),
+        ]
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
