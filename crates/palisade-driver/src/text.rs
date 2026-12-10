@@ -137,6 +137,6 @@ mod tests {
             r"a\Image File Execution Options\b",
             "image file execution options"
         ));
-        assert!(!contains_ignore_ascii_case("abc", "abd"));
+        assert!(!contains_ignore_ascii_case("abc", "abx"));
     }
 }
