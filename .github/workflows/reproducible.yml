@@ -1,0 +1,60 @@
+# Reproducible-build check (#226), on GitHub-hosted runners only. Builds the
+# release artefacts twice from one commit, removing the target directory in
+# between, and compares them file by file with
+# `cargo xtask release compare-builds`. Advisory: differences are warnings,
+# not failures, until the known non-determinism (docs/packaging.md#reproducibility)
+# is gone. The SBOMs are compared too and must match exactly.
+name: Reproducible builds
+
+on:
+  schedule:
+    # Weekly on Wednesday at 05:41 UTC.
+    - cron: "41 5 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x64
+          - os: windows-latest
+            name: windows-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      # No cache: both builds start from scratch, as a release build does.
+      - name: First build
+        shell: bash
+        run: |
+          cargo xtask dist --out "$RUNNER_TEMP/a/dist"
+          cargo xtask sbom --out "$RUNNER_TEMP/a/sbom"
+      - name: Remove the target directory
+        shell: bash
+        run: rm -rf target
+      - name: Second build
+        shell: bash
+        run: |
+          cargo xtask dist --out "$RUNNER_TEMP/b/dist"
+          cargo xtask sbom --out "$RUNNER_TEMP/b/sbom"
+      # The SBOMs are deterministic by construction, so they must match.
+      - name: The SBOMs match
+        shell: bash
+        run: cargo xtask release compare-builds "$RUNNER_TEMP/a/sbom" "$RUNNER_TEMP/b/sbom"
+      - name: Compare the builds (advisory)
+        shell: bash
+        run: cargo xtask release compare-builds --advisory "$RUNNER_TEMP/a/dist" "$RUNNER_TEMP/b/dist"

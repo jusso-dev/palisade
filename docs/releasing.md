@@ -361,7 +361,8 @@ pal update bundle export --repo tuf-repo --trusted-root 1.root.json \
 ```
 
 `.github/workflows/update-metadata.yml` runs daily on `ubuntu-latest` to re-verify the latest
-published release's SLSA provenance and CycloneDX SBOM attestations, and optionally refreshes the
+published release's SLSA provenance and CycloneDX SBOM attestations, regenerates its SBOMs from
+the tag and compares them byte for byte (`cargo xtask release verify-sboms`), and optionally refreshes the
 short-lived TUF `timestamp.json` role when `TUF_TIMESTAMP_REFRESH_ENABLED=true` is configured in
 the `release-signing` environment.
 
@@ -558,6 +559,11 @@ The `server` job writes the SBOMs (nothing is compiled, so one Linux job covers 
 `sign` lists them in `SHA256SUMS`, which the release key signs, and `provenance` attests each
 one against its artefact. `cargo xtask release provenance <dir>` fails the release if an SBOM is
 missing, malformed, for another version, or not in `SHA256SUMS`.
+
+Because the SBOMs are deterministic, anyone can check a published SBOM against the source: check
+out the release tag and run `cargo xtask release verify-sboms <dir>` on a directory holding the
+release's `*.cdx.json` files. It regenerates every SBOM and fails if any published one is missing
+or differs by a byte. `update-metadata.yml` does this nightly for the latest published release.
 
 ### Build provenance
 

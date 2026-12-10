@@ -531,6 +531,21 @@ pub enum ReleaseCommand {
         /// The directory with the release files
         dir: PathBuf,
     },
+    /// Regenerate the SBOMs from this checkout and check those in a directory match byte for byte
+    VerifySboms {
+        /// The directory with the release SBOMs
+        dir: PathBuf,
+    },
+    /// Compare two builds of one commit file by file; packages are known not to reproduce
+    CompareBuilds {
+        /// The first build's output directory
+        a: PathBuf,
+        /// The second build's output directory
+        b: PathBuf,
+        /// Report differences without failing (the reproducibility job is advisory)
+        #[arg(long)]
+        advisory: bool,
+    },
     /// Verify every signature in a directory, including inside packages
     Verify {
         /// The directory

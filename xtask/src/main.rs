@@ -792,6 +792,41 @@ fn run_release(command: cli::ReleaseCommand) -> ExitCode {
             .map(|n| {
                 println!("provenance: {n} SBOMs present and listed in SHA256SUMS");
             }),
+        R::VerifySboms { dir } => release::verify_sboms(&root, &dir).map(|n| {
+            println!("verify-sboms: {n} SBOMs match the ones this checkout generates");
+        }),
+        R::CompareBuilds { a, b, advisory } => release::reproducible::compare_dirs(&a, &b)
+            .and_then(|entries| {
+                print!("{}", release::reproducible::render(&entries));
+                let problems: Vec<&str> = entries
+                    .iter()
+                    .filter(|e| e.is_problem())
+                    .map(|e| e.path.as_str())
+                    .collect();
+                if problems.is_empty() {
+                    println!(
+                        "compare-builds: {} file(s) compared, no unexpected differences",
+                        entries.len()
+                    );
+                    Ok(())
+                } else if advisory {
+                    for path in &problems {
+                        println!(
+                            "::warning title=Not reproducible::{}",
+                            fuzz::escape_data(&format!(
+                                "{path} differs between two builds of one commit"
+                            ))
+                        );
+                    }
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{} file(s) differ between the builds: {}",
+                        problems.len(),
+                        problems.join(", ")
+                    ))
+                }
+            }),
         R::Verify {
             dir,
             allow_untimestamped,

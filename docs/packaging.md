@@ -118,9 +118,23 @@ cargo xtask dist --msi --out b
 fc /b a\palisade-0.1.0-x64\pal.exe b\palisade-0.1.0-x64\pal.exe
 ```
 
-The executables are expected to match; CI does not compare two builds yet. The packages are not: each build gets a new product code
-(see below), and the package database records its build time. Exact reproducibility of the
-package is a stretch goal.
+Or let xtask compare every file, recursively, by SHA-256:
+
+```sh
+cargo xtask release compare-builds a b
+```
+
+The executables, the server binary, the size reports and the SBOMs are expected to match. The
+packages are not: each build gets a new product code (see below), and the package database
+records its build time. `compare-builds` lists `*.msi` and `*.msi.sha256` as known
+non-deterministic and reports them without failing. Exact reproducibility of the package is a
+stretch goal.
+
+`.github/workflows/reproducible.yml` checks this weekly on `ubuntu-latest` (the server) and
+`windows-latest` (the x64 executables): it builds twice from one commit, removing `target/`
+in between, and compares. The SBOMs must match; the builds are compared with `--advisory`, so a
+difference is a warning annotation in the job summary rather than a failure, until the
+remaining non-determinism is understood (#226).
 
 ## Installer package
 

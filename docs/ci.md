@@ -172,6 +172,27 @@ only job that can mint an OIDC token, to sign the SBOM and build provenance atte
 same build, signing with a throwaway test CA, packaging and verification, with no secrets, no
 write access and no upload. Details: [releasing.md](releasing.md).
 
+### `update-metadata.yml` (daily at 04:23 UTC, and on demand)
+
+| Job | Runners | What it runs |
+|---|---|---|
+| `verify-attestations` | ubuntu-latest | `gh attestation verify` of the latest published release's packages: SLSA provenance and the CycloneDX SBOM attestation, signed by `release.yml` at the release tag, on GitHub-hosted runners only |
+| `verify-sboms` | ubuntu-latest | Checks out the latest release tag and runs `cargo xtask release verify-sboms` on the published `*.cdx.json` files |
+| `refresh-timestamp` | ubuntu-latest | Only when `TUF_TIMESTAMP_REFRESH_ENABLED` is `true`: refreshes and verifies the TUF `timestamp.json` role in the `release-signing` environment |
+| `report` | ubuntu-latest | On failure, opens an issue titled "Nightly release attestation check is failing" with the `area:security` label, or comments on the open one |
+
+With no published stable release yet, the verification jobs skip and pass. See
+[releasing.md](releasing.md#tuf-update-metadata-chain-and-air-gapped-bundles).
+
+### `reproducible.yml` (weekly on Wednesday at 05:41 UTC, and on demand)
+
+| Job | Runners | What it runs |
+|---|---|---|
+| `compare` | ubuntu-latest, windows-latest | `cargo xtask dist` and `cargo xtask sbom` twice from one commit, removing `target/` in between, then `cargo xtask release compare-builds`: the SBOMs must match; the builds are compared with `--advisory` |
+
+Advisory for now: a build difference is a warning annotation, not a failure. Packages are known
+not to reproduce. See [packaging.md](packaging.md#reproducibility).
+
 ### `fuzz.yml` (weekly on Sunday at 04:41 UTC, and on demand)
 
 | Job | Runners | What it runs |

@@ -71,8 +71,8 @@ mod tests {
     #[test]
     fn every_command_help_is_snapshotted() {
         let paths = command_paths();
-        // The top level, 34 commands and 27 sub-commands.
-        assert_eq!(paths.len(), 62, "{paths:?}");
+        // The top level, 34 commands and 29 sub-commands.
+        assert_eq!(paths.len(), 64, "{paths:?}");
         for path in paths {
             let name = if path.is_empty() {
                 "help".to_owned()
@@ -117,6 +117,15 @@ mod tests {
             &["docs", "check"],
             &["docs", "generate"],
             &["release", "provenance", "target/final"],
+            &["release", "verify-sboms", "/tmp/release-sboms"],
+            &["release", "compare-builds", "a/sbom", "b/sbom"],
+            &[
+                "release",
+                "compare-builds",
+                "--advisory",
+                "a/dist",
+                "b/dist",
+            ],
             &["sbom", "--target", "x86_64-pc-windows-msvc", "--out", "x"],
             &["deps-report"],
             &["vm", "scenarios"],

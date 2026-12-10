@@ -1,0 +1,21 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Compare two builds of one commit file by file; packages are known not to reproduce
+
+Usage: cargo xtask release compare-builds [OPTIONS] <A> <B>
+
+Arguments:
+  <A>
+          The first build's output directory
+
+  <B>
+          The second build's output directory
+
+Options:
+      --advisory
+          Report differences without failing (the reproducibility job is advisory)
+
+  -h, --help
+          Print help

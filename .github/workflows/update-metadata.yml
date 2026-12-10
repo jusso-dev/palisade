@@ -56,6 +56,39 @@ jobs:
             exit 1
           fi
 
+  # Regenerates the latest published release's CycloneDX SBOMs from its tag
+  # and checks the published ones match byte for byte: the SBOMs are
+  # deterministic, so a mismatch means a published SBOM does not describe
+  # the tagged source and Cargo.lock. Needs no secrets and writes nothing.
+  verify-sboms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Find the latest published release
+        id: latest
+        run: |
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          [ -n "$tag" ] || echo "No published stable release yet; skipping SBOM regeneration."
+      - if: steps.latest.outputs.tag != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: refs/tags/${{ steps.latest.outputs.tag }}
+      - if: steps.latest.outputs.tag != ''
+        run: rustup toolchain install
+      - name: Regenerate and compare the SBOMs
+        if: steps.latest.outputs.tag != ''
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: |
+          work="$RUNNER_TEMP/release-sboms"
+          mkdir -p "$work"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.cdx.json' --dir "$work"
+          cargo xtask release verify-sboms "$work"
+
   # Refreshes the short-lived TUF timestamp.json role when enabled via
   # TUF_TIMESTAMP_REFRESH_ENABLED=true and the release-signing environment.
   refresh-timestamp:
@@ -94,7 +127,7 @@ jobs:
   # Opens a tracking issue when the nightly check fails, or comments on the
   # existing one. Only this job can write issues; it runs no repository code.
   report:
-    needs: [verify-attestations]
+    needs: [verify-attestations, verify-sboms]
     if: failure()
     runs-on: ubuntu-latest
     timeout-minutes: 15
