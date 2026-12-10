@@ -14,6 +14,7 @@ pub mod exceptions;
 pub mod facts;
 pub mod hashset;
 pub mod hierarchy;
+pub mod interop;
 pub mod learning;
 pub mod lenient;
 pub mod library;

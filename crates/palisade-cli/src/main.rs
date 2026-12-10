@@ -20,6 +20,7 @@ mod os_ids;
 mod output;
 mod pki;
 mod policy;
+mod policy_convert;
 mod policy_lint;
 mod policy_validate;
 mod recommend;
@@ -569,6 +570,11 @@ enum PolicyCommand {
     },
     /// Evaluate events, file hashes, or paths against a policy with full decision traces.
     Test(Box<policy::TestArgs>),
+    /// Convert OS-native code integrity or legacy rule-collection XML, or a CSV,
+    /// JSON or hash list, into a draft policy with a fidelity report (#194).
+    Convert(Box<policy_convert::ConvertArgs>),
+    /// Export a policy as canonical YAML or as one CSV row per rule (#194).
+    Export(policy_convert::ExportArgs),
 }
 
 fn spawn_agent(args: &[OsString]) -> std::io::Result<ExitCode> {
@@ -910,6 +916,12 @@ fn main() -> ExitCode {
         Command::Policy {
             command: PolicyCommand::Test(args),
         } => policy::run(*args),
+        Command::Policy {
+            command: PolicyCommand::Convert(args),
+        } => policy_convert::run_convert(&args),
+        Command::Policy {
+            command: PolicyCommand::Export(args),
+        } => policy_convert::run_export(&args),
         Command::Native { command } => native::run(command),
         Command::Explain(args) => agent_command(
             "--explain",

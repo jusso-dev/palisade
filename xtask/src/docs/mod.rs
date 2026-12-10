@@ -170,6 +170,8 @@ pub const CLIS: &[(&str, &str, &[&[&str]])] = &[
             &["policy", "import"],
             &["policy", "validate"],
             &["policy", "test"],
+            &["policy", "convert"],
+            &["policy", "export"],
             &["native"],
             &["native", "ci"],
             &["native", "ci", "emit"],
