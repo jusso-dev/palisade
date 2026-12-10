@@ -143,11 +143,27 @@ pub enum EventType {
     DetectionServiceChanged,
     /// `script.host.activity`: A script interpreter logged module execution or host lifecycle activity (ISM-1623).
     ScriptHostActivity,
+    /// `web.denied`: Web control denied access to a web address and showed the block page (#184).
+    WebDenied,
+    /// `web.redirected`: Web control redirected a request for a web address (#184).
+    WebRedirected,
+    /// `web.allowed`: Web control allowed a request; sampled, and off by default (#184).
+    WebAllowed,
+    /// `web.request.created`: A user asked for access to a blocked web address from the block page (#184).
+    WebRequestCreated,
+    /// `browser.extension.blocked`: A browser extension that policy does not allow was removed or disabled (#184).
+    BrowserExtensionBlocked,
+    /// `browser.extension.allowed`: A browser extension that policy allows was first seen in a profile (#184).
+    BrowserExtensionAllowed,
+    /// `browser.extension.audited`: A browser extension would have been blocked, but extension control is in audit mode (#184).
+    BrowserExtensionAudited,
+    /// `browser.extension.tampered`: An allowed browser extension's files differ from its store package, so it was blocked (#184).
+    BrowserExtensionTampered,
 }
 
 impl EventType {
     /// Every registered type, in registry order.
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 76] = [
         Self::ExecDecision,
         Self::LibraryDecision,
         Self::DriverDecision,
@@ -216,6 +232,14 @@ impl EventType {
         Self::IdentityAccountChanged,
         Self::DetectionServiceChanged,
         Self::ScriptHostActivity,
+        Self::WebDenied,
+        Self::WebRedirected,
+        Self::WebAllowed,
+        Self::WebRequestCreated,
+        Self::BrowserExtensionBlocked,
+        Self::BrowserExtensionAllowed,
+        Self::BrowserExtensionAudited,
+        Self::BrowserExtensionTampered,
     ];
 
     /// The dotted name.
@@ -290,6 +314,14 @@ impl EventType {
             Self::IdentityAccountChanged => "identity.account.changed",
             Self::DetectionServiceChanged => "detection.service.changed",
             Self::ScriptHostActivity => "script.host.activity",
+            Self::WebDenied => "web.denied",
+            Self::WebRedirected => "web.redirected",
+            Self::WebAllowed => "web.allowed",
+            Self::WebRequestCreated => "web.request.created",
+            Self::BrowserExtensionBlocked => "browser.extension.blocked",
+            Self::BrowserExtensionAllowed => "browser.extension.allowed",
+            Self::BrowserExtensionAudited => "browser.extension.audited",
+            Self::BrowserExtensionTampered => "browser.extension.tampered",
         }
     }
 
@@ -365,6 +397,14 @@ impl EventType {
             Self::IdentityAccountChanged => Category::Identity,
             Self::DetectionServiceChanged => Category::Detection,
             Self::ScriptHostActivity => Category::Script,
+            Self::WebDenied => Category::Web,
+            Self::WebRedirected => Category::Web,
+            Self::WebAllowed => Category::Web,
+            Self::WebRequestCreated => Category::Web,
+            Self::BrowserExtensionBlocked => Category::Web,
+            Self::BrowserExtensionAllowed => Category::Web,
+            Self::BrowserExtensionAudited => Category::Web,
+            Self::BrowserExtensionTampered => Category::Web,
         }
     }
 
@@ -440,6 +480,14 @@ impl EventType {
             Self::IdentityAccountChanged => Severity::clamped(5),
             Self::DetectionServiceChanged => Severity::clamped(5),
             Self::ScriptHostActivity => Severity::clamped(2),
+            Self::WebDenied => Severity::clamped(4),
+            Self::WebRedirected => Severity::clamped(3),
+            Self::WebAllowed => Severity::clamped(1),
+            Self::WebRequestCreated => Severity::clamped(3),
+            Self::BrowserExtensionBlocked => Severity::clamped(5),
+            Self::BrowserExtensionAllowed => Severity::clamped(1),
+            Self::BrowserExtensionAudited => Severity::clamped(3),
+            Self::BrowserExtensionTampered => Severity::clamped(7),
         }
     }
 
@@ -515,6 +563,14 @@ impl EventType {
             Self::IdentityAccountChanged => &[FieldSet::Identity],
             Self::DetectionServiceChanged => &[],
             Self::ScriptHostActivity => &[],
+            Self::WebDenied => &[FieldSet::Network],
+            Self::WebRedirected => &[FieldSet::Network],
+            Self::WebAllowed => &[FieldSet::Network],
+            Self::WebRequestCreated => &[FieldSet::Network],
+            Self::BrowserExtensionBlocked => &[],
+            Self::BrowserExtensionAllowed => &[],
+            Self::BrowserExtensionAudited => &[],
+            Self::BrowserExtensionTampered => &[],
         }
     }
 
@@ -590,6 +646,14 @@ impl EventType {
             Self::IdentityAccountChanged => false,
             Self::DetectionServiceChanged => false,
             Self::ScriptHostActivity => false,
+            Self::WebDenied => false,
+            Self::WebRedirected => false,
+            Self::WebAllowed => true,
+            Self::WebRequestCreated => false,
+            Self::BrowserExtensionBlocked => false,
+            Self::BrowserExtensionAllowed => true,
+            Self::BrowserExtensionAudited => false,
+            Self::BrowserExtensionTampered => false,
         }
     }
 
@@ -665,6 +729,14 @@ impl EventType {
             Self::IdentityAccountChanged => SchemaVersion::new(1, 9, 0),
             Self::DetectionServiceChanged => SchemaVersion::new(1, 9, 0),
             Self::ScriptHostActivity => SchemaVersion::new(1, 9, 0),
+            Self::WebDenied => SchemaVersion::new(1, 11, 0),
+            Self::WebRedirected => SchemaVersion::new(1, 11, 0),
+            Self::WebAllowed => SchemaVersion::new(1, 11, 0),
+            Self::WebRequestCreated => SchemaVersion::new(1, 11, 0),
+            Self::BrowserExtensionBlocked => SchemaVersion::new(1, 11, 0),
+            Self::BrowserExtensionAllowed => SchemaVersion::new(1, 11, 0),
+            Self::BrowserExtensionAudited => SchemaVersion::new(1, 11, 0),
+            Self::BrowserExtensionTampered => SchemaVersion::new(1, 11, 0),
         }
     }
 
@@ -740,6 +812,14 @@ impl EventType {
             Self::IdentityAccountChanged => "A user account was created, modified, enabled, disabled, deleted or had its password changed (ISM-1650).",
             Self::DetectionServiceChanged => "An OS service was installed or had its startup configuration changed.",
             Self::ScriptHostActivity => "A script interpreter logged module execution or host lifecycle activity (ISM-1623).",
+            Self::WebDenied => "Web control denied access to a web address and showed the block page (#184).",
+            Self::WebRedirected => "Web control redirected a request for a web address (#184).",
+            Self::WebAllowed => "Web control allowed a request; sampled, and off by default (#184).",
+            Self::WebRequestCreated => "A user asked for access to a blocked web address from the block page (#184).",
+            Self::BrowserExtensionBlocked => "A browser extension that policy does not allow was removed or disabled (#184).",
+            Self::BrowserExtensionAllowed => "A browser extension that policy allows was first seen in a profile (#184).",
+            Self::BrowserExtensionAudited => "A browser extension would have been blocked, but extension control is in audit mode (#184).",
+            Self::BrowserExtensionTampered => "An allowed browser extension's files differ from its store package, so it was blocked (#184).",
         }
     }
 }

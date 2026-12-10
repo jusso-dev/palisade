@@ -2,7 +2,7 @@
 
 <!-- @generated from `registry.yaml`. Do not edit by hand. Regenerate with `PALISADE_BLESS=1 cargo test -p palisade-proto --lib registry`. -->
 
-Registry schema version 1.10.0.
+Registry schema version 1.11.0.
 
 | Type | Category | Default severity | Required field sets | Summarisable | Since | Description |
 |---|---|---|---|---|---|---|
@@ -74,3 +74,11 @@ Registry schema version 1.10.0.
 | `identity.account.changed` | `identity` | 5 | `identity` | no | 1.9.0 | A user account was created, modified, enabled, disabled, deleted or had its password changed (ISM-1650). |
 | `detection.service.changed` | `detection` | 5 | none | no | 1.9.0 | An OS service was installed or had its startup configuration changed. |
 | `script.host.activity` | `script` | 2 | none | no | 1.9.0 | A script interpreter logged module execution or host lifecycle activity (ISM-1623). |
+| `web.denied` | `web` | 4 | `network` | no | 1.11.0 | Web control denied access to a web address and showed the block page (#184). |
+| `web.redirected` | `web` | 3 | `network` | no | 1.11.0 | Web control redirected a request for a web address (#184). |
+| `web.allowed` | `web` | 1 | `network` | yes | 1.11.0 | Web control allowed a request; sampled, and off by default (#184). |
+| `web.request.created` | `web` | 3 | `network` | no | 1.11.0 | A user asked for access to a blocked web address from the block page (#184). |
+| `browser.extension.blocked` | `web` | 5 | none | no | 1.11.0 | A browser extension that policy does not allow was removed or disabled (#184). |
+| `browser.extension.allowed` | `web` | 1 | none | yes | 1.11.0 | A browser extension that policy allows was first seen in a profile (#184). |
+| `browser.extension.audited` | `web` | 3 | none | no | 1.11.0 | A browser extension would have been blocked, but extension control is in audit mode (#184). |
+| `browser.extension.tampered` | `web` | 7 | none | no | 1.11.0 | An allowed browser extension's files differ from its store package, so it was blocked (#184). |

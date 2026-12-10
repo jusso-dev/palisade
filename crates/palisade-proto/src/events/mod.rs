@@ -83,6 +83,10 @@
 //!
 //! Version 1.10.0 adds dated, bundle-bound trigger evidence to learning items.
 //!
+//! Version 1.11.0 adds the web control and browser governance event types
+//! (#184). It adds no fields, so the canonical form of an older event is
+//! unchanged.
+//!
 //! Readers are strict. They reject unknown fields and unknown enum values,
 //! because events are hash-chained (`seq`, `prev_hash`) and a reader that
 //! silently dropped a field it did not know would hide data from the chain's
@@ -146,7 +150,7 @@ pub use value::{
 };
 
 /// The event schema version this crate writes, and the newest it reads.
-pub const CURRENT: SchemaVersion = V1_10;
+pub const CURRENT: SchemaVersion = V1_11;
 
 /// The first version of the current major: every part of the schema that
 /// has no later `since` version is in it.
@@ -189,6 +193,11 @@ pub const V1_9: SchemaVersion = SchemaVersion::new(1, 9, 0);
 
 /// Schema version 1.10 adds the first witnessed Learning trigger.
 pub const V1_10: SchemaVersion = SchemaVersion::new(1, 10, 0);
+
+/// Schema version 1.11: the web control and browser governance event types
+/// (`web.denied`, `web.redirected`, `web.allowed`, `web.request.created`
+/// and `browser.extension.*`, #184).
+pub const V1_11: SchemaVersion = SchemaVersion::new(1, 11, 0);
 
 /// Most signatures recorded for one file or process image.
 pub const MAX_SIGNERS: usize = 64;

@@ -35,6 +35,7 @@ pub mod trace;
 pub mod trust;
 pub mod unknown;
 pub mod validate;
+pub mod web_control;
 
 #[cfg(test)]
 mod roundtrip_tests;

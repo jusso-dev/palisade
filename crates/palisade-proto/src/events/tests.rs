@@ -374,12 +374,12 @@ fn versions_are_checked_before_fields() {
         ));
     }
     assert!(matches!(
-        read("1.11.0"),
+        read("1.12.0"),
         Err(LoadError::NewerMinorVersion(_))
     ));
     for v in [
         "1.0.0", "1.0.1", "1.1.0", "1.1.7", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0",
-        "1.8.0", "1.9.0", "1.10.0",
+        "1.8.0", "1.9.0", "1.10.0", "1.11.0",
     ] {
         assert!(matches!(read(v), Err(LoadError::Json(_))), "{v}");
     }

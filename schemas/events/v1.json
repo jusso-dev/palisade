@@ -1234,7 +1234,15 @@
         "identity.privilege.assigned",
         "identity.account.changed",
         "detection.service.changed",
-        "script.host.activity"
+        "script.host.activity",
+        "web.denied",
+        "web.redirected",
+        "web.allowed",
+        "web.request.created",
+        "browser.extension.blocked",
+        "browser.extension.allowed",
+        "browser.extension.audited",
+        "browser.extension.tampered"
       ],
       "type": "string"
     },
@@ -5137,6 +5145,174 @@
       }
     },
     {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "web.denied"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "web"
+          }
+        },
+        "required": [
+          "network"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "web.redirected"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "web"
+          }
+        },
+        "required": [
+          "network"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "web.allowed"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "web"
+          }
+        },
+        "required": [
+          "network"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "web.request.created"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "web"
+          }
+        },
+        "required": [
+          "network"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "browser.extension.blocked"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "web"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "browser.extension.allowed"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "web"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "browser.extension.audited"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "web"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "browser.extension.tampered"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "web"
+          }
+        },
+        "required": []
+      }
+    },
+    {
       "else": {
         "required": [
           "prev_hash"
@@ -6263,6 +6439,36 @@
       "if": {
         "properties": {
           "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8|9|10)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "event_type": {
+            "not": {
+              "enum": [
+                "web.denied",
+                "web.redirected",
+                "web.allowed",
+                "web.request.created",
+                "browser.extension.blocked",
+                "browser.extension.allowed",
+                "browser.extension.audited",
+                "browser.extension.tampered"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
             "pattern": "^1\\.(0)\\.(0|[1-9][0-9]*)$"
           }
         },
@@ -6347,7 +6553,9 @@
               "storage.decision",
               "network.app.decision",
               "network.host.decision",
-              "web.decision"
+              "web.decision",
+              "web.allowed",
+              "browser.extension.allowed"
             ]
           },
           "outcome": {
@@ -6583,7 +6791,7 @@
     "schema_version": {
       "$ref": "#/$defs/SchemaVersion",
       "description": "The schema version of this event.",
-      "pattern": "^1\\.(0|1|2|3|4|5|6|7|8|9|10)\\.(0|[1-9][0-9]*)$"
+      "pattern": "^1\\.(0|1|2|3|4|5|6|7|8|9|10|11)\\.(0|[1-9][0-9]*)$"
     },
     "script": {
       "$ref": "#/$defs/Script",
@@ -6643,5 +6851,5 @@
   ],
   "title": "Palisade canonical event",
   "type": "object",
-  "x-schema-version": "1.10.0"
+  "x-schema-version": "1.11.0"
 }
