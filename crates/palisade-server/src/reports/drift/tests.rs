@@ -231,17 +231,18 @@ fn unreconciled_fim_changes_join_the_report() {
         },
     ];
     let opts = Options::default();
-    let f = fim_findings(&fim, device(1), &opts);
+    let f = fim_findings(&fim, device(1), &opts).findings;
     assert_eq!(f.len(), 2);
-    assert_eq!(
-        f[0].severity,
-        Severity::High,
-        "user-writable addition first"
-    );
-    assert_eq!(f[0].change, Change::Added);
-    assert_eq!(f[1].reference.as_ref().map(|e| e.sha256), Some(sha(2)));
+    // The baseline classification: an unsigned program that changed in a
+    // protected location is critical, above the user-writable addition.
+    assert_eq!(f[0].severity, Severity::Critical);
+    assert_eq!(f[0].change, Change::Changed);
+    assert_eq!(f[0].reference.as_ref().map(|e| e.sha256), Some(sha(2)));
+    assert_eq!(f[1].severity, Severity::High);
+    assert_eq!(f[1].change, Change::Added);
+    assert!(f[1].reasons.iter().any(|r| r.contains("non-administrator")));
 
-    merge_fim(&mut run, &fim, &opts);
+    assert!(merge_fim(&mut run, &fim, &opts).is_empty());
     let d = &run.devices[0];
     assert_eq!((d.added, d.changed), (1, 1));
     assert_eq!(d.metrics.drift, 2);
@@ -328,7 +329,151 @@ fn drift_properties_hold_over_generated_fleets() {
         );
         // Merging no FIM changes changes nothing.
         let mut merged = run.clone();
-        merge_fim(&mut merged, &[], &Options::default());
+        assert!(merge_fim(&mut merged, &[], &Options::default()).is_empty());
         assert_eq!(merged.totals, run.totals);
     }
+}
+
+fn fim(n: u8, path: &str, change: Change, kind: FileKind, writable: Option<bool>) -> FimChange {
+    FimChange {
+        host: device(1),
+        at: at(D - 1),
+        path: path.into(),
+        change,
+        sha256: (change != Change::Missing).then(|| sha(n)),
+        previous_sha256: (change != Change::Added).then(|| sha(n.wrapping_add(100))),
+        kind,
+        user_writable: writable,
+        reconciled: false,
+    }
+}
+
+#[test]
+fn fim_findings_apply_the_report_filters() {
+    let other = fim(
+        50,
+        r"C:\Data\notes.txt",
+        Change::Added,
+        FileKind::Other,
+        None,
+    );
+    let gone = fim(
+        51,
+        r"C:\Tools\old.exe",
+        Change::Missing,
+        FileKind::Exe,
+        None,
+    );
+    let exe = fim(
+        52,
+        r"C:\Tools\new.exe",
+        Change::Added,
+        FileKind::Exe,
+        Some(false),
+    );
+    let changes = [other, gone, exe];
+    let golden = golden_image(uuid(1), Thresholds::default(), uuid(2), at(0), "t");
+    let f = fim_findings(&changes, device(1), &golden.options).findings;
+    assert!(f.iter().all(|x| x.entry().unwrap().kind != FileKind::Other));
+    assert_eq!(f.len(), 2, "executables only, removals kept");
+    let daily = daily(
+        Target::All,
+        ReferenceSpec::Baseline { id: uuid(1) },
+        uuid(3),
+        at(0),
+        "t",
+    );
+    let f = fim_findings(&changes, device(1), &daily.options).findings;
+    assert!(
+        f.iter().all(|x| x.change != Change::Missing),
+        "no deletions"
+    );
+    assert!(
+        f.iter()
+            .any(|x| x.change == Change::Added && x.entry().unwrap().kind == FileKind::Exe)
+    );
+    // Default filters keep the executable addition.
+    let f = fim_findings(&changes, device(1), &Options::default()).findings;
+    assert_eq!(f.len(), 3);
+}
+
+#[test]
+fn fim_severity_is_the_baseline_classification() {
+    let driver = fim(
+        60,
+        r"C:\Drivers\x.sys",
+        Change::Added,
+        FileKind::Driver,
+        Some(false),
+    );
+    let gone = fim(
+        61,
+        r"C:\Tools\old.exe",
+        Change::Missing,
+        FileKind::Exe,
+        Some(false),
+    );
+    let f = fim_findings(&[driver, gone], device(1), &Options::default()).findings;
+    assert_eq!(
+        f[0].severity,
+        Severity::Critical,
+        "unsigned driver appeared"
+    );
+    assert_eq!(f[1].severity, Severity::Low, "a runnable file went missing");
+    let mut run = run_golden(0x75, D, &[host(1, golden_files())]);
+    let driver = fim(
+        60,
+        r"C:\Drivers\x.sys",
+        Change::Added,
+        FileKind::Driver,
+        Some(false),
+    );
+    merge_fim(&mut run, &[driver], &Options::default());
+    let risky = risky_additions(&run);
+    assert_eq!(risky[0].severity, Severity::Critical);
+    assert!(risky_additions_csv(&risky).contains("\"critical\""));
+}
+
+#[test]
+fn deletions_without_any_hash_are_reported_unsupported() {
+    let mut gone = fim(
+        70,
+        r"C:\Tools\old.exe",
+        Change::Missing,
+        FileKind::Exe,
+        None,
+    );
+    gone.previous_sha256 = None;
+    let f = fim_findings(std::slice::from_ref(&gone), device(1), &Options::default());
+    assert!(f.findings.is_empty());
+    assert_eq!(f.unsupported, [gone.clone()]);
+    let mut run = run_golden(0x76, D, &[host(1, golden_files())]);
+    let unsupported = merge_fim(&mut run, &[gone], &Options::default());
+    assert_eq!(unsupported.len(), 1);
+    assert!(run.partial);
+    assert!(run.devices[0].missing_unknown);
+}
+
+#[test]
+fn merged_findings_and_devices_stay_most_severe_first() {
+    // Two clean hosts; host 2 gains a critical driver, host 1 a low change.
+    let mut run = run_golden(0x77, D, &[host(1, golden_files()), host(2, golden_files())]);
+    let mut low = fim(80, r"C:\Tools\a.exe", Change::Missing, FileKind::Exe, None);
+    let mut crit = fim(
+        81,
+        r"C:\Drivers\x.sys",
+        Change::Added,
+        FileKind::Driver,
+        None,
+    );
+    let mut low2 = fim(82, r"C:\Tools\b.exe", Change::Missing, FileKind::Exe, None);
+    low.host = device(1);
+    crit.host = device(2);
+    low2.host = device(2);
+    merge_fim(&mut run, &[low, low2, crit], &Options::default());
+    assert_eq!(run.devices[0].device, device(2), "most drift first");
+    let sev: Vec<Severity> = run.devices[0].findings.iter().map(|f| f.severity).collect();
+    let mut sorted = sev.clone();
+    sorted.sort_by(|a, b| b.cmp(a));
+    assert_eq!(sev, sorted);
 }

@@ -367,10 +367,11 @@ fn unscanned_root_or_unknown_variable_is_unknown_never_safe() {
     ]);
     let r = assess(&d, &[s]);
     assert!(r.rules.iter().all(|x| x.verdict == Verdict::Unknown));
-    // No scans at all.
+    // No scans at all: no evidence, so neither control is assessed.
     let r = assess(&d, &[]);
     assert!(r.rules.iter().all(|x| x.verdict == Verdict::Unknown));
-    assert_eq!(ism_inputs(&r)[0].effectiveness, Effectiveness::Effective);
+    assert_eq!(ism_inputs(&r)[0].effectiveness, Effectiveness::NotAssessed);
+    assert_eq!(ism_inputs(&r)[1].effectiveness, Effectiveness::NotAssessed);
 }
 
 #[test]
@@ -481,13 +482,14 @@ fn broad_windir_allow_needs_known_writable_exceptions() {
     let folders: Vec<&str> = missing.iter().map(|m| m.folder.as_str()).collect();
     assert!(!folders.contains(&"Temp"), "carved out by the allow itself");
     assert!(!folders.contains(&r"System32\Tasks"), "denied");
+    // A deny of the `Platform` instance does not cover the `Vendor` one.
     assert!(
-        !folders.contains(&r"System32\*\Crypto\RSA\MachineKeys"),
-        "denied"
+        folders.contains(&r"System32\*\Crypto\RSA\MachineKeys"),
+        "one instance does not cover the class"
     );
     assert!(folders.contains(&r"System32\spool\drivers\color"));
     assert!(folders.contains(&"tracing"));
-    assert_eq!(missing.len(), KNOWN_WRITABLE_SYSTEM_FOLDERS.len() - 3);
+    assert_eq!(missing.len(), KNOWN_WRITABLE_SYSTEM_FOLDERS.len() - 2);
     // A narrow allow needs none.
     let narrow = doc_with_one(r"%WINDIR%\System32\*");
     assert!(missing_system_exceptions(&narrow).is_empty());
@@ -528,8 +530,11 @@ fn schedule_full_weekly_rules_daily_and_acl_change_immediately() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].kind, ScanKind::AclChange);
     assert_eq!(jobs[0].paths, [r"C:\Tools"]);
-    // Once re-checked, the event is spent.
-    st.last_acl_check = Some(at(3_700));
+    // Once that folder is re-checked, the event is spent.
+    st.checked.push(FolderCheck {
+        at: at(3_700),
+        path: jobs[0].paths[0].clone(),
+    });
     assert!(plan(&sch, &st, &folders, at(3_800)).is_empty());
 
     // A day later: the path-rule re-check, folders de-duplicated.
@@ -551,7 +556,10 @@ fn acl_change_on_rule_folder_reverdicts_within_five_minutes() {
     let sch = ScanSchedule::default();
     assert!(sch.acl_change_within_secs <= 300);
     let d = doc(&[("0001", "path.full", "wildcard", r"C:\Tools\*")]);
-    let before = scan(vec![(r"C:\Tools", locked(SYSTEM))]);
+    let before = scan(vec![
+        (r"C:\", locked(SYSTEM)),
+        (r"C:\Tools", locked(SYSTEM)),
+    ]);
     assert_eq!(assess(&d, &[before]).rules[0].verdict, Verdict::Safe);
     let st = ScanState {
         last_full: Some(at(0)),
@@ -563,7 +571,11 @@ fn acl_change_on_rule_folder_reverdicts_within_five_minutes() {
     };
     let jobs = plan(&sch, &st, &rule_folders(&d), at(101));
     assert_eq!(jobs[0].kind, ScanKind::AclChange);
-    let mut after = scan(vec![(r"C:\Tools", root_folder())]);
+    assert_eq!(jobs[0].paths, [r"C:\Tools"], "the changed rule folder");
+    // The re-scan covers the folder the job named. This checks the job is
+    // chosen at once; that it runs within five minutes is the agent's.
+    let target = jobs[0].paths[0].as_str();
+    let mut after = scan(vec![(r"C:\", locked(SYSTEM)), (target, root_folder())]);
     after.kind = ScanKind::AclChange;
     after.at = at(160);
     assert_eq!(assess(&d, &[after]).rules[0].verdict, Verdict::UserWritable);
@@ -586,6 +598,7 @@ fn artefact_round_trips_and_rejects_garbage() {
 #[test]
 fn report_is_deterministic_and_exports() {
     let s = scan(vec![
+        (r"C:\", locked(SYSTEM)),
         (r"C:\Tools", root_folder()),
         (r"C:\Apps", locked(SYSTEM)),
     ]);
@@ -625,4 +638,461 @@ fn standard_principals_cover_the_issue_list() {
     assert!(is_admin_sid("S-1-5-21-9-9-9-512"));
     assert!(is_admin_sid("s-1-5-32-544"));
     assert!(!is_admin_sid("S-1-5-21-9-9-9-513"));
+}
+
+fn criterion(field: &str, op: &str, value: &str) -> serde_json::Value {
+    json!({"criterion": {"field": field, "operator": op, "values": [value]}})
+}
+
+/// One allowlist with the given `(id suffix, match, action)` rules.
+fn doc_of(rules: Vec<(&str, serde_json::Value, &str)>) -> PolicyDocument {
+    let rules: Vec<_> = rules
+        .into_iter()
+        .map(|(n, m, action)| {
+            json!({"id": format!("01936b2e-8c4a-7b3d-9f21-0a1b2c3e{n}"), "name": format!("rule {n}"),
+                   "object_types": ["executable"], "match": m, "action": {"type": action}})
+        })
+        .collect();
+    let v = json!({
+        "schema_version": "1.0.0",
+        "policy": {"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f", "name": "P", "revision": 1,
+                   "mode": "enforce", "rule_sets": ["01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001"]},
+        "rule_sets": [{"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001", "name": "Mixed", "kind": "mixed",
+                       "rules": rules}],
+    });
+    PolicyDocument::from_json(&v.to_string()).unwrap()
+}
+
+#[test]
+fn encode_refuses_what_decode_would_reject() {
+    let s = scan(vec![(r"C:\Tools", root_folder())]);
+    let json_len = serde_json::to_vec(&s).unwrap().len();
+    assert!(matches!(
+        encode_within(&s, json_len - 1),
+        Err(ArtefactError::TooLarge { bytes, .. }) if bytes == json_len
+    ));
+    assert!(encode_within(&s, json_len).is_ok());
+}
+
+#[test]
+fn decode_requires_an_explicit_dacl() {
+    let base = json!({"host": device(1), "at": at(0), "kind": "full", "principals": [],
+                      "folders": [{"path": "C:\\X", "sd": {"owner": "S-1-5-18"}}]});
+    let pack =
+        |v: &serde_json::Value| miniz_oxide::deflate::compress_to_vec(v.to_string().as_bytes(), 6);
+    assert!(matches!(decode(&pack(&base)), Err(ArtefactError::Json(_))));
+    let mut null = base.clone();
+    null["folders"][0]["sd"]["dacl"] = serde_json::Value::Null;
+    assert_eq!(decode(&pack(&null)).unwrap().folders[0].sd.dacl, None);
+    let mut empty = base;
+    empty["folders"][0]["sd"]["dacl"] = json!([]);
+    assert_eq!(
+        decode(&pack(&empty)).unwrap().folders[0].sd.dacl,
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn a_certain_grant_replaces_an_earlier_conditional_source() {
+    let mut sd = locked(ADMINS);
+    if let Some(d) = sd.dacl.as_mut() {
+        d.push(ace(AceKind::AllowConditional, SID_USERS, FILE_ADD_FILE));
+        d.push(allow(SID_USERS, FILE_ADD_FILE));
+    }
+    let a = effective_access(&sd, &alice());
+    assert!(a.has(FILE_ADD_FILE));
+    assert!(matches!(
+        a.sources.get(&FILE_ADD_FILE),
+        Some(Grant::Ace {
+            kind: AceKind::Allow,
+            index: 4,
+            ..
+        })
+    ));
+    // With no certain grant after it, the conditional source stays.
+    let mut sd = locked(ADMINS);
+    if let Some(d) = sd.dacl.as_mut() {
+        d.push(ace(AceKind::AllowConditional, SID_USERS, FILE_ADD_FILE));
+    }
+    assert!(matches!(
+        effective_access(&sd, &alice()).sources.get(&FILE_ADD_FILE),
+        Some(Grant::Ace {
+            kind: AceKind::AllowConditional,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn conditional_parent_delete_child_is_unknown_not_certain() {
+    let mut parent = locked(SYSTEM);
+    if let Some(d) = parent.dacl.as_mut() {
+        d.push(ace(AceKind::AllowConditional, SID_USERS, FILE_DELETE_CHILD));
+    }
+    let s = scan(vec![
+        (r"C:\Apps", parent),
+        (r"C:\Apps\Tool", locked(SYSTEM)),
+    ]);
+    let f = folder_safety(&s, &s.folders[1]);
+    assert!(!f.writable);
+    assert!(f.conditional_only);
+    let e = f.exposures.iter().find(|e| e.sid == SID_USERS).unwrap();
+    assert!(!e.rights.contains(&Right::ParentDeleteChild));
+    assert!(e.conditional_rights.contains(&Right::ParentDeleteChild));
+    assert!(matches!(
+        &e.grant,
+        Grant::Ace {
+            kind: AceKind::AllowConditional,
+            ..
+        }
+    ));
+    let d = doc(&[("0001", "path.directory", "equals", r"C:\Apps\Tool")]);
+    let mut s = s;
+    s.folders.insert(
+        0,
+        FolderAcl {
+            path: r"C:\".into(),
+            sd: locked(SYSTEM),
+        },
+    );
+    assert_eq!(assess(&d, &[s]).rules[0].verdict, Verdict::Unknown);
+}
+
+#[test]
+fn forward_slash_windows_paths_keep_their_root() {
+    let c: Criterion = serde_json::from_value(
+        json!({"field": "path.full", "operator": "wildcard", "values": ["x"]}),
+    )
+    .unwrap();
+    assert_eq!(path_root(&c, "C:/Tools/*").as_deref(), Some(r"C:\Tools"));
+    let d = doc(&[("0001", "path.full", "wildcard", "C:/Tools/*")]);
+    assert_eq!(rule_folders(&d), [r"C:\Tools"]);
+    let s = scan(vec![(r"C:\", locked(SYSTEM)), (r"C:\Tools", root_folder())]);
+    assert_eq!(assess(&d, &[s]).rules[0].verdict, Verdict::UserWritable);
+}
+
+#[test]
+fn a_path_rule_with_no_fixed_folder_is_kept_as_unknown() {
+    let d = doc(&[
+        ("0001", "path.full", "wildcard", "*"),
+        ("0002", "hash.sha256", "equals", &"ab".repeat(32)),
+    ]);
+    let s = scan(vec![(r"C:\", locked(SYSTEM))]);
+    let r = assess(&d, &[s]);
+    assert_eq!(r.rules.len(), 1, "the hash rule has no path criterion");
+    assert!(r.rules[0].unbounded);
+    assert!(r.rules[0].roots.is_empty());
+    assert_eq!(r.rules[0].verdict, Verdict::Unknown);
+    assert!(rule_folders(&d).is_empty(), "no invented scan folder");
+}
+
+#[test]
+fn double_negated_path_criteria_contribute_roots() {
+    let d = doc_of(vec![(
+        "0001",
+        json!({"not": criterion("path.full", "not_wildcard", r"C:\Tools\*")}),
+        "allow",
+    )]);
+    assert_eq!(rule_folders(&d), [r"C:\Tools"]);
+    // A genuinely negative path test trusts nothing.
+    let d = doc_of(vec![(
+        "0001",
+        json!({"all": [criterion("hash.sha256", "equals", &"ab".repeat(32)),
+                       criterion("path.full", "not_wildcard", r"C:\Tools\*")]}),
+        "allow",
+    )]);
+    assert!(rule_folders(&d).is_empty());
+}
+
+#[test]
+fn acl_change_evidence_is_kept_across_roots() {
+    // Root A is user-writable without ACL rights; root B is ACL-changeable.
+    let mut b = locked(SYSTEM);
+    if let Some(d) = b.dacl.as_mut() {
+        d.push(allow(SID_AUTHENTICATED_USERS, WRITE_DAC));
+    }
+    let s = scan(vec![
+        (r"C:\", locked(SYSTEM)),
+        (r"C:\A", root_folder()),
+        (r"C:\B", b),
+    ]);
+    let d = doc_of(vec![(
+        "0001",
+        json!({"any": [criterion("path.full", "wildcard", r"C:\A\*"),
+                       criterion("path.full", "wildcard", r"C:\B\*")]}),
+        "allow",
+    )]);
+    let r = assess(&d, &[s]);
+    let h = &r.rules[0].hosts[0];
+    assert_eq!(h.verdict, Verdict::UserWritable);
+    assert_eq!(h.folder.as_deref(), Some(r"C:\A"));
+    assert!(h.acl_changeable);
+    assert!(h.acl_note.as_deref().unwrap().contains(r"C:\B"));
+    let ism = ism_inputs(&r);
+    assert_eq!(ism[1].effectiveness, Effectiveness::Ineffective);
+    assert!(ism[1].evidence[0].contains(r"C:\B"));
+}
+
+#[test]
+fn a_scan_with_no_principals_is_unknown_never_safe() {
+    let mut s = scan(vec![(r"C:\", locked(SYSTEM)), (r"C:\Apps", root_folder())]);
+    s.principals.clear();
+    let d = doc(&[("0001", "path.full", "wildcard", r"C:\Apps\*")]);
+    let r = assess(&d, &[s]);
+    assert_eq!(r.rules[0].verdict, Verdict::Unknown);
+    assert!(r.rules[0].hosts[0].note.contains("no principals"));
+}
+
+#[test]
+fn an_exact_file_rule_ignores_writable_subfolders() {
+    let s = scan(vec![
+        (r"C:\", locked(SYSTEM)),
+        (r"C:\Apps", locked(SYSTEM)),
+        (r"C:\Apps\Cache", root_folder()),
+    ]);
+    let exact = doc(&[("0001", "path.full", "equals", r"C:\Apps\approved.exe")]);
+    assert_eq!(
+        assess(&exact, std::slice::from_ref(&s)).rules[0].verdict,
+        Verdict::Safe
+    );
+    let wild = doc(&[("0001", "path.full", "wildcard", r"C:\Apps\*")]);
+    assert_eq!(assess(&wild, &[s]).rules[0].verdict, Verdict::UserWritable);
+}
+
+#[test]
+fn a_missing_parent_makes_a_locked_root_unknown() {
+    let d = doc(&[("0001", "path.full", "wildcard", r"C:\Apps\*")]);
+    let without = scan(vec![(r"C:\Apps", locked(SYSTEM))]);
+    let r = assess(&d, &[without]);
+    assert_eq!(r.rules[0].verdict, Verdict::Unknown);
+    assert!(r.rules[0].hosts[0].note.contains("parent"));
+    // With a locked parent, safe; with a delete-child grant, writable.
+    let with = scan(vec![(r"C:\", locked(SYSTEM)), (r"C:\Apps", locked(SYSTEM))]);
+    assert_eq!(assess(&d, &[with]).rules[0].verdict, Verdict::Safe);
+    let mut parent = locked(SYSTEM);
+    if let Some(a) = parent.dacl.as_mut() {
+        a.push(allow(SID_USERS, FILE_DELETE_CHILD));
+    }
+    let open = scan(vec![(r"C:\", parent), (r"C:\Apps", locked(SYSTEM))]);
+    assert_eq!(assess(&d, &[open]).rules[0].verdict, Verdict::UserWritable);
+}
+
+#[test]
+fn many_siblings_are_indexed_once() {
+    // 5,000 siblings with their parent last: a per-folder linear parent
+    // search would be quadratic; the index keeps this quick.
+    let mut folders: Vec<(String, SecurityDescriptor)> = (0..5_000)
+        .map(|i| (format!(r"C:\Apps\F{i:05}"), locked(SYSTEM)))
+        .collect();
+    folders.push((r"C:\Apps".to_owned(), locked(SYSTEM)));
+    folders.push((r"C:\".to_owned(), locked(SYSTEM)));
+    let s = scan(
+        folders
+            .iter()
+            .map(|(p, sd)| (p.as_str(), sd.clone()))
+            .collect(),
+    );
+    let start = std::time::Instant::now();
+    assert!(writable_paths(&s).is_empty());
+    let d = doc(&[("0001", "path.full", "wildcard", r"C:\Apps\*")]);
+    assert_eq!(
+        assess(&d, std::slice::from_ref(&s)).rules[0].verdict,
+        Verdict::Safe
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn an_exact_file_deny_is_no_subtree_exception() {
+    let allow_windir = json!({"criterion": {"field": "path.full", "operator": "wildcard",
+                                            "values": ["%WINDIR%\\*"]}});
+    let d = doc_of(vec![
+        ("0001", allow_windir.clone(), "allow"),
+        (
+            "0002",
+            criterion("path.full", "equals", r"%WINDIR%\Temp\evil.exe"),
+            "deny",
+        ),
+    ]);
+    let missing = missing_system_exceptions(&d);
+    assert!(missing.iter().any(|m| m.folder == "Temp"));
+    // A negated exact file inside the allow is no exception either.
+    let d = doc_of(vec![(
+        "0001",
+        json!({"all": [allow_windir.clone(),
+                       criterion("path.full", "not_equals", r"%WINDIR%\Temp\evil.exe")]}),
+        "allow",
+    )]);
+    assert!(
+        missing_system_exceptions(&d)
+            .iter()
+            .any(|m| m.folder == "Temp")
+    );
+    // A whole-subtree deny is.
+    let d = doc_of(vec![
+        ("0001", allow_windir, "allow"),
+        (
+            "0002",
+            criterion("path.full", "wildcard", r"%WINDIR%\Temp\**"),
+            "deny",
+        ),
+    ]);
+    assert!(
+        !missing_system_exceptions(&d)
+            .iter()
+            .any(|m| m.folder == "Temp")
+    );
+}
+
+#[test]
+fn exceptions_respect_the_rules_boolean_structure() {
+    let windir = criterion("path.full", "wildcard", r"%WINDIR%\*");
+    let not_temp = criterion("path.full", "not_wildcard", r"%WINDIR%\Temp\*");
+    // `any`: a Temp path still matches the first branch.
+    let d = doc_of(vec![(
+        "0001",
+        json!({"any": [windir.clone(), not_temp.clone()]}),
+        "allow",
+    )]);
+    assert!(
+        missing_system_exceptions(&d)
+            .iter()
+            .any(|m| m.folder == "Temp")
+    );
+    // `all` with the negated path required still carves Temp out.
+    let d = doc_of(vec![(
+        "0001",
+        json!({"all": [windir.clone(), not_temp]}),
+        "allow",
+    )]);
+    assert!(
+        !missing_system_exceptions(&d)
+            .iter()
+            .any(|m| m.folder == "Temp")
+    );
+    // A deny that also needs a hash does not exclude every Temp file.
+    let d = doc_of(vec![
+        ("0001", windir, "allow"),
+        (
+            "0002",
+            json!({"all": [criterion("path.full", "wildcard", r"%WINDIR%\Temp\*"),
+                           criterion("hash.sha256", "equals", &"ab".repeat(32))]}),
+            "deny",
+        ),
+    ]);
+    assert!(
+        missing_system_exceptions(&d)
+            .iter()
+            .any(|m| m.folder == "Temp")
+    );
+}
+
+#[test]
+fn a_wildcard_class_deny_covers_every_instance() {
+    let d = doc_of(vec![
+        (
+            "0001",
+            criterion("path.full", "wildcard", r"%WINDIR%\*"),
+            "allow",
+        ),
+        (
+            "0002",
+            criterion(
+                "path.full",
+                "wildcard",
+                r"%WINDIR%\System32\*\Crypto\RSA\MachineKeys\*",
+            ),
+            "deny",
+        ),
+    ]);
+    let missing = missing_system_exceptions(&d);
+    assert!(
+        !missing
+            .iter()
+            .any(|m| m.folder == r"System32\*\Crypto\RSA\MachineKeys")
+    );
+}
+
+#[test]
+fn a_check_of_one_folder_does_not_retire_another_folders_change() {
+    let sch = ScanSchedule::default();
+    let mut st = ScanState {
+        last_full: Some(at(0)),
+        acl_changes: vec![AclChange {
+            at: at(100),
+            path: r"C:\B".into(),
+        }],
+        ..ScanState::default()
+    };
+    // A later path-rule check of A only.
+    st.last_path_rules = Some(at(200));
+    st.checked.push(FolderCheck {
+        at: at(200),
+        path: r"C:\A".into(),
+    });
+    let jobs = plan(&sch, &st, &[r"C:\A".to_owned()], at(300));
+    assert_eq!(jobs[0].kind, ScanKind::AclChange);
+    assert_eq!(jobs[0].paths, [r"C:\B"]);
+    // A check of B retires it.
+    st.checked.push(FolderCheck {
+        at: at(250),
+        path: r"c:\b\".into(),
+    });
+    assert!(plan(&sch, &st, &[r"C:\A".to_owned()], at(300)).is_empty());
+}
+
+#[test]
+fn a_due_full_scan_adds_targets_it_does_not_enumerate() {
+    let sch = ScanSchedule::default();
+    let st = ScanState {
+        fixed_volumes: vec!["C:".into()],
+        acl_changes: vec![
+            AclChange {
+                at: at(100),
+                path: r"C:\Tools".into(),
+            },
+            AclChange {
+                at: at(100),
+                path: r"\\srv\share\Tools".into(),
+            },
+            AclChange {
+                at: at(100),
+                path: r"E:\Apps".into(),
+            },
+        ],
+        ..ScanState::default()
+    };
+    let jobs = plan(&sch, &st, &[], at(200));
+    assert_eq!(jobs[0].kind, ScanKind::Full);
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].kind, ScanKind::AclChange);
+    assert_eq!(jobs[1].paths, [r"E:\Apps", r"\\srv\share\Tools"]);
+    // Every path in scope: the single full job.
+    let st = ScanState {
+        acl_changes: vec![AclChange {
+            at: at(100),
+            path: r"C:\Tools".into(),
+        }],
+        ..ScanState::default()
+    };
+    assert_eq!(plan(&sch, &st, &[], at(200)).len(), 1);
+}
+
+#[test]
+fn rule_sets_the_policy_does_not_reference_are_ignored() {
+    let mut d = doc(&[("0001", "path.full", "wildcard", r"C:\Tools\*")]);
+    d.policy.rule_sets.clear();
+    assert!(rule_folders(&d).is_empty());
+}
+
+#[test]
+fn volume_and_share_roots_need_no_parent() {
+    let s = scan(vec![
+        (r"C:\", locked(SYSTEM)),
+        (r"\\srv\share", locked(SYSTEM)),
+    ]);
+    assert!(folder_safety(&s, &s.folders[0]).parent_checked);
+    assert!(folder_safety(&s, &s.folders[1]).parent_checked);
+    let d = doc(&[("0001", "path.full", "wildcard", r"\\srv\share\*")]);
+    assert_eq!(assess(&d, &[s]).rules[0].verdict, Verdict::Safe);
 }

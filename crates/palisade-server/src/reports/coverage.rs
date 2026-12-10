@@ -30,7 +30,7 @@ use palisade_policy::trust::owner::OwnerTrustPolicy;
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
-use super::{DAY_MICROS, basis_points, csv_row, serde_name};
+use super::{DAY_MICROS, Leaf, basis_points, csv_row, leaves, referenced_rule_sets, serde_name};
 
 /// How a rule identifies the objects it matches, strongest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -38,7 +38,8 @@ use super::{DAY_MICROS, basis_points, csv_row, serde_name};
 pub enum RuleMethod {
     /// A file hash.
     Hash,
-    /// A certificate: a thumbprint, the issuing CA or a key hash.
+    /// A certificate: a thumbprint, a key hash, or the issuing CA or
+    /// policy CA (`signer.issuer`, `signer.pca`).
     Certificate,
     /// An installer: a Windows Installer package or packaged-app identity,
     /// or a trusted installer process.
@@ -108,6 +109,8 @@ pub fn method_of(rule: &palisade_policy::model::Rule) -> RuleMethod {
         Field::SignerRootThumbprintSha1,
         Field::SignerTbsHash,
         Field::SignerSpkiSha256,
+        Field::SignerIssuer,
+        Field::SignerPca,
     ];
     // Thumbprints have a hash class too, so they are checked first.
     let hash = f.iter().any(|x| {
@@ -154,8 +157,6 @@ pub fn method_of(rule: &palisade_policy::model::Rule) -> RuleMethod {
         Field::MetaProductName,
         Field::MetaCompanyName,
         Field::MetaFileDescription,
-        Field::SignerIssuer,
-        Field::SignerPca,
     ]) {
         RuleMethod::FileNameOnly
     } else {
@@ -500,58 +501,70 @@ fn top(map: BTreeMap<String, (u64, BTreeSet<HostId>)>, n: usize) -> Vec<Top> {
     v
 }
 
+/// Whether a path wildcard or prefix covers a whole drive or every path.
+/// Only `*` runs and separators are trimmed: `?` matches exactly one
+/// character, so `C:\?` is one-letter names, not the drive.
 fn is_root_path(value: &str) -> bool {
-    let v = value.trim().trim_end_matches(['*', '\\', '?']);
+    let v = value.trim().replace('/', "\\");
+    let v = v.trim_end_matches(['*', '\\']);
     v.is_empty()
         || (v.len() == 2 && v.ends_with(':'))
         || v.eq_ignore_ascii_case("%osdrive%")
         || v.eq_ignore_ascii_case("%systemdrive%")
 }
 
-fn allow_all(doc: &PolicyDocument) -> Vec<AllowAll> {
+/// Whether a positive test that is sufficient for its rule to match
+/// leaves that rule unrestricted: a broad path or any-publisher value.
+fn broad(leaf: &Leaf<'_>, rule_id: RuleId, out: &mut BTreeSet<AllowAll>) {
+    let c = leaf.criterion;
+    let operator = c.operator.positive();
+    let wildcard = matches!(
+        operator,
+        palisade_policy::model::Operator::Wildcard | palisade_policy::model::Operator::StartsWith
+    );
+    if matches!(c.field, Field::PathFull | Field::PathDirectory) && wildcard {
+        for v in c.values.iter().filter(|v| is_root_path(v)) {
+            out.insert(AllowAll::RootPath {
+                rule_id,
+                value: v.clone(),
+            });
+        }
+    }
+    if c.field == Field::SignerPublisher
+        && operator == palisade_policy::model::Operator::Wildcard
+        && c.values
+            .iter()
+            .any(|v| v.trim().chars().all(|ch| ch == '*'))
+    {
+        out.insert(AllowAll::AnyPublisher { rule_id });
+    }
+}
+
+/// Whether `rule` takes part in evaluation at `now`: enabled, activated
+/// and not expired, as the lifecycle module decides with an anchored
+/// clock.
+fn active_at(rule: &palisade_policy::model::Rule, now: Timestamp) -> bool {
+    let secs = now.unix_micros().div_euclid(1_000_000);
+    let clock = palisade_policy::lifecycle::RuleClock::at(palisade_policy::model::Timestamp(secs));
+    palisade_policy::lifecycle::activity(rule, &clock).is_active()
+}
+
+/// The ways `doc` allows everything at `now`. A criterion counts only
+/// when it alone makes its rule match: a broad path inside an `all` with
+/// a hash test is constrained by the hash.
+fn allow_all(doc: &PolicyDocument, now: Timestamp) -> Vec<AllowAll> {
     let mut out = BTreeSet::new();
-    for rs in &doc.rule_sets {
+    for rs in referenced_rule_sets(doc) {
         for r in &rs.rules {
-            if !r.enabled || !r.action.kind().permits() {
+            if !active_at(r, now) || !r.action.kind().permits() {
                 continue;
             }
             if r.catch_all {
                 out.insert(AllowAll::CatchAll { rule_id: r.id });
             }
-            let mut stack = vec![(&r.match_, true)];
-            while let Some((node, positive)) = stack.pop() {
-                match node {
-                    Match::All(c) | Match::Any(c) => {
-                        stack.extend(c.iter().map(|m| (m, positive)));
-                    }
-                    Match::Not(c) => stack.push((c, !positive)),
-                    Match::Ref(_) => {}
-                    Match::Criterion(c) => {
-                        if positive != c.operator.is_positive() {
-                            continue;
-                        }
-                        let wildcard = matches!(
-                            c.operator,
-                            palisade_policy::model::Operator::Wildcard
-                                | palisade_policy::model::Operator::StartsWith
-                        );
-                        if matches!(c.field, Field::PathFull | Field::PathDirectory) && wildcard {
-                            for v in c.values.iter().filter(|v| is_root_path(v)) {
-                                out.insert(AllowAll::RootPath {
-                                    rule_id: r.id,
-                                    value: v.clone(),
-                                });
-                            }
-                        }
-                        if c.field == Field::SignerPublisher
-                            && c.operator == palisade_policy::model::Operator::Wildcard
-                            && c.values
-                                .iter()
-                                .any(|v| v.trim().chars().all(|ch| ch == '*'))
-                        {
-                            out.insert(AllowAll::AnyPublisher { rule_id: r.id });
-                        }
-                    }
+            for leaf in leaves(&r.match_) {
+                if leaf.positive && leaf.sufficient {
+                    broad(&leaf, r.id, &mut out);
                 }
             }
         }
@@ -600,14 +613,18 @@ pub fn coverage(
     let mut allow_rules: BTreeSet<RuleId> = BTreeSet::new();
     let mut type_rules: BTreeMap<ObjectType, u64> = BTreeMap::new();
     let (mut blocklist, mut mandatory, mut driver) = (false, false, false);
-    for rs in &doc.rule_sets {
+    for rs in referenced_rule_sets(doc) {
         let enabled: Vec<_> = rs.rules.iter().filter(|r| r.enabled).collect();
-        if rs.kind == RuleSetKind::Blocklist && !enabled.is_empty() {
+        // Presence flags only count rules in force now; the rule counts
+        // below are of every enabled rule.
+        let live: Vec<_> = enabled.iter().filter(|r| active_at(r, now)).collect();
+        if rs.kind == RuleSetKind::Blocklist && !live.is_empty() {
             blocklist = true;
             mandatory |= rs.mandatory;
-            driver |= enabled
+            // No object types means every type, drivers included.
+            driver |= live
                 .iter()
-                .any(|r| r.object_types.contains(&ObjectType::Driver));
+                .any(|r| r.object_types.is_empty() || r.object_types.contains(&ObjectType::Driver));
         }
         for r in enabled {
             let m = method_of(r);
@@ -670,8 +687,11 @@ pub fn coverage(
             s.0.insert(e.sha256);
             s.1 += 1;
             s.2.insert(e.host);
-            if s.3.is_none() {
-                s.3.clone_from(&e.file_name);
+            // The lexically smallest name, so input order does not matter.
+            if let Some(n) = &e.file_name
+                && s.3.as_ref().is_none_or(|cur| n < cur)
+            {
+                s.3 = Some(n.clone());
             }
         }
     }
@@ -721,9 +741,9 @@ pub fn coverage(
 
     // Locations.
     let mut locations: BTreeMap<String, BTreeSet<RuleId>> = BTreeMap::new();
-    for (_, rule_id, _, roots) in super::acl::path_rules(doc) {
-        for r in roots {
-            locations.entry(r).or_default().insert(rule_id);
+    for rule in super::acl::path_rules(doc) {
+        for r in rule.roots() {
+            locations.entry(r).or_default().insert(rule.rule.id);
         }
     }
 
@@ -760,7 +780,7 @@ pub fn coverage(
         blocklist,
         mandatory_blocklist: mandatory,
         driver_blocklist: driver,
-        allow_all: allow_all(doc),
+        allow_all: allow_all(doc, now),
         audit_mode: audit_duration(input.mode_history, now),
         gaps: Gaps {
             uncovered,

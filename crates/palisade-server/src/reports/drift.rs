@@ -28,7 +28,7 @@ use super::{DAY_MICROS, csv_row, serde_name};
 use crate::apps::FileKind;
 use crate::baseline::drift::{
     Change, Definition, Filters, Finding, Metric, Metrics, Options, ReferenceSpec, Run, Schedule,
-    Severity, Target, Thresholds,
+    Severity, Target, Thresholds, rate, sort_devices, sort_findings,
 };
 use crate::baseline::{Entry, normalise_path};
 
@@ -225,7 +225,9 @@ pub struct FimChange {
     /// The new content, when not deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<Sha256Hex>,
-    /// The old content, when known.
+    /// The old content, when known. A deletion with neither hash cannot
+    /// be shown as a finding; [`fim_findings`] and [`merge_fim`] return it
+    /// as unsupported instead of dropping it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_sha256: Option<Sha256Hex>,
     /// The kind of file.
@@ -237,89 +239,85 @@ pub struct FimChange {
     pub reconciled: bool,
 }
 
+/// A host's unreconciled file-integrity changes as drift findings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FimFindings {
+    /// The findings the report options keep, most severe first.
+    pub findings: Vec<Finding>,
+    /// Changes with no hash at all (a deletion whose previous content
+    /// was never recorded), which no finding can describe.
+    pub unsupported: Vec<FimChange>,
+}
+
 /// The unreconciled changes of `changes` for `host` as drift findings,
-/// weighted with `options` like any other finding.
+/// rated like any other finding ([`crate::baseline::drift`]'s severity
+/// and risk) and filtered by `options.filters`.
 #[must_use]
-pub fn fim_findings(changes: &[FimChange], host: HostId, options: &Options) -> Vec<Finding> {
-    let mut out: Vec<Finding> = changes
-        .iter()
-        .filter(|c| c.host == host && !c.reconciled)
-        .filter_map(|c| {
-            let sha = c.sha256.or(c.previous_sha256)?;
-            let entry = Entry {
-                sha256: sha,
-                authenticode_sha256: None,
-                path: Some(normalise_path(&c.path)),
-                kind: c.kind,
-                script_kind: None,
-                signer: None,
-                product: None,
-                version_product: None,
-                version: None,
-                size: None,
-                fixed_volume: None,
-                user_writable: c.user_writable,
-                masquerade: 0,
-            };
-            let previous = c.previous_sha256.map(|p| Entry {
-                sha256: p,
-                ..entry.clone()
-            });
-            let runs = c.kind != FileKind::Other;
-            let writable = c.user_writable == Some(true);
-            let mut risk: u32 = 1;
-            let mut reasons = vec!["unreconciled file-integrity change".to_owned()];
-            if runs {
-                reasons.push("no trusted signer recorded".to_owned());
-                risk = risk.saturating_add(options.risk.unsigned);
-            }
-            if writable {
-                reasons.push("a non-administrator can write its location".to_owned());
-                risk = risk.saturating_add(options.risk.user_writable);
-            }
-            let severity = match (c.change, runs, writable) {
-                (Change::Missing, _, _) | (_, false, _) => Severity::Low,
-                (_, true, true) => Severity::High,
-                (_, true, false) => Severity::Medium,
-            };
-            let (current, reference) = match c.change {
-                Change::Missing => (None, Some(entry)),
-                Change::Added => (Some(entry), None),
-                Change::Changed | Change::Moved => (Some(entry), previous),
-            };
-            Some(Finding {
-                change: c.change,
-                severity,
-                risk,
-                weight: options.weights.of(c.kind),
-                reasons,
-                current,
-                reference,
-                executed: false,
-            })
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then(b.risk.cmp(&a.risk))
-            .then_with(|| {
-                a.entry()
-                    .and_then(|e| e.path.clone())
-                    .cmp(&b.entry().and_then(|e| e.path.clone()))
-            })
-    });
+pub fn fim_findings(changes: &[FimChange], host: HostId, options: &Options) -> FimFindings {
+    let mut out = FimFindings::default();
+    for c in changes.iter().filter(|c| c.host == host && !c.reconciled) {
+        let Some(sha) = c.sha256.or(c.previous_sha256) else {
+            out.unsupported.push(c.clone());
+            continue;
+        };
+        let entry = Entry {
+            sha256: sha,
+            authenticode_sha256: None,
+            path: Some(normalise_path(&c.path)),
+            kind: c.kind,
+            script_kind: None,
+            signer: None,
+            product: None,
+            version_product: None,
+            version: None,
+            size: None,
+            fixed_volume: None,
+            user_writable: c.user_writable,
+            masquerade: 0,
+        };
+        let previous = c.previous_sha256.map(|p| Entry {
+            sha256: p,
+            ..entry.clone()
+        });
+        let (severity, risk, weight, mut reasons) = rate(c.change, &entry, false, options);
+        reasons.insert(0, "unreconciled file-integrity change".to_owned());
+        let (current, reference) = match c.change {
+            Change::Missing => (None, Some(entry)),
+            Change::Added => (Some(entry), None),
+            Change::Changed | Change::Moved => (Some(entry), previous),
+        };
+        let f = Finding {
+            change: c.change,
+            severity,
+            risk,
+            weight,
+            reasons,
+            current,
+            reference,
+            executed: false,
+        };
+        if options.filters.keeps(&f) {
+            out.findings.push(f);
+        }
+    }
+    sort_findings(&mut out.findings);
     out
 }
 
 /// Adds each host's unreconciled file-integrity changes to `run`, updating
-/// counts, metrics and totals. Thresholds are re-applied by the caller's
+/// counts, metrics and totals, keeping findings most severe first and
+/// devices most drifted first. Thresholds are re-applied by the caller's
 /// [`threshold_alerts`].
-pub fn merge_fim(run: &mut Run, changes: &[FimChange], options: &Options) {
+///
+/// Returns the changes no finding can describe ([`FimFindings::unsupported`]);
+/// their devices are marked `missing_unknown` and the run `partial`, so
+/// the report does not claim a complete count.
+pub fn merge_fim(run: &mut Run, changes: &[FimChange], options: &Options) -> Vec<FimChange> {
     let mut totals = Metrics::default();
+    let mut unsupported = Vec::new();
     for d in &mut run.devices {
         let extra = fim_findings(changes, d.device, options);
-        for f in &extra {
+        for f in &extra.findings {
             match f.change {
                 Change::Added => d.added += 1,
                 Change::Changed => d.changed += 1,
@@ -333,14 +331,22 @@ pub fn merge_fim(run: &mut Run, changes: &[FimChange], options: &Options) {
                 d.metrics.risk_drift = d.metrics.risk_drift.saturating_add(u64::from(f.risk));
             }
         }
-        d.findings.extend(extra);
+        if !extra.unsupported.is_empty() {
+            d.missing_unknown = true;
+            run.partial = true;
+            unsupported.extend(extra.unsupported);
+        }
+        d.findings.extend(extra.findings);
+        sort_findings(&mut d.findings);
         totals.drift = totals.drift.saturating_add(d.metrics.drift);
         totals.weighted_drift = totals
             .weighted_drift
             .saturating_add(d.metrics.weighted_drift);
         totals.risk_drift = totals.risk_drift.saturating_add(d.metrics.risk_drift);
     }
+    sort_devices(&mut run.devices);
     run.totals = totals;
+    unsupported
 }
 
 /// A drift threshold crossed, as an alert-pipeline event (#201).

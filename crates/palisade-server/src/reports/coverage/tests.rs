@@ -164,6 +164,19 @@ fn rule_methods_classify_each_identity() {
     assert_eq!(m["rule 5"], RuleMethod::FileNameOnly);
     assert_eq!(m["rule 6"], RuleMethod::Installer);
     assert_eq!(m["rule 7"], RuleMethod::Certificate);
+    // The issuing CA and policy CA identify a certificate, not a name.
+    for field in ["signer.issuer", "signer.pca"] {
+        let d = policy(
+            vec![rule(1, crit(field, "equals", "CN=CA"), "allow", json!({}))],
+            vec![],
+            json!({}),
+        );
+        assert_eq!(
+            method_of(&d.rule_sets[0].rules[0]),
+            RuleMethod::Certificate,
+            "{field}"
+        );
+    }
 }
 
 #[test]
@@ -505,4 +518,177 @@ fn report_is_deterministic_and_exports_csv() {
         "formula neutralised: {csv}"
     );
     assert_eq!(csv, b.csv());
+}
+
+fn kinds(r: &CoverageReport) -> Vec<&'static str> {
+    r.allow_all
+        .iter()
+        .map(|a| match a {
+            AllowAll::CatchAll { .. } => "catch_all",
+            AllowAll::RootPath { .. } => "root_path",
+            AllowAll::AnyPublisher { .. } => "any_publisher",
+            AllowAll::UnknownAllowed => "unknown_allowed",
+            AllowAll::AllowWins => "allow_wins",
+        })
+        .collect()
+}
+
+fn report_of(d: &PolicyDocument) -> CoverageReport {
+    let input = Input {
+        doc: d,
+        owner_trust: None,
+        hosts: &[],
+        executions: &[],
+        mode_history: &[],
+    };
+    coverage(&input, None, &Params::default(), now())
+}
+
+#[test]
+fn a_constrained_root_path_is_not_allow_everything() {
+    let hash_and_root = policy(
+        vec![rule(
+            1,
+            json!({"all": [crit("hash.sha256", "equals", &sha(1).to_string()),
+                           crit("path.full", "wildcard", r"C:\*")]}),
+            "allow",
+            json!({}),
+        )],
+        vec![],
+        json!({}),
+    );
+    assert!(!kinds(&report_of(&hash_and_root)).contains(&"root_path"));
+    let either = policy(
+        vec![rule(
+            1,
+            json!({"any": [crit("hash.sha256", "equals", &sha(1).to_string()),
+                           crit("path.full", "wildcard", r"C:\*")]}),
+            "allow",
+            json!({}),
+        )],
+        vec![],
+        json!({}),
+    );
+    assert!(kinds(&report_of(&either)).contains(&"root_path"));
+}
+
+#[test]
+fn a_question_mark_is_one_character_not_the_whole_drive() {
+    assert!(!is_root_path(r"C:\?"));
+    assert!(is_root_path(r"C:\*"));
+    assert!(is_root_path(r"C:\**"));
+    assert!(is_root_path("C:/*"));
+    assert!(is_root_path(r"%OSDRIVE%\*"));
+}
+
+#[test]
+fn presence_flags_count_only_rules_in_force_now() {
+    let stamp = |secs: i64| serde_json::to_value(palisade_policy::model::Timestamp(secs)).unwrap();
+    let future = stamp(now().unix_micros() / 1_000_000 + 86_400);
+    let past = stamp(now().unix_micros() / 1_000_000 - 86_400);
+    let block = |extra: Value| {
+        policy(
+            vec![rule(
+                1,
+                crit("hash.sha256", "equals", &sha(1).to_string()),
+                "allow",
+                json!({}),
+            )],
+            vec![rule(
+                20,
+                crit("hash.sha256", "equals", &sha(20).to_string()),
+                "deny",
+                extra,
+            )],
+            json!({}),
+        )
+    };
+    let d = block(json!({"object_types": ["driver"], "activates_at": future}));
+    let r = report_of(&d);
+    assert!(!r.blocklist && !r.driver_blocklist);
+    assert_eq!(
+        r.methods[&RuleMethod::Hash].deny_rules,
+        1,
+        "counts keep every enabled rule"
+    );
+    let d = block(json!({"object_types": ["driver"], "expires_at": past}));
+    assert!(!report_of(&d).blocklist);
+    let d = block(json!({"object_types": ["driver"]}));
+    assert!(report_of(&d).driver_blocklist);
+    // No object types means every type, drivers included.
+    let d = block(json!({"object_types": []}));
+    assert!(report_of(&d).driver_blocklist);
+}
+
+#[test]
+fn unreferenced_rule_sets_do_not_affect_the_report() {
+    let mut d = policy(
+        vec![rule(
+            1,
+            crit("path.full", "wildcard", r"C:\*"),
+            "allow",
+            json!({}),
+        )],
+        vec![rule(
+            20,
+            crit("hash.sha256", "equals", &sha(20).to_string()),
+            "deny",
+            json!({}),
+        )],
+        json!({}),
+    );
+    d.policy.rule_sets.clear();
+    let r = report_of(&d);
+    assert!(!r.blocklist);
+    assert!(r.locations.is_empty());
+    assert!(!kinds(&r).contains(&"root_path"));
+    assert!(
+        r.methods
+            .values()
+            .all(|m| m.allow_rules + m.deny_rules + m.other_rules == 0)
+    );
+}
+
+#[test]
+fn uncovered_gap_file_name_is_independent_of_input_order() {
+    let d = standard();
+    let hosts = vec![host(1, 0xa, Some(3))];
+    let mut a = exec(
+        1,
+        39 * D,
+        30,
+        Some("Z"),
+        Some("Q"),
+        None,
+        Outcome::AuditWouldBlock,
+    );
+    a.file_name = Some("zeta.exe".into());
+    let mut b = exec(
+        1,
+        39 * D,
+        31,
+        Some("Z"),
+        Some("Q"),
+        None,
+        Outcome::AuditWouldBlock,
+    );
+    b.file_name = Some("alpha.exe".into());
+    let run = |execs: &[ExecutionRecord]| {
+        let input = Input {
+            doc: &d,
+            owner_trust: None,
+            hosts: &hosts,
+            executions: execs,
+            mode_history: &[],
+        };
+        coverage(&input, None, &Params::default(), now())
+    };
+    let x = run(&[a.clone(), b.clone()]);
+    let y = run(&[b, a]);
+    assert_eq!(x.gaps.uncovered[0].file_name.as_deref(), Some("alpha.exe"));
+    assert_eq!(
+        super::super::to_json(&x).unwrap(),
+        super::super::to_json(&y).unwrap()
+    );
+    assert_eq!(x.csv(), y.csv());
 }

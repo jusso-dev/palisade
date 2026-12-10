@@ -17,8 +17,20 @@
 //! # Counter safety
 //!
 //! Counts saturate rather than wrap, a restart snapshot is never counted
-//! as new hits, and a report is ingested at most once per host and report
-//! time, so a resend after a lost acknowledgement does not double-count.
+//! as new hits, and a report is ingested at most once per host, bundle
+//! and report time, so a resend after a lost acknowledgement does not
+//! double-count while two bundles' reports from one check-in both count.
+//!
+//! # Coverage
+//!
+//! A store holds one policy ([`HitStore::for_policy`]); reports of
+//! another policy are refused, and a report for another policy is
+//! refused. Per host and bundle it keeps the continuous observation
+//! interval of the counters that reported: a report whose counters
+//! started after the previous report (a restart, a new bundle) begins a
+//! new interval. A rule is only zero-hit when, on every host, the latest
+//! interval of a bundle that contains the rule covers the whole zero-hit
+//! period, and that period is within retained history.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,21 +70,64 @@ pub struct Received<'a> {
     pub report: &'a HitReport,
 }
 
+/// Why a report was not counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skipped {
+    /// A restart snapshot, not a sent report.
+    Snapshot,
+    /// Its time is after `now`, or cannot be represented.
+    BadTime,
+    /// Older than retention.
+    Expired,
+    /// Already ingested (a resend).
+    Duplicate,
+    /// For another policy than the store's.
+    OtherPolicy,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Bucket {
     hits: u64,
-    last: Option<Timestamp>,
+    /// Hits whose report gave no usable match time, so only the flush
+    /// hour dates them.
+    undated: u64,
 }
 
 type Key = (RuleId, i64, Option<Uuid7>, HitMode);
 
-/// Hourly rule-hit summaries.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A bundle a host ran: its revision and, when known, its hash.
+type Bundle = (u64, Option<String>);
+
+/// A continuous observation by one set of counters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Interval {
+    start: Timestamp,
+    end: Timestamp,
+    /// Every rule the counters held. A hit report lists only rules with
+    /// hits, so this is the rules of the policy document at ingest when
+    /// the bundle is the current revision, else `None` (unknown).
+    rules: Option<BTreeSet<RuleId>>,
+}
+
+/// The latest match seen for a rule on a host, and in which mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Contribution {
+    at: Timestamp,
+    mode: HitMode,
+}
+
+/// Hourly rule-hit summaries of one policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HitStore {
+    policy: PolicyId,
     buckets: BTreeMap<Key, Bucket>,
-    hosts: BTreeMap<RuleId, BTreeSet<HostId>>,
-    seen: BTreeSet<(HostId, i64)>,
-    first_report: BTreeMap<HostId, Timestamp>,
+    /// The latest match of each rule on each host, with its mode.
+    matches: BTreeMap<RuleId, BTreeMap<HostId, Contribution>>,
+    /// The hour of the latest counted hit of each rule on each host.
+    counted: BTreeMap<RuleId, BTreeMap<HostId, i64>>,
+    seen: BTreeSet<(HostId, Bundle, i64)>,
+    /// Observation intervals per host and bundle, oldest first.
+    intervals: BTreeMap<(HostId, Bundle), Vec<Interval>>,
     last_report: BTreeMap<HostId, Timestamp>,
 }
 
@@ -84,55 +139,173 @@ fn hour_of(t: Timestamp) -> i64 {
     t.unix_micros().div_euclid(HOUR_MICROS)
 }
 
+/// The first hour retention keeps at `now`.
+fn retention_cutoff(now: Timestamp) -> i64 {
+    hour_of(now).saturating_sub(RETENTION_DAYS.saturating_mul(24))
+}
+
 impl HitStore {
-    /// An empty store.
+    /// An empty store for `policy`'s reports.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn for_policy(policy: PolicyId) -> Self {
+        Self {
+            policy,
+            buckets: BTreeMap::new(),
+            matches: BTreeMap::new(),
+            counted: BTreeMap::new(),
+            seen: BTreeSet::new(),
+            intervals: BTreeMap::new(),
+            last_report: BTreeMap::new(),
+        }
     }
 
-    /// Folds one report into its hour. A restart snapshot, a report from
-    /// the future or a report already ingested (same host and time) is
-    /// skipped; returns whether it was counted.
-    pub fn ingest(&mut self, r: &Received<'_>, now: Timestamp) -> bool {
-        let Some(at) = to_proto(r.report.at) else {
-            return false;
-        };
-        if r.report.snapshot || at > now || !self.seen.insert((r.host, at.unix_micros())) {
-            return false;
+    /// The policy the store holds.
+    #[must_use]
+    pub const fn policy(&self) -> PolicyId {
+        self.policy
+    }
+
+    /// Folds one report into its hour, with `doc` the store's policy as
+    /// the server holds it now (it says which rules a current-revision
+    /// bundle holds). A restart snapshot, a report from the future or
+    /// older than retention, one already ingested (same host, bundle and
+    /// time) or one of another policy is skipped.
+    ///
+    /// # Errors
+    ///
+    /// [`Skipped`]: why the report was not counted.
+    pub fn ingest(
+        &mut self,
+        r: &Received<'_>,
+        doc: &PolicyDocument,
+        now: Timestamp,
+    ) -> Result<(), Skipped> {
+        if r.report.policy_id != self.policy {
+            return Err(Skipped::OtherPolicy);
         }
-        let first = self.first_report.entry(r.host).or_insert(at);
-        *first = (*first).min(r.report.observed_since.and_then(to_proto).unwrap_or(at));
+        if r.report.snapshot {
+            return Err(Skipped::Snapshot);
+        }
+        let Some(at) = to_proto(r.report.at).filter(|t| *t <= now) else {
+            return Err(Skipped::BadTime);
+        };
+        let cutoff = retention_cutoff(now);
+        let hour = hour_of(at);
+        if hour < cutoff {
+            return Err(Skipped::Expired);
+        }
+        let bundle: Bundle = (r.report.revision, r.report.bundle_hash.clone());
+        if !self.seen.insert((r.host, bundle.clone(), at.unix_micros())) {
+            return Err(Skipped::Duplicate);
+        }
+        let start = r
+            .report
+            .observed_since
+            .and_then(to_proto)
+            .unwrap_or(at)
+            .min(at);
+        let rules = (doc.policy.id == self.policy && doc.policy.revision == r.report.revision)
+            .then(|| {
+                doc.rule_sets
+                    .iter()
+                    .flat_map(|rs| &rs.rules)
+                    .map(|x| x.id)
+                    .collect()
+            });
+        let ivs = self.intervals.entry((r.host, bundle)).or_default();
+        // A report whose counters started at or before the end of an
+        // interval continues it; a later start is a fresh counter.
+        match ivs
+            .iter_mut()
+            .find(|iv| start >= iv.start && start <= iv.end)
+        {
+            Some(iv) => {
+                iv.end = iv.end.max(at);
+                if iv.rules.is_none() {
+                    iv.rules = rules;
+                }
+            }
+            None => {
+                ivs.push(Interval {
+                    start,
+                    end: at,
+                    rules,
+                });
+                ivs.sort_by_key(|iv| iv.start);
+            }
+        }
         let last = self.last_report.entry(r.host).or_insert(at);
         *last = (*last).max(at);
-        let hour = hour_of(at);
+        let cutoff_at = cutoff.saturating_mul(HOUR_MICROS);
         for h in &r.report.rules {
-            if h.hits_since_report == 0 && h.last_matched_at.is_none() {
-                continue;
+            let matched = h.last_matched_at.and_then(to_proto).filter(|t| *t <= at);
+            if h.hits_since_report > 0 {
+                let b = self
+                    .buckets
+                    .entry((h.rule_id, hour, r.group, r.mode))
+                    .or_default();
+                b.hits = b.hits.saturating_add(h.hits_since_report);
+                if matched.is_none() {
+                    b.undated = b.undated.saturating_add(h.hits_since_report);
+                }
+                let c = self
+                    .counted
+                    .entry(h.rule_id)
+                    .or_default()
+                    .entry(r.host)
+                    .or_insert(hour);
+                *c = (*c).max(hour);
             }
-            let b = self
-                .buckets
-                .entry((h.rule_id, hour, r.group, r.mode))
-                .or_default();
-            b.hits = b.hits.saturating_add(h.hits_since_report);
-            if let Some(t) = h.last_matched_at.and_then(to_proto).filter(|t| *t <= at) {
-                b.last = Some(b.last.map_or(t, |l| l.max(t)));
-            }
-            if h.hits_since_report > 0 || h.hits_total > 0 {
-                self.hosts.entry(h.rule_id).or_default().insert(r.host);
+            // A match time is evidence of a hit on its own, even when this
+            // report counted none; it never comes after the report, and an
+            // expired one is no evidence.
+            if let Some(t) = matched.filter(|t| t.unix_micros() >= cutoff_at) {
+                let c = self
+                    .matches
+                    .entry(h.rule_id)
+                    .or_default()
+                    .entry(r.host)
+                    .or_insert(Contribution {
+                        at: t,
+                        mode: r.mode,
+                    });
+                if t >= c.at {
+                    *c = Contribution {
+                        at: t,
+                        mode: r.mode,
+                    };
+                }
             }
         }
-        true
+        Ok(())
     }
 
-    /// Drops buckets older than [`RETENTION_DAYS`] before `now`; returns
-    /// how many were dropped.
+    /// Drops buckets, match times, intervals and resend keys older than
+    /// [`RETENTION_DAYS`] before `now`; returns how many buckets were
+    /// dropped.
     pub fn prune(&mut self, now: Timestamp) -> usize {
-        let cutoff = hour_of(now).saturating_sub(RETENTION_DAYS.saturating_mul(24));
+        let cutoff = retention_cutoff(now);
+        let cutoff_micros = cutoff.saturating_mul(HOUR_MICROS);
         let before = self.buckets.len();
         self.buckets.retain(|(_, hour, _, _), _| *hour >= cutoff);
-        let cutoff_micros = cutoff.saturating_mul(HOUR_MICROS);
-        self.seen.retain(|(_, t)| *t >= cutoff_micros);
+        for hosts in self.counted.values_mut() {
+            hosts.retain(|_, hour| *hour >= cutoff);
+        }
+        self.counted.retain(|_, hosts| !hosts.is_empty());
+        for hosts in self.matches.values_mut() {
+            hosts.retain(|_, c| c.at.unix_micros() >= cutoff_micros);
+        }
+        self.matches.retain(|_, hosts| !hosts.is_empty());
+        self.seen.retain(|(_, _, t)| *t >= cutoff_micros);
+        let floor = Timestamp::from_unix_micros(cutoff_micros).unwrap_or(Timestamp::MIN);
+        for ivs in self.intervals.values_mut() {
+            ivs.retain(|iv| iv.end >= floor);
+            // Coverage never reaches back past what is retained.
+            for iv in ivs.iter_mut() {
+                iv.start = iv.start.max(floor);
+            }
+        }
+        self.intervals.retain(|_, v| !v.is_empty());
         before - self.buckets.len()
     }
 
@@ -146,6 +319,32 @@ impl HitStore {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.buckets.is_empty()
+    }
+
+    /// Whether every reporting host's latest interval of a bundle holding
+    /// `rule` began by `from` and is fresh at `now`.
+    fn covers(&self, rule: RuleId, from: Timestamp, now: Timestamp) -> bool {
+        let fresh = |t: Timestamp| {
+            now.unix_micros().saturating_sub(t.unix_micros())
+                <= FLUSH_HOURS.saturating_mul(2).saturating_mul(HOUR_MICROS)
+        };
+        let mut any = false;
+        for host in self.last_report.keys() {
+            // The latest interval, across this host's bundles, that holds
+            // the rule; an unknown rule list is not proof.
+            let latest = self
+                .intervals
+                .range((*host, (0, None))..)
+                .take_while(|((h, _), _)| h == host)
+                .flat_map(|(_, ivs)| ivs.last())
+                .filter(|iv| iv.rules.as_ref().is_some_and(|r| r.contains(&rule)))
+                .max_by_key(|iv| iv.end);
+            match latest {
+                Some(iv) if iv.start <= from && fresh(iv.end) => any = true,
+                _ => return false,
+            }
+        }
+        any
     }
 }
 
@@ -197,14 +396,14 @@ pub struct RuleHitStats {
     pub by_group: BTreeMap<String, u64>,
     /// Hits in the window by mode.
     pub by_mode: BTreeMap<HitMode, u64>,
-    /// The last hit in retention.
+    /// The latest match time in retention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_hit: Option<Timestamp>,
-    /// Hosts that reported a hit, in retention.
+    /// Hosts with a counted hit or a match time in retention.
     pub hosts: u64,
     /// Zero-hit, active or unknown.
     pub activity: Activity,
-    /// Every hit in retention was in audit mode.
+    /// Every hit and match in retention was in audit mode.
     pub audit_only: bool,
 }
 
@@ -217,7 +416,8 @@ pub struct HitReportView {
     pub at: Timestamp,
     /// The window's start.
     pub since: Timestamp,
-    /// The earliest continuous report coverage across hosts.
+    /// The latest start of the hosts' current observation intervals: the
+    /// time from which every host has reported continuously.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_since: Option<Timestamp>,
     /// Every rule, most hits first.
@@ -232,33 +432,88 @@ fn group_key(g: Option<Uuid7>) -> String {
     g.map_or_else(|| "none".to_owned(), |g| g.to_string())
 }
 
+/// The query cannot be answered from hourly summaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueryError {
+    /// `doc` is not the policy the store holds.
+    OtherPolicy {
+        /// The store's policy.
+        store: PolicyId,
+        /// The document's.
+        doc: PolicyId,
+    },
+    /// The store holds a report after `now`, so the summaries would mix a
+    /// later view into this one; ask at or after the latest report.
+    AsOfBeforeData {
+        /// The latest report held.
+        latest: Timestamp,
+    },
+}
+
+impl core::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::OtherPolicy { store, doc } => {
+                write!(f, "the hit store holds policy {store}, not {doc}")
+            }
+            Self::AsOfBeforeData { latest } => write!(
+                f,
+                "hourly summaries cannot be read as of a time before their latest report ({latest})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for QueryError {}
+
 /// The hits of every rule of `doc` in the window ending at `now`.
-#[must_use]
+///
+/// # Errors
+///
+/// [`QueryError`] when `doc` is not the store's policy, or `now` is
+/// before a report the store holds.
 pub fn report(
     store: &HitStore,
     doc: &PolicyDocument,
     params: &Params,
     now: Timestamp,
-) -> HitReportView {
+) -> Result<HitReportView, QueryError> {
+    if doc.policy.id != store.policy {
+        return Err(QueryError::OtherPolicy {
+            store: store.policy,
+            doc: doc.policy.id,
+        });
+    }
+    if let Some(latest) = store.last_report.values().max().copied()
+        && latest > now
+    {
+        return Err(QueryError::AsOfBeforeData { latest });
+    }
     let now_hour = hour_of(now);
     let window_from = now_hour.saturating_sub(params.window_days.saturating_mul(24));
     let zero_from = now
         .unix_micros()
         .saturating_sub(params.zero_hit_days.saturating_mul(DAY_MICROS));
-    // Coverage: the latest first report across hosts, so every host has
-    // reported since; and a report recent enough that the last flush is in.
-    let observed_since = store.first_report.values().max().copied();
-    let fresh = store.last_report.values().min().is_some_and(|t| {
-        now.unix_micros().saturating_sub(t.unix_micros())
-            <= FLUSH_HOURS.saturating_mul(2).saturating_mul(HOUR_MICROS)
-    });
-    let covered = fresh && observed_since.is_some_and(|s| s.unix_micros() <= zero_from);
+    let zero_from_t = Timestamp::from_unix_micros(zero_from).unwrap_or(Timestamp::MIN);
+    // The zero-hit period must be within retained history.
+    let retained_from = retention_cutoff(now).saturating_mul(HOUR_MICROS);
+    let within_retention = zero_from >= retained_from;
+    let observed_since = store
+        .intervals
+        .values()
+        .filter_map(|ivs| ivs.last())
+        .map(|iv| iv.start)
+        .max();
     let since = Timestamp::from_unix_micros(window_from.saturating_mul(HOUR_MICROS))
         .unwrap_or(Timestamp::MIN);
 
     let mut rules = Vec::new();
-    for rs in &doc.rule_sets {
+    for rs in super::referenced_rule_sets(doc) {
         for r in &rs.rules {
+            let hosts: BTreeSet<HostId> = of_rule(&store.matches, r.id)
+                .map(|(h, _)| h)
+                .chain(of_rule(&store.counted, r.id).map(|(h, _)| h))
+                .collect();
             let mut s = RuleHitStats {
                 rule_set_id: rs.id,
                 rule_id: r.id,
@@ -268,7 +523,7 @@ pub fn report(
                 by_group: BTreeMap::new(),
                 by_mode: BTreeMap::new(),
                 last_hit: None,
-                hosts: store.hosts.get(&r.id).map_or(0, |h| h.len() as u64),
+                hosts: hosts.len() as u64,
                 activity: Activity::Unknown,
                 audit_only: false,
             };
@@ -278,9 +533,6 @@ pub fn report(
                     HitMode::Audit => audit = audit.saturating_add(b.hits),
                     HitMode::Enforce => enforce = enforce.saturating_add(b.hits),
                 }
-                if let Some(t) = b.last {
-                    s.last_hit = Some(s.last_hit.map_or(t, |l: Timestamp| l.max(t)));
-                }
                 if *hour >= window_from && *hour <= now_hour {
                     s.hits = s.hits.saturating_add(b.hits);
                     let g = s.by_group.entry(group_key(*group)).or_default();
@@ -289,12 +541,24 @@ pub fn report(
                     *m = m.saturating_add(b.hits);
                 }
             }
-            s.audit_only = audit > 0 && enforce == 0;
+            // Match times: the last hit, and evidence of the mode a hit
+            // was in even when its report counted none.
+            let (mut matched_audit, mut matched_enforce) = (false, false);
+            for (_, c) in of_rule(&store.matches, r.id) {
+                s.last_hit = Some(s.last_hit.map_or(c.at, |l: Timestamp| l.max(c.at)));
+                match c.mode {
+                    HitMode::Audit => matched_audit = true,
+                    HitMode::Enforce => matched_enforce = true,
+                }
+            }
+            s.audit_only = (audit > 0 || matched_audit) && enforce == 0 && !matched_enforce;
+            // A known match time decides; a counted hit with no usable
+            // match time falls back to the hour it was flushed in.
             let recent = s.last_hit.is_some_and(|t| t.unix_micros() > zero_from)
-                || hit_since(store, r.id, zero_from);
+                || undated_hit_since(store, r.id, zero_from);
             s.activity = if recent {
                 Activity::Active
-            } else if covered {
+            } else if within_retention && store.covers(r.id, zero_from_t, now) {
                 Activity::ZeroHit
             } else {
                 Activity::Unknown
@@ -318,7 +582,7 @@ pub fn report(
         .filter(|r| r.audit_only)
         .map(|r| r.rule_id)
         .collect();
-    HitReportView {
+    Ok(HitReportView {
         policy_id: doc.policy.id,
         at: now,
         since,
@@ -326,7 +590,17 @@ pub fn report(
         rules,
         zero_hit,
         audit_only,
-    }
+    })
+}
+
+/// The per-host entries of `rule`.
+fn of_rule<V>(
+    map: &BTreeMap<RuleId, BTreeMap<HostId, V>>,
+    rule: RuleId,
+) -> impl Iterator<Item = (HostId, &V)> {
+    map.get(&rule)
+        .into_iter()
+        .flat_map(|hosts| hosts.iter().map(|(h, v)| (*h, v)))
 }
 
 /// `rule`'s buckets from `from_hour` on, in key order.
@@ -343,9 +617,11 @@ fn rule_buckets(
         .take_while(move |((r, _, _, _), _)| *r == rule)
 }
 
-/// Whether `rule` has a counted hit in an hour after `from_micros`.
-fn hit_since(store: &HitStore, rule: RuleId, from_micros: i64) -> bool {
-    rule_buckets(store, rule, from_micros.div_euclid(HOUR_MICROS)).any(|(_, b)| b.hits > 0)
+/// Whether `rule` has an undated hit (no usable match time) flushed in an
+/// hour after `from_micros`. A dated hit is no later than its report's
+/// match time, which [`report`] reads instead.
+fn undated_hit_since(store: &HitStore, rule: RuleId, from_micros: i64) -> bool {
+    rule_buckets(store, rule, from_micros.div_euclid(HOUR_MICROS)).any(|(_, b)| b.undated > 0)
 }
 
 impl HitReportView {

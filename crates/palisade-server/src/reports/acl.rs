@@ -44,12 +44,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_policy::model::{
-    ActionKind, Criterion, Field, Match, Operator, PolicyDocument, RuleId, RuleSetId,
+    ActionKind, Criterion, Field, Operator, PolicyDocument, RuleId, RuleSetId,
 };
 use palisade_proto::events::{HostId, Timestamp};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{DAY_MICROS, HOUR_MICROS, csv_row, serde_name};
+use super::{DAY_MICROS, HOUR_MICROS, Leaf, csv_row, leaves, referenced_rule_sets, serde_name};
 
 /// `FILE_LIST_DIRECTORY` / `FILE_READ_DATA`.
 pub const FILE_READ_DATA: u32 = 0x0001;
@@ -258,8 +258,10 @@ pub struct SecurityDescriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// The DACL. `None` is a NULL DACL, which grants everyone everything;
-    /// an empty list grants nothing.
-    #[serde(default)]
+    /// an empty list grants nothing. The field must be present in an
+    /// artefact (`null` or a list): a missing DACL is not read as a NULL
+    /// one.
+    #[serde(deserialize_with = "explicit_dacl")]
     pub dacl: Option<Vec<Ace>>,
     /// `SE_DACL_PROTECTED`: inheritance from the parent is broken.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
@@ -267,6 +269,12 @@ pub struct SecurityDescriptor {
     /// The mandatory label, when the SACL has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<IntegrityLabel>,
+}
+
+/// Reads a DACL that must be written out: without a `default`, serde
+/// rejects the missing field instead of reading it as `None`.
+fn explicit_dacl<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Ace>>, D::Error> {
+    Option::deserialize(d)
 }
 
 /// A principal the scan probes: a SID and the group SIDs its token holds.
@@ -451,11 +459,33 @@ impl Access {
     }
 }
 
+/// Records `grant` as the source of the rights in `newly`. A certain
+/// grant replaces an earlier conditional source of the same right, so the
+/// ACE that actually grants it is the one reported.
 fn record(access: &mut Access, newly: u32, grant: &Grant) {
+    let certain = !matches!(
+        grant,
+        Grant::Ace {
+            kind: AceKind::AllowConditional,
+            ..
+        }
+    );
     for r in Right::ON_FOLDER {
         let bit = r.mask();
-        if newly & bit != 0 {
-            access.sources.entry(bit).or_insert_with(|| grant.clone());
+        if newly & bit == 0 {
+            continue;
+        }
+        match access.sources.get(&bit) {
+            Some(Grant::Ace {
+                kind: AceKind::AllowConditional,
+                ..
+            }) if certain => {
+                access.sources.insert(bit, grant.clone());
+            }
+            Some(_) => {}
+            None => {
+                access.sources.insert(bit, grant.clone());
+            }
         }
     }
 }
@@ -586,6 +616,14 @@ pub enum ArtefactError {
     Decompress(String),
     /// The JSON is not a scan.
     Json(String),
+    /// The scan's JSON is larger than [`MAX_ARTEFACT_BYTES`], so
+    /// [`decode`] would reject it.
+    TooLarge {
+        /// The serialised size, in bytes.
+        bytes: usize,
+        /// The limit.
+        limit: usize,
+    },
 }
 
 impl core::fmt::Display for ArtefactError {
@@ -593,6 +631,10 @@ impl core::fmt::Display for ArtefactError {
         match self {
             Self::Decompress(e) => write!(f, "scan artefact does not decompress: {e}"),
             Self::Json(e) => write!(f, "scan artefact is not a scan: {e}"),
+            Self::TooLarge { bytes, limit } => write!(
+                f,
+                "scan artefact is {bytes} bytes once decompressed, over the {limit}-byte limit"
+            ),
         }
     }
 }
@@ -603,9 +645,22 @@ impl std::error::Error for ArtefactError {}
 ///
 /// # Errors
 ///
-/// A serialisation error, which a scan never produces.
-pub fn encode(scan: &AclScan) -> Result<Vec<u8>, serde_json::Error> {
-    let json = serde_json::to_vec(scan)?;
+/// [`ArtefactError::TooLarge`] when the JSON is larger than
+/// [`MAX_ARTEFACT_BYTES`], which [`decode`] would refuse; the caller
+/// splits the scan. [`ArtefactError::Json`] for a serialisation error,
+/// which a scan never produces.
+pub fn encode(scan: &AclScan) -> Result<Vec<u8>, ArtefactError> {
+    encode_within(scan, MAX_ARTEFACT_BYTES)
+}
+
+fn encode_within(scan: &AclScan, limit: usize) -> Result<Vec<u8>, ArtefactError> {
+    let json = serde_json::to_vec(scan).map_err(|e| ArtefactError::Json(e.to_string()))?;
+    if json.len() > limit {
+        return Err(ArtefactError::TooLarge {
+            bytes: json.len(),
+            limit,
+        });
+    }
     Ok(miniz_oxide::deflate::compress_to_vec(&json, 6))
 }
 
@@ -628,11 +683,15 @@ fn key(path: &str) -> String {
     palisade_policy::ops::fold_path(n.as_str().trim_end_matches('\\'), false)
 }
 
-/// `child` is `parent` or below it (both keys).
-fn under(child: &str, parent: &str) -> bool {
-    child
-        .strip_prefix(parent)
-        .is_some_and(|r| r.is_empty() || r.starts_with('\\'))
+/// The key of the folder holding `path`, whose key is `k`; `None` for a
+/// volume or share root (`C:\`, `\\server\share`), which has no parent.
+fn parent_key<'k>(path: &str, k: &'k str) -> Option<&'k str> {
+    let n = palisade_core::path::normalize(path.trim());
+    let body = n.as_str().get(n.root().len()..).unwrap_or_default();
+    if body.trim_matches('\\').is_empty() {
+        return None;
+    }
+    k.rfind('\\').and_then(|i| k.get(..i))
 }
 
 /// `%NAME%\rest` resolved with the host's variables; `None` when the
@@ -687,6 +746,10 @@ pub struct FolderSafety {
     pub acl_changeable: bool,
     /// Only conditional ACEs grant a dangerous right.
     pub conditional_only: bool,
+    /// The parent folder was in the scan, or the folder is a volume root,
+    /// so whether a principal can delete and replace the folder
+    /// ([`Right::ParentDeleteChild`]) was checked.
+    pub parent_checked: bool,
 }
 
 fn rights_of(mask: u32) -> Vec<Right> {
@@ -710,32 +773,53 @@ fn creator_owner_grants(sd: &SecurityDescriptor) -> bool {
 /// Assesses one folder of `scan`, with its parent when the scan has it.
 #[must_use]
 pub fn folder_safety(scan: &AclScan, folder: &FolderAcl) -> FolderSafety {
-    let parent_key = {
-        let k = key(&folder.path);
-        k.rfind('\\').and_then(|i| k.get(..i)).map(str::to_owned)
-    };
-    let parent = parent_key.and_then(|pk| scan.folders.iter().find(|f| key(&f.path) == pk));
+    let k = key(&folder.path);
+    let pk = parent_key(&folder.path, &k);
+    let parent = pk.and_then(|pk| scan.folders.iter().find(|f| key(&f.path) == pk));
+    assess_folder(
+        &scan.principals,
+        folder,
+        parent,
+        pk.is_none() || parent.is_some(),
+    )
+}
+
+fn assess_folder(
+    principals: &[Principal],
+    folder: &FolderAcl,
+    parent: Option<&FolderAcl>,
+    parent_checked: bool,
+) -> FolderSafety {
     let mut exposures = Vec::new();
-    for p in &scan.principals {
+    for p in principals {
         let a = effective_access(&folder.sd, p);
         let mut rights = rights_of(a.granted);
+        let mut conditional_rights: Vec<Right> = rights_of(a.maybe & !a.granted);
         let mut grant = rights
             .first()
             .and_then(|r| a.sources.get(&r.mask()).cloned());
+        let mut parent_grant = None;
         if let Some(parent) = parent {
             let pa = effective_access(&parent.sd, p);
             if pa.has(FILE_DELETE_CHILD) {
                 rights.push(Right::ParentDeleteChild);
-                if grant.is_none() {
-                    grant = pa.sources.get(&FILE_DELETE_CHILD).cloned();
-                }
+            } else if pa.maybe & FILE_DELETE_CHILD != 0 {
+                // A conditional grant on the parent stays conditional.
+                conditional_rights.push(Right::ParentDeleteChild);
+            }
+            if pa.has(FILE_DELETE_CHILD) || pa.maybe & FILE_DELETE_CHILD != 0 {
+                parent_grant = pa.sources.get(&FILE_DELETE_CHILD).cloned();
             }
         }
-        let conditional_rights: Vec<Right> = rights_of(a.maybe & !a.granted);
+        if grant.is_none() && rights.contains(&Right::ParentDeleteChild) {
+            grant.clone_from(&parent_grant);
+        }
         if grant.is_none() {
             grant = conditional_rights
-                .first()
-                .and_then(|r| a.sources.get(&r.mask()).cloned());
+                .iter()
+                .find(|r| **r != Right::ParentDeleteChild)
+                .and_then(|r| a.sources.get(&r.mask()).cloned())
+                .or(parent_grant);
         }
         if let Some(grant) = grant {
             exposures.push(Exposure {
@@ -764,6 +848,74 @@ pub fn folder_safety(scan: &AclScan, folder: &FolderAcl) -> FolderSafety {
         writable,
         acl_changeable,
         conditional_only,
+        parent_checked,
+    }
+}
+
+/// One scan's folders by key, each assessed at most once, so a report
+/// over many rules or folders normalises every path once.
+struct ScanIndex<'a> {
+    scan: &'a AclScan,
+    /// Folder positions by key; a folder listed twice keeps both.
+    by_key: BTreeMap<String, Vec<usize>>,
+    /// Each folder's parent position and whether its parent was checked.
+    parents: Vec<(Option<usize>, bool)>,
+    safety: Vec<std::cell::OnceCell<FolderSafety>>,
+}
+
+impl<'a> ScanIndex<'a> {
+    fn new(scan: &'a AclScan) -> Self {
+        let keys: Vec<String> = scan.folders.iter().map(|f| key(&f.path)).collect();
+        let mut by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, k) in keys.iter().enumerate() {
+            by_key.entry(k.clone()).or_default().push(i);
+        }
+        let parents = keys
+            .iter()
+            .zip(&scan.folders)
+            .map(|(k, f)| match parent_key(&f.path, k) {
+                None => (None, true),
+                Some(pk) => {
+                    let p = by_key.get(pk).and_then(|v| v.first().copied());
+                    (p, p.is_some())
+                }
+            })
+            .collect();
+        Self {
+            scan,
+            by_key,
+            parents,
+            safety: scan
+                .folders
+                .iter()
+                .map(|_| std::cell::OnceCell::new())
+                .collect(),
+        }
+    }
+
+    fn safety(&self, i: usize) -> &FolderSafety {
+        self.safety[i].get_or_init(|| {
+            let (parent, checked) = self.parents[i];
+            assess_folder(
+                &self.scan.principals,
+                &self.scan.folders[i],
+                parent.map(|p| &self.scan.folders[p]),
+                checked,
+            )
+        })
+    }
+
+    /// The folders whose key is `k`.
+    fn at(&self, k: &str) -> &[usize] {
+        self.by_key.get(k).map_or(&[], Vec::as_slice)
+    }
+
+    /// The folders strictly below `k`, in key order: the keys from
+    /// `k\` up to, not including, `k]` (`]` follows `\`).
+    fn below(&self, k: &str) -> impl Iterator<Item = usize> + '_ {
+        self.by_key
+            .range(format!("{k}\\")..format!("{k}]"))
+            .flat_map(|(_, v)| v.iter().copied())
     }
 }
 
@@ -772,14 +924,17 @@ pub fn folder_safety(scan: &AclScan, folder: &FolderAcl) -> FolderSafety {
 /// targets (#213).
 #[must_use]
 pub fn writable_paths(scan: &AclScan) -> Vec<FolderSafety> {
-    let mut out: Vec<FolderSafety> = scan
-        .folders
+    let index = ScanIndex::new(scan);
+    let mut out: Vec<(&str, FolderSafety)> = index
+        .by_key
         .iter()
-        .map(|f| folder_safety(scan, f))
-        .filter(|s| s.writable || s.acl_changeable || s.conditional_only)
+        .flat_map(|(k, v)| v.iter().map(move |i| (k.as_str(), *i)))
+        .map(|(k, i)| (k, index.safety(i)))
+        .filter(|(_, s)| s.writable || s.acl_changeable || s.conditional_only)
+        .map(|(k, s)| (k, s.clone()))
         .collect();
-    out.sort_by(|a, b| key(&a.path).cmp(&key(&b.path)).then(a.path.cmp(&b.path)));
-    out
+    out.sort_by(|a, b| a.0.cmp(b.0).then(a.1.path.cmp(&b.1.path)));
+    out.into_iter().map(|(_, s)| s).collect()
 }
 
 /// The writable directories of the latest scans, for the policy linter
@@ -803,8 +958,10 @@ pub fn writable_dirs(scans: &[AclScan]) -> Vec<String> {
 pub enum Verdict {
     /// Every folder it trusts is scanned and safe. Mildest.
     Safe,
-    /// A folder it trusts was not scanned, its path could not be resolved,
-    /// or only a conditional ACE grants a dangerous right.
+    /// A folder it trusts, or that folder's parent, was not scanned, its
+    /// path could not be resolved, its scope has no fixed folder, no
+    /// principal was probed, or only a conditional ACE grants a dangerous
+    /// right.
     Unknown,
     /// A non-administrator can change a trusted folder's ACL or owner.
     AclChangeable,
@@ -828,9 +985,13 @@ pub struct HostVerdict {
     /// The offending principal and ACE.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<Exposure>,
-    /// Some principal can also change the ACL (ISM-1746), even when the
-    /// verdict is `user_writable`.
+    /// Some principal can change the ACL of a folder any of the rule's
+    /// roots trusts (ISM-1746), whatever the verdict.
     pub acl_changeable: bool,
+    /// Who can change which folder's ACL, when `acl_changeable`: the
+    /// ISM-1746 evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acl_note: Option<String>,
     /// Why, for reading.
     pub note: String,
 }
@@ -846,6 +1007,10 @@ pub struct RuleSafety {
     pub name: String,
     /// The path roots its path criteria trust, as written.
     pub roots: Vec<String>,
+    /// A path value has no fixed folder (such as `*` or `**\x.exe`), so
+    /// the rule's scope cannot be assessed and it is `unknown` at best.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub unbounded: bool,
     /// The worst verdict on any host.
     pub verdict: Verdict,
     /// Per host, worst first.
@@ -861,123 +1026,205 @@ pub struct SafetyReport {
     pub counts: BTreeMap<Verdict, u64>,
 }
 
+/// How far below its folder a path value reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// One file in the folder (`path.full` `equals`).
+    File,
+    /// The files directly in the folder (`path.directory` `equals`).
+    Folder,
+    /// The folder and, conservatively, everything below it: wildcards,
+    /// prefixes and regular expressions.
+    Subtree,
+}
+
+/// The folder a path value trusts and how far below it it reaches.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PathScope {
+    /// The folder, as written (variables kept).
+    pub root: String,
+    /// How far below it.
+    pub reach: Reach,
+}
+
 /// The folder a path value trusts: the fixed part before the first
 /// wildcard (or regular-expression metacharacter), cut back to a whole
-/// folder; for a file path, its folder.
+/// folder; for a file path, its folder. A negated operator is read as its
+/// positive form, since the caller has already settled the polarity.
+/// `/` is read as `\` in literal and wildcard values, as the policy
+/// compiler reads them; a regular expression keeps its own escapes.
 #[must_use]
-pub fn path_root(c: &Criterion, value: &str) -> Option<String> {
+pub fn path_scope(c: &Criterion, value: &str) -> Option<PathScope> {
+    let operator = c.operator.positive();
     let v = value.trim();
-    let fixed_end = match c.operator {
-        Operator::Wildcard => v.find(['*', '?']).unwrap_or(v.len()),
-        Operator::Regex => {
-            // Only a literal prefix: `^C:\\Tools\\.*` gives `C:\Tools`.
-            let body = v.strip_prefix('^').unwrap_or(v);
-            let mut lit = String::new();
-            let mut chars = body.chars();
-            while let Some(ch) = chars.next() {
-                match ch {
-                    '\\' => match chars.next() {
-                        Some(n) if !n.is_ascii_alphanumeric() => lit.push(n),
-                        _ => break,
-                    },
-                    '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' => {
-                        break;
-                    }
-                    other => lit.push(other),
+    if operator == Operator::Regex {
+        // Only a literal prefix: `^C:\\Tools\\.*` gives `C:\Tools`.
+        let body = v.strip_prefix('^').unwrap_or(v);
+        let mut lit = String::new();
+        let mut chars = body.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => match chars.next() {
+                    Some(n) if !n.is_ascii_alphanumeric() => lit.push(n),
+                    _ => break,
+                },
+                '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' => {
+                    break;
                 }
+                other => lit.push(other),
             }
-            let cut = lit.rfind('\\')?;
-            return lit.get(..cut).map(str::to_owned).filter(|s| !s.is_empty());
         }
-        Operator::Equals | Operator::StartsWith => v.len(),
+        let cut = lit.rfind('\\')?;
+        return lit
+            .get(..cut)
+            .filter(|s| !s.is_empty())
+            .map(|root| PathScope {
+                root: root.to_owned(),
+                reach: Reach::Subtree,
+            });
+    }
+    let v = v.replace('/', "\\");
+    let (fixed_end, pattern) = match operator {
+        Operator::Wildcard => v
+            .find(['*', '?', '['])
+            .map_or((v.len(), false), |i| (i, true)),
+        Operator::Equals | Operator::StartsWith => (v.len(), false),
         _ => return None,
     };
     let fixed = v.get(..fixed_end)?;
-    let is_dir_field = c.field == Field::PathDirectory;
-    let folder = if fixed_end < v.len() || !is_dir_field && c.operator != Operator::StartsWith {
-        // A file path or a pattern: the folder before the last separator.
-        let cut = fixed.rfind('\\')?;
-        fixed.get(..cut)?
-    } else {
-        fixed.trim_end_matches('\\')
+    let parent = |p: &str| {
+        p.rfind('\\')
+            .and_then(|cut| p.get(..cut))
+            .map(str::to_owned)
     };
-    (!folder.is_empty()).then(|| folder.to_owned())
+    let (folder, reach) = if pattern {
+        (parent(fixed)?, Reach::Subtree)
+    } else if operator == Operator::StartsWith {
+        (fixed.trim_end_matches('\\').to_owned(), Reach::Subtree)
+    } else if c.field == Field::PathDirectory {
+        (fixed.trim_end_matches('\\').to_owned(), Reach::Folder)
+    } else {
+        (parent(fixed)?, Reach::File)
+    };
+    (!folder.is_empty()).then_some(PathScope {
+        root: folder,
+        reach,
+    })
 }
 
-/// Positive path criteria of `tree`: those whose match counts towards the
-/// tree matching.
-fn positive_paths(tree: &Match) -> Vec<&Criterion> {
-    walk(tree)
-        .into_iter()
-        .filter(|(c, positive)| {
-            *positive && matches!(c.field, Field::PathFull | Field::PathDirectory)
-        })
-        .map(|(c, _)| c)
-        .collect()
+/// The folder a path value trusts ([`path_scope`]'s root).
+#[must_use]
+pub fn path_root(c: &Criterion, value: &str) -> Option<String> {
+    path_scope(c, value).map(|s| s.root)
 }
 
-/// Every criterion with its polarity (flipped under each `not`).
-fn walk(tree: &Match) -> Vec<(&Criterion, bool)> {
-    let mut out = Vec::new();
-    let mut stack = vec![(tree, true)];
-    while let Some((node, positive)) = stack.pop() {
-        match node {
-            Match::All(c) | Match::Any(c) => stack.extend(c.iter().rev().map(|m| (m, positive))),
-            Match::Not(c) => stack.push((c, !positive)),
-            Match::Ref(_) => {}
-            Match::Criterion(c) => out.push((c, positive == c.operator.is_positive())),
-        }
+const fn is_path_field(f: Field) -> bool {
+    matches!(f, Field::PathFull | Field::PathDirectory)
+}
+
+/// A permitting rule that trusts paths.
+pub(crate) struct PathRule<'a> {
+    pub rule_set_id: RuleSetId,
+    pub rule: &'a palisade_policy::model::Rule,
+    /// The scopes its positive path criteria trust, sorted and unique.
+    pub scopes: Vec<PathScope>,
+    /// A positive path value has no fixed folder.
+    pub unbounded: bool,
+}
+
+impl PathRule<'_> {
+    /// The roots, sorted and unique.
+    pub fn roots(&self) -> Vec<String> {
+        let mut r: Vec<String> = self.scopes.iter().map(|s| s.root.clone()).collect();
+        r.dedup();
+        r
     }
-    out
 }
 
-/// The roots every enabled permitting rule of `doc` trusts by path.
-pub(crate) fn path_rules(doc: &PolicyDocument) -> Vec<(RuleSetId, RuleId, String, Vec<String>)> {
+/// Every enabled permitting rule of `doc`'s referenced rule sets with a
+/// positive path criterion, with the scopes it trusts.
+pub(crate) fn path_rules(doc: &PolicyDocument) -> Vec<PathRule<'_>> {
     let mut out = Vec::new();
-    for rs in &doc.rule_sets {
+    for rs in referenced_rule_sets(doc) {
         for r in &rs.rules {
             if !r.enabled || !r.action.kind().permits() {
                 continue;
             }
-            let mut roots: Vec<String> = positive_paths(&r.match_)
-                .into_iter()
-                .flat_map(|c| c.values.iter().filter_map(move |v| path_root(c, v)))
-                .collect();
-            roots.sort();
-            roots.dedup();
-            if !roots.is_empty() {
-                out.push((rs.id, r.id, r.name.clone(), roots));
+            let mut scopes = Vec::new();
+            let mut unbounded = false;
+            for leaf in leaves(&r.match_) {
+                let c = leaf.criterion;
+                if !leaf.positive || !is_path_field(c.field) {
+                    continue;
+                }
+                for v in &c.values {
+                    match path_scope(c, v) {
+                        Some(s) => scopes.push(s),
+                        None => unbounded = true,
+                    }
+                }
+            }
+            scopes.sort();
+            scopes.dedup();
+            if !scopes.is_empty() || unbounded {
+                out.push(PathRule {
+                    rule_set_id: rs.id,
+                    rule: r,
+                    scopes,
+                    unbounded,
+                });
             }
         }
     }
     out
 }
 
-fn host_verdict(scan: &AclScan, roots: &[String]) -> HostVerdict {
+fn host_verdict(index: &ScanIndex<'_>, rule: &PathRule<'_>) -> HostVerdict {
+    let scan = index.scan;
+    let unknown = |root: Option<String>, note: String| HostVerdict {
+        host: scan.host,
+        verdict: Verdict::Unknown,
+        root,
+        folder: None,
+        exposure: None,
+        acl_changeable: false,
+        acl_note: None,
+        note,
+    };
+    if scan.principals.is_empty() {
+        return unknown(
+            None,
+            "the scan probed no principals, so no access was evaluated".to_owned(),
+        );
+    }
     let mut worst: Option<HostVerdict> = None;
     let mut consider = |v: HostVerdict| {
-        let replace = worst
-            .as_ref()
-            .is_none_or(|w| (v.verdict, v.acl_changeable) > (w.verdict, w.acl_changeable));
-        if replace {
+        if worst.as_ref().is_none_or(|w| v.verdict > w.verdict) {
             worst = Some(v);
         }
     };
-    for raw in roots {
-        let Some(resolved) = resolve(raw, &scan.variables) else {
-            consider(HostVerdict {
-                host: scan.host,
-                verdict: Verdict::Unknown,
-                root: None,
-                folder: None,
-                exposure: None,
-                acl_changeable: false,
-                note: format!("the path variable in `{raw}` is unknown on this host"),
-            });
+    // ACL-change evidence from every root, whichever decides the verdict.
+    let mut acl_note: Option<String> = None;
+    if rule.unbounded {
+        consider(unknown(
+            None,
+            "a path value has no fixed folder, so its scope cannot be assessed".to_owned(),
+        ));
+    }
+    for scope in &rule.scopes {
+        let Some(resolved) = resolve(&scope.root, &scan.variables) else {
+            consider(unknown(
+                None,
+                format!(
+                    "the path variable in `{}` is unknown on this host",
+                    scope.root
+                ),
+            ));
             continue;
         };
         let root_key = key(&resolved);
-        let mut covered = false;
+        let at_root = index.at(&root_key);
         let mut root_verdict = HostVerdict {
             host: scan.host,
             verdict: Verdict::Safe,
@@ -985,17 +1232,34 @@ fn host_verdict(scan: &AclScan, roots: &[String]) -> HostVerdict {
             folder: None,
             exposure: None,
             acl_changeable: false,
+            acl_note: None,
             note: "every trusted folder is writable only by administrators".to_owned(),
         };
-        let mut acl_any = false;
-        for f in &scan.folders {
-            let fk = key(&f.path);
-            if !under(&fk, &root_key) {
-                continue;
+        let mut parent_checked = true;
+        // An exact file or folder rule matches nothing below its folder,
+        // so only a subtree rule is judged by its descendants too.
+        let below: Vec<usize> = if scope.reach == Reach::Subtree {
+            index.below(&root_key).collect()
+        } else {
+            Vec::new()
+        };
+        for (i, is_root) in at_root
+            .iter()
+            .map(|i| (*i, true))
+            .chain(below.into_iter().map(|i| (i, false)))
+        {
+            let s = index.safety(i);
+            let path = &scan.folders[i].path;
+            if is_root {
+                parent_checked &= s.parent_checked;
             }
-            covered |= fk == root_key;
-            let s = folder_safety(scan, f);
-            acl_any |= s.acl_changeable;
+            if s.acl_changeable && acl_note.is_none() {
+                acl_note = s
+                    .exposures
+                    .iter()
+                    .find(|e| e.rights.iter().any(|r| r.changes_acl()))
+                    .map(|e| format!("{} can change the permissions of `{path}`", e.principal));
+            }
             let verdict = if s.writable {
                 Verdict::UserWritable
             } else if s.acl_changeable {
@@ -1013,42 +1277,42 @@ fn host_verdict(scan: &AclScan, roots: &[String]) -> HostVerdict {
                     }) || verdict == Verdict::Unknown
                 });
                 root_verdict.verdict = verdict;
-                root_verdict.folder = Some(f.path.clone());
+                root_verdict.folder = Some(path.clone());
                 root_verdict.exposure = exposure.cloned();
                 root_verdict.note = match (verdict, exposure) {
                     (Verdict::Unknown, _) => {
                         "only a conditional ACE grants a non-administrator write access".to_owned()
                     }
                     (_, Some(e)) => format!(
-                        "{} can {} `{}`",
+                        "{} can {} `{path}`",
                         e.principal,
                         if verdict == Verdict::UserWritable {
                             "write to"
                         } else {
                             "change the permissions of"
                         },
-                        f.path
                     ),
                     (_, None) => String::new(),
                 };
             }
         }
-        root_verdict.acl_changeable = acl_any;
-        if !covered && root_verdict.verdict == Verdict::Safe {
-            root_verdict.verdict = Verdict::Unknown;
-            root_verdict.note = format!("`{resolved}` was not in the scan");
+        if root_verdict.verdict == Verdict::Safe {
+            if at_root.is_empty() {
+                root_verdict.verdict = Verdict::Unknown;
+                root_verdict.note = format!("`{resolved}` was not in the scan");
+            } else if !parent_checked {
+                root_verdict.verdict = Verdict::Unknown;
+                root_verdict.note = format!(
+                    "the parent of `{resolved}` was not in the scan, so whether the folder can be deleted and replaced is unknown"
+                );
+            }
         }
         consider(root_verdict);
     }
-    worst.unwrap_or(HostVerdict {
-        host: scan.host,
-        verdict: Verdict::Unknown,
-        root: None,
-        folder: None,
-        exposure: None,
-        acl_changeable: false,
-        note: "no path root".to_owned(),
-    })
+    let mut out = worst.unwrap_or_else(|| unknown(None, "no path root".to_owned()));
+    out.acl_changeable = acl_note.is_some();
+    out.acl_note = acl_note;
+    out
 }
 
 /// Assesses every enabled permitting path rule of `doc` against the
@@ -1056,9 +1320,11 @@ fn host_verdict(scan: &AclScan, roots: &[String]) -> HostVerdict {
 /// with no scans is `unknown`.
 #[must_use]
 pub fn assess(doc: &PolicyDocument, scans: &[AclScan]) -> SafetyReport {
+    let indexes: Vec<ScanIndex<'_>> = scans.iter().map(ScanIndex::new).collect();
     let mut report = SafetyReport::default();
-    for (rule_set_id, rule_id, name, roots) in path_rules(doc) {
-        let mut hosts: Vec<HostVerdict> = scans.iter().map(|s| host_verdict(s, &roots)).collect();
+    for rule in path_rules(doc) {
+        let mut hosts: Vec<HostVerdict> =
+            indexes.iter().map(|ix| host_verdict(ix, &rule)).collect();
         hosts.sort_by(|a, b| {
             (b.verdict, b.acl_changeable)
                 .cmp(&(a.verdict, a.acl_changeable))
@@ -1067,10 +1333,11 @@ pub fn assess(doc: &PolicyDocument, scans: &[AclScan]) -> SafetyReport {
         let verdict = hosts.first().map_or(Verdict::Unknown, |h| h.verdict);
         *report.counts.entry(verdict).or_default() += 1;
         report.rules.push(RuleSafety {
-            rule_set_id,
-            rule_id,
-            name,
-            roots,
+            rule_set_id: rule.rule_set_id,
+            rule_id: rule.rule.id,
+            name: rule.rule.name.clone(),
+            roots: rule.roots(),
+            unbounded: rule.unbounded,
             verdict,
             hosts,
         });
@@ -1207,11 +1474,18 @@ pub struct IsmInput {
 /// ISM-1392 (only approved users can modify approved files and write to
 /// approved folders) and ISM-1746 (only approved users can change file
 /// system permissions) from a safety report.
+///
+/// A rule with no host rows (no scans) is evidence of nothing, so it makes
+/// both controls `not_assessed`; an observed `ineffective` still wins.
 #[must_use]
 pub fn ism_inputs(report: &SafetyReport) -> Vec<IsmInput> {
     let mut i1392 = (Effectiveness::Effective, Vec::new());
     let mut i1746 = (Effectiveness::Effective, Vec::new());
     for r in &report.rules {
+        if r.hosts.is_empty() {
+            i1392.0 = i1392.0.max(Effectiveness::NotAssessed);
+            i1746.0 = i1746.0.max(Effectiveness::NotAssessed);
+        }
         for h in &r.hosts {
             let line = format!("{} on {}: {}", r.name, h.host.0, h.note);
             match h.verdict {
@@ -1227,7 +1501,12 @@ pub fn ism_inputs(report: &SafetyReport) -> Vec<IsmInput> {
             }
             if h.acl_changeable {
                 i1746.0 = Effectiveness::Ineffective;
-                i1746.1.push(line);
+                i1746.1.push(format!(
+                    "{} on {}: {}",
+                    r.name,
+                    h.host.0,
+                    h.acl_note.as_deref().unwrap_or(&h.note)
+                ));
             }
         }
     }
@@ -1279,12 +1558,45 @@ fn system_key(path: &str) -> String {
     p.to_owned()
 }
 
-/// Whether the folder `root` (a [`system_key`]) is `sub` (a pattern with
-/// `*` components) or above it.
-fn covers_pattern(root: &str, sub: &str) -> bool {
-    let r: Vec<&str> = root.split('\\').collect();
+/// Whether the exception folder pattern `exception` (a [`system_key`],
+/// `*` components standing for any one folder) covers every folder `sub`
+/// (a pattern with `*` components) can be: it is `sub` or above it, and
+/// where `sub` has a `*`, so does `exception`. One concrete instance
+/// never covers the whole class.
+fn covers_pattern(exception: &str, sub: &str) -> bool {
+    let e: Vec<&str> = exception.split('\\').collect();
     let s: Vec<&str> = sub.split('\\').collect();
-    r.len() <= s.len() && r.iter().zip(&s).all(|(a, b)| *b == "*" || a == b)
+    e.len() <= s.len()
+        && e.iter()
+            .zip(&s)
+            .all(|(a, b)| *a == "*" || (a == b && *b != "*"))
+}
+
+/// The folder whose whole subtree a path value matches, as a
+/// [`system_key`] with `*` components, when it matches a whole subtree:
+/// a prefix, or a wildcard ending in `\*` or `\**` whose other
+/// components are literal or a lone `*`. An exact file or folder, a
+/// regular expression or any other pattern names only some of the
+/// folder's contents and is no exception for it.
+fn exception_pattern(c: &Criterion, value: &str) -> Option<String> {
+    let v = value.trim().replace('/', "\\");
+    let folder = match c.operator.positive() {
+        Operator::StartsWith if !v.contains(['*', '?', '[']) => v,
+        Operator::Wildcard => {
+            let folder = v
+                .strip_suffix("\\**")
+                .or_else(|| v.strip_suffix("\\*"))?
+                .to_owned();
+            let literal_or_star = |p: &str| p == "*" || !p.contains(['*', '?', '[']);
+            if !folder.split('\\').all(literal_or_star) {
+                return None;
+            }
+            folder
+        }
+        _ => return None,
+    };
+    let k = system_key(&folder);
+    (!k.is_empty()).then_some(k)
 }
 
 /// A known user-writable system folder a broad allow lacks an exception
@@ -1303,52 +1615,51 @@ pub struct MissingException {
 /// (`%WINDIR%\*` and the like), the known user-writable subfolders that
 /// neither a deny path rule nor a negated path test inside the allow
 /// excludes.
+///
+/// A deny counts only through a path test that on its own makes the deny
+/// match (no other condition it also needs), and a negated test inside
+/// the allow only when the allow cannot match without it. Either must
+/// match the folder's whole subtree (a prefix, or a `\*` / `\**`
+/// wildcard of the folder): denying one
+/// file in `Temp` is no exception for `Temp`.
 #[must_use]
 pub fn missing_system_exceptions(doc: &PolicyDocument) -> Vec<MissingException> {
-    // Folders a deny (or a block-list) rule takes back by path.
+    let patterns = |leaf: &Leaf<'_>| -> Vec<String> {
+        leaf.criterion
+            .values
+            .iter()
+            .filter_map(|v| exception_pattern(leaf.criterion, v))
+            .collect()
+    };
+    // Folders a deny rule takes back by path.
     let mut denied: Vec<String> = Vec::new();
-    for rs in &doc.rule_sets {
+    for rs in referenced_rule_sets(doc) {
         for r in &rs.rules {
             if r.enabled && r.action.kind() == ActionKind::Deny {
-                for c in positive_paths(&r.match_) {
-                    denied.extend(c.values.iter().filter_map(|v| path_root(c, v)));
+                for leaf in leaves(&r.match_) {
+                    if leaf.positive && leaf.sufficient && is_path_field(leaf.criterion.field) {
+                        denied.extend(patterns(&leaf));
+                    }
                 }
             }
         }
     }
-    let denied: Vec<String> = denied.iter().map(|d| system_key(d)).collect();
     let mut out = Vec::new();
-    for (_, rule_id, name, roots) in path_rules(doc) {
-        if !roots.iter().any(|r| system_key(r) == "%windir%") {
+    for rule in path_rules(doc) {
+        let broad = rule
+            .scopes
+            .iter()
+            .any(|s| s.reach == Reach::Subtree && system_key(&s.root) == "%windir%");
+        if !broad {
             continue;
         }
-        let rule = doc
-            .rule_sets
-            .iter()
-            .flat_map(|rs| &rs.rules)
-            .find(|r| r.id == rule_id);
-        // Negated path tests inside the allow itself.
-        let carved: Vec<String> = rule
-            .map(|r| {
-                walk(&r.match_)
-                    .into_iter()
-                    .filter(|(c, positive)| {
-                        !*positive && matches!(c.field, Field::PathFull | Field::PathDirectory)
-                    })
-                    .flat_map(|(c, _)| {
-                        let positive = Criterion {
-                            operator: c.operator.positive(),
-                            ..c.clone()
-                        };
-                        c.values
-                            .iter()
-                            .filter_map(|v| path_root(&positive, v))
-                            .map(|p| system_key(&p))
-                            .collect::<Vec<_>>()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Negated path tests the allow cannot match without.
+        let carved: Vec<String> = leaves(&rule.rule.match_)
+            .into_iter()
+            .filter(|l| !l.positive && l.required && is_path_field(l.criterion.field))
+            .flat_map(|l| patterns(&l))
+            .collect();
+        let (rule_id, name) = (rule.rule.id, &rule.rule.name);
         for sub in KNOWN_WRITABLE_SYSTEM_FOLDERS {
             let pattern = format!("%windir%\\{}", sub.to_lowercase());
             let excluded = denied
@@ -1404,6 +1715,15 @@ pub struct AclChange {
     pub path: String,
 }
 
+/// A folder a targeted scan (path-rule or ACL-change) checked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderCheck {
+    /// When the scan finished.
+    pub at: Timestamp,
+    /// The folder.
+    pub path: String,
+}
+
 /// A host's scan history, for [`plan`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScanState {
@@ -1411,10 +1731,31 @@ pub struct ScanState {
     pub last_full: Option<Timestamp>,
     /// The last path-rule re-check (a full scan also counts).
     pub last_path_rules: Option<Timestamp>,
-    /// The last ACL-change re-check (any scan also counts).
-    pub last_acl_check: Option<Timestamp>,
+    /// The folders targeted scans checked, each with when. A check
+    /// retires the ACL-change events of that folder only.
+    pub checked: Vec<FolderCheck>,
+    /// The host's fixed volumes, as `C:`, which a full scan enumerates.
+    /// Empty means every drive-letter path. A UNC or other path is never
+    /// in a full scan.
+    pub fixed_volumes: Vec<String>,
     /// ACL-change events received.
     pub acl_changes: Vec<AclChange>,
+}
+
+impl ScanState {
+    /// Whether a full scan enumerates `path`.
+    fn in_full_scan(&self, path: &str) -> bool {
+        let n = palisade_core::path::normalize(path.trim());
+        if n.kind() != palisade_core::path::PathKind::Drive {
+            return false;
+        }
+        let drive = n.root().trim_end_matches('\\');
+        self.fixed_volumes.is_empty()
+            || self
+                .fixed_volumes
+                .iter()
+                .any(|v| v.trim().trim_end_matches('\\').eq_ignore_ascii_case(drive))
+    }
 }
 
 /// A scan to run now.
@@ -1436,9 +1777,11 @@ fn older_than(last: Option<Timestamp>, now: Timestamp, micros: i64) -> bool {
 
 /// The scans a host is due at `now`: a full scan, else a path-rule
 /// re-check of `rule_folders`, plus an immediate re-check of the folders
-/// named by ACL-change events since the last scan, so a changed ACL on a
-/// path-rule folder is re-evaluated well within
-/// [`ScanSchedule::acl_change_within_secs`].
+/// named by ACL-change events no later scan of that folder has checked,
+/// so a changed ACL on a path-rule folder is re-evaluated well within
+/// [`ScanSchedule::acl_change_within_secs`]. A due full scan carries the
+/// changed folders it does not enumerate (UNC paths, other volumes) as
+/// its own targeted re-check.
 #[must_use]
 pub fn plan(
     schedule: &ScanSchedule,
@@ -1453,6 +1796,21 @@ pub fn plan(
         max_dirs_per_sec: schedule.max_dirs_per_sec,
     };
     let mut out = Vec::new();
+    // The latest check of each folder.
+    let mut checked: BTreeMap<String, Timestamp> = BTreeMap::new();
+    for c in &state.checked {
+        let e = checked.entry(key(&c.path)).or_insert(c.at);
+        *e = (*e).max(c.at);
+    }
+    let mut changed: BTreeMap<String, &AclChange> = BTreeMap::new();
+    for c in &state.acl_changes {
+        let k = key(&c.path);
+        let by_full = state.in_full_scan(&c.path) && state.last_full.is_some_and(|t| t >= c.at);
+        let by_check = checked.get(&k).is_some_and(|t| *t >= c.at);
+        if !by_full && !by_check {
+            changed.entry(k).or_insert(c);
+        }
+    }
     let full_due = older_than(
         state.last_full,
         now,
@@ -1460,22 +1818,21 @@ pub fn plan(
     );
     if full_due {
         out.push(job(ScanKind::Full, Vec::new()));
+        let outside: Vec<String> = changed
+            .into_values()
+            .filter(|c| !state.in_full_scan(&c.path))
+            .map(|c| c.path.clone())
+            .collect();
+        if !outside.is_empty() {
+            out.push(job(ScanKind::AclChange, outside));
+        }
         return out;
     }
-    let since = [state.last_full, state.last_path_rules, state.last_acl_check]
-        .into_iter()
-        .flatten()
-        .max();
-    let mut changed: BTreeMap<String, String> = BTreeMap::new();
-    for c in &state.acl_changes {
-        if since.is_none_or(|s| c.at > s) {
-            changed
-                .entry(key(&c.path))
-                .or_insert_with(|| c.path.clone());
-        }
-    }
     if !changed.is_empty() {
-        out.push(job(ScanKind::AclChange, changed.into_values().collect()));
+        out.push(job(
+            ScanKind::AclChange,
+            changed.into_values().map(|c| c.path.clone()).collect(),
+        ));
     }
     let rules_due = older_than(
         state.last_path_rules.max(state.last_full),
@@ -1497,8 +1854,8 @@ pub fn plan(
 #[must_use]
 pub fn rule_folders(doc: &PolicyDocument) -> Vec<String> {
     let mut out: BTreeSet<String> = BTreeSet::new();
-    for (_, _, _, roots) in path_rules(doc) {
-        out.extend(roots);
+    for rule in path_rules(doc) {
+        out.extend(rule.roots());
     }
     out.into_iter().collect()
 }

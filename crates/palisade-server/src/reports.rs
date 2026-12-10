@@ -30,9 +30,13 @@
 //!
 //! # Exports
 //!
-//! Each report serialises to JSON with [`to_json`] and has a `csv`
-//! method. CSV fields are always quoted and spreadsheet formula prefixes
-//! are neutralised ([`crate::analytics`]'s CSV rules).
+//! Each report serialises to JSON with [`to_json`]. CSV exports are
+//! [`coverage::CoverageReport::csv`], [`acl::SafetyReport::csv`],
+//! [`acl::writable_paths_csv`], [`hits::HitReportView::csv`], and, for
+//! drift, [`drift::risky_additions_csv`] and [`drift::trend_csv`] (the
+//! run itself exports with [`crate::baseline::drift::csv`]). CSV fields
+//! are always quoted and spreadsheet formula prefixes are neutralised
+//! ([`crate::analytics`]'s CSV rules).
 //!
 //! # Only reports
 //!
@@ -45,9 +49,70 @@ pub mod coverage;
 pub mod drift;
 pub mod hits;
 
+use palisade_policy::model::{Criterion, Match, PolicyDocument, RuleSet};
 use serde::Serialize;
 
 pub(crate) use crate::analytics::csv_field;
+
+/// The rule sets the policy references, which are the only ones
+/// evaluation reads; other entries of `doc.rule_sets` are ignored.
+pub(crate) fn referenced_rule_sets(doc: &PolicyDocument) -> impl Iterator<Item = &RuleSet> {
+    doc.rule_sets
+        .iter()
+        .filter(|rs| doc.policy.rule_sets.contains(&rs.id))
+}
+
+/// One criterion of a match tree, with how it bears on the whole tree.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Leaf<'a> {
+    /// The criterion.
+    pub criterion: &'a Criterion,
+    /// The tree tests the criterion's positive form: after every `not`
+    /// and the operator's own negation, a match of the positive operator
+    /// counts towards the tree matching.
+    pub positive: bool,
+    /// The tree can only match when this test, in its effective
+    /// polarity, holds.
+    pub required: bool,
+    /// The tree matches whenever this test, in its effective polarity,
+    /// holds.
+    pub sufficient: bool,
+}
+
+/// Every criterion of `tree` with its effective polarity and whether it
+/// is required for, or sufficient for, the tree to match. Under a `not`,
+/// `all` acts as `any` and the reverse; a one-child combinator passes
+/// both properties through.
+pub(crate) fn leaves(tree: &Match) -> Vec<Leaf<'_>> {
+    let mut out = Vec::new();
+    // (node, under an odd number of `not`s, required, sufficient)
+    let mut stack = vec![(tree, false, true, true)];
+    while let Some((node, negated, required, sufficient)) = stack.pop() {
+        match node {
+            Match::All(c) | Match::Any(c) => {
+                let conjunctive = matches!(node, Match::All(_)) != negated;
+                let single = c.len() == 1;
+                stack.extend(c.iter().rev().map(|m| {
+                    (
+                        m,
+                        negated,
+                        required && (conjunctive || single),
+                        sufficient && (!conjunctive || single),
+                    )
+                }));
+            }
+            Match::Not(c) => stack.push((c, !negated, required, sufficient)),
+            Match::Ref(_) => {}
+            Match::Criterion(c) => out.push(Leaf {
+                criterion: c,
+                positive: !negated == c.operator.is_positive(),
+                required,
+                sufficient,
+            }),
+        }
+    }
+    out
+}
 
 /// Microseconds in one hour.
 pub(crate) const HOUR_MICROS: i64 = 3_600 * 1_000_000;
