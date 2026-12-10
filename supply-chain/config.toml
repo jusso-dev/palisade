@@ -265,6 +265,11 @@ version = "4.6.10"
 criteria = "safe-to-deploy"
 notes = "Added by #126 (palisade-server process skeleton: HTTP stack, TLS, command line and interface lookup) when cargo-vet was already in place. Moved to 4.6.10 for #406 (Dependabot patch bump: parser performance only; forbid(unsafe_code), no build script). Audit, or import an audit, before bumping."
 
+[[exemptions.clap_complete]]
+version = "4.6.12"
+criteria = "safe-to-deploy"
+notes = "Added by #189 (pal management API client and shell completions). Completion script generator from the clap maintainers; no build script, writes only to the caller-supplied buffer. Audit, or import an audit, before bumping."
+
 [[exemptions.clap_derive]]
 version = "4.6.9"
 criteria = "safe-to-deploy"
@@ -1490,10 +1495,25 @@ version = "0.9.0"
 criteria = "safe-to-deploy"
 notes = "Added by #247 (palisade-fileid Authenticode verification: ring and its build and platform dependencies) before cargo-vet landed. Audit, or import an audit, before bumping."
 
+[[exemptions.ureq]]
+version = "3.5.2"
+criteria = "safe-to-deploy"
+notes = "Added by #189 (pal management API client and shell completions). Blocking HTTP client; #![forbid(unsafe_code)], built with rustls-no-provider so pal supplies the ring provider and OS roots. Audit, or import an audit, before bumping."
+
+[[exemptions.ureq-proto]]
+version = "0.7.2"
+criteria = "safe-to-deploy"
+notes = "Added by #189 (pal management API client and shell completions). Sans-IO HTTP/1.1 state machine used by ureq; #![forbid(unsafe_code)]. Audit, or import an audit, before bumping."
+
 [[exemptions.url]]
 version = "2.5.9"
 criteria = "safe-to-deploy"
 notes = "Baseline when cargo-vet was adopted (#23) at safe-to-run; raised to safe-to-deploy because #127 (palisade-server Postgres layer) made it a normal or build dependency of a shipped crate. Audit, or import an audit, before bumping."
+
+[[exemptions.utf8-zero]]
+version = "0.8.1"
+criteria = "safe-to-deploy"
+notes = "Added by #189 (pal management API client and shell completions). Incremental UTF-8 decoder used by ureq for response text; three small unsafe blocks for unchecked str conversion of validated bytes. Audit, or import an audit, before bumping."
 
 [[exemptions.utf8_iter]]
 version = "1.1.0"
