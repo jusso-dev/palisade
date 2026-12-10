@@ -1085,6 +1085,8 @@ Commands:
   lint      Lint a local YAML or JSON policy with static analysis and rule guardrails (G001-G011)
   import    Verify and activate a signed policy bundle on the enrolled device
   test      Evaluate events, file hashes, or paths against a policy with full decision traces
+  convert   Convert OS-native code integrity or legacy rule-collection XML, or a CSV, JSON or hash list, into a draft policy with a fidelity report (#194)
+  export    Export a policy as canonical YAML or as one CSV row per rule (#194)
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1148,6 +1150,132 @@ Options:
       --var <NAME=VALUE>           Path variable binding as `NAME=VALUE` (repeatable, for example `--var PROGRAMFILES=C:\Program Files`)
       --json                       Print structured JSON with per-item decisions, full decision traces, and `unsimulatable` rule warnings
   -h, --help                       Print help
+```
+
+## `pal policy convert`
+
+```text
+Convert OS-native code integrity or legacy rule-collection XML, or a CSV, JSON or hash list, into a draft policy with a fidelity report (#194)
+
+Usage: pal policy convert [OPTIONS] <SOURCES>...
+
+Arguments:
+  <SOURCES>...
+          Source files. Several code integrity policies (base and supplementals) are imported as one set; a directory imports every `.xml`, `.cip` and `.p7b` file in it
+
+Options:
+      --from <FROM>
+          The source format
+
+          Possible values:
+          - auto:       Detect from the content (magic bytes, XML root element, text shape)
+          - ci-xml:     OS-native code integrity policy XML
+          - ci-binary:  OS-native compiled code integrity policy (experimental)
+          - legacy-xml: OS-native legacy rule-collection policy XML
+          - csv:        CSV with a header row
+          - json:       A JSON array of objects
+          - ndjson:     One JSON object per line
+          - hash-list:  One hash per line (IOC list), imported as a deny list
+          
+          [default: auto]
+
+  -o, --out <OUT>
+          Write the draft YAML here. Unset prints it to standard output
+
+      --report <REPORT>
+          Write the fidelity report here, as JSON (`.json`) or Markdown (any other extension)
+
+      --into <INTO>
+          Merge the draft into this existing policy instead of writing it alone
+
+      --mode <MODE>
+          How the draft is combined with `--into`
+
+          Possible values:
+          - merge:   Add new rules and update matching ones (by ID, or by equivalent match)
+          - replace: Replace the targeted rule sets' rules entirely
+          
+          [default: merge]
+
+      --backup <BACKUP>
+          With `--mode replace`, write the existing policy here first
+
+      --dry-run
+          Report what would change, and the fidelity report, without writing anything
+
+      --regenerate-ids
+          Derive fresh rule and rule set IDs, so a repeated import does not collide
+
+      --import-disabled
+          Import every rule disabled, for review
+
+      --keep-mode
+          Keep the source's enforce mode instead of importing in audit
+
+      --experimental-binary
+          Accept the compiled binary code integrity format (experimental, lossy)
+
+      --name <NAME>
+          The draft policy's name
+
+      --owner <OWNER>
+          Owner for imported rules that have none
+
+      --ticket <TICKET>
+          Ticket reference for imported rules that have none
+
+      --review-by <DATE>
+          Review date (`YYYY-MM-DD`) for imported rules that have none
+
+      --map <FILE>
+          Lists: a YAML or JSON column map (`columns: {header: column}`)
+
+      --skip-invalid
+          Lists: skip invalid rows (reported) instead of failing
+
+      --target <NAME>
+          Lists: the target rule set's name
+
+      --target-kind <TARGET_KIND>
+          Lists: whether the target rule set allows or denies
+
+          Possible values:
+          - allow: Rules that allow
+          - deny:  Rules that deny
+
+      --json
+          Emit a machine-readable JSON summary (report, guardrails, changes)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `pal policy export`
+
+```text
+Export a policy as canonical YAML or as one CSV row per rule (#194)
+
+Usage: pal policy export [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>
+          The policy (YAML or JSON)
+
+Options:
+      --format <FORMAT>
+          The export format
+
+          Possible values:
+          - yaml: The canonical Palisade YAML
+          - csv:  One CSV row per rule
+          
+          [default: yaml]
+
+  -o, --out <OUT>
+          Write here. Unset prints to standard output
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## `pal native`
