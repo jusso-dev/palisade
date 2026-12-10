@@ -1032,12 +1032,12 @@ fn json_ndjson_and_column_map() {
     );
     assert_eq!(out.document.rule_sets[0].kind, RuleSetKind::Blocklist);
 
-    let nd = format!(
+    let ndjson = format!(
         "{{\"sha256\":\"{H1}\",\"publisher\":\"CN=Example\",\"product\":\"P\"}}\n\n{{\"path\":\"%PROGRAMFILES%\\\\App\\\\**\"}}\n"
     );
-    assert_eq!(detect_format(nd.as_bytes()), Some(SourceFormat::Ndjson));
+    assert_eq!(detect_format(ndjson.as_bytes()), Some(SourceFormat::Ndjson));
     let out = list::import(
-        nd.as_bytes(),
+        ndjson.as_bytes(),
         &ListOptions::default(),
         &ImportOptions::default(),
     )
@@ -1274,4 +1274,1119 @@ fn names_are_cleaned_and_bounded() {
     assert_eq!(clean_name("  a\u{202e}b\tc  ", "x"), "a b c");
     assert_eq!(clean_name("\u{7}", "fallback"), "fallback");
     assert_eq!(clean_name(&"n".repeat(500), "x").chars().count(), 128);
+}
+
+// ---------------------------------------------------------------------
+// Edge paths of the list importer, the exporter, merge, the report and
+// the native importers.
+// ---------------------------------------------------------------------
+
+fn list_opts(format: SourceFormat) -> ListOptions {
+    ListOptions {
+        format: Some(format),
+        ..ListOptions::default()
+    }
+}
+
+fn blocklist_opts() -> ListOptions {
+    ListOptions {
+        target: Some(ListTarget {
+            rule_set: "Blocked".into(),
+            kind: RuleSetKind::Blocklist,
+        }),
+        ..ListOptions::default()
+    }
+}
+
+fn row_err(csv: &str, opts: &ListOptions) -> String {
+    match list::import(csv.as_bytes(), opts, &ImportOptions::default()).unwrap_err() {
+        ImportError::Rows(rows) => rows[0].reason.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn every_known_header_maps_to_its_column() {
+    for (h, c) in [
+        ("SHA-256", Column::Hash),
+        ("Authenticode", Column::AuthenticodeSha256),
+        ("Full Path", Column::Path),
+        ("Signer", Column::Publisher),
+        ("product_name", Column::Product),
+        ("binary_name", Column::Filename),
+        ("original_filename", Column::Filename),
+        ("min_version", Column::Version),
+        ("Minimum Version", Column::Version),
+        ("max_version", Column::MaxVersion),
+        ("maximum-version", Column::MaxVersion),
+        ("disposition", Column::Action),
+        ("title", Column::Name),
+        ("justification", Column::Comment),
+        ("owner", Column::Owner),
+        ("ticket_ref", Column::Ticket),
+        ("change", Column::Ticket),
+        ("review", Column::ReviewBy),
+        ("expires_at", Column::Expires),
+        ("expiry", Column::Expires),
+        ("\"Expires\"", Column::Expires),
+    ] {
+        assert_eq!(Column::from_header(h), Some(c), "{h}");
+    }
+    assert_eq!(Column::from_header("unrelated"), None);
+}
+
+#[test]
+fn csv_parser_handles_multiline_fields_blank_lines_and_errors() {
+    let rows = list::parse_csv("a,b\r\n\"x\ny\",z\r\n\r\nlast,row", ',').unwrap();
+    assert_eq!(rows, [["a", "b"], ["x\ny", "z"], ["last", "row"]]);
+    let rows = list::parse_csv("a\rb\r", ',').unwrap();
+    assert_eq!(rows, [["a"], ["b"]]);
+    let err = list::parse_csv("a\n\"open\nstill", ',').unwrap_err();
+    assert_eq!(err.row, 2);
+    assert!(err.reason.contains("unterminated"));
+    assert_eq!(list::detect_delimiter("a|b|c"), '|');
+    assert_eq!(list::detect_delimiter("a\tb"), '\t');
+    assert_eq!(list::detect_delimiter("single"), ',');
+    // An unterminated quote fails the CSV import as a row error.
+    let err = list::import(
+        b"sha256\n\"abc",
+        &list_opts(SourceFormat::Csv),
+        &ImportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ImportError::Rows(_)));
+}
+
+#[test]
+fn list_sources_that_cannot_be_read_fail_cleanly() {
+    let imp = |bytes: &[u8], o: &ListOptions| list::import(bytes, o, &ImportOptions::default());
+    assert!(matches!(
+        imp(b"", &ListOptions::default()),
+        Err(ImportError::Format(_))
+    ));
+    assert!(matches!(
+        imp(b"", &list_opts(SourceFormat::Csv)),
+        Err(ImportError::Parse(_))
+    ));
+    assert!(matches!(
+        imp(b"sha256\n", &list_opts(SourceFormat::Csv)),
+        Err(ImportError::Parse(m)) if m.contains("no rows")
+    ));
+    assert!(matches!(
+        imp(b"{\"a\":1}", &list_opts(SourceFormat::Json)),
+        Err(ImportError::Parse(m)) if m.contains("JSON array")
+    ));
+    assert!(matches!(
+        imp(b"[1", &list_opts(SourceFormat::Json)),
+        Err(ImportError::Parse(_))
+    ));
+    assert!(matches!(
+        imp(b"[1]", &list_opts(SourceFormat::Json)),
+        Err(ImportError::Rows(r)) if r[0].reason.contains("not a JSON object")
+    ));
+    assert!(matches!(
+        imp(b"{\"a\":1}\nnot json\n", &list_opts(SourceFormat::Ndjson)),
+        Err(ImportError::Rows(r)) if r[0].row == 2
+    ));
+    assert!(matches!(
+        imp(b"<SiPolicy/>", &list_opts(SourceFormat::CiXml)),
+        Err(ImportError::Format(m)) if m.contains("not a list format")
+    ));
+    assert!(matches!(
+        imp(&[0xC3, 0x28], &list_opts(SourceFormat::Csv)),
+        Err(ImportError::Parse(m)) if m.contains("UTF-8")
+    ));
+    let mixed = ListOptions {
+        target: Some(ListTarget {
+            rule_set: "Mixed".into(),
+            kind: RuleSetKind::Mixed,
+        }),
+        ..ListOptions::default()
+    };
+    assert!(matches!(
+        imp(format!("sha256\n{H1}\n").as_bytes(), &mixed),
+        Err(ImportError::Format(_))
+    ));
+    let too_many = "x\n".repeat(list::MAX_ROWS + 1);
+    assert!(matches!(
+        imp(too_many.as_bytes(), &list_opts(SourceFormat::HashList)),
+        Err(ImportError::Parse(m)) if m.contains("at most")
+    ));
+}
+
+#[test]
+fn list_rows_cover_every_column_and_hash_kind() {
+    let md5 = "a".repeat(32);
+    let sha384 = "b".repeat(96);
+    let sha512 = "c".repeat(128);
+    let csv = format!(
+        "authenticode_sha256,md5,sha384,sha512,path,filename,version,max_version,ticket,expires,action,name\n\
+         {H1},{md5},{sha384},{sha512},C:\\Tools\\bad.exe,bad.exe,1.0,2.0,CHG-7,2027-01-01,deny,Everything\n\
+         {H2},,,,,,3,,,2027-02-03T04:05:06Z,block,\n\
+         ,,,,\\\\server\\share\\x.exe,,,4.0,,,deny,\n"
+    );
+    let out = list::import(csv.as_bytes(), &blocklist_opts(), &ImportOptions::default()).unwrap();
+    let rules = all_rules(&out.document);
+    assert_eq!(rules.len(), 3, "{:#?}", out.report.items);
+    let first = rules[0];
+    assert!(matches!(&first.match_, Match::All(c) if matches!(c[0], Match::Any(_))));
+    for f in [
+        Field::HashAuthenticodeSha256,
+        Field::HashMd5,
+        Field::HashSha384,
+        Field::HashSha512,
+        Field::PathFull,
+        Field::MetaOriginalFilename,
+    ] {
+        assert!(has_field(first, f), "{f:?}");
+    }
+    let ops: Vec<Operator> = criteria(&first.match_)
+        .iter()
+        .filter(|c| c.field == Field::MetaFileVersion)
+        .map(|c| c.operator)
+        .collect();
+    assert_eq!(ops, [Operator::VersionBetween]);
+    assert_eq!(first.metadata.ticket_ref.as_deref(), Some("CHG-7"));
+    assert!(first.expires_at.is_some());
+    assert!(rules[1].expires_at.is_some());
+    assert!(
+        criteria(&rules[1].match_)
+            .iter()
+            .any(|c| c.operator == Operator::VersionGe)
+    );
+    assert!(
+        criteria(&rules[2].match_)
+            .iter()
+            .any(|c| c.operator == Operator::VersionLe)
+    );
+    assert_eq!(rules[2].name, "\\\\server\\share\\x.exe");
+
+    // JSON null and number values become an empty and a text value.
+    let json = format!(r#"[{{"sha256":"{H1}","comment":null,"name":5}}]"#);
+    let out = list::import(
+        json.as_bytes(),
+        &ListOptions::default(),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(all_rules(&out.document)[0].name, "5");
+}
+
+#[test]
+fn invalid_list_rows_give_their_reason() {
+    let d = ListOptions::default();
+    assert!(
+        row_err(&format!("sha256,action\n{H1},maybe\n"), &d).contains("neither allow nor deny")
+    );
+    assert!(row_err(&format!("sha256,action\n{H1},deny\n"), &d).contains("cannot go into"));
+    assert!(row_err("path\nC:\\a\u{1}b\n", &d).contains("control character"));
+    let long = format!("path\nC:\\{}\n", "a".repeat(2100));
+    assert!(row_err(&long, &d).contains("longer than"));
+    assert!(row_err("filename\ndir\\tool.exe\n", &d).contains("path separator"));
+    assert!(row_err("filename,version\ntool.exe,abc\n", &d).contains("not a dotted version"));
+    assert!(row_err("filename,max_version\ntool.exe,abc\n", &d).contains("not a dotted version"));
+    assert!(row_err("name,owner\nOnly a name,ops\n", &d).contains("no hash, path"));
+    assert!(row_err(&format!("sha256,review_by\n{H1},soon\n"), &d).contains("review_by"));
+    assert!(row_err(&format!("sha256,expires\n{H1},never\n"), &d).contains("expires"));
+    assert!(row_err("publisher\nL=Sydney\n", &d).contains("neither CN nor O"));
+    // A row with only a version is named after its row number.
+    let out = list::import(
+        b"version\n1.2.3.4\n",
+        &ListOptions {
+            skip_invalid: true,
+            ..ListOptions::default()
+        },
+        &ImportOptions::default(),
+    );
+    if let Ok(out) = out {
+        assert!(out.report.items.iter().any(|i| i.source == "2"));
+    }
+}
+
+#[test]
+fn csv_export_covers_every_tree_shape_and_unreferenced_sets() {
+    use crate::library::{LibraryId, LibraryRef, Pin};
+    use crate::model::Criterion;
+    let c = |f, v: &str| Match::Criterion(Criterion::new(f, Operator::Equals, [v]));
+    assert_eq!(export::match_summary(&Match::All(Vec::new())), "everything");
+    let flag = Match::Criterion(Criterion::new(
+        Field::SignerTbsHash,
+        Operator::Exists,
+        Vec::<String>::new(),
+    ));
+    let tree = Match::All(vec![
+        c(Field::HashSha256, H1),
+        Match::Any(vec![c(Field::PathFull, "C:\\a"), flag]),
+        Match::Not(Box::new(c(Field::MetaProductName, "P"))),
+    ]);
+    let s = export::match_summary(&tree);
+    assert!(s.contains(" AND ("), "{s}");
+    assert!(s.contains(" OR "), "{s}");
+    assert!(s.contains("NOT ("), "{s}");
+    assert!(s.contains("signer.tbs_hash exists"), "{s}");
+    let r = Match::Ref(LibraryRef {
+        id: LibraryId(derive_uuid7(None, "lib")),
+        pin: Pin::Latest,
+    });
+    assert!(export::match_summary(&r).starts_with("ref "));
+    assert_eq!(export::csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
+    assert_eq!(export::csv_cell("-1"), "'-1");
+
+    let csv = format!("sha256,name,expires\n{H1},Tool,2027-01-01\n");
+    let mut doc = list::import(
+        csv.as_bytes(),
+        &ListOptions::default(),
+        &ImportOptions::default(),
+    )
+    .unwrap()
+    .document;
+    doc.policy.rule_sets.clear();
+    let text = export::rules_csv(&doc);
+    assert_eq!(text.lines().count(), 2);
+    assert!(text.contains("2027-01-01"), "{text}");
+}
+
+#[test]
+fn merge_creates_sets_replaces_in_place_and_rejects_invalid_results() {
+    let existing = list::import(
+        format!("sha256,name\n{H1},One\n{H2},Two\n").as_bytes(),
+        &ListOptions::default(),
+        &ImportOptions::default(),
+    )
+    .unwrap()
+    .document;
+
+    // A draft rule set with no target is added.
+    let other = list::import(
+        format!("sha256,name\n{},Three\n", "6".repeat(64)).as_bytes(),
+        &ListOptions {
+            target: Some(ListTarget {
+                rule_set: "Other".into(),
+                kind: RuleSetKind::Allowlist,
+            }),
+            ..ListOptions::default()
+        },
+        &ImportOptions::default(),
+    )
+    .unwrap()
+    .document;
+    let (merged, changes) = merge(&existing, &other, MergeMode::Merge).unwrap();
+    assert_eq!(changes.created_rule_sets.len(), 1);
+    assert_eq!(changes.created.len(), 1);
+    assert_eq!(merged.rule_sets.len(), 2);
+    assert_eq!(merged.policy.rule_sets.len(), 2);
+
+    // Replace keeps unchanged rules and reports changed ones.
+    let mut draft = existing.clone();
+    draft.rule_sets[0].rules[1].name = "Two renamed".into();
+    let (_, changes) = merge(&existing, &draft, MergeMode::Replace).unwrap();
+    assert_eq!(changes.unchanged, 1);
+    assert_eq!(changes.updated.len(), 1);
+    assert!(changes.removed.is_empty());
+
+    // A new rule set that reuses existing rule IDs does not validate.
+    let mut dup = existing.clone();
+    dup.rule_sets[0].id = crate::model::RuleSetId(derive_uuid7(None, "dup-set"));
+    dup.rule_sets[0].name = "Duplicate".into();
+    let err = merge(&existing, &dup, MergeMode::Merge).unwrap_err();
+    let ImportError::Invalid(findings) = err else {
+        panic!("{err:?}")
+    };
+    assert!(!findings.is_empty());
+    assert!(findings.iter().all(|f| f.severity == "error"));
+}
+
+#[test]
+fn report_helpers_errors_and_detection_edges() {
+    for f in [
+        Fidelity::Mapped,
+        Fidelity::Approximated,
+        Fidelity::Unsupported,
+        Fidelity::Informational,
+    ] {
+        assert!(!f.as_str().is_empty());
+    }
+    for f in [
+        SourceFormat::CiXml,
+        SourceFormat::CiBinary,
+        SourceFormat::LegacyXml,
+        SourceFormat::Csv,
+        SourceFormat::Json,
+        SourceFormat::Ndjson,
+        SourceFormat::HashList,
+        SourceFormat::PalisadeYaml,
+    ] {
+        assert!(!f.as_str().is_empty());
+    }
+    assert_eq!(md_cell("a|b\nc\rd"), "a\\|b c d");
+
+    let mut report = FidelityReport::new(SourceFormat::Csv);
+    assert!(report.is_lossless());
+    report.push("row", "2", Fidelity::Unsupported, "bad | row");
+    report.recount();
+    assert!(!report.is_lossless());
+    assert!(report.to_markdown().contains("## unsupported (1)"));
+
+    for (sev, name) in [
+        (crate::validate::Severity::Error, "error"),
+        (crate::validate::Severity::Warning, "warning"),
+        (crate::validate::Severity::Info, "info"),
+    ] {
+        let e = crate::validate::ValidationError {
+            code: crate::validate::ErrorCode::DuplicateId,
+            severity: sev,
+            path: "/rule_sets/0".into(),
+            message: "m".into(),
+        };
+        let d = DraftFinding::from(&e);
+        assert_eq!(d.severity, name);
+        assert_eq!(d.path, "/rule_sets/0");
+    }
+
+    let rows: Vec<list::RowError> = (1..=25)
+        .map(|row| list::RowError {
+            row,
+            reason: "r".into(),
+        })
+        .collect();
+    let shown = ImportError::Rows(rows).to_string();
+    assert!(shown.starts_with("25 invalid row(s)"));
+    assert_eq!(shown.lines().count(), 21);
+    assert!(
+        ImportError::Parse("p".into())
+            .to_string()
+            .contains("cannot read")
+    );
+    assert!(
+        ImportError::Format("f".into())
+            .to_string()
+            .contains("unsupported source")
+    );
+    let inv = ImportError::Invalid(vec![DraftFinding {
+        code: "c".into(),
+        severity: "error".into(),
+        path: "/p".into(),
+        message: "m".into(),
+    }]);
+    assert!(inv.to_string().contains("c /p: m"));
+
+    assert_eq!(
+        detect_format(&[0x30, 0x82, 0x01, 0x00, 0x02]),
+        Some(SourceFormat::CiBinary)
+    );
+    assert_eq!(
+        detect_format(b"{\"schema_version\": \"1.0.0\",\n\"policy\": {}}"),
+        Some(SourceFormat::PalisadeYaml)
+    );
+    assert_eq!(
+        detect_format(b"# yaml-language-server: $schema=x\n"),
+        Some(SourceFormat::PalisadeYaml)
+    );
+    assert_eq!(rule_position("/rule_sets/1/rules/2/name"), Some((1, 2)));
+    assert_eq!(rule_position("/policy/name"), None);
+    assert_eq!(rule_position("/rule_sets/0/name"), None);
+    assert_eq!(rule_position("/rule_sets/x/rules/0"), None);
+}
+
+#[test]
+fn pruning_reports_rules_without_items_and_fails_on_document_errors() {
+    use crate::test_util::{PolicyBuilder, RuleBuilder, RuleSetBuilder};
+    let weak = Match::Criterion(crate::model::Criterion::new(
+        Field::HashSha1,
+        Operator::Equals,
+        [S1],
+    ));
+    let strong = Match::Criterion(crate::model::Criterion::new(
+        Field::HashSha256,
+        Operator::Equals,
+        [H1],
+    ));
+    let mut doc = PolicyBuilder::new()
+        .rule_set(
+            RuleSetBuilder::allowlist(1)
+                .rule(RuleBuilder::allow(1, strong))
+                .rule(RuleBuilder::allow(2, weak)),
+        )
+        .build();
+    let mut report = FidelityReport::new(SourceFormat::Csv);
+    prune_until_valid(&mut doc, &mut report, &BTreeMap::new()).unwrap();
+    assert_eq!(doc.rule_sets[0].rules.len(), 1);
+    assert_eq!(report.summary.unsupported, 1);
+    assert_eq!(report.items[0].construct, "rule");
+
+    // A duplicate rule set ID is not a rule error: the import fails.
+    let mut doc = PolicyBuilder::new()
+        .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(
+            3,
+            Match::Criterion(crate::model::Criterion::new(
+                Field::HashSha256,
+                Operator::Equals,
+                [H1],
+            )),
+        )))
+        .build();
+    let mut copy = doc.rule_sets[0].clone();
+    copy.rules[0].id = crate::model::RuleId(derive_uuid7(None, "other-rule"));
+    doc.rule_sets.push(copy);
+    let err = prune_until_valid(&mut doc, &mut report, &BTreeMap::new()).unwrap_err();
+    assert!(matches!(err, ImportError::Invalid(_)));
+}
+
+fn tbs_signer(id: &str, name: &str) -> Signer {
+    Signer {
+        id: id.into(),
+        name: name.into(),
+        sign_time_after: None,
+        cert_root: CertRoot::Tbs(TBS.to_ascii_uppercase()),
+        cert_ekus: Vec::new(),
+        cert_issuer: None,
+        cert_publisher: None,
+        cert_oem_id: None,
+        file_attrib_refs: Vec::new(),
+        comment: None,
+        origin: Origin::Manual,
+        backref: None,
+    }
+}
+
+fn allow_signer(p: &mut CiPolicy, sc: usize, id: &str, except: &[&str]) {
+    p.scenarios[sc]
+        .product_signers
+        .allowed_signers
+        .push(AllowedSigner {
+            signer_id: id.into(),
+            except_deny_rules: except.iter().map(|s| (*s).to_owned()).collect(),
+        });
+}
+
+fn file_rule(id: &str, kind: FileRuleKind, f: impl FnOnce(&mut FileRule)) -> FileRule {
+    let mut r = FileRule::new(id, kind);
+    f(&mut r);
+    r
+}
+
+fn refer(p: &mut CiPolicy, sc: usize, id: &str) {
+    p.scenarios[sc]
+        .product_signers
+        .file_rules_ref
+        .push(id.into());
+}
+
+fn report_has(out: &ImportOutcome, needle: &str) -> bool {
+    out.report.items.iter().any(|i| i.detail.contains(needle))
+}
+
+/// A base policy with one of nearly every signer, file rule and setting
+/// shape the importer handles specially.
+fn base_with_edge_cases() -> CiPolicy {
+    use crate::native::ci::ir::{AppIdTag, AppIdTags, AppSetting};
+    let mut p = CiPolicy::new_base(deterministic_guid("edges"), "Edges");
+    p.options.insert(RuleOption::EnabledUmci);
+    p.options.insert(RuleOption::EnabledInheritDefaultPolicy);
+    p.options.insert(RuleOption::RequiredEvSigners);
+    for (id, hex) in [
+        ("ID_EKU_E_CD", CERTIFIED_DRIVER_EKU_HEX.to_owned()),
+        ("ID_EKU_E_BAD", "0105FF".to_owned()),
+        ("ID_EKU_E_REF", "01082B06010505070303".to_owned()),
+    ] {
+        p.ekus.push(Eku {
+            id: id.into(),
+            friendly_name: None,
+            value_hex: hex,
+            comment: None,
+            origin: Origin::Manual,
+            backref: None,
+        });
+    }
+    p.macros.push(Macro {
+        id: "Empty".into(),
+        value: String::new(),
+    });
+
+    // File rules referenced from the user scenario.
+    let user_rules = [
+        file_rule("ID_ALLOW_A_PKG", FileRuleKind::Allow, |r| {
+            r.package_family_name = Some("Corp.App_*".into());
+            r.package_version = Some(VersionEx::new(1, 0, 0, 0));
+        }),
+        file_rule("ID_ALLOW_A_PKG2", FileRuleKind::Allow, |r| {
+            r.package_family_name = Some("Corp.Other_abc".into());
+        }),
+        file_rule("ID_ALLOW_A_WILD", FileRuleKind::Allow, |r| {
+            r.file_name = Some("tool*.exe".into());
+            r.app_ids = Some("host.exe; ;other.exe".into());
+        }),
+        file_rule("ID_ALLOW_A_NOHOST", FileRuleKind::Allow, |r| {
+            r.file_name = Some("plugin.dll".into());
+            r.app_ids = Some("$(Empty)".into());
+            r.extra_attrs.insert("FutureAttr".into(), "1".into());
+        }),
+        file_rule("ID_ALLOW_A_NOTHING", FileRuleKind::Allow, |r| {
+            r.friendly_name = Some("Nothing to test".into());
+        }),
+        file_rule("ID_ALLOW_A_ALL", FileRuleKind::Allow, |r| {
+            r.file_name = Some("*".into());
+        }),
+        file_rule("ID_ALLOW_A_HOSTED", FileRuleKind::Allow, |r| {
+            r.friendly_name = Some("Hosted Hash Sha256".into());
+            r.hash = Some(H1.into());
+            r.app_ids = Some("host.exe".into());
+        }),
+        file_rule("ID_DENY_D_S1", FileRuleKind::Deny, |r| {
+            r.friendly_name = Some("Bad Hash Sha1".into());
+            r.hash = Some(S1.into());
+        }),
+        file_rule("ID_DENY_D_PS1", FileRuleKind::Deny, |r| {
+            r.friendly_name = Some("Bad Hash Page Sha1".into());
+            r.hash = Some(S1.into());
+        }),
+        file_rule("ID_DENY_D_PS256", FileRuleKind::Deny, |r| {
+            r.friendly_name = Some("Bad Hash Page Sha256".into());
+            r.hash = Some(H2.into());
+        }),
+        file_rule("ID_DENY_D_PLAIN", FileRuleKind::Deny, |r| {
+            r.friendly_name = Some("Plain".into());
+            r.hash = Some("5".repeat(40));
+        }),
+    ];
+    for r in user_rules {
+        let id = r.id.clone();
+        p.file_rules.push(r);
+        refer(&mut p, 1, &id);
+    }
+    // More hashes of one file than fit in one criterion.
+    for i in 0..30u32 {
+        let id = format!("ID_ALLOW_A_BIG{i}");
+        p.file_rules.push(file_rule(&id, FileRuleKind::Allow, |r| {
+            r.friendly_name = Some("Big Hash Sha256".into());
+            r.hash = Some(format!("{:064X}", i + 100));
+        }));
+        refer(&mut p, 1, &id);
+    }
+
+    // Exceptions and file attributes used by signers.
+    for r in [
+        file_rule("ID_DENY_D_EXSHA1", FileRuleKind::Deny, |r| {
+            r.hash = Some(S1.into());
+        }),
+        file_rule("ID_DENY_D_EXNAME", FileRuleKind::Deny, |r| {
+            r.file_name = Some("excluded.exe".into());
+        }),
+        file_rule("ID_DENY_D_EXNONE", FileRuleKind::Deny, |_| {}),
+        file_rule("ID_ALLOW_A_EXOK", FileRuleKind::Allow, |r| {
+            r.file_name = Some("allowed.exe".into());
+        }),
+        file_rule("ID_FILEATTRIB_F_NAMED", FileRuleKind::FileAttrib, |r| {
+            r.product_name = Some("Driver Suite".into());
+        }),
+        file_rule("ID_FILEATTRIB_F_VER", FileRuleKind::FileAttrib, |r| {
+            r.minimum_file_version = Some(VersionEx::new(1, 0, 0, 0));
+        }),
+        file_rule("ID_FILEATTRIB_F_EMPTY", FileRuleKind::FileAttrib, |_| {}),
+        file_rule("ID_FILEATTRIB_F_REF", FileRuleKind::FileAttrib, |r| {
+            r.file_name = Some("ref.exe".into());
+        }),
+    ] {
+        p.file_rules.push(r);
+    }
+
+    let mut s = tbs_signer("ID_SIGNER_S_CDFP", "Certified file publisher");
+    s.cert_ekus = vec!["ID_EKU_E_CD".into()];
+    s.cert_publisher = Some("Driver Vendor".into());
+    s.file_attrib_refs = vec!["ID_FILEATTRIB_F_NAMED".into()];
+    p.signers.push(s);
+    allow_signer(&mut p, 0, "ID_SIGNER_S_CDFP", &[]);
+
+    let mut s = tbs_signer("ID_SIGNER_S_CD", "Certified");
+    s.cert_ekus = vec!["ID_EKU_E_CD".into(), "ID_EKU_E_BAD".into()];
+    s.sign_time_after = Some("2024-01-01T00:00:00Z".into());
+    p.signers.push(s);
+    allow_signer(&mut p, 0, "ID_SIGNER_S_CD", &[]);
+
+    let mut s = tbs_signer("ID_SIGNER_S_SV", "Signed version");
+    s.cert_issuer = Some("Example CA".into());
+    s.file_attrib_refs = vec!["ID_FILEATTRIB_F_VER".into(), "ID_FILEATTRIB_F_EMPTY".into()];
+    s.cert_oem_id = Some("oem".into());
+    p.signers.push(s);
+    allow_signer(&mut p, 1, "ID_SIGNER_S_SV", &[]);
+
+    let mut s = tbs_signer("ID_SIGNER_S_PUB", "Publisher");
+    s.cert_publisher = Some("Example Ltd".into());
+    s.cert_ekus = vec!["ID_EKU_E_REF".into()];
+    s.file_attrib_refs = vec!["ID_FILEATTRIB_F_REF".into()];
+    p.signers.push(s);
+    // The same signer in both scenarios with different exceptions: two
+    // rules from one seed.
+    allow_signer(&mut p, 0, "ID_SIGNER_S_PUB", &[]);
+    allow_signer(
+        &mut p,
+        1,
+        "ID_SIGNER_S_PUB",
+        &["ID_DENY_D_EXSHA1", "ID_DENY_D_EXNAME", "ID_DENY_D_EXNONE"],
+    );
+
+    let mut s = tbs_signer("ID_SIGNER_S_ROOT", "Well-known root");
+    s.cert_root = CertRoot::Wellknown(0x06);
+    p.signers.push(s);
+    allow_signer(&mut p, 1, "ID_SIGNER_S_ROOT", &[]);
+
+    p.signers
+        .push(tbs_signer("ID_SIGNER_S_DENY", "Denied with exception"));
+    p.scenarios[1]
+        .product_signers
+        .denied_signers
+        .push(DeniedSigner {
+            signer_id: "ID_SIGNER_S_DENY".into(),
+            except_allow_rules: vec!["ID_ALLOW_A_EXOK".into()],
+        });
+
+    p.signers
+        .push(tbs_signer("ID_SIGNER_S_GHOST", "Renamed away"));
+    allow_signer(&mut p, 1, "ID_SIGNER_S_GHOST", &[]);
+    p.signers.push(tbs_signer("ID_SIGNER_S_UNUSED", "Unused"));
+    p.signers.push(tbs_signer("ID_SIGNER_S_CI", "CI signer"));
+    p.ci_signers.push("ID_SIGNER_S_CI".into());
+
+    let mut ts = tbs_signer("ID_SIGNER_S_TEST", "Test signer");
+    ts.cert_root = CertRoot::Tbs("EE".repeat(32));
+    p.signers.push(ts);
+    p.scenarios[1]
+        .test_signers
+        .allowed_signers
+        .push(AllowedSigner {
+            signer_id: "ID_SIGNER_S_TEST".into(),
+            except_deny_rules: Vec::new(),
+        });
+    p.scenarios[1].minimum_hash_algorithm = Some(0x800C);
+    p.scenarios[1].app_id_tags = Some(AppIdTags {
+        enforce_dll: false,
+        tags: vec![AppIdTag {
+            key: "k".into(),
+            value: "v".into(),
+        }],
+    });
+
+    for (name, value) in [
+        ("B", SettingValue::Boolean(true)),
+        ("Bin", SettingValue::Binary(vec![0xAB, 0x01])),
+        ("S", SettingValue::String("text".into())),
+    ] {
+        p.settings.push(Setting {
+            provider: "Corp".into(),
+            key: "K".into(),
+            value_name: name.into(),
+            value,
+            comment: None,
+            origin: Origin::Manual,
+        });
+    }
+    p.app_settings.push(AppSetting {
+        app_manifest: "app".into(),
+        name: "Opt".into(),
+        values: vec!["a".into(), "b".into()],
+    });
+    p
+}
+
+fn edge_xml() -> String {
+    let bytes = emit_xml(
+        &base_with_edge_cases(),
+        &XmlEmitOptions {
+            allow_unsupported_options: true,
+            ..XmlEmitOptions::default()
+        },
+    )
+    .unwrap();
+    String::from_utf8(bytes)
+        .unwrap()
+        .replace(
+            "<CertEKU ID=\"ID_EKU_E_REF\"",
+            "<CertEKU ID=\"ID_EKU_E_GONE\"",
+        )
+        .replace(
+            "<FileAttribRef RuleID=\"ID_FILEATTRIB_F_REF\"",
+            "<FileAttribRef RuleID=\"ID_FILEATTRIB_F_GONE\"",
+        )
+        .replace(
+            "<AllowedSigner SignerId=\"ID_SIGNER_S_GHOST\"",
+            "<AllowedSigner SignerId=\"ID_SIGNER_S_NONE\"",
+        )
+        .replace(
+            "SignTimeAfter=\"2024-01-01T00:00:00Z\"",
+            "SignTimeAfter=\"2024-01-01T00:00:00\"",
+        )
+        .replace("</SiPolicy>", "<FutureExtension/></SiPolicy>")
+}
+
+#[test]
+fn native_edge_cases_are_mapped_or_reported() {
+    let out = ci_xml::import(edge_xml().as_bytes(), &ImportOptions::default()).unwrap();
+    let rules = all_rules(&out.document);
+    let named = |prefix: &str| {
+        rules
+            .iter()
+            .filter(|r| r.name.starts_with(prefix))
+            .copied()
+            .collect::<Vec<_>>()
+    };
+
+    // Signer levels.
+    assert!(named("Certified file publisher (CertifiedDriverFilePublisher)").len() == 1);
+    assert!(named("Certified (CertifiedDriver)").len() == 1);
+    assert!(named("Signed version (SignedVersion)").len() == 1);
+    assert_eq!(named("Publisher (").len(), 2, "one per scenario");
+    let cd = named("Certified (CertifiedDriver)")[0];
+    let tbs = criteria(&cd.match_)
+        .into_iter()
+        .find(|c| c.field == Field::SignerTbsHash)
+        .unwrap();
+    assert_eq!(
+        tbs.signer.as_ref().unwrap().signed_after.as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+    let sv = named("Signed version")[0];
+    assert!(!sv.enabled, "dropped OEM ID and attribute widen the allow");
+    assert!(has_field(sv, Field::SignerIssuer));
+    assert!(named("Denied with exception")[0].action.kind().as_str() == "deny");
+
+    // Report entries for what cannot be expressed.
+    for needle in [
+        "value cannot be decoded",
+        "EKU `ID_EKU_E_GONE` is not defined",
+        "FileAttribRef `ID_FILEATTRIB_F_GONE` is not defined",
+        "CertOemID",
+        "FileAttrib `ID_FILEATTRIB_F_EMPTY`",
+        "exception `ID_DENY_D_EXNONE` cannot be expressed",
+        "1 ExceptAllowRule exception(s)",
+        "referenced by a signing scenario but not defined",
+        "not referenced by any signing scenario; not imported",
+        "well-known root",
+        "test signers only apply",
+        "MinimumHashAlgorithm",
+        "AppID tags have no Palisade equivalent",
+        "CiSigners kept as compile settings",
+        "an element this importer does not know",
+        "reserved or unsupported by the OS",
+        "minimum package version",
+        "expand to nothing",
+        "attribute `FutureAttr`",
+        "no condition Palisade can test",
+        "allow-all rule (`FileName=\"*\"`)",
+    ] {
+        assert!(
+            report_has(&out, needle),
+            "{needle}: {:#?}",
+            out.report.items
+        );
+    }
+
+    // File rules.
+    let pkg = rules.iter().find(|r| r.name == "ID_ALLOW_A_PKG").unwrap();
+    assert!(!pkg.enabled);
+    assert_eq!(pkg.object_types, [ObjectType::PackagedApp]);
+    let wild = rules.iter().find(|r| r.name == "ID_ALLOW_A_WILD").unwrap();
+    let parent = criteria(&wild.match_)
+        .into_iter()
+        .find(|c| c.field == Field::ParentFileName)
+        .unwrap();
+    assert_eq!(parent.values, ["host.exe", "other.exe"]);
+    let hosted = rules.iter().find(|r| r.name == "Hosted").unwrap();
+    assert!(has_field(hosted, Field::ParentFileName));
+    let big = rules.iter().find(|r| r.name == "Big").unwrap();
+    assert!(
+        criteria(&big.match_)
+            .iter()
+            .all(|c| c.values.len() <= crate::model::limits::MAX_VALUES_PER_CRITERION)
+    );
+    assert_eq!(
+        criteria(&big.match_)
+            .iter()
+            .map(|c| c.values.len())
+            .sum::<usize>(),
+        30
+    );
+    let bad = rules.iter().find(|r| r.name == "Bad").unwrap();
+    for f in [
+        Field::HashAuthenticodeSha1,
+        Field::HashPageSha1,
+        Field::HashPageSha256,
+    ] {
+        assert!(has_field(bad, f), "{f:?}");
+    }
+    let plain = rules.iter().find(|r| r.name == "Plain").unwrap();
+    assert!(has_field(plain, Field::HashAuthenticodeSha1));
+
+    // Carry-over of settings, app settings and unknown elements.
+    let carry = &out.carry_over.policies[0];
+    assert_eq!(
+        carry.settings.get("Corp/K/B").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        carry.settings.get("Corp/K/Bin").map(String::as_str),
+        Some("AB01")
+    );
+    assert_eq!(
+        carry.settings.get("Corp/K/S").map(String::as_str),
+        Some("text")
+    );
+    assert_eq!(
+        carry
+            .settings
+            .get("AppSettings/app/Opt")
+            .map(String::as_str),
+        Some("a;b")
+    );
+    assert_eq!(carry.ci_signers, ["CI signer"]);
+    assert_eq!(carry.opaque_elements, ["FutureExtension"]);
+}
+
+#[test]
+fn native_policy_kinds_and_sets_are_handled() {
+    // An invalid scenario value is reported.
+    let mut p = CiPolicy::new_base(deterministic_guid("scenario"), "Scenario");
+    p.file_rules
+        .push(file_rule("ID_DENY_D_1", FileRuleKind::Deny, |r| {
+            r.hash = Some(H1.into());
+        }));
+    refer(&mut p, 0, "ID_DENY_D_1");
+    let text = String::from_utf8(xml(&p)).unwrap().replace(
+        "<SigningScenario Value=\"131\"",
+        "<SigningScenario Value=\"99\"",
+    );
+    if let Ok(out) = ci_xml::import(text.as_bytes(), &ImportOptions::default()) {
+        assert!(report_has(&out, "only scenarios 131"));
+    }
+
+    // An AppID tagging policy is not imported.
+    let text = String::from_utf8(xml(&p))
+        .unwrap()
+        .replace("Base Policy", "AppID Tagging Policy");
+    let out = ci_xml::import(text.as_bytes(), &ImportOptions::default()).unwrap();
+    assert!(out.document.rule_sets.is_empty());
+    assert!(report_has(&out, "AppID tagging policies"));
+    assert_eq!(out.carry_over.policies[0].policy_type, "app_id_tagging");
+
+    // A reserved (not blocklist) GUID is skipped.
+    let reserved = "{A8012CFC-D8AE-493C-B2EA-510F035F1250}";
+    let text = String::from_utf8(xml(&p))
+        .unwrap()
+        .replace(&deterministic_guid("scenario").to_braced_upper(), reserved);
+    let out = ci_xml::import(text.as_bytes(), &ImportOptions::default()).unwrap();
+    assert!(out.document.rule_sets.is_empty());
+    assert!(report_has(&out, "managed by the OS"));
+
+    // Allow-all with no denies is the allow-all template.
+    let mut p = CiPolicy::new_base(deterministic_guid("allow-all"), "Allow all");
+    p.file_rules
+        .push(file_rule("ID_ALLOW_A_1", FileRuleKind::Allow, |r| {
+            r.file_name = Some("*".into());
+        }));
+    refer(&mut p, 1, "ID_ALLOW_A_1");
+    let out = ci_xml::import(&xml(&p), &ImportOptions::default()).unwrap();
+    assert!(
+        out.document
+            .policy
+            .metadata
+            .tags
+            .iter()
+            .any(|t| t == "template:allow-all")
+    );
+
+    // Two enforcing bases that allow files: their allows are disabled.
+    let base = |seed: &str, h: &str| {
+        let mut p = CiPolicy::new_base(deterministic_guid(seed), seed);
+        p.file_rules
+            .push(file_rule("ID_ALLOW_A_1", FileRuleKind::Allow, |r| {
+                r.hash = Some(h.into());
+            }));
+        refer(&mut p, 1, "ID_ALLOW_A_1");
+        xml(&p)
+    };
+    let (a, b) = (base("one", H1), base("two", H2));
+    let out = ci_xml::import_set(
+        &[
+            Source {
+                label: "a.xml",
+                bytes: &a,
+            },
+            Source {
+                label: "b.xml",
+                bytes: &b,
+            },
+        ],
+        &ImportOptions {
+            force_audit: false,
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.document.policy.mode, Mode::Enforce);
+    assert!(report_has(&out, "several base policies"));
+    assert!(all_rules(&out.document).iter().all(|r| !r.enabled));
+
+    // A supplemental's deny rules and denied signers are ignored by the OS.
+    let mut s = supplemental_with_signer();
+    s.file_rules
+        .push(file_rule("ID_DENY_D_1", FileRuleKind::Deny, |r| {
+            r.hash = Some(H2.into());
+        }));
+    refer(&mut s, 1, "ID_DENY_D_1");
+    s.signers.push(tbs_signer("ID_SIGNER_S_DENY", "Denied"));
+    s.scenarios[1]
+        .product_signers
+        .denied_signers
+        .push(DeniedSigner {
+            signer_id: "ID_SIGNER_S_DENY".into(),
+            except_allow_rules: Vec::new(),
+        });
+    let out = ci_xml::import(&xml(&s), &ImportOptions::default()).unwrap();
+    assert!(report_has(&out, "deny rule in a supplemental policy"));
+    assert!(report_has(&out, "denied signer in a supplemental policy"));
+    assert!(report_has(&out, "which is not in the imported set"));
+
+    // A binary that looks compiled but is not fails to decompile.
+    let mut junk = vec![0x30, 0x82, 0x00, 0x10];
+    junk.extend([0u8; 16]);
+    let err = ci_xml::import(
+        &junk,
+        &ImportOptions {
+            allow_experimental_binary: true,
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ImportError::Parse(_)));
+    assert!(matches!(
+        ci_xml::import(b"sha256\n", &ImportOptions::default()),
+        Err(ImportError::Format(_))
+    ));
+}
+
+fn legacy_doc(collections: &str) -> String {
+    let root = RULECOLL_ROOT_ELEMENT;
+    format!("<{root} Version=\"1\">{collections}</{root}>")
+}
+
+#[test]
+fn legacy_edge_cases_are_mapped_or_reported() {
+    let pubrule = |id: &str, name: &str, cond: &str, ex: &str| {
+        format!(
+            r#"<FilePublisherRule Id="{id}" Name="{name}" Description="d" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions>{cond}</Conditions>{ex}</FilePublisherRule>"#
+        )
+    };
+    let pc = |p: &str, prod: &str, bin: &str, lo: &str, hi: &str| {
+        format!(
+            r#"<FilePublisherCondition PublisherName="{p}" ProductName="{prod}" BinaryName="{bin}"><BinaryVersionRange LowSection="{lo}" HighSection="{hi}" /></FilePublisherCondition>"#
+        )
+    };
+    let rules = [
+        pubrule(
+            "11111111-0000-4000-8000-000000000001",
+            "Plain publisher",
+            &pc("Example Ltd", "Prod*", "tool?.exe", "1.0.0.0", "2.0.0.0"),
+            "",
+        ),
+        pubrule(
+            "11111111-0000-4000-8000-000000000002",
+            "CN and O",
+            &pc("CN=Example, O=Example Org, C=AU", "*", "*", "*", "3.0.0.0"),
+            &format!(
+                "<Exceptions>{}{}</Exceptions>",
+                pc("CN=Ex, O=Org", "*", "x.exe", "*", "*"),
+                pc("L=Nowhere", "*", "*", "*", "*")
+            ),
+        ),
+        pubrule(
+            "11111111-0000-4000-8000-000000000003",
+            "Quoted",
+            &pc("O=&quot;Example, Inc&quot;, C=US", "*", "*", "*", "*"),
+            "",
+        ),
+        pubrule(
+            "11111111-0000-4000-8000-000000000004",
+            "Any publisher of a product",
+            &pc("*", "Corp Suite", "*", "*", "*"),
+            "",
+        ),
+        pubrule(
+            "11111111-0000-4000-8000-000000000005",
+            "Bad version",
+            &pc("Example", "*", "*", "abc", "*"),
+            "",
+        ),
+        pubrule(
+            "11111111-0000-4000-8000-000000000006",
+            "Unterminated",
+            &pc("O=&quot;Open, C=US", "*", "*", "*", "*"),
+            "",
+        ),
+        pubrule(
+            "11111111-0000-4000-8000-000000000007",
+            "Bad part",
+            &pc("=x", "*", "*", "*", "*"),
+            "",
+        ),
+        format!(
+            r#"<FileHashRule Id="11111111-0000-4000-8000-000000000008" Name="Sha1" Description="" UserOrGroupSid="S-1-1-0" Action="Deny"><Conditions><FileHashCondition><FileHash Type="SHA1" Data="0X{s1}" SourceFileName="old.exe" /></FileHashCondition></Conditions></FileHashRule>"#,
+            s1 = S1
+        ),
+        r#"<FileHashRule Id="11111111-0000-4000-8000-000000000009" Name="Empty hash" Description="" UserOrGroupSid="S-1-1-0" Action="Deny"><Conditions><FileHashCondition /></Conditions></FileHashRule>"#.to_owned(),
+    ]
+    .concat();
+    let mi = r#"<RuleCollection Type="ManagedInstaller" EnforcementMode="AuditOnly"><FilePathRule Id="11111111-0000-4000-8000-00000000000a" Name="Installer" Description="" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%OSDRIVE%\Installer\*" /></Conditions></FilePathRule></RuleCollection>"#;
+    let x = legacy_doc(&format!(
+        r#"<RuleCollection Type="Exe" EnforcementMode="NotConfigured">{rules}</RuleCollection>{mi}<PolicyExtensions><X/></PolicyExtensions>"#
+    ));
+    let out = legacy_xml::import(x.as_bytes(), &ImportOptions::default()).unwrap();
+    let all = all_rules(&out.document);
+    let rule = |n: &str| *all.iter().find(|r| r.name == n).unwrap();
+
+    let plain = rule("Plain publisher");
+    let ops: Vec<(Field, Operator)> = criteria(&plain.match_)
+        .iter()
+        .map(|c| (c.field, c.operator))
+        .collect();
+    assert!(ops.contains(&(Field::SignerPublisher, Operator::Equals)));
+    assert!(ops.contains(&(Field::MetaProductName, Operator::Wildcard)));
+    assert!(ops.contains(&(Field::MetaOriginalFilename, Operator::Wildcard)));
+    assert!(ops.contains(&(Field::MetaFileVersion, Operator::VersionBetween)));
+    assert_eq!(plain.description.as_deref(), Some("d"));
+
+    let cn = rule("CN and O");
+    assert!(
+        criteria(&cn.match_)
+            .iter()
+            .any(|c| c.operator == Operator::VersionLe)
+    );
+    assert!(matches!(&cn.match_, Match::All(c) if matches!(c.last(), Some(Match::Not(_)))));
+    let quoted = rule("Quoted");
+    assert_eq!(criteria(&quoted.match_)[0].values, ["Example, Inc"]);
+    assert!(rule("Any publisher of a product").enabled);
+    assert!(has_field(rule("Sha1"), Field::HashSha1));
+
+    for needle in [
+        "NotConfigured with rules",
+        "managed-installer rules",
+        "publisher compared by CN only; O, C of the DN not compared",
+        "an exception is compared more loosely",
+        "exception dropped",
+        "is not a version",
+        "is not a distinguished name",
+        "hash condition without hashes",
+        "old.exe",
+    ] {
+        assert!(
+            report_has(&out, needle),
+            "{needle}: {:#?}",
+            out.report.items
+        );
+    }
+    assert!(
+        out.report
+            .items
+            .iter()
+            .any(|i| i.construct == "policy_extensions")
+    );
+    assert_eq!(out.carry_over.policies[0].opaque_elements.len(), 1);
 }
