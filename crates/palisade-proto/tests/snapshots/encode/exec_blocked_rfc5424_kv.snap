@@ -1,0 +1,4 @@
+---
+source: crates/palisade-proto/src/encode/tests.rs
+---
+<132>1 2026-11-24T03:15:22.123456Z WS-0001 palisade - exec.decision [palisade@32473 type="exec.decision" outcome="blocked" host="WS-0001" severity="6" tenant="01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f" event_id="01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f"] ts=2026-11-24T03:15:22.123456Z event_type=exec.decision event_id=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f category=execution action=execute outcome=blocked severity=6 mode=enforce tenant=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f host=WS-0001 host_id=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f host_ip=10.1.2.3 user="CORP\\alice" file_name=tool.exe file_path="C:\\Users\\alice\\Downloads\\tool.exe" sha256=abababababababababababababababababababababababababababababababab file_type=executable publisher="Example Software Ltd" rule="Block downloads" policy=Workstations process=explorer.exe pid=4412 cmdline="explorer.exe /factory" seq=0 msg="An executable was blocked."

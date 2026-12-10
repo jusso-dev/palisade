@@ -70,6 +70,7 @@ struct RawConfig {
     discovery: RawDiscovery,
     enrol: Option<RawEnrol>,
     syslog: Option<RawSyslog>,
+    syslog_output: Option<crate::forward::config::RawForward>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -515,6 +516,8 @@ pub struct Config {
     pub enrol: Option<EnrolConfig>,
     /// Optional inbound UDP/TCP/TLS syslog listener configuration (#207).
     pub syslog: Option<SyslogSettings>,
+    /// Optional outbound syslog destinations (#198).
+    pub syslog_output: Option<crate::forward::ForwardSettings>,
 }
 
 /// Validated `[syslog]` inbound listener settings (#207).
@@ -1158,6 +1161,12 @@ fn validate(
     let syslog = raw.syslog.and_then(|s| validate_syslog(s, base, errors));
     let syslog_ok = errors.len() == syslog_start;
 
+    let output_start = errors.len();
+    let syslog_output = raw
+        .syslog_output
+        .and_then(|s| crate::forward::config::validate(s, base, errors, warnings));
+    let output_ok = errors.len() == output_start;
+
     let config = Config {
         profile: profile?,
         tls: tls?,
@@ -1169,8 +1178,9 @@ fn validate(
         discovery: discovery?,
         enrol,
         syslog,
+        syslog_output,
     };
-    (database_ok && enrol_ok && syslog_ok).then_some(config)
+    (database_ok && enrol_ok && syslog_ok && output_ok).then_some(config)
 }
 
 fn validate_syslog(
@@ -2100,6 +2110,10 @@ impl Config {
             },
             "enrol": self.enrol.as_ref().map(EnrolConfig::effective_json),
             "syslog": self.syslog.as_ref().map(SyslogSettings::effective_json),
+            "syslog_output": self
+                .syslog_output
+                .as_ref()
+                .map(crate::forward::ForwardSettings::effective_json),
         })
     }
 }

@@ -1,0 +1,4 @@
+---
+source: crates/palisade-proto/src/encode/tests.rs
+---
+<132>Nov 24 03:15:22 WS-0001 palisade: CEF:0|Palisade|Palisade|1.2.3|1001|An executable was blocked.|6|cs1=Block downloads cs1Label=rule cs2=Workstations cs2Label=policy cs3=enforce cs3Label=mode cs4=Example Software Ltd cs4Label=publisher cs6=explorer.exe /factory cs6Label=cmdline rt=1795490122123 cat=execution dvchost=WS-0001 dvc=10.1.2.3 duser=CORP\\alice fname=tool.exe filePath=C:\\Users\\alice\\Downloads\\tool.exe fileHash=abababababababababababababababababababababababababababababababab fileType=executable sproc=explorer.exe spid=4412 act=execute outcome=blocked externalId=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f msg=An executable was blocked.

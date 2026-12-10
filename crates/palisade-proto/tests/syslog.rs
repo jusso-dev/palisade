@@ -8,6 +8,34 @@ use palisade_proto::events::{
 use palisade_proto::mapping::Envelope;
 use palisade_proto::syslog::{CidrAllowlist, normalize_network_event, parse_syslog};
 
+/// Writes seed inputs for `syslog_encode` (#198): an option byte, then a
+/// hostile string.
+///
+/// ```text
+/// PALISADE_FUZZ_SEED_DIR="$PWD/crates/palisade-proto/fuzz/corpus/syslog_encode" \
+///     cargo test -p palisade-proto --test syslog -- --ignored write_syslog_encode_fuzz_seeds
+/// ```
+#[test]
+#[ignore = "writes files; run on demand to seed the fuzz corpus"]
+fn write_syslog_encode_fuzz_seeds() {
+    let dir = std::env::var_os("PALISADE_FUZZ_SEED_DIR").expect("set PALISADE_FUZZ_SEED_DIR");
+    let dir = Path::new(&dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let seeds: [(&str, u8, &str); 6] = [
+        ("plain-json", 0, "C:\\Windows\\notepad.exe"),
+        ("crlf-cef", 2, "evil\r\n<13>1 forged - - - - x"),
+        ("pipes-cef-3164", 3, "a|b=c\\d]e\"f"),
+        ("tab-leef2", 4, "x\ty^z\u{85}\u{2028}"),
+        ("leef1-caret", 28, "^^^\t\t"),
+        ("kv-long", 70, "q \"=\\ "),
+    ];
+    for (name, bits, text) in seeds {
+        let mut bytes = vec![bits];
+        bytes.extend_from_slice(text.as_bytes());
+        std::fs::write(dir.join(format!("seed-{name}")), bytes).unwrap();
+    }
+}
+
 /// Writes seed inputs for `syslog_parse`.
 ///
 /// ```text

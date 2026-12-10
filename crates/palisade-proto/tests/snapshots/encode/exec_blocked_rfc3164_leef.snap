@@ -1,0 +1,4 @@
+---
+source: crates/palisade-proto/src/encode/tests.rs
+---
+<132>Nov 24 03:15:22 WS-0001 palisade: LEEF:2.0|Palisade|Palisade|1.2.3|exec.decision|x09|devTime=2026-11-24T03:15:22.123Z	devTimeFormat=yyyy-MM-dd'T'HH:mm:ss.SSSX	cat=execution	sev=6	srcHostName=WS-0001	usrName=CORP\alice	identSrc=10.1.2.3	filePath=C:\Users\alice\Downloads\tool.exe	fileName=tool.exe	fileHash=abababababababababababababababababababababababababababababababab	policy=Workstations	ruleName=Block downloads	action=execute	outcome=blocked	palisade_event_id=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f	palisade_event_type=exec.decision	palisade_tenant=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f	palisade_host_id=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f	palisade_mode=enforce	palisade_publisher=Example Software Ltd	palisade_process=explorer.exe	palisade_pid=4412	palisade_cmdline=explorer.exe /factory	palisade_msg=An executable was blocked.

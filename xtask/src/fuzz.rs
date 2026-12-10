@@ -177,6 +177,10 @@ const SYSLOG_SEEDS: Seed = Seed {
     test: "syslog",
     name: "write_syslog_fuzz_seeds",
 };
+const SYSLOG_ENCODE_SEEDS: Seed = Seed {
+    test: "syslog",
+    name: "write_syslog_encode_fuzz_seeds",
+};
 const LOCAL_IPC_SEEDS: Seed = Seed {
     test: "local_ipc",
     name: "write_local_ipc_fuzz_seeds",
@@ -402,6 +406,11 @@ pub const PROJECTS: &[Project] = &[
                 name: "syslog_parse",
                 dict: None,
                 seeds: &[SYSLOG_SEEDS],
+            },
+            Target {
+                name: "syslog_encode",
+                dict: None,
+                seeds: &[SYSLOG_ENCODE_SEEDS],
             },
             Target {
                 name: "local_ipc_decode",
