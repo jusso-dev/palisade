@@ -26,6 +26,7 @@ pub mod notify;
 pub mod problem;
 pub mod recommend;
 pub mod redact;
+pub mod reports;
 pub mod reputation;
 pub mod secret;
 pub mod server;
