@@ -789,7 +789,7 @@ change to the command list, run `cargo insta test -p xtask` and review.
 
 Every parser of untrusted input has a coverage-guided fuzz target. The targets live in a
 separate cargo-fuzz workspace per crate (`crates/<crate>/fuzz/`), so normal builds never compile
-them, and only they need a nightly toolchain. There are three projects:
+them, and only they need a nightly toolchain. There are five projects:
 
 - `crates/palisade-fileid/fuzz`, with fifteen targets: `pe_parse`, `version_info_parse`,
   `authenticode_ranges`, `authenticode_pkcs7`, `fsctx_parse`, `x509_chain`, `timestamp_crl`,
@@ -814,6 +814,8 @@ them, and only they need a nightly toolchain. There are three projects:
   `fuzz_wildcard_regex_compile` (compiling and matching wildcards, regular expressions and text
   values), `fuzz_bundle_decode` (the policy bundle's header-only and strict decoders, #43) and
   `fuzz_bundle_delta` (reading a bundle delta and applying it, #43, #325).
+- `crates/palisade-osquery-ext/fuzz`, with one target: `osquery_reply_parse` (the osquery
+  extension's agent reply parser and the table generators behind it, #371).
 
 Target names are unique across projects, so `--target` names one without its project. Each fuzz
 workspace has its own committed `Cargo.lock`. Dependabot keeps it up to date, cargo-deny checks it against the root `deny.toml` on every PR and daily, and

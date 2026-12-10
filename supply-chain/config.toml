@@ -41,6 +41,10 @@ dev-criteria = "safe-to-run"
 criteria = "safe-to-deploy"
 dev-criteria = "safe-to-run"
 
+[policy.palisade-osquery-ext]
+criteria = "safe-to-deploy"
+dev-criteria = "safe-to-run"
+
 [policy.palisade-policy]
 criteria = "safe-to-deploy"
 dev-criteria = "safe-to-run"

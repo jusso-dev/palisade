@@ -165,6 +165,7 @@
     - [palisade-server](../../../crates/palisade-server/README.md)
     - [palisade-cli](../../../crates/palisade-cli/README.md)
     - [palisade-tray](../../../crates/palisade-tray/README.md)
+    - [palisade-osquery-ext](../../../crates/palisade-osquery-ext/README.md)
     - [palisade-console](../../../crates/palisade-console/README.md)
     - [palisade-driver](../../../crates/palisade-driver/README.md)
     - [palisade-harness](../../../crates/palisade-harness/README.md)

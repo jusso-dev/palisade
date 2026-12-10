@@ -1580,6 +1580,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "palisade-osquery-ext"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "palisade-fileid",
+ "palisade-proto",
+ "serde_json",
+ "tokio",
+ "windows-service",
+]
+
+[[package]]
 name = "palisade-policy"
 version = "0.1.0"
 dependencies = [
