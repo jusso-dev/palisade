@@ -38,6 +38,8 @@ MIGH = "MIGH"
 # Short variable names in test generators.
 ot = "ot"
 pn = "pn"
+# Cloud Kubernetes service abbreviation in Azure/on-prem hosting docs.
+AKS = "AKS"
 # Test vectors: base64 and hex inputs, a French product name, a word with
 # its accent removed, and a deliberate misspelling a matcher must not match.
 fo = "fo"

@@ -307,8 +307,8 @@ fn identification_uses_original_filename_and_pinned_publisher_never_path() {
 fn flexibility_blocks_macro_launching_powershell() {
     let eval = enforce(TapStrength::Flexibility);
     let ps = powershell();
-    let anc = [word()];
-    let v = eval.evaluate_child(&launch(&ps, &anc, MainPolicyDecision::Allowed));
+    let ancestors = [word()];
+    let v = eval.evaluate_child(&launch(&ps, &ancestors, MainPolicyDecision::Allowed));
     assert_eq!(v.outcome, TapOutcome::Block);
     assert_eq!(v.reason, Some(TapReason::Exploitable));
     assert_eq!(v.event.as_deref(), Some("tap.child.blocked"));
@@ -328,11 +328,11 @@ fn flexibility_allows_allowlisted_signed_helper() {
         Some("Helper Vendor"),
         Some("Helper"),
     );
-    let anc = [word()];
-    let v = eval.evaluate_child(&launch(&helper, &anc, MainPolicyDecision::Allowed));
+    let ancestors = [word()];
+    let v = eval.evaluate_child(&launch(&helper, &ancestors, MainPolicyDecision::Allowed));
     assert_eq!(v.outcome, TapOutcome::Allow);
     // Not allowlisted by the main policy: blocked.
-    let v = eval.evaluate_child(&launch(&helper, &anc, MainPolicyDecision::NotAllowed));
+    let v = eval.evaluate_child(&launch(&helper, &ancestors, MainPolicyDecision::NotAllowed));
     assert_eq!(v.outcome, TapOutcome::Block);
     assert_eq!(v.reason, Some(TapReason::NotAllowlisted));
 }
@@ -342,8 +342,8 @@ fn flexibility_ignores_grandchildren() {
     let eval = enforce(TapStrength::Flexibility);
     let helper = img(r"C:\Apps\helper.exe", None, None, None);
     let ps = powershell();
-    let anc = [helper, word()];
-    let v = eval.evaluate_child(&launch(&ps, &anc, MainPolicyDecision::NotAllowed));
+    let ancestors = [helper, word()];
+    let v = eval.evaluate_child(&launch(&ps, &ancestors, MainPolicyDecision::NotAllowed));
     assert_eq!(v.outcome, TapOutcome::Allow);
     assert!(v.app_id.is_none());
 }
@@ -363,8 +363,12 @@ fn security_blocks_signed_but_untrusted_publisher_grandchild() {
         Some("Some Signed Vendor"),
         None,
     );
-    let anc = [helper.clone(), word()];
-    let v = eval.evaluate_child(&launch(&grandchild, &anc, MainPolicyDecision::Allowed));
+    let ancestors = [helper.clone(), word()];
+    let v = eval.evaluate_child(&launch(
+        &grandchild,
+        &ancestors,
+        MainPolicyDecision::Allowed,
+    ));
     assert_eq!(v.outcome, TapOutcome::Block);
     assert_eq!(v.reason, Some(TapReason::UntrustedDescendant));
     assert_eq!(v.lineage, ["WinWord.exe", "helper.exe", "tool.exe"]);
@@ -381,7 +385,11 @@ fn security_blocks_signed_but_untrusted_publisher_grandchild() {
         ..TrustedAppProtection::default()
     };
     let eval = TapEvaluator::new(cfg).unwrap();
-    let v = eval.evaluate_child(&launch(&grandchild, &anc, MainPolicyDecision::Allowed));
+    let v = eval.evaluate_child(&launch(
+        &grandchild,
+        &ancestors,
+        MainPolicyDecision::Allowed,
+    ));
     assert_eq!(v.outcome, TapOutcome::Allow);
 }
 
@@ -389,7 +397,7 @@ fn security_blocks_signed_but_untrusted_publisher_grandchild() {
 fn security_accepts_owner_origin_and_zone_trust() {
     let eval = enforce(TapStrength::Security);
     let child = img(r"C:\Apps\tool.exe", None, None, None);
-    let anc = [word()];
+    let ancestors = [word()];
     for trust in [
         DescendantTrust {
             owner_trusted: true,
@@ -404,7 +412,7 @@ fn security_accepts_owner_origin_and_zone_trust() {
             ..DescendantTrust::default()
         },
     ] {
-        let mut l = launch(&child, &anc, MainPolicyDecision::Allowed);
+        let mut l = launch(&child, &ancestors, MainPolicyDecision::Allowed);
         l.trust = trust;
         assert_eq!(
             eval.evaluate_child(&l).outcome,
@@ -412,7 +420,7 @@ fn security_accepts_owner_origin_and_zone_trust() {
             "{trust:?}"
         );
     }
-    let l = launch(&child, &anc, MainPolicyDecision::Allowed);
+    let l = launch(&child, &ancestors, MainPolicyDecision::Allowed);
     assert_eq!(eval.evaluate_child(&l).outcome, TapOutcome::Block);
 }
 
@@ -421,8 +429,8 @@ fn security_blocks_exploitables_even_when_os_signed_or_trusted() {
     let eval = enforce(TapStrength::Security);
     let ps = powershell();
     let mut l = launch(&ps, &[], MainPolicyDecision::Allowed);
-    let anc = [cmd(), os_img(r"C:\x\helper.exe", "helper.exe"), word()];
-    l.ancestors = &anc;
+    let ancestors = [cmd(), os_img(r"C:\x\helper.exe", "helper.exe"), word()];
+    l.ancestors = &ancestors;
     l.trust.owner_trusted = true;
     let v = eval.evaluate_child(&l);
     assert_eq!(v.outcome, TapOutcome::Block);
@@ -434,14 +442,14 @@ fn security_blocks_exploitables_even_when_os_signed_or_trusted() {
 fn security_walk_is_capped_at_sixteen_ancestors() {
     let eval = enforce(TapStrength::Security);
     let child = img(r"C:\Apps\tool.exe", None, None, None);
-    let mut anc: Vec<ImageIdentity> = (0..MAX_TAP_LINEAGE_DEPTH)
+    let mut ancestors: Vec<ImageIdentity> = (0..MAX_TAP_LINEAGE_DEPTH)
         .map(|i| img(&format!(r"C:\Apps\p{i}.exe"), None, None, None))
         .collect();
-    anc.push(word());
-    let v = eval.evaluate_child(&launch(&child, &anc, MainPolicyDecision::NotAllowed));
+    ancestors.push(word());
+    let v = eval.evaluate_child(&launch(&child, &ancestors, MainPolicyDecision::NotAllowed));
     assert_eq!(v.outcome, TapOutcome::Allow);
-    anc.remove(0);
-    let v = eval.evaluate_child(&launch(&child, &anc, MainPolicyDecision::NotAllowed));
+    ancestors.remove(0);
+    let v = eval.evaluate_child(&launch(&child, &ancestors, MainPolicyDecision::NotAllowed));
     assert_eq!(v.outcome, TapOutcome::Block);
 }
 
@@ -452,8 +460,8 @@ fn renamed_exploitable_is_caught_by_original_filename() {
         r"C:\Users\u\AppData\Local\Temp\notepad.exe",
         "PowerShell.EXE",
     );
-    let anc = [word()];
-    let v = eval.evaluate_child(&launch(&renamed, &anc, MainPolicyDecision::Allowed));
+    let ancestors = [word()];
+    let v = eval.evaluate_child(&launch(&renamed, &ancestors, MainPolicyDecision::Allowed));
     assert_eq!(v.reason, Some(TapReason::Exploitable));
     assert_eq!(v.outcome, TapOutcome::Block);
 }
@@ -461,9 +469,9 @@ fn renamed_exploitable_is_caught_by_original_filename() {
 #[test]
 fn pdf_reader_child_maps_to_ism_1670_and_updater_exception_applies() {
     let eval = enforce(TapStrength::Flexibility);
-    let anc = [pdf_reader()];
+    let ancestors = [pdf_reader()];
     let ps = cmd();
-    let v = eval.evaluate_child(&launch(&ps, &anc, MainPolicyDecision::Allowed));
+    let v = eval.evaluate_child(&launch(&ps, &ancestors, MainPolicyDecision::Allowed));
     assert_eq!(v.outcome, TapOutcome::Block);
     assert_eq!(v.ism_refs, ["ISM-1670"]);
 
@@ -473,22 +481,26 @@ fn pdf_reader_child_maps_to_ism_1670_and_updater_exception_applies() {
         Some("Document Suite Vendor"),
         None,
     );
-    let v = eval.evaluate_child(&launch(&updater, &anc, MainPolicyDecision::NotAllowed));
+    let v = eval.evaluate_child(&launch(
+        &updater,
+        &ancestors,
+        MainPolicyDecision::NotAllowed,
+    ));
     assert_eq!(v.outcome, TapOutcome::Allow);
     assert_eq!(v.exception_id.as_deref(), Some("pdf_reader.updater"));
 
     // Same name, foreign signer: no exception.
     let fake = img(r"C:\Temp\ReaderUpdater.exe", None, Some("Attacker"), None);
-    let v = eval.evaluate_child(&launch(&fake, &anc, MainPolicyDecision::NotAllowed));
+    let v = eval.evaluate_child(&launch(&fake, &ancestors, MainPolicyDecision::NotAllowed));
     assert_eq!(v.outcome, TapOutcome::Block);
 }
 
 #[test]
 fn native_messaging_exception_keeps_password_manager_extension_working() {
     let eval = enforce(TapStrength::Flexibility);
-    let anc = [browser()];
+    let ancestors = [browser()];
     let c = cmd();
-    let mut l = launch(&c, &anc, MainPolicyDecision::Allowed);
+    let mut l = launch(&c, &ancestors, MainPolicyDecision::Allowed);
     l.command_line = Some(
         r#"C:\Windows\system32\cmd.exe /d /c "C:\Program Files\PwManager\nm-host.exe" chrome-extension://abcdefgh/ --parent-window=0 < \\.\pipe\chrome.nativeMessaging.in.1a2b > \\.\pipe\chrome.nativeMessaging.out.1a2b"#,
     );
@@ -506,7 +518,7 @@ fn native_messaging_exception_keeps_password_manager_extension_working() {
     assert_eq!(eval.evaluate_child(&l).outcome, TapOutcome::Block);
     // An unsigned cmd.exe copy does not qualify.
     let fake = img(r"C:\Temp\cmd.exe", Some("Cmd.Exe"), None, None);
-    let mut l = launch(&fake, &anc, MainPolicyDecision::Allowed);
+    let mut l = launch(&fake, &ancestors, MainPolicyDecision::Allowed);
     l.command_line = Some(r"cmd.exe /c x < \\.\pipe\chrome.nativeMessaging.in.1");
     assert_eq!(eval.evaluate_child(&l).outcome, TapOutcome::Block);
 }
@@ -514,17 +526,17 @@ fn native_messaging_exception_keeps_password_manager_extension_working() {
 #[test]
 fn own_helper_and_print_exceptions() {
     let eval = enforce(TapStrength::Flexibility);
-    let anc = [word()];
+    let ancestors = [word()];
     let own = img(
         r"C:\Program Files\Suite\root\SuiteHelper.exe",
         None,
         Some(SUITE_PUB),
         Some(SUITE_PRODUCT),
     );
-    let v = eval.evaluate_child(&launch(&own, &anc, MainPolicyDecision::NotAllowed));
+    let v = eval.evaluate_child(&launch(&own, &ancestors, MainPolicyDecision::NotAllowed));
     assert_eq!(v.exception_id.as_deref(), Some("office_suite.own_helpers"));
     let print = os_img(r"C:\Windows\splwow64.exe", "splwow64.exe");
-    let v = eval.evaluate_child(&launch(&print, &anc, MainPolicyDecision::NotAllowed));
+    let v = eval.evaluate_child(&launch(&print, &ancestors, MainPolicyDecision::NotAllowed));
     assert_eq!(v.exception_id.as_deref(), Some("print_and_fax_helpers"));
 }
 
@@ -548,16 +560,20 @@ fn wildcard_exception_cannot_relax_an_exploitable() {
         comment: "mail merge".to_owned(),
     });
     let eval = TapEvaluator::new(cfg).unwrap();
-    let anc = [word()];
+    let ancestors = [word()];
     let ps = powershell();
     assert_eq!(
-        eval.evaluate_child(&launch(&ps, &anc, MainPolicyDecision::Allowed))
+        eval.evaluate_child(&launch(&ps, &ancestors, MainPolicyDecision::Allowed))
             .outcome,
         TapOutcome::Block
     );
     // It still relaxes a non-exploitable OS binary that the main policy does not allow.
     let notepad = os_img(r"C:\Windows\notepad.exe", "NOTEPAD.EXE");
-    let v = eval.evaluate_child(&launch(&notepad, &anc, MainPolicyDecision::NotAllowed));
+    let v = eval.evaluate_child(&launch(
+        &notepad,
+        &ancestors,
+        MainPolicyDecision::NotAllowed,
+    ));
     assert_eq!(v.exception_id.as_deref(), Some("all_os_signed"));
 }
 
@@ -584,10 +600,10 @@ fn removing_an_exploitable_and_literal_exception_tuning() {
         comment: "finance report macro".to_owned(),
     });
     let eval = TapEvaluator::new(cfg).unwrap();
-    let anc = [word()];
+    let ancestors = [word()];
     let cu = os_img(r"C:\Windows\System32\certutil.exe", "CertUtil.exe");
     assert_eq!(
-        eval.evaluate_child(&launch(&cu, &anc, MainPolicyDecision::Allowed))
+        eval.evaluate_child(&launch(&cu, &ancestors, MainPolicyDecision::Allowed))
             .outcome,
         TapOutcome::Allow
     );
@@ -600,16 +616,16 @@ fn removing_an_exploitable_and_literal_exception_tuning() {
         Some("spreadsheet_cmd_report")
     );
     // Scoped to the spreadsheet: the word processor is still blocked.
-    l.ancestors = &anc;
+    l.ancestors = &ancestors;
     assert_eq!(eval.evaluate_child(&l).outcome, TapOutcome::Block);
 }
 
 #[test]
 fn audit_mode_records_without_blocking_and_off_does_nothing() {
     let eval = TapEvaluator::new(TrustedAppProtection::default()).unwrap();
-    let anc = [word()];
+    let ancestors = [word()];
     let ps = powershell();
-    let v = eval.evaluate_child(&launch(&ps, &anc, MainPolicyDecision::Allowed));
+    let v = eval.evaluate_child(&launch(&ps, &ancestors, MainPolicyDecision::Allowed));
     assert_eq!(v.outcome, TapOutcome::Audit);
     assert!(!v.outcome.stops());
     assert_eq!(v.event.as_deref(), Some("tap.child.audited"));
@@ -620,18 +636,18 @@ fn audit_mode_records_without_blocking_and_off_does_nothing() {
         ..TrustedAppProtection::default()
     })
     .unwrap();
-    let v = off.evaluate_child(&launch(&ps, &anc, MainPolicyDecision::Allowed));
+    let v = off.evaluate_child(&launch(&ps, &ancestors, MainPolicyDecision::Allowed));
     assert_eq!(v.outcome, TapOutcome::Allow);
     assert!(v.event.is_none());
 }
 
 #[test]
 fn evaluate_first_stops_broad_allow_rule_from_overriding() {
-    let anc = [word()];
+    let ancestors = [word()];
     let helper = img(r"C:\Apps\helper.exe", None, Some("Any Vendor"), None);
     // With evaluate_first, a main-policy allow does not save an untrusted descendant.
     let eval = enforce(TapStrength::Security);
-    let v = eval.evaluate_child(&launch(&helper, &anc, MainPolicyDecision::Allowed));
+    let v = eval.evaluate_child(&launch(&helper, &ancestors, MainPolicyDecision::Allowed));
     assert_eq!(v.outcome, TapOutcome::Block);
     // Without it, the general allow rule wins (and validation warns).
     let cfg = TrustedAppProtection {
@@ -647,16 +663,16 @@ fn evaluate_first_stops_broad_allow_rule_from_overriding() {
     );
     let eval = TapEvaluator::new(cfg).unwrap();
     let ps = powershell();
-    let v = eval.evaluate_child(&launch(&ps, &anc, MainPolicyDecision::Allowed));
+    let v = eval.evaluate_child(&launch(&ps, &ancestors, MainPolicyDecision::Allowed));
     assert_eq!(v.outcome, TapOutcome::Allow);
 }
 
 #[test]
 fn remote_powershell_block_is_a_console_error() {
     let eval = enforce(TapStrength::Flexibility);
-    let anc = [word()];
+    let ancestors = [word()];
     let ps = powershell();
-    let mut l = launch(&ps, &anc, MainPolicyDecision::Allowed);
+    let mut l = launch(&ps, &ancestors, MainPolicyDecision::Allowed);
     l.remote_session = true;
     assert_eq!(eval.evaluate_child(&l).delivery, TapDelivery::ConsoleError);
 }
@@ -666,8 +682,8 @@ fn unprotected_parent_is_not_restricted() {
     let eval = enforce(TapStrength::Security);
     let explorer = os_img(r"C:\Windows\explorer.exe", "EXPLORER.EXE");
     let ps = powershell();
-    let anc = [explorer];
-    let v = eval.evaluate_child(&launch(&ps, &anc, MainPolicyDecision::NotAllowed));
+    let ancestors = [explorer];
+    let v = eval.evaluate_child(&launch(&ps, &ancestors, MainPolicyDecision::NotAllowed));
     assert_eq!(v.outcome, TapOutcome::Allow);
     assert!(v.app_id.is_none());
 }
@@ -837,8 +853,8 @@ fn browser_can_download_setup_exe_with_zone_tag_but_execution_is_left_to_policy(
     // Running it later is decided by the main execution policy: TAP does not
     // grant anything, and the browser launching it is still child-validated.
     let setup = img(r"C:\Users\u\Downloads\setup.exe", None, None, None);
-    let anc = [browser()];
-    let v = eval.evaluate_child(&launch(&setup, &anc, MainPolicyDecision::NotAllowed));
+    let ancestors = [browser()];
+    let v = eval.evaluate_child(&launch(&setup, &ancestors, MainPolicyDecision::NotAllowed));
     assert_eq!(v.outcome, TapOutcome::Block);
     assert_eq!(v.reason, Some(TapReason::NotAllowlisted));
 }

@@ -41,7 +41,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("palisade-driver", &["palisade-core"]),
     ("palisade-harness", &["palisade-core"]),
     ("palisade-vmtest", &["palisade-core"]),
-    ("xtask", &["palisade-vmtest"]),
+    ("xtask", &["palisade-fileid", "palisade-vmtest"]),
 ];
 
 /// The workspace crates and the crates each may depend on, in layering
