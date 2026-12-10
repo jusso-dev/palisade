@@ -4,6 +4,9 @@
 //!   `ProcessCreate` decision, image-load, remote-thread, handle and
 //!   registry findings, ring drop accounting, and the driver callback
 //!   configuration (#111).
+//! - [`child_process`]: `child_process` and `app_interaction` containment
+//!   sections, brokered-launch attribution, decision cache and
+//!   `containment.decision` events (#175).
 //! - [`capabilities`]: runtime [`palisade_proto::driver::EnforcementCapabilities`]
 //!   matrix, fail-safe/fail-secure state machine, Safe Mode policy, and coexistence
 //!   interop table (#113).
@@ -27,6 +30,7 @@
 
 pub mod callbacks;
 pub mod capabilities;
+pub mod child_process;
 pub mod com;
 pub mod containment_access;
 pub mod dll;

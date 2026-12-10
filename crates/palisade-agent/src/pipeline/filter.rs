@@ -25,12 +25,13 @@ use palisade_policy::model::{
 };
 use palisade_policy::trace::privacy::{RedactionError, Redactor};
 use palisade_proto::events::{
-    Event, EventType, LongText, Name, Outcome, RuleId, TenantId, Timestamp,
+    Event, EventType, Labels, LongText, Name, Outcome, RuleId, TenantId, Timestamp,
 };
 use palisade_proto::secrets::sha256_hex;
 
 use super::aggregate::{AggregateSettings, AllowedMode};
 use super::segment::Class;
+use crate::enforce::child_process::event::SHELL_SEGMENT_LABEL;
 use crate::telemetry::cmdline::{DEFAULT_PATTERNS, MAX_CMDLINE_CHARS};
 
 /// Maximum number of distinct [`RuleId`] entries tracked in [`RuleHitCounts`].
@@ -193,6 +194,7 @@ impl RedactionProfile {
                 }
             }
         }
+        self.apply_shell_segment(event);
 
         if let Some(script) = event.script.as_mut() {
             if self.drop_fields.contains(&DropField::ScriptText) {
@@ -247,6 +249,47 @@ impl RedactionProfile {
             {
                 user.upn = pseudonymize_user(tenant, &self.username_salt, raw.as_str());
             }
+        }
+    }
+}
+
+impl RedactionProfile {
+    /// The `cmd /c` segment label of a containment event (#175) is part of
+    /// the child's command line: dropped with `process.cmdline`, and
+    /// redacted as it is otherwise.
+    fn apply_shell_segment(&self, event: &mut Event) {
+        let Some((key, value)) = event
+            .labels
+            .as_map()
+            .iter()
+            .find(|(k, _)| k.as_str() == SHELL_SEGMENT_LABEL)
+        else {
+            return;
+        };
+        let mut map = event.labels.as_map().clone();
+        let key = key.clone();
+        let redacted = if self.drop_fields.contains(&DropField::ProcessCmdline) {
+            None
+        } else {
+            let text: String = self
+                .redactor
+                .redact(value.as_str())
+                .chars()
+                .take(256)
+                .collect();
+            Name::new(text).ok()
+        };
+        match redacted {
+            Some(v) => {
+                map.insert(key, v);
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+        // Fewer or as many labels as before, so this cannot fail.
+        if let Ok(labels) = Labels::new(map) {
+            event.labels = labels;
         }
     }
 }

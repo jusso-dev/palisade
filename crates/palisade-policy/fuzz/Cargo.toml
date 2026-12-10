@@ -10,6 +10,7 @@
 #   cargo +nightly fuzz run fuzz_bundle_delta
 #   cargo +nightly fuzz run fuzz_cmdline_split
 #   cargo +nightly fuzz run fuzz_hash_set
+#   cargo +nightly fuzz run fuzz_child_cmdline_normalize
 [package]
 name = "palisade-policy-fuzz"
 version = "0.0.0"
@@ -73,6 +74,13 @@ bench = false
 [[bin]]
 name = "fuzz_hash_set"
 path = "fuzz_targets/fuzz_hash_set.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_child_cmdline_normalize"
+path = "fuzz_targets/fuzz_child_cmdline_normalize.rs"
 test = false
 doc = false
 bench = false
