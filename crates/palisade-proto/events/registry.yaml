@@ -569,6 +569,7 @@ types:
     summarisable: false
     since: 1.9.0
     description: A script interpreter logged module execution or host lifecycle activity (ISM-1623).
+<<<<<<< HEAD
   - type: credential.access.denied
     signature_id: 1069
     category: containment
@@ -641,3 +642,67 @@ types:
     summarisable: false
     since: 1.11.0
     description: The agent disabled a local account created by a process that may not create accounts.
+  - type: web.denied
+    signature_id: 1078
+    category: web
+    severity: 4
+    required: [network]
+    summarisable: false
+    since: 1.11.0
+    description: Web control denied access to a web address and showed the block page (#184).
+  - type: web.redirected
+    signature_id: 1079
+    category: web
+    severity: 3
+    required: [network]
+    summarisable: false
+    since: 1.11.0
+    description: Web control redirected a request for a web address (#184).
+  - type: web.allowed
+    signature_id: 1080
+    category: web
+    severity: 1
+    required: [network]
+    summarisable: true
+    since: 1.11.0
+    description: Web control allowed a request; sampled, and off by default (#184).
+  - type: web.request.created
+    signature_id: 1081
+    category: web
+    severity: 3
+    required: [network]
+    summarisable: false
+    since: 1.11.0
+    description: A user asked for access to a blocked web address from the block page (#184).
+  - type: browser.extension.blocked
+    signature_id: 1082
+    category: web
+    severity: 5
+    required: []
+    summarisable: false
+    since: 1.11.0
+    description: A browser extension that policy does not allow was removed or disabled (#184).
+  - type: browser.extension.allowed
+    signature_id: 1083
+    category: web
+    severity: 1
+    required: []
+    summarisable: true
+    since: 1.11.0
+    description: A browser extension that policy allows was first seen in a profile (#184).
+  - type: browser.extension.audited
+    signature_id: 1084
+    category: web
+    severity: 3
+    required: []
+    summarisable: false
+    since: 1.11.0
+    description: A browser extension would have been blocked, but extension control is in audit mode (#184).
+  - type: browser.extension.tampered
+    signature_id: 1085
+    category: web
+    severity: 7
+    required: []
+    summarisable: false
+    since: 1.11.0
+    description: An allowed browser extension's files differ from its store package, so it was blocked (#184).

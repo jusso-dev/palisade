@@ -28,6 +28,9 @@
 //! - [`memory`]: memory protection and exploit mitigations: per-image OS
 //!   mitigation configuration, launch-time attributes, kill-on-ban with the
 //!   never-kill guard, and runtime verdicts for driver observations (#108).
+//! - [`web_control`]: web and URL control and browser governance: browser
+//!   policy keys, the `require_extension` gate, native messaging with the
+//!   browser extension, portable browsers and the extension scan (#184).
 
 #![forbid(unsafe_code)]
 
@@ -41,3 +44,4 @@ pub mod dotnet;
 pub mod memory;
 pub mod packaged;
 pub mod storage;
+pub mod web_control;

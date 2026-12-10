@@ -1,0 +1,60 @@
+{
+  "mode": "enforce",
+  "default": "allow",
+  "rules": [
+    {
+      "id": "deny-example",
+      "name": "Example site",
+      "action": "deny",
+      "match_kind": "domain",
+      "value": "example.com",
+      "include_subdomains": true
+    },
+    {
+      "id": "allow-example-docs",
+      "name": "Example documentation",
+      "action": "allow",
+      "match_kind": "url_prefix",
+      "value": "example.com/docs/*"
+    },
+    {
+      "id": "deny-games",
+      "name": "Games",
+      "action": "deny",
+      "match_kind": "category",
+      "value": "games"
+    },
+    {
+      "id": "redirect-video",
+      "name": "Streaming video",
+      "action": "redirect",
+      "match_kind": "tag",
+      "value": "streaming",
+      "redirect_url": "https://intranet.example.org/video-policy",
+      "apply_to_subframes": true
+    }
+  ],
+  "categories_provider": { "type": "csv", "path": "C:\\ProgramData\\Palisade\\categories.csv" },
+  "tag_lists": {
+    "streaming": ["*.video.example.org", "media.example.net/live/*"]
+  },
+  "custom_categories": {
+    "internal-media": ["streaming"]
+  },
+  "block_page": {
+    "title": "Page blocked",
+    "organisation": "Example Organisation",
+    "logo_url": "https://intranet.example.org/logo.png",
+    "message": "Access to {url} is blocked by {rule} ({category}). Signed in as {user} on {host}.",
+    "help_desk_url": "https://help.example.org/",
+    "accent_colour": "#1f4e79"
+  },
+  "allow_request": true,
+  "private_browsing": "manage",
+  "doh": "manage",
+  "quic": "disable_by_policy",
+  "require_extension": true,
+  "require_extension_action": "deny_network",
+  "dns_enforce": false,
+  "allowed_sample_rate": 0
+}

@@ -84,8 +84,9 @@
 //! Version 1.10.0 adds dated, bundle-bound trigger evidence to learning items.
 //!
 //! Version 1.11.0 adds the `privilege.*` event types of local administrator
-//! removal and privileged-group protection, and appends
-//! `identity.members_before` and `identity.members_after` (#161).
+//! removal and privileged-group protection, appends
+//! `identity.members_before` and `identity.members_after` (#161), and adds
+//! the web control and browser governance event types (#184).
 //!
 //! Readers are strict. They reject unknown fields and unknown enum values,
 //! because events are hash-chained (`seq`, `prev_hash`) and a reader that
@@ -195,9 +196,11 @@ pub const V1_9: SchemaVersion = SchemaVersion::new(1, 9, 0);
 /// Schema version 1.10 adds the first witnessed Learning trigger.
 pub const V1_10: SchemaVersion = SchemaVersion::new(1, 10, 0);
 
-/// Schema version 1.11 adds the `privilege.*` event types and the
+/// Schema version 1.11 adds the `privilege.*` event types, the
 /// `identity.members_before` and `identity.members_after` membership lists
-/// (#161).
+/// (#161), and the web control and browser governance event types
+/// (`web.denied`, `web.redirected`, `web.allowed`, `web.request.created`
+/// and `browser.extension.*`, #184).
 pub const V1_11: SchemaVersion = SchemaVersion::new(1, 11, 0);
 
 /// Most signatures recorded for one file or process image.
