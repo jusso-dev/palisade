@@ -74,6 +74,9 @@ impl RolePreset {
     pub fn permissions(self) -> BTreeSet<String> {
         let list: &[&str] = match self {
             Self::SuperAdmin => &[
+                "osquery.view",
+                "osquery.query",
+                "osquery.manage",
                 "tenant.view",
                 "tenant.create",
                 "tenant.update",
@@ -621,6 +624,13 @@ pub fn visible_nav_groups(ctx: &ConsoleContext) -> Vec<NavGroup> {
         file_items.push(NavItem {
             href: "/files/applications",
             label: ctx.t("nav-applications"),
+            badge: None,
+        });
+    }
+    if ctx.can("osquery.view") {
+        file_items.push(NavItem {
+            href: "/osquery",
+            label: ctx.t("nav-osquery"),
             badge: None,
         });
     }

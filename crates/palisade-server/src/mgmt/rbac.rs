@@ -1437,6 +1437,28 @@ define_catalogue!(
         true,
         false
     ),
+    // osquery companion (3, #370). Appended so existing ordinals never move.
+    (
+        "osquery.view",
+        "osquery",
+        "View osquery companion nodes, saved queries and live query results",
+        false,
+        true
+    ),
+    (
+        "osquery.query",
+        "osquery",
+        "Run live osquery queries against endpoints",
+        false,
+        true
+    ),
+    (
+        "osquery.manage",
+        "osquery",
+        "Manage osquery enrolment secrets, saved queries and node keys",
+        true,
+        true
+    ),
 );
 
 /// Looks up a permission definition by its dotted identifier.
@@ -1942,6 +1964,8 @@ fn view_all_without_sensitive() -> PermSet {
             && p.id != "event.view_command_line"
             && p.id != "event.view_user_identity"
             && p.id != "audit.view"
+            // osquery results carry command lines, users and paths (#370).
+            && p.id != "osquery.view"
         {
             set.insert_ordinal(p.ordinal);
         }

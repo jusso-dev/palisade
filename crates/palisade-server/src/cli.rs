@@ -825,13 +825,18 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
             .with_routes(ListenerKind::Admin, dev.learning_routes())
             .with_routes(
                 ListenerKind::Admin,
-                crate::console::full_admin_router(crate::mgmt::MgmtState::new(
-                    crate::mgmt::auth::Argon2Params::default(),
-                    dev.unlock_tokens.clone(),
-                    None,
-                    None,
-                    dev.clock.clone(),
-                )),
+                crate::console::full_admin_router({
+                    let mgmt = crate::mgmt::MgmtState::new(
+                        crate::mgmt::auth::Argon2Params::default(),
+                        dev.unlock_tokens.clone(),
+                        None,
+                        None,
+                        dev.clock.clone(),
+                    );
+                    // osquery evidence joins the development discovery imports (#370).
+                    mgmt.osquery.attach_import_store(dev.imports.clone());
+                    mgmt
+                }),
             )
             .with_routes(ListenerKind::Agent, dev.service.agent_routes())
             .start();
@@ -980,6 +985,12 @@ async fn serve_async(config: Config) -> ExitCode {
         .map(|s| std::sync::Arc::clone(&s.tokens) as std::sync::Arc<dyn crate::token::TokenStore>)
         .unwrap_or_else(|| std::sync::Arc::new(crate::token::MemoryTokenStore::default()));
     let mut mgmt_state = crate::mgmt::MgmtState::production(mgmt_tokens, database.clone(), None);
+    if let Some(db) = &database {
+        // osquery evidence joins the tenant's discovery imports (#73, #370).
+        mgmt_state.osquery.attach_import_store(std::sync::Arc::new(
+            crate::discovery::store::PgImports::new(db.clone()),
+        ));
+    }
     if !seed_tenants.is_empty() && database.is_some() {
         match mgmt_state.hydrate_from_postgres(&seed_tenants).await {
             Ok(summary) => {
