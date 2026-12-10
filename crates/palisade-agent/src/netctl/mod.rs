@@ -41,7 +41,9 @@ use palisade_policy::netapp::{
 };
 use palisade_proto::events::EventType;
 
-use self::dns::{DnsAnswer, NameResolver, Resolution, ResolverCache, ReverseLookup};
+use self::dns::{
+    DnsAnswer, Lookup, NameResolver, REVERSE_TIMEOUT, Resolution, ResolverCache, ReverseLookup,
+};
 use self::notify::NotifyThrottler;
 use self::redirector::{DriveMap, server_name};
 
@@ -165,10 +167,36 @@ pub struct Outcome {
     pub pend_ms: Option<u32>,
 }
 
+/// A name resolver under one set of DNS settings, shared by the profiles
+/// that use them.
+#[derive(Debug)]
+struct SharedResolver {
+    /// Fixed for the resolver's life, so it can be compared unlocked.
+    settings: DnsSettings,
+    names: Mutex<NameResolver>,
+}
+
+impl SharedResolver {
+    fn new(settings: DnsSettings) -> Arc<Self> {
+        Arc::new(Self {
+            names: Mutex::new(NameResolver::new(settings.clone())),
+            settings,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, NameResolver> {
+        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A profile's compiled section, published with the resolver its DNS
+/// settings select, so a decision never mixes one with the other's
+/// predecessor.
 #[derive(Debug)]
 struct Profile {
     section: Arc<CompiledSection>,
     location: LocationState,
+    resolver: Arc<SharedResolver>,
 }
 
 /// The evaluator.
@@ -177,7 +205,8 @@ pub struct NetController {
     intranet: IntranetDefinition,
     profiles: RwLock<HashMap<String, Profile>>,
     facts: RwLock<LocationFacts>,
-    resolver: Mutex<NameResolver>,
+    /// The tenant's resolver, for profiles without a DNS override.
+    tenant: Arc<SharedResolver>,
     drives: Mutex<DriveMap>,
     throttle: Mutex<NotifyThrottler>,
     allowed_counter: Mutex<u64>,
@@ -192,7 +221,7 @@ impl NetController {
             intranet,
             profiles: RwLock::new(HashMap::new()),
             facts: RwLock::new(LocationFacts::default()),
-            resolver: Mutex::new(NameResolver::new(dns)),
+            tenant: SharedResolver::new(dns),
             drives: Mutex::new(DriveMap::new()),
             throttle: Mutex::new(NotifyThrottler::new()),
             allowed_counter: Mutex::new(0),
@@ -213,24 +242,30 @@ impl NetController {
         library: &dyn NetLibrary,
     ) -> Result<(), Vec<NetDiagnostic>> {
         let compiled = Arc::new(CompiledSection::compile(section, &self.intranet, library)?);
+        // Facts are read under the profiles lock, as `set_location` writes
+        // them, so a concurrent location change cannot be missed.
+        let mut profiles = self
+            .profiles
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let location =
             compiled.location_state(&self.facts.read().unwrap_or_else(PoisonError::into_inner));
-        if let Some(dns) = &section.dns {
-            let mut r = self.resolver.lock().unwrap_or_else(PoisonError::into_inner);
-            if r.settings() != dns {
-                *r = NameResolver::new(dns.clone());
-            }
-        }
-        self.profiles
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                profile.to_lowercase(),
-                Profile {
-                    section: compiled,
-                    location,
-                },
-            );
+        let resolver = match &section.dns {
+            None => Arc::clone(&self.tenant),
+            // Reuse a resolver with the same settings, and its names.
+            Some(dns) => core::iter::once(&self.tenant)
+                .chain(profiles.values().map(|p| &p.resolver))
+                .find(|r| r.settings == *dns)
+                .map_or_else(|| SharedResolver::new(dns.clone()), Arc::clone),
+        };
+        profiles.insert(
+            profile.to_lowercase(),
+            Profile {
+                section: compiled,
+                location,
+                resolver,
+            },
+        );
         Ok(())
     }
 
@@ -262,20 +297,44 @@ impl NetController {
         }
     }
 
-    /// Records parsed DNS answers (the OS DNS client trace).
-    pub fn observe_answers(&self, pid: u32, answers: &[DnsAnswer], now_ms: u64) {
-        self.resolver
-            .lock()
+    /// Every resolver in use: the tenant's and the profiles' overrides.
+    fn resolvers(&self) -> Vec<Arc<SharedResolver>> {
+        let mut out = vec![Arc::clone(&self.tenant)];
+        for p in self
+            .profiles
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .observe(pid, answers, now_ms);
+            .values()
+        {
+            if !out.iter().any(|r| Arc::ptr_eq(r, &p.resolver)) {
+                out.push(Arc::clone(&p.resolver));
+            }
+        }
+        out
     }
 
-    /// Reloads the resolver cache (`dns_cache`).
+    /// Records parsed DNS answers (the OS DNS client trace).
+    pub fn observe_answers(&self, pid: u32, answers: &[DnsAnswer], now_ms: u64) {
+        for r in self.resolvers() {
+            r.lock().observe(pid, answers, now_ms);
+        }
+    }
+
+    /// Reloads the resolver cache (`dns_cache`). The cache is read once,
+    /// with no lock held.
     pub fn refresh_dns_cache(&self, cache: &dyn ResolverCache, now_ms: u64) {
-        self.resolver
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .refresh_cache(cache, now_ms);
+        let wanting: Vec<_> = self
+            .resolvers()
+            .into_iter()
+            .filter(|r| r.settings.mode == DnsMode::DnsCache)
+            .collect();
+        if wanting.is_empty() {
+            return;
+        }
+        let entries = cache.entries();
+        for r in wanting {
+            r.lock().load_cache(&entries, now_ms);
+        }
     }
 
     /// Records `net use Z: \\server\share`.
@@ -296,10 +355,9 @@ impl NetController {
 
     /// Forgets a process that exited.
     pub fn process_exited(&self, pid: u32) {
-        self.resolver
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .process_exited(pid);
+        for r in self.resolvers() {
+            r.lock().process_exited(pid);
+        }
     }
 
     /// Forgets a logon session that ended.
@@ -314,12 +372,21 @@ impl NetController {
             .session_ended(session);
     }
 
-    fn profile(&self, name: &str) -> Option<(Arc<CompiledSection>, LocationState)> {
+    fn profile(
+        &self,
+        name: &str,
+    ) -> Option<(Arc<CompiledSection>, LocationState, Arc<SharedResolver>)> {
         self.profiles
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&name.to_lowercase())
-            .map(|p| (Arc::clone(&p.section), p.location.clone()))
+            .map(|p| {
+                (
+                    Arc::clone(&p.section),
+                    p.location.clone(),
+                    Arc::clone(&p.resolver),
+                )
+            })
     }
 
     /// Decides a connection. `pended` is whether this connection has
@@ -331,20 +398,26 @@ impl NetController {
         pended: bool,
         now_ms: u64,
     ) -> Outcome {
-        let Some((section, location)) = self.profile(&req.profile) else {
+        let Some((section, location, resolver)) = self.profile(&req.profile) else {
             return not_governed();
         };
-        let (names, resolution, pend_limit, mode) = {
-            let mut r = self.resolver.lock().unwrap_or_else(PoisonError::into_inner);
-            let (n, how) = r.names_for(
-                req.process.pid,
-                Some(req.remote_ip),
-                req.connect_host.as_deref(),
-                reverse,
-                now_ms,
-            );
-            (n, how, r.settings().pend_ms, r.settings().mode)
+        let found = resolver.lock().lookup(
+            req.process.pid,
+            Some(req.remote_ip),
+            req.connect_host.as_deref(),
+            now_ms,
+        );
+        let (names, resolution) = match found {
+            Lookup::Known(names, how) => (names, how),
+            Lookup::Reverse(ip) => {
+                // The lookup runs with no lock held, bounded; its answer goes
+                // to the resolver whose settings asked for it, which a
+                // concurrent policy edit may have retired, harmlessly.
+                let answer = reverse.reverse(ip, REVERSE_TIMEOUT);
+                resolver.lock().store_reverse(ip, answer, now_ms)
+            }
         };
+        let (pend_limit, mode) = (resolver.settings.pend_ms, resolver.settings.mode);
         let port = match req.direction {
             ConnDirection::Outbound => req.remote_port,
             ConnDirection::Inbound => req.local_port,
@@ -363,14 +436,14 @@ impl NetController {
         // nothing to wait for.
         let resolvable = mode == DnsMode::DnsResponseParse;
         // A first connection with no name yet would be decided without its
-        // host name entries: let it wait briefly for the answer.
-        if decision.blocked()
-            && !pended
+        // host name entries: let it wait briefly for the answer when one of
+        // them could change the decision.
+        if !pended
             && names.is_empty()
             && resolvable
             && pend_limit > 0
             && req.direction == ConnDirection::Outbound
-            && has_host_entries(section.source())
+            && name_could_change(section.source(), decision)
         {
             return Outcome {
                 decision,
@@ -413,7 +486,7 @@ impl NetController {
     /// device path, or a mapped drive. Paths that are not on a share are
     /// not governed.
     pub fn decide_share_access(&self, req: &ShareRequest, now_ms: u64) -> Outcome {
-        let Some((section, location)) = self.profile(&req.profile) else {
+        let Some((section, location, _)) = self.profile(&req.profile) else {
             return not_governed();
         };
         let Some(path) = self
@@ -549,13 +622,26 @@ fn not_governed() -> Outcome {
     }
 }
 
-fn has_host_entries(section: &NetworkAppSection) -> bool {
+/// Whether an entry that matches on host names, evaluated before what
+/// decided, would decide otherwise: learning the name could change the
+/// decision.
+fn name_could_change(section: &NetworkAppSection, decision: NetDecision) -> bool {
     use palisade_policy::netapp::{DestKind, NetAction};
-    section.entries.iter().any(|e| {
-        e.action != NetAction::Deny
+    let before = |i: usize| match decision.rule {
+        RuleRef::Default => true,
+        RuleRef::Entry(d) => section.entries.get(d).is_some_and(|de| {
+            let e = &section.entries[i];
+            (e.priority, i) < (de.priority, d)
+        }),
+        RuleRef::EncryptedDns | RuleRef::Quic | RuleRef::None => false,
+    };
+    section.entries.iter().enumerate().any(|(i, e)| {
+        // Only a change between blocked and let through is worth a wait.
+        (e.action == NetAction::Deny) != decision.blocked()
             && matches!(
                 e.dest_kind,
                 DestKind::Hostname | DestKind::Tag | DestKind::Scope
             )
+            && before(i)
     })
 }

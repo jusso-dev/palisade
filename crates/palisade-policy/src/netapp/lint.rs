@@ -2,9 +2,12 @@
 //! warnings are shown in the console.
 
 use super::model::{
-    DestKind, NetAction, NetDefault, NetProtocol, NetworkAppSection, NotifyThrottle, limits,
+    DestKind, NetAction, NetDefault, NetLocation, NetProtocol, NetworkAppSection, NotifyThrottle,
+    limits,
 };
 use super::{PortSet, TEMPLATE_VARS, dest};
+use crate::scope::NetworkRef;
+use crate::scope::text::{self, IpRange};
 
 /// How serious a finding is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -90,6 +93,17 @@ pub fn lint_section(section: &NetworkAppSection) -> Vec<NetDiagnostic> {
                 out.push(NetDiagnostic::error(None, "dns_reverse_range_invalid", m));
             }
         }
+        if dns.mode == super::DnsMode::DnsCache && dns.multiple_hosts_same_ip {
+            // Cache entries carry no process, so per-process maps would
+            // stay empty and host name entries would never match.
+            out.push(NetDiagnostic::error(
+                None,
+                "dns_cache_per_process",
+                "`dns_cache` cannot be combined with `multiple_hosts_same_ip`: the resolver \
+                 cache does not say which process asked"
+                    .to_owned(),
+            ));
+        }
         if dns.mode == super::DnsMode::ReverseDns && dns.reverse_ranges.is_empty() {
             out.push(NetDiagnostic::warning(
                 None,
@@ -98,6 +112,7 @@ pub fn lint_section(section: &NetworkAppSection) -> Vec<NetDiagnostic> {
             ));
         }
     }
+    lint_locations(None, &section.location, &mut out);
     for (i, e) in section.entries.iter().enumerate() {
         let at = Some(i);
         if e.value.trim().is_empty() || e.value.chars().count() > limits::MAX_VALUE_CHARS {
@@ -160,25 +175,7 @@ pub fn lint_section(section: &NetworkAppSection) -> Vec<NetDiagnostic> {
         if let Some(path) = &e.url_path {
             lint_url_path(i, e, path, &mut out);
         }
-        if matches!(e.dest_kind, DestKind::Hostname)
-            && let Ok(dest::HostPattern::Any) =
-                dest::HostPattern::compile(&e.value, e.include_subdomains)
-            && e.ports.is_none()
-            && e.url_path.is_none()
-            && e.protocol == NetProtocol::Any
-            && e.location.is_empty()
-        {
-            // An unconditional catch-all hides every later entry.
-            for (j, later) in section.entries.iter().enumerate() {
-                if later.priority > e.priority || (later.priority == e.priority && j > i) {
-                    out.push(NetDiagnostic::warning(
-                        Some(j),
-                        "entry_unreachable",
-                        format!("entry {} matches every connection first", i + 1),
-                    ));
-                }
-            }
-        }
+        lint_locations(at, &e.location, &mut out);
         let redundant = matches!(
             (section.default, e.action),
             (NetDefault::AllowAllExcept, NetAction::Allow)
@@ -192,7 +189,58 @@ pub fn lint_section(section: &NetworkAppSection) -> Vec<NetDiagnostic> {
             ));
         }
     }
+    lint_unreachable(section, &mut out);
     out
+}
+
+/// Warns once for each entry evaluated after the first unconditional
+/// catch-all, which hides them all.
+fn lint_unreachable(section: &NetworkAppSection, out: &mut Vec<NetDiagnostic>) {
+    let catch_all = |e: &super::model::NetEntry| {
+        e.dest_kind == DestKind::Hostname
+            && matches!(
+                dest::HostPattern::compile(&e.value, e.include_subdomains),
+                Ok(dest::HostPattern::Any)
+            )
+            && e.ports.is_none()
+            && e.url_path.is_none()
+            && e.protocol == NetProtocol::Any
+            && e.location.is_empty()
+    };
+    // Evaluation order: by priority, equal priorities as written.
+    let mut order: Vec<usize> = (0..section.entries.len()).collect();
+    order.sort_by_key(|&i| section.entries[i].priority);
+    let Some(first) = order.iter().position(|&i| catch_all(&section.entries[i])) else {
+        return;
+    };
+    let hider = order[first];
+    for &j in &order[first + 1..] {
+        out.push(NetDiagnostic::warning(
+            Some(j),
+            "entry_unreachable",
+            format!("entry {} matches every connection first", hider + 1),
+        ));
+    }
+}
+
+/// Rejects malformed network location tests, which would otherwise read as
+/// an unknown location for ever.
+fn lint_locations(at: Option<usize>, locs: &[NetLocation], out: &mut Vec<NetDiagnostic>) {
+    for l in locs {
+        let NetLocation::Network(r) = l else { continue };
+        let result = match r {
+            NetworkRef::Cidr(s) => IpRange::cidr(s).map(|_| ()),
+            NetworkRef::Range(s) => IpRange::range(s).map(|_| ()),
+            NetworkRef::DnsSuffix(s) => text::dns_suffix(s).map(|_| ()),
+            NetworkRef::GatewayMac(s) => text::mac(s).map(|_| ()),
+            NetworkRef::ServerReachable(_)
+            | NetworkRef::LocationProfile(_)
+            | NetworkRef::NetworkSet(_) => Ok(()),
+        };
+        if let Err(m) = result {
+            out.push(NetDiagnostic::error(at, "location_invalid", m));
+        }
+    }
 }
 
 /// Whether a later-evaluated entry with another action could be what entry

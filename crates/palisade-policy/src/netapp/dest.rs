@@ -251,6 +251,13 @@ pub fn unc_server(folded: &str) -> &str {
         .unwrap_or_default()
 }
 
+/// The server, share and folder path of a folded share path.
+fn unc_parts(folded: &str) -> (&str, Option<&str>, Option<&str>) {
+    let mut it = folded.trim_start_matches('\\').splitn(3, '\\');
+    let server = it.next().unwrap_or_default();
+    (server, it.next(), it.next())
+}
+
 /// A share path pattern.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UncPattern {
@@ -287,19 +294,36 @@ impl UncPattern {
     /// Whether a folded path matches.
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {
-        let hit = |base: &str| {
-            if self.glob {
-                wildcard_match_ci(base, path)
-                    || (self.subdirs && wildcard_match_ci(&format!("{base}\\*"), path))
-            } else {
-                path == base
-                    || (self.subdirs
-                        && path.len() > base.len()
-                        && path.starts_with(base)
-                        && path.as_bytes()[base.len()] == b'\\')
-            }
+        let base = self.base.as_str();
+        if !self.glob {
+            return path == base
+                || (self.subdirs
+                    && path.len() > base.len()
+                    && path.starts_with(base)
+                    && path.as_bytes()[base.len()] == b'\\');
+        }
+        // Server and share are matched as whole components, so a wildcard
+        // cannot reach across them into the folder path.
+        let (b_server, b_share, b_rest) = unc_parts(base);
+        let (p_server, p_share, p_rest) = unc_parts(path);
+        if b_server != "*" && !b_server.eq_ignore_ascii_case(p_server) {
+            return false;
+        }
+        let Some(b_share) = b_share else {
+            return p_share.is_none() || self.subdirs;
         };
-        hit(&self.base)
+        if !p_share.is_some_and(|s| wildcard_match_ci(b_share, s)) {
+            return false;
+        }
+        match (b_rest, p_rest) {
+            (None, None) => true,
+            (None, Some(_)) => self.subdirs,
+            (Some(_), None) => false,
+            (Some(b), Some(p)) => {
+                wildcard_match_ci(b, p)
+                    || (self.subdirs && wildcard_match_ci(&format!("{b}\\*"), p))
+            }
+        }
     }
 
     /// The server the pattern names (`*` for any).

@@ -579,3 +579,356 @@ fn location_changes_reevaluate_sections() {
         Verdict::Deny
     );
 }
+
+fn host_section(default: NetDefault, action: NetAction, host: &str) -> NetworkAppSection {
+    NetworkAppSection {
+        default,
+        entries: vec![entry(action, DestKind::Hostname, host)],
+        ..NetworkAppSection::default()
+    }
+}
+
+#[test]
+fn dns_overrides_stay_with_their_profile() {
+    let c = NetController::new(intranet(), DnsSettings::default());
+    let a = host_section(
+        NetDefault::DenyAllExcept,
+        NetAction::Allow,
+        "*.corp.example",
+    );
+    c.update_section("a", &a, &NoNetLibrary).unwrap();
+    c.observe_dns(
+        1,
+        &wire::response("git.corp.example", &[], &[ip("203.0.113.5")], 300),
+        0,
+    );
+    let decide = |profile: &str| {
+        c.decide_connection(
+            &req(1, "x.exe", profile, "203.0.113.5", 443),
+            &NoReverse,
+            true,
+            10,
+        )
+        .decision
+        .verdict
+    };
+    assert_eq!(decide("a"), Verdict::Allow);
+    // Another profile with lookups disabled does not touch A's resolver.
+    let mut b = a.clone();
+    b.dns = Some(DnsSettings {
+        mode: DnsMode::DisableLookup,
+        ..DnsSettings::default()
+    });
+    c.update_section("b", &b, &NoNetLibrary).unwrap();
+    assert_eq!(decide("a"), Verdict::Allow);
+    assert_eq!(decide("b"), Verdict::Deny, "B knows no names");
+    // A third profile with the same override shares B's resolver.
+    c.update_section("b2", &b, &NoNetLibrary).unwrap();
+    assert_eq!(decide("b2"), Verdict::Deny);
+    // Editing B back to the tenant settings rejoins the tenant resolver.
+    c.update_section("b", &a, &NoNetLibrary).unwrap();
+    assert_eq!(decide("b"), Verdict::Allow);
+    c.remove_section("b");
+    c.remove_section("b2");
+    assert_eq!(decide("a"), Verdict::Allow);
+    // An override equal to the tenant settings uses the tenant resolver.
+    let mut same = a.clone();
+    same.dns = Some(DnsSettings::default());
+    c.update_section("same", &same, &NoNetLibrary).unwrap();
+    assert_eq!(decide("same"), Verdict::Allow);
+    // Answers reach every resolver; exits clear them all.
+    let mut per_process = a.clone();
+    per_process.dns = Some(DnsSettings {
+        multiple_hosts_same_ip: true,
+        ..DnsSettings::default()
+    });
+    c.update_section("pp", &per_process, &NoNetLibrary).unwrap();
+    c.observe_dns(
+        1,
+        &wire::response("wiki.corp.example", &[], &[ip("203.0.113.5")], 300),
+        20,
+    );
+    assert_eq!(decide("pp"), Verdict::Allow);
+    c.process_exited(1);
+    assert_eq!(decide("pp"), Verdict::Deny);
+}
+
+/// A reverse lookup that re-enters the controller: it would deadlock if
+/// the resolver lock were held across the lookup.
+struct Reentrant<'a> {
+    controller: &'a NetController,
+    timeout: std::cell::Cell<Option<std::time::Duration>>,
+}
+
+impl ReverseLookup for Reentrant<'_> {
+    fn reverse(&self, ip: IpAddr, timeout: std::time::Duration) -> Option<Vec<String>> {
+        self.timeout.set(Some(timeout));
+        self.controller
+            .observe_dns(9, &wire::response("other.example", &[], &[ip], 60), 0);
+        self.controller.refresh_dns_cache(&EmptyCache, 0);
+        Some(vec!["srv.corp.example".to_owned()])
+    }
+}
+
+struct EmptyCache;
+impl dns::ResolverCache for EmptyCache {
+    fn entries(&self) -> Vec<DnsAnswer> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn reverse_lookups_run_without_the_resolver_lock() {
+    let dns = DnsSettings {
+        mode: DnsMode::ReverseDns,
+        reverse_ranges: vec!["10.0.0.0/8".into()],
+        ..DnsSettings::default()
+    };
+    let c = NetController::new(intranet(), dns);
+    let s = host_section(
+        NetDefault::DenyAllExcept,
+        NetAction::Allow,
+        "srv.corp.example",
+    );
+    c.update_section("p", &s, &NoNetLibrary).unwrap();
+    let lookup = Reentrant {
+        controller: &c,
+        timeout: std::cell::Cell::new(None),
+    };
+    let o = c.decide_connection(&req(1, "x.exe", "p", "10.1.2.3", 443), &lookup, true, 0);
+    assert_eq!(o.decision.verdict, Verdict::Allow);
+    assert_eq!(lookup.timeout.get(), Some(dns::REVERSE_TIMEOUT));
+    // Cached: no second lookup.
+    lookup.timeout.set(None);
+    let o = c.decide_connection(&req(1, "x.exe", "p", "10.1.2.3", 443), &lookup, true, 1);
+    assert_eq!(o.decision.verdict, Verdict::Allow);
+    assert_eq!(lookup.timeout.get(), None);
+}
+
+struct CacheOf(Vec<DnsAnswer>, std::cell::Cell<u32>);
+impl dns::ResolverCache for CacheOf {
+    fn entries(&self) -> Vec<DnsAnswer> {
+        self.1.set(self.1.get() + 1);
+        self.0.clone()
+    }
+}
+
+#[test]
+fn dns_cache_is_read_once_and_only_when_used() {
+    let cache = CacheOf(
+        vec![DnsAnswer {
+            query: "git.corp.example".into(),
+            aliases: Vec::new(),
+            ip: ip("203.0.113.7"),
+            ttl: 300,
+            cname_ttls: Vec::new(),
+        }],
+        std::cell::Cell::new(0),
+    );
+    let c = NetController::new(intranet(), DnsSettings::default());
+    c.refresh_dns_cache(&cache, 0);
+    assert_eq!(cache.1.get(), 0, "no resolver uses the cache");
+    let mut s = host_section(
+        NetDefault::DenyAllExcept,
+        NetAction::Allow,
+        "*.corp.example",
+    );
+    s.dns = Some(DnsSettings {
+        mode: DnsMode::DnsCache,
+        ..DnsSettings::default()
+    });
+    c.update_section("p", &s, &NoNetLibrary).unwrap();
+    c.update_section("q", &s, &NoNetLibrary).unwrap();
+    c.refresh_dns_cache(&cache, 0);
+    assert_eq!(cache.1.get(), 1);
+    let o = c.decide_connection(
+        &req(1, "x.exe", "p", "203.0.113.7", 443),
+        &NoReverse,
+        true,
+        1,
+    );
+    assert_eq!(o.decision.verdict, Verdict::Allow);
+    assert_eq!(o.event, None);
+}
+
+#[test]
+fn rejects_dns_cache_with_per_process_names() {
+    let c = NetController::new(intranet(), DnsSettings::default());
+    let mut s = host_section(
+        NetDefault::DenyAllExcept,
+        NetAction::Allow,
+        "*.corp.example",
+    );
+    s.dns = Some(DnsSettings {
+        mode: DnsMode::DnsCache,
+        multiple_hosts_same_ip: true,
+        ..DnsSettings::default()
+    });
+    let err = c.update_section("p", &s, &NoNetLibrary).unwrap_err();
+    assert!(err.iter().any(|d| d.code == "dns_cache_per_process"));
+}
+
+#[test]
+fn first_connect_pends_when_a_hostname_deny_could_apply() {
+    let c = NetController::new(intranet(), DnsSettings::default());
+    let s = host_section(NetDefault::AllowAllExcept, NetAction::Deny, "*.example.net");
+    c.update_section("p", &s, &NoNetLibrary).unwrap();
+    let r = req(42, "a.exe", "p", "198.51.100.30", 443);
+    let first = c.decide_connection(&r, &NoReverse, false, 0);
+    assert_eq!(
+        (first.decision.verdict, first.pend_ms),
+        (Verdict::Allow, Some(250))
+    );
+    assert!(first.event.is_none());
+    c.observe_dns(
+        42,
+        &wire::response("ads.example.net", &[], &[ip("198.51.100.30")], 60),
+        100,
+    );
+    let again = c.decide_connection(&r, &NoReverse, true, 120);
+    assert_eq!(again.decision.verdict, Verdict::Deny);
+
+    // No host name entry can change the decision: no wait.
+    let s = NetworkAppSection {
+        default: NetDefault::AllowAllExcept,
+        entries: vec![entry(NetAction::Deny, DestKind::Ipv4, "192.0.2.1")],
+        ..NetworkAppSection::default()
+    };
+    c.update_section("ip", &s, &NoNetLibrary).unwrap();
+    let o = c.decide_connection(
+        &req(1, "a.exe", "ip", "198.51.100.30", 443),
+        &NoReverse,
+        false,
+        0,
+    );
+    assert_eq!(o.pend_ms, None);
+    // A host name entry of the same effect as the decision: no wait.
+    let s = host_section(
+        NetDefault::AllowAllExcept,
+        NetAction::Allow,
+        "*.example.net",
+    );
+    c.update_section("same", &s, &NoNetLibrary).unwrap();
+    let o = c.decide_connection(
+        &req(1, "a.exe", "same", "198.51.100.31", 443),
+        &NoReverse,
+        false,
+        0,
+    );
+    assert_eq!(o.pend_ms, None);
+    // An entry that decided before any host name entry: no wait.
+    let mut first = entry(NetAction::Allow, DestKind::Ipv4, "198.51.100.32");
+    first.priority = -5;
+    let s = NetworkAppSection {
+        default: NetDefault::AllowAllExcept,
+        entries: vec![
+            first,
+            entry(NetAction::Deny, DestKind::Hostname, "*.example.net"),
+        ],
+        ..NetworkAppSection::default()
+    };
+    c.update_section("early", &s, &NoNetLibrary).unwrap();
+    let o = c.decide_connection(
+        &req(1, "a.exe", "early", "198.51.100.32", 443),
+        &NoReverse,
+        false,
+        0,
+    );
+    assert_eq!((o.decision.rule, o.pend_ms), (RuleRef::Entry(0), None));
+    // An entry that decided after a host name entry: wait.
+    let mut late = entry(NetAction::Allow, DestKind::Ipv4, "198.51.100.33");
+    late.priority = 5;
+    let s = NetworkAppSection {
+        default: NetDefault::AllowAllExcept,
+        entries: vec![
+            late,
+            entry(NetAction::Deny, DestKind::Hostname, "*.example.net"),
+        ],
+        ..NetworkAppSection::default()
+    };
+    c.update_section("late", &s, &NoNetLibrary).unwrap();
+    let o = c.decide_connection(
+        &req(1, "a.exe", "late", "198.51.100.33", 443),
+        &NoReverse,
+        false,
+        0,
+    );
+    assert_eq!((o.decision.rule, o.pend_ms), (RuleRef::Entry(0), Some(250)));
+    // QUIC blocks are not changed by a name.
+    let mut s = host_section(
+        NetDefault::AllowAllExcept,
+        NetAction::Allow,
+        "*.example.net",
+    );
+    s.block_quic = true;
+    c.update_section("quic", &s, &NoNetLibrary).unwrap();
+    let mut q = req(1, "a.exe", "quic", "198.51.100.34", 443);
+    q.protocol = ConnProtocol::Udp;
+    let o = c.decide_connection(&q, &NoReverse, false, 0);
+    assert_eq!((o.decision.rule, o.pend_ms), (RuleRef::Quic, None));
+}
+
+#[test]
+fn update_section_uses_the_current_location() {
+    let c = NetController::new(intranet(), DnsSettings::default());
+    c.set_location(LocationFacts {
+        vpn_connected: Some(true),
+        ..LocationFacts::default()
+    });
+    let mut s = contained_shell();
+    s.location = vec![palisade_policy::netapp::NetLocation::VpnConnected(false)];
+    c.update_section("p", &s, &NoNetLibrary).unwrap();
+    let r = req(1, "powershell.exe", "p", "198.51.100.1", 443);
+    assert_eq!(
+        c.decide_connection(&r, &NoReverse, true, 0)
+            .decision
+            .verdict,
+        Verdict::NotGoverned
+    );
+}
+
+#[test]
+fn namespace_prefixed_drive_targets_match_direct_access() {
+    let c = NetController::new(intranet(), DnsSettings::default());
+    let deny = entry(NetAction::Deny, DestKind::Unc, "\\\\fileserver\\finance\\*");
+    c.update_section(
+        "p",
+        &NetworkAppSection {
+            entries: vec![deny],
+            ..NetworkAppSection::default()
+        },
+        &NoNetLibrary,
+    )
+    .unwrap();
+    let share = |path: &str| ShareRequest {
+        process: key(5),
+        session: 1,
+        app: "cmd.exe".into(),
+        profile: "p".into(),
+        path: path.into(),
+    };
+    c.drive_mapped(1, 'Y', "\\\\?\\UNC\\fileserver\\finance");
+    for p in ["Y:\\q4.xlsx", "\\\\?\\UNC\\fileserver\\finance\\q4.xlsx"] {
+        assert_eq!(
+            c.decide_share_access(&share(p), 0).decision.verdict,
+            Verdict::Deny,
+            "{p}"
+        );
+    }
+    // A server-only target does not replace a valid mapping.
+    c.drive_mapped(1, 'Y', "\\\\fileserver");
+    assert_eq!(
+        c.decide_share_access(&share("Y:\\q4.xlsx"), 0)
+            .decision
+            .verdict,
+        Verdict::Deny
+    );
+    // Neither does a target that is not a share path at all.
+    c.drive_mapped(1, 'Y', "C:\\finance");
+    assert_eq!(
+        c.decide_share_access(&share("Y:\\q4.xlsx"), 0)
+            .decision
+            .verdict,
+        Verdict::Deny
+    );
+}

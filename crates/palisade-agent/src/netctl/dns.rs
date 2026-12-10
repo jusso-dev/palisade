@@ -23,6 +23,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use palisade_policy::netapp::dest::parse_block;
 use palisade_policy::netapp::{DnsMode, DnsSettings, fold_host};
@@ -42,17 +43,46 @@ pub const MIN_TTL_SECS: u32 = 30;
 /// Longest TTL honoured, in seconds.
 pub const MAX_TTL_SECS: u32 = 86_400;
 
+/// How long a reverse lookup may take before it counts as failed.
+pub const REVERSE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// One address record of a DNS answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsAnswer {
     /// The name that was asked for, folded.
     pub query: String,
-    /// The names of the CNAME chain, folded, from the query on.
+    /// The names of the CNAME chain, folded, after the query, up to the
+    /// address record's owner.
     pub aliases: Vec<String>,
     /// The address.
     pub ip: IpAddr,
-    /// Its TTL in seconds.
+    /// The address record's TTL in seconds.
     pub ttl: u32,
+    /// The TTLs of the CNAME records of the chain: the `k`th is the CNAME
+    /// from the `k`th name (the query is 0) to the next. Empty when the
+    /// source does not report them, such as a resolver cache.
+    pub cname_ttls: Vec<u32>,
+}
+
+impl DnsAnswer {
+    /// Each name of the chain with how long its association with the
+    /// address holds: the shortest TTL of the records that support it,
+    /// the CNAMEs from that name on and the address record.
+    #[must_use]
+    pub fn names_with_ttl(&self) -> Vec<(&str, u32)> {
+        let names: Vec<&str> = core::iter::once(self.query.as_str())
+            .chain(self.aliases.iter().map(String::as_str))
+            .collect();
+        let mut ttl = self.ttl;
+        let mut out = vec![("", 0); names.len()];
+        for (k, name) in names.iter().enumerate().rev() {
+            if let Some(c) = self.cname_ttls.get(k) {
+                ttl = ttl.min(*c);
+            }
+            out[k] = (name, ttl);
+        }
+        out
+    }
 }
 
 /// Parses a DNS response message (RFC 1035 wire format) into its address
@@ -75,7 +105,7 @@ pub fn parse_response(msg: &[u8]) -> Option<Vec<DnsAnswer>> {
     }
     let query = fold_host(&r.name()?);
     r.skip(4)?;
-    let mut cnames: Vec<(String, String)> = Vec::new();
+    let mut cnames: Vec<(String, String, u32)> = Vec::new();
     let mut records: Vec<(String, IpAddr, u32)> = Vec::new();
     for _ in 0..an {
         let owner = fold_host(&r.name()?);
@@ -96,7 +126,7 @@ pub fn parse_response(msg: &[u8]) -> Option<Vec<DnsAnswer>> {
             }
             (5, _) => {
                 let target = fold_host(&r.name()?);
-                cnames.push((owner, target));
+                cnames.push((owner, target, ttl));
             }
             _ => {}
         }
@@ -104,22 +134,30 @@ pub fn parse_response(msg: &[u8]) -> Option<Vec<DnsAnswer>> {
     }
     // Walk the CNAME chain from the query, bounded.
     let mut chain = vec![query.clone()];
+    let mut cname_ttls = Vec::new();
     while chain.len() <= 16 {
         let last = chain.last().cloned().unwrap_or_default();
-        match cnames.iter().find(|(o, _)| *o == last) {
-            Some((_, t)) if !chain.contains(t) => chain.push(t.clone()),
+        match cnames.iter().find(|(o, _, _)| *o == last) {
+            Some((_, t, ttl)) if !chain.contains(t) => {
+                chain.push(t.clone());
+                cname_ttls.push(*ttl);
+            }
             _ => break,
         }
     }
     Some(
         records
             .into_iter()
-            .filter(|(owner, _, _)| chain.contains(owner))
-            .map(|(_, ip, ttl)| DnsAnswer {
-                query: query.clone(),
-                aliases: chain.iter().skip(1).cloned().collect(),
-                ip,
-                ttl,
+            .filter_map(|(owner, ip, ttl)| {
+                // The address belongs to its owner and the names before it.
+                let at = chain.iter().position(|n| *n == owner)?;
+                Some(DnsAnswer {
+                    query: query.clone(),
+                    aliases: chain[1..=at].to_vec(),
+                    ip,
+                    ttl,
+                    cname_ttls: cname_ttls[..at].to_vec(),
+                })
             })
             .collect(),
     )
@@ -206,10 +244,12 @@ pub trait ResolverCache {
     fn entries(&self) -> Vec<DnsAnswer>;
 }
 
-/// A reverse lookup (`reverse_dns`).
+/// A reverse lookup (`reverse_dns`). It is called without any of the
+/// controller's locks held.
 pub trait ReverseLookup {
-    /// The names `ip` resolves to, or `None` on failure.
-    fn reverse(&self, ip: IpAddr) -> Option<Vec<String>>;
+    /// The names `ip` resolves to, or `None` on failure. A lookup that has
+    /// not finished within `timeout` gives up and returns `None`.
+    fn reverse(&self, ip: IpAddr, timeout: Duration) -> Option<Vec<String>>;
 }
 
 /// No reverse lookups.
@@ -217,9 +257,19 @@ pub trait ReverseLookup {
 pub struct NoReverse;
 
 impl ReverseLookup for NoReverse {
-    fn reverse(&self, _: IpAddr) -> Option<Vec<String>> {
+    fn reverse(&self, _: IpAddr, _: Duration) -> Option<Vec<String>> {
         None
     }
+}
+
+/// The names of a connection's other end, or the reverse lookup needed to
+/// learn them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// The names, and how they were learnt.
+    Known(Vec<String>, Resolution),
+    /// The address must be looked up ([`NameResolver::store_reverse`]).
+    Reverse(IpAddr),
 }
 
 /// How a connection's names were learnt, as events report it.
@@ -411,20 +461,20 @@ impl NameResolver {
             return;
         }
         for a in answers {
-            let expires = Self::expiry(now_ms, a.ttl);
-            let names = core::iter::once(&a.query).chain(a.aliases.iter());
+            let names = a.names_with_ttl();
             if self.settings.multiple_hosts_same_ip {
                 if pid == 0 {
                     // A cache entry has no process; it cannot be attributed.
+                    // (Policy lint rejects `dns_cache` with this option.)
                     continue;
                 }
                 let map = self.process_map(pid);
-                for n in names {
-                    map.insert(a.ip, n, expires);
+                for (n, ttl) in names {
+                    map.insert(a.ip, n, Self::expiry(now_ms, ttl));
                 }
             } else {
-                for n in names {
-                    self.shared.insert(a.ip, n, expires);
+                for (n, ttl) in names {
+                    self.shared.insert(a.ip, n, Self::expiry(now_ms, ttl));
                 }
             }
         }
@@ -453,31 +503,37 @@ impl NameResolver {
         self.process_order.retain(|p| *p != pid);
     }
 
-    /// Reloads the resolver cache (`dns_cache`).
-    pub fn refresh_cache(&mut self, cache: &dyn ResolverCache, now_ms: u64) {
+    /// Loads entries read from the resolver cache (`dns_cache`). Read the
+    /// cache with [`ResolverCache::entries`] first, outside any lock.
+    pub fn load_cache(&mut self, entries: &[DnsAnswer], now_ms: u64) {
         if self.settings.mode == DnsMode::DnsCache {
-            let entries = cache.entries();
-            self.observe(0, &entries, now_ms);
+            self.observe(0, entries, now_ms);
         }
     }
 
-    /// The names of the other end of a connection from `pid` to `ip`, and
-    /// how they were learnt. `connect_host` is the proxy `CONNECT` host,
-    /// when the agent saw one.
-    pub fn names_for(
-        &mut self,
+    /// Reloads the resolver cache (`dns_cache`).
+    pub fn refresh_cache(&mut self, cache: &dyn ResolverCache, now_ms: u64) {
+        if self.settings.mode == DnsMode::DnsCache {
+            self.load_cache(&cache.entries(), now_ms);
+        }
+    }
+
+    /// The names of the other end of a connection from `pid` to `ip` that
+    /// are known without asking anyone, or the reverse lookup to make.
+    /// `connect_host` is the proxy `CONNECT` host, when the agent saw one.
+    pub fn lookup(
+        &self,
         pid: u32,
         ip: Option<IpAddr>,
         connect_host: Option<&str>,
-        reverse: &dyn ReverseLookup,
         now_ms: u64,
-    ) -> (Vec<String>, Resolution) {
+    ) -> Lookup {
         // An observed CONNECT host is the most direct name in every mode.
         if let Some(h) = connect_host.map(fold_host).filter(|h| !h.is_empty()) {
-            return (vec![h], Resolution::ProxyConnect);
+            return Lookup::Known(vec![h], Resolution::ProxyConnect);
         }
         let Some(ip) = ip.map(canonical) else {
-            return (Vec::new(), Resolution::None);
+            return Lookup::Known(Vec::new(), Resolution::None);
         };
         let names = match self.settings.mode {
             DnsMode::DisableLookup => Vec::new(),
@@ -491,31 +547,52 @@ impl NameResolver {
                     self.shared.names(ip, now_ms)
                 }
             }
-            DnsMode::ReverseDns => self.reverse_names(ip, reverse, now_ms),
+            DnsMode::ReverseDns => {
+                if !self.reverse_ranges.iter().any(|r| r.contains(ip)) {
+                    Vec::new()
+                } else {
+                    match self.reverse.get(&ip) {
+                        Some((names, expires)) if *expires > now_ms => names.clone(),
+                        _ => return Lookup::Reverse(ip),
+                    }
+                }
+            }
         };
-        if names.is_empty() {
-            (names, Resolution::None)
-        } else {
-            (names, self.source)
+        let (names, how) = self.labelled(names);
+        Lookup::Known(names, how)
+    }
+
+    /// The names of the other end of a connection, and how they were
+    /// learnt, making the reverse lookup if one is needed. The controller
+    /// uses [`Self::lookup`] and [`Self::store_reverse`] instead, so the
+    /// lookup runs without its lock held.
+    pub fn names_for(
+        &mut self,
+        pid: u32,
+        ip: Option<IpAddr>,
+        connect_host: Option<&str>,
+        reverse: &dyn ReverseLookup,
+        now_ms: u64,
+    ) -> (Vec<String>, Resolution) {
+        match self.lookup(pid, ip, connect_host, now_ms) {
+            Lookup::Known(names, how) => (names, how),
+            Lookup::Reverse(ip) => {
+                let answer = reverse.reverse(ip, REVERSE_TIMEOUT);
+                self.store_reverse(ip, answer, now_ms)
+            }
         }
     }
 
-    fn reverse_names(
+    /// Stores the answer to a reverse lookup [`Self::lookup`] asked for,
+    /// and gives the names and how they were learnt.
+    pub fn store_reverse(
         &mut self,
         ip: IpAddr,
-        lookup: &dyn ReverseLookup,
+        answer: Option<Vec<String>>,
         now_ms: u64,
-    ) -> Vec<String> {
-        if !self.reverse_ranges.iter().any(|r| r.contains(ip)) {
-            return Vec::new();
-        }
-        if let Some((names, expires)) = self.reverse.get(&ip)
-            && *expires > now_ms
-        {
-            return names.clone();
-        }
-        let names: Vec<String> = lookup
-            .reverse(ip)
+    ) -> (Vec<String>, Resolution) {
+        let ip = canonical(ip);
+        let names: Vec<String> = answer
             .unwrap_or_default()
             .iter()
             .map(|n| fold_host(n))
@@ -539,7 +616,15 @@ impl NameResolver {
         let expires =
             now_ms.saturating_add(u64::from(self.settings.reverse_ttl_secs.max(1)) * 1000);
         self.reverse.insert(ip, (names.clone(), expires));
-        names
+        self.labelled(names)
+    }
+
+    fn labelled(&self, names: Vec<String>) -> (Vec<String>, Resolution) {
+        if names.is_empty() {
+            (names, Resolution::None)
+        } else {
+            (names, self.source)
+        }
     }
 
     /// How many reverse answers are cached.
@@ -566,6 +651,17 @@ pub(crate) mod wire {
     /// A response to `query` with CNAMEs `chain` and address records for
     /// the last name in the chain.
     pub(crate) fn response(query: &str, chain: &[&str], ips: &[IpAddr], ttl: u32) -> Vec<u8> {
+        response_ttls(query, chain, ips, ttl, ttl)
+    }
+
+    /// As [`response`], with the CNAMEs' TTL apart from the addresses'.
+    pub(crate) fn response_ttls(
+        query: &str,
+        chain: &[&str],
+        ips: &[IpAddr],
+        cname_ttl: u32,
+        ttl: u32,
+    ) -> Vec<u8> {
         let mut m = vec![0x12, 0x34, 0x81, 0x80, 0, 1];
         let an = u16::try_from(chain.len() + ips.len()).unwrap();
         m.extend_from_slice(&an.to_be_bytes());
@@ -578,7 +674,7 @@ pub(crate) mod wire {
             // Owner is a pointer to the previous name.
             m.extend_from_slice(&(0xc000 | owner_ptr).to_be_bytes());
             m.extend_from_slice(&[0, 5, 0, 1]);
-            m.extend_from_slice(&ttl.to_be_bytes());
+            m.extend_from_slice(&cname_ttl.to_be_bytes());
             let mut rdata = Vec::new();
             name(&mut rdata, target);
             m.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
@@ -632,6 +728,74 @@ mod tests {
         assert_eq!(a[0].ip, ip("192.0.2.10"));
         assert_eq!(a[1].ip, ip("2001:db8::10"));
         assert_eq!(a[0].ttl, 120);
+    }
+
+    #[test]
+    fn cname_ttls_limit_the_alias_associations() {
+        // The query's CNAME lives 60 s, the edge's address 300 s.
+        let msg = wire::response_ttls(
+            "www.example.org",
+            &["edge.cdn.example.net"],
+            &[ip("192.0.2.10")],
+            60,
+            300,
+        );
+        let a = parse_response(&msg).unwrap();
+        assert_eq!(a[0].cname_ttls, vec![60]);
+        assert_eq!(
+            a[0].names_with_ttl(),
+            vec![("www.example.org", 60), ("edge.cdn.example.net", 300)]
+        );
+        let mut r = NameResolver::new(DnsSettings::default());
+        r.observe(1, &a, 0);
+        let names = |r: &NameResolver, at| match r.lookup(1, Some(ip("192.0.2.10")), None, at) {
+            Lookup::Known(n, _) => n,
+            Lookup::Reverse(_) => unreachable!(),
+        };
+        assert_eq!(names(&r, 59_000).len(), 2);
+        // After the CNAME expires only the target keeps the address.
+        assert_eq!(names(&r, 61_000), vec!["edge.cdn.example.net".to_owned()]);
+        assert!(names(&r, 301_000).is_empty());
+
+        // A chain of two: each name takes the shortest TTL from it on.
+        let msg = wire::response_ttls(
+            "a.example",
+            &["b.example", "c.example"],
+            &[ip("192.0.2.1")],
+            40,
+            35,
+        );
+        let a = parse_response(&msg).unwrap();
+        assert_eq!(
+            a[0].names_with_ttl(),
+            vec![("a.example", 35), ("b.example", 35), ("c.example", 35)]
+        );
+        // An address record owned by a middle name of the chain belongs to
+        // it and the names before it only.
+        let mid = DnsAnswer {
+            query: "a.example".into(),
+            aliases: vec!["b.example".into()],
+            ip: ip("192.0.2.2"),
+            ttl: 500,
+            cname_ttls: vec![90],
+        };
+        assert_eq!(
+            mid.names_with_ttl(),
+            vec![("a.example", 90), ("b.example", 500)]
+        );
+    }
+
+    #[test]
+    fn address_records_of_a_middle_name_stop_there() {
+        let mut msg = wire::response_ttls("a.example", &["b.example"], &[ip("192.0.2.3")], 60, 60);
+        // Re-point the address record's owner at the query (offset 12).
+        let n = msg.len();
+        msg[n - 16] = 0xc0;
+        msg[n - 15] = 12;
+        let a = parse_response(&msg).unwrap();
+        assert_eq!(a.len(), 1);
+        assert!(a[0].aliases.is_empty());
+        assert!(a[0].cname_ttls.is_empty());
     }
 
     #[test]
@@ -718,6 +882,7 @@ mod tests {
                 aliases: Vec::new(),
                 ip: "10.1.1.1".parse().unwrap(),
                 ttl: 300,
+                cname_ttls: Vec::new(),
             }]
         }
     }
@@ -736,7 +901,7 @@ mod tests {
 
     struct CountingReverse(Cell<u32>);
     impl ReverseLookup for CountingReverse {
-        fn reverse(&self, ip: IpAddr) -> Option<Vec<String>> {
+        fn reverse(&self, ip: IpAddr, _: Duration) -> Option<Vec<String>> {
             self.0.set(self.0.get() + 1);
             Some(vec![format!("host-{ip}.corp.example.").replace(':', "-")])
         }

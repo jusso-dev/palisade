@@ -404,7 +404,15 @@ impl CompiledSection {
             }
         }
         for e in &self.entries {
-            let applies = match location.entries.get(e.index).copied().unwrap_or(Tri::Match) {
+            // The section's location and the entry's both gate the entry.
+            let entry_loc = location.entries.get(e.index).copied().unwrap_or(Tri::Match);
+            // (A section that does not match returned above.)
+            let combined = match (location.section, entry_loc) {
+                (Tri::Match, Tri::Match) => Tri::Match,
+                (_, Tri::NoMatch) => Tri::NoMatch,
+                _ => Tri::Unknown,
+            };
+            let applies = match combined {
                 Tri::Match => true,
                 Tri::NoMatch => false,
                 // Unknown location: deny entries apply, allows do not.
@@ -431,18 +439,17 @@ impl CompiledSection {
     }
 
     fn entry_matches(&self, e: &Compiled, conn: &NetConnection<'_>) -> bool {
-        let file = conn.unc_path.is_some();
-        if !file {
-            let proto_ok = matches!(
-                (e.protocol, conn.protocol),
-                (NetProtocol::Any, _)
-                    | (NetProtocol::Tcp, ConnProtocol::Tcp)
-                    | (NetProtocol::Udp, ConnProtocol::Udp)
-                    | (NetProtocol::Icmp, ConnProtocol::Icmp)
-            );
-            if !proto_ok {
-                return false;
-            }
+        let proto_ok = matches!(
+            (e.protocol, conn.protocol),
+            (NetProtocol::Any, _)
+                | (NetProtocol::Tcp, ConnProtocol::Tcp)
+                | (NetProtocol::Udp, ConnProtocol::Udp)
+                | (NetProtocol::Icmp, ConnProtocol::Icmp)
+        );
+        if !proto_ok {
+            return false;
+        }
+        if conn.unc_path.is_none() {
             if let Some(ports) = &e.ports
                 && (conn.protocol == ConnProtocol::Icmp || !ports.contains(conn.port))
             {

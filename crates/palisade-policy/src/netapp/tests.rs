@@ -788,3 +788,270 @@ fn share_access_skips_entries_with_ports_and_wrong_ssid_fails_location() {
     let d = s.evaluate(&conn, &s.location_state(&office));
     assert_eq!((d.verdict, d.rule), (Verdict::Deny, RuleRef::Entry(1)));
 }
+
+#[test]
+fn lint_rejects_dns_cache_with_per_process_names() {
+    let mut s = section(NetDefault::AllowAllExcept, Vec::new());
+    s.dns = Some(DnsSettings {
+        mode: DnsMode::DnsCache,
+        multiple_hosts_same_ip: true,
+        ..DnsSettings::default()
+    });
+    let d = lint_section(&s);
+    assert!(
+        d.iter()
+            .any(|x| x.code == "dns_cache_per_process" && x.severity == Severity::Error)
+    );
+    assert!(CompiledSection::compile(&s, &intranet(), &NoNetLibrary).is_err());
+    // Each on its own is fine.
+    for (mode, per_process) in [
+        (DnsMode::DnsCache, false),
+        (DnsMode::DnsResponseParse, true),
+    ] {
+        s.dns = Some(DnsSettings {
+            mode,
+            multiple_hosts_same_ip: per_process,
+            ..DnsSettings::default()
+        });
+        assert!(
+            !lint_section(&s)
+                .iter()
+                .any(|x| x.code == "dns_cache_per_process")
+        );
+    }
+}
+
+#[test]
+fn unreachable_entries_are_warned_once_each() {
+    let n = 50;
+    let s = section(
+        NetDefault::AllowAllExcept,
+        (0..n)
+            .map(|_| entry(NetAction::Deny, DestKind::Hostname, "*"))
+            .collect(),
+    );
+    let warnings: Vec<_> = lint_section(&s)
+        .into_iter()
+        .filter(|x| x.code == "entry_unreachable")
+        .collect();
+    // One per entry after the first, not one per pair.
+    assert_eq!(warnings.len(), n - 1);
+    assert!(
+        warnings
+            .iter()
+            .all(|w| w.message == "entry 1 matches every connection first")
+    );
+    let mut flagged: Vec<usize> = warnings.iter().filter_map(|w| w.entry).collect();
+    flagged.sort_unstable();
+    assert_eq!(flagged, (1..n).collect::<Vec<_>>());
+
+    // Evaluation order is by priority: an earlier-priority entry is not
+    // hidden by a catch-all written before it.
+    let mut first = entry(NetAction::Deny, DestKind::Ipv4, "192.0.2.1");
+    first.priority = -1;
+    let mut catch_all = entry(NetAction::Deny, DestKind::Hostname, "*");
+    catch_all.priority = 5;
+    let mut gated = entry(NetAction::Deny, DestKind::Hostname, "*");
+    gated.location = vec![NetLocation::VpnConnected(true)];
+    let later = entry(NetAction::Deny, DestKind::Ipv4, "192.0.2.2");
+    let mut last = entry(NetAction::Allow, DestKind::Ipv4, "192.0.2.3");
+    last.priority = 9;
+    let s = section(
+        NetDefault::AllowAllExcept,
+        vec![catch_all, first, gated, later, last],
+    );
+    let hidden: Vec<(Option<usize>, String)> = lint_section(&s)
+        .into_iter()
+        .filter(|x| x.code == "entry_unreachable")
+        .map(|x| (x.entry, x.message))
+        .collect();
+    assert_eq!(
+        hidden,
+        vec![(Some(4), "entry 1 matches every connection first".to_owned())]
+    );
+    // No catch-all: nothing is unreachable.
+    let s = section(
+        NetDefault::AllowAllExcept,
+        vec![entry(NetAction::Deny, DestKind::Ipv4, "192.0.2.1")],
+    );
+    assert!(
+        !lint_section(&s)
+            .iter()
+            .any(|x| x.code == "entry_unreachable")
+    );
+}
+
+#[test]
+fn malformed_location_tests_do_not_compile() {
+    let bad = [
+        NetworkRef::Cidr("not-a-cidr".into()),
+        NetworkRef::Range("10.0.0.9-nope".into()),
+        NetworkRef::DnsSuffix("bad..suffix".into()),
+        NetworkRef::GatewayMac("zz-zz".into()),
+    ];
+    for r in bad {
+        let mut e = entry(NetAction::Deny, DestKind::Ipv4, "192.0.2.1");
+        e.location = vec![NetLocation::Network(r.clone())];
+        let s = section(NetDefault::AllowAllExcept, vec![e]);
+        let err = CompiledSection::compile(&s, &intranet(), &NoNetLibrary).unwrap_err();
+        assert!(
+            err.iter()
+                .any(|d| d.code == "location_invalid" && d.entry == Some(0)),
+            "{r:?}"
+        );
+        let mut s = section(NetDefault::AllowAllExcept, Vec::new());
+        s.location = vec![NetLocation::Network(r.clone())];
+        let err = CompiledSection::compile(&s, &intranet(), &NoNetLibrary).unwrap_err();
+        assert!(
+            err.iter()
+                .any(|d| d.code == "location_invalid" && d.entry.is_none()),
+            "{r:?}"
+        );
+    }
+    // Valid tests compile, and missing facts still read as unknown.
+    let mut e = entry(NetAction::Deny, DestKind::Ipv4, "192.0.2.1");
+    e.location = vec![
+        NetLocation::Network(NetworkRef::Cidr("10.0.0.0/8".into())),
+        NetLocation::Network(NetworkRef::Range("10.0.0.1-10.0.0.9".into())),
+        NetLocation::Network(NetworkRef::DnsSuffix("corp.example".into())),
+        NetLocation::Network(NetworkRef::GatewayMac("00-1a-2b-3c-4d-5e".into())),
+        NetLocation::Network(NetworkRef::ServerReachable(true)),
+        NetLocation::Network(NetworkRef::LocationProfile("office".into())),
+        NetLocation::VpnConnected(true),
+    ];
+    let s = compile(&section(NetDefault::AllowAllExcept, vec![e]));
+    let none: Vec<String> = Vec::new();
+    let st = s.location_state(&LocationFacts::default());
+    // Unknown location: the deny still applies.
+    assert_eq!(
+        s.evaluate(&out("192.0.2.1", 443, &none), &st).verdict,
+        Verdict::Deny
+    );
+}
+
+#[test]
+fn allow_needs_both_section_and_entry_locations() {
+    // The section is gated on the domain profile, the entry on the VPN.
+    let mut allow = entry(NetAction::Allow, DestKind::Scope, "intranet");
+    allow.location = vec![NetLocation::VpnConnected(true)];
+    let mut deny = entry(NetAction::Deny, DestKind::Ipv4, "10.9.9.9");
+    deny.location = vec![NetLocation::VpnConnected(true)];
+    deny.priority = -1;
+    let mut s = section(NetDefault::DenyAllExcept, vec![allow, deny]);
+    s.location = vec![NetLocation::DomainProfile(true)];
+    let s = compile(&s);
+    let none: Vec<String> = Vec::new();
+    let intra = out("10.0.0.1", 443, &none);
+    let vpn_only = LocationFacts {
+        vpn_connected: Some(true),
+        ..LocationFacts::default()
+    };
+    // Section unknown, entry matches: the allow does not open.
+    let d = s.evaluate(&intra, &s.location_state(&vpn_only));
+    assert_eq!((d.verdict, d.rule), (Verdict::Deny, RuleRef::Default));
+    // The deny entry still applies on an unknown location.
+    let d = s.evaluate(&out("10.9.9.9", 443, &none), &s.location_state(&vpn_only));
+    assert_eq!((d.verdict, d.rule), (Verdict::Deny, RuleRef::Entry(1)));
+    // Both known and matching: the allow applies.
+    let both = LocationFacts {
+        vpn_connected: Some(true),
+        domain_profile: Some(true),
+        ..LocationFacts::default()
+    };
+    assert_eq!(
+        s.evaluate(&intra, &s.location_state(&both)).verdict,
+        Verdict::Allow
+    );
+    // Section known and failing: not governed.
+    let away = LocationFacts {
+        vpn_connected: Some(true),
+        domain_profile: Some(false),
+        ..LocationFacts::default()
+    };
+    assert_eq!(
+        s.evaluate(&intra, &s.location_state(&away)).verdict,
+        Verdict::NotGoverned
+    );
+    // Section matches, entry fails: the default decides.
+    let off_vpn = LocationFacts {
+        vpn_connected: Some(false),
+        domain_profile: Some(true),
+        ..LocationFacts::default()
+    };
+    let d = s.evaluate(&intra, &s.location_state(&off_vpn));
+    assert_eq!((d.verdict, d.rule), (Verdict::Deny, RuleRef::Default));
+}
+
+fn share<'a>(path: &'a str, names: &'a [String]) -> NetConnection<'a> {
+    NetConnection {
+        direction: ConnDirection::Outbound,
+        protocol: ConnProtocol::Tcp,
+        remote_ip: None,
+        port: 445,
+        names,
+        unc_path: Some(path),
+        http_path: None,
+    }
+}
+
+#[test]
+fn protocol_filters_apply_to_share_access() {
+    let mut icmp = entry(NetAction::Deny, DestKind::Hostname, "*");
+    icmp.protocol = NetProtocol::Icmp;
+    let mut udp = entry(NetAction::Deny, DestKind::Hostname, "*");
+    udp.protocol = NetProtocol::Udp;
+    let s = compile(&section(NetDefault::AllowAllExcept, vec![icmp, udp]));
+    let path = fold_unc("\\\\fs\\share\\x").unwrap();
+    let names = vec!["fs".to_owned()];
+    let d = s.evaluate(&share(&path, &names), &s.unconditional());
+    assert_eq!((d.verdict, d.rule), (Verdict::Allow, RuleRef::Default));
+
+    let mut tcp = entry(NetAction::Deny, DestKind::Hostname, "*");
+    tcp.protocol = NetProtocol::Tcp;
+    let s = compile(&section(NetDefault::AllowAllExcept, vec![tcp]));
+    let d = s.evaluate(&share(&path, &names), &s.unconditional());
+    assert_eq!((d.verdict, d.rule), (Verdict::Deny, RuleRef::Entry(0)));
+}
+
+#[test]
+fn unc_server_wildcard_stays_in_the_server() {
+    let admin = UncPattern::compile("\\\\*\\admin$", false).unwrap();
+    let f = |p: &str| fold_unc(p).unwrap();
+    assert!(admin.matches(&f("\\\\fs\\admin$")));
+    assert!(!admin.matches(&f("\\\\fs\\public\\admin$")));
+    assert!(!admin.matches(&f("\\\\fs\\admin$\\x")));
+    assert!(!admin.matches(&f("\\\\fs")));
+    let admin_tree = UncPattern::compile("\\\\*\\admin$", true).unwrap();
+    assert!(admin_tree.matches(&f("\\\\fs\\admin$")));
+    assert!(admin_tree.matches(&f("\\\\fs\\admin$\\x\\y")));
+    assert!(!admin_tree.matches(&f("\\\\fs\\public\\admin$")));
+    assert!(!admin_tree.matches(&f("\\\\fs\\public\\admin$\\x")));
+
+    // A share wildcard stays in the share, and a named server must match.
+    let fin = UncPattern::compile("\\\\fs\\fin*", false).unwrap();
+    assert!(fin.matches(&f("\\\\fs\\finance")));
+    assert!(!fin.matches(&f("\\\\fs\\finance\\q4")));
+    assert!(!fin.matches(&f("\\\\other\\finance")));
+    assert!(!fin.matches(&f("\\\\fs\\public\\finance")));
+
+    // Folder paths below the share, with and without subfolders.
+    let q = UncPattern::compile("\\\\*\\finance\\q?", false).unwrap();
+    assert!(q.matches(&f("\\\\fs\\finance\\q4")));
+    assert!(!q.matches(&f("\\\\fs\\finance")));
+    assert!(!q.matches(&f("\\\\fs\\finance\\q4\\pay.xlsx")));
+    let q_tree = UncPattern::compile("\\\\*\\finance\\q?\\*", false).unwrap();
+    assert!(q_tree.matches(&f("\\\\fs\\finance\\q4\\pay.xlsx")));
+
+    // Every server and everything on it.
+    let any = UncPattern::compile("\\\\*\\*", false).unwrap();
+    assert!(any.matches(&f("\\\\fs")));
+    assert!(any.matches(&f("\\\\fs\\share\\x")));
+    let mut wild = entry(NetAction::Deny, DestKind::Unc, "\\\\*\\admin$");
+    wild.include_subdirs = true;
+    let s = compile(&section(NetDefault::AllowAllExcept, vec![wild]));
+    let names = vec!["fs".to_owned()];
+    let public = f("\\\\fs\\public\\admin$");
+    assert_eq!(verdict(&s, &share(&public, &names)), Verdict::Allow);
+    let admin = f("\\\\fs\\admin$\\x");
+    assert_eq!(verdict(&s, &share(&admin, &names)), Verdict::Deny);
+}
