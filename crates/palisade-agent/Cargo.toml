@@ -34,6 +34,10 @@ test-util = [
 ]
 # Deterministic fault-injection hooks for supervisor crash-recovery tests (#56).
 fault-inject = []
+# Optional protected process light (#221, ADR 0021): for organisations that
+# sign their own early-launch antimalware driver. Off by default, never
+# turned on by another feature, and never in a published release.
+ppl = []
 
 [dependencies]
 # The platform traits (#29).

@@ -1,0 +1,29 @@
+// ELAM certificate-info resource template (#221, ADR 0021).
+//
+// Prefer generating this with elam-cert-info.py, which computes the hashes.
+// Link the result into the ELAM driver (palisade-elam) with the driver's
+// other resources. The resource name and type below are fixed identifiers
+// the OS looks up; do not change them.
+//
+// Layout, per the OS documentation:
+//   count of entries,
+//   then for each entry:
+//     L"<certificate TBS hash, hex>\0",
+//     <algorithm ID: 0x8004 SHA-1 | 0x800C SHA-256 | 0x800D SHA-384 | 0x800E SHA-512>,
+//     L"<EKU OID>[;<EKU OID>[;<EKU OID>]]\0"   (max 3, AND-ed; L"\0" for none)
+//
+// Rules:
+// - The hash is of the certificate that signs the service binaries.
+// - Do not list the code-signing EKU (1.3.6.1.5.5.7.3.3); the chain must
+//   carry it, the resource must not.
+// - If an entry lists EKUs, the signing certificate must carry all of them.
+// - Each OID string is at most 63 characters.
+// - A test-signed ELAM driver is not a deployable protection. Throwaway VMs only.
+
+MicrosoftElamCertificateInfo MSElamCertInfoID
+{
+    1,
+    L"<TBS hash of the signing certificate>\0",
+    0x800C,
+    L"\0"
+}

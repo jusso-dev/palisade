@@ -509,6 +509,10 @@ pub struct InstallSettings {
     pub install_dir: Option<String>,
     /// `ALLOWCUSTOMDIR=1`: administrator opted into a custom install directory.
     pub allow_custom_dir: bool,
+    /// `PALISADE_ENABLE_PPL`: `1` asks for protected process light, which
+    /// only a `ppl` build honours (#221, [`crate::ppl`]). Default off; an
+    /// invalid value is reported and treated as off.
+    pub enable_ppl: crate::ppl::PplRequest,
 }
 
 impl InstallSettings {
@@ -547,6 +551,7 @@ impl InstallSettings {
         let log_level_raw = text("LogLevel")?;
         let install_dir = text("InstallDir")?;
         let allow_custom_dir = text("AllowCustomDir")?;
+        let enable_ppl_raw = text(crate::ppl::SETTINGS_VALUE)?;
 
         let server_url = server_url.filter(|url| {
             let ok = is_https(url);
@@ -592,6 +597,11 @@ impl InstallSettings {
             }
             parsed
         });
+        let enable_ppl =
+            crate::ppl::PplRequest::parse(enable_ppl_raw.as_deref()).unwrap_or_else(|e| {
+                problems.push(e.to_string());
+                crate::ppl::PplRequest::Off
+            });
         let allow_custom_dir = allow_custom_dir.as_deref() == Some("1");
         let install_dir = if allow_custom_dir { install_dir } else { None };
         Ok((
@@ -609,6 +619,7 @@ impl InstallSettings {
                 log_level,
                 install_dir,
                 allow_custom_dir,
+                enable_ppl,
             },
             problems,
         ))

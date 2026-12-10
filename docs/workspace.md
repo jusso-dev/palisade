@@ -116,6 +116,7 @@ The planned flag names, each added with the code that needs it:
 | `os-native-compiler` | Compiling policies with the operating system's own tooling, on a Windows build host. | #84 |
 | `os-trust` | OS signature and catalog checks in `palisade-fileid` (ADR 0003). | #3 |
 | `content-rules` | Content tagging in `palisade-fileid`: the built-in tag set and organisation pattern rules. | `palisade-fileid` (now, #44) |
+| `ppl` | Optional protected process light for the agent, for organisations that sign their own early-launch antimalware driver ([ADR 0021](adr/0021-protected-process-light.md)). Never in a published release. | `palisade-agent` (now, #221) |
 
 ## Profiles
 

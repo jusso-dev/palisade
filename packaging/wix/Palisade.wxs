@@ -70,6 +70,10 @@
     <Property Id="ALLOW_UNINSTALL" Secure="yes" Hidden="yes" />
     <Property Id="UNLOCK_TOKEN" Secure="yes" Hidden="yes" />
     <Property Id="ADD_TO_PATH" Secure="yes" />
+    <!-- Optional protected process light (#221, ADR 0021): 0 (default) or 1.
+         Only an agent built with the `ppl` feature honours 1; published
+         releases never are. Stored for the agent; nothing else reads it. -->
+    <Property Id="PALISADE_ENABLE_PPL" Secure="yes" />
 
     <!-- Settings an upgrade or repair keeps when they are not given again:
          each is read from the settings key into R_<name>, then copied to
@@ -135,6 +139,9 @@
     <Property Id="R_ALLOWCUSTOMDIR" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="AllowCustomDir" Type="raw" Bitness="always64" />
     </Property>
+    <Property Id="R_PALISADE_ENABLE_PPL" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="EnablePpl" Type="raw" Bitness="always64" />
+    </Property>
     <Property Id="R_INSTALLDIR" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="InstallDir" Type="raw" Bitness="always64" />
     </Property>
@@ -152,6 +159,7 @@
     <SetProperty Id="LOGLEVEL" Value="[R_LOGLEVEL]" After="AppSearch" Sequence="execute" Condition="NOT LOGLEVEL AND R_LOGLEVEL" />
     <SetProperty Id="ALLOWCUSTOMDIR" Value="[R_ALLOWCUSTOMDIR]" After="AppSearch" Sequence="execute" Condition="NOT ALLOWCUSTOMDIR AND R_ALLOWCUSTOMDIR" />
     <SetProperty Id="INSTALLDIR" Value="[R_INSTALLDIR]" After="AppSearch" Sequence="execute" Condition="NOT INSTALLDIR AND R_INSTALLDIR" />
+    <SetProperty Id="PALISADE_ENABLE_PPL" Value="[R_PALISADE_ENABLE_PPL]" After="AppSearch" Sequence="execute" Condition="NOT PALISADE_ENABLE_PPL AND R_PALISADE_ENABLE_PPL" />
     <!-- MODE: the given value, else the kept one, else audit. -->
     <SetProperty Action="KeepMode" Id="MODE" Value="[R_MODE]" After="AppSearch" Sequence="execute" Condition="NOT MODE AND R_MODE" />
     <SetProperty Action="DefaultMode" Id="MODE" Value="audit" After="KeepMode" Sequence="execute" Condition="NOT MODE" />
@@ -187,6 +195,8 @@
             Message="LOGLEVEL must be one of: error, warn, info, debug, trace." />
     <Launch Condition="Installed OR NOT INSTALLDIR OR ALLOWCUSTOMDIR = &quot;1&quot;"
             Message="INSTALLDIR is refused unless ALLOWCUSTOMDIR=1 is also supplied." />
+    <Launch Condition="Installed OR NOT PALISADE_ENABLE_PPL OR PALISADE_ENABLE_PPL = &quot;0&quot; OR PALISADE_ENABLE_PPL = &quot;1&quot;"
+            Message="PALISADE_ENABLE_PPL must be 0 or 1." />
     <!-- In the execute sequence, after kept or default values are set,
          values the launch conditions did not see are checked again. Never
          on removal, so a damaged stored value cannot block uninstalling. -->
@@ -197,6 +207,7 @@
     <CustomAction Id="CheckTelemetryLevel" Error="TELEMETRYLEVEL must be one of: full, standard, minimal." />
     <CustomAction Id="CheckLogLevel" Error="LOGLEVEL must be one of: error, warn, info, debug, trace." />
     <CustomAction Id="CheckCustomDir" Error="INSTALLDIR is refused unless ALLOWCUSTOMDIR=1 is also supplied." />
+    <CustomAction Id="CheckEnablePpl" Error="PALISADE_ENABLE_PPL must be 0 or 1." />
     <InstallExecuteSequence>
       <Custom Action="PreventDowngrade" After="FindRelatedProducts" Condition="PALISADE_DOWNGRADE_DETECTED AND NOT (ALLOWDOWNGRADE = &quot;1&quot;)" />
       <!-- The launch condition skips installed products; a repair or
@@ -208,6 +219,7 @@
       <Custom Action="CheckTelemetryLevel" After="CheckInitialMode" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND TELEMETRYLEVEL AND NOT (TELEMETRYLEVEL = &quot;full&quot; OR TELEMETRYLEVEL = &quot;standard&quot; OR TELEMETRYLEVEL = &quot;minimal&quot;)" />
       <Custom Action="CheckLogLevel" After="CheckTelemetryLevel" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND LOGLEVEL AND NOT (LOGLEVEL = &quot;error&quot; OR LOGLEVEL = &quot;warn&quot; OR LOGLEVEL = &quot;info&quot; OR LOGLEVEL = &quot;debug&quot; OR LOGLEVEL = &quot;trace&quot;)" />
       <Custom Action="CheckCustomDir" After="CheckLogLevel" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND INSTALLDIR AND NOT (ALLOWCUSTOMDIR = &quot;1&quot;)" />
+      <Custom Action="CheckEnablePpl" After="CheckCustomDir" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND PALISADE_ENABLE_PPL AND NOT (PALISADE_ENABLE_PPL = &quot;0&quot; OR PALISADE_ENABLE_PPL = &quot;1&quot;)" />
     </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -253,6 +265,7 @@
       <ComponentRef Id="SettingTelemetryLevel" />
       <ComponentRef Id="SettingLogLevel" />
       <ComponentRef Id="SettingAllowCustomDir" />
+      <ComponentRef Id="SettingEnablePpl" />
       <ComponentRef Id="SettingInstallDir" />
     </Feature>
 
@@ -564,6 +577,9 @@
     </Component>
     <Component Id="SettingAllowCustomDir" Directory="INSTALLFOLDER" Transitive="yes" Condition="ALLOWCUSTOMDIR = &quot;1&quot;">
       <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="AllowCustomDir" Type="string" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="SettingEnablePpl" Directory="INSTALLFOLDER" Transitive="yes" Condition="PALISADE_ENABLE_PPL = &quot;1&quot;">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="EnablePpl" Type="string" Value="1" KeyPath="yes" />
     </Component>
     <Component Id="SettingInstallDir" Directory="INSTALLFOLDER" Transitive="yes" Condition="INSTALLDIR AND ALLOWCUSTOMDIR = &quot;1&quot;">
       <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />

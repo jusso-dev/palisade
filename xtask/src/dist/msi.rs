@@ -112,6 +112,10 @@ pub const PUBLIC_PROPERTIES: &[(&str, &str)] = &[
         "custom install directory; refused unless ALLOWCUSTOMDIR=1",
     ),
     (
+        "PALISADE_ENABLE_PPL",
+        "0 (default) or 1: ask for protected process light; only an agent built with the ppl feature honours it (ADR 0021)",
+    ),
+    (
         "UNLOCK_TOKEN",
         "break-glass unlock token, needed to upgrade, downgrade, repair or remove an enrolled agent (#222, #57); hidden from installer logs",
     ),
@@ -284,6 +288,22 @@ pub fn check_sources(wxs: &str) -> Vec<String> {
                 SOURCES[0]
             ));
         }
+    }
+    for value in ["0", "1"] {
+        if !wxs.contains(&format!("PALISADE_ENABLE_PPL = &quot;{value}&quot;")) {
+            problems.push(format!(
+                "{}: the PALISADE_ENABLE_PPL check must accept {value}",
+                SOURCES[0]
+            ));
+        }
+    }
+    if !wxs.contains(r#"Name="EnablePpl" Type="string" Value="1""#)
+        || wxs.contains(r#"Name="EnablePpl" Type="string" Value="[PALISADE_ENABLE_PPL]""#)
+    {
+        problems.push(format!(
+            "{}: PALISADE_ENABLE_PPL is stored only as a literal 1, never copied through",
+            SOURCES[0]
+        ));
     }
     for action in script_actions_before_removal(wxs) {
         problems.push(format!(

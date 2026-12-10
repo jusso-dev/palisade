@@ -482,6 +482,39 @@ fn extended_install_settings_cover_all_issue_57_properties() {
 }
 
 #[test]
+fn ppl_install_setting_defaults_off_and_rejects_bad_values() {
+    use crate::ppl::{self, PplRequest, Protection, Unprotected};
+    // Missing: off, no problem reported.
+    let (none, problems) = InstallSettings::read(&MockRegistry::new()).unwrap();
+    assert_eq!(none.enable_ppl, PplRequest::Off);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(
+        ppl::decide(none.enable_ppl, ppl::BUILT_WITH_PPL),
+        Protection::Unprotected(Unprotected::NotRequested)
+    );
+
+    let (zero, problems) = InstallSettings::read(&registry(&[("EnablePpl", s("0"))])).unwrap();
+    assert_eq!(zero.enable_ppl, PplRequest::Off);
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let (one, problems) = InstallSettings::read(&registry(&[("EnablePpl", s("1"))])).unwrap();
+    assert_eq!(one.enable_ppl, PplRequest::On);
+    assert!(problems.is_empty(), "{problems:?}");
+    // Only a `ppl` build honours the request.
+    assert_eq!(
+        ppl::decide(one.enable_ppl, ppl::BUILT_WITH_PPL).is_protected(),
+        cfg!(feature = "ppl")
+    );
+
+    // Anything else is reported and never turns protection on.
+    for bad in [s("yes"), s("2"), RegistryValue::Dword(1)] {
+        let (bad, problems) = InstallSettings::read(&registry(&[("EnablePpl", bad)])).unwrap();
+        assert_eq!(bad.enable_ppl, PplRequest::Off);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+}
+
+#[test]
 fn golden_image_template_does_not_enrol_until_cloned() {
     use crate::image::IdentityState;
     let b = Bootstrap {
