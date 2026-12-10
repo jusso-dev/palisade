@@ -979,7 +979,26 @@ pub struct Identity {
         deserialize_with = "present"
     )]
     pub privileges: Option<LongText>,
+    /// The group's member SIDs before the change, for changes the agent
+    /// made (#161). Since 1.11.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub members_before: Option<SortedSet<Sid, MAX_GROUP_MEMBERS>>,
+    /// The group's member SIDs after the change (#161). Since 1.11.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub members_after: Option<SortedSet<Sid, MAX_GROUP_MEMBERS>>,
 }
+
+/// Most member SIDs in [`Identity::members_before`] and
+/// [`Identity::members_after`].
+pub const MAX_GROUP_MEMBERS: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // Audit policy

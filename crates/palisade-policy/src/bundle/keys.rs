@@ -224,6 +224,15 @@ pub const KEYS: &[Key] = &[
     k2(832, "script"), k2(833, "signal_lockdown_via_probe"), k2(834, "standard"), k2(835, "strict"), k2(836, "strict_script_signers"),
     k2(837, "token_sequence"), k2(838, "tokens"), k2(839, "vba"), k2(840, "verify_script_signatures"), k2(841, "wmi"),
     k2(842, "wsh"), k2(843, "wsh_logging"), k2(844, "path.requested"), k2(845, "subsystem_processes"),
+    k2(846, "admin_removal"), k2(847, "privileged_groups"), k2(848, "admin_hygiene"), k2(849, "custom_groups"), k2(850, "preserve"),
+    k2(851, "principal"), k2(852, "hosts"), k2(853, "preserve_justification"), k2(854, "preserve_owner"), k2(855, "preserve_review_by"),
+    k2(856, "auto_remove_on_expiry"), k2(857, "preserve_domain_admins"), k2(858, "break_glass_account"), k2(859, "action_on_member"), k2(860, "builtin_admin"),
+    k2(861, "notify_logoff"), k2(862, "force_logoff_after_minutes"), k2(863, "kill_elevated_processes_of_removed_users"), k2(864, "restore_on_disable"), k2(865, "restore_on_uninstall"),
+    k2(866, "sweep_minutes"), k2(867, "protect_local_account_creation"), k2(868, "inactive_days"), k2(869, "builtin_admin_password_max_age_days"), k2(870, "require_password_solution"),
+    k2(871, "report_only"), k2(872, "remove_once"), k2(873, "move_to_users"), k2(874, "keep"), k2(875, "disable"),
+    k2(876, "elevated_apps"), k2(877, "everyone_except_preserved"), k2(878, "power_users"), k2(879, "account_operators"), k2(880, "server_operators"),
+    k2(881, "print_operators"), k2(882, "backup_operators"), k2(883, "ras_and_ias_servers"), k2(884, "network_configuration_operators"), k2(885, "hyper_v_administrators"),
+    k2(886, "remote_management_users"), k2(887, "groups"),
     k(-1, "description"), k(-2, "hidden"), k(-3, "category_path"), k(-4, "version"), k(-5, "allow_child_suppress"),
 ];
 

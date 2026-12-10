@@ -44,6 +44,7 @@ pub mod pipeline;
 pub mod platform;
 pub mod policy_cache;
 pub mod ppl;
+pub mod privilege;
 pub mod probes;
 pub mod profile;
 pub mod ransomware;

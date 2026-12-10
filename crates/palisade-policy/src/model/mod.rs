@@ -10,6 +10,7 @@ pub mod mode;
 pub mod perf;
 pub mod precedence;
 pub mod preset;
+pub mod privilege;
 pub(crate) mod settings;
 mod tree;
 pub mod unknown;
@@ -35,6 +36,10 @@ pub use perf::{
     PerfSettings,
 };
 pub use precedence::{AllowTiebreak, PrecedenceOptions, PriorityDirection, TierTiebreak};
+pub use privilege::{
+    AdminHygieneSettings, AdminRemovalMode, AdminRemovalSettings, BuiltinAdmin, MemberAction,
+    PreservedPrincipal, PrivilegedGroup, PrivilegedGroupProtection, ProtectionMode,
+};
 pub use settings::{
     AdvancedValue, AllowedEventsMode, BreakGlassSettings, CaseSensitivityFamily, CommsEndpoint,
     CommsSettings, ControlLevel, EndpointMode, EventFieldPredicate, EventFilterExpr, EventFilterOp,

@@ -21,6 +21,7 @@ pub(crate) use lifecycle::{governance_mode, governance_problems};
 mod mode;
 mod perf;
 mod precedence;
+mod privilege;
 mod scope;
 mod scripts;
 mod unknown;
@@ -258,6 +259,16 @@ error_codes! {
     RawPowerShellParamMatch => "raw_powershell_param_match" [warn],
     /// A permitting rule discriminates a script host solely via command line or module name.
     CmdlineOnlyAllow => "cmdline_only_allow" [warn],
+    /// An `admin_removal`, `privileged_groups` or `admin_hygiene` setting is malformed (#161).
+    InvalidPrivilegeSettings => "invalid_privilege_settings",
+    /// Removal or protection leaves only the built-in administrator as a recovery principal (#161).
+    PrivilegeNoRecoveryPrincipal => "privilege_no_recovery_principal" [warn],
+    /// `builtin_admin: disable` applies only once the agent verifies a recovery path (#161).
+    BuiltinAdminDisableNeedsRecovery => "builtin_admin_disable_needs_recovery" [warn],
+    /// `restore_on_uninstall` gives standing admin rights back when the agent is removed (#161).
+    RestoreOnUninstall => "restore_on_uninstall" [warn],
+    /// A preserved principal lacks a justification, owner or review date (ISM-1647, #161).
+    PreservedPrincipalUnreviewed => "preserved_principal_unreviewed" [warn],
 }
 
 impl fmt::Display for ErrorCode {
@@ -481,6 +492,7 @@ impl Validator {
         self.lifecycle(doc);
         self.perf_and_exclusions(doc);
         self.scripts(doc);
+        self.privilege(doc);
         if policy.precedence_model == PrecedenceModel::AllowWins {
             self.push(
                 ErrorCode::AllowWinsNotRecommended,

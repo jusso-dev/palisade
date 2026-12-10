@@ -17,6 +17,8 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 ## Object types
 
 - [`Action`](action.md): The action of a rule (#34).
+- [`AdminHygieneSettings`](admin-hygiene-settings.md): Privileged-account hygiene evidence (`admin_hygiene`, #161). The agent verifies and reports; it never changes passwords.
+- [`AdminRemovalSettings`](admin-removal-settings.md): Removal of standing local administrator rights (`admin_removal`, #161).
 - [`AmsiSettings`](amsi-settings.md): AMSI provider & dynamic-code inspection settings (`scripts.amsi`, #96).
 - [`BreakGlassSettings`](break-glass-settings.md): Break-glass unlock settings delivered in a signed policy bundle (#222).
 - [`ClientFilter`](client-filter.md): The client connected to a remote desktop session, for per-client scoping on multi-session hosts. Each list that is set must match.
@@ -63,7 +65,9 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`PolicySettings`](policy-settings.md): Settings that apply to the whole policy. Every field is optional in a document and has the default shown in the schema.
 - [`PowerShellSettings`](power-shell-settings.md): Typed PowerShell lockdown and downgrade-protection settings (#94).
 - [`PrecedenceOptions`](precedence-options.md): Settings of the precedence models. Each is optional in a document.
+- [`PreservedPrincipal`](preserved-principal.md): A principal that is never removed from the privileged groups.
 - [`PrincipalRef`](principal-ref.md): A user or group (#38). Each is an object with one key, the kind.
+- [`PrivilegedGroupProtection`](privileged-group-protection.md): Privileged-group protection (`privileged_groups`, #161).
 - [`ProcessScope`](process-scope.md): A process whose tree is learned from.
 - [`PromptSettings`](prompt-settings.md): How the `prompt` level asks the user.
 - [`ProtectedDescendantConfig`](protected-descendant-config.md): Protected-descendant mode configuration for content handlers (#100).

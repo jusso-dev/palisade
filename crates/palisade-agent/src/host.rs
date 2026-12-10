@@ -771,6 +771,8 @@ fn with_events(
     let events_for_comms = Arc::clone(&events);
     #[cfg(windows)]
     let events_for_compliance = events.intake();
+    #[cfg(windows)]
+    let privilege_intake = events.intake();
     #[cfg(any(windows, test))]
     let admin_intake = events.intake();
     #[cfg(any(windows, test))]
@@ -830,6 +832,37 @@ fn with_events(
         subsystems.push(Arc::new(crate::session::SessionSubsystem::new(
             helper_exe, launcher,
         )));
+    }
+    // Local administrator removal, group protection and hygiene (#161).
+    #[cfg(windows)]
+    if monitor_os && let Some(dir) = &data_dir {
+        match crate::privilege::journal::Journal::open(
+            &dir.join("state"),
+            &crate::policy_cache::protect::Dpapi,
+            crate::tamper::keys::fill_random,
+        ) {
+            Ok(journal) => {
+                let controller = crate::privilege::controller::Controller::new(
+                    Arc::new(crate::privilege::windows::NetApiAccounts),
+                    journal,
+                    Arc::new(privilege_intake),
+                )
+                .with_registry(
+                    Arc::new(crate::platform::windows::WindowsRegistry),
+                    crate::privilege::os_ids::PASSWORD_SOLUTION_KEYS,
+                );
+                subsystems.push(Arc::new(
+                    crate::privilege::subsystem::PrivilegeSubsystem::new(
+                        controller,
+                        Arc::clone(&cache),
+                        Arc::new(SystemClock),
+                    ),
+                ));
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "the admin journal cannot be opened; admin removal stays off")
+            }
+        }
     }
     // A configuration error disables comms while other subsystems keep running.
     match comms {

@@ -92,3 +92,4 @@ allow crates/palisade-policy/src/native/os_ids.rs OS-mandated native XML schema 
 allow crates/palisade-agent/src/ransomware/os_ids.rs Cloud sync-root registry path and the OS image publisher and product, which the OS matches byte for byte (#180)
 allow crates/palisade-policy/src/containment_access/os_ids.rs Autostart and persistence registry key paths that containment matches byte for byte (#174)
 allow crates/palisade-policy/src/credential/os_ids.rs OS credential-store paths and registry keys (Credential Manager, DPAPI, Winlogon, installer policy) matched byte for byte (#181)
+allow crates/palisade-agent/src/privilege/os_ids.rs Registry paths of the OS-native local administrator password solution's policy, which the OS matches byte for byte (#161)

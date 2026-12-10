@@ -16,6 +16,7 @@
 
 #![allow(unsafe_code)]
 
+pub(crate) mod accounts;
 pub(crate) mod cng;
 pub(crate) mod etw;
 pub(crate) mod eventlog;
