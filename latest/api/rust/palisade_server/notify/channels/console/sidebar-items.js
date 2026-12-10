@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_PER_USER"],"struct":["ConsoleInbox","ConsoleNotification"]};

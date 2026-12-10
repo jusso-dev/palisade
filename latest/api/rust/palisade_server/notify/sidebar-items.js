@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["NotifyError"],"mod":["approval","centre","channels","egress","event","outbox","router","template"],"struct":["SecretRef"],"trait":["SecretResolver"],"type":["BoxFuture"]};

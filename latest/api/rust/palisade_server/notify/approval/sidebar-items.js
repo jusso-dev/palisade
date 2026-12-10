@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CALLBACK_WINDOW_SECS","DEFAULT_LINK_TTL_SECS","MAX_LINK_TTL_SECS"],"enum":["LinkDecision"],"fn":["callback_signature","hex","verify_callback","verify_token"],"struct":["ApprovalLinks","ChatDecision","LinkClaims","MemoryNonces"],"trait":["NonceStore"]};

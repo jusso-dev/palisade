@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_SCRIPTS","MANIFEST_SCHEMA_VERSION","TOKEN_ENV","TOKEN_FILE_ENV"],"enum":["ArtefactError","ArtefactKind","LaunchMethod","PeArch","Signing"],"fn":["coverage","hex","sha256_hex"],"struct":["ArtefactManifest","ArtefactPin","ArtefactSet","BuiltinArtefact","HelperPins"]};

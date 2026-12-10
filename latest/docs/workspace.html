@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-e87fa1d0.js";
+            window.path_to_searchindex_js = "../searchindex-fde70f1b.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-aeb02233.js"></script>
+        <script src="../toc-e1e50b9a.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -192,7 +192,7 @@ are in <a href="adr/0003-crate-boundaries-and-dependency-direction.html">ADR 000
 <a href="adr/0012-fail-open-vs-fail-closed-defaults.html">ADR 0012</a> (panic strategy). Each rule says which
 check enforces it. All the checks run in CI (<a href="ci.html">ci.md</a>).</p>
 <h2 id="crates"><a class="header" href="#crates">Crates</a></h2>
-<p>The members are the ten crates under <code>crates/</code> plus <code>xtask</code>. <code>palisade-driver</code> is left out of
+<p>The members are the twelve crates under <code>crates/</code> plus <code>xtask</code>. <code>palisade-driver</code> is left out of
 <code>default-members</code>, so a plain <code>cargo build</code> at the root does not build it. <code>--workspace</code> still
 includes it. Every crate has a README with its purpose, allowed dependencies, platform support,
 feature flags and stability level. <code>cargo xtask check-manifests</code> fails if the purpose paragraph

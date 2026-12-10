@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DAY_SECS","DEFAULT_ALERT_RULE_LIMIT_PER_HOUR","DEFAULT_RECIPIENT_LIMIT_PER_HOUR","HOUR_SECS"],"enum":["ChannelKind","DigestMode","Disposition","Recipient","Trigger"],"fn":["builtin_rules","escalation_due"],"struct":["Contact","Delivery","NotificationRule","Preferences","QuietHours","RateLimiter","Router","Scope"],"trait":["Directory"]};

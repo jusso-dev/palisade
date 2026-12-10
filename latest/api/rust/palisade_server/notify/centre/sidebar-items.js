@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DELIVERY_BATCH","MAX_DIGEST_LINES"],"enum":["ChannelConfig"],"fn":["builtin_templates"],"struct":["DeliveryReport","NotificationCentre","Senders","TenantSettings"]};

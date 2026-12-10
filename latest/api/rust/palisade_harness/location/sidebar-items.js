@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_ML2_CAP","PROFILE_SUBFOLDERS"],"enum":["LocationClass"],"fn":["classify","ml1_locations","ml2_locations","normalise"],"struct":["HostPaths","Location","Ml2Inputs","WritableDir"]};

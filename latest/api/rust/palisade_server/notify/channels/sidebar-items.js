@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_TIMEOUT","MAX_RESPONSE_BYTES","USER_AGENT"],"fn":["tls_client_config","tls_connect"],"mod":["console","email","webhook"],"struct":["HttpRequest","HttpResponse","HyperTransport","TcpConnector"],"trait":["Connector","HttpTransport","Io"]};

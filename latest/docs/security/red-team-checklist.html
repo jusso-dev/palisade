@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-e87fa1d0.js";
+            window.path_to_searchindex_js = "../../searchindex-fde70f1b.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-aeb02233.js"></script>
+        <script src="../../toc-e1e50b9a.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -282,6 +282,31 @@ governance validation evidence.</li>
 <li>Verify the HMAC-SHA256 signature on the emitted JSON evidence artefact using the persistent key.</li>
 <li>Run the negative control test (temporarily relax enforcement in a disposable lab VM) and verify
 the suite fails and flags <code>ISM-1657: fail</code>.</li>
+</ul>
+<h2 id="live-application-control-harness-pal-harness-213"><a class="header" href="#live-application-control-harness-pal-harness-213">Live Application Control Harness (<code>pal-harness</code>, #213)</a></h2>
+<p><code>pal selftest e8</code> simulates policy. The harness (<code>crates/palisade-harness</code>) is the live check: it
+stages benign, hash-pinned artefacts of all 16 executable content types in every location the test
+user can write to, tries to run each one, and records whether the artefact wrote its run token.</p>
+<ul>
+<li>Start with <code>pal-harness --dry-run --config &lt;harness.json&gt; --artefacts &lt;dir&gt;</code> and confirm the
+planned locations, artefacts and commands before anything is staged.</li>
+<li>Run <code>pal-harness --report out.json --artefacts &lt;dir&gt; --signing-key-file &lt;key&gt;</code> from a standard,
+non-elevated user session on a disposable VM. It writes <code>out.json</code> and <code>out.html</code>; exit code 1
+means at least one artefact ran.</li>
+<li>Positive control: on an unprotected VM, every type in <code>%TEMP%</code> must be <code>executed</code> and
+<code>ISM-1870</code> must be <code>ineffective</code>. Negative control: with enforcement on, every attempt must be
+<code>blocked</code> and <code>ISM-0843</code>, <code>ISM-1870</code> and <code>ISM-1871</code> must be <code>effective</code>.</li>
+<li>Add a deliberate allow for <code>%USERPROFILE%\Downloads\*</code> and confirm only the Downloads row of
+the matrix turns <code>executed</code>.</li>
+<li>A run whose policy allows a harness artefact hash, or trusts the untrusted harness test
+certificate, is reported <code>invalidated</code> and launches nothing.</li>
+<li>A refusal with no correlated decision event is <code>blocked_unlogged</code> and fails <code>ISM-1660</code>. The
+standalone binary has no event source, so it leaves <code>ISM-1660</code> <code>not_assessed</code>; the agent's run
+supplies the correlation.</li>
+<li>Check the clean-up section: no leftovers and no errors. The driver test (<code>ISM-1658</code>) runs only
+with <code>driver_opt_in</code>, and only on a VM with test signing.</li>
+<li>Compiled artefacts (PE, installers, <code>.chm</code>) come from the artefact folder's <code>manifest.json</code>.
+Types it lacks are <code>skipped</code>, which keeps the location controls <code>incomplete</code>.</li>
 </ul>
 <hr>
 <h2 id="attack-tree-verification-matrix-at-01at-19"><a class="header" href="#attack-tree-verification-matrix-at-01at-19">Attack-Tree Verification Matrix (<code>AT-01</code>–<code>AT-19</code>)</a></h2>

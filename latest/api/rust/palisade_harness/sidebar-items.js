@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["artefact","executor","location","plan","report","runner"]};

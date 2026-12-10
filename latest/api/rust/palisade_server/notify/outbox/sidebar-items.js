@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Status"],"fn":["record_attempt"],"struct":["MemoryOutbox","OutboxEntry","RetryPolicy"],"trait":["OutboxStore"],"type":["DedupKey"]};

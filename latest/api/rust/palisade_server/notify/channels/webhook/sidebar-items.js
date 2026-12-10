@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_WEBHOOKS_PER_RULE","MESSAGE_ID_HEADER","SIGNATURE_HEADER","TIMESTAMP_HEADER"],"enum":["WebhookFormat"],"fn":["payload"],"struct":["WebhookConfig","WebhookSender"]};

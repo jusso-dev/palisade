@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_URL_LEN"],"fn":["parse_url","validate_host_name"],"struct":["CheckedTarget","EgressPolicy","ParsedUrl","SystemResolver"],"trait":["Resolver"]};

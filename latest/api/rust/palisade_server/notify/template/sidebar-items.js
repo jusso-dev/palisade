@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FALLBACK_LOCALE","MAX_OUTPUT_BYTES","MAX_TEMPLATE_BYTES","MAX_VALUE_CHARS","RESERVED_VARS"],"enum":["CardDialect","Escape"],"fn":["builtin_sources","escape_into"],"struct":["Branding","Card","CardButton","Compiled","FactTemplate","LocalisedTemplate","MessageTemplate","MessageTemplateSource","RenderContext","RenderedMessage","Vars"]};
