@@ -1028,6 +1028,15 @@ default_struct!(
         /// Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100).
         #[serde(skip_serializing_if = "Option::is_none")]
         scripts: Option<crate::scripts::ScriptSettings> = None,
+        /// Optional removal of standing local administrator rights (#161).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admin_removal: Option<super::privilege::AdminRemovalSettings> = None,
+        /// Optional detect-and-revert protection of privileged local groups (#161).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        privileged_groups: Option<super::privilege::PrivilegedGroupProtection> = None,
+        /// Optional privileged-account hygiene evidence (#161, ISM-1647, ISM-1648, ISM-1685).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admin_hygiene: Option<super::privilege::AdminHygieneSettings> = None,
         /// Control level for scripts of a kind not listed in `script_control_by_kind`.
         script_control: ControlLevel = ControlLevel::Enforce,
         /// Control level per script kind, overriding `script_control`.

@@ -157,7 +157,7 @@ fn schema_and_validate_agree_on_cross_field_rules() {
     let mut up = base();
     up["file"]["hashes"] = json!({ "sha256": "AB".repeat(32) });
     bad.push(("uppercase hash", up));
-    for ver in ["0.9.0", "1.11.0", "2.0.0"] {
+    for ver in ["0.9.0", "1.12.0", "2.0.0"] {
         bad.push(("unreadable version", with_field(ver, "seq", json!(1))));
     }
     for (name, value) in bad {

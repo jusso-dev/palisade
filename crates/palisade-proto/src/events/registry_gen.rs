@@ -143,11 +143,19 @@ pub enum EventType {
     DetectionServiceChanged,
     /// `script.host.activity`: A script interpreter logged module execution or host lifecycle activity (ISM-1623).
     ScriptHostActivity,
+    /// `privilege.admin_removed`: The agent removed a member from a local privileged group, or reported that it would (ISM-1650).
+    PrivilegeAdminRemoved,
+    /// `privilege.admin_restored`: The agent restored a privileged group's membership from a snapshot.
+    PrivilegeAdminRestored,
+    /// `privilege.group_change_reverted`: The agent reverted an unauthorised addition to a protected privileged group (ISM-1650).
+    PrivilegeGroupChangeReverted,
+    /// `privilege.account_creation_reverted`: The agent disabled a local account created by a process that may not create accounts.
+    PrivilegeAccountCreationReverted,
 }
 
 impl EventType {
     /// Every registered type, in registry order.
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 72] = [
         Self::ExecDecision,
         Self::LibraryDecision,
         Self::DriverDecision,
@@ -216,6 +224,10 @@ impl EventType {
         Self::IdentityAccountChanged,
         Self::DetectionServiceChanged,
         Self::ScriptHostActivity,
+        Self::PrivilegeAdminRemoved,
+        Self::PrivilegeAdminRestored,
+        Self::PrivilegeGroupChangeReverted,
+        Self::PrivilegeAccountCreationReverted,
     ];
 
     /// The dotted name.
@@ -290,6 +302,10 @@ impl EventType {
             Self::IdentityAccountChanged => "identity.account.changed",
             Self::DetectionServiceChanged => "detection.service.changed",
             Self::ScriptHostActivity => "script.host.activity",
+            Self::PrivilegeAdminRemoved => "privilege.admin_removed",
+            Self::PrivilegeAdminRestored => "privilege.admin_restored",
+            Self::PrivilegeGroupChangeReverted => "privilege.group_change_reverted",
+            Self::PrivilegeAccountCreationReverted => "privilege.account_creation_reverted",
         }
     }
 
@@ -365,6 +381,10 @@ impl EventType {
             Self::IdentityAccountChanged => Category::Identity,
             Self::DetectionServiceChanged => Category::Detection,
             Self::ScriptHostActivity => Category::Script,
+            Self::PrivilegeAdminRemoved => Category::Identity,
+            Self::PrivilegeAdminRestored => Category::Identity,
+            Self::PrivilegeGroupChangeReverted => Category::Identity,
+            Self::PrivilegeAccountCreationReverted => Category::Identity,
         }
     }
 
@@ -440,6 +460,10 @@ impl EventType {
             Self::IdentityAccountChanged => Severity::clamped(5),
             Self::DetectionServiceChanged => Severity::clamped(5),
             Self::ScriptHostActivity => Severity::clamped(2),
+            Self::PrivilegeAdminRemoved => Severity::clamped(6),
+            Self::PrivilegeAdminRestored => Severity::clamped(5),
+            Self::PrivilegeGroupChangeReverted => Severity::clamped(7),
+            Self::PrivilegeAccountCreationReverted => Severity::clamped(7),
         }
     }
 
@@ -515,6 +539,10 @@ impl EventType {
             Self::IdentityAccountChanged => &[FieldSet::Identity],
             Self::DetectionServiceChanged => &[],
             Self::ScriptHostActivity => &[],
+            Self::PrivilegeAdminRemoved => &[FieldSet::Identity],
+            Self::PrivilegeAdminRestored => &[FieldSet::Identity],
+            Self::PrivilegeGroupChangeReverted => &[FieldSet::Identity],
+            Self::PrivilegeAccountCreationReverted => &[FieldSet::Identity],
         }
     }
 
@@ -590,6 +618,10 @@ impl EventType {
             Self::IdentityAccountChanged => false,
             Self::DetectionServiceChanged => false,
             Self::ScriptHostActivity => false,
+            Self::PrivilegeAdminRemoved => false,
+            Self::PrivilegeAdminRestored => false,
+            Self::PrivilegeGroupChangeReverted => false,
+            Self::PrivilegeAccountCreationReverted => false,
         }
     }
 
@@ -665,6 +697,10 @@ impl EventType {
             Self::IdentityAccountChanged => SchemaVersion::new(1, 9, 0),
             Self::DetectionServiceChanged => SchemaVersion::new(1, 9, 0),
             Self::ScriptHostActivity => SchemaVersion::new(1, 9, 0),
+            Self::PrivilegeAdminRemoved => SchemaVersion::new(1, 11, 0),
+            Self::PrivilegeAdminRestored => SchemaVersion::new(1, 11, 0),
+            Self::PrivilegeGroupChangeReverted => SchemaVersion::new(1, 11, 0),
+            Self::PrivilegeAccountCreationReverted => SchemaVersion::new(1, 11, 0),
         }
     }
 
@@ -740,6 +776,10 @@ impl EventType {
             Self::IdentityAccountChanged => "A user account was created, modified, enabled, disabled, deleted or had its password changed (ISM-1650).",
             Self::DetectionServiceChanged => "An OS service was installed or had its startup configuration changed.",
             Self::ScriptHostActivity => "A script interpreter logged module execution or host lifecycle activity (ISM-1623).",
+            Self::PrivilegeAdminRemoved => "The agent removed a member from a local privileged group, or reported that it would (ISM-1650).",
+            Self::PrivilegeAdminRestored => "The agent restored a privileged group's membership from a snapshot.",
+            Self::PrivilegeGroupChangeReverted => "The agent reverted an unauthorised addition to a protected privileged group (ISM-1650).",
+            Self::PrivilegeAccountCreationReverted => "The agent disabled a local account created by a process that may not create accounts.",
         }
     }
 }

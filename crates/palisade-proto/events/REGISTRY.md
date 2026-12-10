@@ -2,7 +2,7 @@
 
 <!-- @generated from `registry.yaml`. Do not edit by hand. Regenerate with `PALISADE_BLESS=1 cargo test -p palisade-proto --lib registry`. -->
 
-Registry schema version 1.10.0.
+Registry schema version 1.11.0.
 
 | Type | Category | Default severity | Required field sets | Summarisable | Since | Description |
 |---|---|---|---|---|---|---|
@@ -74,3 +74,7 @@ Registry schema version 1.10.0.
 | `identity.account.changed` | `identity` | 5 | `identity` | no | 1.9.0 | A user account was created, modified, enabled, disabled, deleted or had its password changed (ISM-1650). |
 | `detection.service.changed` | `detection` | 5 | none | no | 1.9.0 | An OS service was installed or had its startup configuration changed. |
 | `script.host.activity` | `script` | 2 | none | no | 1.9.0 | A script interpreter logged module execution or host lifecycle activity (ISM-1623). |
+| `privilege.admin_removed` | `identity` | 6 | `identity` | no | 1.11.0 | The agent removed a member from a local privileged group, or reported that it would (ISM-1650). |
+| `privilege.admin_restored` | `identity` | 5 | `identity` | no | 1.11.0 | The agent restored a privileged group's membership from a snapshot. |
+| `privilege.group_change_reverted` | `identity` | 7 | `identity` | no | 1.11.0 | The agent reverted an unauthorised addition to a protected privileged group (ISM-1650). |
+| `privilege.account_creation_reverted` | `identity` | 7 | `identity` | no | 1.11.0 | The agent disabled a local account created by a process that may not create accounts. |

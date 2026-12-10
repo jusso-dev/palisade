@@ -193,6 +193,165 @@
         }
       ]
     },
+    "AdminHygieneSettings": {
+      "additionalProperties": false,
+      "description": "Privileged-account hygiene evidence (`admin_hygiene`, #161). The agent\nverifies and reports; it never changes passwords.",
+      "properties": {
+        "builtin_admin_password_max_age_days": {
+          "default": 30,
+          "description": "Flag the built-in administrator password when it is older than this,\nin days: 1 to 365, default 30.",
+          "format": "uint16",
+          "maximum": 365,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Report hygiene evidence. On by default once the block is present.",
+          "type": "boolean"
+        },
+        "inactive_days": {
+          "default": 45,
+          "description": "Flag local administrators that have not signed in for longer than\nthis, in days (ISM-1648): 1 to 3650, default 45.",
+          "format": "uint16",
+          "maximum": 3650,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "require_password_solution": {
+          "default": true,
+          "description": "Report a failure when no OS-native local administrator password\nsolution is configured (ISM-1685). On by default.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "AdminRemovalMode": {
+      "description": "What the agent does about members of the local privileged groups.",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Nothing. The default.",
+          "type": "string"
+        },
+        {
+          "const": "report_only",
+          "description": "Work out the exact change list for the device and report it, without\nchanging anything (dry run, the \"backup report\").",
+          "type": "string"
+        },
+        {
+          "const": "remove_once",
+          "description": "Remove the members once, then only report until the policy changes.",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Remove the members on agent start, on policy apply, on group-change\nevents and every `sweep_minutes`.",
+          "type": "string"
+        }
+      ]
+    },
+    "AdminRemovalSettings": {
+      "additionalProperties": false,
+      "description": "Removal of standing local administrator rights (`admin_removal`, #161).",
+      "properties": {
+        "action_on_member": {
+          "$ref": "#/$defs/MemberAction",
+          "default": "move_to_users",
+          "description": "What happens to a removed member. Default: `move_to_users`."
+        },
+        "break_glass_account": {
+          "description": "The device's break-glass account, by SID or name. Always preserved,\nand never disabled.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "builtin_admin": {
+          "$ref": "#/$defs/BuiltinAdmin",
+          "default": "keep",
+          "description": "What happens to the built-in Administrator account. Default: `keep`."
+        },
+        "custom_groups": {
+          "description": "More local groups to sweep, by SID or by name.",
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "force_logoff_after_minutes": {
+          "description": "Sign removed users out this many minutes after removal (1 to 10080).\nOff by default.",
+          "format": "uint32",
+          "maximum": 10080,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "groups": {
+          "default": [
+            "administrators"
+          ],
+          "description": "The well-known groups that are swept. Default: `administrators`.",
+          "items": {
+            "$ref": "#/$defs/PrivilegedGroup"
+          },
+          "maxItems": 11,
+          "type": "array"
+        },
+        "kill_elevated_processes_of_removed_users": {
+          "description": "End the elevated processes of removed users at once. Off by default.",
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/AdminRemovalMode",
+          "default": "off",
+          "description": "What the agent does. Off by default."
+        },
+        "notify_logoff": {
+          "default": true,
+          "description": "Ask removed users who are signed in to sign out, since their current\ntoken keeps administrative rights until they do. On by default.",
+          "type": "boolean"
+        },
+        "preserve": {
+          "description": "Principals that are never removed (exclusions).",
+          "items": {
+            "$ref": "#/$defs/PreservedPrincipal"
+          },
+          "maxItems": 1024,
+          "type": "array"
+        },
+        "preserve_domain_admins": {
+          "default": true,
+          "description": "Preserve the domain's `Domain Admins` group (RID 512) and the\ndomain-joined device's own administrator principals. On by default.",
+          "type": "boolean"
+        },
+        "restore_on_disable": {
+          "default": true,
+          "description": "Restore the snapshot taken before the first removal when the policy\nturns removal off. On by default.",
+          "type": "boolean"
+        },
+        "restore_on_uninstall": {
+          "description": "Restore the snapshot when the agent is uninstalled. Off by default:\nan uninstall is often an attacker's goal, and restoring standing admin\nrights on the way out would reward it.",
+          "type": "boolean"
+        },
+        "sweep_minutes": {
+          "default": 60,
+          "description": "Minutes between sweeps in `enforce` mode: 5 to 1440, default 60.",
+          "format": "uint16",
+          "maximum": 1440,
+          "minimum": 5,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "AdvancedValue": {
       "anyOf": [
         {
@@ -437,6 +596,21 @@
         }
       },
       "type": "object"
+    },
+    "BuiltinAdmin": {
+      "description": "What happens to the built-in Administrator account (RID 500). It is\nnever removed from `Administrators`.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "Leave it as it is. The default.",
+          "type": "string"
+        },
+        {
+          "const": "disable",
+          "description": "Disable it, but only when the agent verifies a recovery path: an\nOS-native local administrator password solution is configured, or a\npreserved directory principal stays in `Administrators`. Otherwise it\nis kept and the sweep reports why.",
+          "type": "string"
+        }
+      ]
     },
     "Cadence": {
       "description": "When the agent refreshes a probed fact (#33, #329). The result is cached\nin the context until then.",
@@ -3117,6 +3291,21 @@
         }
       ]
     },
+    "MemberAction": {
+      "description": "What happens to a member that is removed from a privileged group.",
+      "oneOf": [
+        {
+          "const": "remove",
+          "description": "Remove it from the group only.",
+          "type": "string"
+        },
+        {
+          "const": "move_to_users",
+          "description": "Remove it, and make sure every removed local or directory user is a\nmember of `Users`, so it can still sign in interactively. The default.",
+          "type": "string"
+        }
+      ]
+    },
     "Metadata": {
       "additionalProperties": false,
       "description": "Governance metadata (#40), on a policy, a rule set or a rule. Every\nfield is optional. Metadata is not decision-relevant: it never changes\nwhat a rule decides ([`PolicyDocument::decision_relevant`]).",
@@ -4540,6 +4729,28 @@
       "additionalProperties": false,
       "description": "Settings that apply to the whole policy. Every field is optional in a\ndocument and has the default shown in the schema.",
       "properties": {
+        "admin_hygiene": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdminHygieneSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional privileged-account hygiene evidence (#161, ISM-1647, ISM-1648, ISM-1685)."
+        },
+        "admin_removal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdminRemovalSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional removal of standing local administrator rights (#161)."
+        },
         "admin_sids": {
           "description": "Additional Windows SIDs treated as administrators by path-ACL checks\non top of the built-in OS administrator set (SYSTEM, Administrators,\nTrustedInstaller, etc.) (#328). Additive only: the built-in set\nalways applies. At most 64 SIDs; malformed SIDs fail validation.",
           "items": {
@@ -4752,6 +4963,17 @@
           "maximum": 604800,
           "minimum": 60,
           "type": "integer"
+        },
+        "privileged_groups": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrivilegedGroupProtection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional detect-and-revert protection of privileged local groups (#161)."
         },
         "script_control": {
           "$ref": "#/$defs/ControlLevel",
@@ -5012,6 +5234,65 @@
         }
       ]
     },
+    "PreservedPrincipal": {
+      "additionalProperties": false,
+      "description": "A principal that is never removed from the privileged groups.",
+      "properties": {
+        "auto_remove_on_expiry": {
+          "description": "Stop preserving the principal once `preserve_review_by` has passed.",
+          "type": "boolean"
+        },
+        "hosts": {
+          "description": "Only on devices whose host name matches one of these case-insensitive\nwildcards. Empty: every device.",
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "preserve_justification": {
+          "description": "Why the principal keeps administrative rights (ISM-1647).",
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preserve_owner": {
+          "description": "Who is accountable for the principal's rights (ISM-1647).",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preserve_review_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcDate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the principal's rights must next be revalidated, at most 12\nmonths ahead (ISM-1647). After this date the agent reports an expired\nreview."
+        },
+        "principal": {
+          "description": "The user or group: a SID (`S-1-5-21-…-1104`, `S-1-12-1-…` for a\ncloud-directory principal), a name (`helpdesk`), a qualified name\n(`CORP\\\\Domain Admins`), or a case-insensitive wildcard over the qualified\nname (`CORP\\\\it-*`). A name without a domain matches any domain.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "principal"
+      ],
+      "type": "object"
+    },
     "PrincipalRef": {
       "description": "A user or group (#38). Each is an object with one key, the kind.",
       "oneOf": [
@@ -5122,6 +5403,113 @@
           "type": "string"
         }
       ]
+    },
+    "PrivilegedGroup": {
+      "description": "A well-known local privileged group, named by role so it matches on\nevery language edition of the OS.",
+      "oneOf": [
+        {
+          "const": "administrators",
+          "description": "`BUILTIN\\Administrators` (`S-1-5-32-544`).",
+          "type": "string"
+        },
+        {
+          "const": "power_users",
+          "description": "`BUILTIN\\Power Users` (`S-1-5-32-547`).",
+          "type": "string"
+        },
+        {
+          "const": "account_operators",
+          "description": "`BUILTIN\\Account Operators` (`S-1-5-32-548`).",
+          "type": "string"
+        },
+        {
+          "const": "server_operators",
+          "description": "`BUILTIN\\Server Operators` (`S-1-5-32-549`).",
+          "type": "string"
+        },
+        {
+          "const": "print_operators",
+          "description": "`BUILTIN\\Print Operators` (`S-1-5-32-550`).",
+          "type": "string"
+        },
+        {
+          "const": "backup_operators",
+          "description": "`BUILTIN\\Backup Operators` (`S-1-5-32-551`).",
+          "type": "string"
+        },
+        {
+          "const": "ras_and_ias_servers",
+          "description": "`BUILTIN\\RAS and IAS Servers` (`S-1-5-32-553`).",
+          "type": "string"
+        },
+        {
+          "const": "network_configuration_operators",
+          "description": "`BUILTIN\\Network Configuration Operators` (`S-1-5-32-556`).",
+          "type": "string"
+        },
+        {
+          "const": "remote_desktop_users",
+          "description": "`BUILTIN\\Remote Desktop Users` (`S-1-5-32-555`).",
+          "type": "string"
+        },
+        {
+          "const": "hyper_v_administrators",
+          "description": "`BUILTIN\\Hyper-V Administrators` (`S-1-5-32-578`).",
+          "type": "string"
+        },
+        {
+          "const": "remote_management_users",
+          "description": "`BUILTIN\\Remote Management Users` (`S-1-5-32-580`).",
+          "type": "string"
+        }
+      ]
+    },
+    "PrivilegedGroupProtection": {
+      "additionalProperties": false,
+      "description": "Privileged-group protection (`privileged_groups`, #161).\n\nDetect and revert: when a protected group gains a member (event-log\n4732, 4728 or 4756, or a difference between two polls) that the mode does\nnot allow, the agent removes the member at once and reports\n`privilege.group_change_reverted` with the actor. This leaves a short\nwindow in which the member is in the group. Intercepting the OS's account\ndatabase calls would close it, but needs hooks inside the OS security\nprocess and does not work with LSA protection, so it is not done.",
+      "properties": {
+        "custom_groups": {
+          "description": "More protected local groups, by SID or by name.",
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "groups": {
+          "default": [
+            "administrators",
+            "power_users",
+            "account_operators",
+            "server_operators",
+            "print_operators",
+            "backup_operators",
+            "ras_and_ias_servers",
+            "network_configuration_operators",
+            "remote_desktop_users",
+            "hyper_v_administrators",
+            "remote_management_users"
+          ],
+          "description": "The protected well-known groups. Default: all of them.",
+          "items": {
+            "$ref": "#/$defs/PrivilegedGroup"
+          },
+          "maxItems": 11,
+          "type": "array"
+        },
+        "mode": {
+          "$ref": "#/$defs/ProtectionMode",
+          "default": "off",
+          "description": "Who may add members. Off by default."
+        },
+        "protect_local_account_creation": {
+          "description": "Also detect local accounts created by processes the mode does not\nallow, and disable them.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
     },
     "ProcessScope": {
       "additionalProperties": false,
@@ -5253,6 +5641,26 @@
         }
       },
       "type": "object"
+    },
+    "ProtectionMode": {
+      "description": "Who may add members to the protected groups.",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "No protection. The default.",
+          "type": "string"
+        },
+        {
+          "const": "elevated_apps",
+          "description": "Processes elevated by Palisade, or running in a session-admin grant\n(#158), may not add members: their additions are reverted.",
+          "type": "string"
+        },
+        {
+          "const": "everyone_except_preserved",
+          "description": "Every addition is reverted, also by real administrators, unless the\nactor is preserved in `admin_removal.preserve` or uses a support token.",
+          "type": "string"
+        }
+      ]
     },
     "PsScriptBlockLoggingMode": {
       "description": "PowerShell Script Block Logging granularity (`scripts.os_logging.ps_script_block_logging`, #97).",

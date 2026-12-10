@@ -20,7 +20,7 @@
 # `since`, and `schema_version` below becomes that version. Removing a type,
 # or changing an existing type's category or required field sets, is a
 # major change. The test `released_types_are_unchanged` holds the 1.0 list.
-schema_version: 1.10.0
+schema_version: 1.11.0
 types:
   - type: exec.decision
     category: execution
@@ -498,3 +498,31 @@ types:
     summarisable: false
     since: 1.9.0
     description: A script interpreter logged module execution or host lifecycle activity (ISM-1623).
+  - type: privilege.admin_removed
+    category: identity
+    severity: 6
+    required: [identity]
+    summarisable: false
+    since: 1.11.0
+    description: The agent removed a member from a local privileged group, or reported that it would (ISM-1650).
+  - type: privilege.admin_restored
+    category: identity
+    severity: 5
+    required: [identity]
+    summarisable: false
+    since: 1.11.0
+    description: The agent restored a privileged group's membership from a snapshot.
+  - type: privilege.group_change_reverted
+    category: identity
+    severity: 7
+    required: [identity]
+    summarisable: false
+    since: 1.11.0
+    description: The agent reverted an unauthorised addition to a protected privileged group (ISM-1650).
+  - type: privilege.account_creation_reverted
+    category: identity
+    severity: 7
+    required: [identity]
+    summarisable: false
+    since: 1.11.0
+    description: The agent disabled a local account created by a process that may not create accounts.

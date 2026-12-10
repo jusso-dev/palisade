@@ -628,7 +628,7 @@ fn identity() -> BoxedStrategy<Identity> {
         group: of(account()),
         group_scope: of(pick!(GroupScope::{Local, Global, Universal})),
         member: of(account()),
-        .. { privileges: None }
+        .. { privileges: None, members_before: None, members_after: None }
     })
 }
 

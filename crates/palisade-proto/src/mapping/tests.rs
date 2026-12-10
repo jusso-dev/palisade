@@ -310,7 +310,7 @@ fn unknown_keys_types_and_versions_are_rejected() {
         "targets event schema 2.0.0",
     );
     assert!(
-        MappingSet::from_yaml("t.yaml", &file_with(GOOD_ENTRY).replace("1.0.0", "1.11.0")).is_err()
+        MappingSet::from_yaml("t.yaml", &file_with(GOOD_ENTRY).replace("1.0.0", "1.12.0")).is_err()
     );
     let bare = file_with(GOOD_ENTRY)
         .replace("1.0.0", "1.1.0")

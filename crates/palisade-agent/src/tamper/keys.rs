@@ -58,7 +58,8 @@ fn open_key(sealed: &[u8], protector: &dyn Protector) -> io::Result<RecordKey> {
     Ok(RecordKey::from_bytes(key))
 }
 
-fn fill_random(out: &mut [u8]) -> io::Result<()> {
+/// Fills `out` from the secure random source.
+pub(crate) fn fill_random(out: &mut [u8]) -> io::Result<()> {
     crate::comms::tls::provider()
         .secure_random
         .fill(out)

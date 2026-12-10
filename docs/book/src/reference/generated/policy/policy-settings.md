@@ -11,6 +11,8 @@ Appears at: `/policy/settings`.
 
 | Field | Type | Required | Default | Constraints | Since | Description |
 |---|---|---|---|---|---|---|
+| `admin_hygiene` | [`AdminHygieneSettings`](admin-hygiene-settings.md) | no |  |  | 1.0.0 | Optional privileged-account hygiene evidence (#161, ISM-1647, ISM-1648, ISM-1685). |
+| `admin_removal` | [`AdminRemovalSettings`](admin-removal-settings.md) | no |  |  | 1.0.0 | Optional removal of standing local administrator rights (#161). |
 | `admin_sids` | array of string | no |  | at most 64 items | 1.0.0 | Additional Windows SIDs treated as administrators by path-ACL checks on top of the built-in OS administrator set (SYSTEM, Administrators, TrustedInstaller, etc.) (#328). Additive only: the built-in set always applies. At most 64 SIDs; malformed SIDs fail validation. |
 | `advanced` | map of [`AdvancedValue`](types.md#advancedvalue) | no |  | at most 256 entries; keys: matches `^[a-z][a-z0-9_.-]{0,127}$` | 1.0.0 | Engineering settings, including bounded subsystem diagnostics. Unknown keys require `allow_unknown_advanced`. These settings never relax a decision. |
 | `allow_unknown_advanced` | boolean | no | `false` |  | 1.0.0 | Accept keys in `advanced` that the registry does not know. |
@@ -35,6 +37,7 @@ Appears at: `/policy/settings`.
 | `max_values_per_criterion` | integer | no |  | 1 to 25; format `uint8` | 1.0.0 | Most values in one criterion (#33): 1 to 25, the fixed maximum and the default. |
 | `override_durations` | array of integer | no |  | at most 5 items | 1.0.0 | Durations, in minutes, offered for override sessions (#9). At most 5 slots, each at most 10080. `0` marks a disabled slot. |
 | `poll_interval_secs` | integer | no | `900` | 60 to 604800; format `uint32` | 1.0.0 | Agent check-in interval, in seconds. |
+| `privileged_groups` | [`PrivilegedGroupProtection`](privileged-group-protection.md) | no |  |  | 1.0.0 | Optional detect-and-revert protection of privileged local groups (#161). |
 | `script_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for scripts of a kind not listed in `script_control_by_kind`. |
 | `script_control_by_kind` | map of [`ControlLevel`](types.md#controllevel) | no |  | keys: one of `powershell`, `batch`, `cmd`, `vbscript`, `jscript`, `wsf`, `wsc`, `python`, `java`, `reg`, `other` | 1.0.0 | Control level per script kind, overriding `script_control`. |
 | `scripts` | [`ScriptSettings`](script-settings.md) | no |  |  | 1.0.0 | Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100). |

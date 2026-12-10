@@ -4,6 +4,17 @@
 
 Enumerations, identifiers and string formats used by the [Palisade policy document](index.md).
 
+## AdminRemovalMode
+
+What the agent does about members of the local privileged groups.
+
+| Value | Meaning |
+|---|---|
+| `off` | Nothing. The default. |
+| `report_only` | Work out the exact change list for the device and report it, without changing anything (dry run, the "backup report"). |
+| `remove_once` | Remove the members once, then only report until the policy changes. |
+| `enforce` | Remove the members on agent start, on policy apply, on group-change events and every `sweep_minutes`. |
+
 ## AdvancedValue
 
 A scalar value in `advanced`.
@@ -64,6 +75,16 @@ through the recommendation guardrails (#69, #75).
 | `never` | Learned items enter the review queue only; never auto-promoted (the default). |
 | `daily` | Eligible learned items that pass every `#75` guardrail are promoted once per day. |
 | `on_window_end` | Eligible learned items that pass every `#75` guardrail are promoted when the learning window ends. |
+
+## BuiltinAdmin
+
+What happens to the built-in Administrator account (RID 500). It is
+never removed from `Administrators`.
+
+| Value | Meaning |
+|---|---|
+| `keep` | Leave it as it is. The default. |
+| `disable` | Disable it, but only when the agent verifies a recovery path: an OS-native local administrator password solution is configured, or a preserved directory principal stays in `Administrators`. Otherwise it is kept and the sweep reports why. |
 
 ## Cadence
 
@@ -502,6 +523,15 @@ Whether a decision produces a local event.
 | `sampled` | A sample of decisions produces events. |
 | `never` | No event. |
 
+## MemberAction
+
+What happens to a member that is removed from a privileged group.
+
+| Value | Meaning |
+|---|---|
+| `remove` | Remove it from the group only. |
+| `move_to_users` | Remove it, and make sure every removed local or directory user is a member of `Users`, so it can still sign in interactively. The default. |
+
 ## MeteredPolicy
 
 Upload behavior on a metered network.
@@ -691,6 +721,25 @@ Which `priority` number wins.
 | `lower_wins` | The lowest number wins. The default. |
 | `higher_wins` | The highest number wins. |
 
+## PrivilegedGroup
+
+A well-known local privileged group, named by role so it matches on
+every language edition of the OS.
+
+| Value | Meaning |
+|---|---|
+| `administrators` | `BUILTIN\Administrators` (`S-1-5-32-544`). |
+| `power_users` | `BUILTIN\Power Users` (`S-1-5-32-547`). |
+| `account_operators` | `BUILTIN\Account Operators` (`S-1-5-32-548`). |
+| `server_operators` | `BUILTIN\Server Operators` (`S-1-5-32-549`). |
+| `print_operators` | `BUILTIN\Print Operators` (`S-1-5-32-550`). |
+| `backup_operators` | `BUILTIN\Backup Operators` (`S-1-5-32-551`). |
+| `ras_and_ias_servers` | `BUILTIN\RAS and IAS Servers` (`S-1-5-32-553`). |
+| `network_configuration_operators` | `BUILTIN\Network Configuration Operators` (`S-1-5-32-556`). |
+| `remote_desktop_users` | `BUILTIN\Remote Desktop Users` (`S-1-5-32-555`). |
+| `hyper_v_administrators` | `BUILTIN\Hyper-V Administrators` (`S-1-5-32-578`). |
+| `remote_management_users` | `BUILTIN\Remote Management Users` (`S-1-5-32-580`). |
+
 ## PromptOption
 
 An answer the user may give to a prompt.
@@ -701,6 +750,16 @@ An answer the user may give to a prompt.
 | `allow_always_local` | Run it, and approve its hash on this device (`crate::unknown::LocalApproval`). The approval is uploaded for review, and is temporary for objects from the internet, removable media or a network. |
 | `request_approval` | Do not run it, and ask an administrator to approve it (#11). |
 | `block` | Do not run it. |
+
+## ProtectionMode
+
+Who may add members to the protected groups.
+
+| Value | Meaning |
+|---|---|
+| `off` | No protection. The default. |
+| `elevated_apps` | Processes elevated by Palisade, or running in a session-admin grant (#158), may not add members: their additions are reverted. |
+| `everyone_except_preserved` | Every addition is reverted, also by real administrators, unless the actor is preserved in `admin_removal.preserve` or uses a support token. |
 
 ## PsScriptBlockLoggingMode
 
