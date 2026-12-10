@@ -237,6 +237,22 @@
     - [Essential Eight](compliance/essential-eight.md)
     - [ISM controls](compliance/ism.md)
 
+# Hosting
+
+- [Microsoft Azure hosting](../../azure/README.md)
+    - [Azure reference architecture](../../azure/palisade-reference-architecture.md)
+    - [Azure deployment guide](../../azure/deployment-guide.md)
+    - [Azure threat model and least privilege](../../azure/threat-model.md)
+    - [Azure operations runbook](../../azure/operations-runbook.md)
+    - [Microsoft Entra ID authentication](../../azure/entra-authentication.md)
+    - [First-run admin bootstrap](../../azure/first-run-admin-bootstrap.md)
+    - [Azure architecture diagrams](../../azure/diagrams/README.md)
+- [On-premises hosting](../../on-prem/README.md)
+    - [RHEL 9 containers (Podman Quadlet)](../../on-prem/rhel-containers.md)
+    - [VMware Tanzu (TKG and vSphere)](../../on-prem/vmware-tanzu.md)
+    - [Docker Compose and air-gapped enclaves](../../on-prem/air-gapped-and-compose.md)
+    - [On-premises architecture diagrams](../../on-prem/diagrams/README.md)
+
 # Contributing
 
 - [Contributing](../../../CONTRIBUTING.md)

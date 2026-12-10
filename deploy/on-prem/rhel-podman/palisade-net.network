@@ -1,0 +1,11 @@
+# Podman Quadlet network unit for Palisade on RHEL 9
+# Install path (rootless): ~/.config/containers/systemd/palisade-net.network
+[Unit]
+Description=Palisade isolated container network
+
+[Network]
+NetworkName=palisade-net
+Subnet=10.89.40.0/24
+Internal=false
+DNS=true
+Label=app=palisade

@@ -1,0 +1,107 @@
+# On-premises Docker Compose / Podman Compose stack for single-site Palisade hosting.
+#
+# Prerequisites:
+#   1. Generate PKI & 0600 secrets:
+#        ./deploy/scripts/bootstrap-pki.sh --out-dir ./palisade-secrets \
+#          --admin-host palisade-admin.corp.example --agent-host palisade-agent.corp.example
+#   2. Copy server.toml.example -> ./palisade-secrets/server.toml and set your FQDNs.
+#   3. Start PostgreSQL first, run deploy/scripts/bootstrap-postgres.sh and
+#      `palisade-server migrate up`, then bring up palisade-server.
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    container_name: palisade-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_admin_pw
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/etc/postgres/tls/server.crt
+      - -c
+      - ssl_key_file=/etc/postgres/tls/server.key
+      - -c
+      - ssl_min_protocol_version=TLSv1.2
+      - -c
+      - log_connections=on
+      - -c
+      - log_disconnections=on
+    volumes:
+      - palisade-pgdata:/var/lib/postgresql/data
+      - ./palisade-secrets/tls/server.crt:/etc/postgres/tls/server.crt:ro
+      - ./palisade-secrets/tls/server.key:/etc/postgres/tls/server.key:ro
+    secrets:
+      - pg_admin_pw
+    networks:
+      - palisade-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  palisade-server:
+    image: palisade-server:0.1.0
+    build:
+      context: ../../..
+      dockerfile: deploy/container/Containerfile
+      target: distroless
+    container_name: palisade-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    user: "65532:65532"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "8443:8443"
+      - "8444:8444"
+      - "127.0.0.1:9464:9464"
+    volumes:
+      - ./palisade-secrets/server.toml:/etc/palisade/server.toml:ro
+      - ./palisade-secrets/tls/server.crt:/etc/palisade/tls/server.crt:ro
+      - ./palisade-secrets/tls/agent-ca.crt:/etc/palisade/tls/agent-ca.crt:ro
+      - ./palisade-secrets/tls/root-ca.crt:/etc/palisade/tls/db-ca.crt:ro
+    secrets:
+      - source: tls_key
+        target: /run/secrets/server.key
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
+      - source: db_runtime_pw
+        target: /run/secrets/db-runtime.password
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
+      - source: db_owner_pw
+        target: /run/secrets/db-owner.password
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
+    networks:
+      - palisade-internal
+    command: ["serve", "--config", "/etc/palisade/server.toml"]
+
+secrets:
+  pg_admin_pw:
+    file: ./palisade-secrets/secrets/pg-bootstrap-admin.password
+  tls_key:
+    file: ./palisade-secrets/tls/server.key
+  db_runtime_pw:
+    file: ./palisade-secrets/secrets/db-runtime.password
+  db_owner_pw:
+    file: ./palisade-secrets/secrets/db-owner.password
+
+volumes:
+  palisade-pgdata:
+
+networks:
+  palisade-internal:
+    driver: bridge

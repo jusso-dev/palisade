@@ -1,0 +1,24 @@
+title: "Palisade On-Premises — Hosting & Architecture Guide"
+running-title: "Palisade On-Premises Hosting Guide"
+kicker: "On-Premises & Air-Gapped Hosting"
+subtitle: "RHEL 9 Podman Quadlet, VMware Tanzu TKG & Air-Gapped Enclaves"
+note: "Production reference architectures, container & Kubernetes manifests, Kelpie-branded diagrams, and Day-2 operations guides"
+version: "1.0"
+date: "10-12-2026"
+status: "Published"
+platform: "RHEL 9 (Podman Quadlet + UBI 9) · VMware Tanzu TKG (Contour + Antrea) · PostgreSQL 16 (RLS)"
+control: |
+  ## Document control
+
+  | Field | Value |
+  |---|---|
+  | Document title | Palisade On-Premises — Hosting & Architecture Guide |
+  | Edition | Version 1.0 · Kelpie-Branded Documentation Series |
+  | Target platforms | RHEL 9 Rootless Podman Quadlet · VMware Tanzu TKG · Generic K8s · Air-Gapped Compose |
+  | Primary IaC | `deploy/on-prem/rhel-podman/`, `deploy/on-prem/vmware-tanzu/`, `deploy/kubernetes/base/` |
+  | Compliance alignment | Australian Essential Eight (ML1–ML3), ASD ISM, FIPS 140-3, SELinux Enforcing |
+  | Visual palette | Kelpie Brand System (`#0F172A` Navy · `#1D4ED8` Action Blue · `#B45309` Amber) |
+
+  ## Intended audience
+
+  Linux systems engineers, VMware vSphere / Tanzu platform teams, enterprise PKI administrators, and air-gapped enclave operators responsible for self-hosting Palisade on premises.

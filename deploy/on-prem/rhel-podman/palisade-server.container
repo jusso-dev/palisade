@@ -1,0 +1,59 @@
+# Podman Quadlet unit for palisade-server on RHEL 9 (UBI 9 Minimal target)
+# Install path (rootless): ~/.config/containers/systemd/palisade-server.container
+#
+# Secrets are injected via Podman secrets with mode=0400,uid=65532,gid=65532 so
+# palisade-server's fail-closed 0600 regular-file check succeeds with zero
+# host-filesystem secret copies.
+[Unit]
+Description=Palisade Central Management Server (Rootless Podman)
+After=network-online.target palisade-postgres.service
+Requires=palisade-postgres.service
+
+[Container]
+ContainerName=palisade-server
+# Pin to an immutable @sha256 digest in production:
+Image=localhost/palisade-server:ubi9
+Network=palisade-net.network
+
+# Separate Admin (:8443 TLS), Agent (:8444 mTLS), and loopback Metrics (:9464)
+PublishPort=8443:8443
+PublishPort=8444:8444
+PublishPort=127.0.0.1:9464:9464
+
+# Read-only configuration & public certificates with SELinux labels
+Volume=%h/palisade/config/server.toml:/etc/palisade/server.toml:ro,Z
+Volume=%h/palisade/tls/server.crt:/etc/palisade/tls/server.crt:ro,Z
+Volume=%h/palisade/tls/agent-ca.crt:/etc/palisade/tls/agent-ca.crt:ro,Z
+Volume=%h/palisade/tls/db-ca.crt:/etc/palisade/tls/db-ca.crt:ro,Z
+
+# Strictly restricted Podman secrets (mode 0400, owned by container UID 65532)
+Secret=palisade_tls_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/server.key
+Secret=palisade_db_runtime_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-runtime.password
+Secret=palisade_db_owner_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-owner.password
+
+# Hardened container posture
+User=65532:65532
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,size=64m
+DropCapability=ALL
+NoNewPrivileges=true
+PidsLimit=512
+
+Exec=serve --config /etc/palisade/server.toml
+
+# Journald structured JSON log shipping
+LogDriver=journald
+
+HealthCmd=/usr/local/bin/palisade-server check-config --config /etc/palisade/server.toml
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+
+[Service]
+Restart=always
+RestartSec=5s
+TimeoutStartSec=90
+TimeoutStopSec=40
+
+[Install]
+WantedBy=default.target

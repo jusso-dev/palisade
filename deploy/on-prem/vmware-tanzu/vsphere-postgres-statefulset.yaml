@@ -1,0 +1,100 @@
+# PostgreSQL 16 StatefulSet backed by VMware vSphere CNS StorageClass.
+# For multi-AZ / HA production clusters on TKG, prefer CloudNativePG or VMware
+# Data Services Manager (DSM) PostgreSQL 16 with TLS verify-full enabled.
+apiVersion: v1
+kind: Service
+metadata:
+  name: palisade-postgres
+  namespace: palisade
+  labels:
+    app.kubernetes.io/name: palisade-postgres
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: palisade-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: palisade-postgres
+  namespace: palisade
+spec:
+  serviceName: palisade-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: palisade-postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: palisade-postgres
+    spec:
+      securityContext:
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: registry.corp.example/library/postgres:16.6-alpine
+          args:
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/etc/postgres/tls/tls.crt
+            - -c
+            - ssl_key_file=/etc/postgres/tls/tls.key
+            - -c
+            - ssl_min_protocol_version=TLSv1.2
+            - -c
+            - log_connections=on
+            - -c
+            - log_disconnections=on
+          env:
+            - name: POSTGRES_DB
+              value: postgres
+            - name: POSTGRES_PASSWORD_FILE
+              value: /run/postgres/secrets/admin-password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - containerPort: 5432
+              name: postgres
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+            - name: pg-tls
+              mountPath: /etc/postgres/tls
+              readOnly: true
+            - name: pg-admin-secret
+              mountPath: /run/postgres/secrets
+              readOnly: true
+      volumes:
+        - name: pg-tls
+          secret:
+            secretName: palisade-postgres-tls
+            defaultMode: 0400
+        - name: pg-admin-secret
+          secret:
+            secretName: palisade-db-admin
+            defaultMode: 0400
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: vsphere-csi-sc
+        resources:
+          requests:
+            storage: 100Gi

@@ -1,0 +1,85 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage BuildKit OCI Containerfile for palisade-server.
+#
+# Targets:
+#   - distroless (default): Minimal Debian 13 distroless cc image (UID 65532:65532),
+#     recommended for Azure Container Apps, AKS, and VMware Tanzu TKG.
+#   - ubi9: Red Hat Universal Base Image 9 Minimal (UID 65532:65532),
+#     recommended for RHEL 9 rootless Podman Quadlet, OpenShift, and FIPS hosts.
+#
+# Build examples:
+#   docker buildx build --platform linux/amd64 --target distroless \
+#     -f deploy/container/Containerfile -t palisade-server:0.1.0 .
+#   podman build --target ubi9 \
+#     -f deploy/container/Containerfile -t localhost/palisade-server:ubi9 .
+
+ARG RUST_VERSION=1.100.0
+
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-bookworm AS builder
+
+WORKDIR /src
+
+# Install native build dependencies for ring / sqlx / TLS crates.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      pkg-config \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy workspace manifests first for layer caching.
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY .cargo ./.cargo
+COPY crates ./crates
+COPY xtask ./xtask
+COPY schemas ./schemas
+COPY testdata ./testdata
+
+ARG TARGETARCH
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --locked --release -p palisade-server --bin palisade-server \
+    && cp /src/target/release/palisade-server /usr/local/bin/palisade-server \
+    && strip /usr/local/bin/palisade-server
+
+# ---------------------------------------------------------------------------
+# Target 1: Distroless (Azure Container Apps, AKS, VMware Tanzu, K8s)
+# ---------------------------------------------------------------------------
+FROM gcr.io/distroless/cc-debian13@sha256:532c7a94f9e96ba9db75eb9388f4227751131c7cb0a411d1a8521af4096135de AS distroless
+
+LABEL org.opencontainers.image.title="palisade-server" \
+      org.opencontainers.image.description="Palisade central management server (Rust/axum + PostgreSQL 16 RLS)" \
+      org.opencontainers.image.licenses="Apache-2.0 OR MIT" \
+      org.opencontainers.image.source="https://github.com/jusso-dev/palisade"
+
+COPY --from=builder --chmod=0755 /usr/local/bin/palisade-server /usr/local/bin/palisade-server
+
+USER 65532:65532
+EXPOSE 8443 8444 9464
+
+ENTRYPOINT ["/usr/local/bin/palisade-server"]
+CMD ["serve", "--config", "/etc/palisade/server.toml"]
+
+# ---------------------------------------------------------------------------
+# Target 2: Red Hat UBI 9 Minimal (RHEL 9 Podman Quadlet, OpenShift, FIPS)
+# ---------------------------------------------------------------------------
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.5 AS ubi9
+
+LABEL org.opencontainers.image.title="palisade-server-ubi9" \
+      org.opencontainers.image.description="Palisade central management server on Red Hat UBI 9 Minimal" \
+      org.opencontainers.image.licenses="Apache-2.0 OR MIT" \
+      org.opencontainers.image.source="https://github.com/jusso-dev/palisade"
+
+RUN microdnf update -y \
+    && microdnf install -y --setopt=install_weak_deps=0 ca-certificates tzdata \
+    && microdnf clean all \
+    && mkdir -p /etc/palisade /run/palisade/secrets /var/lib/palisade \
+    && chown -R 65532:65532 /etc/palisade /run/palisade /var/lib/palisade \
+    && chmod 0700 /run/palisade/secrets
+
+COPY --from=builder --chmod=0755 /usr/local/bin/palisade-server /usr/local/bin/palisade-server
+
+USER 65532:65532
+EXPOSE 8443 8444 9464
+
+ENTRYPOINT ["/usr/local/bin/palisade-server"]
+CMD ["serve", "--config", "/etc/palisade/server.toml"]

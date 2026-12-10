@@ -1,0 +1,35 @@
+# VMware Tanzu Data Protection / Velero daily backup schedule for Palisade.
+# Snapshots Kubernetes manifests + vSphere CSI PostgreSQL PVCs to on-prem S3/MinIO.
+apiVersion: velero.io/v1
+kind: Schedule
+metadata:
+  name: palisade-daily-backup
+  namespace: velero
+spec:
+  schedule: "0 2 * * *" # 02:00 daily
+  useOwnerReferencesInBackup: false
+  template:
+    includedNamespaces:
+      - palisade
+    snapshotVolumes: true
+    storageLocation: onprem-s3-default
+    volumeSnapshotLocations:
+      - vsphere-csi-default
+    ttl: 720h # 30 days
+    hooks:
+      resources:
+        - name: postgres-quiesce
+          includedNamespaces:
+            - palisade
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: palisade-postgres
+          pre:
+            - exec:
+                container: postgres
+                command:
+                  - /bin/sh
+                  - -c
+                  - "psql -U postgres -c 'CHECKPOINT;'"
+                onError: Fail
+                timeout: 60s

@@ -1,0 +1,40 @@
+# Podman Quadlet unit for PostgreSQL 16 (RHEL 9 / UBI 9)
+# Install path (rootless): ~/.config/containers/systemd/palisade-postgres.container
+[Unit]
+Description=Palisade PostgreSQL 16 Database (Rootless Podman)
+After=network-online.target palisade-net-network.service
+Requires=palisade-net-network.service
+
+[Container]
+ContainerName=palisade-postgres
+Image=registry.redhat.io/rhel9/postgresql-16:latest
+Network=palisade-net.network
+
+# Persistent data volume with private SELinux label (:Z)
+Volume=%h/palisade/pgdata:/var/lib/pgsql/data:Z
+Volume=%h/palisade/pg-tls:/etc/pgsql/tls:ro,Z
+
+# Podman secret for initial bootstrap password (never passed in plaintext unit file)
+Secret=palisade_pg_admin_pw,type=env,target=POSTGRESQL_ADMIN_PASSWORD
+
+Environment=POSTGRESQL_DATABASE=postgres
+Environment=POSTGRESQL_SSL=on
+
+# Security hardening
+DropCapability=ALL
+AddCapability=CHOWN DAC_OVERRIDE FOWNER SETGID SETUID
+NoNewPrivileges=true
+PidsLimit=256
+
+HealthCmd=pg_isready -U postgres
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=5
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

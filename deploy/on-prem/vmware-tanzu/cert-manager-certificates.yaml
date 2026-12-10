@@ -1,0 +1,25 @@
+# VMware Tanzu cert-manager Package Certificate for palisade-server.
+# Point issuerRef at your enterprise Vault / AD CS / Venafi ClusterIssuer.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: palisade-server-tls
+  namespace: palisade
+spec:
+  secretName: palisade-server-tls
+  duration: 2160h # 90 days
+  renewBefore: 720h # 30 days
+  privateKey:
+    algorithm: ECDSA
+    size: 384 # P-384 compatible with tls.profile = "asd-strict"
+    encoding: PKCS8
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - digital signature
+  dnsNames:
+    - palisade-admin.corp.example
+    - palisade-agent.corp.example
+  issuerRef:
+    name: corp-enterprise-ca
+    kind: ClusterIssuer

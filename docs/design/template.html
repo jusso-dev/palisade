@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<title>$title$</title>
+<link rel="stylesheet" href="style.css">
+$if(running-title)$<style>@page { @top-left { content: "$running-title$"; } @bottom-left { content: "Version $version$ · $date$"; } }</style>$endif$
+</head>
+<body>
+
+<section class="cover">
+  <div class="cover-band"></div>
+  <div class="cover-brand-row">
+    <img class="cover-logo" src="palisade-mark.png" alt="Palisade logo">
+    <div class="cover-tagline">Allowlist. Enforce. Verify.</div>
+  </div>
+  <p class="cover-kicker">$if(kicker)$$kicker$$else$Palisade Hosting Documentation$endif$</p>
+  <h1 class="cover-title">Palisade</h1>
+  <p class="cover-name">$if(subtitle)$$subtitle$$else$Windows Application Control &amp; Central Management$endif$</p>
+  <p class="cover-sub">$if(note)$$note$$else$Self-hosted Rust management server, mTLS agent fleet, and PostgreSQL 16+ row-level isolated policy platform$endif$</p>
+  <table class="cover-meta">
+    <tr><th>Document</th><td>$title$</td></tr>
+    <tr><th>Version</th><td>$version$</td></tr>
+    <tr><th>Date</th><td>$date$</td></tr>
+    <tr><th>Status</th><td>$status$</td></tr>
+    <tr><th>Platform</th><td>$if(platform)$$platform$$else$Rust (axum + rustls) · PostgreSQL 16+ (RLS) · Windows Agent (mTLS)$endif$</td></tr>
+  </table>
+</section>
+
+<section class="control">
+$control$
+</section>
+
+<nav class="toc">
+<h2 class="toc-title">Contents</h2>
+$toc$
+</nav>
+
+<main>
+$body$
+</main>
+
+</body>
+</html>

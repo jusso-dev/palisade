@@ -1,0 +1,24 @@
+title: "Palisade on Microsoft Azure — Hosting & Architecture Guide"
+running-title: "Palisade Azure Hosting Guide"
+kicker: "Cloud Hosting & Reference Architecture"
+subtitle: "Self-Hosted Deployment on Microsoft Azure"
+note: "Reference architecture, Bicep & Terraform IaC, STRIDE threat model, real-icon Azure diagrams, and Day-2 operations runbook"
+version: "1.0"
+date: "10-12-2026"
+status: "Published"
+platform: "Rust (axum + rustls) · Azure Container Apps · PostgreSQL 16 (RLS) · Azure Key Vault"
+control: |
+  ## Document control
+
+  | Field | Value |
+  |---|---|
+  | Document title | Palisade on Microsoft Azure — Hosting & Architecture Guide |
+  | Edition | Version 1.0 · Kelpie-Branded Documentation Series |
+  | Target platform | Microsoft Azure (Australia East / Australia Southeast) |
+  | Primary IaC | `deploy/azure/main.bicep`, `acr.bicep`, `key-vault.bicep` |
+  | Compliance alignment | Australian Essential Eight (ML1–ML3), ASD ISM / PROTECTED |
+  | Visual palette | Kelpie Brand System (`#0F172A` Navy · `#1D4ED8` Action Blue · `#B45309` Amber) |
+
+  ## Intended audience
+
+  Platform engineers, Azure cloud architects, security assessors (IRAP / ATO), and SOC administrators responsible for deploying, accrediting, and operating self-hosted Palisade in a customer-owned Microsoft Azure subscription.

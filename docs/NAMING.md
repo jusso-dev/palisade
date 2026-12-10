@@ -24,3 +24,12 @@ OS components, open standards and government frameworks are fine to name: Window
 PowerShell, Authenticode, ETW, NTFS, UAC, AMSI, Windows Installer (MSI), Group Policy,
 Active Directory, LDAP, OIDC, SAML, SCIM, syslog, CEF, LEEF, OpenTelemetry, OpenAPI,
 gRPC, Postgres, Essential Eight, ASD, ISM.
+
+## Platform-specific hosting and deployment documentation
+
+Core Rust crates (`crates/`), policy schemas, ADRs, and architecture concepts stay
+strictly vendor-neutral. Platform-specific hosting templates and deployment guides
+declared via `allow-prefix` in [banned-terms.txt](banned-terms.txt) explicitly name
+target cloud and on-premises platforms (such as hosting runtimes, container
+orchestrators, managed databases, and identity providers) so operators can deploy
+Palisade without translation ambiguity.

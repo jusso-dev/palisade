@@ -1,0 +1,41 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: palisade-server-policy
+  namespace: palisade
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: palisade-server
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8443
+        - protocol: TCP
+          port: 8444
+  egress:
+    # PostgreSQL 16 TLS
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: palisade-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    # Cluster DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Internal NTP (SNTP clock health check)
+    - ports:
+        - protocol: UDP
+          port: 123
