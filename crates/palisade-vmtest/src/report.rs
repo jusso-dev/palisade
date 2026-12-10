@@ -392,6 +392,7 @@ mod tests {
             seconds: 1.25,
             evidence_dir: PathBuf::from("evidence"),
             kept_vm: false,
+            evidence_error: None,
         }];
 
         let md = write_scenario_markdown("suite", &results);

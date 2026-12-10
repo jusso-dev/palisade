@@ -50,6 +50,11 @@ pub struct ScenarioRunResult {
     pub evidence_dir: PathBuf,
     /// Whether the VM overlay was kept on disk (`--keep`).
     pub kept_vm: bool,
+    /// Why evidence collection failed, when it did: kept apart from
+    /// `status`, so a passing scenario does not hide missing evidence and a
+    /// failing one keeps its own error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_error: Option<String>,
 }
 
 /// Configuration for running one or more scenarios against a [`VmBackend`].
@@ -129,6 +134,7 @@ pub fn run_scenario(
             seconds: 0.0,
             evidence_dir,
             kept_vm: false,
+            evidence_error: None,
         };
     }
 
@@ -158,6 +164,7 @@ pub fn run_scenario(
                 seconds: elapsed_secs(start_mono, clock.monotonic()),
                 evidence_dir,
                 kept_vm: false,
+                evidence_error: None,
             };
         }
     };
@@ -232,6 +239,7 @@ pub fn run_scenario(
         seconds: elapsed_secs(start_mono, clock.monotonic()),
         evidence_dir,
         kept_vm: options.keep,
+        evidence_error: None,
     }
 }
 
@@ -239,7 +247,9 @@ pub fn run_scenario(
 /// place: no overlay is created, reverted, stopped or destroyed, because the
 /// fleet owns the VM's lifetime. Evidence goes to `evidence_dir`, always
 /// collected (a fleet run reports evidence for every VM), and is scrubbed of
-/// `options.credentials` and `extra_secrets`.
+/// `options.credentials` only: a caller with other secrets (the fleet lab's
+/// token and registration code) scrubs them itself. A collection failure is
+/// reported in [`ScenarioRunResult::evidence_error`], apart from the verdict.
 #[must_use]
 pub fn run_scenario_on(
     spec: &ScenarioSpec,
@@ -268,7 +278,7 @@ pub fn run_scenario_on(
         Err(VmError::LauncherError(msg)) => ScenarioStatus::Error(msg),
         Err(err) => ScenarioStatus::Error(err.to_string()),
     };
-    let _ = collect_evidence(
+    let evidence_error = collect_evidence(
         vm,
         backend,
         evidence_dir,
@@ -276,7 +286,9 @@ pub fn run_scenario_on(
         false,
         failed,
         options.credentials.as_ref(),
-    );
+    )
+    .err()
+    .map(|e| e.to_string());
     ScenarioRunResult {
         scenario: spec.name.clone(),
         os: options.os.as_str().to_owned(),
@@ -285,6 +297,7 @@ pub fn run_scenario_on(
         seconds: elapsed_secs(start_mono, clock.monotonic()),
         evidence_dir: evidence_dir.to_path_buf(),
         kept_vm: true,
+        evidence_error,
     }
 }
 
@@ -839,22 +852,65 @@ pub fn verify_run_outcome(
     }
 }
 
-/// Fetches the guest Palisade event queue as JSON values.
+/// The `pal.exe` arguments that list the agent's recent decisions, as the
+/// packaged CLI takes them.
+pub const EVENTS_TAIL_ARGS: &[&str] = &["agent", "events", "tail", "--limit", "1000", "--json"];
+
+/// Fetches the agent's recent decisions with `pal agent events tail --json`.
+/// A non-zero exit is an error, not an empty list.
 pub(crate) fn fetch_palisade_events(
     vm: &VmHandle,
     backend: &dyn VmBackend,
 ) -> Result<Vec<serde_json::Value>> {
     let req = ExecRequest::new(
         "pal.exe",
-        vec!["events".to_owned(), "--json".to_owned()],
+        EVENTS_TAIL_ARGS.iter().map(|a| (*a).to_owned()).collect(),
         ExecAs::PalAdmin,
     );
     let out = backend.exec(vm, &req)?;
-    if out.stdout.trim().is_empty() {
-        return Ok(Vec::new());
+    if out.exit_code != 0 {
+        return Err(VmError::LauncherError(format!(
+            "`pal {}` exited {}: {}",
+            EVENTS_TAIL_ARGS.join(" "),
+            out.exit_code,
+            out.stderr.trim()
+        )));
     }
-    serde_json::from_str::<Vec<serde_json::Value>>(out.stdout.trim())
-        .map_err(|e| VmError::Parse(format!("decoding guest event queue JSON: {e}")))
+    parse_events_tail(&out.stdout)
+}
+
+/// Reads `pal agent events tail --json` output (`{"events": [..]}`, each a
+/// stored decision trace) into the fields scenario checks match on: a
+/// `block` decision is a `deny` outcome, its `path` is the `target_path`,
+/// and a decision is an `exec.decision` event. Fields already present are
+/// kept.
+pub fn parse_events_tail(stdout: &str) -> Result<Vec<serde_json::Value>> {
+    let doc: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| VmError::Parse(format!("decoding `pal agent events tail` JSON: {e}")))?;
+    let events = doc["events"].as_array().ok_or_else(|| {
+        VmError::Parse("`pal agent events tail` JSON has no `events` array".to_owned())
+    })?;
+    Ok(events
+        .iter()
+        .map(|ev| {
+            let mut ev = ev.clone();
+            if let Some(map) = ev.as_object_mut() {
+                if let Some(outcome) = map.get("outcome").and_then(|o| o.as_str())
+                    && outcome.eq_ignore_ascii_case("block")
+                {
+                    map.insert("outcome".to_owned(), "deny".into());
+                }
+                if !map.contains_key("target_path")
+                    && let Some(path) = map.get("path").cloned()
+                {
+                    map.insert("target_path".to_owned(), path);
+                }
+                map.entry("event_type")
+                    .or_insert_with(|| "exec.decision".into());
+            }
+            ev
+        })
+        .collect())
 }
 
 /// Collects structured diagnostic evidence into `evidence_dir`:
@@ -1017,5 +1073,32 @@ fn elapsed_secs(
     )]
     {
         (micros as f64) / 1_000_000.0
+    }
+}
+
+#[cfg(test)]
+mod events_tail_tests {
+    use super::*;
+
+    #[test]
+    fn events_come_from_the_packaged_cli_and_its_reply_shape() {
+        assert_eq!(&EVENTS_TAIL_ARGS[..3], ["agent", "events", "tail"]);
+        assert!(EVENTS_TAIL_ARGS.contains(&"--json"));
+        let reply = r#"{"filter":"","count":2,"events":[
+            {"event_id":"e1","path":"C:\\Users\\paluser\\AppData\\Local\\Temp\\pal-fleet-fixture.exe","outcome":"block","policy_version":3},
+            {"event_id":"e2","path":"C:\\Windows\\notepad.exe","outcome":"allow","policy_version":3}]}"#;
+        let events = parse_events_tail(reply).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["outcome"], "deny");
+        assert_eq!(events[0]["event_type"], "exec.decision");
+        assert!(
+            events[0]["target_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("pal-fleet-fixture.exe")
+        );
+        assert_eq!(events[1]["outcome"], "allow");
+        assert!(parse_events_tail("[]").is_err());
+        assert!(parse_events_tail("not json").is_err());
     }
 }

@@ -133,6 +133,17 @@ impl UpOptions {
                     .to_owned(),
             );
         }
+        // Only QEMU applies guest forwards and a bridge NIC; the other
+        // backends would boot a guest that cannot reach the server.
+        if matches!(
+            self.backend,
+            BackendKind::HyperV | BackendKind::Virtualization
+        ) {
+            return Err(format!(
+                "--backend {} cannot give guests the lab's server forwards or bridge yet; use --backend qemu-kvm",
+                self.backend_name()
+            ));
+        }
         if self.backend != BackendKind::Mock && self.msi.is_none() {
             return Err(
                 "--msi <path> is required: the agent package every guest installs".to_owned(),
@@ -156,8 +167,13 @@ struct LocalServer {
 }
 
 impl LocalServer {
-    fn detach(mut self) -> Option<u32> {
-        self.child.take().map(|c| c.id())
+    fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// Leaves the server running (its PID is in the saved lab state).
+    fn detach(mut self) {
+        drop(self.child.take());
     }
 }
 
@@ -309,8 +325,38 @@ fn start_local_server(
 /// returns its hash, which `down` revokes.
 fn lab_code(client: &Client, lab: &Path, group: &str, uses: u32) -> Result<String, String> {
     let (code, hash) = client.create_code(group, uses, &now_rfc3339_after(CODE_LIFETIME_SECS)?)?;
-    write_secret_file(&lab.join(CODE_FILE), &code)?;
+    if let Err(e) = write_secret_file(&lab.join(CODE_FILE), &code) {
+        // Nothing local records the code, so nothing could revoke it later.
+        return Err(match client.revoke_code(&hash) {
+            Ok(()) => format!("{e}; the new registration code was revoked"),
+            Err(r) => format!("{e}; and revoking the new registration code failed: {r}"),
+        });
+    }
     Ok(hash)
+}
+
+/// A registration code the lab created on a remote server, revoked on drop
+/// until [`Self::disarm`]: until the lab state that records it is saved,
+/// `down` could not find it.
+struct PendingCode {
+    client: Client,
+    hash: Option<String>,
+}
+
+impl PendingCode {
+    fn disarm(mut self) {
+        self.hash = None;
+    }
+}
+
+impl Drop for PendingCode {
+    fn drop(&mut self) {
+        if let Some(hash) = self.hash.take()
+            && let Err(e) = self.client.revoke_code(&hash)
+        {
+            eprintln!("fleet: setup failed, and revoking its registration code failed too: {e}");
+        }
+    }
 }
 
 /// The lab's API client: its token file, and its root certificate when it
@@ -399,8 +445,11 @@ fn guest_ok(
 /// Waits until the guest's management transport answers.
 fn wait_guest(backend: &dyn VmBackend, vm: &VmHandle, timeout: Duration) -> Result<(), String> {
     let start = Instant::now();
-    let probe = ExecRequest::new("cmd.exe", vec!["/c".into(), "ver".into()], ExecAs::PalAdmin);
+    let mut probe = ExecRequest::new("cmd.exe", vec!["/c".into(), "ver".into()], ExecAs::PalAdmin);
     loop {
+        // Each probe gets only the time left, so a connection that never
+        // completes cannot outlive the deadline.
+        probe.timeout_secs = probe_timeout(timeout.saturating_sub(start.elapsed()));
         if backend.exec(vm, &probe).is_ok_and(|o| o.exit_code == 0) {
             return Ok(());
         }
@@ -412,6 +461,35 @@ fn wait_guest(backend: &dyn VmBackend, vm: &VmHandle, timeout: Duration) -> Resu
             ));
         }
         std::thread::sleep(POLL);
+    }
+}
+
+/// A probe's timeout: the time left, at least a second and at most a minute.
+fn probe_timeout(left: Duration) -> u64 {
+    left.as_secs().clamp(1, 60)
+}
+
+/// Restarts the guest and waits for its management transport.
+fn reboot(backend: &dyn VmBackend, vm: &VmHandle) -> Result<(), String> {
+    let restart = ExecRequest::new(
+        "shutdown.exe",
+        vec!["/r".into(), "/t".into(), "0".into()],
+        ExecAs::PalAdmin,
+    );
+    let _ = backend.exec(vm, &restart);
+    backend.stop(vm).map_err(|e| e.to_string())?;
+    backend.start(vm).map_err(|e| e.to_string())?;
+    wait_guest(backend, vm, Duration::from_secs(600))
+}
+
+/// What an `msiexec` exit code means: installed (`Some(false)`), installed
+/// but needing a restart (`Some(true)`: 3010, or 1641 when it started one)
+/// or failed (`None`).
+pub fn msi_needs_reboot(exit_code: i32) -> Option<bool> {
+    match exit_code {
+        0 => Some(false),
+        3010 | 1641 => Some(true),
+        _ => None,
     }
 }
 
@@ -447,15 +525,7 @@ fn provision(
         &network::rename_script(&member.hostname),
         "rename the computer",
     )?;
-    let reboot = ExecRequest::new(
-        "shutdown.exe",
-        vec!["/r".into(), "/t".into(), "0".into()],
-        ExecAs::PalAdmin,
-    );
-    let _ = backend.exec(vm, &reboot);
-    backend.stop(vm).map_err(|e| e.to_string())?;
-    backend.start(vm).map_err(|e| e.to_string())?;
-    wait_guest(backend, vm, Duration::from_secs(600))?;
+    reboot(backend, vm)?;
     if let Some((name, addr)) = &e.hosts_entry {
         ps(&network::hosts_script(name, *addr), "map the server name")?;
     }
@@ -495,7 +565,27 @@ fn provision(
             ExecAs::PalAdmin,
         );
         req.timeout_secs = 600;
-        guest_ok(backend, vm, &req, "install the agent package", &secrets)?;
+        super::check_argv(&req.args, &secrets)?;
+        let out = backend.exec(vm, &req).map_err(|e| {
+            format!(
+                "{}: install the agent package: {}",
+                vm.id,
+                redact(&e.to_string(), &secrets)
+            )
+        })?;
+        match msi_needs_reboot(out.exit_code) {
+            Some(false) => {}
+            // Installed; Windows finishes it on the restart.
+            Some(true) => reboot(backend, vm)?,
+            None => {
+                return Err(format!(
+                    "{}: install the agent package exited {}: {}",
+                    vm.id,
+                    out.exit_code,
+                    redact(out.stderr.trim(), &secrets)
+                ));
+            }
+        }
     }
     // The code goes to the guest as a file, never on a command line.
     let staging = work.join(format!("{}.code", member.hostname));
@@ -514,6 +604,7 @@ fn provision(
 /// Polls the API until every member is online, recording device IDs.
 fn wait_online(
     client: &Client,
+    server: &ServerState,
     members: &mut [Member],
     timeout: Duration,
 ) -> Result<Vec<Device>, String> {
@@ -522,7 +613,7 @@ fn wait_online(
         let devices = client.devices()?;
         let mut online = 0;
         for m in members.iter_mut() {
-            if let Some(d) = report::match_device(m, &devices) {
+            if let Some(d) = report::match_device(m, server, &devices) {
                 m.device_id = Some(d.device_id.clone());
                 if d.online() {
                     online += 1;
@@ -535,7 +626,7 @@ fn wait_online(
         if start.elapsed() > timeout {
             let missing: Vec<&str> = members
                 .iter()
-                .filter(|m| !report::match_device(m, &devices).is_some_and(Device::online))
+                .filter(|m| !report::match_device(m, server, &devices).is_some_and(Device::online))
                 .map(|m| m.hostname.as_str())
                 .collect();
             return Err(format!(
@@ -610,12 +701,33 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 /// The addresses `name` resolves to, for the guest egress allowlist.
-fn resolve(name: &str) -> Vec<String> {
+fn resolve(name: &str) -> Vec<IpAddr> {
     use std::net::ToSocketAddrs as _;
     (name, 443)
         .to_socket_addrs()
-        .map(|a| a.map(|s| s.ip().to_string()).collect())
+        .map(|a| a.map(|s| s.ip()).collect())
         .unwrap_or_default()
+}
+
+/// The hosts entry a guest needs to reach the server by `guest_host`: the
+/// local server's guest-side address under `nat`, otherwise the name's
+/// first resolved address. Guest DNS is blocked with the rest of egress
+/// ([`network::egress_script`]); an IP address needs no entry.
+fn hosts_entry(
+    local: bool,
+    network: NetworkProfile,
+    guest_host: &str,
+    resolved: &[IpAddr],
+) -> Option<(String, IpAddr)> {
+    match network {
+        NetworkProfile::Nat if local => Some((
+            network::LAB_SERVER_NAME.to_owned(),
+            IpAddr::V4(network::GUEST_SERVER_ADDR),
+        )),
+        NetworkProfile::Nat => None,
+        _ if guest_host.parse::<IpAddr>().is_ok() => None,
+        _ => resolved.first().map(|ip| (guest_host.to_owned(), *ip)),
+    }
 }
 
 /// `fleet up`.
@@ -630,7 +742,9 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
             opts.lab.display()
         ));
     }
-    let (local, server) = match &opts.server {
+    // A local server stays under its guard, and a remote code the lab made
+    // under its own, until the state that records them is saved.
+    let (local, pending, server) = match &opts.server {
         ServerChoice::Local => {
             let bin = build(root, false)?;
             let bind = opts.bind.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
@@ -663,8 +777,9 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
                 pid: None,
                 dir: Some(opts.lab.join("server")),
                 code_hash: Some(code_hash),
+                enrolled_after: None,
             };
-            (Some((srv, admin, agent)), state)
+            (Some((srv, admin, agent)), None, state)
         }
         ServerChoice::Remote(url) => {
             let token = read_secret_file(
@@ -684,13 +799,19 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
             }
             let client = lab_client(&opts.lab, url)?;
             let mut code_hash = None;
+            let mut pending = None;
             let group = if let Some(code_file) = &opts.code_file {
                 let code = read_secret_file(code_file, "registration code")?;
                 write_secret_file(&opts.lab.join(CODE_FILE), &code)?;
                 opts.group.clone().unwrap_or_default()
             } else {
                 let group = opts.group.clone().ok_or("no --group")?;
-                code_hash = Some(lab_code(&client, &opts.lab, &group, opts.count)?);
+                let hash = lab_code(&client, &opts.lab, &group, opts.count)?;
+                pending = Some(PendingCode {
+                    client: client.clone(),
+                    hash: Some(hash.clone()),
+                });
+                code_hash = Some(hash);
                 group
             };
             let state = ServerState {
@@ -700,11 +821,16 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
                 pid: None,
                 dir: None,
                 code_hash,
+                enrolled_after: None,
             };
-            (None, state)
+            (None, pending, state)
         }
     };
+    let mut server = server;
     let client = lab_client(&opts.lab, &server.admin_url)?;
+    // Devices enrolled before now are not the lab's, even with a lab
+    // hostname: only later enrolments are matched and revoked.
+    server.enrolled_after = client.devices()?.into_iter().map(|d| d.enrolled_at).max();
     let code = read_secret_file(&opts.lab.join(CODE_FILE), "registration code")?;
     let pin = read_secret_file(&opts.lab.join(PIN_FILE), "CA pin")?;
     let guest_host = server
@@ -714,20 +840,14 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
         .next()
         .unwrap_or_default()
         .to_owned();
-    let mut server_addrs = resolve(&guest_host);
+    let resolved = resolve(&guest_host);
+    let mut server_addrs: Vec<String> = resolved.iter().map(ToString::to_string).collect();
     server_addrs.extend(opts.allow_egress.iter().cloned());
     if opts.network != NetworkProfile::Nat && server_addrs.is_empty() {
         return Err(format!(
             "cannot resolve the server name `{guest_host}` for the guest egress allowlist; pass --allow-egress <addr>"
         ));
     }
-    let hosts_entry = match (&local, opts.network) {
-        (Some(_), NetworkProfile::Nat) => Some((
-            network::LAB_SERVER_NAME.to_owned(),
-            IpAddr::V4(network::GUEST_SERVER_ADDR),
-        )),
-        _ => None,
-    };
     let enrolment = Enrolment {
         guest_url: &server.guest_url,
         pin: &pin,
@@ -736,7 +856,7 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
         msi: opts.msi.as_deref(),
         bootstrap: opts.guest_bootstrap.as_deref(),
         network: opts.network,
-        hosts_entry,
+        hosts_entry: hosts_entry(local.is_some(), opts.network, &guest_host, &resolved),
     };
     let mut members: Vec<Member> = (1..=opts.count)
         .map(|i| Member {
@@ -772,27 +892,65 @@ pub fn up(root: &Path, opts: &UpOptions) -> Result<LabState, String> {
         members,
         up_seconds: None,
     };
-    // Save what exists, even on failure, so `down` can clean it up.
-    let pid = local.map(|(srv, _, _)| srv.detach()).unwrap_or_default();
-    state.server.pid = pid;
+    // Save what exists, even on failure, so `down` can clean it up. Until
+    // the save succeeds, the guards still stop the server and revoke the
+    // code.
+    state.server.pid = local.as_ref().and_then(|(srv, _, _)| srv.pid());
     state.save(&opts.lab)?;
+    if let Some((srv, _, _)) = local {
+        srv.detach();
+    }
+    if let Some(p) = pending {
+        p.disarm();
+    }
     result?;
     if opts.backend == BackendKind::Mock {
         println!("fleet: mock VMs created and provisioned (no agent runs on a mock VM)");
         return Ok(state);
     }
-    wait_online(&client, &mut state.members, opts.timeout)?;
-    // Enrolled: the bootstrap environment, and the code in it, can go.
+    let online = wait_online(&client, &state.server, &mut state.members, opts.timeout);
+    let saved = state.save(&opts.lab);
+    let devices = online?;
+    saved?;
+    if state.server.group.is_empty() {
+        // A supplied code fixes the group; record it for console-check.
+        if let Some(group) = state
+            .members
+            .iter()
+            .find_map(|m| report::match_device(m, &state.server, &devices))
+            .map(|d| d.group_id.clone())
+        {
+            state.server.group = group;
+        }
+    }
+    // Enrolled: the bootstrap environment, and the code in it, must go.
+    let secrets = [code.as_str()];
+    let mut left = Vec::new();
     with_backend!(opts.backend, |backend| {
         for m in &state.members {
-            if let Some(vm) = &m.vm {
-                let _ = backend.exec(vm, &powershell(&network::clear_enrol_script()));
+            if let Some(vm) = &m.vm
+                && let Err(e) = guest_ok(
+                    backend.as_ref(),
+                    vm,
+                    &powershell(&network::clear_enrol_script()),
+                    "clear the bootstrap environment",
+                    &secrets,
+                )
+            {
+                left.push(e);
             }
         }
     });
     state.up_seconds = Some(started.elapsed().as_secs_f64());
     state.save(&opts.lab)?;
-    Ok(state)
+    if left.is_empty() {
+        Ok(state)
+    } else {
+        Err(format!(
+            "every device enrolled, but the registration code may still be in the service environment of:\n{}",
+            left.join("\n")
+        ))
+    }
 }
 
 impl UpOptions {
@@ -838,9 +996,12 @@ fn create_and_enrol(
         spec.guest_forwards = forwards.to_vec();
         spec.bridge = opts.bridge.clone();
         let vm = backend.create(&spec).map_err(|e| e.to_string())?;
-        backend.revert(&vm, "clean").map_err(|e| e.to_string())?;
+        // Recorded at once, so `down` can destroy it if starting fails.
+        m.vm = Some(vm.clone());
+        // A fresh overlay boots the base image's disk, the state its
+        // `clean` snapshot was captured from. That snapshot lives in the
+        // base image, not the overlay, so there is nothing to revert.
         backend.start(&vm).map_err(|e| e.to_string())?;
-        m.vm = Some(vm);
     }
     // Provision in parallel: each guest is independent.
     let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
@@ -939,15 +1100,16 @@ pub fn exec(
 ) -> Result<(PathBuf, bool), String> {
     let state = LabState::load(lab)?;
     let kind = BackendKind::parse(&state.backend).map_err(|e| e.to_string())?;
+    // Scenarios change guest state in place, so runs on one lab never
+    // overlap.
+    let _lock = RunLock::acquire(lab)?;
     let secrets = lab_secrets(lab);
     let started_wall = now_rfc3339_after(0)?;
     let started = Instant::now();
-    let run_dir = lab.join("runs").join(format!(
-        "{}-{}",
-        spec.name,
-        started_wall.replace([':', '.'], "-")
-    ));
-    std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+    let run_dir = new_run_dir(
+        &lab.join("runs"),
+        &format!("{}-{}", spec.name, started_wall.replace([':', '.'], "-")),
+    )?;
     let vms: Vec<(&Member, &VmHandle)> = state
         .members
         .iter()
@@ -956,7 +1118,7 @@ pub fn exec(
     if vms.is_empty() {
         return Err("the lab has no VMs to run a scenario on".to_owned());
     }
-    let outcomes = match backend_override {
+    let mut outcomes = match backend_override {
         Some(b) => run_all(b.as_ref(), spec, &vms, &state, &run_dir, msi),
         None => with_backend!(kind, |backend| run_all(
             backend.as_ref(),
@@ -967,6 +1129,10 @@ pub fn exec(
             msi
         )),
     };
+    // A member `up` did not finish has no VM: it fails the run rather than
+    // shrinking N.
+    outcomes.extend(missing_outcomes(&state.members));
+    outcomes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
     // Scrub every collected text file of the lab's secrets.
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     scrub_dir(&run_dir, &refs);
@@ -978,9 +1144,77 @@ pub fn exec(
         seconds: started.elapsed().as_secs_f64(),
         started: started_wall,
     });
+    // Scenario errors can quote guest output: the report is scrubbed too.
+    let md = redact(&md, &refs);
     let path = run_dir.join("report.md");
     std::fs::write(&path, &md).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok((path, all))
+}
+
+/// A failed outcome for every member without a VM.
+fn missing_outcomes(members: &[Member]) -> Vec<VmOutcome> {
+    members
+        .iter()
+        .filter(|m| m.vm.is_none())
+        .map(|m| VmOutcome {
+            hostname: m.hostname.clone(),
+            status: "error: no VM (`fleet up` did not create it; run `fleet down` and `fleet up`)"
+                .to_owned(),
+            passed: false,
+            seconds: 0.0,
+            evidence: String::new(),
+            evidence_error: None,
+        })
+        .collect()
+}
+
+/// Creates a run directory under `runs` that did not exist before: `stem`,
+/// or `stem-2`, `stem-3`, ... when two runs start in the same second.
+fn new_run_dir(runs: &Path, stem: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(runs).map_err(|e| format!("cannot create {}: {e}", runs.display()))?;
+    for n in 1..=1_000u32 {
+        let dir = if n == 1 {
+            runs.join(stem)
+        } else {
+            runs.join(format!("{stem}-{n}"))
+        };
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+        }
+    }
+    Err(format!("too many runs named {stem} in {}", runs.display()))
+}
+
+/// `exec.lock` in the lab directory, held for one run and removed on drop.
+struct RunLock(PathBuf);
+
+impl RunLock {
+    fn acquire(lab: &Path) -> Result<Self, String> {
+        let path = lab.join("exec.lock");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map(|_| Self(path.clone()))
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "another `fleet exec` is running on this lab ({} exists; delete it if no run is)",
+                        path.display()
+                    )
+                } else {
+                    format!("cannot create {}: {e}", path.display())
+                }
+            })
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn run_all(
@@ -1028,6 +1262,7 @@ fn run_all(
                         passed,
                         seconds: r.seconds,
                         evidence: report::relative(&evidence, run_dir),
+                        evidence_error: r.evidence_error,
                     }
                 })
             })
@@ -1042,6 +1277,7 @@ fn run_all(
                     passed: false,
                     seconds: 0.0,
                     evidence: String::new(),
+                    evidence_error: None,
                 })
             })
             .collect()
@@ -1069,20 +1305,30 @@ fn scrub_dir(dir: &Path, secrets: &[&str]) {
 /// `fleet down`: deregisters the lab's devices, destroys the VMs (keeping
 /// their disks with `keep`), revokes or deletes the lab registration code,
 /// stops a local server and removes the lab's secret files.
+///
+/// Only the lab's own enrolments are revoked: a member's recorded device
+/// ID, or a later enrolment of its hostname in the lab's group after the
+/// lab started ([`report::lab_enrolment`]). If a remote server cannot be
+/// reached, `down` keeps `fleet.json` and the operator token, so running it
+/// again finishes the job; the local resources are released either way.
 pub fn down(lab: &Path, keep: bool) -> Result<String, String> {
-    let state = LabState::load(lab)?;
+    let mut state = LabState::load(lab)?;
     let mut problems = Vec::new();
     let mut revoked = 0;
-    if let Ok(client) = lab_client(lab, &state.server.admin_url) {
-        match client.devices() {
-            Ok(devices) => {
-                for m in &state.members {
-                    // Every enrolment of this hostname, in case a guest
-                    // enrolled twice.
+    let mut code_revoked = false;
+    match lab_client(lab, &state.server.admin_url) {
+        Err(e) => problems.push(format!(
+            "cannot use the server API ({e}); no device or registration code was revoked"
+        )),
+        Ok(client) => {
+            match client.devices() {
+                Ok(devices) => {
                     for d in devices.iter().filter(|d| {
                         !d.revoked
-                            && (Some(&d.device_id) == m.device_id.as_ref()
-                                || d.hostname.eq_ignore_ascii_case(&m.hostname))
+                            && state.members.iter().any(|m| {
+                                Some(&d.device_id) == m.device_id.as_ref()
+                                    || report::lab_enrolment(m, &state.server, d)
+                            })
                     }) {
                         match client.revoke_device(&d.device_id) {
                             Ok(()) => revoked += 1,
@@ -1090,58 +1336,75 @@ pub fn down(lab: &Path, keep: bool) -> Result<String, String> {
                         }
                     }
                 }
+                Err(e) => problems.push(format!("cannot list devices: {e}")),
             }
-            Err(e) => problems.push(format!("cannot list devices: {e}")),
-        }
-        if let Some(hash) = &state.server.code_hash {
-            if let Err(e) = client.revoke_code(hash) {
-                problems.push(e);
-            }
-            // Confirm no lab code is left active.
-            match client.codes() {
-                Ok(codes) if codes.iter().any(|c| &c.hash == hash && c.active) => {
-                    problems.push("the lab registration code is still active".to_owned());
+            if let Some(hash) = &state.server.code_hash {
+                let revoke = client.revoke_code(hash);
+                // Confirm no lab code is left active.
+                match (revoke, client.codes()) {
+                    (Err(e), _) => problems.push(e),
+                    (Ok(()), Ok(codes)) if codes.iter().any(|c| &c.hash == hash && c.active) => {
+                        problems.push("the lab registration code is still active".to_owned());
+                    }
+                    (Ok(()), Ok(_)) => code_revoked = true,
+                    (Ok(()), Err(e)) => {
+                        problems.push(format!("cannot list registration codes: {e}"));
+                    }
                 }
-                Ok(_) => {}
-                Err(e) => problems.push(format!("cannot list registration codes: {e}")),
             }
         }
     }
+    let remote_done = problems.is_empty();
     // Fake agents and the VMs.
-    for m in &state.members {
-        if let Some(pid) = m.agent_pid {
+    for m in &mut state.members {
+        if let Some(pid) = m.agent_pid.take() {
             kill(pid);
         }
     }
-    if let Ok(kind) = BackendKind::parse(&state.backend)
-        && kind != BackendKind::Mock
-    {
-        with_backend!(kind, |backend| {
-            for m in &state.members {
+    match BackendKind::parse(&state.backend) {
+        // A mock VM lives only in the process that made it: nothing to stop.
+        Ok(BackendKind::Mock) if !keep => {
+            for m in &mut state.members {
+                m.vm = None;
+            }
+        }
+        Ok(BackendKind::Mock) => {}
+        Ok(kind) => with_backend!(kind, |backend| {
+            for m in &mut state.members {
                 if let Some(vm) = &m.vm {
                     let _ = backend.stop(vm);
                     if keep {
                         continue;
                     }
-                    if let Err(e) = backend.destroy(vm) {
-                        problems.push(format!("{}: {e}", m.hostname));
+                    match backend.destroy(vm) {
+                        Ok(()) => m.vm = None,
+                        Err(e) => problems.push(format!("{}: {e}", m.hostname)),
                     }
                 }
             }
-        });
+        }),
+        Err(e) => problems.push(format!("unknown backend in fleet.json: {e}")),
     }
-    if !keep {
+    if !keep && state.members.iter().all(|m| m.vm.is_none()) {
         let _ = std::fs::remove_dir_all(lab.join("vms"));
     }
-    // A local server's code dies with it.
-    if let Some(pid) = state.server.pid {
+    // A local server's codes and devices die with it.
+    let local = state.server.dir.is_some();
+    if let Some(pid) = state.server.pid.take() {
         kill(pid);
     }
-    for f in [TOKEN_FILE, CODE_FILE] {
-        let _ = std::fs::remove_file(lab.join(f));
-    }
+    let _ = std::fs::remove_file(lab.join(CODE_FILE));
     let _ = std::fs::remove_dir_all(lab.join("server"));
-    let _ = std::fs::remove_file(lab.join(super::STATE_FILE));
+    let retained = !remote_done && !local;
+    if retained {
+        // A later `down` needs the state and the token to finish.
+        if let Err(e) = state.save(lab) {
+            problems.push(e);
+        }
+    } else {
+        let _ = std::fs::remove_file(lab.join(TOKEN_FILE));
+        let _ = std::fs::remove_file(lab.join(super::STATE_FILE));
+    }
     let summary = format!(
         "fleet down: {revoked} device(s) deregistered, {} VM(s) {}, lab registration code {}",
         state.members.len(),
@@ -1150,16 +1413,28 @@ pub fn down(lab: &Path, keep: bool) -> Result<String, String> {
         } else {
             "destroyed"
         },
-        if state.server.code_hash.is_some() {
-            "revoked"
-        } else {
-            "left to its owner (it was supplied with --code-file)"
+        match (&state.server.code_hash, code_revoked) {
+            (None, _) => "left to its owner (it was supplied with --code-file)",
+            (Some(_), true) => "revoked",
+            (Some(_), false) if local => "gone with the stopped local server",
+            (Some(_), false) => "NOT confirmed revoked",
         }
     );
     if problems.is_empty() {
         Ok(summary)
     } else {
-        Err(format!("{summary}; but:\n{}", problems.join("\n")))
+        let retry = if retained {
+            format!(
+                "\nfleet.json and the operator token are kept in {}; run `cargo xtask fleet down` again once the server is reachable",
+                lab.display()
+            )
+        } else {
+            String::new()
+        };
+        Err(format!(
+            "{summary}; teardown is incomplete:\n{}{retry}",
+            problems.join("\n")
+        ))
     }
 }
 
@@ -1266,6 +1541,15 @@ pub fn console_check(opts: &ConsoleOptions) -> Result<(PathBuf, bool), String> {
         ),
     });
 
+    // The devices every later step must reach: those online now, fixed
+    // here so the steps cannot be satisfied by different subsets.
+    let targets: std::collections::BTreeSet<String> = devices
+        .iter()
+        .filter(|d| d.online())
+        .map(|d| d.device_id.clone())
+        .collect();
+    let scope = format!("all {} listed device(s)", targets.len());
+
     // 2 and 3. Set the group mode and publish a deny rule in one signed
     // revision; every device must report running it within the SLA.
     let current = devices
@@ -1274,28 +1558,29 @@ pub fn console_check(opts: &ConsoleOptions) -> Result<(PathBuf, bool), String> {
         .chain(devices.iter().filter_map(Device::running_revision))
         .max()
         .unwrap_or(0);
+    let publish_refused = publish_target_error(&opts.group);
     for (step, mode, deny) in [
         ("Set group mode to audit", "audit", false),
         ("Publish a deny rule (enforce)", "enforce", true),
     ] {
         let revision = current + if deny { 2 } else { 1 };
         let t = Instant::now();
-        let outcome = match client.publish_lab_policy(revision, mode, deny)? {
-            None => Err(
-                "the server has no development publish route; publish from the web console (docs/testing.md#fleet-lab)"
-                    .to_owned(),
-            ),
-            Some(published) => poll(opts.sla, || {
-                let ds = in_group(client.devices()?);
-                let at = ds
-                    .iter()
-                    .filter(|d| {
-                        d.running_revision() == Some(published) && d.mode() == Some(mode)
-                    })
-                    .count();
-                Ok(at >= expect)
-            })
-            .map(|done| done.map(|()| published)),
+        let outcome = if let Some(why) = &publish_refused {
+            Err(why.clone())
+        } else if targets.is_empty() {
+            Err("no online device to publish to".to_owned())
+        } else {
+            match client.publish_lab_policy(revision, mode, deny)? {
+                None => Err(
+                    "the server has no development publish route; publish from the web console (docs/fleet-lab.md#remote-console)"
+                        .to_owned(),
+                ),
+                Some(published) => poll(opts.sla, || {
+                    let ds = client.devices()?;
+                    Ok(all_converged(&targets, &ds, published, mode))
+                })
+                .map(|done| done.map(|()| published)),
+            }
         };
         let took = outcome
             .as_ref()
@@ -1308,35 +1593,43 @@ pub fn console_check(opts: &ConsoleOptions) -> Result<(PathBuf, bool), String> {
             target: opts.sla.as_secs_f64(),
             took,
             detail: match outcome {
-                Ok(Some(v)) => format!("revision {v} in {mode} on all {expect}"),
-                Ok(None) => format!("revision {revision} not on all {expect} in time"),
+                Ok(Some(v)) => format!("revision {v} in {mode} on {scope}"),
+                Ok(None) => format!("revision {revision} not on {scope} in time"),
                 Err(e) => e,
             },
         });
     }
 
-    // 4. Remote check-in: every device checks in again soon after a request.
-    let before: BTreeMap<String, Option<String>> = in_group(client.devices()?)
+    // 4. Remote check-in: every target device accepts the request and then
+    // checks in again soon after it.
+    let before: BTreeMap<String, Option<String>> = client
+        .devices()?
         .into_iter()
+        .filter(|d| targets.contains(&d.device_id))
         .map(|d| (d.device_id, d.last_seen))
         .collect();
     let t = Instant::now();
-    let mut requested = 0;
+    let mut accepted = std::collections::BTreeSet::new();
+    let mut rejected = Vec::new();
     for id in before.keys() {
-        if client.request_checkin(id).is_ok() {
-            requested += 1;
+        match client.request_checkin(id) {
+            Ok(()) => {
+                accepted.insert(id.clone());
+            }
+            Err(e) => rejected.push(e),
         }
     }
     let target = Duration::from_secs(30);
     let mut fresh = 0;
-    let checked = poll(target, || {
-        let now = in_group(client.devices()?);
-        fresh = now
-            .iter()
-            .filter(|d| before.get(&d.device_id).is_some_and(|b| d.last_seen > *b))
-            .count();
-        Ok(fresh >= expect)
-    });
+    let checked = if rejected.is_empty() && !accepted.is_empty() {
+        poll(target, || {
+            let now = client.devices()?;
+            fresh = checked_in_again(&accepted, &before, &now);
+            Ok(fresh == accepted.len())
+        })
+    } else {
+        Ok(None)
+    };
     checks.push(Check {
         step: "Remote check-in".into(),
         target: target.as_secs_f64(),
@@ -1346,7 +1639,20 @@ pub fn console_check(opts: &ConsoleOptions) -> Result<(PathBuf, bool), String> {
             .copied()
             .flatten()
             .map(|()| t.elapsed().as_secs_f64()),
-        detail: format!("{requested} requested, {fresh} checked in"),
+        detail: if rejected.is_empty() {
+            format!(
+                "{} of {} accepted, {fresh} checked in",
+                accepted.len(),
+                before.len()
+            )
+        } else {
+            format!(
+                "{} of {} accepted; rejected: {}",
+                accepted.len(),
+                before.len(),
+                rejected.join("; ")
+            )
+        },
     });
 
     let host = std::env::var("COMPUTERNAME")
@@ -1365,6 +1671,48 @@ pub fn console_check(opts: &ConsoleOptions) -> Result<(PathBuf, bool), String> {
     std::fs::write(&path, &md).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     print!("{md}");
     Ok((path, checks.iter().all(Check::passed)))
+}
+
+/// Why the lab cannot publish to `group`: the development publish route
+/// signs for the development group only, so any other group would change
+/// the wrong group's policy.
+fn publish_target_error(group: &str) -> Option<String> {
+    (group != DEV_GROUP).then(|| {
+        format!(
+            "not published: the development publish route targets group {DEV_GROUP}, not {group}; publish to that group from the web console"
+        )
+    })
+}
+
+/// Whether every device in `targets` reports running `revision` in `mode`.
+fn all_converged(
+    targets: &std::collections::BTreeSet<String>,
+    devices: &[Device],
+    revision: u64,
+    mode: &str,
+) -> bool {
+    targets.iter().all(|id| {
+        devices.iter().any(|d| {
+            &d.device_id == id
+                && !d.revoked
+                && d.running_revision() == Some(revision)
+                && d.mode() == Some(mode)
+        })
+    })
+}
+
+/// How many `accepted` devices checked in after `before`.
+fn checked_in_again(
+    accepted: &std::collections::BTreeSet<String>,
+    before: &BTreeMap<String, Option<String>>,
+    now: &[Device],
+) -> usize {
+    now.iter()
+        .filter(|d| {
+            accepted.contains(&d.device_id)
+                && before.get(&d.device_id).is_some_and(|b| d.last_seen > *b)
+        })
+        .count()
 }
 
 /// Polls `done` every [`POLL`] until it is true (`Ok(Some(()))`) or
@@ -1396,8 +1744,7 @@ pub fn smoke(root: &Path, count: u32, out: &Path) -> Result<String, String> {
     if !(1..=MAX_SMOKE_COUNT).contains(&count) {
         return Err(format!("--count must be 1 to {MAX_SMOKE_COUNT}"));
     }
-    let _ = std::fs::remove_dir_all(out);
-    std::fs::create_dir_all(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    prepare_smoke_dir(out)?;
     let lab = std::path::absolute(out).map_err(|e| e.to_string())?;
     let bin = build(root, true)?;
     let started = Instant::now();
@@ -1416,7 +1763,9 @@ pub fn smoke(root: &Path, count: u32, out: &Path) -> Result<String, String> {
         palisade_vmtest::backend::MockEnforcementMode::Enforce,
     ));
     let mut members = Vec::new();
-    let mut agents = Vec::new();
+    // Every agent is guarded as soon as it starts, so a later setup failure
+    // stops the ones already running.
+    let mut agents = Agents(Vec::new());
     for i in 1..=count {
         let name = hostname(i);
         let spec = VmSpec::isolated(
@@ -1453,9 +1802,8 @@ pub fn smoke(root: &Path, count: u32, out: &Path) -> Result<String, String> {
             device_id: None,
             agent_pid: Some(child.id()),
         });
-        agents.push(child);
+        agents.0.push(child);
     }
-    let agents = Agents(agents);
     let mut state = LabState {
         network: NetworkProfile::Nat,
         backend: "mock".to_owned(),
@@ -1467,13 +1815,19 @@ pub fn smoke(root: &Path, count: u32, out: &Path) -> Result<String, String> {
             pid: None,
             dir: Some(lab.join("server")),
             code_hash: Some(code_hash.clone()),
+            enrolled_after: None,
         },
         members,
         up_seconds: None,
     };
     state.save(&lab)?;
     let mut log = Vec::new();
-    wait_online(&client, &mut state.members, Duration::from_secs(120))?;
+    wait_online(
+        &client,
+        &state.server.clone(),
+        &mut state.members,
+        Duration::from_secs(120),
+    )?;
     state.up_seconds = Some(started.elapsed().as_secs_f64());
     state.save(&lab)?;
     log.push(format!(
@@ -1568,6 +1922,29 @@ pub fn smoke(root: &Path, count: u32, out: &Path) -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     Ok(text)
+}
+
+/// Marks a directory `fleet smoke` created, so a later run may replace it.
+const SMOKE_MARKER: &str = ".fleet-smoke";
+
+/// Makes `out` an empty smoke directory. An earlier smoke run's output is
+/// replaced; any other non-empty directory is refused, never deleted.
+fn prepare_smoke_dir(out: &Path) -> Result<(), String> {
+    let previous = out.join(SMOKE_MARKER).is_file();
+    let empty = std::fs::read_dir(out).map_or(true, |mut d| d.next().is_none());
+    if !empty && !previous {
+        return Err(format!(
+            "{} is not empty and is not an earlier `fleet smoke` output; give an empty or new --out",
+            out.display()
+        ));
+    }
+    if previous {
+        std::fs::remove_dir_all(out)
+            .map_err(|e| format!("cannot remove the earlier smoke run {}: {e}", out.display()))?;
+    }
+    std::fs::create_dir_all(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    std::fs::write(out.join(SMOKE_MARKER), "cargo xtask fleet smoke output\n")
+        .map_err(|e| format!("cannot write {}: {e}", out.join(SMOKE_MARKER).display()))
 }
 
 /// The first file under `dir` that contains a secret.
@@ -1693,6 +2070,19 @@ mod tests {
             .check()
             .is_err()
         );
+        // Only QEMU carries the lab's forwards and bridge.
+        for backend in [BackendKind::HyperV, BackendKind::Virtualization] {
+            assert!(UpOptions { backend, ..opts() }.check().is_err());
+        }
+        // A bridge under `nat` would bypass the egress rules.
+        assert!(
+            UpOptions {
+                bridge: Some("br0".into()),
+                ..opts()
+            }
+            .check()
+            .is_err()
+        );
         // Remote-only files are refused for a local server.
         assert!(
             UpOptions {
@@ -1702,6 +2092,244 @@ mod tests {
             .check()
             .is_err()
         );
+    }
+
+    fn lab_state(members: Vec<Member>, server: ServerState) -> LabState {
+        LabState {
+            network: NetworkProfile::Bridged,
+            backend: "mock".into(),
+            fake_agents: false,
+            server,
+            members,
+            up_seconds: None,
+        }
+    }
+
+    fn remote_server() -> ServerState {
+        ServerState {
+            admin_url: "https://127.0.0.1:1".into(),
+            guest_url: "https://127.0.0.1:1".into(),
+            group: "g".into(),
+            pid: None,
+            dir: None,
+            code_hash: Some("00".repeat(32)),
+            enrolled_after: None,
+        }
+    }
+
+    fn bare(i: u32) -> Member {
+        Member {
+            hostname: hostname(i),
+            os: "win11-24h2".into(),
+            vm: None,
+            device_id: None,
+            agent_pid: None,
+        }
+    }
+
+    #[test]
+    fn down_reports_a_missing_token_and_keeps_what_a_retry_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let lab = dir.path();
+        lab_state(vec![bare(1)], remote_server()).save(lab).unwrap();
+        // No operator.token: nothing can be revoked.
+        let err = down(lab, false).unwrap_err();
+        assert!(err.contains("cannot use the server API"), "{err}");
+        assert!(err.contains("NOT confirmed revoked"), "{err}");
+        assert!(!err.contains("code revoked"), "{err}");
+        assert!(err.contains("run `cargo xtask fleet down` again"), "{err}");
+        assert!(lab.join(crate::fleet::STATE_FILE).is_file());
+    }
+
+    #[test]
+    fn down_keeps_state_and_token_while_the_server_is_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let lab = dir.path();
+        lab_state(vec![bare(1)], remote_server()).save(lab).unwrap();
+        write_secret_file(&lab.join(TOKEN_FILE), "pal_test_token").unwrap();
+        write_secret_file(&lab.join(CODE_FILE), "ABCD-EFGH-JKMN").unwrap();
+        // Port 1 on loopback refuses: listing and revoking both fail.
+        let err = down(lab, false).unwrap_err();
+        assert!(err.contains("teardown is incomplete"), "{err}");
+        assert!(lab.join(crate::fleet::STATE_FILE).is_file());
+        assert!(lab.join(TOKEN_FILE).is_file());
+        // The code is not needed to retry, so it goes.
+        assert!(!lab.join(CODE_FILE).exists());
+    }
+
+    #[test]
+    fn down_of_a_local_lab_removes_everything_even_if_the_server_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let lab = dir.path();
+        let server = ServerState {
+            dir: Some(lab.join("server")),
+            ..remote_server()
+        };
+        lab_state(vec![bare(1)], server).save(lab).unwrap();
+        write_secret_file(&lab.join(TOKEN_FILE), "pal_test_token").unwrap();
+        assert!(down(lab, false).is_err());
+        assert!(!lab.join(crate::fleet::STATE_FILE).exists());
+        assert!(!lab.join(TOKEN_FILE).exists());
+    }
+
+    #[test]
+    fn down_removes_a_mock_labs_disks() {
+        let dir = tempfile::tempdir().unwrap();
+        let lab = dir.path();
+        let server = ServerState {
+            dir: Some(lab.join("server")),
+            code_hash: None,
+            ..remote_server()
+        };
+        let mock = MockVmBackend::new();
+        let vm = mock
+            .create(&VmSpec::isolated(
+                "pal-fleet-01",
+                "win11-24h2",
+                VmArch::X64,
+                lab.join("base.mock"),
+                lab.join("vms/pal-fleet-01"),
+            ))
+            .unwrap();
+        let member = Member {
+            vm: Some(vm),
+            ..bare(1)
+        };
+        LabState {
+            backend: "mock".into(),
+            ..lab_state(vec![member], server)
+        }
+        .save(lab)
+        .unwrap();
+        // The server is gone (port 1); the local resources still go.
+        let _ = down(lab, false);
+        assert!(!lab.join("vms").exists());
+    }
+
+    #[test]
+    fn hosts_entries_name_the_server_for_guests_without_dns() {
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        assert_eq!(
+            hosts_entry(true, NetworkProfile::Nat, "palisade-lab", &[]),
+            Some((
+                "palisade-lab".into(),
+                IpAddr::V4(network::GUEST_SERVER_ADDR)
+            ))
+        );
+        assert_eq!(
+            hosts_entry(false, NetworkProfile::Bridged, "lab.example", &[ip]),
+            Some(("lab.example".into(), ip))
+        );
+        assert_eq!(
+            hosts_entry(false, NetworkProfile::Overlay, "192.0.2.10", &[ip]),
+            None
+        );
+    }
+
+    #[test]
+    fn msi_restart_codes_are_successful_installs() {
+        assert_eq!(msi_needs_reboot(0), Some(false));
+        assert_eq!(msi_needs_reboot(3010), Some(true));
+        assert_eq!(msi_needs_reboot(1641), Some(true));
+        assert_eq!(msi_needs_reboot(1603), None);
+        assert_eq!(probe_timeout(Duration::ZERO), 1);
+        assert_eq!(probe_timeout(Duration::from_secs(7)), 7);
+        assert_eq!(probe_timeout(Duration::from_secs(600)), 60);
+    }
+
+    #[test]
+    fn runs_get_their_own_directory_and_never_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let a = new_run_dir(&runs, "s-2026").unwrap();
+        let b = new_run_dir(&runs, "s-2026").unwrap();
+        assert_ne!(a, b);
+        assert!(b.ends_with("s-2026-2"));
+        let lock = RunLock::acquire(dir.path()).unwrap();
+        assert!(RunLock::acquire(dir.path()).is_err());
+        drop(lock);
+        assert!(RunLock::acquire(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn a_member_without_a_vm_fails_the_run() {
+        let missing = missing_outcomes(&[bare(1), bare(2)]);
+        assert_eq!(missing.len(), 2);
+        assert!(
+            missing
+                .iter()
+                .all(|o| !o.passed && o.status.starts_with("error"))
+        );
+    }
+
+    #[test]
+    fn smoke_never_deletes_a_foreign_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("keep.txt"), "mine").unwrap();
+        assert!(prepare_smoke_dir(&out).is_err());
+        assert!(out.join("keep.txt").is_file());
+        // A fresh or empty directory, or an earlier smoke run, is fine.
+        let fresh = dir.path().join("fresh");
+        prepare_smoke_dir(&fresh).unwrap();
+        std::fs::write(fresh.join("report.md"), "old").unwrap();
+        prepare_smoke_dir(&fresh).unwrap();
+        assert!(!fresh.join("report.md").exists());
+        assert!(fresh.join(SMOKE_MARKER).is_file());
+    }
+
+    fn dev(id: &str, revision: u64, mode: &str, last_seen: &str) -> Device {
+        serde_json::from_value(serde_json::json!({
+            "device_id": id, "group_id": "g", "hostname": id, "status": "active",
+            "revoked": false, "enrolled_at": "2026-12-10T10:00:00.000000Z",
+            "last_seen": last_seen,
+            "last_reported_mode": {"stale": false, "mode": mode,
+                "class_defaults": {"policy_version": revision}},
+            "desired_policy_mode": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn convergence_needs_every_target_device() {
+        let targets: std::collections::BTreeSet<String> =
+            ["a", "b"].iter().map(|s| (*s).to_owned()).collect();
+        let t = "2026-12-10T10:00:00Z";
+        // A third, untargeted device on the new revision does not stand in
+        // for `b`.
+        let lagging = [
+            dev("a", 2, "enforce", t),
+            dev("b", 1, "enforce", t),
+            dev("c", 2, "enforce", t),
+        ];
+        assert!(!all_converged(&targets, &lagging, 2, "enforce"));
+        let done = [dev("a", 2, "enforce", t), dev("b", 2, "enforce", t)];
+        assert!(all_converged(&targets, &done, 2, "enforce"));
+        assert!(!all_converged(&targets, &done, 2, "audit"));
+    }
+
+    #[test]
+    fn only_accepted_check_in_requests_count() {
+        let before: BTreeMap<String, Option<String>> = [
+            ("a".to_owned(), Some("2026-12-10T10:00:00Z".to_owned())),
+            ("b".to_owned(), Some("2026-12-10T10:00:00Z".to_owned())),
+        ]
+        .into();
+        let now = [
+            dev("a", 1, "audit", "2026-12-10T10:00:30Z"),
+            dev("b", 1, "audit", "2026-12-10T10:00:30Z"),
+        ];
+        // `b` was rejected: its periodic check-in is not counted.
+        let accepted: std::collections::BTreeSet<String> = ["a".to_owned()].into();
+        assert_eq!(checked_in_again(&accepted, &before, &now), 1);
+    }
+
+    #[test]
+    fn console_check_publishes_only_to_the_development_group() {
+        assert_eq!(publish_target_error(DEV_GROUP), None);
+        let err = publish_target_error("019a0000-0000-7000-8000-00000000ffff").unwrap();
+        assert!(err.contains("not published"), "{err}");
     }
 
     #[test]
@@ -1778,6 +2406,7 @@ mod tests {
                 pid: None,
                 dir: None,
                 code_hash: None,
+                enrolled_after: None,
             },
             members,
             up_seconds: None,

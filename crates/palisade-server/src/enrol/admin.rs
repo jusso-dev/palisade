@@ -635,6 +635,26 @@ async fn request_checkin(
         Ok(c) => c,
         Err(r) => return r.into_response(),
     };
+    // Unknown or revoked is a 404; a store fault is not an absent device.
+    match service.scoped_device(caller.tenant, id).await {
+        Ok(Some(d)) if !d.revoked => {}
+        Ok(_) => {
+            return Problem::for_status(StatusCode::NOT_FOUND)
+                .with_detail("active device not found")
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!(
+                event = "device.checkin_request_failed",
+                device = %id.0,
+                error = %e,
+                "cannot look up the device for a remote check-in"
+            );
+            return Problem::for_status(StatusCode::SERVICE_UNAVAILABLE)
+                .with_detail("the device store is unavailable")
+                .into_response();
+        }
+    }
     match service
         .queue_signed_command(
             caller.tenant,
@@ -660,9 +680,17 @@ async fn request_checkin(
             )
                 .into_response()
         }
-        Err(_) => Problem::for_status(StatusCode::NOT_FOUND)
-            .with_detail("active device not found")
-            .into_response(),
+        Err(e) => {
+            tracing::error!(
+                event = "device.checkin_request_failed",
+                device = %id.0,
+                error = %e,
+                "cannot queue a remote check-in"
+            );
+            Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_detail("cannot queue the check-in request")
+                .into_response()
+        }
     }
 }
 

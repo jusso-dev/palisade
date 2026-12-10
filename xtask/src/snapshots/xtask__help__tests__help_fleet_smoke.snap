@@ -13,7 +13,7 @@ Options:
           [default: 5]
 
       --out <dir>
-          Where to write the lab state, evidence and report
+          Where to write the lab state, evidence and report: empty, new, or an earlier smoke run's output (replaced)
           
           [default: target/fleet-smoke]
 

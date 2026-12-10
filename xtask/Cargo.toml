@@ -21,6 +21,11 @@ tempfile.workspace = true
 toml.workspace = true
 yaml-rust2.workspace = true
 
+# Lab secret files get a private DACL from creation on Windows (#240), as
+# the server's own secrets do.
+[target.'cfg(windows)'.dependencies]
+palisade-fileid = { workspace = true, features = ["file-security"] }
+
 [dev-dependencies]
 # `--help` snapshots (src/help.rs); already a workspace dev-dependency.
 insta.workspace = true

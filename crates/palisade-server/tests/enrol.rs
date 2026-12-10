@@ -844,6 +844,13 @@ async fn a_remote_console_requests_a_check_in_and_publishes_with_a_scoped_token(
     .await;
     assert_eq!(list.status, 200, "{}", list.body);
     assert_eq!(list.json()["devices"][0]["last_ip"], "127.0.0.1");
+
+    // A revoked device is absent (404), like an unknown one.
+    use palisade_server::enrol::EnrolStore as _;
+    assert!(env.dev.store.revoke_device(device));
+    let r = admin(post_with_headers(&path, b"", &bearer(&operator))).await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert!(r.body.contains("active device not found"), "{}", r.body);
 }
 
 #[tokio::test]

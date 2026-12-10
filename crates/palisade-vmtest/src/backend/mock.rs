@@ -392,12 +392,42 @@ impl MockVmBackend {
                     stderr: String::new(),
                 }
             }
-            "events" => {
-                let json =
-                    serde_json::to_string_pretty(&state.events).unwrap_or_else(|_| "[]".to_owned());
+            // The packaged CLI has no top-level `events`: fail as it would,
+            // so a scenario using it cannot pass on the mock alone.
+            "events" => ExecOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "error: unrecognized subcommand 'events'\n".to_owned(),
+            },
+            // `pal agent events tail --json`, as the packaged CLI takes it
+            // and in its reply shape: `{"events": [..]}` with each decision's
+            // `path`, and `block` for a denial.
+            "agent"
+                if request.args.get(1).map(String::as_str) == Some("events")
+                    && request.args.get(2).map(String::as_str) == Some("tail") =>
+            {
+                let events: Vec<serde_json::Value> = state
+                    .events
+                    .iter()
+                    .map(|ev| {
+                        let mut v = serde_json::to_value(ev).unwrap_or_default();
+                        if let Some(map) = v.as_object_mut() {
+                            map.insert("path".to_owned(), ev.target_path.clone().into());
+                            if ev.outcome == "deny" {
+                                map.insert("outcome".to_owned(), "block".into());
+                            }
+                        }
+                        v
+                    })
+                    .collect();
+                let json = serde_json::json!({
+                    "filter": "",
+                    "count": events.len(),
+                    "events": events,
+                });
                 ExecOutput {
                     exit_code: 0,
-                    stdout: json,
+                    stdout: json.to_string(),
                     stderr: String::new(),
                 }
             }

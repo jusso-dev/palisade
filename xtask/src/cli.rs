@@ -364,7 +364,8 @@ pub enum FleetCommand {
         /// Number of fake agents (1 to 50)
         #[arg(long, value_name = "n", default_value_t = 5)]
         count: u32,
-        /// Where to write the lab state, evidence and report
+        /// Where to write the lab state, evidence and report: empty, new, or an earlier smoke
+        /// run's output (replaced)
         #[arg(long, value_name = "dir", default_value = "target/fleet-smoke")]
         out: PathBuf,
     },

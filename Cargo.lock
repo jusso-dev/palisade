@@ -3504,6 +3504,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "insta",
+ "palisade-fileid",
  "palisade-vmtest",
  "proc-macro2",
  "serde",

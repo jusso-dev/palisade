@@ -799,9 +799,58 @@ fn a_scenario_runs_in_place_on_an_existing_vm() {
     let r = run_scenario_on(&scenario, &vm, &backend, &clock, &opts, &evidence);
     assert_eq!(r.status, ScenarioStatus::Passed, "{r:?}");
     assert!(r.kept_vm);
+    assert_eq!(r.evidence_error, None);
     assert!(evidence.join("agent.log").is_file());
     assert_eq!(backend.active_ids(), ["pal-fleet-01"]);
     assert!(backend.destroyed_ids().is_empty());
+    // An evidence path that is a regular file: the scenario still passes,
+    // and the failed collection is reported apart from the verdict.
+    // (Without its own `collect` step, which would fail the scenario.)
+    let mut no_collect = scenario.clone();
+    no_collect
+        .steps
+        .retain(|s| s.id.as_deref() != Some("collect-evidence"));
+    let blocked = dir.join("out/evidence/not-a-dir");
+    fs::write(&blocked, b"x").unwrap();
+    let r = run_scenario_on(&no_collect, &vm, &backend, &clock, &opts, &blocked);
+    assert_eq!(r.status, ScenarioStatus::Passed, "{r:?}");
+    assert!(r.evidence_error.is_some(), "{r:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_mock_answers_events_only_through_the_packaged_cli() {
+    // The packaged `pal.exe` has `agent events tail`, not `events`; the mock
+    // refuses the old form so a mock pass cannot hide it.
+    let dir = temp_dir("events-cli");
+    let backend = MockVmBackend::with_default_mode(MockEnforcementMode::Enforce);
+    let vm = backend
+        .create(&VmSpec::isolated(
+            "v",
+            "win11-24h2",
+            VmArch::X64,
+            dir.join("base.mock"),
+            dir.join("vms"),
+        ))
+        .unwrap();
+    backend.start(&vm).unwrap();
+    let pal = |args: &[&str]| {
+        backend
+            .exec(
+                &vm,
+                &ExecRequest::new(
+                    "pal.exe",
+                    args.iter().map(|a| (*a).to_owned()).collect(),
+                    ExecAs::PalAdmin,
+                ),
+            )
+            .unwrap()
+    };
+    assert_ne!(pal(&["events", "--json"]).exit_code, 0);
+    let tail = pal(&["agent", "events", "tail", "--json"]);
+    assert_eq!(tail.exit_code, 0);
+    let doc: serde_json::Value = serde_json::from_str(&tail.stdout).unwrap();
+    assert!(doc["events"].is_array(), "{doc}");
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -176,6 +176,11 @@ pub struct ServerState {
     /// remote server, to revoke on `down`. Not secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_hash: Option<String>,
+    /// The newest `enrolled_at` (server time) of any device the server had
+    /// before the lab provisioned, when it had any. `down` treats only
+    /// later enrolments of a lab hostname as the lab's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled_after: Option<String>,
 }
 
 /// `fleet.json`: everything `status`, `exec` and `down` need. No secrets:
@@ -211,12 +216,26 @@ impl LabState {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Writes `dir/fleet.json`.
+    /// Writes `dir/fleet.json` atomically: the new state goes to a sibling
+    /// file first and replaces the old one only once it is complete, so a
+    /// failed write leaves the previous state usable by `down`.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
+        use std::io::Write as _;
         let path = dir.join(STATE_FILE);
-        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text + "\n")
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        });
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot write {}: {e}", tmp.display()));
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("cannot replace {}: {e}", path.display())
+        })
     }
 }
 
@@ -234,10 +253,21 @@ pub fn read_secret_file(path: &Path, what: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-/// Writes `value` to `path`, readable by the owner only on Unix.
+/// Writes `value` to `path`, readable by its owner only: mode 0600 on Unix;
+/// on Windows a protected DACL (nothing inherited from the directory)
+/// granting only the current user and SYSTEM, in force from creation, as
+/// the server creates its own secret files.
 pub fn write_secret_file(path: &Path, value: &str) -> Result<(), String> {
     use std::io::Write as _;
     let _ = std::fs::remove_file(path);
+    let mut file = create_private(path)?;
+    file.write_all(value.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+#[cfg(not(windows))]
+fn create_private(path: &Path) -> Result<std::fs::File, String> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -245,12 +275,26 @@ pub fn write_secret_file(path: &Path, value: &str) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options
+    options
         .open(path)
-        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-    file.write_all(value.as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))
+}
+
+#[cfg(windows)]
+fn create_private(path: &Path) -> Result<std::fs::File, String> {
+    use palisade_fileid::file_security::{create_file_with_sddl, process_user_sid};
+    let account = process_user_sid()
+        .map_err(|e| format!("cannot secure {}: no user SID: {e}", path.display()))?;
+    create_file_with_sddl(path, &private_sddl(&account.to_string()))
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))
+}
+
+/// The SDDL of a lab secret file on Windows: owned by `account`, a
+/// protected DACL (`P`: no inherited entries) with full access for
+/// `account` and SYSTEM only.
+#[cfg(any(windows, test))]
+fn private_sddl(account: &str) -> String {
+    format!("O:{account}D:P(A;;FA;;;{account})(A;;FA;;;SY)")
 }
 
 /// Replaces every secret in `text` with `[REDACTED]`.
@@ -328,6 +372,34 @@ mod tests {
     }
 
     #[test]
+    fn windows_secret_files_inherit_nothing() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert_eq!(
+            private_sddl(sid),
+            "O:S-1-5-21-1-2-3-1001D:P(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FA;;;SY)"
+        );
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_previous_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = sample_state();
+        state.save(dir.path()).unwrap();
+        // The temporary sibling cannot be created: the save fails, and the
+        // previous state is still there and whole.
+        std::fs::create_dir(dir.path().join(format!("{STATE_FILE}.tmp"))).unwrap();
+        state.up_seconds = Some(1.0);
+        assert!(state.save(dir.path()).is_err());
+        let loaded = LabState::load(dir.path()).unwrap();
+        assert_eq!(loaded.up_seconds, None);
+        // Once the obstacle is gone, a save replaces it.
+        std::fs::remove_dir(dir.path().join(format!("{STATE_FILE}.tmp"))).unwrap();
+        state.save(dir.path()).unwrap();
+        assert_eq!(LabState::load(dir.path()).unwrap().up_seconds, Some(1.0));
+        assert!(!dir.path().join(format!("{STATE_FILE}.tmp")).exists());
+    }
+
+    #[test]
     fn secrets_are_redacted_and_kept_off_command_lines() {
         let code = "ABCD-EFGH-JKMN";
         assert_eq!(
@@ -338,9 +410,8 @@ mod tests {
         assert!(check_argv(&[format!("ENROLL_TOKEN={code}")], &[code]).is_err());
     }
 
-    #[test]
-    fn the_state_holds_no_secret() {
-        let state = LabState {
+    fn sample_state() -> LabState {
+        LabState {
             network: NetworkProfile::Nat,
             backend: "mock".into(),
             fake_agents: false,
@@ -351,6 +422,7 @@ mod tests {
                 pid: None,
                 dir: None,
                 code_hash: Some("00".repeat(32)),
+                enrolled_after: None,
             },
             members: vec![Member {
                 hostname: hostname(1),
@@ -360,7 +432,12 @@ mod tests {
                 agent_pid: None,
             }],
             up_seconds: None,
-        };
+        }
+    }
+
+    #[test]
+    fn the_state_holds_no_secret() {
+        let state = sample_state();
         let dir = tempfile::tempdir().unwrap();
         state.save(dir.path()).unwrap();
         assert_eq!(LabState::load(dir.path()).unwrap(), state);

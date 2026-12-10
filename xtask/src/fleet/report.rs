@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use super::api::Device;
-use super::{LabState, Member};
+use super::{LabState, Member, ServerState};
 
 /// One `status` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,15 +28,32 @@ pub struct Row {
     pub online: bool,
 }
 
-/// The device the lab knows as `member`: by device ID once known, else by
-/// hostname (the newest non-revoked enrolment).
-pub fn match_device<'a>(member: &Member, devices: &'a [Device]) -> Option<&'a Device> {
+/// Whether `device` is an enrolment the lab made for `member`: its
+/// hostname, in the lab's group (when known), enrolled after the newest
+/// device the server had when the lab started. A same-named device of
+/// another lab, or one left from an earlier run, is not.
+pub fn lab_enrolment(member: &Member, server: &ServerState, device: &Device) -> bool {
+    device.hostname.eq_ignore_ascii_case(&member.hostname)
+        && (server.group.is_empty() || device.group_id == server.group)
+        && server
+            .enrolled_after
+            .as_ref()
+            .is_none_or(|after| device.enrolled_at > *after)
+}
+
+/// The device the lab knows as `member`: by device ID once known, else its
+/// newest non-revoked [`lab_enrolment`].
+pub fn match_device<'a>(
+    member: &Member,
+    server: &ServerState,
+    devices: &'a [Device],
+) -> Option<&'a Device> {
     if let Some(id) = &member.device_id {
         return devices.iter().find(|d| &d.device_id == id);
     }
     devices
         .iter()
-        .filter(|d| !d.revoked && d.hostname.eq_ignore_ascii_case(&member.hostname))
+        .filter(|d| !d.revoked && lab_enrolment(member, server, d))
         .max_by(|a, b| a.enrolled_at.cmp(&b.enrolled_at))
 }
 
@@ -53,7 +70,7 @@ pub fn rows(
         .members
         .iter()
         .map(|m| {
-            let device = match_device(m, devices);
+            let device = match_device(m, &state.server, devices);
             Row {
                 hostname: m.hostname.clone(),
                 device_id: device.map_or_else(dash, |d| d.device_id.clone()),
@@ -149,6 +166,8 @@ pub struct VmOutcome {
     pub seconds: f64,
     /// The evidence folder, relative to the report.
     pub evidence: String,
+    /// Why collecting the evidence failed, apart from the verdict.
+    pub evidence_error: Option<String>,
 }
 
 /// The `exec` report.
@@ -184,14 +203,17 @@ pub fn exec_markdown(report: &ExecReport<'_>) -> String {
     let _ = writeln!(out, "| Passed | {passed} of {} |\n", report.outcomes.len());
     let _ = writeln!(out, "| VM | Result | Time | Evidence |\n|---|---|---|---|");
     for o in &report.outcomes {
+        let evidence = match (&o.evidence_error, o.evidence.is_empty()) {
+            (Some(e), _) => format!("not collected: {}", one_line(e)),
+            (None, true) => "-".to_owned(),
+            (None, false) => format!("[{0}]({0})", o.evidence),
+        };
         let _ = writeln!(
             out,
-            "| `{}` | {} | {:.1} s | [{}]({}) |",
+            "| `{}` | {} | {:.1} s | {evidence} |",
             o.hostname,
-            o.status.replace('|', "\\|").replace('\n', " "),
+            one_line(&o.status),
             o.seconds,
-            o.evidence,
-            o.evidence
         );
     }
     out
@@ -235,10 +257,15 @@ pub fn console_markdown(server: &str, from: &str, checks: &[Check]) -> String {
             c.took
                 .map_or_else(|| "-".to_owned(), |t| format!("{t:.1} s")),
             if c.passed() { "pass" } else { "FAIL" },
-            c.detail.replace('|', "\\|")
+            one_line(&c.detail)
         );
     }
     out
+}
+
+/// `text` as one Markdown table cell: pipes escaped, line breaks spaces.
+fn one_line(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
 /// The path of `path` relative to `base`, with `/` separators, for links.
@@ -282,10 +309,11 @@ mod tests {
             server: ServerState {
                 admin_url: "https://localhost:8443".into(),
                 guest_url: "https://localhost:8443".into(),
-                group: crate::fleet::DEV_GROUP.into(),
+                group: "g".into(),
                 pid: None,
                 dir: None,
                 code_hash: None,
+                enrolled_after: None,
             },
             members: (1..=2)
                 .map(|i| Member {
@@ -307,14 +335,43 @@ mod tests {
             device("new", "pal-fleet-01", "2026-12-10T11:00:00.000000Z"),
         ];
         let s = state();
+        let srv = &s.server;
         assert_eq!(
-            match_device(&s.members[0], &devices).unwrap().device_id,
+            match_device(&s.members[0], srv, &devices)
+                .unwrap()
+                .device_id,
             "new"
         );
-        assert!(match_device(&s.members[1], &devices).is_none());
+        assert!(match_device(&s.members[1], srv, &devices).is_none());
         let mut pinned = s.members[0].clone();
         pinned.device_id = Some("old".into());
-        assert_eq!(match_device(&pinned, &devices).unwrap().device_id, "old");
+        assert_eq!(
+            match_device(&pinned, srv, &devices).unwrap().device_id,
+            "old"
+        );
+    }
+
+    #[test]
+    fn only_the_labs_own_enrolments_match() {
+        let mut s = state();
+        // The server already had a `pal-fleet-01` when the lab started.
+        s.server.enrolled_after = Some("2026-12-10T10:00:00.000000Z".into());
+        let before = device("before", "pal-fleet-01", "2026-12-10T10:00:00.000000Z");
+        let mut other_lab = device("other", "pal-fleet-01", "2026-12-10T11:00:00.000000Z");
+        other_lab.group_id = "another-group".into();
+        let ours = device("ours", "pal-fleet-01", "2026-12-10T12:00:00.000000Z");
+        let m = &s.members[0];
+        assert!(!lab_enrolment(m, &s.server, &before));
+        assert!(!lab_enrolment(m, &s.server, &other_lab));
+        assert!(lab_enrolment(m, &s.server, &ours));
+        // Before the new VM enrols, the old device is never selected.
+        assert!(match_device(m, &s.server, &[before.clone(), other_lab.clone()]).is_none());
+        assert_eq!(
+            match_device(m, &s.server, &[before, other_lab, ours])
+                .unwrap()
+                .device_id,
+            "ours"
+        );
     }
 
     #[test]
@@ -356,21 +413,37 @@ mod tests {
         let md = exec_markdown(&ExecReport {
             scenario: "block-fixture",
             state: &s,
-            outcomes: vec![VmOutcome {
-                hostname: "pal-fleet-01".into(),
-                status: "failed: a|b".into(),
-                passed: false,
-                seconds: 1.25,
-                evidence: "evidence/pal-fleet-01".into(),
-            }],
+            outcomes: vec![
+                VmOutcome {
+                    hostname: "pal-fleet-01".into(),
+                    status: "failed: a|b".into(),
+                    passed: false,
+                    seconds: 1.25,
+                    evidence: "evidence/pal-fleet-01".into(),
+                    evidence_error: None,
+                },
+                VmOutcome {
+                    hostname: "pal-fleet-02".into(),
+                    status: "passed".into(),
+                    passed: true,
+                    seconds: 1.0,
+                    evidence: "evidence/pal-fleet-02".into(),
+                    evidence_error: Some("creating evidence dir: File exists".into()),
+                },
+            ],
             seconds: 3.0,
             started: "2026-12-10T00:00:00Z".into(),
         });
         assert!(md.contains("| Network profile | `nat` |"));
-        assert!(md.contains("| VMs (N) | 1 |"));
+        assert!(md.contains("| VMs (N) | 2 |"));
         assert!(md.contains("| `fleet up` to all online | 42.0 s |"));
         assert!(md.contains("[evidence/pal-fleet-01](evidence/pal-fleet-01)"));
         assert!(md.contains("failed: a\\|b"));
+        // A pass with no evidence says so instead of linking an empty path.
+        assert!(
+            md.contains("| passed | 1.0 s | not collected: creating evidence dir: File exists |"),
+            "{md}"
+        );
     }
 
     #[test]
@@ -390,8 +463,20 @@ mod tests {
             ..ok.clone()
         };
         assert!(ok.passed() && !late.passed() && !never.passed());
-        let md = console_markdown("https://x", "host", &[ok, never]);
+        let multiline = Check {
+            detail: "GET /api/v1/devices: HTTP 502: <html>\r\n<body>bad|gateway</body>\n</html>"
+                .into(),
+            ..never.clone()
+        };
+        let md = console_markdown("https://x", "host", &[ok, never, multiline]);
         assert!(md.contains("| a | 60 s | 12.0 s | pass |"));
         assert!(md.contains("| - | FAIL |"));
+        // A multiline error stays in its own table row.
+        let rows: Vec<&str> = md.lines().filter(|l| l.starts_with("| a |")).collect();
+        assert_eq!(rows.len(), 3, "{md}");
+        assert!(
+            md.contains("HTTP 502: <html>  <body>bad\\|gateway</body> </html> |"),
+            "{md}"
+        );
     }
 }

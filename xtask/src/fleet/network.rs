@@ -50,6 +50,10 @@ pub fn check_profile(
     bootstrap: bool,
 ) -> Result<(), String> {
     match profile {
+        NetworkProfile::Nat if bridge.is_some() => Err(
+            "--bridge is for --network bridged or overlay: a `nat` guest joins no host network"
+                .to_owned(),
+        ),
         NetworkProfile::Nat if remote => Err(
             "--network nat reaches only a server on this host; use --network bridged or overlay for --server <url>"
                 .to_owned(),
@@ -99,8 +103,22 @@ pub fn hosts_script(name: &str, addr: IpAddr) -> String {
 }
 
 /// The guest script that blocks outbound traffic except to `allow`
-/// (bridged and overlay). The guest's own loopback stays open.
+/// (bridged and overlay). The guest's own loopback stays open, and replies
+/// to inbound management connections are stateful, so they need no rule.
+///
+/// Explicit outbound Allow rules override `DefaultOutboundAction Block`, so
+/// every enabled outbound Allow rule the image or the bootstrap hook left
+/// is disabled first, except [`KEPT_OUTBOUND_RULES`] (address
+/// configuration on the bridge). The lab's rule is then the only way to
+/// another host. DNS is not kept: the guest reaches the server by a hosts
+/// entry ([`hosts_script`]), and an overlay's resolvers, like the rest of
+/// its traffic, belong in `allow` (`--allow-egress`).
 pub fn egress_script(allow: &[String]) -> String {
+    let keep = KEPT_OUTBOUND_RULES
+        .iter()
+        .map(|n| format!("$_.Name -notlike {}", ps_quote(n)))
+        .collect::<Vec<_>>()
+        .join(" -and ");
     let list = allow
         .iter()
         .map(|a| ps_quote(a))
@@ -109,11 +127,31 @@ pub fn egress_script(allow: &[String]) -> String {
     format!(
         "$ErrorActionPreference = 'Stop'; \
          Set-NetFirewallProfile -All -Enabled True -DefaultOutboundAction Block; \
+         Get-NetFirewallRule -Direction Outbound -Action Allow -Enabled True \
+           | Where-Object {{ $_.Group -ne 'PalisadeFleetLab' -and {keep} }} | Disable-NetFirewallRule; \
          Get-NetFirewallRule -Group 'PalisadeFleetLab' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
          New-NetFirewallRule -Group 'PalisadeFleetLab' -DisplayName 'Palisade fleet lab: server and overlay' \
            -Direction Outbound -Action Allow -RemoteAddress @({list}) | Out-Null"
     )
 }
+
+/// The built-in outbound rules [`egress_script`] leaves enabled, by rule
+/// name (stable across Windows display languages): DHCP and IPv6 neighbour
+/// discovery, which address the guest on its bridge and reach no other
+/// network.
+pub const KEPT_OUTBOUND_RULES: &[&str] = &[
+    "CoreNet-DHCP-Out",
+    "CoreNet-DHCPV6-Out",
+    "CoreNet-ICMP6-NDS-Out",
+    "CoreNet-ICMP6-NDA-Out",
+    "CoreNet-ICMP6-RS-Out",
+    "CoreNet-ICMP6-LQ-Out",
+    "CoreNet-ICMP6-LR-Out",
+    "CoreNet-ICMP6-LR2-Out",
+    "CoreNet-ICMP6-LD-Out",
+    "CoreNet-ICMP6-PTB-Out",
+    "CoreNet-IGMP-Out",
+];
 
 /// The guest script that renames the computer (applied on the next boot).
 pub fn rename_script(hostname: &str) -> String {
@@ -147,10 +185,18 @@ pub fn enrol_script(server: &str, pin: &str, code_file: &str) -> String {
 }
 
 /// The guest script that removes the bootstrap environment (and with it the
-/// registration code) once the device has enrolled. The service keeps
-/// running on its stored identity.
+/// registration code) once the device has enrolled, then checks it is gone.
+/// An entry that is already absent is success; a failed removal fails the
+/// script. The service keeps running on its stored identity.
 pub fn clear_enrol_script() -> String {
-    r"Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\PalisadeAgent' -Name Environment -ErrorAction SilentlyContinue; exit 0".to_owned()
+    let key = r"HKLM:\SYSTEM\CurrentControlSet\Services\PalisadeAgent";
+    format!(
+        "$ErrorActionPreference = 'Stop'; $key = '{key}'; \
+         if ($null -ne (Get-Item -LiteralPath $key).GetValue('Environment')) \
+         {{ Remove-ItemProperty -LiteralPath $key -Name Environment }}; \
+         if ($null -ne (Get-Item -LiteralPath $key).GetValue('Environment')) \
+         {{ throw 'the bootstrap environment (and its registration code) is still set' }}"
+    )
 }
 
 /// The guest script that prints the installed agent's version.
@@ -195,6 +241,8 @@ mod tests {
     fn profiles_need_what_they_use() {
         use NetworkProfile::*;
         assert!(check_profile(Nat, false, None, false).is_ok());
+        // A bridge would give a `nat` guest a LAN NIC without the egress rules.
+        assert!(check_profile(Nat, false, Some("br0"), false).is_err());
         assert!(check_profile(Nat, true, None, false).is_err());
         assert!(check_profile(Bridged, true, None, false).is_err());
         assert!(check_profile(Bridged, true, Some("br0"), false).is_ok());
@@ -223,6 +271,20 @@ mod tests {
         let egress = egress_script(&["192.0.2.10".into(), "100.64.0.0/10".into()]);
         assert!(egress.contains("-DefaultOutboundAction Block"));
         assert!(egress.contains("@('192.0.2.10','100.64.0.0/10')"));
+        // Pre-existing outbound Allow rules are disabled before the lab's
+        // rule goes in, or they would override the default block.
+        let disable = egress.find("Disable-NetFirewallRule").unwrap();
+        let add = egress.find("New-NetFirewallRule").unwrap();
+        assert!(disable < add, "{egress}");
+        assert!(egress.contains("-Direction Outbound -Action Allow -Enabled True"));
+        assert!(egress.contains("$_.Group -ne 'PalisadeFleetLab'"));
+        assert!(egress.contains("$_.Name -notlike 'CoreNet-DHCP-Out'"));
+        assert!(!KEPT_OUTBOUND_RULES.iter().any(|r| r.contains("DNS")));
+        // Clearing the bootstrap environment verifies it, and fails loudly.
+        let clear = clear_enrol_script();
+        assert!(clear.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(clear.contains("throw"));
+        assert!(!clear.contains("SilentlyContinue") && !clear.contains("exit 0"));
         assert!(
             hosts_script(LAB_SERVER_NAME, IpAddr::V4(GUEST_SERVER_ADDR))
                 .contains("'10.0.2.100 palisade-lab'")

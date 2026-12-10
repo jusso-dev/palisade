@@ -171,8 +171,9 @@ struct DevLab {
     /// behind one NAT address, or many fake agents on one host, raises it (#240).
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=100_000))]
     enrol_rate: Option<u32>,
-    /// The check-in interval sent to agents, in seconds (default 60).
-    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(5..=86_400))]
+    /// The check-in interval sent to agents, in seconds (default 60). At
+    /// least 10, the protocol minimum agents clamp to.
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(10..=86_400))]
     checkin_interval: Option<u32>,
 }
 
@@ -1400,6 +1401,24 @@ mod tests {
     fn missing_config_is_reported() {
         let e = load(None).unwrap_err();
         assert!(e[0].contains("--config"), "{e:?}");
+    }
+
+    #[test]
+    fn the_checkin_interval_is_at_least_the_protocol_minimum() {
+        use clap::Parser as _;
+        let parse = |secs: &str| {
+            Cli::try_parse_from([
+                "palisade-server",
+                "dev-server",
+                "d",
+                "--checkin-interval",
+                secs,
+            ])
+        };
+        assert!(parse("9").is_err());
+        assert!(parse("5").is_err());
+        assert!(parse("10").is_ok());
+        assert!(parse("15").is_ok());
     }
 
     #[test]

@@ -178,6 +178,9 @@ impl Client {
 
     fn curl_args(&self, method: &str, path: &str, has_body: bool) -> Vec<String> {
         let mut args = vec![
+            // First, or curl reads the operator's `.curlrc`, which could
+            // turn off TLS verification for these bearer requests.
+            "--disable".to_owned(),
             "--silent".to_owned(),
             "--show-error".to_owned(),
             "--max-time".to_owned(),
@@ -316,7 +319,7 @@ impl Client {
             404 | 405 => Ok(None),
             other => Err(format!(
                 "POST /api/v1/dev/policy: HTTP {other}: {}",
-                text.trim()
+                super::redact(text.trim(), &[&self.token])
             )),
         }
     }
@@ -396,8 +399,10 @@ mod tests {
         );
         assert!(args.windows(2).any(|w| w == ["--config", "-"]));
         assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
-        // TLS is never switched off.
+        // TLS is never switched off, not even by a `.curlrc`: `--disable`
+        // must be the very first argument to take effect.
         assert!(!args.iter().any(|a| a == "-k" || a == "--insecure"));
+        assert_eq!(args.first().map(String::as_str), Some("--disable"));
         let config = curl_config(&client.token, Some(r#"{"a":"b\c"}"#));
         assert!(config.contains("Authorization: Bearer pal_dev_secret123"));
         assert!(
