@@ -2358,6 +2358,71 @@ impl RbacStore {
         self.lock().bindings.remove(binding_id).is_some()
     }
 
+    /// Atomically replaces every binding of `principal_id` in `tenant_id`
+    /// whose source is `source` (directory-managed: [`BindingSource::Idp`] or
+    /// [`BindingSource::Scim`]) with `bindings` (#204). Manual bindings are
+    /// never touched. Each new binding's role must be visible to its scope
+    /// tenant. Returns the stored bindings.
+    pub fn replace_managed_bindings(
+        &self,
+        principal_id: &str,
+        tenant_id: &str,
+        source: BindingSource,
+        bindings: Vec<RoleBinding>,
+        tenant_ancestors: &BTreeSet<String>,
+    ) -> Result<Vec<RoleBinding>, RbacError> {
+        if source == BindingSource::Manual {
+            return Err(RbacError::NotFound(
+                "manual bindings cannot be replaced by directory sync".to_owned(),
+            ));
+        }
+        let mut guard = self.lock();
+        let mut resolved = Vec::with_capacity(bindings.len());
+        for mut b in bindings {
+            if b.principal_id != principal_id || b.source != source {
+                return Err(RbacError::NotFound(
+                    "managed binding does not match its principal or source".to_owned(),
+                ));
+            }
+            let role = guard
+                .roles
+                .get(&b.role_id)
+                .filter(|r| {
+                    r.enabled && role_visible_to_tenant(r, &b.scope.tenant_id, tenant_ancestors)
+                })
+                .or_else(|| {
+                    guard.roles.values().find(|r| {
+                        r.enabled
+                            && role_visible_to_tenant(r, &b.scope.tenant_id, tenant_ancestors)
+                            && r.name.eq_ignore_ascii_case(&b.role_id)
+                    })
+                })
+                .ok_or_else(|| RbacError::NotFound(format!("role {} not found", b.role_id)))?;
+            b.role_id = role.id.clone();
+            resolved.push(b);
+        }
+        guard.bindings.retain(|_, b| {
+            !(b.principal_id == principal_id
+                && b.scope.tenant_id == tenant_id
+                && b.source == source)
+        });
+        for b in &resolved {
+            guard.bindings.insert(b.id.clone(), b.clone());
+        }
+        Ok(resolved)
+    }
+
+    /// Lists every binding held by `principal_id`.
+    #[must_use]
+    pub fn bindings_for_principal(&self, principal_id: &str) -> Vec<RoleBinding> {
+        self.lock()
+            .bindings
+            .values()
+            .filter(|b| b.principal_id == principal_id)
+            .cloned()
+            .collect()
+    }
+
     /// Lists all role bindings for a tenant.
     #[must_use]
     pub fn list_bindings(&self, tenant_id: &str) -> Vec<RoleBinding> {

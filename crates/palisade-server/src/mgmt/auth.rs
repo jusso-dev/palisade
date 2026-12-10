@@ -1590,6 +1590,234 @@ impl AuthStore {
         Ok(())
     }
 
+    /// Creates or updates a directory-managed account (SSO JIT or SCIM, #204).
+    ///
+    /// Directory accounts have no usable local password: their hash is a
+    /// fresh Argon2id hash of 256 random bits that is immediately discarded,
+    /// so local password login can never succeed for them. Returns the
+    /// stored account. Break-glass and instance-operator flags are never set
+    /// by directory provisioning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_directory_user(
+        &self,
+        id: Option<&str>,
+        new_id: Uuid7,
+        tenant_id: &str,
+        username: &str,
+        email: &str,
+        display_name: &str,
+        active: bool,
+    ) -> Result<UserAccount, AuthError> {
+        let username_norm = username.trim().to_ascii_lowercase();
+        if username_norm.is_empty() || username_norm.len() > 256 {
+            return Err(AuthError::NotFound("invalid username".to_owned()));
+        }
+        let mut guard = self.lock();
+        if let Some(existing_id) = id {
+            if guard.users.values().any(|u| {
+                u.tenant_id == tenant_id && u.username_norm == username_norm && u.id != existing_id
+            }) {
+                return Err(AuthError::DuplicateUser(username.to_owned()));
+            }
+            let user = guard
+                .users
+                .get_mut(existing_id)
+                .filter(|u| u.tenant_id == tenant_id)
+                .ok_or_else(|| AuthError::NotFound("user not found".to_owned()))?;
+            user.username = username.trim().to_owned();
+            user.username_norm = username_norm;
+            user.email = email.trim().to_owned();
+            user.display_name = display_name.trim().to_owned();
+            user.status = if active {
+                AccountStatus::Active
+            } else {
+                AccountStatus::Disabled
+            };
+            user.revision += 1;
+            return Ok(user.clone());
+        }
+        if guard
+            .users
+            .values()
+            .any(|u| u.tenant_id == tenant_id && u.username_norm == username_norm)
+        {
+            return Err(AuthError::DuplicateUser(username.to_owned()));
+        }
+        drop(guard);
+        let unusable = random_token_256().map_err(AuthError::Internal)?;
+        let hash = hash_password(&unusable, self.params).map_err(AuthError::Internal)?;
+        let account = UserAccount {
+            id: new_id.to_string(),
+            tenant_id: tenant_id.to_owned(),
+            username: username.trim().to_owned(),
+            username_norm,
+            email: email.trim().to_owned(),
+            display_name: display_name.trim().to_owned(),
+            password_hash: hash,
+            status: if active {
+                AccountStatus::Active
+            } else {
+                AccountStatus::Disabled
+            },
+            is_break_glass: false,
+            is_instance_operator: false,
+            force_password_change: false,
+            password_history: Vec::new(),
+            last_login_secs: None,
+            expires_at_secs: None,
+            revision: 1,
+        };
+        let mut guard = self.lock();
+        if guard
+            .users
+            .values()
+            .any(|u| u.tenant_id == tenant_id && u.username_norm == account.username_norm)
+        {
+            return Err(AuthError::DuplicateUser(username.to_owned()));
+        }
+        guard.users.insert(account.id.clone(), account.clone());
+        Ok(account)
+    }
+
+    /// Sets an account's status; disabling revokes every active session
+    /// immediately (SCIM `active=false`, #204). Returns revoked session count.
+    pub fn set_user_active(
+        &self,
+        user_id: &str,
+        active: bool,
+        now_secs: i64,
+    ) -> Result<usize, AuthError> {
+        let mut guard = self.lock();
+        let user = guard
+            .users
+            .get_mut(user_id)
+            .ok_or_else(|| AuthError::NotFound("user not found".to_owned()))?;
+        user.status = if active {
+            AccountStatus::Active
+        } else {
+            AccountStatus::Disabled
+        };
+        user.revision += 1;
+        let mut revoked = 0usize;
+        if !active {
+            for s in guard.sessions.values_mut() {
+                if s.user_id == user_id && s.revoked_at_secs.is_none() {
+                    s.revoked_at_secs = Some(now_secs);
+                    revoked += 1;
+                }
+            }
+        }
+        Ok(revoked)
+    }
+
+    /// Deletes a directory-managed account and revokes its sessions.
+    pub fn delete_user(&self, user_id: &str, now_secs: i64) -> bool {
+        let mut guard = self.lock();
+        let Some(user) = guard.users.get(user_id) else {
+            return false;
+        };
+        if user.is_break_glass || user.is_instance_operator {
+            return false;
+        }
+        guard.users.remove(user_id);
+        guard.mfa_factors.retain(|_, f| f.user_id != user_id);
+        for s in guard.sessions.values_mut() {
+            if s.user_id == user_id && s.revoked_at_secs.is_none() {
+                s.revoked_at_secs = Some(now_secs);
+            }
+        }
+        true
+    }
+
+    /// Finds a user by tenant and username (case-insensitive).
+    #[must_use]
+    pub fn find_user(&self, tenant_id: &str, username: &str) -> Option<UserAccount> {
+        let norm = username.trim().to_ascii_lowercase();
+        self.lock()
+            .users
+            .values()
+            .find(|u| u.tenant_id == tenant_id && u.username_norm == norm)
+            .cloned()
+    }
+
+    /// Issues a console session after a verified SSO login (#204).
+    ///
+    /// `auth_time_secs` is the IdP's authentication time (OIDC `auth_time`
+    /// or SAML `AuthnInstant`), so step-up checks reflect when the user last
+    /// actually authenticated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_sso_session(
+        &self,
+        user_id: &str,
+        method: AuthMethod,
+        auth_time_secs: i64,
+        client_ip: &str,
+        user_agent: &str,
+        idle_timeout_secs: i64,
+        absolute_timeout_secs: i64,
+        session_id: Uuid7,
+        now_secs: i64,
+    ) -> Result<IssuedSession, AuthError> {
+        if !matches!(method, AuthMethod::Oidc | AuthMethod::Saml) {
+            return Err(AuthError::Internal("not an SSO method"));
+        }
+        let raw_session_token = random_token_256().map_err(AuthError::Internal)?;
+        let raw_csrf_token = random_token_256().map_err(AuthError::Internal)?;
+        let token_hash = sha256_hex(&raw_session_token);
+        let mut guard = self.lock();
+        let user = guard
+            .users
+            .get_mut(user_id)
+            .filter(|u| u.status == AccountStatus::Active)
+            .ok_or(AuthError::InvalidCredentials)?;
+        if user.expires_at_secs.is_some_and(|exp| now_secs >= exp) {
+            return Err(AuthError::InvalidCredentials);
+        }
+        user.last_login_secs = Some(now_secs);
+        let record = SessionRecord {
+            id: session_id.to_string(),
+            tenant_id: user.tenant_id.clone(),
+            user_id: user.id.clone(),
+            token_hash: token_hash.clone(),
+            csrf_token_hash: sha256_hex(&raw_csrf_token),
+            auth_method: method,
+            auth_time_secs: auth_time_secs.min(now_secs),
+            last_active_secs: now_secs,
+            idle_expires_secs: now_secs.saturating_add(idle_timeout_secs),
+            absolute_expires_secs: now_secs.saturating_add(absolute_timeout_secs),
+            client_ip: client_ip.to_owned(),
+            user_agent_hash: sha256_hex(user_agent),
+            revoked_at_secs: None,
+        };
+        let summary = summarize_session(&record);
+        guard.sessions_by_hash.insert(token_hash, record.id.clone());
+        guard.sessions.insert(record.id.clone(), record);
+        Ok(IssuedSession {
+            summary,
+            raw_session_token,
+            raw_csrf_token,
+        })
+    }
+
+    /// Refreshes `auth_time_secs` on a session after an SSO re-authentication
+    /// (`prompt=login` / `max_age`) for the same user (#204).
+    pub fn step_up_session_sso(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        auth_time_secs: i64,
+        now_secs: i64,
+    ) -> Result<(), AuthError> {
+        let mut guard = self.lock();
+        let sess = guard
+            .sessions
+            .get_mut(session_id)
+            .filter(|s| s.user_id == user_id && s.revoked_at_secs.is_none())
+            .ok_or(AuthError::SessionInvalid("invalid session"))?;
+        sess.auth_time_secs = auth_time_secs.min(now_secs);
+        Ok(())
+    }
+
     /// Revokes one session by ID.
     pub fn revoke_session(&self, session_id: &str, now_secs: i64) -> bool {
         let mut guard = self.lock();
