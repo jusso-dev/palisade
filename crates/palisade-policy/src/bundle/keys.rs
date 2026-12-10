@@ -239,6 +239,13 @@ pub const KEYS: &[Key] = &[
     k2(903, "control_flow_guard"), k2(904, "shellcode_api_guard"), k2(905, "dynamic_code_prohibit"), k2(906, "signed_images_only"), k2(907, "block_remote_images"),
     k2(908, "block_low_integrity_images"), k2(909, "child_process_block"), k2(910, "image_hijack_detect"), k2(911, "kill_on_ban"), k2(912, "process_create"),
     k2(913, "remote_thread_create"), k2(914, "file_delete"), k2(915, "file_write"), k2(916, "image_map"),
+    k2(917, "office_macro"), k2(918, "office_macro_policy"), k2(919, "builtin_macro_pack"), k2(920, "block_from_internet_origin"), k2(921, "trusted_publishers"),
+    k2(922, "publisher_review_days"), k2(923, "sha256_thumbprint"), k2(924, "review_owner"), k2(925, "reviewed_on"), k2(926, "office_version"),
+    k2(927, "defaults"), k2(928, "apps"), k2(929, "vba_off"), k2(930, "require_v3_signatures"), k2(931, "block_xlm_macros"),
+    k2(932, "macro_runtime_scan"), k2(933, "vba_warnings"), k2(934, "block_internet_macros"), k2(935, "disable_trusted_locations"), k2(936, "block_network_trusted_locations"),
+    k2(937, "disable_unsigned_addins"), k2(938, "no_trust_bar_for_unsigned"), k2(939, "packager_prompt"), k2(940, "unmanaged"), k2(941, "disable_all"),
+    k2(942, "disable_except_signed"), k2(943, "disable_with_notification"), k2(944, "disallow"), k2(945, "word_processor"), k2(946, "spreadsheet"),
+    k2(947, "presentation"), k2(948, "database"), k2(949, "diagramming"), k2(950, "desktop_publishing"), k2(951, "mail_client"),
     k(-1, "description"), k(-2, "hidden"), k(-3, "category_path"), k(-4, "version"), k(-5, "allow_child_suppress"),
 ];
 

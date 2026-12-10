@@ -3213,6 +3213,21 @@
       },
       "type": "object"
     },
+    "Managed": {
+      "description": "A setting that Palisade either leaves alone or turns on (#101).",
+      "oneOf": [
+        {
+          "const": "unmanaged",
+          "description": "Not managed by Palisade.",
+          "type": "string"
+        },
+        {
+          "const": "enabled",
+          "description": "Enforced on.",
+          "type": "string"
+        }
+      ]
+    },
     "Match": {
       "description": "A condition tree (#33).\n\nEach node is an object with exactly one key: `all`, `any`, `not`,\n`criterion` or `ref`.",
       "oneOf": [
@@ -3906,6 +3921,160 @@
       ],
       "type": "string"
     },
+    "OfficeAppMacroSettings": {
+      "additionalProperties": false,
+      "description": "Macro settings for one office suite application (#101).",
+      "properties": {
+        "block_internet_macros": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Block macros in files carrying an internet-zone Mark-of-the-Web."
+        },
+        "block_network_trusted_locations": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Disallow Trusted Locations on network shares."
+        },
+        "disable_trusted_locations": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Disable every Trusted Location."
+        },
+        "disable_unsigned_addins": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Require add-ins to be signed by a trusted publisher."
+        },
+        "no_trust_bar_for_unsigned": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Hide the message bar that lets users enable unsigned or untrusted-publisher content (ISM-1675)."
+        },
+        "packager_prompt": {
+          "$ref": "#/$defs/PackagerPrompt",
+          "default": "unmanaged",
+          "description": "OLE package activation prompt."
+        },
+        "vba_warnings": {
+          "$ref": "#/$defs/VbaWarnings",
+          "default": "unmanaged",
+          "description": "VBA macro notification setting."
+        }
+      },
+      "type": "object"
+    },
+    "OfficeMacroPolicyMode": {
+      "description": "How the agent treats `office_macro_policy` (#101).",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Neither read nor written.",
+          "type": "string"
+        },
+        {
+          "const": "audit_only",
+          "description": "Report drift from the desired values without writing them.",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Write the desired values into each user's policy hive at logon.",
+          "type": "string"
+        }
+      ]
+    },
+    "OfficeMacroPolicySettings": {
+      "additionalProperties": false,
+      "description": "Optional management of the office suite's macro policy values (`scripts.office_macro_policy`, #101).",
+      "properties": {
+        "apps": {
+          "additionalProperties": {
+            "$ref": "#/$defs/OfficeAppMacroSettings"
+          },
+          "description": "Per-application overrides of `defaults` (managed fields replace the default).",
+          "type": "object"
+        },
+        "block_xlm_macros": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Prevent the spreadsheet from running XLM (4.0) macros."
+        },
+        "defaults": {
+          "$ref": "#/$defs/OfficeAppMacroSettings",
+          "default": {
+            "block_internet_macros": "unmanaged",
+            "block_network_trusted_locations": "unmanaged",
+            "disable_trusted_locations": "unmanaged",
+            "disable_unsigned_addins": "unmanaged",
+            "no_trust_bar_for_unsigned": "unmanaged",
+            "packager_prompt": "unmanaged",
+            "vba_warnings": "unmanaged"
+          },
+          "description": "Settings applied to every application that supports them."
+        },
+        "macro_runtime_scan": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Scan every document's macros at runtime through AMSI (ISM-1672)."
+        },
+        "mode": {
+          "$ref": "#/$defs/OfficeMacroPolicyMode",
+          "default": "off",
+          "description": "Whether the agent audits or enforces the values (default `off`)."
+        },
+        "office_version": {
+          "default": "16.0",
+          "description": "Office suite version subkey (default `16.0`).",
+          "maxLength": 8,
+          "minLength": 3,
+          "type": "string"
+        },
+        "require_v3_signatures": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Only trust VBA macros that use V3 signatures (ISM-1891)."
+        },
+        "vba_off": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Turn VBA off for every office suite application (ISM-1671)."
+        }
+      },
+      "type": "object"
+    },
+    "OfficeMacroSettings": {
+      "additionalProperties": false,
+      "description": "Runtime controls for the `office_macro` pseudo-type (`scripts.office_macro`, #101).",
+      "properties": {
+        "block_from_internet_origin": {
+          "default": true,
+          "description": "Block macros from documents with an internet origin (Mark-of-the-Web\nzone 3 or 4, or a Palisade internet origin) unless signed by a trusted publisher.",
+          "type": "boolean"
+        },
+        "builtin_macro_pack": {
+          "default": true,
+          "description": "Enable the built-in macro behaviour content pack.",
+          "type": "boolean"
+        },
+        "publisher_review_days": {
+          "default": 365,
+          "description": "Days between trusted publisher reviews (1 to 365, default 365).",
+          "format": "uint16",
+          "maximum": 365,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "trusted_publishers": {
+          "description": "Publishers whose signed macros are trusted (ISM-1674, ISM-1676).",
+          "items": {
+            "$ref": "#/$defs/TrustedMacroPublisher"
+          },
+          "maxItems": 256,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "OnBattery": {
       "description": "What background work does when the device is on battery below 20%.",
       "oneOf": [
@@ -4251,6 +4420,26 @@
         "dn"
       ],
       "type": "object"
+    },
+    "PackagerPrompt": {
+      "description": "OLE package activation prompt (`packager_prompt`, #101, ISM-1542).",
+      "oneOf": [
+        {
+          "const": "unmanaged",
+          "description": "Not managed by Palisade.",
+          "type": "string"
+        },
+        {
+          "const": "prompt",
+          "description": "Prompt before activating an OLE package (value 1).",
+          "type": "string"
+        },
+        {
+          "const": "disallow",
+          "description": "Never activate OLE packages (value 2).",
+          "type": "string"
+        }
+      ]
     },
     "PerfBudgets": {
       "additionalProperties": false,
@@ -6582,6 +6771,36 @@
           },
           "description": "Windows Installer (`.msi`/`.msp`/`.mst`/`.msu`) settings (#98)."
         },
+        "office_macro": {
+          "$ref": "#/$defs/OfficeMacroSettings",
+          "default": {
+            "block_from_internet_origin": true,
+            "builtin_macro_pack": true,
+            "publisher_review_days": 365
+          },
+          "description": "Runtime controls for the `office_macro` pseudo-type (#101)."
+        },
+        "office_macro_policy": {
+          "$ref": "#/$defs/OfficeMacroPolicySettings",
+          "default": {
+            "block_xlm_macros": "unmanaged",
+            "defaults": {
+              "block_internet_macros": "unmanaged",
+              "block_network_trusted_locations": "unmanaged",
+              "disable_trusted_locations": "unmanaged",
+              "disable_unsigned_addins": "unmanaged",
+              "no_trust_bar_for_unsigned": "unmanaged",
+              "packager_prompt": "unmanaged",
+              "vba_warnings": "unmanaged"
+            },
+            "macro_runtime_scan": "unmanaged",
+            "mode": "off",
+            "office_version": "16.0",
+            "require_v3_signatures": "unmanaged",
+            "vba_off": "unmanaged"
+          },
+          "description": "Optional management of the office suite's macro policy values (#101)."
+        },
         "open_as_executable_processes": {
           "description": "Additional processor image names subject to `read_as_execute` interception.",
           "items": {
@@ -7211,6 +7430,43 @@
         }
       ]
     },
+    "TrustedMacroPublisher": {
+      "additionalProperties": false,
+      "description": "A trusted macro publisher approved by policy (#101, ISM-1676).",
+      "properties": {
+        "name": {
+          "description": "Display name of the publisher.",
+          "type": "string"
+        },
+        "review_owner": {
+          "description": "Person or team accountable for the publisher.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reviewed_on": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcDate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Date the publisher was last reviewed."
+        },
+        "sha256_thumbprint": {
+          "description": "SHA-256 thumbprint of the publisher's signing certificate (64 hex digits).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sha256_thumbprint"
+      ],
+      "type": "object"
+    },
     "UiSettings": {
       "additionalProperties": false,
       "description": "User-interface presentation settings on the endpoint (#222).",
@@ -7726,6 +7982,31 @@
       "description": "A UUID version 7 in canonical lowercase form.",
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
       "type": "string"
+    },
+    "VbaWarnings": {
+      "description": "VBA macro notification setting (`vba_warnings`, #101).",
+      "oneOf": [
+        {
+          "const": "unmanaged",
+          "description": "Not managed by Palisade.",
+          "type": "string"
+        },
+        {
+          "const": "disable_all",
+          "description": "Disable all macros without notification (value 4).",
+          "type": "string"
+        },
+        {
+          "const": "disable_except_signed",
+          "description": "Disable all macros except digitally signed macros (value 3).",
+          "type": "string"
+        },
+        {
+          "const": "disable_with_notification",
+          "description": "Disable all macros with notification (value 2).",
+          "type": "string"
+        }
+      ]
     },
     "VdiIdentityMode": {
       "description": "How the server manages device records for VDI clones (#68).",

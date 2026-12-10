@@ -223,6 +223,11 @@ const OSQUERY_REPLY_SEEDS: Seed = Seed {
     name: "write_osquery_reply_fuzz_seeds",
 };
 
+const VBA_SEEDS: Seed = Seed {
+    test: "fuzz_seeds",
+    name: "write_vba_fuzz_seeds",
+};
+
 const KERNEL_SEEDS: Seed = Seed {
     test: "telemetry",
     name: "write_kernel_fuzz_seeds",
@@ -485,6 +490,11 @@ pub const PROJECTS: &[Project] = &[
                 name: "fuzz_child_cmdline_normalize",
                 dict: None,
                 seeds: &[CMDLINE_SEEDS],
+            },
+            Target {
+                name: "fuzz_vba_normalize",
+                dict: None,
+                seeds: &[VBA_SEEDS],
             },
         ],
     },

@@ -157,8 +157,14 @@ pub struct ContentEvaluation {
     pub action: Option<ContentRuleAction>,
     /// IDs of every matching rule.
     pub matched_rule_ids: Vec<String>,
+    /// IDs of the matching rules whose action is `block`, taken from the
+    /// rules that actually matched (a disabled rule sharing an ID never counts).
+    pub block_rule_ids: Vec<String>,
     /// SHA-256 hex digest of the normalised buffer.
     pub normalised_sha256: String,
+    /// Whether the buffer exceeded the normaliser's byte limit, so its tail
+    /// was not scanned.
+    pub truncated: bool,
 }
 
 /// Bounded, non-executing PowerShell content normaliser (#96).
@@ -239,6 +245,7 @@ pub fn evaluate_content_rules(
     let normalized = normalize_powershell_content(content);
     let digest = sha256_hex(&normalized);
     let mut matched = Vec::new();
+    let mut block_rule_ids = Vec::new();
     let mut has_block = false;
     let mut has_audit = false;
     let mut has_allow = false;
@@ -250,7 +257,10 @@ pub fn evaluate_content_rules(
         if matcher_matches(&rule.matcher, &normalized, &digest) {
             matched.push(rule.id.clone());
             match rule.action {
-                ContentRuleAction::Block => has_block = true,
+                ContentRuleAction::Block => {
+                    has_block = true;
+                    block_rule_ids.push(rule.id.clone());
+                }
                 ContentRuleAction::Audit => has_audit = true,
                 ContentRuleAction::Allow => has_allow = true,
             }
@@ -270,7 +280,9 @@ pub fn evaluate_content_rules(
     ContentEvaluation {
         action,
         matched_rule_ids: matched,
+        block_rule_ids,
         normalised_sha256: digest,
+        truncated: content.len() > MAX_NORMALIZE_BYTES,
     }
 }
 
@@ -384,7 +396,7 @@ pub fn builtin_dynamic_code_pack() -> AmsiContentPack {
     }
 }
 
-fn matcher_matches(matcher: &ContentRuleMatch, normalized: &str, digest: &str) -> bool {
+pub(crate) fn matcher_matches(matcher: &ContentRuleMatch, normalized: &str, digest: &str) -> bool {
     match matcher {
         ContentRuleMatch::Sha256 { digest: expected } => {
             digest.eq_ignore_ascii_case(expected.trim())
@@ -566,6 +578,15 @@ mod tests {
         let benign = evaluate_content_rules("PowerShell_7", "Get-ChildItem C:\\Logs", &pack.rules);
         assert_eq!(benign.action, None);
         assert!(benign.matched_rule_ids.is_empty());
+        assert!(benign.block_rule_ids.is_empty());
+        assert!(!benign.truncated);
+        assert!(
+            bypass
+                .block_rule_ids
+                .contains(&"amsi.bypass.amsi_utils".to_owned())
+        );
+        let long = "a".repeat(MAX_NORMALIZE_BYTES + 1);
+        assert!(evaluate_content_rules("PowerShell_7", &long, &pack.rules).truncated);
     }
 
     #[test]
