@@ -587,3 +587,279 @@ fn sections_round_trip_through_json() {
             .unwrap();
     assert!(ex.include_subdirs);
 }
+
+#[test]
+fn stable_names_and_labels() {
+    assert_eq!(Section::File.as_str(), "file");
+    assert_eq!(Section::Registry.as_str(), "registry");
+    assert_eq!(Section::ProcessAccess.as_str(), "process_access");
+    for (m, s) in [
+        (MatchedBy::Exception(3), "3"),
+        (MatchedBy::Default, "default"),
+        (MatchedBy::DenyInjection, "deny_injection"),
+        (MatchedBy::NotMonitored, "not_monitored"),
+        (MatchedBy::Excluded, "excluded"),
+        (MatchedBy::CriticalExempt, "critical_exempt"),
+    ] {
+        assert_eq!(m.label(), s);
+    }
+}
+
+#[test]
+fn registry_access_covers_only_its_operations() {
+    use RegistryOperation as O;
+    let ops = [
+        O::Read,
+        O::CreateKey,
+        O::DeleteKey,
+        O::SetValue,
+        O::DeleteValue,
+        O::SetSecurity,
+        O::Rename,
+    ];
+    let names = [
+        "read",
+        "create_key",
+        "delete_key",
+        "set_value",
+        "delete_value",
+        "set_security",
+        "rename",
+    ];
+    for (op, name) in ops.into_iter().zip(names) {
+        assert_eq!(op.as_str(), name);
+        assert!(RegistryAccess::Any.covers(op));
+        assert_eq!(RegistryAccess::Write.covers(op), op != O::Read);
+    }
+    for (access, only) in [
+        (RegistryAccess::Read, O::Read),
+        (RegistryAccess::CreateKey, O::CreateKey),
+        (RegistryAccess::DeleteKey, O::DeleteKey),
+        (RegistryAccess::SetValue, O::SetValue),
+        (RegistryAccess::DeleteValue, O::DeleteValue),
+        (RegistryAccess::SetSecurity, O::SetSecurity),
+        (RegistryAccess::Rename, O::Rename),
+    ] {
+        for op in ops {
+            assert_eq!(access.covers(op), op == only, "{access:?} {op:?}");
+        }
+    }
+}
+
+#[test]
+fn registry_exception_defaults_and_serde() {
+    let ex: super::registry::RegistryException =
+        serde_json::from_str(r#"{"action":"allow","access":"rename","key_pattern":"HKCU\\X"}"#)
+            .unwrap();
+    assert!(ex.include_subkeys);
+    let json = serde_json::to_string(&ex).unwrap();
+    assert!(!json.contains("include_subkeys"));
+    let narrow = super::registry::RegistryException {
+        include_subkeys: false,
+        ..ex
+    };
+    let json = serde_json::to_string(&narrow).unwrap();
+    assert!(json.contains(r#""include_subkeys":false"#));
+}
+
+#[test]
+fn kernel_forms_edge_cases() {
+    use super::registry::{KeyError, kernel_forms};
+    assert_eq!(kernel_forms("  ", Some(SID), true), Err(KeyError::Empty));
+    // Kernel spellings pass through, gaining the 32-bit view as a pattern.
+    assert_eq!(
+        kernel_forms(r"\REGISTRY\MACHINE\SOFTWARE\Vendor", None, true).unwrap(),
+        [
+            r"\REGISTRY\MACHINE\SOFTWARE\Vendor",
+            r"\REGISTRY\MACHINE\SOFTWARE\WOW6432Node\Vendor"
+        ]
+    );
+    // A root alone, and a pattern already under WOW6432Node.
+    assert_eq!(
+        kernel_forms("HKLM", None, true).unwrap(),
+        [r"\REGISTRY\MACHINE"]
+    );
+    assert_eq!(
+        kernel_forms(r"HKLM\SOFTWARE\WOW6432Node\Vendor", None, true).unwrap(),
+        [r"\REGISTRY\MACHINE\SOFTWARE\WOW6432Node\Vendor"]
+    );
+    // HKCR: both views and the per-user half; no user is fine only for a
+    // pattern.
+    assert_eq!(
+        kernel_forms(r"HKCR\.txt", Some(SID), true).unwrap(),
+        [
+            r"\REGISTRY\MACHINE\SOFTWARE\Classes\.txt".to_owned(),
+            r"\REGISTRY\MACHINE\SOFTWARE\WOW6432Node\Classes\.txt".to_owned(),
+            format!(r"\REGISTRY\USER\{SID}_Classes\.txt"),
+        ]
+    );
+    assert_eq!(kernel_forms(r"HKCR\.txt", None, true).unwrap().len(), 2);
+    assert_eq!(
+        kernel_forms(r"HKCR\.txt", None, false),
+        Err(KeyError::NoUser)
+    );
+}
+
+#[test]
+fn registry_exceptions_that_do_not_apply_are_skipped() {
+    let mut access = ContainmentAccess::default();
+    access.registry.exceptions = vec![
+        // Wrong access: skipped.
+        super::registry::RegistryException::new(
+            ExceptionAction::Allow,
+            RegistryAccess::Read,
+            HKCU_RUN,
+        ),
+        // Invalid pattern: skipped.
+        super::registry::RegistryException::new(
+            ExceptionAction::Allow,
+            RegistryAccess::SetValue,
+            r"BOGUS\Root",
+        ),
+        // Another key: skipped.
+        super::registry::RegistryException::new(
+            ExceptionAction::Allow,
+            RegistryAccess::SetValue,
+            r"HKLM\SOFTWARE\Other",
+        ),
+    ];
+    access.registry.excluded_processes = vec![r"C:\Tools\*.exe".to_owned()];
+    let req = |image: &str| RegistryRequest {
+        actor: Actor::new(image),
+        operation: RegistryOperation::SetValue,
+        key: HKCU_RUN.to_owned(),
+        value: Some("Helper".to_owned()),
+    };
+    let d = access
+        .registry
+        .evaluate(&req(REMOTE_TOOL), &default_monitored_keys(), &env());
+    assert_eq!(d.verdict, Verdict::Deny);
+    assert_eq!(d.matched, MatchedBy::Default);
+    // An exclusion with a folder matches the whole image path.
+    let d = access.registry.evaluate(
+        &req(r"C:\Tools\backup.exe"),
+        &default_monitored_keys(),
+        &env(),
+    );
+    assert_eq!(d.matched, MatchedBy::Excluded);
+}
+
+fn decision(section: Section, operation: &str, resource: &str) -> AccessDecision {
+    AccessDecision {
+        section,
+        operation: operation.to_owned(),
+        resource: resource.to_owned(),
+        secondary: None,
+        requested: Vec::new(),
+        denied: None,
+        requested_access: None,
+        granted_access: None,
+        verdict: Verdict::Deny,
+        matched: MatchedBy::Default,
+        mode: Mode::Enforce,
+    }
+}
+
+#[test]
+fn proposals_pick_the_access_and_scope() {
+    let file = |requested: &[&str], resource: &str, how| {
+        let mut d = decision(Section::File, "open", resource);
+        d.requested = requested.iter().map(|s| (*s).to_owned()).collect();
+        match propose(&d, how) {
+            Some(ProposedException::File(f)) => f,
+            other => panic!("file exception expected, got {other:?}"),
+        }
+    };
+    let f = file(&["read", "execute"], r"c:\tools\x.exe", Generalise::Exact);
+    assert_eq!(f.access, FileAccess::Any);
+    let f = file(&["delete"], r"c:\x.txt", Generalise::Parent);
+    assert_eq!(f.access, FileAccess::Delete);
+    // A drive root keeps its separator.
+    assert_eq!(f.path_pattern, r"c:\");
+    assert!(f.include_subdirs);
+    let f = file(&["read", "write"], r"c:\x.txt", Generalise::Exact);
+    assert_eq!(f.access, FileAccess::ReadWrite);
+
+    let reg = |op: &str, how| {
+        let mut d = decision(Section::Registry, op, r"\REGISTRY\MACHINE\SOFTWARE\V");
+        d.secondary = Some("Val".to_owned());
+        match propose(&d, how) {
+            Some(ProposedException::Registry(r)) => r,
+            other => panic!("registry exception expected, got {other:?}"),
+        }
+    };
+    for (op, access) in [
+        ("read", RegistryAccess::Read),
+        ("create_key", RegistryAccess::CreateKey),
+        ("delete_key", RegistryAccess::DeleteKey),
+        ("set_value", RegistryAccess::SetValue),
+        ("delete_value", RegistryAccess::DeleteValue),
+        ("set_security", RegistryAccess::SetSecurity),
+        ("rename", RegistryAccess::Rename),
+        ("something_else", RegistryAccess::Write),
+    ] {
+        assert_eq!(reg(op, Generalise::Exact).access, access, "{op}");
+    }
+    // A key operation names no value even when the decision has one.
+    assert_eq!(reg("create_key", Generalise::Exact).value_pattern, None);
+    // Widening a value operation keeps the key; a key operation moves up.
+    let r = reg("set_value", Generalise::Parent);
+    assert_eq!(r.key_pattern, r"\REGISTRY\MACHINE\SOFTWARE\V");
+    assert!(!r.include_subkeys);
+    let r = reg("delete_key", Generalise::Parent);
+    assert_eq!(r.key_pattern, r"\REGISTRY\MACHINE\SOFTWARE");
+    assert!(r.include_subkeys);
+
+    // A full deny allows every right asked for, at the exact image.
+    let mut d = decision(Section::ProcessAccess, "open_process", r"c:\tools\t.exe");
+    d.requested_access = Some(mask::PROCESS_TERMINATE);
+    let Some(ProposedException::ProcessAccess(rule)) = propose(&d, Generalise::Exact) else {
+        panic!("process rule expected");
+    };
+    assert_eq!(
+        rule.target_process_match,
+        super::process::TargetMatch::Image(vec![r"c:\tools\t.exe".to_owned()])
+    );
+    assert_eq!(rule.rights, [super::process::ProcessRight::Terminate]);
+}
+
+#[test]
+fn environment_helpers() {
+    let mut e = env();
+    assert!(!e.add_volume("not a device", 'D', DeviceType::Fixed));
+    assert!(e.add_volume(r"\Device\HarddiskVolume9", 'e', DeviceType::Removable));
+    assert_eq!(e.device_type_of(r"E:\x"), Some(DeviceType::Removable));
+    assert_eq!(e.device_type_of(r"Z:\x"), Some(DeviceType::Network));
+    assert_eq!(e.device_type_of(r"Q:\x"), None);
+    assert_eq!(
+        e.device_type_of(r"\\srv\share\x"),
+        Some(DeviceType::Network)
+    );
+    assert_eq!(
+        e.device_type_of(r"\Device\CdRom0\x"),
+        Some(DeviceType::Cdrom)
+    );
+    assert_eq!(
+        e.device_type_of(r"\Device\Mup\srv\share"),
+        Some(DeviceType::Network)
+    );
+    assert_eq!(
+        e.device_type_of(r"\Device\LanmanRedirector\srv\share"),
+        Some(DeviceType::Network)
+    );
+    assert_eq!(e.device_type_of("relative"), None);
+    assert_eq!(e.fixed_drives().collect::<Vec<_>>(), ['C']);
+
+    use super::env::{ExpandError, expand};
+    assert_eq!(expand("%%", Some(&e)), Err(ExpandError::Unterminated));
+    assert_eq!(expand(r"%A\B%", Some(&e)), Err(ExpandError::Unterminated));
+    assert_eq!(
+        expand("%NOPE%", Some(&e)),
+        Err(ExpandError::Unknown("NOPE".to_owned()))
+    );
+    assert_eq!(
+        expand(r"%NOPE%\x", None),
+        Err(ExpandError::Unknown("NOPE".to_owned()))
+    );
+    assert_eq!(expand(r"%appdata%\x", None).unwrap(), r"X:\M\x");
+}

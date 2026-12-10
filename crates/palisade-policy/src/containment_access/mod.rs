@@ -4,8 +4,8 @@
 //! A containment profile (#173) restricts what a contained process tree may
 //! do. This module holds the three resource sections and their evaluators:
 //!
-//! - [`file`]: which files and folders the tree may read, write, delete or
-//!   execute, on the organisation's monitored paths and extensions.
+//! - [`file`](mod@file): which files and folders the tree may read, write,
+//!   delete or execute, on the organisation's monitored paths and extensions.
 //! - [`registry`]: which keys and values it may change. Writes are denied
 //!   unless an exception allows them (`deny_all_except`); reads are allowed
 //!   unless an exception denies them.
@@ -83,7 +83,7 @@ pub struct ContainmentAccess {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Section {
-    /// [`file`].
+    /// [`file`](mod@file).
     File,
     /// [`registry`].
     Registry,
