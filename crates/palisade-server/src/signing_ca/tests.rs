@@ -1,0 +1,1908 @@
+//! Unit and HTTP integration tests for the internal code-signing CA and
+//! signing service (#166).
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use http_body_util::BodyExt as _;
+use palisade_fileid::authenticode::{CertSummary, Crl};
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+
+use super::ca::{
+    CRL_NEXT_UPDATE_SECS, CRL_REFRESH_INTERVAL_SECS, CaError, CertSigningPolicy,
+    CertificateProfile, CertificateStatus, CreateManagedCaRequest,
+    DEFAULT_PALISADE_CODE_SIGNING_EKU_OID, ImportExternalCaRequest, IssueCertificateRequest,
+    MAX_ISSUING_CA_VALIDITY_DAYS, MAX_LEAF_VALIDITY_DAYS, MAX_ROOT_CA_VALIDITY_DAYS,
+    OID_EKU_CATALOG_SIGNING, OID_EKU_CODE_SIGNING, OID_EKU_TIME_STAMPING, RenewCertificateRequest,
+    RenewalReminderTier, RevocationReason, RevocationVerdict, evaluate_revocation,
+};
+use super::kms::{
+    CloudKmsKeyStore, DigestAlgorithm, HsmKeyStore, KeyBackendKind, KeySpec, KeyStore, KmsError,
+    SOFTWARE_KEYSTORE_WARNING_BANNER, SigningKeyAlgorithm, SoftwareKeyStore,
+    WARN_ECDSA_OS_CI_INCOMPATIBLE, WARN_SOFTWARE_KEYSTORE, decrypt_key_backup,
+    verify_with_spki_der,
+};
+use super::service::{
+    BuildMetadata, CatalogFileEntry, MAX_UPLOAD_BYTES, MalwareScanRequest, MalwareScanVerdict,
+    MalwareScanner, SignedMetadataAttributes, SigningAnomalyKind, SigningCaService, SigningError,
+    SigningFormat, SigningInput, SigningJobStatus, SigningRateAndAnomalyConfig, SigningRequester,
+    SubmitSigningJobRequest, verify_audit_entries,
+};
+use super::trust::{
+    OsNativeRuleKind, TrustRuleError, TrustRuleRequest, WARN_BARE_INTERNAL_CA_RULE,
+};
+use super::tsa::{TimestampRequest, TsaConfig, TsaError};
+use crate::mgmt::MgmtState;
+use crate::token::CreateTokenRequest;
+
+const BASE_TIME: i64 = 1_770_000_000; // 2026-02-02T...Z
+const TENANT: &str = "tenant-test";
+
+fn machine_requester(id: &str, pipeline: &str, repo: &str) -> SigningRequester {
+    SigningRequester::MachineWorkload {
+        workload_id: id.to_owned(),
+        pipeline_name: pipeline.to_owned(),
+        repository: Some(repo.to_owned()),
+        oidc_subject: Some(format!("repo:{repo}:ref:refs/heads/main")),
+    }
+}
+
+fn human_requester(id: &str, mfa_at: Option<i64>) -> SigningRequester {
+    SigningRequester::Human {
+        principal_id: id.to_owned(),
+        display_name: format!("User {id}"),
+        mfa_verified_at_secs: mfa_at,
+    }
+}
+
+fn setup_hsm_service() -> (SigningCaService, super::ca::ManagedCaCreated) {
+    let hsm: Arc<dyn KeyStore> = Arc::new(HsmKeyStore::simulated("ci-softhsm-slot-0"));
+    let svc = SigningCaService::with_keystore_for_tests(hsm);
+    let created = svc
+        .create_managed_ca(
+            TENANT,
+            CreateManagedCaRequest {
+                organisation: "Example Org".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: Some(DigestAlgorithm::Sha256),
+                root_validity_days: Some(3650),
+                issuing_validity_days: Some(1825),
+                offline_root_passphrase: "offline-root-ceremony-passphrase-2026".to_owned(),
+                owner: "platform-security@example.org".to_owned(),
+                review_date: Some("2027-02-01".to_owned()),
+                issue_tsa_cert: true,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+    (svc, created)
+}
+
+fn make_minimal_pe(with_cert_table: bool) -> Vec<u8> {
+    let mut buf = vec![0u8; 512];
+    buf[0] = b'M';
+    buf[1] = b'Z';
+    let pe_off: u32 = 0x80;
+    buf[0x3c..0x40].copy_from_slice(&pe_off.to_le_bytes());
+    let off = pe_off as usize;
+    buf[off..off + 4].copy_from_slice(b"PE\0\0");
+    // Optional header magic PE32+ (0x20b) at off + 24
+    buf[off + 24..off + 26].copy_from_slice(&0x020bu16.to_le_bytes());
+    if with_cert_table {
+        // Security directory (DataDirectory[4]) is at opt_offset + 144
+        let sec_dir = off + 24 + 144;
+        buf[sec_dir..sec_dir + 4].copy_from_slice(&0x0180u32.to_le_bytes());
+        buf[sec_dir + 4..sec_dir + 8].copy_from_slice(&0x0040u32.to_le_bytes());
+    }
+    buf
+}
+
+struct BlockingMalwareScanner {
+    blocked_marker: Vec<u8>,
+}
+
+impl MalwareScanner for BlockingMalwareScanner {
+    fn name(&self) -> &str {
+        "test-av-engine"
+    }
+
+    fn scan(&self, req: &MalwareScanRequest) -> MalwareScanVerdict {
+        if req.payload.as_deref().is_some_and(|p| {
+            p.windows(self.blocked_marker.len())
+                .any(|w| w == self.blocked_marker)
+        }) {
+            MalwareScanVerdict::Malicious {
+                threat_name: "Test.Synthetic.Marker".to_owned(),
+                engine: self.name().to_owned(),
+            }
+        } else {
+            MalwareScanVerdict::Clean
+        }
+    }
+}
+
+// ============================================================================
+// 1. KMS tests
+// ============================================================================
+
+#[test]
+fn kms_software_warns_and_supports_rsa_ecdsa_and_encrypted_export() {
+    let store = SoftwareKeyStore::for_tests();
+    assert_eq!(store.backend_kind(), KeyBackendKind::Software);
+    assert!(store.is_exportable());
+    let warnings = store.warnings();
+    assert!(warnings.iter().any(|w| w.code == WARN_SOFTWARE_KEYSTORE));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.message == SOFTWARE_KEYSTORE_WARNING_BANNER)
+    );
+
+    // RSA-2048 with SHA-256 and SHA-384 + encrypted export round-trip.
+    let rsa_key = store
+        .generate_key(
+            TENANT,
+            KeySpec {
+                label: "rsa-root".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                exportable: true,
+            },
+        )
+        .unwrap();
+    let msg = b"palisade signing payload";
+    for alg in [DigestAlgorithm::Sha256, DigestAlgorithm::Sha384] {
+        let sig = store.sign(&rsa_key.key_id, alg, msg).unwrap();
+        assert!(store.verify(&rsa_key.key_id, alg, msg, &sig).unwrap());
+        assert!(
+            verify_with_spki_der(
+                &rsa_key.spki_der,
+                SigningKeyAlgorithm::Rsa2048,
+                alg,
+                msg,
+                &sig
+            )
+            .unwrap()
+        );
+        assert!(
+            !store
+                .verify(&rsa_key.key_id, alg, b"tampered", &sig)
+                .unwrap()
+        );
+    }
+
+    // Encrypted backup refuses weak passphrase and round-trips strong passphrase.
+    assert!(matches!(
+        store.export_encrypted_key(&rsa_key.key_id, "short"),
+        Err(KmsError::InvalidPassphrase(_))
+    ));
+    let backup = store
+        .export_encrypted_key(&rsa_key.key_id, "strong-ceremony-passphrase-42")
+        .unwrap();
+    let plain = decrypt_key_backup(&backup, "strong-ceremony-passphrase-42", 1024).unwrap();
+    assert!(!plain.is_empty());
+    assert!(decrypt_key_backup(&backup, "wrong-ceremony-passphrase-99", 1024).is_err());
+
+    // ECDSA P-256 and P-384 emit OS-native CI incompatibility lint warning.
+    for (alg, digest, bad_digest) in [
+        (
+            SigningKeyAlgorithm::EcdsaP256,
+            DigestAlgorithm::Sha256,
+            DigestAlgorithm::Sha384,
+        ),
+        (
+            SigningKeyAlgorithm::EcdsaP384,
+            DigestAlgorithm::Sha384,
+            DigestAlgorithm::Sha256,
+        ),
+    ] {
+        let ec = store
+            .generate_key(
+                TENANT,
+                KeySpec {
+                    label: format!("ec-{alg:?}"),
+                    algorithm: alg,
+                    exportable: false,
+                },
+            )
+            .unwrap();
+        assert!(
+            ec.warnings
+                .iter()
+                .any(|w| w.code == WARN_ECDSA_OS_CI_INCOMPATIBLE)
+        );
+        let sig = store.sign(&ec.key_id, digest, msg).unwrap();
+        assert!(store.verify(&ec.key_id, digest, msg, &sig).unwrap());
+        assert!(verify_with_spki_der(&ec.spki_der, alg, digest, msg, &sig).unwrap());
+        assert!(matches!(
+            store.sign(&ec.key_id, bad_digest, msg),
+            Err(KmsError::IncompatibleDigest { .. })
+        ));
+    }
+}
+
+#[test]
+fn kms_hsm_and_cloud_kms_enforce_non_exportability() {
+    let hsm = HsmKeyStore::simulated("slot-0");
+    assert_eq!(hsm.backend_kind(), KeyBackendKind::Pkcs11Hsm);
+    assert!(!hsm.is_exportable());
+    assert!(hsm.warnings().is_empty());
+
+    let hsm_key = hsm
+        .generate_key(
+            TENANT,
+            KeySpec {
+                label: "hsm-issuing".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                exportable: true, // Ignored: HSM forces exportable=false
+            },
+        )
+        .unwrap();
+    assert!(!hsm_key.exportable);
+    assert!(matches!(
+        hsm.export_encrypted_key(&hsm_key.key_id, "strong-ceremony-passphrase-42"),
+        Err(KmsError::NonExportable {
+            backend: KeyBackendKind::Pkcs11Hsm,
+            ..
+        })
+    ));
+    let sig = hsm
+        .sign(&hsm_key.key_id, DigestAlgorithm::Sha256, b"hsm-test")
+        .unwrap();
+    assert!(
+        hsm.verify(&hsm_key.key_id, DigestAlgorithm::Sha256, b"hsm-test", &sig)
+            .unwrap()
+    );
+
+    let kms = CloudKmsKeyStore::mock("vault-prod-au");
+    assert_eq!(kms.backend_kind(), KeyBackendKind::CloudKms);
+    assert!(!kms.is_exportable());
+    assert!(kms.warnings().is_empty());
+
+    let kms_key = kms
+        .generate_key(
+            TENANT,
+            KeySpec {
+                label: "kms-issuing".to_owned(),
+                algorithm: SigningKeyAlgorithm::EcdsaP256,
+                exportable: true,
+            },
+        )
+        .unwrap();
+    assert!(!kms_key.exportable);
+    assert!(matches!(
+        kms.export_encrypted_key(&kms_key.key_id, "strong-ceremony-passphrase-42"),
+        Err(KmsError::NonExportable {
+            backend: KeyBackendKind::CloudKms,
+            ..
+        })
+    ));
+    let ksig = kms
+        .sign(&kms_key.key_id, DigestAlgorithm::Sha256, b"kms-test")
+        .unwrap();
+    assert!(
+        kms.verify(&kms_key.key_id, DigestAlgorithm::Sha256, b"kms-test", &ksig)
+            .unwrap()
+    );
+}
+
+#[test]
+fn kms_rsa_3072_and_4096_keygen_and_sign() {
+    let store = SoftwareKeyStore::for_tests();
+    for alg in [SigningKeyAlgorithm::Rsa3072, SigningKeyAlgorithm::Rsa4096] {
+        let key = store
+            .generate_key(
+                TENANT,
+                KeySpec {
+                    label: format!("key-{alg:?}"),
+                    algorithm: alg,
+                    exportable: false,
+                },
+            )
+            .unwrap();
+        let sig = store
+            .sign(&key.key_id, DigestAlgorithm::Sha384, b"rsa-high-strength")
+            .unwrap();
+        assert!(
+            store
+                .verify(
+                    &key.key_id,
+                    DigestAlgorithm::Sha384,
+                    b"rsa-high-strength",
+                    &sig
+                )
+                .unwrap()
+        );
+    }
+}
+
+// ============================================================================
+// 2. CA hierarchy, profiles, validity caps, renewal, CSR import & revocation
+// ============================================================================
+
+#[test]
+fn ca_managed_hierarchy_parses_as_valid_x509_and_enforces_validity_caps() {
+    let (svc, created) = setup_hsm_service();
+    assert!(created.root_key_purged_online);
+    assert!(created.root_cert.key_id.is_none());
+    assert!(created.issuing_cert.key_id.is_some());
+
+    // Root, Issuing, and TSA certificates parse cleanly with palisade-fileid's strict X.509 parser.
+    let root_summary = CertSummary::from_der(&created.root_cert.cert_der).unwrap();
+    assert!(root_summary.basic_constraints.unwrap().ca);
+    assert_eq!(
+        root_summary.subject.common_name(),
+        Some("Example Org Code Signing Root CA")
+    );
+    assert_eq!(root_summary.subject.organization(), Some("Example Org"));
+
+    let issuing_summary = CertSummary::from_der(&created.issuing_cert.cert_der).unwrap();
+    assert!(issuing_summary.basic_constraints.unwrap().ca);
+    assert_eq!(
+        issuing_summary.subject.common_name(),
+        Some("Example Org Code Signing Issuing CA")
+    );
+
+    let tsa_cert = created.tsa_cert.as_ref().unwrap();
+    let tsa_summary = CertSummary::from_der(&tsa_cert.cert_der).unwrap();
+    assert!(
+        tsa_summary
+            .extended_key_usage
+            .iter()
+            .flatten()
+            .any(|o| o.oid.to_string() == OID_EKU_TIME_STAMPING)
+    );
+
+    // Offline root export decrypts cleanly.
+    let raw_root = decrypt_key_backup(
+        &created.offline_root_export,
+        "offline-root-ceremony-passphrase-2026",
+        1024,
+    )
+    .unwrap();
+    assert!(!raw_root.is_empty());
+
+    // Validity cap enforcement: leaf > 365 days rejected.
+    let err = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Payments".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(MAX_LEAF_VALIDITY_DAYS + 1),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "payments@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        CaError::ValidityExceedsCap { tier: "leaf", .. }
+    ));
+
+    // Root > 20y and Issuing > 5y rejected on another tenant.
+    assert!(matches!(
+        svc.create_managed_ca(
+            "t-bad-root",
+            CreateManagedCaRequest {
+                organisation: "BadCap".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                root_validity_days: Some(MAX_ROOT_CA_VALIDITY_DAYS + 1),
+                issuing_validity_days: Some(365),
+                offline_root_passphrase: "valid-passphrase-12345".to_owned(),
+                owner: "sec@example.org".to_owned(),
+                review_date: None,
+                issue_tsa_cert: false,
+            },
+            BASE_TIME,
+        ),
+        Err(CaError::ValidityExceedsCap {
+            tier: "root_ca",
+            ..
+        })
+    ));
+    assert!(matches!(
+        svc.create_managed_ca(
+            "t-bad-issuing",
+            CreateManagedCaRequest {
+                organisation: "BadCap".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                root_validity_days: Some(3650),
+                issuing_validity_days: Some(MAX_ISSUING_CA_VALIDITY_DAYS + 1),
+                offline_root_passphrase: "valid-passphrase-12345".to_owned(),
+                owner: "sec@example.org".to_owned(),
+                review_date: None,
+                issue_tsa_cert: false,
+            },
+            BASE_TIME,
+        ),
+        Err(CaError::ValidityExceedsCap {
+            tier: "issuing_ca",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn ca_profiles_rekey_renewal_preserves_cn_and_renewal_reminders() {
+    let (svc, _created) = setup_hsm_service();
+
+    // Issue CodeSigning cert with optional Palisade EKU OID.
+    let cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Billing Engine".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: Some(DEFAULT_PALISADE_CODE_SIGNING_EKU_OID.to_owned()),
+                signing_policy: CertSigningPolicy {
+                    allowed_products: vec!["Billing Engine".to_owned()],
+                    ..CertSigningPolicy::default()
+                },
+                owner: "billing-team@example.org".to_owned(),
+                review_date: Some("2026-12-01".to_owned()),
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+    assert_eq!(cert.subject_cn, "Example Org Billing Engine");
+    assert_eq!(cert.subject_org, "Example Org");
+    assert!(cert.eku_oids.contains(&OID_EKU_CODE_SIGNING.to_owned()));
+    assert!(
+        cert.eku_oids
+            .contains(&DEFAULT_PALISADE_CODE_SIGNING_EKU_OID.to_owned())
+    );
+
+    // Issue CatalogSigning & PolicySigning certs too.
+    let cat_cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CatalogSigning,
+                product_or_team: "Catalog Ops".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(180),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "ops@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+    assert!(
+        cat_cert
+            .eku_oids
+            .contains(&OID_EKU_CATALOG_SIGNING.to_owned())
+    );
+
+    // Renewal reminders at 60, 30, 7 days and expired.
+    let status_55d = svc.ca_status(TENANT, cert.not_after_secs - 55 * 86_400);
+    assert!(
+        status_55d
+            .renewal_reminders
+            .iter()
+            .any(|r| { r.cert_id == cert.id && r.tier == RenewalReminderTier::Days60 })
+    );
+    let status_25d = svc.ca_status(TENANT, cert.not_after_secs - 25 * 86_400);
+    assert!(
+        status_25d
+            .renewal_reminders
+            .iter()
+            .any(|r| { r.cert_id == cert.id && r.tier == RenewalReminderTier::Days30 })
+    );
+    let status_5d = svc.ca_status(TENANT, cert.not_after_secs - 5 * 86_400);
+    assert!(
+        status_5d
+            .renewal_reminders
+            .iter()
+            .any(|r| { r.cert_id == cert.id && r.tier == RenewalReminderTier::Days7 })
+    );
+    let status_exp = svc.ca_status(TENANT, cert.not_after_secs + 10);
+    assert!(
+        status_exp
+            .renewal_reminders
+            .iter()
+            .any(|r| { r.cert_id == cert.id && r.tier == RenewalReminderTier::Expired })
+    );
+
+    // Re-key renewal generates a NEW key pair while preserving exact CN and O.
+    let renewed = svc
+        .renew_certificate(
+            TENANT,
+            &cert.id,
+            RenewCertificateRequest {
+                validity_days: Some(365),
+                algorithm: None,
+                review_date: Some("2027-12-01".to_owned()),
+            },
+            BASE_TIME + 300 * 86_400,
+        )
+        .unwrap();
+    assert_eq!(renewed.subject_cn, cert.subject_cn);
+    assert_eq!(renewed.subject_org, cert.subject_org);
+    assert_ne!(renewed.id, cert.id);
+    assert_ne!(renewed.key_id, cert.key_id);
+    assert_ne!(renewed.spki_sha256, cert.spki_sha256);
+    assert_eq!(
+        renewed.supersedes_cert_id.as_deref(),
+        Some(cert.id.as_str())
+    );
+    assert_eq!(
+        svc.get_certificate(TENANT, &cert.id).unwrap().status,
+        CertificateStatus::Superseded
+    );
+}
+
+#[test]
+fn ca_external_import_and_csr_flow() {
+    let (managed_svc, managed) = setup_hsm_service();
+    let ext_svc = SigningCaService::for_tests();
+
+    // Import root chain + generate PKCS#10 CSR in external mode.
+    let imported = ext_svc
+        .import_external_ca(
+            "ext-tenant",
+            ImportExternalCaRequest {
+                organisation: "External Corp".to_owned(),
+                owner: "pki@external.example".to_owned(),
+                review_date: Some("2027-01-01".to_owned()),
+                root_cert_der_b64: Some(managed.root_cert.cert_der_b64.clone()),
+                issuing_cert_der_b64: Some(managed.issuing_cert.cert_der_b64.clone()),
+                generate_csr: true,
+                csr_algorithm: SigningKeyAlgorithm::EcdsaP256,
+                csr_subject_suffix: Some("Code Signing Leaf".to_owned()),
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+    let csr = imported.csr.expect("CSR should be generated");
+    assert!(!csr.csr_der.is_empty());
+    assert!(!csr.completed);
+    assert_eq!(csr.subject_cn, "External Corp Code Signing Leaf");
+
+    // Completing CSR with a certificate carrying a DIFFERENT public key must fail.
+    let unrelated = managed_svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Other".to_owned(),
+                algorithm: SigningKeyAlgorithm::EcdsaP256,
+                digest_algorithm: None,
+                validity_days: Some(90),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "ops@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+    assert!(matches!(
+        ext_svc.complete_csr(
+            "ext-tenant",
+            &csr.id,
+            &unrelated.cert_der,
+            false,
+            Some(CertificateProfile::CodeSigning),
+            CertSigningPolicy::default(),
+            "pki@external.example",
+            None,
+        ),
+        Err(CaError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn ca_revocation_crl_refresh_and_revoked_after_timeline() {
+    let (svc, _created) = setup_hsm_service();
+    let cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Desktop App".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "desktop@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+
+    let cutoff = BASE_TIME + 10_000;
+    let revoke_time = BASE_TIME + 20_000;
+    let (revoked_cert, crl, policy_entry) = svc
+        .revoke_certificate(
+            TENANT,
+            &cert.id,
+            RevocationReason::KeyCompromise,
+            Some(cutoff),
+            revoke_time,
+        )
+        .unwrap();
+
+    // CRL metadata: 24h refresh cadence, 7d nextUpdate, parses with palisade-fileid Crl::from_der.
+    assert_eq!(
+        crl.next_update_secs - crl.this_update_secs,
+        CRL_NEXT_UPDATE_SECS
+    );
+    assert_eq!(
+        crl.refresh_after_secs - crl.this_update_secs,
+        CRL_REFRESH_INTERVAL_SECS
+    );
+    assert!(!crl.is_refresh_due(revoke_time + 100));
+    assert!(crl.is_refresh_due(revoke_time + CRL_REFRESH_INTERVAL_SECS));
+
+    let parsed_crl = Crl::from_der(&crl.crl_der).unwrap();
+    assert_eq!(parsed_crl.entries().len(), 1);
+    assert_eq!(policy_entry.revoked_after_secs, Some(cutoff));
+
+    // Timeline semantics for `revoked_after = cutoff`:
+    // 1. Build timestamped strictly BEFORE cutoff stays valid.
+    assert_eq!(
+        evaluate_revocation(&revoked_cert, Some(cutoff - 1)),
+        RevocationVerdict::ValidBeforeCutoff {
+            revoked_after_secs: cutoff,
+        }
+    );
+    // 2. Build timestamped AT or AFTER cutoff is distrusted.
+    assert!(matches!(
+        evaluate_revocation(&revoked_cert, Some(cutoff)),
+        RevocationVerdict::Distrusted { .. }
+    ));
+    assert!(matches!(
+        evaluate_revocation(&revoked_cert, Some(cutoff + 500)),
+        RevocationVerdict::Distrusted { .. }
+    ));
+    // 3. Untimestamped build is distrusted.
+    assert!(matches!(
+        evaluate_revocation(&revoked_cert, None),
+        RevocationVerdict::Distrusted { .. }
+    ));
+
+    // Automatic CRL refresh after 24h increments crl_number.
+    let refreshed = svc
+        .get_or_refresh_crl(TENANT, revoke_time + CRL_REFRESH_INTERVAL_SECS + 1)
+        .unwrap();
+    assert_eq!(refreshed.crl_number, crl.crl_number + 1);
+}
+
+// ============================================================================
+// 3. RFC 3161 TSA tests
+// ============================================================================
+
+#[test]
+fn tsa_issues_and_verifies_rfc3161_tokens_and_validates_external_url() {
+    let (svc, _) = setup_hsm_service();
+    let imprint = "a".repeat(64);
+    let token = svc
+        .issue_timestamp(
+            TENANT,
+            &TimestampRequest {
+                message_imprint_hex: imprint.clone(),
+                hash_algorithm: DigestAlgorithm::Sha256,
+                nonce: Some(4242),
+                external_tsa_url: None,
+            },
+            BASE_TIME + 50,
+        )
+        .unwrap();
+
+    svc.verify_timestamp(
+        TENANT,
+        &token,
+        &imprint,
+        DigestAlgorithm::Sha256,
+        Some(4242),
+    )
+    .unwrap();
+
+    // Tampered imprint or wrong nonce must fail verification.
+    assert!(
+        svc.verify_timestamp(
+            TENANT,
+            &token,
+            &"b".repeat(64),
+            DigestAlgorithm::Sha256,
+            Some(4242),
+        )
+        .is_err()
+    );
+    assert!(
+        svc.verify_timestamp(
+            TENANT,
+            &token,
+            &imprint,
+            DigestAlgorithm::Sha256,
+            Some(9999),
+        )
+        .is_err()
+    );
+
+    // Tampered signature fails cryptographic verification.
+    let mut tampered = token.clone();
+    tampered.signature[0] ^= 0xff;
+    assert!(
+        svc.verify_timestamp(
+            TENANT,
+            &tampered,
+            &imprint,
+            DigestAlgorithm::Sha256,
+            Some(4242),
+        )
+        .is_err()
+    );
+
+    // External TSA URL validation rejects plain http:// and accepts https://.
+    assert!(matches!(
+        svc.set_tsa_config(
+            TENANT,
+            TsaConfig::External {
+                url: "http://insecure-tsa.example/ts".to_owned(),
+                fallback_to_internal: false,
+            },
+        ),
+        Err(TsaError::InvalidExternalUrl(_))
+    ));
+    svc.set_tsa_config(
+        TENANT,
+        TsaConfig::External {
+            url: "https://tsa.example.org/rfc3161".to_owned(),
+            fallback_to_internal: true,
+        },
+    )
+    .unwrap();
+}
+
+// ============================================================================
+// 4. Signing job service tests (all formats, policy checks, approvals, audit, anomalies)
+// ============================================================================
+
+#[test]
+fn service_signs_all_supported_formats_and_indexes_artefacts_by_hash() {
+    let (svc, _) = setup_hsm_service();
+    let code_cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Internal Suite".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy {
+                    allowed_products: vec!["Internal Suite".to_owned()],
+                    ..CertSigningPolicy::default()
+                },
+                owner: "eng@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+    let cat_cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CatalogSigning,
+                product_or_team: "Catalog Ops".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy {
+                    allowed_products: vec!["Internal Suite".to_owned()],
+                    ..CertSigningPolicy::default()
+                },
+                owner: "ops@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+
+    let req_id = machine_requester("ci-runner-1", "release-ci", "org/internal-suite");
+
+    // 1. PE (.exe)
+    let pe_job = svc
+        .submit_signing_job(
+            TENANT,
+            req_id.clone(),
+            SubmitSigningJobRequest {
+                signing_cert_id: code_cert.id.clone(),
+                format: SigningFormat::Pe,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(make_minimal_pe(false)),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("Internal Suite".to_owned()),
+                    version: Some("2.1.0.0".to_owned()),
+                    file_name: Some("suite.exe".to_owned()),
+                    build_id: Some("build-100".to_owned()),
+                    vcs_commit: Some("deadbeef".to_owned()),
+                    repository: Some("org/internal-suite".to_owned()),
+                    pipeline_name: Some("release-ci".to_owned()),
+                    pipeline_run_id: Some("run-100".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 10,
+        )
+        .unwrap();
+    assert_eq!(pe_job.status, SigningJobStatus::Signed);
+    let pe_out = pe_job.output.as_ref().unwrap();
+    assert!(pe_out.timestamp_token.is_some());
+    // Searchable by BOTH pre-sign and post-sign hashes!
+    assert_eq!(
+        svc.lookup_artefacts_by_hash(TENANT, &pe_out.pre_sign_sha256)
+            .len(),
+        1
+    );
+    assert_eq!(
+        svc.lookup_artefacts_by_hash(TENANT, &pe_out.post_sign_sha256)
+            .len(),
+        1
+    );
+
+    // 2. MSI
+    let msi_job = svc
+        .submit_signing_job(
+            TENANT,
+            req_id.clone(),
+            SubmitSigningJobRequest {
+                signing_cert_id: code_cert.id.clone(),
+                format: SigningFormat::Msi,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1msi-body"),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("Internal Suite".to_owned()),
+                    version: Some("2.1.0".to_owned()),
+                    file_name: Some("suite.msi".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 11,
+        )
+        .unwrap();
+    assert_eq!(msi_job.status, SigningJobStatus::Signed);
+
+    // 3. PowerShell (.ps1) with all 6 non-PE signed metadata attributes
+    let ps_job = svc
+        .submit_signing_job(
+            TENANT,
+            req_id.clone(),
+            SubmitSigningJobRequest {
+                signing_cert_id: code_cert.id.clone(),
+                format: SigningFormat::PowerShell,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(b"Write-Output 'Hello Palisade'\n"),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("Internal Suite".to_owned()),
+                    version: Some("2.1.0".to_owned()),
+                    file_name: Some("deploy.ps1".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes {
+                    original_filename: Some("deploy.ps1".to_owned()),
+                    product: Some("Internal Suite".to_owned()),
+                    file_version: Some("2.1.0.0".to_owned()),
+                    file_description: Some("Deployment helper script".to_owned()),
+                    internal_name: Some("deploy".to_owned()),
+                    source_url: Some("https://git.example.org/internal-suite".to_owned()),
+                },
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 12,
+        )
+        .unwrap();
+    let ps_signed_bytes = B64
+        .decode(
+            ps_job
+                .output
+                .as_ref()
+                .unwrap()
+                .signed_artefact_b64
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+    let ps_text = String::from_utf8(ps_signed_bytes).unwrap();
+    assert!(ps_text.contains("# SIG # Begin signature block"));
+    assert!(ps_text.contains("# SIG # End signature block"));
+
+    // 4. WSH (.vbs)
+    let wsh_job = svc
+        .submit_signing_job(
+            TENANT,
+            req_id.clone(),
+            SubmitSigningJobRequest {
+                signing_cert_id: code_cert.id.clone(),
+                format: SigningFormat::Wsh,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(b"WScript.Echo \"ok\"\r\n"),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("Internal Suite".to_owned()),
+                    file_name: Some("check.vbs".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 13,
+        )
+        .unwrap();
+    let wsh_text = String::from_utf8(
+        B64.decode(
+            wsh_job
+                .output
+                .as_ref()
+                .unwrap()
+                .signed_artefact_b64
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(wsh_text.contains("'' SIG '' Begin signature block"));
+
+    // 5. MSIX (matching publisher succeeds; mismatched publisher refused)
+    let msix_bad = svc.submit_signing_job(
+        TENANT,
+        req_id.clone(),
+        SubmitSigningJobRequest {
+            signing_cert_id: code_cert.id.clone(),
+            format: SigningFormat::Msix,
+            input: SigningInput::FullArtefact {
+                payload_b64: B64.encode(b"PK\x03\x04msix-content"),
+                declared_size_bytes: None,
+            },
+            digest_algorithm: None,
+            metadata: BuildMetadata {
+                product_name: Some("Internal Suite".to_owned()),
+                msix_publisher: Some("CN=Wrong Publisher".to_owned()),
+                ..BuildMetadata::default()
+            },
+            signed_metadata: SignedMetadataAttributes::default(),
+            timestamp: true,
+            external_tsa_url: None,
+        },
+        BASE_TIME + 14,
+    );
+    assert!(matches!(msix_bad, Err(SigningError::PolicyDenied(_))));
+
+    let msix_ok = svc
+        .submit_signing_job(
+            TENANT,
+            req_id.clone(),
+            SubmitSigningJobRequest {
+                signing_cert_id: code_cert.id.clone(),
+                format: SigningFormat::Msix,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(b"PK\x03\x04msix-content"),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("Internal Suite".to_owned()),
+                    msix_publisher: Some(format!("CN={}", code_cert.subject_cn)),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 15,
+        )
+        .unwrap();
+    assert_eq!(msix_ok.status, SigningJobStatus::Signed);
+
+    // 6. Catalog (.cat) over file hashes
+    let cat_job = svc
+        .submit_signing_job(
+            TENANT,
+            req_id.clone(),
+            SubmitSigningJobRequest {
+                signing_cert_id: cat_cert.id.clone(),
+                format: SigningFormat::Catalog,
+                input: SigningInput::CatalogHashes {
+                    entries: vec![
+                        CatalogFileEntry {
+                            path: "bin/app.exe".to_owned(),
+                            sha256: "1".repeat(64),
+                        },
+                        CatalogFileEntry {
+                            path: "bin/helper.dll".to_owned(),
+                            sha256: "2".repeat(64),
+                        },
+                    ],
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("Internal Suite".to_owned()),
+                    file_name: Some("suite.cat".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 16,
+        )
+        .unwrap();
+    assert_eq!(cat_job.status, SigningJobStatus::Signed);
+
+    // 7. Detached PKCS#7 + Digest-only mode (> 2 GiB allowed in digest-only!)
+    let digest_job = svc
+        .submit_signing_job(
+            TENANT,
+            req_id,
+            SubmitSigningJobRequest {
+                signing_cert_id: code_cert.id,
+                format: SigningFormat::DetachedPkcs7,
+                input: SigningInput::DigestOnly {
+                    digest_hex: "c".repeat(64),
+                    digest_algorithm: DigestAlgorithm::Sha256,
+                    file_size_bytes: MAX_UPLOAD_BYTES + 1024,
+                },
+                digest_algorithm: Some(DigestAlgorithm::Sha256),
+                metadata: BuildMetadata {
+                    product_name: Some("Internal Suite".to_owned()),
+                    file_name: Some("huge-installer.iso".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 17,
+        )
+        .unwrap();
+    assert!(digest_job.digest_only);
+    assert!(
+        digest_job
+            .output
+            .as_ref()
+            .unwrap()
+            .signed_artefact_b64
+            .is_none()
+    );
+
+    // Audit hash chain verifies across all signed + denied events.
+    let audit_verify = svc.verify_signing_audit_chain(TENANT);
+    assert!(audit_verify.valid);
+    assert_eq!(audit_verify.entries_checked, 8);
+}
+
+#[test]
+fn service_enforces_presign_policies_mfa_malware_and_two_person_approval() {
+    let hsm: Arc<dyn KeyStore> = Arc::new(HsmKeyStore::simulated("slot-policy"));
+    let svc = SigningCaService::with_keystore_for_tests(hsm).with_malware_scanner(Arc::new(
+        BlockingMalwareScanner {
+            blocked_marker: b"SYNTHETIC-TEST-MALWARE-MARKER".to_vec(),
+        },
+    ));
+    svc.create_managed_ca(
+        TENANT,
+        CreateManagedCaRequest {
+            organisation: "Policy Corp".to_owned(),
+            algorithm: SigningKeyAlgorithm::Rsa2048,
+            digest_algorithm: None,
+            root_validity_days: Some(3650),
+            issuing_validity_days: Some(1825),
+            offline_root_passphrase: "policy-corp-root-passphrase-99".to_owned(),
+            owner: "sec@policy.example".to_owned(),
+            review_date: None,
+            issue_tsa_cert: true,
+        },
+        BASE_TIME,
+    )
+    .unwrap();
+
+    let release_cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Release Tier".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy {
+                    allowed_principals: vec!["alice".to_owned(), "ci-release".to_owned()],
+                    allowed_products: vec!["CoreAgent".to_owned()],
+                    allowed_formats: vec!["pe".to_owned(), "power_shell".to_owned()],
+                    allowed_repositories: vec!["org/core-agent".to_owned()],
+                    expected_pipelines: vec!["release-pipeline".to_owned()],
+                    release_tier: true,
+                    require_two_person_approval: true,
+                    allow_countersign: false,
+                    max_mfa_age_secs: 3600,
+                },
+                owner: "releng@policy.example".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+
+    // 1. Upload > 2 GiB cap rejected.
+    let too_big = svc.submit_signing_job(
+        TENANT,
+        human_requester("alice", Some(BASE_TIME + 10)),
+        SubmitSigningJobRequest {
+            signing_cert_id: release_cert.id.clone(),
+            format: SigningFormat::Pe,
+            input: SigningInput::FullArtefact {
+                payload_b64: B64.encode(b"tiny"),
+                declared_size_bytes: Some(MAX_UPLOAD_BYTES + 1),
+            },
+            digest_algorithm: None,
+            metadata: BuildMetadata {
+                product_name: Some("CoreAgent".to_owned()),
+                repository: Some("org/core-agent".to_owned()),
+                ..BuildMetadata::default()
+            },
+            signed_metadata: SignedMetadataAttributes::default(),
+            timestamp: true,
+            external_tsa_url: None,
+        },
+        BASE_TIME + 20,
+    );
+    assert!(matches!(too_big, Err(SigningError::PayloadTooLarge { .. })));
+
+    // 2. Human signer without fresh MFA (missing or > 1h old) rejected.
+    assert!(matches!(
+        svc.submit_signing_job(
+            TENANT,
+            human_requester("alice", None),
+            SubmitSigningJobRequest {
+                signing_cert_id: release_cert.id.clone(),
+                format: SigningFormat::Pe,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(make_minimal_pe(false)),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("CoreAgent".to_owned()),
+                    repository: Some("org/core-agent".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 5000,
+        ),
+        Err(SigningError::MfaStepUpRequired { .. })
+    ));
+    assert!(matches!(
+        svc.submit_signing_job(
+            TENANT,
+            human_requester("alice", Some(BASE_TIME + 1000)),
+            SubmitSigningJobRequest {
+                signing_cert_id: release_cert.id.clone(),
+                format: SigningFormat::Pe,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(make_minimal_pe(false)),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("CoreAgent".to_owned()),
+                    repository: Some("org/core-agent".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 5000, // 4000s > 3600s cap
+        ),
+        Err(SigningError::MfaStepUpRequired { .. })
+    ));
+
+    // 3. Unauthorised principal refused.
+    assert!(matches!(
+        svc.submit_signing_job(
+            TENANT,
+            human_requester("mallory", Some(BASE_TIME + 4900)),
+            SubmitSigningJobRequest {
+                signing_cert_id: release_cert.id.clone(),
+                format: SigningFormat::Pe,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(make_minimal_pe(false)),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("CoreAgent".to_owned()),
+                    repository: Some("org/core-agent".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 5000,
+        ),
+        Err(SigningError::PolicyDenied(_))
+    ));
+
+    // 4. Wrong ProductName refused and audited.
+    assert!(matches!(
+        svc.submit_signing_job(
+            TENANT,
+            human_requester("alice", Some(BASE_TIME + 4900)),
+            SubmitSigningJobRequest {
+                signing_cert_id: release_cert.id.clone(),
+                format: SigningFormat::Pe,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(make_minimal_pe(false)),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("ArbitraryTool".to_owned()),
+                    repository: Some("org/core-agent".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 5000,
+        ),
+        Err(SigningError::PolicyDenied(_))
+    ));
+
+    // 5. Already-signed foreign PE binary refused unless allow_countersign.
+    assert!(matches!(
+        svc.submit_signing_job(
+            TENANT,
+            human_requester("alice", Some(BASE_TIME + 4900)),
+            SubmitSigningJobRequest {
+                signing_cert_id: release_cert.id.clone(),
+                format: SigningFormat::Pe,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(make_minimal_pe(true)),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("CoreAgent".to_owned()),
+                    repository: Some("org/core-agent".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 5000,
+        ),
+        Err(SigningError::PolicyDenied(_))
+    ));
+
+    // 6. Malware scanner hook rejects flagged artefact.
+    assert!(matches!(
+        svc.submit_signing_job(
+            TENANT,
+            human_requester("alice", Some(BASE_TIME + 4900)),
+            SubmitSigningJobRequest {
+                signing_cert_id: release_cert.id.clone(),
+                format: SigningFormat::PowerShell,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(b"# SYNTHETIC-TEST-MALWARE-MARKER\n"),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("CoreAgent".to_owned()),
+                    repository: Some("org/core-agent".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 5000,
+        ),
+        Err(SigningError::PolicyDenied(_))
+    ));
+
+    // 7. Release-tier 2-person approval: fresh human MFA enters PendingApproval,
+    //    self-approval refused, distinct approver completes signing!
+    let pending = svc
+        .submit_signing_job(
+            TENANT,
+            human_requester("alice", Some(BASE_TIME + 4950)),
+            SubmitSigningJobRequest {
+                signing_cert_id: release_cert.id,
+                format: SigningFormat::Pe,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(make_minimal_pe(false)),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: None,
+                metadata: BuildMetadata {
+                    product_name: Some("CoreAgent".to_owned()),
+                    version: Some("3.0.0".to_owned()),
+                    repository: Some("org/core-agent".to_owned()),
+                    ..BuildMetadata::default()
+                },
+                signed_metadata: SignedMetadataAttributes::default(),
+                timestamp: true,
+                external_tsa_url: None,
+            },
+            BASE_TIME + 5000,
+        )
+        .unwrap();
+    assert_eq!(pending.status, SigningJobStatus::PendingApproval);
+    // Human signing on an expected-pipeline cert also flags OffPipeline anomaly!
+    assert!(
+        pending
+            .anomalies
+            .iter()
+            .any(|a| a.kind == SigningAnomalyKind::OffPipeline)
+    );
+
+    // Self-approval rejected (separation of duties).
+    assert!(matches!(
+        svc.approve_signing_job(TENANT, &pending.id, "alice", BASE_TIME + 5010),
+        Err(SigningError::ApprovalError(_))
+    ));
+
+    // Distinct second approver succeeds.
+    let approved = svc
+        .approve_signing_job(TENANT, &pending.id, "bob", BASE_TIME + 5020)
+        .unwrap();
+    assert_eq!(approved.status, SigningJobStatus::Signed);
+    assert_eq!(approved.approved_by.as_deref(), Some("bob"));
+    assert!(approved.output.is_some());
+
+    // Tamper detection on the append-only audit chain.
+    let mut entries = svc.list_signing_audit(TENANT);
+    assert!(verify_audit_entries(&entries).valid);
+    entries[0].decision = "tampered".to_owned();
+    let bad = verify_audit_entries(&entries);
+    assert!(!bad.valid);
+    assert_eq!(bad.broken_at_seq, Some(1));
+}
+
+#[test]
+fn service_detects_rate_limits_volume_spike_and_new_requester_anomalies() {
+    let (svc, _) = setup_hsm_service();
+    svc.set_rate_and_anomaly_config(SigningRateAndAnomalyConfig {
+        max_jobs_per_window: 3,
+        rate_window_secs: 600,
+        spike_threshold: 2,
+        spike_window_secs: 300,
+    });
+    let cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "CLI".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy {
+                    expected_pipelines: vec!["main-ci".to_owned()],
+                    ..CertSigningPolicy::default()
+                },
+                owner: "cli@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+
+    let make_req = |cert_id: &str| SubmitSigningJobRequest {
+        signing_cert_id: cert_id.to_owned(),
+        format: SigningFormat::DetachedPkcs7,
+        input: SigningInput::FullArtefact {
+            payload_b64: B64.encode(b"payload"),
+            declared_size_bytes: None,
+        },
+        digest_algorithm: None,
+        metadata: BuildMetadata {
+            pipeline_name: Some("main-ci".to_owned()),
+            ..BuildMetadata::default()
+        },
+        signed_metadata: SignedMetadataAttributes::default(),
+        timestamp: false,
+        external_tsa_url: None,
+    };
+
+    // Job 1 from runner-a: clean baseline.
+    let j1 = svc
+        .submit_signing_job(
+            TENANT,
+            machine_requester("runner-a", "main-ci", "org/cli"),
+            make_req(&cert.id),
+            BASE_TIME + 1,
+        )
+        .unwrap();
+    assert!(j1.anomalies.is_empty());
+
+    // Job 2 from runner-a: crosses spike_threshold=2 -> VolumeSpike anomaly.
+    let j2 = svc
+        .submit_signing_job(
+            TENANT,
+            machine_requester("runner-a", "main-ci", "org/cli"),
+            make_req(&cert.id),
+            BASE_TIME + 2,
+        )
+        .unwrap();
+    assert!(
+        j2.anomalies
+            .iter()
+            .any(|a| a.kind == SigningAnomalyKind::VolumeSpike)
+    );
+
+    // Job 3 from runner-a succeeds; Job 4 hits max_jobs_per_window=3 -> RateLimited.
+    let _ = svc
+        .submit_signing_job(
+            TENANT,
+            machine_requester("runner-a", "main-ci", "org/cli"),
+            make_req(&cert.id),
+            BASE_TIME + 3,
+        )
+        .unwrap();
+    assert!(matches!(
+        svc.submit_signing_job(
+            TENANT,
+            machine_requester("runner-a", "main-ci", "org/cli"),
+            make_req(&cert.id),
+            BASE_TIME + 4,
+        ),
+        Err(SigningError::RateLimited { .. })
+    ));
+
+    // New requester runner-b triggers NewRequester anomaly!
+    let j_new = svc
+        .submit_signing_job(
+            TENANT,
+            machine_requester("runner-b", "main-ci", "org/cli"),
+            make_req(&cert.id),
+            BASE_TIME + 5,
+        )
+        .unwrap();
+    assert!(
+        j_new
+            .anomalies
+            .iter()
+            .any(|a| a.kind == SigningAnomalyKind::NewRequester)
+    );
+}
+
+// ============================================================================
+// 5. Trust rule generator tests
+// ============================================================================
+
+#[test]
+fn trust_rules_generate_publisher_and_os_native_rsa_and_refuse_bare_ca() {
+    let (svc, _) = setup_hsm_service();
+    let rsa_cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Finance App".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy {
+                    allowed_products: vec!["Finance App".to_owned()],
+                    ..CertSigningPolicy::default()
+                },
+                owner: "fin@example.org".to_owned(),
+                review_date: Some("2027-01-01".to_owned()),
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+
+    // Bare "any file signed by internal CA" rule is REFUSED by default.
+    let bare_err = svc
+        .preview_trust_rule(
+            TENANT,
+            &TrustRuleRequest {
+                cert_id: rsa_cert.id.clone(),
+                ..TrustRuleRequest::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        bare_err,
+        SigningError::Trust(TrustRuleError::BareInternalCaRuleRefused)
+    ));
+
+    // Bare opt-in without exception_id is ALSO refused.
+    let no_exc = svc
+        .preview_trust_rule(
+            TENANT,
+            &TrustRuleRequest {
+                cert_id: rsa_cert.id.clone(),
+                allow_bare_ca_rule: true,
+                exception_id: None,
+                ..TrustRuleRequest::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        no_exc,
+        SigningError::Trust(TrustRuleError::MissingExceptionId)
+    ));
+
+    // Bare opt-in WITH exception_id succeeds with critical lint warning + exception flag.
+    let bare_ok = svc
+        .preview_trust_rule(
+            TENANT,
+            &TrustRuleRequest {
+                cert_id: rsa_cert.id.clone(),
+                allow_bare_ca_rule: true,
+                exception_id: Some("EXC-172-001".to_owned()),
+                ..TrustRuleRequest::default()
+            },
+        )
+        .unwrap();
+    assert!(bare_ok.is_exception);
+    assert_eq!(bare_ok.exception_id.as_deref(), Some("EXC-172-001"));
+    assert!(
+        bare_ok
+            .warnings
+            .iter()
+            .any(|w| w.code == WARN_BARE_INTERNAL_CA_RULE)
+    );
+
+    // Narrow file-publisher rule emits both Palisade signer rule AND OS-native FilePublisher rule.
+    let fp = svc
+        .preview_trust_rule(
+            TENANT,
+            &TrustRuleRequest {
+                cert_id: rsa_cert.id,
+                product_name: Some("Finance App".to_owned()),
+                original_filename: Some("finance.exe".to_owned()),
+                min_version: Some("1.0.0.0".to_owned()),
+                scope_groups: vec!["ring:prod".to_owned()],
+                distribute_root_to_os_store: false,
+                ..TrustRuleRequest::default()
+            },
+        )
+        .unwrap();
+    assert!(!fp.is_exception);
+    assert!(!fp.palisade_rule.distribute_root_to_os_store);
+    let os_rule = fp.os_native_rule.expect("RSA cert emits OS-native rule");
+    assert_eq!(os_rule.kind, OsNativeRuleKind::FilePublisher);
+    assert_eq!(os_rule.original_filename.as_deref(), Some("finance.exe"));
+    assert_eq!(os_rule.rsa_bits, 2048);
+
+    // ECDSA cert emits Palisade-only rule with OS-CI incompatibility lint warning.
+    let ec_cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "Internal Script".to_owned(),
+                algorithm: SigningKeyAlgorithm::EcdsaP256,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "scripts@example.org".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME,
+        )
+        .unwrap();
+    let ec_prop = svc
+        .preview_trust_rule(
+            TENANT,
+            &TrustRuleRequest {
+                cert_id: ec_cert.id,
+                product_name: Some("Internal Script".to_owned()),
+                ..TrustRuleRequest::default()
+            },
+        )
+        .unwrap();
+    assert!(ec_prop.os_native_rule.is_none());
+    assert!(
+        ec_prop
+            .warnings
+            .iter()
+            .any(|w| w.code == WARN_ECDSA_OS_CI_INCOMPATIBLE)
+    );
+}
+
+// ============================================================================
+// 6. HTTP REST route integration tests
+// ============================================================================
+
+async fn send_json(app: &axum::Router, req: Request<Body>) -> (StatusCode, Value) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let problem = resp.extensions().get::<crate::problem::Problem>().cloned();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        problem.map_or(
+            Value::Null,
+            |p| json!({ "slug": p.slug, "title": p.title, "detail": p.detail }),
+        )
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, body)
+}
+
+fn issue_bearer(state: &MgmtState, scopes: Vec<&str>) -> String {
+    let issued = state
+        .api_tokens
+        .issue(
+            CreateTokenRequest {
+                tenant: palisade_proto::events::TenantId(state.root_tenant_id),
+                env: "test".to_owned(),
+                scopes: scopes.into_iter().map(str::to_owned).collect(),
+                description: "signing_ca test token".to_owned(),
+                created_by: "test-ci".to_owned(),
+                expires_at: None,
+            },
+            state.clock.now(),
+        )
+        .unwrap();
+    format!("Bearer {}", issued.token.expose())
+}
+
+#[tokio::test]
+async fn http_signing_ca_end_to_end_lifecycle() {
+    let state = MgmtState::for_tests();
+    let admin = issue_bearer(&state, vec!["admin:all"]);
+    let approver = issue_bearer(&state, vec!["policy.approve_change"]);
+    let app = crate::mgmt::routes::router(state);
+
+    // 1. Status before creation -> configured=false.
+    let (st, body) = send_json(
+        &app,
+        Request::get("/api/v1/signing/ca")
+            .header(header::AUTHORIZATION, &admin)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], false);
+
+    // 2. Create Palisade-managed CA.
+    let (st, ca_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/ca")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "organisation": "Acme Internal",
+                    "algorithm": "rsa_2048",
+                    "offline_root_passphrase": "acme-root-ceremony-secret-2026",
+                    "owner": "pki-team@acme.example"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ca_body}");
+    assert_eq!(ca_body["root_key_purged_online"], true);
+
+    // 3. Issue a release-tier code-signing cert with 2-person approval.
+    let (st, cert_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/certs")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "profile": "code_signing",
+                    "product_or_team": "Widget Engine",
+                    "algorithm": "rsa_2048",
+                    "owner": "widgets@acme.example",
+                    "signing_policy": {
+                        "allowed_products": ["Widget Engine"],
+                        "release_tier": true,
+                        "require_two_person_approval": true
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{cert_body}");
+    let cert_id = cert_body["id"].as_str().unwrap().to_owned();
+
+    // 4. Submit signing job -> 202 Accepted (pending 2-person approval).
+    let (st, job_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/jobs")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "signing_cert_id": cert_id,
+                    "format": "power_shell",
+                    "input": {
+                        "mode": "full_artefact",
+                        "payload_b64": B64.encode(b"Write-Host 'Widget'\n")
+                    },
+                    "metadata": {
+                        "product_name": "Widget Engine",
+                        "version": "1.0.0",
+                        "file_name": "widget.ps1"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{job_body}");
+    let job_id = job_body["id"].as_str().unwrap().to_owned();
+
+    // 5. Distinct second approver approves -> Signed!
+    let (st, approved_body) = send_json(
+        &app,
+        Request::post(format!("/api/v1/signing/jobs/{job_id}/approve"))
+            .header(header::AUTHORIZATION, &approver)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved_body}");
+    assert_eq!(approved_body["status"], "signed");
+    let post_hash = approved_body["output"]["post_sign_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 6. Look up signed artefact by post-sign SHA-256 hash.
+    let (st, lookup_body) = send_json(
+        &app,
+        Request::get(format!("/api/v1/signing/artefacts/{post_hash}"))
+            .header(header::AUTHORIZATION, &admin)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{lookup_body}");
+    assert_eq!(lookup_body["total"], 1);
+
+    // 7. Audit log returns valid SHA-256 hash chain.
+    let (st, audit_body) = send_json(
+        &app,
+        Request::get("/api/v1/signing/audit")
+            .header(header::AUTHORIZATION, &admin)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{audit_body}");
+    assert_eq!(audit_body["chain_verification"]["valid"], true);
+
+    // 8. Preview trust rule for the cert.
+    let (st, trust_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/trust-rules/preview")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "cert_id": cert_id,
+                    "product_name": "Widget Engine",
+                    "original_filename": "widget.ps1",
+                    "min_version": "1.0.0.0",
+                    "scope_groups": ["ring:prod"]
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{trust_body}");
+    assert_eq!(trust_body["os_native_rule"]["kind"], "file_publisher");
+
+    // 9. TSA timestamp endpoint returns verifiable token.
+    let (st, ts_body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/tsa/timestamp")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "message_imprint_hex": post_hash,
+                    "hash_algorithm": "sha256",
+                    "nonce": 777
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ts_body}");
+    assert_eq!(ts_body["nonce"], 777);
+
+    // 10. Revoke cert with revoked_after and fetch updated CRL.
+    let (st, rev_body) = send_json(
+        &app,
+        Request::post(format!("/api/v1/signing/certs/{cert_id}/revoke"))
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "reason": "key_compromise",
+                    "revoked_after_secs": 1_800_000_000i64
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rev_body}");
+    assert_eq!(rev_body["certificate"]["status"], "revoked");
+
+    let (st, crl_body) = send_json(
+        &app,
+        Request::get("/api/v1/signing/crl")
+            .header(header::AUTHORIZATION, &admin)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{crl_body}");
+    assert_eq!(crl_body["entries"].as_array().unwrap().len(), 1);
+}

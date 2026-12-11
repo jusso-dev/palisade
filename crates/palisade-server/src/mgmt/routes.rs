@@ -2216,6 +2216,115 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Render the tray's post-request URL and record the request",
         access: perm("integration.view"),
     },
+    // Internal code-signing CA and signing service (#166)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/ca",
+        summary: "Get code-signing CA hierarchy status, warnings, and renewal reminders",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/ca",
+        summary: "Create a Palisade-managed code-signing CA hierarchy with encrypted offline root export",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/ca/import",
+        summary: "Import an external code-signing CA chain or generate a PKCS#10 CSR",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/ca/csrs/{id}/complete",
+        summary: "Complete a pending external-PKI CSR with a signed certificate",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/certs",
+        summary: "List code-signing certificates and renewal reminders",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/certs",
+        summary: "Issue a code-signing, policy-signing, catalog-signing, or TSA certificate",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/certs/{id}/renew",
+        summary: "Re-key renew a signing certificate while preserving stable subject CN and O",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/certs/{id}/revoke",
+        summary: "Revoke a signing certificate with optional revoked_after cutoff semantics",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/crl",
+        summary: "Fetch the signed X.509v2 CRL and offline policy-bundle revocations",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/tsa/timestamp",
+        summary: "Issue a verifiable RFC 3161-style signed timestamp token",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/jobs",
+        summary: "List signing jobs",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/jobs",
+        summary: "Submit a signing job (full artefact, digest-only, or catalog hash list)",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/jobs/{id}",
+        summary: "Get details of a signing job",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/jobs/{id}/approve",
+        summary: "Second-person approve a pending release-tier signing job",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/jobs/{id}/reject",
+        summary: "Reject a pending release-tier signing job",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/artefacts/{id}",
+        summary: "Look up signed artefacts in inventory by pre-sign or post-sign SHA-256 hash",
+        access: perm("audit.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/audit",
+        summary: "Query the append-only hash-chained signing audit log and chain verification",
+        access: perm("audit.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/trust-rules/preview",
+        summary: "Preview publisher+product Palisade and OS-native RSA-only trust rules",
+        access: perm("policy.view"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -2375,6 +2484,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::approval_channels::routes::routes())
         .merge(crate::self_service::routes::routes())
         .merge(crate::itsm::routes::routes())
+        .merge(crate::signing_ca::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,

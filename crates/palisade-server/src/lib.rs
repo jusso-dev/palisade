@@ -44,6 +44,7 @@ pub mod secret;
 pub mod self_service;
 pub mod server;
 pub mod siem_export;
+pub mod signing_ca;
 pub mod telemetry;
 pub mod tls;
 pub mod token;

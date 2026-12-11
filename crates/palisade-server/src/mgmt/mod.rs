@@ -165,6 +165,9 @@ pub struct MgmtState {
     /// ITSM ticketing connectors, ticket links and ticket-driven
     /// approvals (#203).
     pub itsm: Arc<crate::itsm::ItsmService>,
+    /// Internal code-signing CA, RFC 3161 TSA, signing job service and trust
+    /// rule generator (#166).
+    pub signing_ca: Arc<crate::signing_ca::SigningCaService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -213,6 +216,12 @@ impl MgmtState {
         let (events_tx, _) = tokio::sync::broadcast::channel(256);
         let webhooks = Arc::new(crate::webhooks::WebhookService::new(Arc::clone(&tenants)));
 
+        let signing_ca = if argon2_params.memory_kib <= 1024 {
+            Arc::new(crate::signing_ca::SigningCaService::for_tests())
+        } else {
+            Arc::new(crate::signing_ca::SigningCaService::default())
+        };
+
         Self {
             auth: Arc::new(auth::AuthStore::with_params(argon2_params)),
             rbac: Arc::new(rbac::RbacStore::default()),
@@ -257,6 +266,7 @@ impl MgmtState {
             approval_channels: Arc::new(crate::approval_channels::ApprovalChannelService::default()),
             self_service: Arc::new(crate::self_service::SelfServiceStore::default()),
             itsm: Arc::new(crate::itsm::ItsmService::new()),
+            signing_ca,
         }
     }
 
