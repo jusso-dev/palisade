@@ -1148,6 +1148,127 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Send a synthetic event to a syslog destination and report the transport result",
         access: perm("integration.manage"),
     },
+    // Alert and response rules engine, alerts and incidents (#201)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alerts",
+        summary: "List alerts with status, severity, rule and host filters",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/alerts/evaluate",
+        summary: "Evaluate canonical events against the tenant's alert rules",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alerts/threat-scores",
+        summary: "List hosts with a decaying threat score",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alerts/{id}",
+        summary: "Get an alert with evidence and action log",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/alerts/{id}",
+        summary: "Acknowledge, resolve, suppress or assign an alert",
+        access: perm("alert.triage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/alerts/{id}/confirm-action",
+        summary: "Confirm or decline an automated action awaiting confirmation",
+        access: perm("alert.confirm_action"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alert-rules",
+        summary: "List alert rules",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/alert-rules",
+        summary: "Create an alert rule",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alert-rules/export",
+        summary: "Export alert rules as YAML",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/alert-rules/import",
+        summary: "Import alert rules from YAML",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/alert-rules/backtest",
+        summary: "Back-test alert rules against historic events",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alert-rules/{id}",
+        summary: "Get an alert rule",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/alert-rules/{id}",
+        summary: "Replace an alert rule",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/alert-rules/{id}",
+        summary: "Delete an alert rule",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/incidents",
+        summary: "List incidents",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/incidents",
+        summary: "Create an incident from alerts",
+        access: perm("incident.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/incidents/{id}",
+        summary: "Get an incident with notes and timeline",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/incidents/{id}",
+        summary: "Update an incident's status or assignee, or add a note",
+        access: perm("incident.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/incidents/{id}/alerts",
+        summary: "Add alerts to an incident",
+        access: perm("incident.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/incidents/{id}/export",
+        summary: "Export an incident as JSON for incident reporting",
+        access: perm("alert.view"),
+    },
     // Live SSE event stream (#136)
     RouteSpec {
         method: "GET",
@@ -1333,6 +1454,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(super::identity::routes::routes())
         .merge(super::syslog_output::routes())
         .merge(crate::compliance::routes::routes())
+        .merge(crate::alerting::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             resolve_client_ip_middleware,

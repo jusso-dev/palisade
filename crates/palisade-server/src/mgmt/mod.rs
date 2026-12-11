@@ -137,6 +137,8 @@ pub struct MgmtState {
     pub syslog_output: Arc<OnceLock<Arc<crate::forward::Forwarder>>>,
     /// Assessor evidence packs and manual attestations (#216).
     pub evidence: Arc<crate::compliance::evidence::EvidenceStore>,
+    /// Alert and response rules engine, alerts and incidents (#201).
+    pub alerting: Arc<crate::alerting::AlertingService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -215,6 +217,7 @@ impl MgmtState {
             clock,
             syslog_output: Arc::new(OnceLock::new()),
             evidence: Arc::new(crate::compliance::evidence::EvidenceStore::default()),
+            alerting: Arc::new(crate::alerting::AlertingService::default()),
         }
     }
 
