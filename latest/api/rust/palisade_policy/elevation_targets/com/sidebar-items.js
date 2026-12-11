@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ComDecision","ComRefusal","ComServerKind","MonikerBinding","MonikerError","MonikerLevel"],"fn":["com_catalogue","evaluate_com","parse_elevation_moniker"],"struct":["ComCatalogueEntry","ComElevationRule","ComServerFacts","ElevatedComHost","ElevationMoniker"]};

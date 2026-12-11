@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PrivilegeRisk","PrivilegeState","WindowsPrivilege"],"struct":["PrivilegeDoc","PrivilegePolicy"]};

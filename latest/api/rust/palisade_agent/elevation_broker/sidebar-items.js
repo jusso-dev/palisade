@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_GRACE_PERIOD_SECS","DEFAULT_MAX_ACTIVE_SESSIONS","DEFAULT_WATCHDOG_TIMEOUT_SECS"],"enum":["BrokerAuditEvent","BrokerOutcome"],"mod":["launcher","request","token_plan","verify"],"struct":["BrokerConfig","ElevationBroker"]};

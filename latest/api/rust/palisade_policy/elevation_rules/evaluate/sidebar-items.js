@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ElevationOutcome","ExecutionVerdict","Protection","RuleVerdict"],"fn":["evaluate"],"struct":["ElevationDecision","ElevationTrace","RuleTrace"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Mode","ObjectType","ScriptKind","VerificationError"],"mod":["bytes","codeintegrity","crc32","driver_abi","guid","path","platform","test_util","time","upcase"],"struct":["ParseError","PolicyId","RuleId","RuleSetId","SchemaVersion","Uuid7"]};
+window.SIDEBAR_ITEMS = {"enum":["Mode","ObjectType","ScriptKind","VerificationError"],"mod":["bytes","codeintegrity","crc32","driver_abi","guid","path","platform","test_util","time","token","upcase"],"struct":["ParseError","PolicyId","RuleId","RuleSetId","SchemaVersion","Uuid7"]};

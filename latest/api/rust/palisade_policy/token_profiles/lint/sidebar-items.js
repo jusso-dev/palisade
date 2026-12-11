@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["LintSeverity","ProfileLintCode","RuleAuthRequirement","RuleMatchStrength"],"fn":["granted_high_risk_privileges","is_strong_token","is_valid","lint_policy_profiles","lint_profile","resolve_directory_refs"],"struct":["LintContext","ProfileLintFinding","RuleProfileReference"]};

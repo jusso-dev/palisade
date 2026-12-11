@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_OIDC_CLOCK_SKEW_SECS"],"enum":["AudienceClaim","OidcError"],"fn":["build_authorization_url","build_loopback_redirect_uri","decode_jwt_payload","pkce_s256_challenge","validate_id_token_claims","verify_pkce"],"struct":["IdTokenClaims","JwtHeader","OidcAuthRequestParams","OidcValidationPolicy","PkcePair","VerifiedOidcIdentity"]};

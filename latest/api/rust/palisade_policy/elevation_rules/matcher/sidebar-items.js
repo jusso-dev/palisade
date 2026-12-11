@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DAY_MINUTES","INSTALLER_EXTENSIONS","INSTALLER_NAME_HINTS"],"enum":["MatcherMiss"],"fn":["in_window","local_day_minute","match_file","scope_matches"],"struct":["LaunchFacts","ScopeFacts"]};

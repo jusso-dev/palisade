@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_UNINSTALL_ENTRIES"],"enum":["ComResolveError"],"fn":["ancestor_dirs","expand_server_path","find_uninstall_entry","path_user_writable","resolve_com_class","uninstall_entries","verified_publisher"],"struct":["OsFolders"]};

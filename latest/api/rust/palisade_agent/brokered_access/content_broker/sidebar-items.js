@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ContentBrokerError","ContentBrokerResult","FileHashSample","HandleBrokerError","RegistryBrokerResult"],"fn":["sha256_hex"],"struct":["ActiveContentGrant","ContentAuditRecord","ContentBroker","DuplicatedHandle","ExpiryEnforcement","HandleAccessMask","MockHandleBrokerBackend"],"trait":["HandleBrokerBackend"]};

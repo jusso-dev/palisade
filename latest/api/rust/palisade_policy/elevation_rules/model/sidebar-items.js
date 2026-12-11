@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_TOKEN_PROFILE","STANDARD_TOKEN_PROFILE"],"enum":["DevicePosture","ElevationAction","ElevationPrecedence","ExecutionCoupling","ExecutionLevel","LaunchSource","NetworkLocation","ScopeFilter","Weekday"],"struct":["ElevationPolicy","ElevationRule","FileMatcher","RuleContainer","TimeWindow"]};

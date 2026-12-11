@@ -168,108 +168,114 @@
 <a href=#168 id=168 data-nosnippet>168</a></span><span class="kw">pub const </span>SMA_NI_DLL_NAME: <span class="kw-2">&amp;</span>str = <span class="string">"System.Management.Automation.ni.dll"</span>;
 <a href=#169 id=169 data-nosnippet>169</a><span class="doccomment">/// UAC and other machine security options set by Group Policy (#210).
 <a href=#170 id=170 data-nosnippet>170</a></span><span class="kw">pub const </span>UAC_POLICY_SYSTEM: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"</span>;
-<a href=#171 id=171 data-nosnippet>171</a><span class="doccomment">/// Windows PowerShell Module Logging module list (#210, ISM-1623).
-<a href=#172 id=172 data-nosnippet>172</a></span><span class="kw">pub const </span>PS_MODULE_LOGGING_NAMES_POLICY: <span class="kw-2">&amp;</span>str =
-<a href=#173 id=173 data-nosnippet>173</a>    <span class="string">r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging\ModuleNames"</span>;
-<a href=#174 id=174 data-nosnippet>174</a><span class="doccomment">/// Protected event logging policy key (#210, ISM-1624).
-<a href=#175 id=175 data-nosnippet>175</a></span><span class="kw">pub const </span>PROTECTED_EVENT_LOGGING_POLICY: <span class="kw-2">&amp;</span>str =
-<a href=#176 id=176 data-nosnippet>176</a>    <span class="string">r"SOFTWARE\Policies\Microsoft\Windows\EventLog\ProtectedEventLogging"</span>;
-<a href=#177 id=177 data-nosnippet>177</a><span class="doccomment">/// Virtualisation-based security configuration key (#210).
-<a href=#178 id=178 data-nosnippet>178</a></span><span class="kw">pub const </span>DEVICE_GUARD: <span class="kw-2">&amp;</span>str = <span class="string">r"SYSTEM\CurrentControlSet\Control\DeviceGuard"</span>;
-<a href=#179 id=179 data-nosnippet>179</a><span class="doccomment">/// Hypervisor-enforced code integrity (memory integrity) scenario key (#210, ISM-1896).
-<a href=#180 id=180 data-nosnippet>180</a></span><span class="kw">pub const </span>DEVICE_GUARD_HVCI_SCENARIO: <span class="kw-2">&amp;</span>str =
-<a href=#181 id=181 data-nosnippet>181</a>    <span class="string">r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"</span>;
-<a href=#182 id=182 data-nosnippet>182</a><span class="doccomment">/// Virtualisation-based security Group Policy key (#210, ISM-1896, ISM-1686).
-<a href=#183 id=183 data-nosnippet>183</a></span><span class="kw">pub const </span>DEVICE_GUARD_POLICY: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Policies\Microsoft\Windows\DeviceGuard"</span>;
-<a href=#184 id=184 data-nosnippet>184</a><span class="doccomment">/// Local Security Authority configuration key (#210, ISM-1861, ISM-1686).
-<a href=#185 id=185 data-nosnippet>185</a></span><span class="kw">pub const </span>LSA: <span class="kw-2">&amp;</span>str = <span class="string">r"SYSTEM\CurrentControlSet\Control\Lsa"</span>;
-<a href=#186 id=186 data-nosnippet>186</a><span class="doccomment">/// Credential delegation Group Policy key (#210, ISM-1897).
-<a href=#187 id=187 data-nosnippet>187</a></span><span class="kw">pub const </span>CREDENTIALS_DELEGATION_POLICY: <span class="kw-2">&amp;</span>str =
-<a href=#188 id=188 data-nosnippet>188</a>    <span class="string">r"SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation"</span>;
-<a href=#189 id=189 data-nosnippet>189</a><span class="doccomment">/// UEFI Secure Boot state key (#210).
-<a href=#190 id=190 data-nosnippet>190</a></span><span class="kw">pub const </span>SECURE_BOOT_STATE: <span class="kw-2">&amp;</span>str = <span class="string">r"SYSTEM\CurrentControlSet\Control\SecureBoot\State"</span>;
-<a href=#191 id=191 data-nosnippet>191</a><span class="doccomment">/// OS attack-surface-reduction rule states set by Group Policy (#210, ISM-1667..1670).
-<a href=#192 id=192 data-nosnippet>192</a></span><span class="kw">pub const </span>ASR_RULES_POLICY: <span class="kw-2">&amp;</span>str =
-<a href=#193 id=193 data-nosnippet>193</a>    <span class="string">r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR\Rules"</span>;
-<a href=#194 id=194 data-nosnippet>194</a><span class="doccomment">/// Per-user office suite word processor security policy, under `HKU\&lt;sid&gt;` (#210).
-<a href=#195 id=195 data-nosnippet>195</a></span><span class="kw">pub const </span>OFFICE_WORD_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
-<a href=#196 id=196 data-nosnippet>196</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\Word\Security"</span>;
-<a href=#197 id=197 data-nosnippet>197</a><span class="doccomment">/// Per-user office suite spreadsheet security policy, under `HKU\&lt;sid&gt;` (#210).
-<a href=#198 id=198 data-nosnippet>198</a></span><span class="kw">pub const </span>OFFICE_EXCEL_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
-<a href=#199 id=199 data-nosnippet>199</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\Excel\Security"</span>;
-<a href=#200 id=200 data-nosnippet>200</a><span class="doccomment">/// Per-user office suite presentation security policy, under `HKU\&lt;sid&gt;` (#210).
-<a href=#201 id=201 data-nosnippet>201</a></span><span class="kw">pub const </span>OFFICE_POWERPOINT_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
-<a href=#202 id=202 data-nosnippet>202</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\PowerPoint\Security"</span>;
-<a href=#203 id=203 data-nosnippet>203</a><span class="doccomment">/// Per-user office suite database security policy, under `HKU\&lt;sid&gt;` (#210).
-<a href=#204 id=204 data-nosnippet>204</a></span><span class="kw">pub const </span>OFFICE_ACCESS_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
-<a href=#205 id=205 data-nosnippet>205</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\Access\Security"</span>;
-<a href=#206 id=206 data-nosnippet>206</a><span class="doccomment">/// Per-user office suite diagramming security policy, under `HKU\&lt;sid&gt;` (#210).
-<a href=#207 id=207 data-nosnippet>207</a></span><span class="kw">pub const </span>OFFICE_VISIO_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
-<a href=#208 id=208 data-nosnippet>208</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\Visio\Security"</span>;
-<a href=#209 id=209 data-nosnippet>209</a><span class="doccomment">/// Per-user office suite shared security policy, under `HKU\&lt;sid&gt;` (#210).
-<a href=#210 id=210 data-nosnippet>210</a></span><span class="kw">pub const </span>OFFICE_COMMON_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
-<a href=#211 id=211 data-nosnippet>211</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\Common\Security"</span>;
-<a href=#212 id=212 data-nosnippet>212</a><span class="doccomment">/// OS attack-surface-reduction Group Policy key holding the feature switch (#210).
-<a href=#213 id=213 data-nosnippet>213</a></span><span class="kw">pub const </span>ASR_POLICY: <span class="kw-2">&amp;</span>str =
-<a href=#214 id=214 data-nosnippet>214</a>    <span class="string">r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR"</span>;
-<a href=#215 id=215 data-nosnippet>215</a><span class="doccomment">/// Office suite install root, present when the suite is installed (#210).
-<a href=#216 id=216 data-nosnippet>216</a></span><span class="kw">pub const </span>OFFICE_INSTALL_ROOT: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Office\16.0\Common\InstallRoot"</span>;
-<a href=#217 id=217 data-nosnippet>217</a><span class="doccomment">/// Office suite install root of a 32-bit MSI install on 64-bit Windows (#210).
-<a href=#218 id=218 data-nosnippet>218</a></span><span class="kw">pub const </span>OFFICE_INSTALL_ROOT_WOW64: <span class="kw-2">&amp;</span>str =
-<a href=#219 id=219 data-nosnippet>219</a>    <span class="string">r"SOFTWARE\WOW6432Node\Microsoft\Office\16.0\Common\InstallRoot"</span>;
-<a href=#220 id=220 data-nosnippet>220</a><span class="doccomment">/// Office suite streaming-install configuration key (#210).
-<a href=#221 id=221 data-nosnippet>221</a></span><span class="kw">pub const </span>OFFICE_STREAMING_INSTALL: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration"</span>;
-<a href=#222 id=222 data-nosnippet>222</a><span class="doccomment">/// Office suite MSI per-application key root; an installed application has
-<a href=#223 id=223 data-nosnippet>223</a>/// `&lt;root&gt;\&lt;App&gt;\InstallRoot` (#210).
-<a href=#224 id=224 data-nosnippet>224</a></span><span class="kw">pub const </span>OFFICE_APP_ROOT: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Office\16.0"</span>;
-<a href=#225 id=225 data-nosnippet>225</a><span class="doccomment">/// Office suite 32-bit MSI per-application key root on 64-bit Windows (#210).
-<a href=#226 id=226 data-nosnippet>226</a></span><span class="kw">pub const </span>OFFICE_APP_ROOT_WOW64: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\WOW6432Node\Microsoft\Office\16.0"</span>;
-<a href=#227 id=227 data-nosnippet>227</a><span class="doccomment">/// Office suite streaming-install per-application key root, in the
-<a href=#228 id=228 data-nosnippet>228</a>/// streaming install's virtual machine hive (#210).
-<a href=#229 id=229 data-nosnippet>229</a></span><span class="kw">pub const </span>OFFICE_STREAMING_APP_ROOT: <span class="kw-2">&amp;</span>str =
-<a href=#230 id=230 data-nosnippet>230</a>    <span class="string">r"SOFTWARE\Microsoft\Office\ClickToRun\REGISTRY\MACHINE\Software\Microsoft\Office\16.0"</span>;
-<a href=#231 id=231 data-nosnippet>231</a><span class="doccomment">/// Office suite 32-bit streaming-install per-application key root (#210).
-<a href=#232 id=232 data-nosnippet>232</a></span><span class="kw">pub const </span>OFFICE_STREAMING_APP_ROOT_WOW64: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Office\ClickToRun\REGISTRY\MACHINE\Software\Wow6432Node\Microsoft\Office\16.0"</span>;
-<a href=#233 id=233 data-nosnippet>233</a><span class="doccomment">/// Registered application paths; an installed application's executable has
-<a href=#234 id=234 data-nosnippet>234</a>/// a subkey here, whatever the install technology (#210).
-<a href=#235 id=235 data-nosnippet>235</a></span><span class="kw">pub const </span>APP_PATHS: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"</span>;
-<a href=#236 id=236 data-nosnippet>236</a><span class="doccomment">/// Registered application paths of 32-bit applications on 64-bit Windows (#210).
-<a href=#237 id=237 data-nosnippet>237</a></span><span class="kw">pub const </span>APP_PATHS_WOW64: <span class="kw-2">&amp;</span>str =
-<a href=#238 id=238 data-nosnippet>238</a>    <span class="string">r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths"</span>;
-<a href=#239 id=239 data-nosnippet>239</a><span class="doccomment">/// Local account records in the security accounts database, by RID in
-<a href=#240 id=240 data-nosnippet>240</a>/// eight-digit uppercase hex (SYSTEM only; #210).
-<a href=#241 id=241 data-nosnippet>241</a></span><span class="kw">pub const </span>SAM_ACCOUNT_USERS: <span class="kw-2">&amp;</span>str = <span class="string">r"SAM\SAM\Domains\Account\Users"</span>;
-<a href=#242 id=242 data-nosnippet>242</a><span class="doccomment">/// Local administrator password management state from the device
-<a href=#243 id=243 data-nosnippet>243</a>/// management channel (#210, ISM-1685).
-<a href=#244 id=244 data-nosnippet>244</a></span><span class="kw">pub const </span>LOCAL_ADMIN_PASSWORD_CSP: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Policies\LAPS"</span>;
-<a href=#245 id=245 data-nosnippet>245</a><span class="doccomment">/// Local administrator password management Group Policy key (#210, ISM-1685).
-<a href=#246 id=246 data-nosnippet>246</a></span><span class="kw">pub const </span>LOCAL_ADMIN_PASSWORD_POLICY: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Policies\Microsoft\Windows\LAPS"</span>;
-<a href=#247 id=247 data-nosnippet>247</a><span class="doccomment">/// Legacy local administrator password management Group Policy key (#210, ISM-1685).
-<a href=#248 id=248 data-nosnippet>248</a></span><span class="kw">pub const </span>LOCAL_ADMIN_PASSWORD_LEGACY_POLICY: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Policies\Microsoft Services\AdmPwd"</span>;
-<a href=#249 id=249 data-nosnippet>249</a><span class="doccomment">/// The OS developer-mode setting (#169): `AllowDevelopmentWithoutDevLicense`
-<a href=#250 id=250 data-nosnippet>250</a>/// = 1 when developer mode is on.
-<a href=#251 id=251 data-nosnippet>251</a></span><span class="kw">pub const </span>APP_MODEL_UNLOCK: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"</span>;
-<a href=#252 id=252 data-nosnippet>252</a><span class="doccomment">/// The value under [`APP_MODEL_UNLOCK`] for developer mode (#169).
-<a href=#253 id=253 data-nosnippet>253</a></span><span class="kw">pub const </span>ALLOW_DEV_WITHOUT_LICENSE: <span class="kw-2">&amp;</span>str = <span class="string">"AllowDevelopmentWithoutDevLicense"</span>;
-<a href=#254 id=254 data-nosnippet>254</a><span class="doccomment">/// The loader options of the running boot (`SystemStartOptions`, #169).
-<a href=#255 id=255 data-nosnippet>255</a></span><span class="kw">pub const </span>CONTROL_KEY: <span class="kw-2">&amp;</span>str = <span class="string">r"SYSTEM\CurrentControlSet\Control"</span>;
-<a href=#256 id=256 data-nosnippet>256</a><span class="doccomment">/// The value under [`CONTROL_KEY`] holding the running boot's options.
-<a href=#257 id=257 data-nosnippet>257</a></span><span class="kw">pub const </span>SYSTEM_START_OPTIONS: <span class="kw-2">&amp;</span>str = <span class="string">"SystemStartOptions"</span>;
-<a href=#258 id=258 data-nosnippet>258</a><span class="doccomment">/// Hypervisor-enforced code integrity scenario key (#169): `Enabled` = 1.
-<a href=#259 id=259 data-nosnippet>259</a></span><span class="kw">pub const </span>HVCI_SCENARIO: <span class="kw-2">&amp;</span>str =
-<a href=#260 id=260 data-nosnippet>260</a>    <span class="string">r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"</span>;
-<a href=#261 id=261 data-nosnippet>261</a><span class="doccomment">/// Code-integrity configuration (#169): `VulnerableDriverBlocklistEnable` = 0
-<a href=#262 id=262 data-nosnippet>262</a>/// turns the vulnerable-driver blocklist off.
-<a href=#263 id=263 data-nosnippet>263</a></span><span class="kw">pub const </span>CI_CONFIG: <span class="kw-2">&amp;</span>str = <span class="string">r"SYSTEM\CurrentControlSet\Control\CI\Config"</span>;
-<a href=#264 id=264 data-nosnippet>264</a><span class="doccomment">/// The value under [`CI_CONFIG`] for the vulnerable-driver blocklist.
-<a href=#265 id=265 data-nosnippet>265</a></span><span class="kw">pub const </span>VULNERABLE_DRIVER_BLOCKLIST: <span class="kw-2">&amp;</span>str = <span class="string">"VulnerableDriverBlocklistEnable"</span>;
-<a href=#266 id=266 data-nosnippet>266</a><span class="doccomment">/// The value under [`CURRENT_VERSION`] holding the OS build number, a
-<a href=#267 id=267 data-nosnippet>267</a>/// string such as `22621`.
-<a href=#268 id=268 data-nosnippet>268</a></span><span class="kw">pub const </span>CURRENT_BUILD_NUMBER: <span class="kw-2">&amp;</span>str = <span class="string">"CurrentBuildNumber"</span>;
-<a href=#269 id=269 data-nosnippet>269</a><span class="doccomment">/// The value under [`CI_POLICY_KEY`] holding the Smart App Control state:
-<a href=#270 id=270 data-nosnippet>270</a>/// 1 is on (enforced), 2 evaluation, 0 off.
-<a href=#271 id=271 data-nosnippet>271</a></span><span class="kw">pub const </span>SMART_APP_CONTROL_STATE: <span class="kw-2">&amp;</span>str = <span class="string">"VerifiedAndReputablePolicyState"</span>;
-<a href=#272 id=272 data-nosnippet>272</a><span class="doccomment">/// The value under [`CI_POLICY_KEY`] that is 1 when the OS edition runs in
-<a href=#273 id=273 data-nosnippet>273</a>/// S mode.
-<a href=#274 id=274 data-nosnippet>274</a></span><span class="kw">pub const </span>S_MODE_POLICY: <span class="kw-2">&amp;</span>str = <span class="string">"SkuPolicyRequired"</span>;
+<a href=#171 id=171 data-nosnippet>171</a><span class="doccomment">/// Explorer shell restrictions set by Group Policy, where the native
+<a href=#172 id=172 data-nosnippet>172</a>/// "Run as" verb is hidden (#155).
+<a href=#173 id=173 data-nosnippet>173</a></span><span class="kw">pub const </span>EXPLORER_POLICIES: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer"</span>;
+<a href=#174 id=174 data-nosnippet>174</a><span class="doccomment">/// The per-user extension association override, under
+<a href=#175 id=175 data-nosnippet>175</a>/// `HKU\&lt;SID&gt;\` and followed by `\&lt;.ext&gt;\UserChoice` (#155).
+<a href=#176 id=176 data-nosnippet>176</a></span><span class="kw">pub const </span>FILE_EXTS_SUFFIX: <span class="kw-2">&amp;</span>str = <span class="string">r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts"</span>;
+<a href=#177 id=177 data-nosnippet>177</a><span class="doccomment">/// Windows PowerShell Module Logging module list (#210, ISM-1623).
+<a href=#178 id=178 data-nosnippet>178</a></span><span class="kw">pub const </span>PS_MODULE_LOGGING_NAMES_POLICY: <span class="kw-2">&amp;</span>str =
+<a href=#179 id=179 data-nosnippet>179</a>    <span class="string">r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging\ModuleNames"</span>;
+<a href=#180 id=180 data-nosnippet>180</a><span class="doccomment">/// Protected event logging policy key (#210, ISM-1624).
+<a href=#181 id=181 data-nosnippet>181</a></span><span class="kw">pub const </span>PROTECTED_EVENT_LOGGING_POLICY: <span class="kw-2">&amp;</span>str =
+<a href=#182 id=182 data-nosnippet>182</a>    <span class="string">r"SOFTWARE\Policies\Microsoft\Windows\EventLog\ProtectedEventLogging"</span>;
+<a href=#183 id=183 data-nosnippet>183</a><span class="doccomment">/// Virtualisation-based security configuration key (#210).
+<a href=#184 id=184 data-nosnippet>184</a></span><span class="kw">pub const </span>DEVICE_GUARD: <span class="kw-2">&amp;</span>str = <span class="string">r"SYSTEM\CurrentControlSet\Control\DeviceGuard"</span>;
+<a href=#185 id=185 data-nosnippet>185</a><span class="doccomment">/// Hypervisor-enforced code integrity (memory integrity) scenario key (#210, ISM-1896).
+<a href=#186 id=186 data-nosnippet>186</a></span><span class="kw">pub const </span>DEVICE_GUARD_HVCI_SCENARIO: <span class="kw-2">&amp;</span>str =
+<a href=#187 id=187 data-nosnippet>187</a>    <span class="string">r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"</span>;
+<a href=#188 id=188 data-nosnippet>188</a><span class="doccomment">/// Virtualisation-based security Group Policy key (#210, ISM-1896, ISM-1686).
+<a href=#189 id=189 data-nosnippet>189</a></span><span class="kw">pub const </span>DEVICE_GUARD_POLICY: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Policies\Microsoft\Windows\DeviceGuard"</span>;
+<a href=#190 id=190 data-nosnippet>190</a><span class="doccomment">/// Local Security Authority configuration key (#210, ISM-1861, ISM-1686).
+<a href=#191 id=191 data-nosnippet>191</a></span><span class="kw">pub const </span>LSA: <span class="kw-2">&amp;</span>str = <span class="string">r"SYSTEM\CurrentControlSet\Control\Lsa"</span>;
+<a href=#192 id=192 data-nosnippet>192</a><span class="doccomment">/// Credential delegation Group Policy key (#210, ISM-1897).
+<a href=#193 id=193 data-nosnippet>193</a></span><span class="kw">pub const </span>CREDENTIALS_DELEGATION_POLICY: <span class="kw-2">&amp;</span>str =
+<a href=#194 id=194 data-nosnippet>194</a>    <span class="string">r"SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation"</span>;
+<a href=#195 id=195 data-nosnippet>195</a><span class="doccomment">/// UEFI Secure Boot state key (#210).
+<a href=#196 id=196 data-nosnippet>196</a></span><span class="kw">pub const </span>SECURE_BOOT_STATE: <span class="kw-2">&amp;</span>str = <span class="string">r"SYSTEM\CurrentControlSet\Control\SecureBoot\State"</span>;
+<a href=#197 id=197 data-nosnippet>197</a><span class="doccomment">/// OS attack-surface-reduction rule states set by Group Policy (#210, ISM-1667..1670).
+<a href=#198 id=198 data-nosnippet>198</a></span><span class="kw">pub const </span>ASR_RULES_POLICY: <span class="kw-2">&amp;</span>str =
+<a href=#199 id=199 data-nosnippet>199</a>    <span class="string">r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR\Rules"</span>;
+<a href=#200 id=200 data-nosnippet>200</a><span class="doccomment">/// Per-user office suite word processor security policy, under `HKU\&lt;sid&gt;` (#210).
+<a href=#201 id=201 data-nosnippet>201</a></span><span class="kw">pub const </span>OFFICE_WORD_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
+<a href=#202 id=202 data-nosnippet>202</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\Word\Security"</span>;
+<a href=#203 id=203 data-nosnippet>203</a><span class="doccomment">/// Per-user office suite spreadsheet security policy, under `HKU\&lt;sid&gt;` (#210).
+<a href=#204 id=204 data-nosnippet>204</a></span><span class="kw">pub const </span>OFFICE_EXCEL_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
+<a href=#205 id=205 data-nosnippet>205</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\Excel\Security"</span>;
+<a href=#206 id=206 data-nosnippet>206</a><span class="doccomment">/// Per-user office suite presentation security policy, under `HKU\&lt;sid&gt;` (#210).
+<a href=#207 id=207 data-nosnippet>207</a></span><span class="kw">pub const </span>OFFICE_POWERPOINT_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
+<a href=#208 id=208 data-nosnippet>208</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\PowerPoint\Security"</span>;
+<a href=#209 id=209 data-nosnippet>209</a><span class="doccomment">/// Per-user office suite database security policy, under `HKU\&lt;sid&gt;` (#210).
+<a href=#210 id=210 data-nosnippet>210</a></span><span class="kw">pub const </span>OFFICE_ACCESS_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
+<a href=#211 id=211 data-nosnippet>211</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\Access\Security"</span>;
+<a href=#212 id=212 data-nosnippet>212</a><span class="doccomment">/// Per-user office suite diagramming security policy, under `HKU\&lt;sid&gt;` (#210).
+<a href=#213 id=213 data-nosnippet>213</a></span><span class="kw">pub const </span>OFFICE_VISIO_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
+<a href=#214 id=214 data-nosnippet>214</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\Visio\Security"</span>;
+<a href=#215 id=215 data-nosnippet>215</a><span class="doccomment">/// Per-user office suite shared security policy, under `HKU\&lt;sid&gt;` (#210).
+<a href=#216 id=216 data-nosnippet>216</a></span><span class="kw">pub const </span>OFFICE_COMMON_SECURITY_POLICY: <span class="kw-2">&amp;</span>str =
+<a href=#217 id=217 data-nosnippet>217</a>    <span class="string">r"Software\Policies\Microsoft\Office\16.0\Common\Security"</span>;
+<a href=#218 id=218 data-nosnippet>218</a><span class="doccomment">/// OS attack-surface-reduction Group Policy key holding the feature switch (#210).
+<a href=#219 id=219 data-nosnippet>219</a></span><span class="kw">pub const </span>ASR_POLICY: <span class="kw-2">&amp;</span>str =
+<a href=#220 id=220 data-nosnippet>220</a>    <span class="string">r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR"</span>;
+<a href=#221 id=221 data-nosnippet>221</a><span class="doccomment">/// Office suite install root, present when the suite is installed (#210).
+<a href=#222 id=222 data-nosnippet>222</a></span><span class="kw">pub const </span>OFFICE_INSTALL_ROOT: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Office\16.0\Common\InstallRoot"</span>;
+<a href=#223 id=223 data-nosnippet>223</a><span class="doccomment">/// Office suite install root of a 32-bit MSI install on 64-bit Windows (#210).
+<a href=#224 id=224 data-nosnippet>224</a></span><span class="kw">pub const </span>OFFICE_INSTALL_ROOT_WOW64: <span class="kw-2">&amp;</span>str =
+<a href=#225 id=225 data-nosnippet>225</a>    <span class="string">r"SOFTWARE\WOW6432Node\Microsoft\Office\16.0\Common\InstallRoot"</span>;
+<a href=#226 id=226 data-nosnippet>226</a><span class="doccomment">/// Office suite streaming-install configuration key (#210).
+<a href=#227 id=227 data-nosnippet>227</a></span><span class="kw">pub const </span>OFFICE_STREAMING_INSTALL: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration"</span>;
+<a href=#228 id=228 data-nosnippet>228</a><span class="doccomment">/// Office suite MSI per-application key root; an installed application has
+<a href=#229 id=229 data-nosnippet>229</a>/// `&lt;root&gt;\&lt;App&gt;\InstallRoot` (#210).
+<a href=#230 id=230 data-nosnippet>230</a></span><span class="kw">pub const </span>OFFICE_APP_ROOT: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Office\16.0"</span>;
+<a href=#231 id=231 data-nosnippet>231</a><span class="doccomment">/// Office suite 32-bit MSI per-application key root on 64-bit Windows (#210).
+<a href=#232 id=232 data-nosnippet>232</a></span><span class="kw">pub const </span>OFFICE_APP_ROOT_WOW64: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\WOW6432Node\Microsoft\Office\16.0"</span>;
+<a href=#233 id=233 data-nosnippet>233</a><span class="doccomment">/// Office suite streaming-install per-application key root, in the
+<a href=#234 id=234 data-nosnippet>234</a>/// streaming install's virtual machine hive (#210).
+<a href=#235 id=235 data-nosnippet>235</a></span><span class="kw">pub const </span>OFFICE_STREAMING_APP_ROOT: <span class="kw-2">&amp;</span>str =
+<a href=#236 id=236 data-nosnippet>236</a>    <span class="string">r"SOFTWARE\Microsoft\Office\ClickToRun\REGISTRY\MACHINE\Software\Microsoft\Office\16.0"</span>;
+<a href=#237 id=237 data-nosnippet>237</a><span class="doccomment">/// Office suite 32-bit streaming-install per-application key root (#210).
+<a href=#238 id=238 data-nosnippet>238</a></span><span class="kw">pub const </span>OFFICE_STREAMING_APP_ROOT_WOW64: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Office\ClickToRun\REGISTRY\MACHINE\Software\Wow6432Node\Microsoft\Office\16.0"</span>;
+<a href=#239 id=239 data-nosnippet>239</a><span class="doccomment">/// Registered application paths; an installed application's executable has
+<a href=#240 id=240 data-nosnippet>240</a>/// a subkey here, whatever the install technology (#210).
+<a href=#241 id=241 data-nosnippet>241</a></span><span class="kw">pub const </span>APP_PATHS: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"</span>;
+<a href=#242 id=242 data-nosnippet>242</a><span class="doccomment">/// Registered application paths of 32-bit applications on 64-bit Windows (#210).
+<a href=#243 id=243 data-nosnippet>243</a></span><span class="kw">pub const </span>APP_PATHS_WOW64: <span class="kw-2">&amp;</span>str =
+<a href=#244 id=244 data-nosnippet>244</a>    <span class="string">r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths"</span>;
+<a href=#245 id=245 data-nosnippet>245</a><span class="doccomment">/// Local account records in the security accounts database, by RID in
+<a href=#246 id=246 data-nosnippet>246</a>/// eight-digit uppercase hex (SYSTEM only; #210).
+<a href=#247 id=247 data-nosnippet>247</a></span><span class="kw">pub const </span>SAM_ACCOUNT_USERS: <span class="kw-2">&amp;</span>str = <span class="string">r"SAM\SAM\Domains\Account\Users"</span>;
+<a href=#248 id=248 data-nosnippet>248</a><span class="doccomment">/// Local administrator password management state from the device
+<a href=#249 id=249 data-nosnippet>249</a>/// management channel (#210, ISM-1685).
+<a href=#250 id=250 data-nosnippet>250</a></span><span class="kw">pub const </span>LOCAL_ADMIN_PASSWORD_CSP: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Policies\LAPS"</span>;
+<a href=#251 id=251 data-nosnippet>251</a><span class="doccomment">/// Local administrator password management Group Policy key (#210, ISM-1685).
+<a href=#252 id=252 data-nosnippet>252</a></span><span class="kw">pub const </span>LOCAL_ADMIN_PASSWORD_POLICY: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Policies\Microsoft\Windows\LAPS"</span>;
+<a href=#253 id=253 data-nosnippet>253</a><span class="doccomment">/// Legacy local administrator password management Group Policy key (#210, ISM-1685).
+<a href=#254 id=254 data-nosnippet>254</a></span><span class="kw">pub const </span>LOCAL_ADMIN_PASSWORD_LEGACY_POLICY: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Policies\Microsoft Services\AdmPwd"</span>;
+<a href=#255 id=255 data-nosnippet>255</a><span class="doccomment">/// The OS developer-mode setting (#169): `AllowDevelopmentWithoutDevLicense`
+<a href=#256 id=256 data-nosnippet>256</a>/// = 1 when developer mode is on.
+<a href=#257 id=257 data-nosnippet>257</a></span><span class="kw">pub const </span>APP_MODEL_UNLOCK: <span class="kw-2">&amp;</span>str = <span class="string">r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"</span>;
+<a href=#258 id=258 data-nosnippet>258</a><span class="doccomment">/// The value under [`APP_MODEL_UNLOCK`] for developer mode (#169).
+<a href=#259 id=259 data-nosnippet>259</a></span><span class="kw">pub const </span>ALLOW_DEV_WITHOUT_LICENSE: <span class="kw-2">&amp;</span>str = <span class="string">"AllowDevelopmentWithoutDevLicense"</span>;
+<a href=#260 id=260 data-nosnippet>260</a><span class="doccomment">/// The loader options of the running boot (`SystemStartOptions`, #169).
+<a href=#261 id=261 data-nosnippet>261</a></span><span class="kw">pub const </span>CONTROL_KEY: <span class="kw-2">&amp;</span>str = <span class="string">r"SYSTEM\CurrentControlSet\Control"</span>;
+<a href=#262 id=262 data-nosnippet>262</a><span class="doccomment">/// The value under [`CONTROL_KEY`] holding the running boot's options.
+<a href=#263 id=263 data-nosnippet>263</a></span><span class="kw">pub const </span>SYSTEM_START_OPTIONS: <span class="kw-2">&amp;</span>str = <span class="string">"SystemStartOptions"</span>;
+<a href=#264 id=264 data-nosnippet>264</a><span class="doccomment">/// Hypervisor-enforced code integrity scenario key (#169): `Enabled` = 1.
+<a href=#265 id=265 data-nosnippet>265</a></span><span class="kw">pub const </span>HVCI_SCENARIO: <span class="kw-2">&amp;</span>str =
+<a href=#266 id=266 data-nosnippet>266</a>    <span class="string">r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"</span>;
+<a href=#267 id=267 data-nosnippet>267</a><span class="doccomment">/// Code-integrity configuration (#169): `VulnerableDriverBlocklistEnable` = 0
+<a href=#268 id=268 data-nosnippet>268</a>/// turns the vulnerable-driver blocklist off.
+<a href=#269 id=269 data-nosnippet>269</a></span><span class="kw">pub const </span>CI_CONFIG: <span class="kw-2">&amp;</span>str = <span class="string">r"SYSTEM\CurrentControlSet\Control\CI\Config"</span>;
+<a href=#270 id=270 data-nosnippet>270</a><span class="doccomment">/// The value under [`CI_CONFIG`] for the vulnerable-driver blocklist.
+<a href=#271 id=271 data-nosnippet>271</a></span><span class="kw">pub const </span>VULNERABLE_DRIVER_BLOCKLIST: <span class="kw-2">&amp;</span>str = <span class="string">"VulnerableDriverBlocklistEnable"</span>;
+<a href=#272 id=272 data-nosnippet>272</a><span class="doccomment">/// The value under [`CURRENT_VERSION`] holding the OS build number, a
+<a href=#273 id=273 data-nosnippet>273</a>/// string such as `22621`.
+<a href=#274 id=274 data-nosnippet>274</a></span><span class="kw">pub const </span>CURRENT_BUILD_NUMBER: <span class="kw-2">&amp;</span>str = <span class="string">"CurrentBuildNumber"</span>;
+<a href=#275 id=275 data-nosnippet>275</a><span class="doccomment">/// The value under [`CI_POLICY_KEY`] holding the Smart App Control state:
+<a href=#276 id=276 data-nosnippet>276</a>/// 1 is on (enforced), 2 evaluation, 0 off.
+<a href=#277 id=277 data-nosnippet>277</a></span><span class="kw">pub const </span>SMART_APP_CONTROL_STATE: <span class="kw-2">&amp;</span>str = <span class="string">"VerifiedAndReputablePolicyState"</span>;
+<a href=#278 id=278 data-nosnippet>278</a><span class="doccomment">/// The value under [`CI_POLICY_KEY`] that is 1 when the OS edition runs in
+<a href=#279 id=279 data-nosnippet>279</a>/// S mode.
+<a href=#280 id=280 data-nosnippet>280</a></span><span class="kw">pub const </span>S_MODE_POLICY: <span class="kw-2">&amp;</span>str = <span class="string">"SkuPolicyRequired"</span>;
 </code></pre></div></section></main></body></html>

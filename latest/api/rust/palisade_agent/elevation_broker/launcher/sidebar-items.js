@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["LaunchErrorKind","RegistryError","SessionState","SessionTerminationReason"],"struct":["ActiveElevationSession","ElevationSessionRegistry","LaunchError","LaunchPlan","MockLaunchFaults","MockProcessLauncher","MockProcessState","ProcessHardeningSpec","SuspendedProcess","TeardownAction"],"trait":["ProcessLauncher"]};

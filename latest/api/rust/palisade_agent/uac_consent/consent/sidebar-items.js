@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BrokerOutcome","ConsentAction","ConsentError","ConsentMechanism","ElevatedToken","ElevationEntry","EntrySupport"],"fn":["check_mechanism","suppresses_native"],"struct":["BrokerRecord","ConsentBroker"],"trait":["ConsentIntegration"]};

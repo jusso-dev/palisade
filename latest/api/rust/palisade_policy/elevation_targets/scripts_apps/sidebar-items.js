@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["InterpreterHost","PackagedAppAction","PackagedAppDecision","ScriptDecision","ScriptKind","ScriptRefusal"],"fn":["evaluate_packaged_app","evaluate_script","parse_script_launch"],"struct":["PackagedAppFacts","PackagedAppRule","ParsedScriptLaunch","ScriptFacts","ScriptLaunch","ScriptRule"]};

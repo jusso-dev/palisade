@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CONSENT_PROMPT_BEHAVIOR_USER","CONSENT_USER_AUTO_DENY","CONSENT_USER_DEFAULT","ENABLE_LUA"],"enum":["UacCompliance"],"fn":["accepted_consent_user","check","enforce"],"struct":["UacFinding","UacHealthInput","UacHealthReport"],"trait":["UacSettingsWriter"]};

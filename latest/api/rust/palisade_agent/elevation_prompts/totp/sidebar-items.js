@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_TOTP_PERIOD_SECS","DEFAULT_TOTP_SKEW_STEPS","MAX_TOTP_DIGITS","MAX_TOTP_SKEW_STEPS","MIN_TOTP_DIGITS"],"enum":["TotpError"],"fn":["generate_code","verify_code"],"struct":["TotpConfig","TotpSecret","TotpVerification"]};

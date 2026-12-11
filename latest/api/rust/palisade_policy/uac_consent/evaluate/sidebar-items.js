@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["UacOutcome","UacReason","UacTargetKind"],"struct":["UacDecision","UacRequest","UacTarget"]};

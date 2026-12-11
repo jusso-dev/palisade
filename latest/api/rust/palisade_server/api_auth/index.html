@@ -15,7 +15,7 @@ that applies IP allowlists, rate limits and <code>RateLimit-*</code> headers.</l
 </ul>
 <p>Credential state lives in memory on each node. Secrets are stored as
 keyed SHA-256 digests only and shown once, at creation.</p>
-</div></details><h2 id="modules" class="section-header">Modules<a href="#modules" class="anchor">§</a></h2><dl class="item-table"><dt><a class="mod" href="oauth/index.html" title="mod palisade_server::api_auth::oauth">oauth</a></dt><dd>OAuth2 client-credentials access tokens: Ed25519-signed JWTs with a
+</div></details><h2 id="modules" class="section-header">Modules<a href="#modules" class="anchor">§</a></h2><dl class="item-table"><dt><a class="mod" href="oauth/index.html" title="mod palisade_server::api_auth::oauth">oauth</a></dt><dd>OAuth2 client-credentials access tokens (Ed25519-signed JWTs) with a
 rotating <code>kid</code>, a published JWKS, and strict header checks that reject
 <code>alg</code> confusion (#187).</dd><dt><a class="mod" href="ratelimit/index.html" title="mod palisade_server::api_auth::ratelimit">ratelimit</a></dt><dd>Token-bucket rate limiting per <code>(credential, endpoint class)</code> with a
 per-tenant ceiling, and brute-force lockout for the token endpoint

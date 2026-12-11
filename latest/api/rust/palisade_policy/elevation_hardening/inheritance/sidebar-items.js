@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BENIGN_CHILD_HOSTS","OS_SHELLS_AND_LOLBINS"],"enum":["ChildOutcome","ChildReason","ExecutionVerdict","InheritanceError","InheritanceMode","LaunchSource"],"fn":["is_benign_host","is_shell_or_lolbin"],"struct":["ChildContext","ChildDecision","ChildInheritance","ChildLaunch","CompiledInheritance"]};

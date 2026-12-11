@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ComRequestError","UninstallRequestOutcome"],"fn":["com_elevation_request","installer_facts","uninstall_request"],"mod":["resolver","staging"]};

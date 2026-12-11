@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["TargetAction"],"fn":["file_name","glob","is_mutable_location","is_sha256_hex","normalize_path"],"mod":["admin_tasks","com","installers","scripts_apps"],"struct":["TargetError","VersionRange"]};

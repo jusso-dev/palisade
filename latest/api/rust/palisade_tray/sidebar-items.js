@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["app","coalesce","ipc_client","qr","ui_state"]};
+window.SIDEBAR_ITEMS = {"mod":["app","coalesce","elevation_prompt","ipc_client","qr","ui_state"]};

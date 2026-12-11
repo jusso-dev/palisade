@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_STAGED_BYTES","STAGING_DIR_SDDL"],"enum":["StagingError"],"fn":["hash_file","hex","staging_dir_is_secure"],"struct":["DiskStagingSink","InstallerStager","ProtectionLedger","StagedInstaller"],"trait":["StagingSink"]};

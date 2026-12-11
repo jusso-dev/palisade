@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_RULES"],"enum":["MessageTemplate","ReplacementScope","TargetMatcher","UacAction","UacPolicyError","UnmatchedBehaviour","UserKind"],"struct":["MessageBinding","UacExclusion","UacPolicy","UacRule"]};
