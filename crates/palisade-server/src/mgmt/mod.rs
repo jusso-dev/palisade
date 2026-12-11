@@ -140,6 +140,8 @@ pub struct MgmtState {
     /// API clients, personal access tokens, OAuth signing keys and
     /// per-credential rate limits (#187).
     pub api_auth: Arc<crate::api_auth::ApiAuthStore>,
+    /// Outbound webhook subscriptions, delivery queue and log (#188).
+    pub webhooks: Arc<crate::webhooks::WebhookService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -186,6 +188,7 @@ impl MgmtState {
         let m2_controls = Arc::new(m2_controls::M2ControlsStore::default());
         m2_controls.seed_defaults_for_tenant(&root.id, (now_ms / 1000).cast_signed());
         let (events_tx, _) = tokio::sync::broadcast::channel(256);
+        let webhooks = Arc::new(crate::webhooks::WebhookService::new(Arc::clone(&tenants)));
 
         Self {
             auth: Arc::new(auth::AuthStore::with_params(argon2_params)),
@@ -219,6 +222,7 @@ impl MgmtState {
             syslog_output: Arc::new(OnceLock::new()),
             evidence: Arc::new(crate::compliance::evidence::EvidenceStore::default()),
             api_auth: Arc::new(crate::api_auth::ApiAuthStore::new()),
+            webhooks,
         }
     }
 
@@ -305,10 +309,17 @@ impl MgmtState {
         event_type: impl Into<String>,
         payload: serde_json::Value,
     ) {
+        let event_type = event_type.into();
+        self.webhooks.publish_live(
+            tenant_id,
+            &event_type,
+            &payload,
+            self.clock.now().unix_micros() / 1000,
+        );
         let ev = LiveEvent {
             id: self.next_id().to_string(),
             tenant_id: tenant_id.to_owned(),
-            event_type: event_type.into(),
+            event_type,
             payload,
             timestamp: self.now_rfc3339(),
         };

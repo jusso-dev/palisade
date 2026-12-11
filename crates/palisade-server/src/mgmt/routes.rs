@@ -1270,6 +1270,61 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Revoke one of the caller's personal access tokens",
         access: perm("api.use"),
     },
+    // Outbound webhooks and event subscriptions (#188)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/webhooks",
+        summary: "List webhook subscriptions (secrets redacted)",
+        access: perm("webhook.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/webhooks",
+        summary: "Create a webhook subscription; returns the signing secret once",
+        access: perm("webhook.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/webhooks/{id}",
+        summary: "Get a webhook subscription (secrets redacted)",
+        access: perm("webhook.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/webhooks/{id}",
+        summary: "Replace a webhook subscription; omitted secrets are kept",
+        access: perm("webhook.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/webhooks/{id}",
+        summary: "Delete a webhook subscription",
+        access: perm("webhook.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/webhooks/{id}/test",
+        summary: "Send a signed ping event synchronously and return the attempt",
+        access: perm("webhook.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/webhooks/{id}/deliveries",
+        summary: "List a webhook's deliveries and attempt history (credentials redacted)",
+        access: perm("webhook.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/webhooks/{id}/deliveries/{delivery_id}/replay",
+        summary: "Queue a dead-lettered or finished delivery again",
+        access: perm("webhook.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/webhooks/{id}/rotate-secret",
+        summary: "Rotate the signing secret, keeping the old one valid for an overlap window",
+        access: perm("webhook.manage"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -1419,6 +1474,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(super::syslog_output::routes())
         .merge(crate::compliance::routes::routes())
         .merge(crate::api_auth::routes::routes())
+        .merge(crate::webhooks::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
@@ -2482,7 +2538,12 @@ async fn about() -> Response {
 
 fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
     match (spec.method, spec.path) {
-        ("POST", "/api/v1/jobs" | "/api/v1/compliance/evidence-packs") => ("202", "Accepted"),
+        (
+            "POST",
+            "/api/v1/jobs"
+            | "/api/v1/compliance/evidence-packs"
+            | "/api/v1/webhooks/{id}/deliveries/{delivery_id}/replay",
+        ) => ("202", "Accepted"),
         ("POST", "/api/v1/groups/batch") => ("207", "Multi-Status"),
         (
             "POST",
@@ -2505,7 +2566,8 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/identity/connections/{id}/scim-token"
             | "/api/v1/compliance/attestations"
             | "/api/v1/api-clients"
-            | "/api/v1/tokens",
+            | "/api/v1/tokens"
+            | "/api/v1/webhooks",
         ) => ("201", "Created"),
         (
             "DELETE",
@@ -2517,7 +2579,8 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/saved-searches/{id}"
             | "/api/v1/identity/connections/{id}"
             | "/api/v1/api-clients/{id}"
-            | "/api/v1/tokens/{id}",
+            | "/api/v1/tokens/{id}"
+            | "/api/v1/webhooks/{id}",
         ) => ("204", "No Content"),
         _ => ("200", "Success"),
     }
@@ -7754,7 +7817,8 @@ mod tests {
             let sample_uri = route
                 .path
                 .replace("{id}", "00000000-0000-7000-8000-000000000001")
-                .replace("{group}", "00000000-0000-7000-8000-000000000001");
+                .replace("{group}", "00000000-0000-7000-8000-000000000001")
+                .replace("{delivery_id}", "00000000-0000-7000-8000-000000000002");
 
             match route.access {
                 RouteAccess::Public => {
