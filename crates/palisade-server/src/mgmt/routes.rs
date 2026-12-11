@@ -2604,6 +2604,25 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Generate the E17 Developer workstations evidence pack section from a supplied snapshot",
         access: perm("compliance.view"),
     },
+    // Policy static linting, summaries & audited overrides (#191)
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/lint",
+        summary: "Run static analysis and Essential Eight compliance linting on a policy bundle or stored policy",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/policies/{id}/lint-summary",
+        summary: "Get the latest stored static lint summary and revision history for a policy",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/policies/{id}/lint-override",
+        summary: "Record an audited override acknowledging lint errors on a policy",
+        access: perm("policy.approve_change"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -2767,6 +2786,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::signing_ca::routes::routes())
         .merge(crate::ci_signing::routes::routes())
         .merge(crate::dev_exceptions::routes::routes())
+        .merge(crate::policy_lint::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
@@ -7253,6 +7273,11 @@ async fn policies_publish(
             state
                 .governance
                 .record_published_rules(&principal.acting_tenant, &rev);
+            if let Some(pol) = state.policies.get_policy(&principal.acting_tenant, &id) {
+                state
+                    .policy_lint
+                    .record_published_revision(&pol, &rev, rev.published_at_secs);
+            }
             if let Some(link) = req.test_evidence.clone() {
                 state.governance.record_test_evidence(
                     &principal.acting_tenant,

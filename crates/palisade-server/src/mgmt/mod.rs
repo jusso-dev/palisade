@@ -175,6 +175,9 @@ pub struct MgmtState {
     /// Developer workstation exemptions register, review campaigns and E17
     /// developer evidence (#172).
     pub dev_exceptions: Arc<crate::dev_exceptions::DevExceptionService>,
+    /// Static policy linter summaries per published revision and audited
+    /// publish overrides for E17 evidence (#191).
+    pub policy_lint: Arc<crate::policy_lint::PolicyLintStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -277,6 +280,7 @@ impl MgmtState {
             signing_ca,
             ci_signing: Arc::new(crate::ci_signing::CiSigningStore::default()),
             dev_exceptions: Arc::new(crate::dev_exceptions::DevExceptionService::default()),
+            policy_lint: Arc::new(crate::policy_lint::PolicyLintStore::default()),
         }
     }
 
