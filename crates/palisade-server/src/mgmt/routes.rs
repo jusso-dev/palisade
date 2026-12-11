@@ -1507,6 +1507,145 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Rotate the signing secret, keeping the old one valid for an overlap window",
         access: perm("webhook.manage"),
     },
+    // Self-service application catalogue (#145)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/items",
+        summary: "List self-service catalogue items and versions",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/items",
+        summary: "Publish a self-service catalogue item version",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/items/{id}",
+        summary: "Get every version of a self-service catalogue item",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/items/{id}/enabled",
+        summary: "Enable or disable a self-service catalogue item",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/items/{id}/retire",
+        summary: "Retire one version of a self-service catalogue item",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/items/{id}/seats",
+        summary: "Seat report for a self-service catalogue item",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/items/{id}/seats/reclaim",
+        summary: "Reclaim unused licence seats",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/items/{id}/licence-key",
+        summary: "View an item's licence key (step-up MFA)",
+        access: perm_step_up("catalogue.licence.view_key"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/settings",
+        summary: "Get the catalogue taxonomy, blocklist mirror and category mappings",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/self-service/settings",
+        summary: "Replace the catalogue taxonomy, blocklist mirror and category mappings",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/preview",
+        summary: "Preview the catalogue as a given device and user",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/export",
+        summary: "Export the self-service catalogue as JSON",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/import",
+        summary: "Import self-service catalogue items from JSON",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/requests",
+        summary: "List catalogue install requests",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/requests",
+        summary: "Request an item, or an app not in the catalogue",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/requests/{id}/resolve",
+        summary: "Approve or decline a catalogue install request",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/logs",
+        summary: "Browse the catalogue install, uninstall and licence log",
+        access: perm("catalogue.view_logs"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/browse",
+        summary: "List the catalogue items visible to a device and user",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/alternatives",
+        summary: "Approved catalogue alternatives for a block dialog",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/install",
+        summary: "Broker a catalogue install: visibility, approval and seats",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/install/result",
+        summary: "Report a catalogue install result",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/uninstall",
+        summary: "Report a catalogue uninstall and release the seat",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/entitlements",
+        summary: "Offline catalogue entitlements for a device",
+        access: perm("catalogue.install"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -1659,6 +1798,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::api_auth::routes::routes())
         .merge(crate::webhooks::routes::routes())
         .merge(crate::alerting::routes::routes())
+        .merge(crate::self_service::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
@@ -2752,7 +2892,9 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/compliance/attestations"
             | "/api/v1/api-clients"
             | "/api/v1/tokens"
-            | "/api/v1/webhooks",
+            | "/api/v1/webhooks"
+            | "/api/v1/self-service/items"
+            | "/api/v1/self-service/requests",
         ) => ("201", "Created"),
         (
             "DELETE",

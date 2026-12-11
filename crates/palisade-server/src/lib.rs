@@ -35,6 +35,7 @@ pub mod redact;
 pub mod reports;
 pub mod reputation;
 pub mod secret;
+pub mod self_service;
 pub mod server;
 pub mod siem_export;
 pub mod telemetry;
