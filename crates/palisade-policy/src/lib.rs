@@ -38,6 +38,7 @@ pub mod schema;
 pub mod scope;
 pub mod scripts;
 pub mod storage;
+pub mod sysctl;
 pub mod tap;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;

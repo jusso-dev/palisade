@@ -58,6 +58,7 @@ pub mod settings;
 pub mod simulate;
 pub mod subsystem;
 pub mod supervisor;
+pub mod sysctl;
 pub mod tamper;
 pub mod telemetry;
 pub mod trust;
