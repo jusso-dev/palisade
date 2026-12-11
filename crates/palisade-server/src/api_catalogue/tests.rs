@@ -148,7 +148,8 @@ fn docs_api_coverage_md_is_up_to_date() {
         std::fs::write(&doc_path, &expected).expect("write docs/api-coverage.md");
     }
     let actual = std::fs::read_to_string(&doc_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", doc_path.display()));
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", doc_path.display()))
+        .replace("\r\n", "\n");
     assert_eq!(
         actual, expected,
         "docs/api-coverage.md is out of sync with render_coverage_markdown(); regenerate with PALISADE_UPDATE_API_COVERAGE=1"
