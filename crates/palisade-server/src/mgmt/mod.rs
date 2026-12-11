@@ -152,6 +152,9 @@ pub struct MgmtState {
     pub elevation_jit: Arc<crate::elevation_jit::ElevationJitStore>,
     /// Offline challenge/response elevation generator, keys, and reconciliation (#159).
     pub elevation_cr: Arc<crate::elevation_cr::ElevationCrStore>,
+    /// Admin-rights discovery, privilege monitoring, local-admin inventory,
+    /// and elevation rule recommendations (#160).
+    pub privilege_discovery: Arc<crate::privilege_discovery::PrivilegeDiscoveryStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -237,6 +240,9 @@ impl MgmtState {
             alerting: Arc::new(crate::alerting::AlertingService::default()),
             elevation_jit: Arc::new(crate::elevation_jit::ElevationJitStore::default()),
             elevation_cr: Arc::new(crate::elevation_cr::ElevationCrStore::default()),
+            privilege_discovery: Arc::new(
+                crate::privilege_discovery::PrivilegeDiscoveryStore::default(),
+            ),
         }
     }
 
