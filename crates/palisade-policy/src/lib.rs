@@ -19,6 +19,7 @@ pub mod elevation;
 pub mod elevation_rules;
 pub mod elevation_targets;
 pub mod elevation_hardening;
+pub mod elevation_prompts;
 pub mod engine;
 pub mod evaluate;
 pub mod exceptions;
