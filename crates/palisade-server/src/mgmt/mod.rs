@@ -182,6 +182,8 @@ pub struct MgmtState {
     pub policy_lint: Arc<crate::policy_lint::PolicyLintStore>,
     /// Policy simulation jobs (7-day retention) and rollout-gate checks (#192).
     pub policy_sim: Arc<crate::policy_sim::SimulationStore>,
+    /// Server-side GitOps pull-mode sync, console locking, drift and webhooks (#193).
+    pub gitops: Arc<crate::gitops::GitOpsService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -287,6 +289,7 @@ impl MgmtState {
             api_catalogue: Arc::new(crate::api_catalogue::ApiCatalogueStore::default()),
             policy_lint: Arc::new(crate::policy_lint::PolicyLintStore::default()),
             policy_sim: Arc::new(crate::policy_sim::SimulationStore::default()),
+            gitops: Arc::new(crate::gitops::GitOpsService::default()),
         }
     }
 

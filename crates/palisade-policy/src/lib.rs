@@ -33,6 +33,7 @@ pub mod ephemeral_trust;
 pub mod evaluate;
 pub mod exceptions;
 pub mod facts;
+pub mod gitops;
 pub mod hashset;
 pub mod hierarchy;
 pub mod host_firewall;

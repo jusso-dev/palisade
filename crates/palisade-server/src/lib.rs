@@ -25,6 +25,7 @@ pub mod elevation_cr;
 pub mod elevation_jit;
 pub mod enrol;
 pub mod forward;
+pub mod gitops;
 pub mod governance;
 pub mod health;
 pub mod http;
