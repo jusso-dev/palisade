@@ -3,6 +3,7 @@
 
 pub mod analysis;
 pub mod bundle;
+pub mod change_control;
 pub mod child_process;
 pub mod condition;
 pub mod containment;
