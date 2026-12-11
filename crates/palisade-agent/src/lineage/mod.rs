@@ -1,4 +1,17 @@
-//! Process-lineage tracking for containment (#173).
+//! Process-lineage tracking for containment (#173) and elevation (#154).
+//!
+//! The lineage service is shared by containment (E14), image load control
+//! (E08) and elevation hardening (E12):
+//!
+//! - [`LineageTracker`] (this module): containment profiles following a
+//!   process tree.
+//! - [`tree`]: the elevated-process tree, PID-reuse-safe with an LRU of
+//!   exited processes.
+//! - [`indirect`]: correlating launches through the task scheduler, WMI and
+//!   out-of-process COM with the process that asked for them, and the
+//!   vectors that cannot be attributed.
+//! - [`staging`]: protected copies for `launch_from_protected_copy`.
+//! - [`expiry`]: the grant-expiry warnings and tree termination.
 //!
 //! Containment profiles follow a process tree: a profile with
 //! `inherit: descendants` applies to everything a contained process
@@ -53,6 +66,11 @@
 //! cannot then be traced get [`Lineage::Unknown`].
 
 #![forbid(unsafe_code)]
+
+pub mod expiry;
+pub mod indirect;
+pub mod staging;
+pub mod tree;
 
 use std::collections::{BTreeMap, BTreeSet};
 
