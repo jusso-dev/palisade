@@ -66,6 +66,7 @@ pub mod sysctl;
 pub mod tamper;
 pub mod telemetry;
 pub mod trust;
+pub mod uac_consent;
 pub mod update;
 pub mod watchdog;
 pub mod windows;

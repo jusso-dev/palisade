@@ -52,6 +52,7 @@ pub mod test_util;
 pub mod token_profiles;
 pub mod trace;
 pub mod trust;
+pub mod uac_consent;
 pub mod unknown;
 pub mod validate;
 pub mod web_control;
