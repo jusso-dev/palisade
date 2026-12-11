@@ -381,7 +381,9 @@ async fn tls_with_mutual_authentication_delivers_rfc5424() {
         let mut d = destination("siem", addr, Transport::Tls);
         d.tls = pki.tls_settings(true);
         d.tls.min_version = min;
-        let fwd = Forwarder::start(&settings(&pki.dir, vec![d]), Arc::new(SystemClock)).unwrap();
+        let iter_dir = pki.dir.join(format!("{min:?}"));
+        std::fs::create_dir_all(&iter_dir).unwrap();
+        let fwd = Forwarder::start(&settings(&iter_dir, vec![d]), Arc::new(SystemClock)).unwrap();
         for seq in 0..10 {
             fwd.offer(&event(seq, "blocked"));
         }
@@ -395,7 +397,6 @@ async fn tls_with_mutual_authentication_delivers_rfc5424() {
         assert!(test.ok, "{test:?}");
         assert_eq!(recv_n(&mut rx, 1).await.len(), 1);
         fwd.shutdown().await;
-        std::fs::remove_dir_all(pki.dir.join("queue")).unwrap();
     }
 }
 
