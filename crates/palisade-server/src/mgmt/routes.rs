@@ -8698,7 +8698,7 @@ mod tests {
     async fn router_walk_enforces_explicit_permissions_and_openapi_coverage() {
         let state = MgmtState::for_tests();
         let no_perms_token = issue_token(&state, vec![]);
-        let app = test_app(state);
+        let mut app = test_app(state.clone());
 
         // Fetch generated OpenAPI 3.1 document.
         let (st, hdrs, spec) = send(
@@ -8719,7 +8719,16 @@ mod tests {
 
         let paths = spec["paths"].as_object().unwrap();
 
-        for route in ROUTE_SPECS {
+        for (idx, route) in ROUTE_SPECS.iter().enumerate() {
+            // ROUTE_SPECS exceeds 300 routes (2 requests/route > 600/min per-IP
+            // mgmt_api limit), so rotate the test RateLimiter every 100 routes
+            // without weakening the production rate limit.
+            if idx > 0 && idx % 100 == 0 {
+                app = test_app(MgmtState {
+                    rate_limiter: std::sync::Arc::new(crate::mgmt::api::RateLimiter::default()),
+                    ..state.clone()
+                });
+            }
             let method_lower = route.method.to_ascii_lowercase();
             assert!(
                 paths
