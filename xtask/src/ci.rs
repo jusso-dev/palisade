@@ -693,10 +693,12 @@ mod tests {
             .map(|(job, command)| {
                 // The MSRV job reads its toolchain from an env variable.
                 let command = command.replace("cargo \"+$MSRV\" check", "cargo +$MSRV check");
-                // actionlint and gitleaks run from where the job downloaded them.
+                // actionlint and gitleaks run from where the job downloaded them;
+                // fleet smoke uses runner.temp so a cached target/ does not block it.
                 let command = command
                     .replace("\"$RUNNER_TEMP/actionlint\"", "actionlint")
-                    .replace("\"$RUNNER_TEMP/gitleaks\"", "gitleaks");
+                    .replace("\"$RUNNER_TEMP/gitleaks\"", "gitleaks")
+                    .replace(" --out \"${{ runner.temp }}/fleet-smoke\"", "");
                 // CI splits the fuzz targets across a matrix of shards
                 // (`SHARD` is `${{ matrix.shard }}/N`); locally one run
                 // covers every shard.

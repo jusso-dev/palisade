@@ -102,3 +102,4 @@ allow-prefix docs/azure/ Platform-specific Microsoft Azure reference architectur
 allow-prefix docs/on-prem/ Platform-specific on-premises hosting guides (RHEL 9 containers, VMware Tanzu, Docker Compose, air-gapped)
 allow-prefix docs/design/ Kelpie-branded PDF and Word document styling assets
 allow-prefix tools/docs/ Branded documentation build tooling
+allow-prefix docs/screenshots/ Rendered console PNG screenshots (binary raster images whose compressed byte streams can match short ASCII words by chance)

@@ -22,6 +22,7 @@
     - [Coverage boundaries](../../coverage-boundaries.md)
 - [Getting started](getting-started/README.md)
     - [Lab install](getting-started/lab-install.md)
+    - [End-to-end user journeys & console walkthrough](../../user-journeys.md)
     - [Enterprise deployment](../../deployment.md)
         - [Deployment examples](../../examples/deploy/README.md)
         - [Overlay and private networks](../../deploy/overlay-network.md)
@@ -175,6 +176,8 @@
 # Architecture
 
 - [Project overview](../../../README.md)
+- [Architecture overview & diagrams](../../architecture/README.md)
+    - [Architecture & threat model diagram catalogue](../../architecture/diagrams/README.md)
 - [Crate map](reference/generated/crates.md)
     - [palisade-core](../../../crates/palisade-core/README.md)
     - [palisade-fileid](../../../crates/palisade-fileid/README.md)

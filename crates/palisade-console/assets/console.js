@@ -162,6 +162,15 @@
           es.close();
           startPollingFallback(applyEventPayload);
         };
+        var closeStream = function () {
+          try {
+            es.close();
+          } catch (_err) {
+            /* Ignore close errors on unload */
+          }
+        };
+        window.addEventListener("pagehide", closeStream);
+        window.addEventListener("beforeunload", closeStream);
         return;
       } catch (_err) {
         /* Fall through to polling */

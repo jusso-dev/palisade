@@ -82,6 +82,8 @@ jobs:
       - run: cargo nextest run --workspace --all-features --locked --profile ci
         env:
           PALISADE_REQUIRE_INVENTORY_JOURNAL: ${{ matrix.os == 'windows-latest' && 'true' || 'false' }}
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_BUILD_JOBS: ${{ matrix.os == 'ubuntu-latest' && '2' || '4' }}
       - name: Install SoftHSM for PKCS#11 qualification
         if: matrix.os == 'macos-latest'
         run: brew install softhsm
@@ -129,6 +131,9 @@ jobs:
       - run: >-
           cargo llvm-cov nextest --workspace --all-features --locked --profile ci
           --json --summary-only --output-path target/llvm-cov-summary.json
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_BUILD_JOBS: ${{ matrix.os == 'ubuntu-latest' && '2' || '4' }}
       - name: Coverage summary
         shell: bash
         env:

@@ -30,38 +30,54 @@ Palisade explores how application control works end to end on Windows: deciding 
 - **Audit logging and SIEM** export (syslog/CEF, HTTP event collectors, OTLP)
 - **Australian Essential Eight** (ML1 to ML3) application control concepts and evidence reporting
 
-## Architecture (planned)
+## Architecture
 
-```
-          ┌───────────────── pal CLI / GitOps / CI ─────────────────┐
-          │                                                         ▼
-┌──────────────────┐    REST/gRPC (mTLS)     ┌────────────────────────────────┐
-│ palisade-console │ ◀────────────────────▶  │ palisade-server (axum+Postgres) │──▶ SIEM / ITSM / IdP
-└──────────────────┘                         └────────────────────────────────┘
-                                                        ▲  policy, approvals, OTP
-                                                        │  events, inventory
-                                         ┌──────────────┴──────────────┐
-                                         │ palisade-agent (Windows svc)│
-                                         │  ├─ ETW / CodeIntegrity     │
-                                         │  ├─ native policy compiler  │
-                                         │  ├─ palisade-driver (opt.)  │
-                                         │  └─ palisade-tray (UX)      │
-                                         └─────────────────────────────┘
-```
+Palisade enforces baseline allowlists through Windows' own Code Integrity / rule-collection engines ([ADR 0002](docs/adr/0002-enforcement-strategy.md)), augments them with an optional minifilter driver (`palisade-driver`) and script/containment controls, and separates its central server into two independent TLS surfaces (`Admin HTTPS :8443` and `Agent mTLS :8444`) backed by PostgreSQL 16 with two-role `FORCE ROW LEVEL SECURITY` tenant isolation.
+
+![Palisade End-to-End System Architecture](docs/architecture/diagrams/export/01-system-architecture.svg)
+
+See the full 6-diagram suite in [docs/architecture/README.md](docs/architecture/README.md) (editable draw.io source in [docs/architecture/diagrams/](docs/architecture/diagrams/README.md)):
+
+- [01 — End-to-End System Architecture](docs/architecture/diagrams/export/01-system-architecture.svg)
+- [02 — Pre-Execution Enforcement, Script Control & Containment Pipeline](docs/architecture/diagrams/export/02-enforcement-and-containment.svg)
+- [03 — Privilege Elevation Broker & Trusted Developer Workstations](docs/architecture/diagrams/export/03-elevation-and-developer-trust.svg)
+- [04 — Policy-as-Code, Static Lint (52 Rules), Simulation & GitOps Rollout](docs/architecture/diagrams/export/04-policy-as-code-and-gitops.svg)
+- [05 — STRIDE Threat Model & Trust Boundaries](docs/architecture/diagrams/export/05-stride-threat-model.svg)
+- [06 — Application Control Bypass Attack Trees & Mitigations](docs/architecture/diagrams/export/06-bypass-attack-trees.svg)
+
+## Security architecture & STRIDE threat model
+
+Every trust boundary (`TB-1` to `TB-7`), STRIDE threat ID (`T-*`), and application control bypass attack tree (`AT-01` to `AT-19`) is tracked in [docs/security/threat-model.md](docs/security/threat-model.md) and linked directly from code mitigations and tests.
+
+![Palisade STRIDE Threat Model and Trust Boundaries](docs/architecture/diagrams/export/05-stride-threat-model.svg)
+
+![Application Control Bypass Attack Trees and Palisade Mitigations](docs/architecture/diagrams/export/06-bypass-attack-trees.svg)
+
+## Console & end-to-end user journeys
+
+Every console screen, browser CSRF login/logout flow, PQL search, hash-chained audit check, and REST workflow is exercised end to end by [`tools/e2e/user_journeys.mjs`](tools/e2e/user_journeys.mjs) (`./tools/e2e/run-local.sh`). See the complete 15-screen walkthrough in [docs/user-journeys.md](docs/user-journeys.md).
+
+| Fleet Overview Dashboard | Execution Events & PQL Search |
+|---|---|
+| ![Fleet Overview Dashboard](docs/screenshots/02-dashboard.png) | ![Execution Events and PQL Search](docs/screenshots/07-events.png) |
+
+| Approvals & Challenge/Response Workbench | Essential Eight Posture & ISM Controls |
+|---|---|
+| ![Approvals Workbench](docs/screenshots/08-approvals.png) | ![Essential Eight Posture](docs/screenshots/10-reports-e8.png) |
 
 ## Status by milestone
 
-The project is pre-alpha. Each milestone links to its issues and acceptance criteria.
+All planned milestones (M0–M6) have core Rust implementations and automated test suites on `main` (educational / personal-development project — not production-certified):
 
 | Milestone | Scope | Status |
 |---|---|---|
-| [M0 Foundations](https://github.com/jusso-dev/palisade/milestone/1) | Workspace, CI, core policy model, threat model | Closed |
-| [M1 Audit & Inventory](https://github.com/jusso-dev/palisade/milestone/2) | Agent in audit mode, file inventory, event collection, learning mode | In progress |
-| [M2 Enforcement](https://github.com/jusso-dev/palisade/milestone/3) | Native Windows policy compilation and deployment, script and DLL control, offline override | Not started |
-| [M3 Central Management](https://github.com/jusso-dev/palisade/milestone/4) | Server, API, console, groups, approvals workflow, RBAC | Not started |
-| [M4 Elevation & Self-Service](https://github.com/jusso-dev/palisade/milestone/5) | Just-in-time elevation, user requests, trusted developer workflows | Not started |
-| [M5 Integrations & Policy-as-Code](https://github.com/jusso-dev/palisade/milestone/6) | SIEM, ITSM, identity, CLI, GitOps, CI/CD | Not started |
-| [M6 Compliance & Advanced](https://github.com/jusso-dev/palisade/milestone/7) | Essential Eight reporting, application containment, driver, change control | Not started |
+| [M0 Foundations](https://github.com/jusso-dev/palisade/milestone/1) | Workspace, CI, core policy model, threat model | Implemented |
+| [M1 Audit & Inventory](https://github.com/jusso-dev/palisade/milestone/2) | Agent in audit mode, file inventory, event collection, learning mode | Implemented |
+| [M2 Enforcement](https://github.com/jusso-dev/palisade/milestone/3) | Native Windows policy compilation and deployment, script and DLL control, offline override | Implemented |
+| [M3 Central Management](https://github.com/jusso-dev/palisade/milestone/4) | Server, API, console, groups, approvals workflow, RBAC | Implemented |
+| [M4 Elevation & Self-Service](https://github.com/jusso-dev/palisade/milestone/5) | Just-in-time elevation, user requests, trusted developer workflows | Implemented |
+| [M5 Integrations & Policy-as-Code](https://github.com/jusso-dev/palisade/milestone/6) | SIEM, ITSM, identity, CLI, GitOps, CI/CD, PowerShell module | Implemented |
+| [M6 Compliance & Advanced](https://github.com/jusso-dev/palisade/milestone/7) | Essential Eight reporting, application containment, minifilter driver, change control | Implemented |
 
 ## Try an audit run
 

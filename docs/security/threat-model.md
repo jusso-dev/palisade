@@ -117,7 +117,7 @@ Every Palisade component and the paths between them:
 
 ## System overview
 
-The architecture is the one in the [README](../../README.md#architecture-planned) and the ADRs.
+The architecture is the one in the [README](../../README.md#architecture) and the ADRs.
 
 | Component | Crate or artefact | Runs as | Decided in |
 |---|---|---|---|
@@ -212,6 +212,10 @@ so they need their own boundary, and the release pipeline diagram needs named bo
 source hosting platform and the package registry.
 
 ## Data-flow diagrams
+
+For a high-resolution visual summary of all trust boundaries (`TB-1`–`TB-7`), STRIDE threat IDs, and defence-in-depth controls, see the architecture workbook ([`docs/architecture/diagrams/palisade-architecture.drawio`](../architecture/diagrams/palisade-architecture.drawio)):
+
+![Palisade STRIDE Threat Model and Trust Boundaries](../architecture/diagrams/export/05-stride-threat-model.svg)
 
 In each data-flow diagram, every node sits in exactly one subgraph, every subgraph is one trust zone, and
 subgraphs are not nested. An arrow that leaves its subgraph crosses at least one trust boundary,
@@ -810,6 +814,8 @@ Pure, deterministic decision code and file parsers used by the agent, server and
 | T-engine-16 | E | An administrator of a tenant, a group or a device layer weakens a control it inherits: suppresses an inherited mandatory deny or blocklist rule, lowers a locked mode or a locked setting, pins an older version of an inherited blocklist library, moves its rules ahead of global ones under `first_match`, or references another tenant's library. | Rights over a node below the one that sets the control | H | M | #37, #125 | implemented | Whoever can edit the ancestor node can still change the control there; who may edit which node is enforced by the server (#131, #10), and one administrator without dual control can widen policy for the nodes they manage (R-08). |
 
 ## Bypass attack trees
+
+![Application Control Bypass Attack Trees and Palisade Mitigations](../architecture/diagrams/export/06-bypass-attack-trees.svg)
 
 Each tree has a goal at the root. **OR** means any child achieves the parent. **AND** means
 every child is needed, so blocking any one of them defeats the parent. Each leaf ends with
