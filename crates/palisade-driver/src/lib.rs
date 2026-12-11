@@ -15,8 +15,10 @@ pub mod handle;
     not(test)
 ))]
 pub mod kernel;
+pub mod minifilter;
 pub mod registration;
 pub mod registry;
+pub mod release;
 pub mod ring;
 pub mod text;
 

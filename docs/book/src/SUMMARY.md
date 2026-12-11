@@ -28,6 +28,8 @@
     - [Osquery companion integration](../../integrations/osquery.md)
     - [Directory and identity integration](../../integrations/identity.md)
     - [Syslog output](../../integrations/syslog-output.md)
+    - [OTLP and local OS event log](../../integrations/otlp-and-eventlog.md)
+    - [PowerShell administration module](../../integrations/powershell-module.md)
     - [Your first policy](getting-started/first-policy.md)
 
 # Reference
@@ -167,6 +169,7 @@
 <!-- generated:end -->
 - [CLI reference](reference/generated/cli.md)
 - [API reference](reference/api.md)
+    - [REST API coverage matrix](../../api-coverage.md)
 - [Vendor-neutral naming](../../NAMING.md)
 
 # Architecture
@@ -188,6 +191,7 @@
     - [palisade-vmtest](../../../crates/palisade-vmtest/README.md)
     - [xtask](../../../xtask/README.md)
 - [Workspace rules](../../workspace.md)
+- [Minifilter driver architecture](../../architecture/minifilter-driver.md)
 - [Architecture decision records](../../adr/README.md)
     - [ADR process](../../adr/PROCESS.md)
 <!-- adr:start -->
@@ -223,6 +227,7 @@
     - [Key compromise runbook](../../security/key-compromise-runbook.md)
     - [Secret rotation runbook](../../security/secret-rotation.md)
     - [Native code integrity recovery runbook](../../runbooks/native-ci-recovery.md)
+    - [Driver release and crash triage runbook](../../runbooks/driver-release-and-triage.md)
     - [AV and EDR coexistence](../../security/av-edr-coexistence.md)
     - [AMSI provider scope](../../security/amsi-provider-scope.md)
     - [Red-team and E8 assessor checklist](../../security/red-team-checklist.md)

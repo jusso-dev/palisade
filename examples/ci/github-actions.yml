@@ -1,0 +1,161 @@
+# Example GitOps CI/CD workflow for a Palisade policy repository (#193).
+#
+# Runs exclusively on GitHub-hosted `ubuntu-latest` runners with least-privilege
+# permissions. Branch protection and CODEOWNERS reviews should be enforced on
+# `main` and production deployment environments in your forge settings.
+
+name: Palisade GitOps Policy CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  PAL_VERSION: "0.1.0"
+
+jobs:
+  policy-gate:
+    name: Validate, Lint, Test & PR Report
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write
+    steps:
+      - name: Checkout policy repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pal CLI from release archive
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/jusso-dev/palisade/releases/download/v${PAL_VERSION}/pal-${PAL_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            -o pal.tar.gz
+          tar -xzf pal.tar.gz -C /usr/local/bin pal
+          pal --version
+
+      - name: Check formatting and schema validation
+        run: |
+          set -euo pipefail
+          pal policy fmt --check
+          pal policy validate
+
+      - name: Lint policies and generate SARIF
+        run: |
+          set -euo pipefail
+          pal policy lint --fail-on error --format sarif --out palisade-lint.sarif
+
+      - name: Upload SARIF diagnostics
+        if: always()
+        run: |
+          set -euo pipefail
+          test -f palisade-lint.sarif && echo "SARIF report generated at palisade-lint.sarif"
+
+      - name: Run policy unit tests
+        run: |
+          set -euo pipefail
+          pal policy test --junit palisade-tests.xml
+
+      - name: Render Markdown PR report and post sticky comment
+        if: github.event_name == 'pull_request'
+        env:
+          PAL_TOKEN: ${{ secrets.PALISADE_READONLY_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          pal ci report \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.sha }}" \
+            --format markdown \
+            --out pr-report.md
+          pal ci comment \
+            --forge github \
+            --pr "${{ github.event.pull_request.number }}" \
+            --body-file pr-report.md
+
+  deploy-staging:
+    name: Plan & Apply (staging)
+    needs: policy-gate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: staging
+    env:
+      PAL_TOKEN: ${{ secrets.PALISADE_STAGING_TOKEN }}
+    steps:
+      - name: Checkout policy repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pal CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/jusso-dev/palisade/releases/download/v${PAL_VERSION}/pal-${PAL_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            -o pal.tar.gz
+          tar -xzf pal.tar.gz -C /usr/local/bin pal
+
+      - name: Plan staging changes
+        run: |
+          set -euo pipefail
+          set +e
+          pal policy plan --env staging --detailed-exitcode --out plan-staging.json
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] && [ "$status" -ne 13 ]; then
+            exit "$status"
+          fi
+          echo "plan_exit=$status" >> "$GITHUB_OUTPUT"
+        id: plan
+
+      - name: Apply staging plan
+        if: steps.plan.outputs.plan_exit == '13'
+        run: |
+          set -euo pipefail
+          pal policy apply --plan plan-staging.json --env staging --deploy --rollout staged-default
+
+  deploy-prod:
+    name: Plan & Apply (prod, manual approval)
+    needs: deploy-staging
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      PAL_TOKEN: ${{ secrets.PALISADE_PROD_TOKEN }}
+    steps:
+      - name: Checkout policy repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pal CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/jusso-dev/palisade/releases/download/v${PAL_VERSION}/pal-${PAL_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            -o pal.tar.gz
+          tar -xzf pal.tar.gz -C /usr/local/bin pal
+
+      - name: Plan production changes
+        id: plan
+        run: |
+          set -euo pipefail
+          set +e
+          pal policy plan --env prod --detailed-exitcode --out plan-prod.json
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] && [ "$status" -ne 13 ]; then
+            exit "$status"
+          fi
+          echo "plan_exit=$status" >> "$GITHUB_OUTPUT"
+
+      - name: Apply production plan
+        if: steps.plan.outputs.plan_exit == '13'
+        run: |
+          set -euo pipefail
+          pal policy apply --plan plan-prod.json --env prod --deploy --rollout staged-prod
