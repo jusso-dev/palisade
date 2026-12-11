@@ -48,6 +48,7 @@ pub mod model;
 pub mod native;
 pub mod netapp;
 pub mod ops;
+pub mod policy_sim;
 pub mod precedence;
 #[doc(hidden)]
 pub mod reference;

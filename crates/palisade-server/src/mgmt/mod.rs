@@ -175,6 +175,8 @@ pub struct MgmtState {
     /// Developer workstation exemptions register, review campaigns and E17
     /// developer evidence (#172).
     pub dev_exceptions: Arc<crate::dev_exceptions::DevExceptionService>,
+    /// Policy simulation jobs (7-day retention) and rollout-gate checks (#192).
+    pub policy_sim: Arc<crate::policy_sim::SimulationStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -277,6 +279,7 @@ impl MgmtState {
             signing_ca,
             ci_signing: Arc::new(crate::ci_signing::CiSigningStore::default()),
             dev_exceptions: Arc::new(crate::dev_exceptions::DevExceptionService::default()),
+            policy_sim: Arc::new(crate::policy_sim::SimulationStore::default()),
         }
     }
 

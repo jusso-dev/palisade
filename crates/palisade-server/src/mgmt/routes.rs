@@ -2604,6 +2604,25 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Generate the E17 Developer workstations evidence pack section from a supplied snapshot",
         access: perm("compliance.view"),
     },
+    // Policy tests & simulation against an event corpus (#192)
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/simulations",
+        summary: "Run a policy simulation against an event corpus with optional impact thresholds",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/simulations/{id}",
+        summary: "Get policy simulation progress, result, and rollout-gate verification (7-day retention)",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/policies/{id}/actions/test",
+        summary: "Synchronously test a single event against a policy and return decision + full rule trace",
+        access: perm("policy.view"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -2767,6 +2786,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::signing_ca::routes::routes())
         .merge(crate::ci_signing::routes::routes())
         .merge(crate::dev_exceptions::routes::routes())
+        .merge(crate::policy_sim::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
