@@ -515,3 +515,555 @@ proptest! {
         prop_assert_eq!(got, expected);
     }
 }
+
+/// Tests of the elevation lineage service (#154).
+mod elevation {
+    use std::collections::BTreeMap;
+
+    use palisade_core::platform::{ProcessKey, UtcTime};
+    use palisade_policy::child_process::ImageFacts;
+    use palisade_policy::elevation_hardening::{
+        ChildInheritance, ChildOutcome, CompiledInheritance, ElevationAction, InheritanceMode,
+    };
+
+    use super::super::expiry::{ExpiryAction, ExpiryState, ExpiryTimer, ExpiryWarning};
+    use super::super::indirect::{
+        Attribution, BrokeredStart, IndirectCorrelator, IndirectHint, IndirectVector,
+        NON_ATTRIBUTABLE_VECTORS,
+    };
+    use super::super::staging::{StagedFile, StagingError, StagingFs, StagingManager};
+    use super::super::tree::{DEFAULT_EXITED_CAPACITY, ProcessTree, StartOutcome, TreeConfig};
+
+    const SEC: i64 = 1_000_000;
+
+    fn key(pid: u32, created: i64) -> ProcessKey {
+        ProcessKey {
+            pid,
+            created: UtcTime(created),
+        }
+    }
+
+    fn inherit_all() -> CompiledInheritance {
+        CompiledInheritance::compile(
+            &ChildInheritance {
+                mode: InheritanceMode::InheritAll,
+                ..ChildInheritance::default()
+            },
+            ElevationAction::Installer,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tree_defaults() {
+        let t = ProcessTree::default();
+        assert_eq!(t.config().exited_capacity, DEFAULT_EXITED_CAPACITY);
+        assert_eq!(
+            ProcessTree::new(TreeConfig { exited_capacity: 0 })
+                .config()
+                .exited_capacity,
+            1
+        );
+    }
+
+    #[test]
+    fn inheriting_children_join_the_elevation() {
+        let mut t = ProcessTree::default();
+        let root = key(100, 10);
+        assert_eq!(
+            t.start(root, None, r"C:\setup.exe"),
+            StartOutcome::Recorded { parent: None }
+        );
+        assert_eq!(t.start(root, None, "x"), StartOutcome::Duplicate);
+        assert!(t.elevate(root, "elev-1"));
+        assert!(!t.elevate(key(9, 9), "elev-x"));
+        let policy = inherit_all();
+
+        let child = key(200, 20);
+        t.start(child, Some(100), r"C:\tmp\action.exe");
+        let launch = t
+            .child_launch(child, ImageFacts::from_path(r"C:\tmp\action.exe"))
+            .unwrap();
+        assert_eq!(launch.parent_elevation_id, "elev-1");
+        assert_eq!(launch.depth, 1);
+        let d = policy.decide(&launch);
+        assert_eq!(d.outcome, ChildOutcome::Inherit);
+        assert!(t.apply(child, &d));
+        assert_eq!(t.get(child).unwrap().membership.as_ref().unwrap().depth, 1);
+
+        // A shell from the installer is re-evaluated and does not join.
+        let shell = key(300, 30);
+        t.start(shell, Some(200), "cmd.exe");
+        let launch = t
+            .child_launch(shell, ImageFacts::from_path("cmd.exe"))
+            .unwrap();
+        assert_eq!(launch.depth, 2);
+        let d = policy.decide(&launch);
+        assert_eq!(d.outcome, ChildOutcome::Reevaluate);
+        assert!(!t.apply(shell, &d));
+        assert!(t.get(shell).unwrap().membership.is_none());
+        // Its children have no elevated parent.
+        let grandchild = key(301, 31);
+        t.start(grandchild, Some(300), "x.exe");
+        assert!(t.child_launch(grandchild, ImageFacts::default()).is_none());
+
+        // Deepest first, so children end before parents.
+        assert_eq!(t.members("elev-1"), vec![child, root]);
+        assert!(t.tree_live("elev-1"));
+        t.exit(child, UtcTime(40));
+        t.exit(root, UtcTime(41));
+        assert!(!t.tree_live("elev-1"));
+    }
+
+    #[test]
+    fn apply_edge_cases() {
+        let mut t = ProcessTree::default();
+        let policy = inherit_all();
+        let orphan = key(5, 5);
+        t.start(orphan, None, "a.exe");
+        let inherit = policy.decide(&palisade_policy::elevation_hardening::ChildLaunch {
+            depth: 1,
+            child: ImageFacts::from_path("a.exe"),
+            ..Default::default()
+        });
+        assert_eq!(inherit.outcome, ChildOutcome::Inherit);
+        // No elevated parent.
+        assert!(!t.apply(orphan, &inherit));
+        // Unknown key.
+        assert!(!t.apply(key(6, 6), &inherit));
+        assert!(t.elevated_parent(key(6, 6)).is_none());
+        // An exited process cannot be elevated.
+        t.exit(orphan, UtcTime(9));
+        assert!(!t.elevate(orphan, "e"));
+        // Exiting twice or an unknown key is a no-op.
+        t.exit(orphan, UtcTime(10));
+        t.exit(key(7, 7), UtcTime(10));
+        assert_eq!(t.get(orphan).unwrap().exited_at, Some(UtcTime(9)));
+    }
+
+    #[test]
+    fn pid_reuse_never_makes_an_unrelated_child() {
+        let mut t = ProcessTree::default();
+        let elevated = key(100, 10);
+        t.start(elevated, None, "app.exe");
+        t.elevate(elevated, "elev-1");
+        t.exit(elevated, UtcTime(50));
+        // PID 100 is reused by an unrelated process.
+        let reused = key(100, 60);
+        t.start(reused, None, "other.exe");
+        let child = key(200, 70);
+        assert_eq!(
+            t.start(child, Some(100), "cmd.exe"),
+            StartOutcome::Recorded {
+                parent: Some(reused)
+            }
+        );
+        assert!(t.elevated_parent(child).is_none());
+        // A late start event for a child of the elevated process, created
+        // while it ran, still resolves to it.
+        let late = key(201, 40);
+        assert_eq!(
+            t.start(late, Some(100), "helper.exe"),
+            StartOutcome::Recorded {
+                parent: Some(elevated)
+            }
+        );
+        assert!(t.elevated_parent(late).is_some());
+        // Between the exit and the reuse, PID 100 resolves to nothing.
+        assert_eq!(t.resolve(100, UtcTime(55)), None);
+        assert_eq!(t.resolve(100, UtcTime(5)), None);
+        t.start(key(202, 56), Some(100), "x");
+        assert_eq!(t.metrics().unresolved_parents, 1);
+    }
+
+    #[test]
+    fn exited_lru_evicts_least_recently_used() {
+        let mut t = ProcessTree::new(TreeConfig { exited_capacity: 2 });
+        for pid in 1..=3 {
+            t.start(key(pid, i64::from(pid)), None, "a");
+        }
+        t.exit(key(1, 1), UtcTime(100));
+        t.exit(key(2, 2), UtcTime(100));
+        // Touching 1 makes 2 the least recently used.
+        assert_eq!(t.resolve_and_touch(1, UtcTime(50)), Some(key(1, 1)));
+        // A live process is not in the LRU; touching it is a no-op.
+        assert_eq!(t.resolve_and_touch(3, UtcTime(50)), Some(key(3, 3)));
+        assert_eq!(t.resolve_and_touch(9, UtcTime(50)), None);
+        t.exit(key(3, 3), UtcTime(100));
+        assert!(t.get(key(2, 2)).is_none());
+        assert!(t.get(key(1, 1)).is_some());
+        let m = t.metrics();
+        assert_eq!((m.nodes, m.exited, m.evicted), (2, 2, 1));
+    }
+
+    #[test]
+    fn indirect_launches_are_attributed() {
+        let mut t = ProcessTree::default();
+        let app = key(100, 0);
+        t.start(app, None, "app.exe");
+        t.elevate(app, "elev-1");
+        let mut c = IndirectCorrelator::default();
+
+        // schtasks /create, then the scheduler's svchost runs it twice.
+        assert!(c.observe(
+            &mut t,
+            IndirectHint::TaskRegistered {
+                requester_pid: 100,
+                task_name: r"\Updater".into(),
+                at: UtcTime(SEC),
+            }
+        ));
+        for (pid, at) in [(300, 2 * SEC), (301, 3_600 * SEC)] {
+            let child = key(pid, at);
+            t.start(child, None, "payload.exe");
+            let a = c
+                .correlate(&BrokeredStart {
+                    child,
+                    vector: IndirectVector::ScheduledTask,
+                    task_name: Some(r"\UPDATER".into()),
+                    clsid: None,
+                })
+                .unwrap();
+            assert_eq!(
+                a,
+                Attribution {
+                    requester: app,
+                    vector: IndirectVector::ScheduledTask
+                }
+            );
+            assert_eq!(t.attribute(child, a).as_deref(), Some("elev-1"));
+        }
+        // A task run without a name, or before registration, is not matched.
+        let early = BrokeredStart {
+            child: key(302, 0),
+            vector: IndirectVector::ScheduledTask,
+            task_name: Some(r"\Updater".into()),
+            clsid: None,
+        };
+        assert!(c.correlate(&early).is_none());
+        assert!(
+            c.correlate(&BrokeredStart {
+                task_name: None,
+                ..early
+            })
+            .is_none()
+        );
+
+        // wmic process call create.
+        c.observe(
+            &mut t,
+            IndirectHint::WmiProcessCreate {
+                requester_pid: 100,
+                created_pid: 400,
+                at: UtcTime(5 * SEC),
+            },
+        );
+        let wmi = BrokeredStart {
+            child: key(400, 5 * SEC - 1),
+            vector: IndirectVector::WmiProcessCreate,
+            task_name: None,
+            clsid: None,
+        };
+        assert_eq!(c.correlate(&wmi).unwrap().requester, app);
+        // Used up.
+        assert!(c.correlate(&wmi).is_none());
+
+        // COM out-of-process server started by DcomLaunch.
+        c.observe(
+            &mut t,
+            IndirectHint::ComActivation {
+                requester_pid: 100,
+                clsid: "{ABC}".into(),
+                at: UtcTime(10 * SEC),
+            },
+        );
+        let com = |created: i64, clsid: Option<&str>| BrokeredStart {
+            child: key(500, created),
+            vector: IndirectVector::ComOutOfProc,
+            task_name: None,
+            clsid: clsid.map(str::to_owned),
+        };
+        assert!(c.correlate(&com(11 * SEC, None)).is_none());
+        assert!(c.correlate(&com(9 * SEC, Some("{abc}"))).is_none());
+        assert!(c.correlate(&com(41 * SEC, Some("{abc}"))).is_none());
+        assert_eq!(
+            c.correlate(&com(11 * SEC, Some("{abc}"))).unwrap().vector,
+            IndirectVector::ComOutOfProc
+        );
+        // Attribution to a non-elevated requester returns no elevation, and
+        // an unknown child records nothing.
+        let plain = key(600, 0);
+        t.start(plain, None, "plain.exe");
+        let a = Attribution {
+            requester: plain,
+            vector: IndirectVector::ComOutOfProc,
+        };
+        assert_eq!(t.attribute(key(601, 0), a), None);
+        assert!(!NON_ATTRIBUTABLE_VECTORS.is_empty());
+    }
+
+    #[test]
+    fn correlator_bounds() {
+        let mut t = ProcessTree::default();
+        t.start(key(1, 0), None, "a");
+        let mut c = IndirectCorrelator::new(10 * SEC, 0);
+        // Unresolvable requester.
+        assert!(!c.observe(
+            &mut t,
+            IndirectHint::WmiProcessCreate {
+                requester_pid: 99,
+                created_pid: 2,
+                at: UtcTime(0),
+            }
+        ));
+        assert_eq!(c.unresolved(), 1);
+        // Capacity 1: the oldest hint goes.
+        for created_pid in [2, 3] {
+            c.observe(
+                &mut t,
+                IndirectHint::WmiProcessCreate {
+                    requester_pid: 1,
+                    created_pid,
+                    at: UtcTime(0),
+                },
+            );
+        }
+        assert_eq!(c.pending(), 1);
+        c.observe(
+            &mut t,
+            IndirectHint::TaskRegistered {
+                requester_pid: 1,
+                task_name: "t".into(),
+                at: UtcTime(0),
+            },
+        );
+        let mut c2 = IndirectCorrelator::new(10 * SEC, 8);
+        for hint in [
+            IndirectHint::WmiProcessCreate {
+                requester_pid: 1,
+                created_pid: 2,
+                at: UtcTime(0),
+            },
+            IndirectHint::TaskRegistered {
+                requester_pid: 1,
+                task_name: "t".into(),
+                at: UtcTime(0),
+            },
+        ] {
+            c2.observe(&mut t, hint);
+        }
+        assert_eq!(c2.sweep(UtcTime(5 * SEC)), 0);
+        // Only the WMI hint expires; task registrations persist.
+        assert_eq!(c2.sweep(UtcTime(11 * SEC)), 1);
+        assert_eq!(c2.pending(), 1);
+    }
+
+    #[derive(Default)]
+    struct FakeFs {
+        files: BTreeMap<String, String>,
+        dirs: BTreeMap<String, Vec<String>>,
+        fail_create: bool,
+        fail_copy: bool,
+        fail_hash: bool,
+        fail_remove: bool,
+        tamper: bool,
+        removed: Vec<String>,
+    }
+
+    impl StagingFs for FakeFs {
+        fn create_protected_dir(&mut self, dir: &str, sids: &[&str]) -> Result<(), String> {
+            if self.fail_create {
+                return Err("create".into());
+            }
+            self.dirs
+                .insert(dir.into(), sids.iter().map(|s| (*s).to_owned()).collect());
+            Ok(())
+        }
+        fn copy(&mut self, from: &str, to: &str) -> Result<(), String> {
+            if self.fail_copy {
+                return Err("copy".into());
+            }
+            let mut content = self.files.get(from).cloned().ok_or("missing")?;
+            if self.tamper {
+                content.push('!');
+            }
+            self.files.insert(to.into(), content);
+            Ok(())
+        }
+        fn sha256(&mut self, path: &str) -> Result<String, String> {
+            if self.fail_hash {
+                return Err("hash".into());
+            }
+            Ok(format!("h:{}", self.files[path]))
+        }
+        fn remove_dir_all(&mut self, dir: &str) -> Result<(), String> {
+            if self.fail_remove {
+                return Err("remove".into());
+            }
+            self.dirs.remove(dir);
+            self.files.retain(|k, _| !k.starts_with(dir));
+            self.removed.push(dir.into());
+            Ok(())
+        }
+    }
+
+    fn files() -> Vec<StagedFile> {
+        vec![
+            StagedFile {
+                source: r"C:\Users\u\Downloads\app.exe".into(),
+                file_name: "app.exe".into(),
+                sha256: "H:APP".into(),
+            },
+            StagedFile {
+                source: r"C:\Users\u\Downloads\app.dll".into(),
+                file_name: "app.dll".into(),
+                sha256: "h:dll".into(),
+            },
+        ]
+    }
+
+    fn fs() -> FakeFs {
+        let mut fs = FakeFs::default();
+        fs.files
+            .insert(r"C:\Users\u\Downloads\app.exe".into(), "app".into());
+        fs.files
+            .insert(r"C:\Users\u\Downloads\app.dll".into(), "dll".into());
+        fs
+    }
+
+    const DIR: &str = r"C:\ProgramData\Palisade\staging\elev-1";
+
+    #[test]
+    fn staging_copies_verifies_and_cleans_up() {
+        let mut fs = fs();
+        let mut m = StagingManager::new(r"C:\ProgramData");
+        let launch = m.stage(&mut fs, "elev-1", &files()).unwrap();
+        assert_eq!(launch.dir, DIR);
+        assert_eq!(launch.image, format!(r"{DIR}\app.exe"));
+        assert_eq!(fs.dirs[DIR], vec!["S-1-5-32-544", "S-1-5-18"]);
+        assert!(fs.files.contains_key(&format!(r"{DIR}\app.dll")));
+        assert_eq!(m.staged_dir("elev-1"), Some(DIR));
+        assert_eq!(
+            m.stage(&mut fs, "elev-1", &files()),
+            Err(StagingError::AlreadyStaged("elev-1".into()))
+        );
+        assert_eq!(m.cleanup(&mut fs, "elev-1"), Ok(true));
+        assert!(fs.dirs.is_empty());
+        assert_eq!(m.cleanup(&mut fs, "elev-1"), Ok(false));
+        assert_eq!(m.staged_dir("elev-1"), None);
+    }
+
+    #[test]
+    fn staging_failures_leave_nothing() {
+        let mut m = StagingManager::new(r"C:\ProgramData");
+        let mut f = fs();
+        f.tamper = true;
+        let e = m.stage(&mut f, "elev-1", &files()).unwrap_err();
+        assert!(matches!(e, StagingError::HashMismatch { .. }));
+        assert_eq!(f.removed, vec![DIR.to_owned()]);
+        assert!(m.staged_dir("elev-1").is_none());
+        for set in [
+            |f: &mut FakeFs| f.fail_copy = true,
+            |f: &mut FakeFs| f.fail_hash = true,
+        ] {
+            let mut f = fs();
+            set(&mut f);
+            assert!(matches!(
+                m.stage(&mut f, "elev-1", &files()),
+                Err(StagingError::Io(_))
+            ));
+            assert!(f.dirs.is_empty());
+        }
+        let mut f = fs();
+        f.fail_create = true;
+        assert_eq!(
+            m.stage(&mut f, "elev-1", &files()),
+            Err(StagingError::Io("create".into()))
+        );
+        assert_eq!(
+            m.stage(&mut fs(), "elev-1", &[]),
+            Err(StagingError::NoFiles)
+        );
+        assert!(matches!(
+            m.stage(&mut fs(), "../x", &files()),
+            Err(StagingError::Path(_))
+        ));
+        for bad in ["", ".", "..", r"..\x", "a/b", "c:x", "x.", "x "] {
+            let mut fl = files();
+            fl[1].file_name = bad.into();
+            assert_eq!(
+                m.stage(&mut fs(), "elev-1", &fl),
+                Err(StagingError::InvalidFileName(bad.into()))
+            );
+        }
+        // A failed cleanup keeps the record for a retry.
+        let mut f = fs();
+        m.stage(&mut f, "elev-2", &files()).unwrap();
+        f.fail_remove = true;
+        assert!(m.cleanup(&mut f, "elev-2").is_err());
+        assert!(m.staged_dir("elev-2").is_some());
+        for e in [
+            StagingError::Path(
+                palisade_policy::elevation_hardening::StagingPathError::InvalidRoot("x".into()),
+            ),
+            StagingError::NoFiles,
+            StagingError::InvalidFileName("x".into()),
+            StagingError::AlreadyStaged("x".into()),
+            StagingError::Io("x".into()),
+            StagingError::HashMismatch {
+                file_name: "a".into(),
+                expected: "b".into(),
+                actual: "c".into(),
+            },
+        ] {
+            assert!(!e.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn expiry_warns_then_terminates() {
+        let end = UtcTime(1_000 * SEC);
+        let mut t = ExpiryTimer::new("elev-1", end, &[60, 300, 0, 60], true);
+        assert_eq!(t.elevation_id(), "elev-1");
+        assert_eq!(t.next_deadline(), Some(UtcTime(700 * SEC)));
+        assert_eq!(t.poll(UtcTime(0)), ExpiryAction::None);
+        assert_eq!(
+            t.poll(UtcTime(700 * SEC)),
+            ExpiryAction::Warn(ExpiryWarning { seconds_left: 300 })
+        );
+        assert_eq!(t.poll(UtcTime(701 * SEC)), ExpiryAction::None);
+        assert_eq!(t.next_deadline(), Some(UtcTime(940 * SEC)));
+        assert_eq!(
+            t.poll(UtcTime(950 * SEC)),
+            ExpiryAction::Warn(ExpiryWarning { seconds_left: 60 })
+        );
+        assert_eq!(t.next_deadline(), Some(end));
+        assert_eq!(t.poll(end), ExpiryAction::TerminateTree);
+        assert_eq!(t.state(), ExpiryState::Terminating);
+        assert_eq!(t.next_deadline(), None);
+        assert_eq!(t.poll(end), ExpiryAction::None);
+        assert!(t.tree_exited());
+        assert!(!t.tree_exited());
+        assert_eq!(t.state(), ExpiryState::Done);
+    }
+
+    #[test]
+    fn expiry_skips_missed_warnings_and_can_only_expire() {
+        let end = UtcTime(1_000 * SEC);
+        let mut t = ExpiryTimer::new("e", end, &[300, 60], true);
+        // Asleep through the first warning: only the nearest shows.
+        assert_eq!(
+            t.poll(UtcTime(960 * SEC)),
+            ExpiryAction::Warn(ExpiryWarning { seconds_left: 60 })
+        );
+        assert_eq!(t.state(), ExpiryState::Active { next_warning: 2 });
+        let mut t = ExpiryTimer::new("e", end, &[u64::MAX], false);
+        assert_eq!(
+            t.next_deadline(),
+            Some(UtcTime(end.0.saturating_sub(i64::MAX)))
+        );
+        assert_eq!(t.poll(end), ExpiryAction::Expire);
+        assert_eq!(t.state(), ExpiryState::Expired);
+        assert!(t.tree_exited());
+    }
+}

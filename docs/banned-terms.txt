@@ -93,6 +93,7 @@ allow crates/palisade-agent/src/ransomware/os_ids.rs Cloud sync-root registry pa
 allow crates/palisade-policy/src/containment_access/os_ids.rs Autostart and persistence registry key paths that containment matches byte for byte (#174)
 allow crates/palisade-policy/src/change_control/os_ids.rs OS startup, scheduled task, event-log folder and policy registry paths the built-in integrity monitoring packs match byte for byte (#183)
 allow crates/palisade-policy/src/credential/os_ids.rs OS credential-store paths and registry keys (Credential Manager, DPAPI, Winlogon, installer policy) matched byte for byte (#181)
+allow crates/palisade-policy/src/elevation_targets/os_ids.rs The OS vendor prefix of control panel canonical names, which control.exe matches byte for byte (#152)
 allow crates/palisade-agent/src/privilege/os_ids.rs Registry paths of the OS-native local administrator password solution's policy, which the OS matches byte for byte (#161)
 allow docs/banned-terms.txt Declares allow-prefix entries naming target cloud and on-premises hosting documentation folders
 allow docs/book/src/SUMMARY.md Book navigation entries linking to platform-specific hosting guides under docs/azure/ and docs/on-prem/

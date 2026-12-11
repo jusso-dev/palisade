@@ -3,6 +3,7 @@
 
 pub mod ai_agent;
 pub mod analysis;
+pub mod brokered_access;
 pub mod bundle;
 pub mod change_control;
 pub mod child_process;
@@ -15,6 +16,10 @@ pub mod decision;
 pub mod demand;
 pub mod dsl;
 pub mod elevation;
+pub mod elevation_hardening;
+pub mod elevation_prompts;
+pub mod elevation_rules;
+pub mod elevation_targets;
 pub mod engine;
 pub mod evaluate;
 pub mod exceptions;
@@ -45,8 +50,10 @@ pub mod sysctl;
 pub mod tap;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
+pub mod token_profiles;
 pub mod trace;
 pub mod trust;
+pub mod uac_consent;
 pub mod unknown;
 pub mod validate;
 pub mod web_control;

@@ -168,6 +168,12 @@ pub const SMA_DLL_NAME: &str = "System.Management.Automation.dll";
 pub const SMA_NI_DLL_NAME: &str = "System.Management.Automation.ni.dll";
 /// UAC and other machine security options set by Group Policy (#210).
 pub const UAC_POLICY_SYSTEM: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+/// Explorer shell restrictions set by Group Policy, where the native
+/// "Run as" verb is hidden (#155).
+pub const EXPLORER_POLICIES: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer";
+/// The per-user extension association override, under
+/// `HKU\<SID>\` and followed by `\<.ext>\UserChoice` (#155).
+pub const FILE_EXTS_SUFFIX: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts";
 /// Windows PowerShell Module Logging module list (#210, ISM-1623).
 pub const PS_MODULE_LOGGING_NAMES_POLICY: &str =
     r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging\ModuleNames";
