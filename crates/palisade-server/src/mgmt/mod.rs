@@ -155,6 +155,8 @@ pub struct MgmtState {
     /// Admin-rights discovery, privilege monitoring, local-admin inventory,
     /// and elevation rule recommendations (#160).
     pub privilege_discovery: Arc<crate::privilege_discovery::PrivilegeDiscoveryStore>,
+    /// Hash-chained elevation event log, analytics and reports (#162).
+    pub elevation_audit: Arc<crate::elevation_audit::ElevationAuditService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -243,6 +245,7 @@ impl MgmtState {
             privilege_discovery: Arc::new(
                 crate::privilege_discovery::PrivilegeDiscoveryStore::default(),
             ),
+            elevation_audit: Arc::new(crate::elevation_audit::ElevationAuditService::default()),
         }
     }
 
