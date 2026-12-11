@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DATA"],"enum":["PolicyKeyError","RegistryData","ValueKind"],"struct":["KeySetting","ManagedBrowser","PolicyKeyMap","RegistryWrite"]};

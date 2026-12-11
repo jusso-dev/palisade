@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["approvals","computers","dashboard","events","files","login","policies","settings"]};
+window.SIDEBAR_ITEMS = {"mod":["approvals","computers","dashboard","events","files","login","osquery","policies","reports","settings"]};

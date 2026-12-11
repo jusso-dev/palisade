@@ -1,0 +1,37 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Common Event Format (CEF) version 0 bodies: `CEF:0|Palisade|Palisade|&#60;version&#62;|&#60;signature id&#62;|&#60;name&#62;|&#60;severity&#62;|&#60;extensions&#62;`."><title>palisade_proto::encode::cef - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="palisade_proto" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module cef</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../palisade_proto/index.html">palisade_<wbr>proto</a><span class="version">0.1.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module cef</a></h2><h3><a href="#functions">Module Items</a></h3><ul class="block"><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In palisade_<wbr>proto::<wbr>encode</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../index.html">palisade_proto</a>::<wbr><a href="../index.html">encode</a></div><h1>Module <span>cef</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../src/palisade_proto/encode/cef.rs.html#1-119">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Common Event Format (CEF) version 0 bodies:
+<code>CEF:0|Palisade|Palisade|&lt;version&gt;|&lt;signature id&gt;|&lt;name&gt;|&lt;severity&gt;|&lt;extensions&gt;</code>.</p>
+<p>The signature ID is the event type’s stable <code>signature_id</code> from the
+registry (<code>events/registry.yaml</code>), the name is the event’s description,
+and the severity is the canonical 0 to 10 value. Header fields escape <code>\</code>
+and <code>|</code>; extension values escape <code>\</code> and <code>=</code> and write line breaks as
+<code>\n</code> and <code>\r</code>.</p>
+<div class="table"><table><thead><tr><th>Extension</th><th>From</th></tr></thead><tbody>
+<tr><td><code>rt</code></td><td><code>ts</code>, milliseconds since the epoch</td></tr>
+<tr><td><code>cat</code></td><td><code>category</code></td></tr>
+<tr><td><code>dvchost</code></td><td><code>host.name</code>, else <code>host.fqdn</code></td></tr>
+<tr><td><code>dvc</code></td><td>the first of <code>host.ips</code></td></tr>
+<tr><td><code>duser</code></td><td><code>user</code>: <code>domain\name</code>, else <code>upn</code>, else <code>sid</code></td></tr>
+<tr><td><code>suser</code></td><td><code>admin.actor</code>: <code>name</code>, else <code>upn</code>, else <code>id</code></td></tr>
+<tr><td><code>fname</code></td><td>the file name of <code>file.path_normalised</code>, else <code>file.path</code></td></tr>
+<tr><td><code>filePath</code></td><td><code>file.path_normalised</code>, else <code>file.path</code>, else <code>script.path</code></td></tr>
+<tr><td><code>fileHash</code></td><td><code>file.hashes.sha256</code>, else the process or script SHA-256</td></tr>
+<tr><td><code>fileType</code></td><td><code>file.object_type</code></td></tr>
+<tr><td><code>sproc</code></td><td>the file name of <code>process.image_path</code></td></tr>
+<tr><td><code>spid</code></td><td><code>process.pid</code></td></tr>
+<tr><td><code>cs1</code> (<code>rule</code>)</td><td><code>policy.rule_name</code>, else <code>policy.rule_id</code>, else <code>source.rule_name</code></td></tr>
+<tr><td><code>cs2</code> (<code>policy</code>)</td><td><code>policy.name</code>, else <code>policy.id</code></td></tr>
+<tr><td><code>cs3</code> (<code>mode</code>)</td><td><code>mode</code></td></tr>
+<tr><td><code>cs4</code> (<code>publisher</code>)</td><td>the first signer’s <code>publisher</code></td></tr>
+<tr><td><code>cs5</code> (<code>parent</code>)</td><td><code>process.parent.image_path</code></td></tr>
+<tr><td><code>cs6</code> (<code>cmdline</code>)</td><td><code>process.cmdline</code></td></tr>
+<tr><td><code>act</code></td><td><code>action</code></td></tr>
+<tr><td><code>outcome</code></td><td><code>outcome</code></td></tr>
+<tr><td><code>msg</code></td><td><code>description</code></td></tr>
+<tr><td><code>externalId</code></td><td><code>event_id</code></td></tr>
+<tr><td><code>src</code>, <code>spt</code>, <code>dst</code>, <code>dpt</code></td><td><code>network</code> local and remote ends, swapped for <code>inbound</code>; <code>src</code> falls back to <code>admin.source_ip</code></td></tr>
+<tr><td><code>proto</code></td><td><code>network.protocol</code> as a name (<code>tcp</code>, <code>udp</code>, …)</td></tr>
+<tr><td><code>dhost</code></td><td><code>network.remote_hostname</code></td></tr>
+<tr><td><code>request</code></td><td><code>network.url</code>, else <code>network.unc</code></td></tr>
+<tr><td><code>cn1</code> (<code>truncated</code>)</td><td><code>1</code> when values were cut to fit</td></tr>
+</tbody></table>
+</div></div></details><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.body.html" title="fn palisade_proto::encode::cef::body">body</a></dt><dd>The CEF body for <code>e</code>.</dd></dl></section></div></main></body></html>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["USERS_GROUP_SID"],"enum":["AdminRemovalMode","BuiltinAdmin","MemberAction","PrivilegedGroup","ProtectionMode"],"fn":["preserve_from_csv"],"mod":["limits"],"struct":["AdminHygieneSettings","AdminRemovalSettings","CsvError","PreservedPrincipal","PrivilegedGroupProtection"]};

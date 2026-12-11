@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["CommandStore"]};
+window.SIDEBAR_ITEMS = {"enum":["CommandState"],"struct":["CommandStore"]};

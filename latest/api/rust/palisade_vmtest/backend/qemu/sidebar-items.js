@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["TCG_SLOW_MODE_NOTE"],"struct":["QemuConfig","QemuKvmBackend"]};
+window.SIDEBAR_ITEMS = {"constant":["TCG_SLOW_MODE_NOTE"],"fn":["output_within"],"struct":["LaunchSettings","QemuConfig","QemuKvmBackend"]};

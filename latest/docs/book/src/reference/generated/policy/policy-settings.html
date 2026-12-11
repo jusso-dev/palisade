@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../../../../../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../../../../../../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../../../../../../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-39fc838b.js"></script>
+        <script src="../../../../../../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -197,6 +197,8 @@ document and has the default shown in the schema.</p>
 <tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
 </thead>
 <tbody>
+<tr><td><code>admin_hygiene</code></td><td><a href="admin-hygiene-settings.html"><code>AdminHygieneSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional privileged-account hygiene evidence (#161, ISM-1647, ISM-1648, ISM-1685).</td></tr>
+<tr><td><code>admin_removal</code></td><td><a href="admin-removal-settings.html"><code>AdminRemovalSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional removal of standing local administrator rights (#161).</td></tr>
 <tr><td><code>admin_sids</code></td><td>array of string</td><td>no</td><td></td><td>at most 64 items</td><td>1.0.0</td><td>Additional Windows SIDs treated as administrators by path-ACL checks on top of the built-in OS administrator set (SYSTEM, Administrators, TrustedInstaller, etc.) (#328). Additive only: the built-in set always applies. At most 64 SIDs; malformed SIDs fail validation.</td></tr>
 <tr><td><code>advanced</code></td><td>map of <a href="types.html#advancedvalue"><code>AdvancedValue</code></a></td><td>no</td><td></td><td>at most 256 entries; keys: matches <code>^[a-z][a-z0-9_.-]{0,127}$</code></td><td>1.0.0</td><td>Engineering settings, including bounded subsystem diagnostics. Unknown keys require <code>allow_unknown_advanced</code>. These settings never relax a decision.</td></tr>
 <tr><td><code>allow_unknown_advanced</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Accept keys in <code>advanced</code> that the registry does not know.</td></tr>
@@ -219,11 +221,14 @@ document and has the default shown in the schema.</p>
 <tr><td><code>max_criteria_per_rule</code></td><td>integer</td><td>no</td><td></td><td>1 to 32; format <code>uint8</code></td><td>1.0.0</td><td>Most criteria in one rule's match tree (#33): 1 to 32, the fixed maximum and the default. A policy can tighten the limit, never raise it.</td></tr>
 <tr><td><code>max_tree_depth</code></td><td>integer</td><td>no</td><td></td><td>1 to 8; format <code>uint8</code></td><td>1.0.0</td><td>Deepest match tree (#33), where a single criterion has depth 1: 1 to 8, the fixed maximum and the default.</td></tr>
 <tr><td><code>max_values_per_criterion</code></td><td>integer</td><td>no</td><td></td><td>1 to 25; format <code>uint8</code></td><td>1.0.0</td><td>Most values in one criterion (#33): 1 to 25, the fixed maximum and the default.</td></tr>
+<tr><td><code>memory_protection</code></td><td><a href="memory-protection-settings.html"><code>MemoryProtectionSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional memory protection and exploit-mitigation settings (#108).</td></tr>
 <tr><td><code>override_durations</code></td><td>array of integer</td><td>no</td><td></td><td>at most 5 items</td><td>1.0.0</td><td>Durations, in minutes, offered for override sessions (#9). At most 5 slots, each at most 10080. <code>0</code> marks a disabled slot.</td></tr>
 <tr><td><code>poll_interval_secs</code></td><td>integer</td><td>no</td><td><code>900</code></td><td>60 to 604800; format <code>uint32</code></td><td>1.0.0</td><td>Agent check-in interval, in seconds.</td></tr>
+<tr><td><code>privileged_groups</code></td><td><a href="privileged-group-protection.html"><code>PrivilegedGroupProtection</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional detect-and-revert protection of privileged local groups (#161).</td></tr>
 <tr><td><code>script_control</code></td><td><a href="types.html#controllevel"><code>ControlLevel</code></a></td><td>no</td><td><code>"enforce"</code></td><td></td><td>1.0.0</td><td>Control level for scripts of a kind not listed in <code>script_control_by_kind</code>.</td></tr>
 <tr><td><code>script_control_by_kind</code></td><td>map of <a href="types.html#controllevel"><code>ControlLevel</code></a></td><td>no</td><td></td><td>keys: one of <code>powershell</code>, <code>batch</code>, <code>cmd</code>, <code>vbscript</code>, <code>jscript</code>, <code>wsf</code>, <code>wsc</code>, <code>python</code>, <code>java</code>, <code>reg</code>, <code>other</code></td><td>1.0.0</td><td>Control level per script kind, overriding <code>script_control</code>.</td></tr>
 <tr><td><code>scripts</code></td><td><a href="script-settings.html"><code>ScriptSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100).</td></tr>
+<tr><td><code>subsystem_processes</code></td><td><a href="types.html#subsystemprocessmode"><code>SubsystemProcessMode</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Linux-subsystem and pico processes, which native policy formats cannot control (#111): <code>allow</code>, <code>audit</code> (record every start) or <code>deny</code>. Pair <code>deny</code> with blocklist entries for the subsystem launchers. Needs the Palisade driver.</td></tr>
 <tr><td><code>tamper</code></td><td><a href="tamper-settings.html"><code>TamperSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional tamper protection settings delivered in the signed policy (#220).</td></tr>
 <tr><td><code>time_zone_basis</code></td><td><a href="types.html#timezonebasis"><code>TimeZoneBasis</code></a></td><td>no</td><td><code>"device_local"</code></td><td></td><td>1.0.0</td><td>Which clock schedules use, unless a schedule sets its own (#38).</td></tr>
 <tr><td><code>ui</code></td><td><a href="ui-settings.html"><code>UiSettings</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional endpoint UI presentation settings (#222 <code>ui.hide_uninstall</code>).</td></tr>

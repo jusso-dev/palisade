@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["HOST_NAME","MAX_FROM_EXTENSION","MAX_TO_EXTENSION","PROTOCOL_VERSION"],"enum":["ErrorCode","Frame","FrameError","FromExtension","HelloOutcome","Outcome","ToExtension"],"fn":["check_hello","read_frame","write_frame"],"struct":["ExtensionRule","HostManifest"]};

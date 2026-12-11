@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ScenarioStatus"],"fn":["collect_evidence","run_scenario","run_scenarios_parallel","verify_run_outcome"],"struct":["RunOptions","ScenarioRunResult"]};
+window.SIDEBAR_ITEMS = {"constant":["RUNTIME_EVENTS_FILE","RUNTIME_EVENTS_TAIL"],"enum":["ScenarioStatus"],"fn":["collect_evidence","normalize_outcome","parse_runtime_events","run_scenario","run_scenario_on","run_scenarios_parallel","runtime_events_script","verify_run_outcome"],"struct":["RunOptions","ScenarioRunResult"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_XML_BYTES","XML_NS"],"enum":["Node"],"fn":["escape","exc_c14n","parse"],"struct":["Attr","C14nOptions","Document","Element","XmlError"]};

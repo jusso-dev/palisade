@@ -1,0 +1,373 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Azure reference architecture - Palisade</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="Palisade: an educational Windows application allowlisting project">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../../css/general-2459343d.css">
+        <link rel="stylesheet" href="../../css/chrome-ae938929.css">
+        <link rel="stylesheet" href="../../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../../theme/palisade-14fcfeb9.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../../searchindex-319fe305.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../../toc-9b803587.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div class="palisade-disclaimer" role="note" aria-label="Disclaimer">
+                    <strong>Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.</strong>
+                </div>
+                <nav class="palisade-versions" aria-label="Documentation version">
+                    <label for="palisade-version-select">Version</label>
+                    <select id="palisade-version-select" hidden></select>
+                </nav>
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Palisade</h1>
+
+                    <div class="right-buttons">
+                        <a href="../../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/jusso-dev/palisade" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="palisade-azure-reference-architecture"><a class="header" href="#palisade-azure-reference-architecture">Palisade Azure Reference Architecture</a></h1>
+<p>Palisade runs as a self-hosted, single-subscription <strong>Azure Container Apps (Workload Profiles)</strong> stack deployed via Bicep (<code>deploy/azure/main.bicep</code>) or Terraform (<code>deploy/terraform/azure/</code>). Unlike multi-service web platforms that require an external message broker or cache, <code>palisade-server</code> is a single compiled Rust binary (<code>axum</code> + <code>rustls</code> + <code>sqlx</code>) backed directly by <strong>Azure Database for PostgreSQL Flexible Server v16</strong> with enforced two-role Row-Level Security (RLS). Every component—compute, database, private update/audit storage, cryptographic keys, container registry, and diagnostics—remains inside the customer's own Azure subscription and chosen Australian region (<code>australiaeast</code> or <code>australiasoutheast</code>).</p>
+<p>All architecture figures below are generated deterministically from <a href="https://github.com/jusso-dev/palisade/blob/main/docs/azure/diagrams/build_drawio.py">diagrams/build_drawio.py</a> into an editable 7-page draw.io workbook (<a href="https://github.com/jusso-dev/palisade/blob/main/docs/azure/diagrams/palisade-azure.drawio">diagrams/palisade-azure.drawio</a>) using official Microsoft Azure 2 icons and styled in the Kelpie documentation palette.</p>
+<hr>
+<h2 id="1-logical-architecture"><a class="header" href="#1-logical-architecture">1. Logical architecture</a></h2>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/azure/diagrams/export/01-logical-architecture.png" alt="Palisade on Microsoft Azure logical architecture"></p>
+<h3 id="dual-surface-design-admin-vs-agent"><a class="header" href="#dual-surface-design-admin-vs-agent">Dual-surface design (<code>admin</code> vs <code>agent</code>)</a></h3>
+<p><code>palisade-server</code> enforces strict separation between its <strong>Admin listener</strong> (<code>:8443</code>, TLS 1.2/1.3 for the server-rendered <code>palisade-console</code> web UI, REST API <code>/api/v1/*</code>, and initial enrolment) and its <strong>Agent listener</strong> (<code>:8444</code>, mandatory X.509 mutual TLS verified against <code>listen.agent.client_ca_file</code>). Every listener is TLS-only—there is no plaintext HTTP mode.</p>
+<p>To preserve end-to-end mTLS client-certificate verification on Azure Container Apps without an L7 TLS-terminating proxy stripping client certificates, <code>deploy/azure/main.bicep</code> deploys <strong>two Container Apps</strong> running the exact same immutable <code>@sha256</code> container image inside one VNet-integrated Workload Profiles environment:</p>
+<ul>
+<li><strong><code>palisade-&lt;env&gt;-admin</code></strong>: Exposes port <code>8443</code> (<code>allowInsecure: false</code>, optional IP allow-list or internal VNet ILB behind Azure Front Door Premium / Application Gateway WAF v2).</li>
+<li><strong><code>palisade-&lt;env&gt;-agent</code></strong>: Exposes port <code>8444</code> via <strong>TCP passthrough ingress (<code>transport: 'tcp'</code>)</strong> so Windows agent TLS handshakes and X.509 client certificates terminate directly inside <code>palisade-server</code>'s <code>rustls</code> engine.</li>
+</ul>
+<h3 id="core-azure-components"><a class="header" href="#core-azure-components">Core Azure components</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Azure Service</th><th>Resource Name Pattern</th><th>Purpose</th><th>Minimum Production Sizing</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Azure Container Apps Environment</strong></td><td><code>palisade-&lt;env&gt;-apps</code></td><td>VNet-integrated Workload Profiles environment (<code>Consumption</code>)</td><td>1 environment per deployment (<code>zoneRedundant: true</code> for PROTECTED)</td></tr>
+<tr><td><strong>Container App: Admin</strong></td><td><code>palisade-&lt;env&gt;-admin</code></td><td>Web Console (<code>palisade-console</code>), REST API, RBAC, Approvals, Enrolment (<code>:8443</code>)</td><td><code>1.0 vCPU / 2 GiB</code>, 1–5 replicas (<code>2.0 vCPU / 4 GiB</code> enterprise)</td></tr>
+<tr><td><strong>Container App: Agent</strong></td><td><code>palisade-&lt;env&gt;-agent</code></td><td>Windows Agent mTLS check-in, policy fetch, event &amp; inventory upload (<code>:8444</code> TCP)</td><td><code>1.0 vCPU / 2 GiB</code>, 1–10 replicas (<code>2.0 vCPU / 4 GiB</code> enterprise)</td></tr>
+<tr><td><strong>Azure Database for PostgreSQL Flexible Server</strong></td><td><code>palisade-&lt;env&gt;-pg-&lt;hash&gt;</code></td><td>Multi-tenant database (PostgreSQL 16, private VNet-integrated, <code>verify-full</code> TLS, <code>FORCE RLS</code>)</td><td><code>Standard_B2s</code> (small prod); <code>Standard_D2ds_v4</code> + <code>ZoneRedundant</code> HA (enterprise/PROTECTED)</td></tr>
+<tr><td><strong>Azure Key Vault (Companion)</strong></td><td><code>pal-&lt;env&gt;-kv-&lt;hash&gt;</code></td><td>RBAC-only, purge-protected vault for TLS private key, Agent Issuing CA, PolicySigning &amp; Unlock keys, DB credentials</td><td><code>Premium</code> (FIPS 140-3 Level 3 HSM-backed keys) recommended</td></tr>
+<tr><td><strong>Azure Storage Account (Blob)</strong></td><td><code>pal&lt;env&gt;st&lt;hash&gt;</code></td><td>Private containers <code>palisade-updates</code> (TUF bundles) and <code>palisade-audit-archive</code> (<code>allowSharedKeyAccess: false</code>, 14d soft delete, versioning)</td><td><code>Standard_ZRS</code> (prod); <code>Standard_GZRS</code> + Private Endpoint (PROTECTED)</td></tr>
+<tr><td><strong>Azure Container Registry (Companion)</strong></td><td><code>palisade&lt;env&gt;acr&lt;hash&gt;</code></td><td>Hosts pinned <code>linux/amd64</code> distroless images (<code>@sha256:...</code>), pulled via <code>AcrPull</code> Managed Identity (<code>adminUserEnabled: false</code>)</td><td><code>Basic</code> (dev/small); <code>Premium</code> + Private Link (PROTECTED)</td></tr>
+<tr><td><strong>Log Analytics Workspace</strong></td><td><code>palisade-&lt;env&gt;-logs</code></td><td>Central JSON container logs, PostgreSQL logs, Storage Read/Write/Delete logs, Key Vault <code>AuditEvent</code> logs</td><td><code>PerGB2018</code>, 90d prod (365d+ hot + 7-year archive for ISM)</td></tr>
+<tr><td><strong>Application Insights</strong></td><td><code>palisade-&lt;env&gt;-ai</code></td><td>Workspace-backed readiness, latency, and alert telemetry</td><td>Workspace-backed on <code>palisade-&lt;env&gt;-logs</code></td></tr>
+<tr><td><strong>Microsoft Entra ID</strong></td><td>Customer tenant</td><td>Enterprise SSO (OIDC / SAML 2.0), Conditional Access, phishing-resistant MFA, PIM JIT</td><td>Existing customer tenant</td></tr>
+</tbody>
+</table>
+</div>
+<p>All globally unique resource names append a deterministic 6-character suffix derived from <code>uniqueString(resourceGroup().id)</code> so environments and idempotent re-deployments never collide.</p>
+<hr>
+<h2 id="2-network-topology-and-data-flows"><a class="header" href="#2-network-topology-and-data-flows">2. Network topology and data flows</a></h2>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/azure/diagrams/export/02-network-data-flows.png" alt="Palisade on Microsoft Azure VNet isolation and network data flows"></p>
+<h3 id="vnet-and-subnet-layout-default-10700016"><a class="header" href="#vnet-and-subnet-layout-default-10700016">VNet and subnet layout (default <code>10.70.0.0/16</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Subnet</th><th>Default CIDR</th><th>Delegation / NSG / Endpoints</th><th>Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td><code>palisade-&lt;env&gt;-apps-subnet</code></td><td><code>10.70.0.0/23</code></td><td>Delegated to <code>Microsoft.App/environments</code>; Service Endpoints <code>Microsoft.Storage</code>, <code>Microsoft.KeyVault</code></td><td>Hosts the Container Apps Workload Profiles environment (<code>admin</code> and <code>agent</code> apps)</td></tr>
+<tr><td><code>palisade-&lt;env&gt;-postgres-subnet</code></td><td><code>10.70.2.0/24</code></td><td>Delegated to <code>Microsoft.DBforPostgreSQL/flexibleServers</code>; NSG <code>palisade-&lt;env&gt;-pg-nsg</code></td><td>Hosts PostgreSQL 16 privately (<code>publicNetworkAccess: Disabled</code>, TCP <code>5432</code> from <code>apps-subnet</code> only)</td></tr>
+<tr><td><code>palisade-&lt;env&gt;-private-endpoints-subnet</code></td><td><code>10.70.3.0/24</code></td><td><code>privateEndpointNetworkPolicies: Enabled</code>; NSG <code>palisade-&lt;env&gt;-pe-nsg</code></td><td>Hosts Blob Storage and Key Vault Private Endpoint NICs (TCP <code>443</code> from <code>apps-subnet</code> only)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="network-security-invariants"><a class="header" href="#network-security-invariants">Network security invariants</a></h3>
+<ol>
+<li><strong>Zero public database access:</strong> PostgreSQL Flexible Server sets <code>publicNetworkAccess: 'Disabled'</code> with zero firewall rules, <code>require_secure_transport = ON</code>, and <code>ssl_min_protocol_version = TLSv1.2</code>. <code>pg-nsg</code> explicitly drops all lateral VNet inbound traffic (<code>DenyOtherVnetInbound</code>).</li>
+<li><strong>End-to-end mTLS preservation:</strong> <code>palisade-&lt;env&gt;-agent</code> uses TCP passthrough (<code>transport: 'tcp'</code>), guaranteeing that Windows endpoint client certificates reach <code>palisade-server</code>'s <code>rustls</code> verifier directly rather than being terminated at an edge proxy.</li>
+<li><strong>Storage firewall deny-by-default:</strong> <code>allowSharedKeyAccess: false</code>, <code>allowBlobPublicAccess: false</code>, <code>allowCrossTenantReplication: false</code>, <code>minimumTlsVersion: 'TLS1_2'</code>, and <code>networkAcls.defaultAction: 'Deny'</code>. Setting <code>enablePrivateEndpoints = true</code> removes public storage access completely.</li>
+<li><strong>Loopback-only detailed metrics:</strong> <code>[listen.metrics]</code> binds strictly to <code>127.0.0.1:9464</code> so full readiness indicators (<code>database_role_unsafe</code>, <code>clock_offset</code>, etc.) are never exposed on Admin or Agent ingress.</li>
+</ol>
+<hr>
+<h2 id="3-identity-authentication-and-secret-separation"><a class="header" href="#3-identity-authentication-and-secret-separation">3. Identity, authentication, and secret separation</a></h2>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/azure/diagrams/export/03-identity-access.png" alt="Palisade on Microsoft Azure identity, authentication and secret separation"></p>
+<ul>
+<li><strong>Three plane-separated Managed Identities:</strong>
+<ul>
+<li><code>palisade-&lt;env&gt;-acr-pull</code>: holds <strong>only</strong> <code>AcrPull</code> on the single ACR.</li>
+<li><code>palisade-&lt;env&gt;-kv-secrets</code>: holds <strong>only</strong> <code>Key Vault Secrets User</code> on the single Key Vault.</li>
+<li><code>palisade-&lt;env&gt;-storage-mi</code>: holds <strong>only</strong> <code>Storage Blob Data Contributor</code> scoped strictly to the two containers <code>palisade-updates</code> and <code>palisade-audit-archive</code>.</li>
+</ul>
+</li>
+<li><strong>Fail-closed <code>0600</code> secret-file bridge:</strong> <code>palisade-server</code> refuses to start if any secret file (<code>tls.key_file</code>, <code>database.password_file</code>, <code>database.migration.password_file</code>) grants group or other Unix permissions (<code>mode &amp; 0o077 != 0</code>), and rejects ambient <code>PGPASSWORD</code>/<code>PGOPTIONS</code>/<code>PGSSL*</code> environment variables. Each Container App runs an ephemeral <code>secret-mode-init</code> initContainer that installs mounted secrets into an in-memory <code>EmptyDir</code> volume with <code>install -m 0600</code> before <code>palisade-server</code> starts.</li>
+<li><strong>PostgreSQL two-role RLS isolation (ADR 0006 / ADR 0016):</strong> <code>palisade_owner</code> owns the database/schema and is used solely by <code>palisade-server migrate up</code>. Steady-state runtime containers connect as <code>palisade_app</code> (member of <code>palisade_runtime</code>, <code>NOSUPERUSER NOBYPASSRLS</code>, owns zero objects), continuously validated by <code>serve</code> and <code>migrate verify</code>.</li>
+</ul>
+<hr>
+<h2 id="4-high-assurance--protected-target-topology"><a class="header" href="#4-high-assurance--protected-target-topology">4. High-assurance / PROTECTED target topology</a></h2>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/azure/diagrams/export/04-protected-network.png" alt="Palisade on Microsoft Azure high-assurance PROTECTED target topology"></p>
+<p>For Australian Government <strong>PROTECTED</strong> (ISM / Essential Eight ML3) or APRA CPS 234 deployments, deploy <code>deploy/azure/main.bicep</code> with <code>--protected</code> inside a hub-and-spoke landing zone:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Control</th><th>Bicep Parameter / Azure Service</th></tr>
+</thead>
+<tbody>
+<tr><td>Internal-only Container Apps (no public IP)</td><td><code>internalIngressOnly = true</code>, <code>zoneRedundantContainerApps = true</code></td></tr>
+<tr><td>Edge WAF &amp; L4 mTLS Passthrough</td><td>Hub Azure Front Door Premium (Private Link) or Application Gateway WAF v2 for Admin <code>:8443</code>; Hub Azure Standard Load Balancer TCP passthrough for Agent <code>:8444</code></td></tr>
+<tr><td>ASD-Strict Cryptography</td><td><code>tlsProfile = 'asd-strict'</code> (<code>TLS 1.2/1.3</code>, <code>AES-256-GCM-SHA384</code>, <code>ECDHE</code> P-384 only)</td></tr>
+<tr><td>Private PaaS Data Plane</td><td><code>enablePrivateEndpoints = true</code> (Blob PE + Key Vault PE; ACR Premium Private Link)</td></tr>
+<tr><td>Zone-Redundant PostgreSQL 16</td><td><code>postgresSkuTier = 'GeneralPurpose'</code>, <code>postgresSkuName = 'Standard_D2ds_v4'</code>, <code>postgresHighAvailabilityMode = 'ZoneRedundant'</code>, <code>postgresBackupRetentionDays = 35</code>, <code>postgresGeoRedundantBackup = 'Enabled'</code></td></tr>
+<tr><td>Controlled Egress &amp; Operator Access</td><td>Hub Azure Firewall UDR (<code>0.0.0.0/0</code>) allow-listing Entra JWKS/NTP/OCSP only; Azure Bastion + Entra PIM JIT jump host for private <code>psql</code> / <code>migrate up</code></td></tr>
+<tr><td>Long-Term ISM Audit Retention</td><td><code>logRetentionInDays = 365</code> + Log Analytics 7-year archive (<code>2555</code> days) + Microsoft Sentinel + AMPLS</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<h2 id="5-build-bicep-iac-and-safe-upgrade-pipeline"><a class="header" href="#5-build-bicep-iac-and-safe-upgrade-pipeline">5. Build, Bicep IaC, and safe upgrade pipeline</a></h2>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/azure/diagrams/export/05-deployment-pipeline.png" alt="Palisade on Microsoft Azure build, Bicep IaC and safe upgrade pipeline"></p>
+<ul>
+<li><strong>Native BuildKit in Azure:</strong> <code>az acr run --file deploy/azure/acr-build.yaml</code> compiles <code>palisade-server</code> (<code>cargo build --locked --release</code>) into the <code>distroless</code> target (<code>UID 65532:65532</code>) natively on <code>linux/amd64</code> without a local Docker daemon.</li>
+<li><strong>Immutable <code>@sha256</code> digest gate:</strong> Both <code>deploy.sh</code> and <code>Deploy-PalisadeAzure.ps1</code> resolve and pin the exact <code>@sha256:&lt;64-hex&gt;</code> digest and fail closed if <code>:latest</code> or a mutable tag is supplied.</li>
+<li><strong>Controlled forward-only migrations:</strong> <code>autoMigrate</code> defaults to <code>false</code>. During release windows, operators run <code>palisade-server migrate up</code> using <code>palisade_owner</code> (verified by SHA-384 checksums in <code>palisade._sqlx_migrations</code>), then roll out the new immutable Container Apps revision.</li>
+</ul>
+<hr>
+<h2 id="6-cryptographic-runtime-and-tamper-protection-controls"><a class="header" href="#6-cryptographic-runtime-and-tamper-protection-controls">6. Cryptographic, runtime, and tamper-protection controls</a></h2>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/azure/diagrams/export/06-security-controls.png" alt="Palisade on Microsoft Azure cryptographic, runtime and tamper-protection controls"></p>
+<ul>
+<li><strong>Explicit <code>rustls</code> allowlist (ADR 0008):</strong> Excludes ChaCha20 and legacy TLS 1.0/1.1; enforces extended master secret on TLS 1.2 and ALPN protocol pinning (<code>h2</code> or <code>http/1.1</code>).</li>
+<li><strong>Tamper-evident admin audit chain:</strong> Administrative actions are linked into a cryptographic SHA-256 hash chain verified via <code>palisade-server audit verify</code>, complemented by out-of-band JSON logs in Log Analytics.</li>
+<li><strong>Windows endpoint tamper protection:</strong> Enrolled agents seal secrets with machine-scope DPAPI and require a signed, time-limited per-device <code>UNLOCK_TOKEN</code> for stop, downgrade, or uninstall.</li>
+</ul>
+<hr>
+<h2 id="7-sizing-tiers-and-estimated-azure-cost-range"><a class="header" href="#7-sizing-tiers-and-estimated-azure-cost-range">7. Sizing tiers and estimated Azure cost range</a></h2>
+<p>Indicative <strong>Australia East</strong> pay-as-you-go monthly estimates (excluding customer Entra ID P1/P2 and hub landing-zone shared services). Because Palisade requires <strong>no Redis cluster</strong>, base infrastructure costs are significantly lower than broker-backed stacks.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Tier</th><th>Fleet Scale</th><th>Compute (Admin + Agent ACA)</th><th>PostgreSQL 16 Flexible Server</th><th>Storage + ACR + KV + Logs</th><th>Estimated Monthly (AUD)</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Dev / Evaluation</strong></td><td>Up to 100 endpoints</td><td>Admin 1× <code>0.5 vCPU / 1 GiB</code>, Agent 1× <code>0.5 vCPU / 1 GiB</code></td><td>Burstable <code>Standard_B1ms</code> (32 GiB, 7d backup)</td><td><code>Standard_LRS</code> + Basic ACR + 30d Logs</td><td>~$110 – $180 / mo</td></tr>
+<tr><td><strong>Small Production</strong></td><td>100 – 2,500 endpoints</td><td>Admin 1–3× <code>1.0 vCPU / 2 GiB</code>, Agent 1–4× <code>1.0 vCPU / 2 GiB</code></td><td>Burstable <code>Standard_B2s</code> (64 GiB, 14d backup)</td><td><code>Standard_ZRS</code> + Basic ACR + Standard KV + 90d Logs</td><td>~$320 – $540 / mo</td></tr>
+<tr><td><strong>Enterprise / PROTECTED</strong></td><td>2,500 – 25,000+ endpoints</td><td>Admin 2–5× <code>2.0 vCPU / 4 GiB</code>, Agent 2–10× <code>2.0 vCPU / 4 GiB</code> (<code>zoneRedundant</code>)</td><td>GeneralPurpose <code>Standard_D2ds_v4</code> <code>ZoneRedundant</code> (128 GiB, 35d geo-backup)</td><td><code>Standard_GZRS</code> + Blob/KV/ACR PEs + Premium KV HSM + Premium ACR + 365d Logs (+ hub WAF/Firewall/Bastion/Sentinel)</td><td>~$1,850 – $3,400 / mo</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<h2 id="8-aks-alternative-for-existing-kubernetes-landing-zones"><a class="header" href="#8-aks-alternative-for-existing-kubernetes-landing-zones">8. AKS alternative for existing Kubernetes landing zones</a></h2>
+<p>Organisations already operating <strong>Azure Kubernetes Service (AKS)</strong> with the <strong>Azure Key Vault Provider for Secrets Store CSI Driver</strong> and an internal Azure Load Balancer can deploy <code>deploy/kubernetes/base/</code> directly on AKS while keeping the exact same private PostgreSQL 16 Flexible Server, private ACR (<code>AcrPull</code> Workload Identity), and private Storage Account design. Ensure the Agent Kubernetes Service (<code>palisade-agent :8444</code>) uses an L4 LoadBalancer or Envoy Gateway <code>TLSRoute</code> passthrough so mTLS client certificates are never terminated before reaching <code>palisade-server</code>.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/azure/palisade-reference-architecture.md"><code>docs/azure/palisade-reference-architecture.md</code></a> on GitHub.</small></p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../../docs/azure/index.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../../docs/azure/deployment-guide.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../../docs/azure/index.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../../docs/azure/deployment-guide.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../../mark-09e88c2c.min.js"></script>
+        <script src="../../searcher-c2a407aa.js"></script>
+
+        <script src="../../clipboard-1626706a.min.js"></script>
+        <script src="../../highlight-abc7f01d.js"></script>
+        <script src="../../book-a0b12cfe.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../../theme/palisade-c327a96e.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

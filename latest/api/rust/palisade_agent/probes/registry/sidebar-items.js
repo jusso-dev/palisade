@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ASR_RULES","CONFIGURATION_ONLY_NOTE","OFFICE_APPS"],"enum":["Combine","Expect","Scope"],"fn":["catalogue","observed_json","office_app_installed","office_suite_installed"],"struct":["OfficeApp","RegistryCheck","RegistryProbe"]};

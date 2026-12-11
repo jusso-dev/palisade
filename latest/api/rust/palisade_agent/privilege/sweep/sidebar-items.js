@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["apply","force_logoff","privilege_event","reconcile","removed_event","report","restore"],"struct":["LogSink","RestoreReport","SweepReport"],"trait":["PrivilegeSink"]};

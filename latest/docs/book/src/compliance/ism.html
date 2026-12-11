@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../../../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../../../../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../../../../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../../../../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../toc-39fc838b.js"></script>
+        <script src="../../../../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -202,15 +202,18 @@ addressed. Wording is summarised; the ISM itself is authoritative.</p>
 <tr><td>ISM-0846</td><td>Users cannot disable or bypass application control.</td><td><a href="../../../security/threat-model.html">Threat model</a>; ADR <a href="../../../adr/0012-fail-open-vs-fail-closed-defaults.html">0012</a> and <a href="../../../adr/0021-protected-process-light.html">0021</a>.</td></tr>
 <tr><td>ISM-0955</td><td>Hash, publisher or path rules.</td><td><a href="../concepts/identities.html">Identities</a>.</td></tr>
 <tr><td>ISM-0988</td><td>An accurate time source.</td><td>Events record whether the agent's clock is synchronised (<code>clock_synced</code>, <code>agent.clock_unsynced</code>); <a href="../../../security/threat-model.html">threat model</a>.</td></tr>
-<tr><td>ISM-1175</td><td>Privileged accounts are blocked from the internet, email and web.</td><td><a href="../../../security/threat-model.html">Threat model</a> (the console and server administrators).</td></tr>
+<tr><td>ISM-1175</td><td>Privileged accounts are blocked from the internet, email and web.</td><td><a href="../../../security/threat-model.html">Threat model</a> (the console and server administrators); the privileged-mail evaluator in <a href="essential-eight.html#restrict-administrative-privileges">Essential Eight</a>.</td></tr>
+<tr><td>ISM-1387, ISM-1688, ISM-1689</td><td>Privileged operating environments and jump servers.</td><td>Indicators in <a href="essential-eight.html#restrict-administrative-privileges">Essential Eight</a>.</td></tr>
 <tr><td>ISM-1392, ISM-1746</td><td>Path rules only where approved users control writes and permissions.</td><td><code>palisade-fileid</code>'s ACL writability facts; <a href="../concepts/identities.html">Identities</a>.</td></tr>
 <tr><td>ISM-1471</td><td>Publisher and product names in publisher rules.</td><td><code>palisade-fileid</code> signer attributes.</td></tr>
+<tr><td>ISM-1507, ISM-1508, ISM-1509, ISM-1647, ISM-1648, ISM-1649, ISM-1685</td><td>Restricting administrative privileges.</td><td><a href="essential-eight.html#restrict-administrative-privileges">Essential Eight</a>.</td></tr>
 <tr><td>ISM-1544, ISM-1659</td><td>The OS vendor's recommended application and driver blocklists.</td><td>The mandatory blocklist tier, <a href="../../../adr/0004-default-rule-precedence-model.html">ADR 0004</a>; ingestion <a href="https://github.com/jusso-dev/palisade/issues/87">#87</a>.</td></tr>
 <tr><td>ISM-1582</td><td>Rulesets validated at least annually.</td><td><a href="https://github.com/jusso-dev/palisade/issues/40">#40</a>.</td></tr>
 <tr><td>ISM-1623</td><td>PowerShell module, script block and transcription logs centrally logged.</td><td>The <code>script.block_logged</code> event type and its OS event mapping.</td></tr>
-<tr><td>ISM-1650</td><td>Privileged account and security group changes centrally logged.</td><td>The <code>identity.group.changed</code> and <code>identity.local_group.changed</code> event types.</td></tr>
+<tr><td>ISM-1650</td><td>Privileged account and security group changes centrally logged.</td><td>The <code>identity.group.changed</code> and <code>identity.local_group.changed</code> event types; audit policy readiness in <a href="essential-eight.html#restrict-administrative-privileges">Essential Eight</a>.</td></tr>
 <tr><td>ISM-1657, ISM-1658</td><td>The object types application control restricts, including drivers.</td><td><code>ObjectType</code> in <code>palisade-core</code>; per-type modes and protection status in <code>palisade-policy</code>.</td></tr>
 <tr><td>ISM-1660</td><td>Allowed and blocked events centrally logged.</td><td>Logging defaults per action in <code>palisade-policy</code>; <a href="https://github.com/jusso-dev/palisade/issues/202">#202</a>.</td></tr>
+<tr><td>ISM-1686, ISM-1861, ISM-1896, ISM-1897</td><td>Credential and platform protections.</td><td><a href="essential-eight.html#restrict-administrative-privileges">Essential Eight</a>.</td></tr>
 <tr><td>ISM-1815</td><td>Event logs protected from unauthorised modification and deletion.</td><td>Hash-chained events (<code>seq</code>, <code>prev_hash</code>); <a href="../../../security/threat-model.html">threat model</a>.</td></tr>
 <tr><td>ISM-1870, ISM-1871</td><td>Which locations application control covers.</td><td><a href="essential-eight.html">Essential Eight</a>.</td></tr>
 <tr><td>ISM-1889</td><td>Command-line process creation events centrally logged.</td><td>The <code>process.created</code> event type and its OS event mapping.</td></tr>
@@ -230,7 +233,7 @@ addressed. Wording is summarised; the ISM itself is authoritative.</p>
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../../../../CONTRIBUTING.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../../../../docs/azure/index.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -244,7 +247,7 @@ addressed. Wording is summarised; the ISM itself is authoritative.</p>
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../../../../CONTRIBUTING.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../../../../docs/azure/index.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

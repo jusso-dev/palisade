@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_LOCALE","MAX_CELL_CHARS","MAX_REPORT_CELLS"],"enum":["Cell"],"fn":["build"],"struct":["BuiltSection","Context","Report","Table","Window"],"trait":["DatasetSource"]};

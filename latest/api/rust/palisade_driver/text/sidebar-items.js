@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["contains_ignore_ascii_case","starts_with_ignore_ascii_case"],"struct":["Utf8Buf"]};

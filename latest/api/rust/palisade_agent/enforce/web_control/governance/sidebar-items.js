@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["NEVER_INSTALL_FOLDERS","STANDARD_INSTALL_ROOTS"],"fn":["expand_roots","family_of","in_standard_location","inventory","on_browser_launch","scan_profile"],"struct":["BrowserAction","ExtensionFinding","ProfileBaseline"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AppMatch"],"fn":["any_matches","path_under","wildcard_ci"]};

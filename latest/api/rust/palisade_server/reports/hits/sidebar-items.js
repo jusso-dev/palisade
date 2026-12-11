@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FLUSH_HOURS","RETENTION_DAYS"],"enum":["Activity","HitMode","QueryError","Skipped"],"fn":["report"],"struct":["HitReportView","HitStore","Params","Received","RuleHitStats"]};

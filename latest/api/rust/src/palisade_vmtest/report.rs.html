@@ -392,51 +392,52 @@
 <a href=#392 id=392 data-nosnippet>392</a>            seconds: <span class="number">1.25</span>,
 <a href=#393 id=393 data-nosnippet>393</a>            evidence_dir: PathBuf::from(<span class="string">"evidence"</span>),
 <a href=#394 id=394 data-nosnippet>394</a>            kept_vm: <span class="bool-val">false</span>,
-<a href=#395 id=395 data-nosnippet>395</a>        }];
-<a href=#396 id=396 data-nosnippet>396</a>
-<a href=#397 id=397 data-nosnippet>397</a>        <span class="kw">let </span>md = write_scenario_markdown(<span class="string">"suite"</span>, <span class="kw-2">&amp;</span>results);
-<a href=#398 id=398 data-nosnippet>398</a>        <span class="macro">assert!</span>(
-<a href=#399 id=399 data-nosnippet>399</a>            md.contains(<span class="string">"| first second third fourth\\|fifth |"</span>),
-<a href=#400 id=400 data-nosnippet>400</a>            <span class="string">"unexpected markdown:\n{md}"
-<a href=#401 id=401 data-nosnippet>401</a>        </span>);
-<a href=#402 id=402 data-nosnippet>402</a>        <span class="macro">assert!</span>(
-<a href=#403 id=403 data-nosnippet>403</a>            !md.contains(<span class="string">'\r'</span>),
-<a href=#404 id=404 data-nosnippet>404</a>            <span class="string">"markdown must not contain raw CR:\n{md}"
-<a href=#405 id=405 data-nosnippet>405</a>        </span>);
-<a href=#406 id=406 data-nosnippet>406</a>    }
-<a href=#407 id=407 data-nosnippet>407</a>
-<a href=#408 id=408 data-nosnippet>408</a>    <span class="attr">#[test]
-<a href=#409 id=409 data-nosnippet>409</a>    </span><span class="kw">fn </span>matrix_markdown_normalizes_line_endings_and_escapes_pipes() {
-<a href=#410 id=410 data-nosnippet>410</a>        <span class="kw">let </span>report = MatrixReport {
-<a href=#411 id=411 data-nosnippet>411</a>            profile: MatrixProfile::E8Ml2,
-<a href=#412 id=412 data-nosnippet>412</a>            os: <span class="string">"win11-24h2"</span>.to_owned(),
-<a href=#413 id=413 data-nosnippet>413</a>            arch: VmArch::X64,
-<a href=#414 id=414 data-nosnippet>414</a>            seconds: <span class="number">0.5</span>,
-<a href=#415 id=415 data-nosnippet>415</a>            locations: Vec::new(),
-<a href=#416 id=416 data-nosnippet>416</a>            cells: <span class="macro">vec!</span>[MatrixCellResult {
-<a href=#417 id=417 data-nosnippet>417</a>                extension: <span class="string">".exe"</span>.to_owned(),
-<a href=#418 id=418 data-nosnippet>418</a>                category: <span class="string">"executable"</span>.to_owned(),
-<a href=#419 id=419 data-nosnippet>419</a>                launcher: <span class="string">"direct"</span>.to_owned(),
-<a href=#420 id=420 data-nosnippet>420</a>                location_id: <span class="string">"temp"</span>.to_owned(),
-<a href=#421 id=421 data-nosnippet>421</a>                location_label: <span class="string">"%TEMP%"</span>.to_owned(),
-<a href=#422 id=422 data-nosnippet>422</a>                target_path: <span class="string">r"C:\Temp\a.exe"</span>.to_owned(),
-<a href=#423 id=423 data-nosnippet>423</a>                expected: ExpectedOutcome::Blocked,
-<a href=#424 id=424 data-nosnippet>424</a>                observed: <span class="prelude-val">Some</span>(ExpectedOutcome::Allowed),
-<a href=#425 id=425 data-nosnippet>425</a>                status: MatrixCellStatus::UnexpectedAllow,
-<a href=#426 id=426 data-nosnippet>426</a>                detail: <span class="string">"line1\rline2\r\nline3\nline4|pipe"</span>.to_owned(),
-<a href=#427 id=427 data-nosnippet>427</a>            }],
-<a href=#428 id=428 data-nosnippet>428</a>            discovered_writable_paths: Vec::new(),
-<a href=#429 id=429 data-nosnippet>429</a>        };
-<a href=#430 id=430 data-nosnippet>430</a>
-<a href=#431 id=431 data-nosnippet>431</a>        <span class="kw">let </span>md = write_matrix_markdown(<span class="kw-2">&amp;</span>report);
-<a href=#432 id=432 data-nosnippet>432</a>        <span class="macro">assert!</span>(
-<a href=#433 id=433 data-nosnippet>433</a>            md.contains(<span class="string">"| line1 line2 line3 line4\\|pipe |"</span>),
-<a href=#434 id=434 data-nosnippet>434</a>            <span class="string">"unexpected markdown:\n{md}"
-<a href=#435 id=435 data-nosnippet>435</a>        </span>);
-<a href=#436 id=436 data-nosnippet>436</a>        <span class="macro">assert!</span>(
-<a href=#437 id=437 data-nosnippet>437</a>            !md.contains(<span class="string">'\r'</span>),
-<a href=#438 id=438 data-nosnippet>438</a>            <span class="string">"markdown must not contain raw CR:\n{md}"
-<a href=#439 id=439 data-nosnippet>439</a>        </span>);
-<a href=#440 id=440 data-nosnippet>440</a>    }
-<a href=#441 id=441 data-nosnippet>441</a>}
+<a href=#395 id=395 data-nosnippet>395</a>            evidence_error: <span class="prelude-val">None</span>,
+<a href=#396 id=396 data-nosnippet>396</a>        }];
+<a href=#397 id=397 data-nosnippet>397</a>
+<a href=#398 id=398 data-nosnippet>398</a>        <span class="kw">let </span>md = write_scenario_markdown(<span class="string">"suite"</span>, <span class="kw-2">&amp;</span>results);
+<a href=#399 id=399 data-nosnippet>399</a>        <span class="macro">assert!</span>(
+<a href=#400 id=400 data-nosnippet>400</a>            md.contains(<span class="string">"| first second third fourth\\|fifth |"</span>),
+<a href=#401 id=401 data-nosnippet>401</a>            <span class="string">"unexpected markdown:\n{md}"
+<a href=#402 id=402 data-nosnippet>402</a>        </span>);
+<a href=#403 id=403 data-nosnippet>403</a>        <span class="macro">assert!</span>(
+<a href=#404 id=404 data-nosnippet>404</a>            !md.contains(<span class="string">'\r'</span>),
+<a href=#405 id=405 data-nosnippet>405</a>            <span class="string">"markdown must not contain raw CR:\n{md}"
+<a href=#406 id=406 data-nosnippet>406</a>        </span>);
+<a href=#407 id=407 data-nosnippet>407</a>    }
+<a href=#408 id=408 data-nosnippet>408</a>
+<a href=#409 id=409 data-nosnippet>409</a>    <span class="attr">#[test]
+<a href=#410 id=410 data-nosnippet>410</a>    </span><span class="kw">fn </span>matrix_markdown_normalizes_line_endings_and_escapes_pipes() {
+<a href=#411 id=411 data-nosnippet>411</a>        <span class="kw">let </span>report = MatrixReport {
+<a href=#412 id=412 data-nosnippet>412</a>            profile: MatrixProfile::E8Ml2,
+<a href=#413 id=413 data-nosnippet>413</a>            os: <span class="string">"win11-24h2"</span>.to_owned(),
+<a href=#414 id=414 data-nosnippet>414</a>            arch: VmArch::X64,
+<a href=#415 id=415 data-nosnippet>415</a>            seconds: <span class="number">0.5</span>,
+<a href=#416 id=416 data-nosnippet>416</a>            locations: Vec::new(),
+<a href=#417 id=417 data-nosnippet>417</a>            cells: <span class="macro">vec!</span>[MatrixCellResult {
+<a href=#418 id=418 data-nosnippet>418</a>                extension: <span class="string">".exe"</span>.to_owned(),
+<a href=#419 id=419 data-nosnippet>419</a>                category: <span class="string">"executable"</span>.to_owned(),
+<a href=#420 id=420 data-nosnippet>420</a>                launcher: <span class="string">"direct"</span>.to_owned(),
+<a href=#421 id=421 data-nosnippet>421</a>                location_id: <span class="string">"temp"</span>.to_owned(),
+<a href=#422 id=422 data-nosnippet>422</a>                location_label: <span class="string">"%TEMP%"</span>.to_owned(),
+<a href=#423 id=423 data-nosnippet>423</a>                target_path: <span class="string">r"C:\Temp\a.exe"</span>.to_owned(),
+<a href=#424 id=424 data-nosnippet>424</a>                expected: ExpectedOutcome::Blocked,
+<a href=#425 id=425 data-nosnippet>425</a>                observed: <span class="prelude-val">Some</span>(ExpectedOutcome::Allowed),
+<a href=#426 id=426 data-nosnippet>426</a>                status: MatrixCellStatus::UnexpectedAllow,
+<a href=#427 id=427 data-nosnippet>427</a>                detail: <span class="string">"line1\rline2\r\nline3\nline4|pipe"</span>.to_owned(),
+<a href=#428 id=428 data-nosnippet>428</a>            }],
+<a href=#429 id=429 data-nosnippet>429</a>            discovered_writable_paths: Vec::new(),
+<a href=#430 id=430 data-nosnippet>430</a>        };
+<a href=#431 id=431 data-nosnippet>431</a>
+<a href=#432 id=432 data-nosnippet>432</a>        <span class="kw">let </span>md = write_matrix_markdown(<span class="kw-2">&amp;</span>report);
+<a href=#433 id=433 data-nosnippet>433</a>        <span class="macro">assert!</span>(
+<a href=#434 id=434 data-nosnippet>434</a>            md.contains(<span class="string">"| line1 line2 line3 line4\\|pipe |"</span>),
+<a href=#435 id=435 data-nosnippet>435</a>            <span class="string">"unexpected markdown:\n{md}"
+<a href=#436 id=436 data-nosnippet>436</a>        </span>);
+<a href=#437 id=437 data-nosnippet>437</a>        <span class="macro">assert!</span>(
+<a href=#438 id=438 data-nosnippet>438</a>            !md.contains(<span class="string">'\r'</span>),
+<a href=#439 id=439 data-nosnippet>439</a>            <span class="string">"markdown must not contain raw CR:\n{md}"
+<a href=#440 id=440 data-nosnippet>440</a>        </span>);
+<a href=#441 id=441 data-nosnippet>441</a>    }
+<a href=#442 id=442 data-nosnippet>442</a>}
 </code></pre></div></section></main></body></html>

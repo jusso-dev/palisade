@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Outcome"],"mod":["evaluators"],"struct":["ControlResult"]};
+window.SIDEBAR_ITEMS = {"enum":["AssetClass","MaturityLevel","Outcome","Strategy"],"mod":["catalogue","coverage","engine","evaluators","evidence","evidence_catalogue","framework","policy_inspection","risk"],"struct":["ControlResult","IsmId"]};

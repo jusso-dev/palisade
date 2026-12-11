@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Outcome","ProfileSetError","Resource"],"struct":["Applied","CompiledProfile","ContainmentDecision","ProfileSet","Request","SectionVerdict","TargetFacts","When"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_LIFETIME_MICROS","REMINDER_DAYS"],"enum":["AcceptanceError","Target"],"struct":["RiskAcceptance"]};

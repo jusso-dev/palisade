@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-39fc838b.js"></script>
+        <script src="../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -206,8 +206,8 @@ characters.</p>
 and the workspace <code>[lints]</code>, and takes every dependency from <code>[workspace.dependencies]</code> with
 <code>{ workspace = true }</code>. Enforced by <code>cargo xtask check-manifests</code>.</p>
 <h2 id="dependency-directions"><a class="header" href="#dependency-directions">Dependency directions</a></h2>
-<p><code>core</code> ← <code>fileid</code> ← <code>policy</code> ← <code>proto</code> ← {<code>agent</code>, <code>server</code>, <code>cli</code>, <code>tray</code>}. <code>console</code> may use only
-<code>proto</code>, and <code>driver</code> only <code>core</code> without <code>std</code>. <code>policy</code> never reaches <code>tokio</code>, <code>reqwest</code>,
+<p><code>core</code> ← <code>fileid</code> ← <code>policy</code> ← <code>proto</code> ← {<code>agent</code>, <code>server</code>, <code>cli</code>, <code>tray</code>, <code>osquery-ext</code>}.
+<code>console</code> may use only <code>proto</code>, and <code>driver</code> only <code>core</code> without <code>std</code>. <code>policy</code> never reaches <code>tokio</code>, <code>reqwest</code>,
 <code>windows</code> or <code>windows-sys</code>, and <code>agent</code> never reaches a server or database stack. Enforced by
 <code>cargo xtask check-deps</code>.</p>
 <h2 id="unsafe-code"><a class="header" href="#unsafe-code">Unsafe code</a></h2>

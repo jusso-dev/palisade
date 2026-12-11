@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../../../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../../../../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../../../../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../../../../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../toc-39fc838b.js"></script>
+        <script src="../../../../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -196,9 +196,33 @@ assessed. Maturity is assessed for a whole environment by a qualified assessor, 
 Essential Eight Assessment Process Guide.</p>
 </blockquote>
 <ul>
-<li><a href="essential-eight.html">Essential Eight</a>: application control at Maturity Levels One to Three.</li>
+<li><a href="essential-eight.html">Essential Eight</a>: application control and restricting administrative
+privileges at Maturity Levels One to Three.</li>
 <li><a href="ism.html">ISM controls</a>: every ISM control the code or docs cite, with where it is addressed.</li>
 </ul>
+<h2 id="control-catalogue-and-mapping-engine"><a class="header" href="#control-catalogue-and-mapping-engine">Control catalogue and mapping engine</a></h2>
+<p>The machine-readable catalogue, <code>compliance/catalogue/e8-ism.yaml</code>
+(<a href="https://github.com/jusso-dev/palisade/issues/208">#208</a>), lists the Essential Eight
+requirements for application control, user application hardening, macros and restricting
+administrative privileges, the patching hooks Palisade can see, and the supporting ISM controls.
+Each entry has the ISM wording (see <code>compliance/ATTRIBUTION.md</code>), its maturity levels, the
+assessor's test, the asset classes in scope and the evaluators that observe it. The server
+module <code>palisade_server::compliance</code> loads and validates it, and a test fails on any dangling
+evaluator reference.</p>
+<p>The engine applies the assessor's outcome labels per control and asset class: <strong>effective</strong>
+only when every in-scope host passes (hosts in audit mode never pass an enforcement control),
+<strong>ineffective</strong> when any fails, <strong>no visibility</strong> above 5% unknown, <strong>not implemented</strong>,
+<strong>alternate control</strong>, <strong>not applicable</strong> with no in-scope assets, and <strong>not assessed</strong> before
+evaluators report. Evidence is graded from excellent (harness runs) to poor (attestation). A
+strategy's achieved level is the highest level at which every required control is effective, an
+alternate control or not applicable. Accepted risk is shown with a badge and never counts as
+met, and a strategy-wide acceptance without compensating controls gives ML0.</p>
+<p><strong>Assessor evidence packs</strong> (<a href="https://github.com/jusso-dev/palisade/issues/216">#216</a>): the
+server exports a signed ZIP per maturity level and scope, organised by ISM control, with an
+offline <code>index.html</code>, a PDF summary, per-control <code>evaluation.json</code> files, policy snapshots,
+coverage, allowed and blocked event samples, log integrity results and the governance
+register. <code>pal evidence verify pack.zip --key evidence.pem</code> checks every file hash and the
+signature. See the <a href="../../../../crates/palisade-server/index.html#assessor-evidence-packs">server README</a>.</p>
 <p>Sources: the Essential Eight Maturity Model (November 2023) and the ISM (September 2026 release),
 both published by ASD at <a href="https://www.cyber.gov.au/">cyber.gov.au</a>. Reporting and the control
 mapping engine are epic <a href="https://github.com/jusso-dev/palisade/issues/17">#17</a> (milestone M6).</p>

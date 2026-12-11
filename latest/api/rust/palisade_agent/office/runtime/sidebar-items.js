@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["document_path_from_content_name"],"struct":["MacroExecutionEvent","MacroScanRequest","NullDocumentResolver","OfficeMacroGuard","ResolvedDocument"],"trait":["DocumentResolver"]};

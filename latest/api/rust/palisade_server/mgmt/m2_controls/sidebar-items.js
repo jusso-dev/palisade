@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["OverrideCodeStatus"],"fn":["routes"],"struct":["M2ControlsStore","MaintenanceWindowRecord","OverrideCodeGrantRecord","PolicyExceptionRecord","TenantMessageTemplate","UpdaterEntryRecord"]};
+window.SIDEBAR_ITEMS = {"enum":["OverrideCodeStatus"],"fn":["routes"],"struct":["CompensatingControl","M2ControlsStore","MaintenanceWindowRecord","OverrideCodeGrantRecord","PolicyExceptionRecord","TenantMessageTemplate","UpdaterEntryRecord"]};

@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-39fc838b.js"></script>
+        <script src="../../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -189,9 +189,11 @@
 <p>The <code>pal</code> command-line tool for policy-as-code and administration.</p>
 <p><strong>Status:</strong> early. <code>pal fileid</code> (alias <code>pal file</code>) inspects file identities
 (<a href="https://github.com/jusso-dev/palisade/issues/55">#55</a>), and <code>pal update</code> signs and checks update
-manifests (<a href="https://github.com/jusso-dev/palisade/issues/226">#226</a>). The policy-as-code
-and administration commands are tracked in
-<a href="https://github.com/jusso-dev/palisade/issues/15">#15</a>.</p>
+manifests (<a href="https://github.com/jusso-dev/palisade/issues/226">#226</a>). The first
+management API commands, connection profiles and stable exit codes are in
+(<a href="https://github.com/jusso-dev/palisade/issues/189">#189</a>); see
+<a href="#management-api">Management API</a>. The remaining policy-as-code and administration
+commands are tracked in <a href="https://github.com/jusso-dev/palisade/issues/15">#15</a>.</p>
 <h2 id="live-agent-diagnostics"><a class="header" href="#live-agent-diagnostics">Live agent diagnostics</a></h2>
 <p>On Windows, run <code>pal agent status [--json]</code> for the live service state. An
 elevated administrator or LocalSystem can run the installed
@@ -218,6 +220,7 @@ pal inbox --token-file &lt;file&gt; show &lt;item-uuid&gt;
 pal inbox --token-file &lt;file&gt; act --bulk-file &lt;actions.json&gt;
 pal verify &lt;release.msi&gt; --key &lt;update-signing.pem&gt;... [--threshold N]
                          --bundle &lt;attestations.jsonl&gt; --trusted-root &lt;trusted-root.jsonl&gt; [--json]
+pal evidence verify &lt;pack.zip&gt; [--key &lt;evidence-signing.pem&gt;]... [--require-signature] [--json]
 pal update keygen  --private &lt;file&gt; --public &lt;file.pem&gt;
 pal update sign    &lt;dir&gt; --version &lt;v&gt; --manifest-version &lt;n&gt; [--expires-days 7]
                          [--channel stable|lts|preview] [--min-from-version &lt;v&gt;]
@@ -235,6 +238,10 @@ pal pki emergency-rotate --scope issuing,policy,unlock --root-key &lt;file.plsk&
                          --root-passphrase-file &lt;file|-&gt; --out-dir &lt;dir&gt; [--previous-trust-set &lt;bin&gt;]
                          [--compromised-issuing-cert &lt;cert&gt;]
 </code></pre>
+<p><code>pal evidence verify</code> checks an assessor evidence pack offline (#216): every file's SHA-256 and
+size against <code>manifest.json</code>, that no file was added or removed, and the detached <code>manifest.sig</code>.
+With <code>--key</code>, the signer must be one of the given keys, which you should obtain independently of
+the pack. Any altered file fails verification.</p>
 <p><code>pal verify</code> checks a release MSI, signed update manifest, provenance and CycloneDX SBOM
 offline. For required files and trust anchors see <a href="../../docs/releasing.html#offline-verification-of-a-release-msi">Verifying a download</a>.</p>
 <p><code>pal inbox</code> uses the admin HTTPS listener and the system <code>curl</code>. The development server
@@ -313,10 +320,91 @@ and YAML, which parse back to the same string; <code>\u{...}</code> elsewhere), 
 crafted name cannot rewrite the terminal.</p>
 <p>Exit codes: <code>0</code> success, <code>1</code> a file could not be read or a requested value
 is not available, <code>2</code> a bad argument.</p>
+<h2 id="management-api"><a class="header" href="#management-api">Management API</a></h2>
+<p>These commands talk to the management server's REST API (#189). They share
+global flags: <code>--profile</code>, <code>--server</code>, <code>--tenant</code>, <code>-o/--output table|json|yaml|ndjson|csv|id</code>, <code>--fields</code>, <code>--filter</code>, <code>--sort</code>, <code>--limit</code>,
+<code>-q/--quiet</code>, <code>-v/--verbose</code>, <code>-y/--yes</code>, <code>--dry-run</code>, <code>--timeout</code>,
+<code>--ca-cert</code>, <code>--proxy</code> and <code>--no-input</code>.</p>
+<pre><code class="language-text">pal login --token-stdin --server &lt;https-origin&gt; [--tenant T] [-o json] [--insecure-file-store] [--set-current]
+pal logout | pal whoami | pal auth token | pal version | pal completion &lt;bash|zsh|fish|powershell|elvish&gt;
+pal profile list | show [name] | set &lt;name&gt; | use &lt;name&gt; | delete &lt;name&gt;
+pal device (alias computer) list | health &lt;id&gt; | effective-policy &lt;id&gt; | quarantine &lt;id&gt; | unquarantine &lt;id&gt; | revoke &lt;id&gt; | cleanup-stale
+pal policy list | get &lt;id&gt; | versions &lt;id&gt; | diff server:&lt;id&gt;@&lt;a&gt; server:&lt;id&gt;@&lt;b&gt; | rollback &lt;id&gt; --to-revision N --reason R | delete &lt;id&gt;
+pal approval (alias request) list | get &lt;id&gt; | approve &lt;id&gt; | deny &lt;id&gt; | escalate &lt;id&gt; --comment C | expire &lt;id&gt;
+pal deployment list | get | pause | resume | advance | abort &lt;id&gt;
+pal job list | get &lt;id&gt; | wait &lt;id&gt; | cancel &lt;id&gt;
+pal tenant list | get &lt;id&gt;
+pal events search &lt;pql&gt; | tail [--follow] [--filter F=V] [--limit N]
+pal audit list [--after SEQ] [--pql Q] | pull --checkpoint-file &lt;path&gt; | verify
+pal compliance audit-chain | readiness --group &lt;uuid&gt; | report &lt;id&gt;
+pal api &lt;GET|POST|PUT|PATCH|DELETE&gt; &lt;path&gt; [--data JSON|@file|@-] [--query K=V]...
+</code></pre>
+<p><strong>Configuration.</strong> Profiles live in <code>$XDG_CONFIG_HOME/palisade/config.toml</code>
+(<code>~/.config/palisade/config.toml</code> without it; <code>%APPDATA%\Palisade\config.toml</code>
+on Windows; <code>PAL_CONFIG</code> overrides the path). A profile holds the server,
+tenant, auth method, default output and CA certificate, never a secret.
+<code>PAL_SERVER</code>, <code>PAL_TENANT</code>, <code>PAL_PROFILE</code> and <code>PAL_CA_CERT</code> override the
+file, and flags override both. The token comes from <code>PAL_TOKEN</code>; <code>pal login --insecure-file-store</code> instead keeps it in <code>credentials.toml</code> next to the
+config, created owner-only (<code>0600</code>) and refused if anyone else can read it.
+OS keychain storage and the OIDC device-code and client-credentials logins
+are not implemented yet.</p>
+<p><strong>Transport.</strong> TLS is rustls with the OS trust store plus <code>--ca-cert</code>; there
+is no option to turn verification off. Plain <code>http://</code> is accepted only for a
+loopback server. <code>HTTPS_PROXY</code>/<code>NO_PROXY</code> are honoured and <code>--proxy</code>
+overrides them. Redirects are not followed. Requests carry a
+<code>Palisade-Request-Id</code>, the tenant as <code>Palisade-Tenant</code>, and mutations an
+<code>Idempotency-Key</code>. 429 and 503 are retried three times with backoff,
+honouring <code>Retry-After</code>; reads are also retried after 502, 504 and connection
+failures. A mutation is never resent after an ambiguous failure: <code>pal</code> tells
+you to re-read the resource first. A response that contains the token is not
+printed.</p>
+<p><strong>Output.</strong> <code>-o json</code> and <code>-o yaml</code> print the raw API response, so scripts
+see the documented shape; <code>--filter FIELD=VALUE|FIELD!=VALUE|FIELD~TEXT</code>,
+<code>--sort [-]FIELD</code> and <code>--limit N</code> narrow only the list inside it. Tables show
+the command's default columns (or <code>--fields</code>). CSV quotes fields and
+prefixes text cells starting with <code>=</code>, <code>+</code>, <code>-</code> or <code>@</code> with <code>'</code>. Errors show
+the problem title and detail, the request ID and any missing permission.</p>
+<p><strong>Non-interactive use.</strong> Destructive commands (<code>revoke</code>, <code>quarantine</code>,
+<code>delete</code>, <code>abort</code>, <code>cancel</code>, <code>expire</code>, <code>cleanup-stale</code>, <code>api DELETE</code>) ask for
+confirmation on a terminal. Without a terminal, or with <code>--no-input</code>, they
+need <code>--yes</code> and otherwise exit 2 before sending anything. <code>--dry-run</code> prints
+the HTTP request instead of sending it, with the token redacted.</p>
+<p><code>pal policy lint --format text|json|sarif --fail-on error|warning</code> writes
+SARIF 2.1.0 for code-scanning tools. <code>--strict</code> is the same as <code>--fail-on warning</code>.</p>
+<h3 id="exit-codes"><a class="header" href="#exit-codes">Exit codes</a></h3>
+<p>The management and policy commands use these codes. They are stable.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Code</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>0</td><td>success</td></tr>
+<tr><td>1</td><td>generic error</td></tr>
+<tr><td>2</td><td>usage error</td></tr>
+<tr><td>3</td><td>auth error</td></tr>
+<tr><td>4</td><td>forbidden</td></tr>
+<tr><td>5</td><td>not found</td></tr>
+<tr><td>6</td><td>conflict/precondition</td></tr>
+<tr><td>7</td><td>rate-limited (after retries)</td></tr>
+<tr><td>8</td><td>validation failed</td></tr>
+<tr><td>10</td><td>lint errors</td></tr>
+<tr><td>11</td><td>lint warnings with <code>--fail-on warning</code></td></tr>
+<tr><td>12</td><td>tests failed</td></tr>
+<tr><td>13</td><td>plan has changes (with <code>--detailed-exitcode</code>)</td></tr>
+<tr><td>14</td><td>simulation impact over threshold</td></tr>
+<tr><td>20</td><td>server error</td></tr>
+</tbody>
+</table>
+</div>
+<p><code>pal policy validate</code> exits 8 on an invalid policy. Codes 12 to 14 are
+reserved for <code>pal policy test</code>, <code>plan</code> and <code>simulate</code>.</p>
 <h2 id="allowed-dependencies"><a class="header" href="#allowed-dependencies">Allowed dependencies</a></h2>
 <p><code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-policy</code>, <code>palisade-proto</code>. The rules are enforced by <code>cargo xtask check-deps</code>.
-Third-party: <code>clap</code> (command line), <code>serde_json</code> (JSON output) and, on
-Unix, <code>libc</code> (for <code>O_NONBLOCK</code>), all already in the workspace. YAML is written by a small emitter here, so every
+Third-party: <code>clap</code> (command line), <code>clap_complete</code> (shell completions),
+<code>serde_json</code> (JSON output), <code>toml</code> (profiles), <code>ureq</code> with <code>rustls</code>, <code>ring</code>
+and <code>rustls-native-certs</code> (the management API client) and, on Unix, <code>libc</code>
+(for <code>O_NONBLOCK</code>). YAML is written by a small emitter here, so every
 string is a double-quoted, escaped scalar; <code>yaml-rust2</code> is a dev-dependency
 that parses it back in the tests.</p>
 <h2 id="platform-support"><a class="header" href="#platform-support">Platform support</a></h2>

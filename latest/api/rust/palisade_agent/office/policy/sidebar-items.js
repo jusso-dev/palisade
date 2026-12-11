@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PolicyValueState","StoredValue"],"struct":["InMemoryOfficePolicyStore","OfficePolicyApplier","OfficePolicyReport","PolicyValueStatus"],"trait":["OfficePolicyStore"]};

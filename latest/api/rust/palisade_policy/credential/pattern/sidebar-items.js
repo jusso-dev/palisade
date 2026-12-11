@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MATCH_STEP_BUDGET"],"enum":["PatternError"],"fn":["normalise"],"struct":["NormalisedPath","PathEnv","PathPattern"],"type":["Captures"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["pg_create_break_glass_admin"],"mod":["api","approvals","audit","auth","deploy","groups","m2_controls","osquery","policy_lifecycle","pql","rbac","routes","tenants"],"struct":["HydrationSummary","LiveEvent","MgmtState"]};
+window.SIDEBAR_ITEMS = {"fn":["pg_create_break_glass_admin"],"mod":["api","approvals","audit","auth","deploy","groups","identity","m2_controls","osquery","policy_lifecycle","pql","rbac","routes","syslog_output","tenants"],"struct":["HydrationSummary","LiveEvent","MgmtState"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["CallerRegion","HijackIndicator","PageProtection","SensitiveApi"],"fn":["classify_api_call","detect_image_hijack"],"struct":["ApiCallOrigin","ChildImageObservation","ShellcodeFinding"]};

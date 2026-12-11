@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["JOURNAL_FILE","KEY_FILE","KEY_PURPOSE","MAX_JOURNAL_BYTES"],"enum":["Entry","JournalError","Op"],"struct":["Journal","Snapshot"]};

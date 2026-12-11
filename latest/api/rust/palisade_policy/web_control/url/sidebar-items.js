@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_URL_BYTES"],"enum":["Host","UrlError"],"fn":["domain_matches"],"struct":["ParsedUrl"]};

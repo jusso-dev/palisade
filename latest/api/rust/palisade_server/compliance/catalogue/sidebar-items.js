@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_E8_ISM","FORMAT","MAX_SOURCE_BYTES"],"enum":["Baseline","Cadence","EvaluatorKind","ProductRole"],"struct":["Catalogue","Control","EvaluatorSpec","StrategySpec"]};

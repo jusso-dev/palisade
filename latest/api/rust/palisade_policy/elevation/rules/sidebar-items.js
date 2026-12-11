@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ChildDecision","ChildFallback","ElevationMode","LintCode","LintSeverity","RuleTarget","StartError"],"fn":["is_publishable","lint_rule"],"struct":["AppIdentity","AppMatcher","BlocklistExceptionHook","Catalogue","CatalogueEntry","Catalogues","ChildPolicy","ChildRule","DevElevationRule","ElevatedSession","GrantContext","LintFinding"]};

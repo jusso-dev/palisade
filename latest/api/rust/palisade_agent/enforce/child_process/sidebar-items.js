@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["block_notification","broker_kind"],"mod":["cache","event"],"struct":["BrokeredLaunch","ChildProcessEnforcer","LaunchVerdict","NoAttribution","NotifySettings","ProcessCreation"],"trait":["RequesterAttribution"]};

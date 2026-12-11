@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["is_user_writable_executable","propose"],"struct":["AuditHit","Excluded","Proposal"]};

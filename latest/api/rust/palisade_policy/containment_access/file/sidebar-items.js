@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SHORTCUT_EXTENSIONS"],"enum":["AccessKind","ExceptionAction","FileAccess","FileOperation","PatternError"],"fn":["kinds_for_mask","normalise_pattern"],"struct":["FileException","FileRequest","FileSection","MonitoredLocations"]};

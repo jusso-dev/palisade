@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MatchedBy","Section","Verdict"],"mod":["env","exception","file","glob","lint","os_ids","process","registry","safety"],"struct":["AccessDecision","Actor","ContainmentAccess"]};

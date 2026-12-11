@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FORMAT","MAX_NAME","MAX_SCOPE","MAX_SECTIONS","MAX_SECTION_ROWS","MAX_TEXT","MAX_YAML_BYTES"],"enum":["TimeRange","Visualisation"],"struct":["Parameters","ReportDefinition","Scope","Section","SortKey","Source"]};

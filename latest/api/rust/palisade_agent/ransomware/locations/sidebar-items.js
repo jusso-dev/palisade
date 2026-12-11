@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FileOp"],"fn":["check_registry","cloud_sync_roots","is_authorised","is_shell_file"],"struct":["ProtectedSet","Refusal","UserFolders"]};

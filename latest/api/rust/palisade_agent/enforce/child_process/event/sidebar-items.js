@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["KILL_PARENT_SEVERITY","SHELL_SEGMENT_LABEL"],"enum":["Section"],"fn":["containment_decision_event","outcome"],"struct":["DecisionInput"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["OFFLINE_AFTER_INTERVALS"],"enum":["Connectivity"],"fn":["classify","via"],"struct":["PushGuard","PushRegistry"]};

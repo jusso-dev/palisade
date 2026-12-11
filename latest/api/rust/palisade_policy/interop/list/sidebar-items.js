@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_ROWS"],"enum":["Column"],"fn":["detect_delimiter","import","parse_csv"],"struct":["ColumnMap","ListOptions","ListTarget","RowError"]};

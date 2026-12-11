@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../../../../../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../../../../../../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../../../../../../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-39fc838b.js"></script>
+        <script src="../../../../../../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -202,6 +202,8 @@ logged on, or that made a change, is <code>super::Event::user</code>.</p>
 <tr><td><code>group_scope</code></td><td><a href="types.html#groupscope"><code>GroupScope</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The group's scope.</td></tr>
 <tr><td><code>logon_process</code></td><td>string</td><td>no</td><td></td><td>1 to 256 characters</td><td>1.1.0</td><td>The logon process.</td></tr>
 <tr><td><code>member</code></td><td><a href="account.html"><code>Account</code></a></td><td>no</td><td></td><td></td><td>1.1.0</td><td>The account added to or removed from the group.</td></tr>
+<tr><td><code>members_after</code></td><td>array of <a href="types.html#sid"><code>Sid</code></a></td><td>no</td><td></td><td>at most 1024 items; no duplicates</td><td>1.11.0</td><td>The group's member SIDs after the change (#161). Since 1.11.</td></tr>
+<tr><td><code>members_before</code></td><td>array of <a href="types.html#sid"><code>Sid</code></a></td><td>no</td><td></td><td>at most 1024 items; no duplicates</td><td>1.11.0</td><td>The group's member SIDs before the change, for changes the agent made (#161). Since 1.11.</td></tr>
 <tr><td><code>privileges</code></td><td>string</td><td>no</td><td></td><td>1 to 32767 characters</td><td>1.9.0</td><td>Privileges assigned to a new logon (Security 4672; ISM-1509). Since 1.9.</td></tr>
 <tr><td><code>status_code</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint32</code></td><td>1.1.0</td><td>For a failed logon: the OS status code (an NTSTATUS value).</td></tr>
 <tr><td><code>sub_status_code</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint32</code></td><td>1.1.0</td><td>For a failed logon: the more specific OS status code.</td></tr>

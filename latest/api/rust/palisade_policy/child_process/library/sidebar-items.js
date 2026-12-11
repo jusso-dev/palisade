@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ACCESSIBILITY_HOSTS","BROWSERS","LIBRARY_VERSION","OFFICE_SUITE","PDF_READERS","PDF_READER_UPDATERS","SCRIPT_HOSTS","SCRIPT_HOSTS_AND_LOLBINS","USER_WRITABLE_PATHS"],"fn":["compare_versions","library_rule","library_rules","native_messaging_exception","pdf_reader_updater_exception"],"struct":["LibraryRule"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Verdict"],"fn":["protected_groups"],"struct":["Actor","Guard","NoElevation"],"trait":["ActorOracle"]};

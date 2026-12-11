@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["BackendKind","ExecAs","NetworkMode","TransportKind","VmArch"],"mod":["hyperv","mock","qemu","virtualization"],"struct":["ExecOutput","ExecRequest","ProvisionRequest","Screenshot","VmHandle","VmSpec"],"trait":["VmBackend"]};
+window.SIDEBAR_ITEMS = {"enum":["BackendKind","ExecAs","NetworkMode","TransportKind","VmArch"],"mod":["hyperv","mock","qemu","virtualization"],"struct":["ExecOutput","ExecRequest","GuestForward","ProvisionRequest","Screenshot","VmHandle","VmSpec"],"trait":["VmBackend"]};

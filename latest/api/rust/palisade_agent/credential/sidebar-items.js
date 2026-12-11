@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["GroupCapability"],"fn":["capability_report"],"mod":["events","lures"],"struct":["GroupStatus","HostFacts"]};

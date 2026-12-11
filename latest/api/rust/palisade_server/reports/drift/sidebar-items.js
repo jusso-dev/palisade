@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["daily","fim_findings","golden_image","merge_fim","risky_additions","risky_additions_csv","threshold_alerts","trend","trend_csv"],"struct":["DriftAlert","FimChange","FimFindings","RiskyAddition","TrendPoint"]};

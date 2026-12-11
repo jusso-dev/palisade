@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ADMINISTRATORS_SID"],"enum":["Hold"],"fn":["plan","snapshot_of","swept_groups","well_known_sid"],"struct":["GroupPlan","Kept","Plan","Removal"]};

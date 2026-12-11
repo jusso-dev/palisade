@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DecisionReason"],"fn":["check_compliance","plan_process","plan_registry_images","relocation_exemption"],"struct":["ComplianceReport","FeatureDecision","ImageRef","MemoryCapabilities","ProcessMitigationPlan","ProcessTarget","RegistryImagePlan"],"type":["EffectiveMode"]};

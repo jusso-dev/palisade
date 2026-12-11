@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["HEALTH_CHECK","SELF_TEST_INTERVAL_SECS"],"enum":["Activity"],"fn":["self_test"],"struct":["HealthMonitor","Outcome","RansomwareEngine"]};

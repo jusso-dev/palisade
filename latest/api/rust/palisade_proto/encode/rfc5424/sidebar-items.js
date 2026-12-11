@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["frame","structured_data"]};

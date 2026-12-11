@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SUBFOLDER_SCAN_BOUNDS"],"enum":["LocationWritability"],"struct":["TrustedLocationAclCheck","TrustedLocationFinding"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_COMMAND_LINE","PROTECTED_SERVICES"],"enum":["ServiceChange","Technique"],"fn":["check_api_delete","check_process","check_service","classify","is_protected_service"]};

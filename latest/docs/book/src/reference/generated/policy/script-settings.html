@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../../../../../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../../../../../../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../../../../../../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-39fc838b.js"></script>
+        <script src="../../../../../../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -206,6 +206,8 @@
 <tr><td><code>lolbin_packs</code></td><td>map of <a href="types.html#controllevel"><code>ControlLevel</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Per-sub-pack control levels for <code>palisade.builtin.lolbin</code> (#100).</td></tr>
 <tr><td><code>mode</code></td><td><a href="types.html#scriptmastermode"><code>ScriptMasterMode</code></a></td><td>no</td><td><code>"audit"</code></td><td></td><td>1.0.0</td><td>Master script enforcement mode (<code>off</code>, <code>audit</code>, <code>enforce</code>, #92).</td></tr>
 <tr><td><code>msi</code></td><td><a href="msi-settings.html"><code>MsiSettings</code></a></td><td>no</td><td><code>{"inspect_custom_actions":true,"mode":"enforce","require_signed_installers":false}</code></td><td></td><td>1.0.0</td><td>Windows Installer (<code>.msi</code>/<code>.msp</code>/<code>.mst</code>/<code>.msu</code>) settings (#98).</td></tr>
+<tr><td><code>office_macro</code></td><td><a href="office-macro-settings.html"><code>OfficeMacroSettings</code></a></td><td>no</td><td><code>{"block_from_internet_origin":true,"builtin_macro_pack":true,"publisher_review_days":365}</code></td><td></td><td>1.0.0</td><td>Runtime controls for the <code>office_macro</code> pseudo-type (#101).</td></tr>
+<tr><td><code>office_macro_policy</code></td><td><a href="office-macro-policy-settings.html"><code>OfficeMacroPolicySettings</code></a></td><td>no</td><td><code>{"block_xlm_macros":"unmanaged","defaults":{"block_internet_macros":"unmanaged","block_network_trusted_locations":"unmanaged","disable_trusted_locations":"unmanaged","disable_unsigned_addins":"unmanaged","no_trust_bar_for_unsigned":"unmanaged","packager_prompt":"unmanaged","vba_warnings":"unmanaged"},"macro_runtime_scan":"unmanaged","mode":"off","office_version":"16.0","require_v3_signatures":"unmanaged","vba_off":"unmanaged"}</code></td><td></td><td>1.0.0</td><td>Optional management of the office suite's macro policy values (#101).</td></tr>
 <tr><td><code>open_as_executable_processes</code></td><td>array of string</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Additional processor image names subject to <code>read_as_execute</code> interception.</td></tr>
 <tr><td><code>os_logging</code></td><td><a href="os-logging-settings.html"><code>OsLoggingSettings</code></a></td><td>no</td><td><code>{"mode":"enforce","process_creation_cmdline_audit":true,"ps_module_logging":true,"ps_script_block_logging":"standard","ps_transcription":false,"wsh_logging":true}</code></td><td></td><td>1.0.0</td><td>OS script-logging compliance &amp; telemetry settings (#97, ISM-1623).</td></tr>
 <tr><td><code>powershell</code></td><td><a href="power-shell-settings.html"><code>PowerShellSettings</code></a></td><td>no</td><td><code>{"block_v2_downgrade":true,"collect_clm_analytic_events":false,"custom_host":"audit","file_only_entry":false,"interactive":"constrained","language_mode":"constrained_for_untrusted","legacy_env_lockdown_fallback":false,"on_untrusted_script":"run_constrained","signal_lockdown_via_probe":true}</code></td><td></td><td>1.0.0</td><td>PowerShell language-mode and downgrade-protection settings (#94).</td></tr>

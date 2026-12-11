@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_MAP_ENTRIES","MAX_NAMES_PER_IP","MAX_PER_PROCESS","MAX_PROCESSES","MAX_TTL_SECS","MIN_TTL_SECS","REVERSE_TIMEOUT"],"enum":["Lookup","Resolution"],"fn":["parse_response"],"struct":["DnsAnswer","NameResolver","NoReverse"],"trait":["ResolverCache","ReverseLookup"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["KeyError","RegistryAccess","RegistryOperation"],"fn":["default_monitored_keys","is_sid","kernel_forms","normalise_key"],"struct":["MonitoredKey","RegistryException","RegistryRequest","RegistrySection"]};

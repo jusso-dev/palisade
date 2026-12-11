@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["REPORT_VERSION","SEAL_ALGORITHM"],"enum":["SealError"],"fn":["build","canonical_json","digest","render_summary","seal","verify"],"struct":["AttestationSlot","EvidenceReport","ReportBody","Seal","SealKey"]};

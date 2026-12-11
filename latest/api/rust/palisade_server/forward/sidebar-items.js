@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["audit","config","queue","transport"],"struct":["DestinationSettings","DestinationStatus","ForwardSettings","Forwarder","ForwardingStore","TestResult"]};

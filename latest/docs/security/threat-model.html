@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-39fc838b.js"></script>
+        <script src="../../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -1065,7 +1065,7 @@ has a row in the mitigation table.</p>
 <tr><td><code>cache</code></td><td>11</td><td>10</td><td>1</td><td>0</td></tr>
 <tr><td><code>events</code></td><td>7</td><td>7</td><td>0</td><td>0</td></tr>
 <tr><td><code>update</code></td><td>8</td><td>5</td><td>3</td><td>0</td></tr>
-<tr><td><code>api</code></td><td>12</td><td>11</td><td>1</td><td>0</td></tr>
+<tr><td><code>api</code></td><td>15</td><td>11</td><td>4</td><td>0</td></tr>
 <tr><td><code>console</code></td><td>10</td><td>10</td><td>0</td><td>0</td></tr>
 <tr><td><code>db</code></td><td>8</td><td>6</td><td>2</td><td>0</td></tr>
 <tr><td><code>signer</code></td><td>6</td><td>4</td><td>2</td><td>0</td></tr>
@@ -1075,7 +1075,7 @@ has a row in the mitigation table.</p>
 <tr><td><code>script</code></td><td>8</td><td>8</td><td>0</td><td>0</td></tr>
 <tr><td><code>ci</code></td><td>11</td><td>6</td><td>5</td><td>0</td></tr>
 <tr><td><code>engine</code></td><td>16</td><td>8</td><td>8</td><td>0</td></tr>
-<tr><td><strong>Total</strong></td><td><strong>178</strong></td><td><strong>154</strong></td><td><strong>24</strong></td><td><strong>0</strong></td></tr>
+<tr><td><strong>Total</strong></td><td><strong>181</strong></td><td><strong>154</strong></td><td><strong>27</strong></td><td><strong>0</strong></td></tr>
 </tbody>
 </table>
 </div>
@@ -1283,6 +1283,9 @@ has a row in the mitigation table.</p>
 <tr><td>T-api-10</td><td>E</td><td>A user grants themselves or others permissions they do not hold.</td><td>Authenticated admin with some permissions</td><td>H</td><td>M</td><td>#131, #229</td><td>planned</td><td>None.</td></tr>
 <tr><td>T-api-11</td><td>E</td><td>SQL injection reaches the database.</td><td>Any caller</td><td>H</td><td>L</td><td>#127, #229</td><td>planned</td><td>None.</td></tr>
 <tr><td>T-api-12</td><td>I</td><td>A compromised server or console administrator uses on-demand file retrieval to pull secrets or personal files from endpoints.</td><td>Control of the server, or an administrator account</td><td>H</td><td>M</td><td>#64, #229</td><td>implemented</td><td>Executable content under any location outside the exclusions can be pulled until #62's signed commands and #229's audit and approval land.</td></tr>
+<tr><td>T-api-13</td><td>S</td><td>A compromised peer on a private overlay network (mesh VPN, site-to-site VPN or cloud private network) poses as the server, or intercepts agent and console traffic, because overlay membership is treated as trust.</td><td>A node joined to the same overlay as the fleet</td><td>H</td><td>M</td><td>#239, #223, #229</td><td>implemented</td><td>The overlay is transport only. An attacker on it can still deny service by dropping traffic; the agent keeps enforcing from its cache (ADR 0009).</td></tr>
+<tr><td>T-api-14</td><td>T</td><td>An overlay control-plane compromise re-routes the server's overlay name or address to an attacker, or hands a clone the same overlay address as a real device.</td><td>Control of the overlay coordination service or its DNS</td><td>H</td><td>L</td><td>#239, #223</td><td>implemented</td><td>Traffic can be blackholed; overlay CIDR allowlists are coarse, because every overlay node shares the range.</td></tr>
+<tr><td>T-api-15</td><td>E</td><td>A stolen overlay node key gives an outside attacker a foothold on the overlay, and with it the console and agent ports.</td><td>Theft of one node's overlay key</td><td>M</td><td>M</td><td>#239, #229, #130</td><td>implemented</td><td>Reaching a port is not reaching the service; the console still needs authentication and MFA, and the agent port a device certificate.</td></tr>
 </tbody>
 </table>
 </div>
@@ -2111,6 +2114,9 @@ enforcing (<a href="../adr/0012-fail-open-vs-fail-closed-defaults.html">ADR 0012
 <tr><td>T-api-10</td><td>Privilege-escalation guard: a role can only grant permissions it holds; RBAC checks are server-side.</td><td>#131, #229</td><td>TEST-rbac-escalation (#131)</td></tr>
 <tr><td>T-api-11</td><td>Compile-time checked, parameterised <code>sqlx</code> queries only; CI check for string-built SQL; RLS limits the blast radius (ADR 0006).</td><td>#127, #229</td><td>TEST-sql-lint (#229)</td></tr>
 <tr><td>T-api-12</td><td>The agent decides, not the server: built-in exclusions for credential stores, browser profiles, profile dot-folders, registry hives and personal folders that no policy lifts; executable content only by default; size and hourly limits; a request needing a user notice is refused until the tray can show one; every request logged on both sides with who asked.</td><td>#64, #229</td><td>TEST: <code>palisade-agent</code> <code>comms::repo::tests::excluded_paths_are_refused_even_when_commanded_and_logged</code> <code>comms::repo::policy::tests::secret_and_personal_locations_are_excluded_on_any_drive_and_case</code>; fuzz: <code>comms_messages</code></td></tr>
+<tr><td>T-api-13</td><td>TLS stays mandatory over the overlay: the agent verifies the server chain against the pinned Palisade CA and the host name and stops at the handshake with <code>transport.pin_mismatch</code> before any request; the agent listener requires a device certificate; the console keeps <code>__Host-</code> <code>Secure</code> cookies; <code>pal agent diag connectivity</code> reports a pin mismatch per endpoint.</td><td>#239, #223, #229</td><td>TEST: <code>palisade-agent</code> <code>comms::tests::connectivity::a_server_outside_the_pins_stops_at_tls_with_no_request_sent</code> <code>comms::tests::connectivity::before_enrolment_the_install_pin_is_checked_and_mtls_is_reported_missing</code></td></tr>
+<tr><td>T-api-14</td><td>Pinning and host-name checks make a re-routed name fail closed; clone detection keys on the SMBIOS UUID, MACs and the device key, and a move between overlay and direct routes is failover, not evidence; revocation is immediate.</td><td>#239, #223</td><td>TEST: <code>palisade-server</code> <code>enrol::store::tests::clone_detection_does_not_trust_overlay_source_addresses</code>; TEST: <code>palisade-agent</code> <code>comms::tests::connectivity::a_revoked_device_certificate_fails_the_mtls_step</code></td></tr>
+<tr><td>T-api-15</td><td>Listeners bind to the overlay interface only under <code>deployment.profile = "overlay"</code>, with a startup warning and a readiness flag for public exposure; console authentication and MFA, per-tenant allowlists with the <code>overlay-cgnat</code> and <code>overlay-ula</code> presets, and mTLS on the agent port stay in force; overlay ACLs limit the console port to admin devices.</td><td>#239, #229, #130</td><td>TEST: <code>palisade-server</code> <code>mgmt::tenants::tests::overlay_presets_in_console_allowlists</code> <code>enrol::store::tests::overlay_presets_restrict_enrolment_sources</code></td></tr>
 <tr><td>T-console-01</td><td>SSO with MFA, local accounts with TOTP, breached-password check, lockout and throttling, generic errors.</td><td>#130, #229</td><td>TEST-login-lockout (#229)</td></tr>
 <tr><td>T-console-02</td><td><code>__Host-</code> cookies with <code>Secure</code>, <code>HttpOnly</code> and <code>SameSite=Strict</code>, idle and absolute timeouts, optional address binding, re-authentication for sensitive actions.</td><td>#229</td><td>TEST-session (#229)</td></tr>
 <tr><td>T-console-03</td><td><code>SameSite=Strict</code> plus a synchroniser or double-submit token on state-changing requests.</td><td>#229</td><td>TEST-csrf (#229)</td></tr>
@@ -2312,6 +2318,7 @@ needs an actor this model says Palisade does not resist.</p>
 <tr><td>0.2.2</td><td>2026-11-25</td><td>T-engine-08 cites the evaluation budget of #42: candidate indexes and the per-decision watchdog, under which a mandatory deny still decides.</td><td>Author only; independent review pending</td></tr>
 <tr><td>0.2.3</td><td>2026-12-06</td><td>Update client threats T-update-07 through T-update-09 move from <code>planned</code> to <code>implemented</code> (#66, #226), citing endless-data, rollback-recovery, and pre-install verification tests in <code>palisade-agent</code>. Threats T-update-01 through T-update-05 cite their library/history tests (<code>plan_tuf</code>, pre-install swap, local update history) and remain <code>planned</code> pending live check-in <code>plan_tuf</code> integration, a deny-write handle held through <code>msiexec</code>, and production update-event sink + check-in package-hash reporting.</td><td>Author only; independent review pending</td></tr>
 <tr><td>0.2.4</td><td>2026-12-11</td><td>R-06 updated for <a href="../adr/0021-protected-process-light.html">ADR 0021</a> (#221), which supersedes ADR 0013: protected process light is rejected as a default because its ELAM signing route is closed to this project, driver-backed handle protection (#220) stays the default, and an opt-in <code>ppl</code> build with <code>PALISADE_ENABLE_PPL=1</code> narrows R-06 to kernel-level attackers for organisations that can sign their own ELAM driver. AC-03 links ADR 0021.</td><td>Author only; independent review pending</td></tr>
+<tr><td>0.2.5</td><td>2026-12-11</td><td>New threats T-api-13 (a compromised overlay peer), T-api-14 (an overlay control-plane compromise) and T-api-15 (a stolen overlay node key), all <code>implemented</code> (#239): the overlay is untrusted transport, and mTLS, pinning, revocation and console MFA stay the controls.</td><td>Author only; independent review pending</td></tr>
 </tbody>
 </table>
 </div>

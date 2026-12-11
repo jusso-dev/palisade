@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Fidelity","ImportError","SourceFormat"],"fn":["detect_format","sha256_hex"],"mod":["ci_xml","export","legacy_xml","list","merge"],"struct":["DraftFinding","FidelityItem","FidelityReport","FidelitySummary","GovernanceDefaults","ImportOptions","ImportOutcome","NativeCarryOver","NativePolicyCarry"]};

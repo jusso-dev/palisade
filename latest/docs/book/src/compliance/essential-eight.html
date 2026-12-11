@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../../../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../../../../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../../../../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../../../../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../toc-39fc838b.js"></script>
+        <script src="../../../../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -185,7 +185,7 @@
 
                 <div id="mdbook-content" class="content">
                     <main>
-                        <h1 id="essential-eight-application-control"><a class="header" href="#essential-eight-application-control">Essential Eight: application control</a></h1>
+                        <h1 id="essential-eight-application-control-and-administrative-privileges"><a class="header" href="#essential-eight-application-control-and-administrative-privileges">Essential Eight: application control and administrative privileges</a></h1>
 <blockquote>
 <p><strong>Evidence, not certification.</strong> See <a href="index.html">Compliance</a>. "Status" says what exists in the
 repository today; it is not an assessment of any deployment.</p>
@@ -252,6 +252,39 @@ application control is effective. The <a href="ism.html">ISM page</a> lists them
 </tbody>
 </table>
 </div>
+<h2 id="restrict-administrative-privileges"><a class="header" href="#restrict-administrative-privileges">Restrict administrative privileges</a></h2>
+<p>The evaluators in <code>palisade-server::compliance::evaluators::rap</code>
+(<a href="https://github.com/jusso-dev/palisade/issues/218">#218</a>) read elevation events, approvals, local
+group changes, host probe results and the directory feed. They produce a sealed evidence report:
+deterministic JSON plus a text summary, with a SHA-256 digest of the body and an HMAC-SHA256 seal.
+Collecting the inputs depends on <a href="https://github.com/jusso-dev/palisade/issues/204">#204</a> (directory),
+<a href="https://github.com/jusso-dev/palisade/issues/210">#210</a> (host probes) and
+<a href="https://github.com/jusso-dev/palisade/issues/208">#208</a> (control catalogue). Until those land,
+the status below is <strong>partial</strong>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>ISM</th><th>ML</th><th>Requirement</th><th>Evidence</th><th>Status</th></tr>
+</thead>
+<tbody>
+<tr><td>ISM-1507</td><td>1</td><td>Privileged access requests are validated when first requested.</td><td>The elevation log links every elevation to its approval and ticket. Elevations with no approval evidence, or with a denied, undecided or self-approved request, are flagged.</td><td>partial</td></tr>
+<tr><td>ISM-1175</td><td>1</td><td>Privileged accounts cannot reach email or the internet.</td><td>A privileged account (<code>adminCount=1</code> or in a configured privileged group) with a mailbox or <code>mail</code> attribute is flagged. Internet access needs a manual attestation.</td><td>partial</td></tr>
+<tr><td>ISM-1647</td><td>2</td><td>Privileged access is revalidated at least every 12 months.</td><td>The last <code>privileged_accounts</code> review campaign (<a href="https://github.com/jusso-dev/palisade/issues/211">#211</a>) for each account.</td><td>partial</td></tr>
+<tr><td>ISM-1648</td><td>2</td><td>Privileged access is disabled after 45 days of inactivity.</td><td>The later of the replicated <code>lastLogonTimestamp</code> and any ingested domain controller 4624 logon. The replicated value can lag by up to 14 days, and flags inside that band say so.</td><td>partial</td></tr>
+<tr><td>ISM-1685</td><td>2</td><td>Local administrator credentials are unique, unpredictable and managed.</td><td>The host probe's local admin password management state.</td><td>partial</td></tr>
+<tr><td>ISM-1509, ISM-1650</td><td>2</td><td>Privileged access events, and privileged account and group changes, are logged.</td><td>Audit policy readiness: Sensitive Privilege Use, Logon, Other Logon/Logoff, Special Logon, User and Computer Account Management, and Security Group Management, each for Success and Failure.</td><td>partial</td></tr>
+<tr><td>ISM-1508</td><td>3</td><td>Privileged access is limited to what duties need.</td><td>Standard users in local Administrators, an enabled built-in Administrator, and privileged service accounts with interactive logon. Optional privilege monitoring lists the operations elevated applications performed that would fail as a standard user.</td><td>partial</td></tr>
+<tr><td>ISM-1649</td><td>3</td><td>Just-in-time administration is used.</td><td>Counts of time-boxed, approved and auto-expiring elevations, median and maximum duration, and the per-process share. Session-wide elevation, including an add to an administrative group reverted within a configurable window, is labelled <strong>does not meet E8 intent</strong>. A guided demo (request, approve, run, expire) records itself as evidence.</td><td>partial</td></tr>
+<tr><td>ISM-1896, ISM-1861, ISM-1686, ISM-1897</td><td>3</td><td>Memory integrity, LSA protection, credential isolation and remote credential protection.</td><td>Host probe state, one result per control.</td><td>partial</td></tr>
+</tbody>
+</table>
+</div>
+<p>Environment indicators are informational. ISM-1688 and ISM-1689 flag privileged accounts that log on
+to workstations, using ingested Security events 4624 and 4672; without that ingestion they show
+<strong>No visibility</strong>. ISM-1387 (jump servers) cannot be observed from the endpoint, so it is always
+<strong>No visibility</strong>. Every <strong>No visibility</strong> control gets a manual attestation slot in the report.
+Credential-lure accounts (<a href="https://github.com/jusso-dev/palisade/issues/181">#181</a>) are excluded
+from findings and listed separately.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/compliance/essential-eight.md"><code>docs/book/src/compliance/essential-eight.md</code></a> on GitHub.</small></p>
 

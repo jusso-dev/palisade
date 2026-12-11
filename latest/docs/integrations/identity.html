@@ -1,0 +1,490 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Directory and identity integration - Palisade</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="Palisade: an educational Windows application allowlisting project">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../../css/general-2459343d.css">
+        <link rel="stylesheet" href="../../css/chrome-ae938929.css">
+        <link rel="stylesheet" href="../../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../../theme/palisade-14fcfeb9.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../../searchindex-319fe305.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../../toc-9b803587.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div class="palisade-disclaimer" role="note" aria-label="Disclaimer">
+                    <strong>Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.</strong>
+                </div>
+                <nav class="palisade-versions" aria-label="Documentation version">
+                    <label for="palisade-version-select">Version</label>
+                    <select id="palisade-version-select" hidden></select>
+                </nav>
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Palisade</h1>
+
+                    <div class="right-buttons">
+                        <a href="../../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/jusso-dev/palisade" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="directory-and-identity-integration"><a class="header" href="#directory-and-identity-integration">Directory and identity integration</a></h1>
+<p>Palisade's management server integrates with organisational identity (#204):</p>
+<ul>
+<li><strong>OIDC</strong> and <strong>SAML 2.0</strong> single sign-on for the web console;</li>
+<li><strong>SCIM 2.0</strong> provisioning of console users and groups;</li>
+<li><strong>LDAP / Active Directory</strong> connection settings, synced users, groups and
+computers (keyed by SID) for role mapping, and a privileged-account feed;</li>
+<li>ordered <strong>group-to-role mapping</strong> rules with a preview tool;</li>
+<li><strong>step-up</strong> re-authentication through the IdP for sensitive actions.</li>
+</ul>
+<p>Agents never talk to a directory. The server is the only directory client,
+and a failed sync keeps the last good data. Synced directory data drives
+server-side role mapping only; endpoint directory-group policy scopes use
+the groups the agent resolves on the device (see "Not yet included").</p>
+<h2 id="secrets"><a class="header" href="#secrets">Secrets</a></h2>
+<p>Connections reference secrets by name; the values are never stored in
+configuration, returned by the API or written to the audit log. Values are
+read at use time, so rotating the environment value or file takes effect
+without changing the connection.</p>
+<p>A reference resolves only inside the owning tenant's identity namespace for
+that credential type, never to another tenant's secret or a server secret
+such as the database password. The operator provisions each value as</p>
+<pre><code class="language-text">PALISADE_IDP_&lt;TENANT&gt;_&lt;PURPOSE&gt;_&lt;NAME&gt;_FILE   (preferred)
+PALISADE_IDP_&lt;TENANT&gt;_&lt;PURPOSE&gt;_&lt;NAME&gt;
+</code></pre>
+<p>where <code>&lt;TENANT&gt;</code> is the tenant ID in uppercase without hyphens, <code>&lt;PURPOSE&gt;</code>
+comes from the table below, and <code>&lt;NAME&gt;</code> is the reference name. Set exactly
+one of the two variables: if both are set, the secret is rejected as
+ambiguous and sign-in fails. For example, tenant
+<code>0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b</code> with
+<code>"client_secret_ref": { "name": "CORP" }</code> reads
+<code>PALISADE_IDP_0190A1B2C3D47E5F8A9B0C1D2E3F4A5B_OIDC_CLIENT_CORP_FILE</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Connection</th><th>Secret reference</th><th><code>&lt;PURPOSE&gt;</code></th><th>Holds</th></tr>
+</thead>
+<tbody>
+<tr><td>OIDC (<code>client_secret_basic</code>)</td><td><code>client_secret_ref</code></td><td><code>OIDC_CLIENT</code></td><td>client secret</td></tr>
+<tr><td>OIDC (<code>private_key_jwt</code>)</td><td><code>client_secret_ref</code></td><td><code>OIDC_KEY</code></td><td>ECDSA P-256 PKCS#8 key (PEM or DER)</td></tr>
+<tr><td>SAML</td><td><code>sp_decryption_key_ref</code></td><td><code>SAML_SP_KEY</code></td><td>RSA 2048- to 8192-bit SP key (PKCS#8 or PKCS#1, PEM or DER)</td></tr>
+<tr><td>LDAP (simple bind)</td><td><code>bind.password_ref</code></td><td><code>LDAP_BIND</code></td><td>service-account password</td></tr>
+</tbody>
+</table>
+</div>
+<p>SCIM bearer tokens are issued by the server
+(<code>POST /api/v1/identity/connections/{id}/scim-token</code>), shown once, and stored
+only as a SHA-256 hash.</p>
+<h2 id="admin-api"><a class="header" href="#admin-api">Admin API</a></h2>
+<p>All admin routes are RBAC-gated, audited and listed in
+<code>/api/v1/openapi.json</code>. Every change, including directory-sync ingest, needs
+a recent step-up (for session users; API tokens are exempt, as elsewhere).
+If the audit write for a change fails, the change is rolled back and the
+request returns an error.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Route</th><th>Permission</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET/POST /api/v1/identity/connections</code>, <code>GET/PUT/DELETE /api/v1/identity/connections/{id}</code></td><td><code>idp.view</code> / <code>idp.manage</code> (creating, changing or deleting an LDAP connection also needs <code>directory_connector.manage</code>; a SCIM connection, <code>scim.manage</code>)</td></tr>
+<tr><td><code>POST /api/v1/identity/connections/{id}/scim-token</code></td><td><code>scim.manage</code></td></tr>
+<tr><td><code>GET/POST /api/v1/identity/connections/{id}/directory-sync</code></td><td><code>idp.view</code> / <code>directory_connector.manage</code></td></tr>
+<tr><td><code>GET /api/v1/identity/connections/{id}/privileged-accounts</code></td><td><code>idp.view</code></td></tr>
+<tr><td><code>GET/PUT /api/v1/identity/role-mappings</code>, <code>POST /api/v1/identity/role-mappings/preview</code></td><td><code>idp.view</code> / <code>role_binding.manage</code> + <code>idp.manage</code></td></tr>
+<tr><td><code>GET/PUT /api/v1/identity/sso-policy</code></td><td><code>idp.view</code> / <code>idp.manage</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="oidc-connection"><a class="header" href="#oidc-connection">OIDC connection</a></h3>
+<pre><code class="language-json">{
+  "name": "Corporate IdP",
+  "kind": "oidc",
+  "jit_provisioning": true,
+  "issuer": "https://idp.example.test/realms/palisade",
+  "client_id": "palisade",
+  "client_auth": "client_secret_basic",
+  "client_secret_ref": { "name": "OIDC_CORP_SECRET" },
+  "redirect_uri": "https://palisade.example.test/api/v1/sso/oidc/&lt;connection-id&gt;/callback",
+  "groups_claim": "groups",
+  "step_up_acr_values": []
+}
+</code></pre>
+<p>The server assigns <code>&lt;connection-id&gt;</code> when the connection is created. Create
+the connection with a placeholder URL, read the <code>id</code> from the response, then
+<code>PUT</code> the full settings with the real <code>redirect_uri</code> before registering it
+with the IdP. The same applies to the SAML <code>acs_url</code>.</p>
+<p><code>groups_claim</code> (and the other claim settings) may name a flat claim whose
+name contains dots, such as <code>https://idp.example.test/groups</code>; an exact
+top-level claim name wins. Otherwise a dotted path such as
+<code>realm_access.roles</code> walks nested objects.</p>
+<p>Changing the <code>issuer</code> drops the connection's links between IdP subjects and
+console accounts, so a subject from the new provider is never matched to an
+account linked under the old one. Accounts are matched again at the next
+sign-in. The same applies to the SAML <code>idp_entity_id</code>.</p>
+<ul>
+<li>Authorization code flow with PKCE (<code>S256</code>), <code>state</code> and <code>nonce</code>; the flow is
+also bound to the starting browser by a short-lived <code>__Host-</code> cookie, so a
+callback cannot be replayed in another browser.</li>
+<li>Discovery (<code>/.well-known/openid-configuration</code>) must return the configured
+issuer exactly (issuer pinning), and every endpoint must be HTTPS on the
+issuer's domain.</li>
+<li>ID tokens: only asymmetric algorithms (<code>RS*</code>, <code>PS*</code>, <code>ES256/384</code>); <code>none</code>,
+<code>HS*</code>, <code>jku</code>/<code>jwk</code>/<code>x5u</code> header keys and <code>crit</code> are refused. <code>iss</code>, <code>aud</code>,
+<code>azp</code>, <code>exp</code>, <code>iat</code>, <code>nbf</code>, <code>nonce</code>, <code>auth_time</code>/<code>max_age</code> and <code>acr</code> are
+checked with 60 s clock skew. An <code>email_verified: false</code> address is never
+used to identify or create an account.</li>
+</ul>
+<h3 id="saml-connection"><a class="header" href="#saml-connection">SAML connection</a></h3>
+<pre><code class="language-json">{
+  "name": "SAML IdP",
+  "kind": "saml",
+  "idp_entity_id": "https://idp.example.test/saml",
+  "idp_sso_url": "https://idp.example.test/saml/sso",
+  "idp_signing_certs": ["MIIC..."],
+  "sp_entity_id": "https://palisade.example.test/sp",
+  "acs_url": "https://palisade.example.test/api/v1/sso/saml/&lt;connection-id&gt;/acs",
+  "sp_decryption_key_ref": { "name": "SAML_SP_KEY" },
+  "require_encrypted_assertions": true,
+  "allow_idp_initiated": false
+}
+</code></pre>
+<p>SP metadata for the IdP administrator is served at
+<code>GET /api/v1/sso/saml/{id}/metadata</code>.</p>
+<p>The browser-binding cookie for a SAML flow is <code>SameSite=None</code> (still
+<code>Secure</code>, <code>HttpOnly</code> and <code>__Host-</code>), because the IdP returns with a
+cross-site HTTP-POST in which browsers drop <code>SameSite=Lax</code> cookies. The ACS
+still checks the cookie's hash and the request ID. OIDC keeps <code>Lax</code>.</p>
+<p>During certificate rollover, list both certificates. At sign-in, a
+certificate outside its validity period is skipped, so an old certificate
+that has expired does not block the new one. Saving the connection still
+requires every listed certificate to be valid. RSA keys must be 2048 to
+8192 bits.</p>
+<p>Assertion validation is deliberately narrow:</p>
+<ul>
+<li>strict XML: no DTDs or entities, no processing instructions, bounded size,
+depth and element count; comments are removed before values are read, so
+comment injection cannot truncate a signed value;</li>
+<li>exactly one assertion in the response, as a direct child; it must carry its
+own enveloped signature whose single reference names that element's <code>ID</code>;
+all IDs must be unique; values are read from that element only (defends
+against XML signature wrapping);</li>
+<li>XML-DSig profile: Exclusive C14N, enveloped-signature transform, RSA or
+ECDSA with SHA-256/384/512 (SHA-1 refused), keys from configured
+certificates only (<code>KeyInfo</code> in the message is ignored);</li>
+<li>encrypted assertions: RSA-OAEP key transport and AES-GCM content
+encryption only (PKCS#1 v1.5 and CBC are refused);</li>
+<li><code>Destination</code>, <code>Issuer</code>, <code>Audience</code>, bearer <code>Recipient</code>, <code>InResponseTo</code>,
+<code>NotBefore</code>/<code>NotOnOrAfter</code> (60 s skew) and a 5-minute maximum age;</li>
+<li>a replay cache of assertion IDs, each held until the assertion can no
+longer validate (<code>IssueInstant</code> plus the maximum age and skew);
+IdP-initiated SSO is off by default.</li>
+</ul>
+<h3 id="scim-20"><a class="header" href="#scim-20">SCIM 2.0</a></h3>
+<p>Point the IdP's SCIM client at <code>https://&lt;server&gt;/scim/v2</code> with the issued
+bearer token. Supported: <code>/Users</code>, <code>/Groups</code>, <code>/ServiceProviderConfig</code>,
+<code>/ResourceTypes</code>, <code>/Schemas</code>; filters <code>eq</code>, <code>co</code>, <code>sw</code> joined with
+<code>and</code>/<code>or</code> (attribute names case-insensitive, optionally schema-qualified;
+values use JSON string syntax including <code>\uXXXX</code> escapes); PATCH
+<code>add</code>/<code>replace</code>/<code>remove</code>. Setting <code>active=false</code> disables the account and
+revokes its sessions immediately. Concurrent group updates are detected:
+the losing request gets <code>409</code> and should retry. SCIM groups can be used in
+role mapping (<code>scim_group</code>).</p>
+<p>SCIM groups as approval-routing approver groups are not yet available: the
+approval flow does not consult SCIM group membership.</p>
+<p>SCIM and SSO never take over local password accounts, break-glass accounts
+or instance-operator accounts.</p>
+<h3 id="ldap--active-directory"><a class="header" href="#ldap--active-directory">LDAP / Active Directory</a></h3>
+<p>The connection stores server URLs (<code>ldaps://</code> preferred; <code>ldap://</code> needs
+<code>start_tls</code>, or <code>allow_plaintext_lab</code> for lab use only), bind settings,
+search bases, filters, page size (default 500) and the sync interval
+(default 60 minutes). Sync batches (full or delta, with the <code>uSNChanged</code>
+watermark) are posted to <code>/directory-sync</code>; every object must carry its
+<code>objectSid</code>. A full batch without a watermark clears the stored one; a delta
+without one keeps it. Nested group membership is expanded server-side,
+cycle-safe.</p>
+<p>LDAP-sourced role-mapping rules match a group's SID (exactly) or its
+distinguished name (case-insensitively), for example
+<code>CN=Admins,OU=Groups,DC=example,DC=test</code>. A bare display name such as
+<code>Admins</code> does not match.</p>
+<p>Synced data feeds role mapping only. It is not used for endpoint policy:
+directory-group scopes in endpoint policy use the groups the agent resolves
+on the device. A sync does not recompute existing bindings. A user removed
+from an LDAP group keeps the mapped roles until their next sign-in, so revoke
+access promptly by ending their sessions or through SCIM.</p>
+<p><code>GET /privileged-accounts</code> reports enabled <code>adminCount=1</code> accounts with mail
+set, no expiry, no logon in 45 days, or no password reset in 12 months
+(ISM-1647, ISM-1648 evidence).</p>
+<h2 id="role-mapping"><a class="header" href="#role-mapping">Role mapping</a></h2>
+<p>Rules are evaluated in order; every matching rule applies (union) until a
+matching rule marked <code>exclusive</code> stops processing.</p>
+<pre><code class="language-json">{
+  "rules": [
+    { "source": "ldap_group", "match": { "value": "S-1-5-21-...-512" }, "roles": ["Super Admin"], "exclusive": true },
+    { "source": "oidc_claim", "match": { "claim": "groups", "value": "helpdesk" }, "roles": ["Helpdesk"] },
+    { "source": "saml_attribute", "match": { "claim": "email", "op": "ends_with", "value": "@example.test" }, "roles": ["Auditor"] },
+    { "source": "scim_group", "match": { "value": "Approvers" }, "roles": ["Auditor"], "scope": { "scope_kind": "tenant_only" } }
+  ]
+}
+</code></pre>
+<p>SIDs match exactly; group names and DNs case-insensitively; claim values
+exactly. A rule with a <code>connection_id</code> matches only facts that came from
+that connection. Roles are stored by canonical ID. Mapped roles are stored
+as bindings: <code>scim_group</code> rules under source <code>scim</code> (recomputed on every
+SCIM membership or group-name change), all other rules under source <code>idp</code>
+(recomputed at sign-in). Manual bindings are never touched. A caller cannot
+map a role holding permissions they lack, or a scope wider than their own
+bindings.
+<code>POST /role-mappings/preview</code> answers "what roles would user X get?" for a
+user ID, a claim set, or a draft rule list.</p>
+<h2 id="sso-policy-and-step-up"><a class="header" href="#sso-policy-and-step-up">SSO policy and step-up</a></h2>
+<p><code>PUT /api/v1/identity/sso-policy</code> sets <code>sso_required</code> (local logins disabled
+except break-glass accounts), allowed email domains, idle and absolute
+session timeouts, session binding to the client IP, and whether local
+accounts need TOTP. It needs at least one enabled OIDC or SAML connection
+before <code>sso_required</code> can be turned on, and while it is on, the last enabled
+OIDC or SAML connection cannot be disabled or deleted.</p>
+<p>Step-up: <code>GET /api/v1/sso/{id}/login?step_up=1</code> re-authenticates the current
+session (<code>prompt=login</code> and <code>max_age=0</code> for OIDC, <code>ForceAuthn</code> for SAML) and
+refreshes the session's authentication time without minting a new session.
+If the session expired while the user was at the IdP, step-up fails and the
+user signs in again.</p>
+<h2 id="events"><a class="header" href="#events">Events</a></h2>
+<p><code>admin.login.success</code>, <code>admin.login.failure</code>, <code>admin.step_up.success</code>,
+<code>admin.session.revoked</code>, <code>identity.sync.completed</code>, <code>identity.sync.failed</code>,
+<code>identity.role_mapping.changed</code>, <code>identity.connection.*</code>,
+<code>identity.scim.*</code> and <code>identity.sso_policy.changed</code> go to the hash-chained
+admin audit log.</p>
+<h2 id="not-yet-included"><a class="header" href="#not-yet-included">Not yet included</a></h2>
+<ul>
+<li>The LDAP wire client (bind, paged search, <code>LDAP_MATCHING_RULE_IN_CHAIN</code>
+queries) and its scheduler: sync data is ingested through the
+<code>/directory-sync</code> API today.</li>
+<li>Endpoint policy targeting from synced directory SIDs (nested-group SID
+targeting on a domain-joined endpoint), and recomputing bindings when a
+sync changes group membership.</li>
+<li>SCIM groups as approver groups in approval routing.</li>
+<li>Encrypted <code>NameID</code> and encrypted attributes in SAML assertions (refused).</li>
+<li>Signed <code>AuthnRequest</code>s and SAML single logout.</li>
+<li>Persistence of identity configuration to Postgres (in memory, like other
+M3 stores that are not yet hydrated).</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/integrations/identity.md"><code>docs/integrations/identity.md</code></a> on GitHub.</small></p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../../docs/integrations/osquery.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../../docs/integrations/syslog-output.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../../docs/integrations/osquery.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../../docs/integrations/syslog-output.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../../mark-09e88c2c.min.js"></script>
+        <script src="../../searcher-c2a407aa.js"></script>
+
+        <script src="../../clipboard-1626706a.min.js"></script>
+        <script src="../../highlight-abc7f01d.js"></script>
+        <script src="../../book-a0b12cfe.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../../theme/palisade-c327a96e.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

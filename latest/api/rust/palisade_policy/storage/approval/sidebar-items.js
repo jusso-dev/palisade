@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["GRANT_PRIORITY","MAX_GRANT_SECS","MIN_GRANT_SECS"],"enum":["ApprovalError"],"fn":["grant_policy","prune_expired","request_covers"],"struct":["ApprovalDecision","StorageAccessRequest"]};

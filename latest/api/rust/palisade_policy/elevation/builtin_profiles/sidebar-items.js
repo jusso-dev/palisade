@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ADMINISTRATORS_SID","BUILTIN_PROFILE_NAMES","DRIVER_DEV_GROUP","MAX_RUN_DURATION_SECS","PERFORMANCE_LOG_USERS_SID"],"enum":["Privilege","PrivilegeState","TokenBase"],"fn":["builtin_profiles"],"struct":["ProfileRequirements","ProfileSet","TokenProfile","TokenSpec"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["AGENT_IMAGES","CRITICAL_OS_IMAGES","SYSTEM_PROCESS"],"enum":["CriticalProcess"],"fn":["critical_image","is_never_contained","pattern_targets_critical"]};

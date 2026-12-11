@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CATALOGUE_NAME","CATALOGUE_VERSION","CONTROLS"],"enum":["AssetClass","Baseline","Evaluator","EvidenceQuality","MaturityLevel","Outcome","ProductRole","Strategy"],"fn":["attestation_controls","control_by_id"],"struct":["Control"]};

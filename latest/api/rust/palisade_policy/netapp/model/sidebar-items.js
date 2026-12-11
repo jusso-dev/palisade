@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_TEMPLATE"],"enum":["DestKind","DnsMode","NetAction","NetDefault","NetDirection","NetLocation","NetProtocol","NotifyThrottle"],"mod":["limits"],"struct":["DnsSettings","IntranetDefinition","NetEntry","NetNotify","NetworkAppSection"]};

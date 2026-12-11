@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MIN_SAMPLE_LEN","SAMPLE_LEN"],"enum":["Format"],"fn":["compressed_format","expected_format","magic_mismatch","shannon","sniff","to_millibits"]};

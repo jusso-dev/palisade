@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DECISIONS","INVENTORY","MAX_CELL_BYTES","MAX_INVENTORY_PATHS","MAX_ROWS","RULES","STATUS","TABLES"],"enum":["ColumnType"],"fn":["cell","find","generate","text"],"struct":["Column","Table"],"type":["Constraints","Row"]};

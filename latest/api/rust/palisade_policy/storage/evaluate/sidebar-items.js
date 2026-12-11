@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["StorageReason","StorageVerdict"],"fn":["evaluate_storage","evaluate_volume","policy_applies"],"struct":["StorageDecision","StorageRequest","VolumeVerdict"]};

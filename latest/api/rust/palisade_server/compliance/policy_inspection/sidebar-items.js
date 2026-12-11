@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["RECOMMENDED_BLOCKLIST_CATEGORY","VULNERABLE_DRIVER_BLOCKLIST_CATEGORY"],"fn":["recommended_blocklist","vulnerable_driver_blocklist"],"struct":["HostPolicy","PolicyInspector"],"type":["Check"]};

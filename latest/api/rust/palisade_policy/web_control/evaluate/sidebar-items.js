@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["REGEX_SIZE_LIMIT"],"enum":["EnforcementLayer","FrameType","WebEventKind","WebReason","WebVerdict"],"struct":["CompiledWebPolicy","WebDecision","WebRequest","WebRuleRef"]};

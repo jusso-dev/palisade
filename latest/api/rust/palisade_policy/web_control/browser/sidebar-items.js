@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BrowserFamily","BrowserReason","ExtensionDefault","ExtensionReason","ExtensionSource","ExtensionVerdict","LegacyEngine"],"fn":["compare_versions","content_digest"],"struct":["AllowedExtension","ApprovedBrowser","BrowserBinary","BrowserDecision","BrowserInventoryItem","BrowserPolicy","ExtensionDecision","ExtensionPolicy","InstalledExtension"]};

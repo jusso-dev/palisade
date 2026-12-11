@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Preserve"],"struct":["FirstOffenceBuffer","Kept"],"trait":["BackupStore"]};

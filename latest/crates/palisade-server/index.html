@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-39fc838b.js"></script>
+        <script src="../../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -205,6 +205,7 @@ palisade-server migrate verify  --config &lt;PATH&gt; # checksums and row-level 
 palisade-server inventory-top --config &lt;PATH&gt; --tenant &lt;ID&gt; [--group &lt;ID&gt;] [--limit 20]
 palisade-server version
 palisade-server dev-server &lt;DIR&gt; [--admin-port 8443] [--agent-port 8444]   # development only
+                [--bind ADDR] [--server-name NAME]... [--enrol-rate N] [--checkin-interval SECS]
 palisade-server dev-unlock &lt;DIR&gt; --device &lt;ID&gt; --op stop[,uninstall]      # development only
 </code></pre>
 <p><code>--config</code> can also come from <code>PALISADE_CONFIG</code>. Exit codes: <code>0</code> success (including a
@@ -577,6 +578,13 @@ IPv6 unique-local <code>fc00::/7</code>, and the documentation, benchmarking and
 <p>The certificate must name every <code>public_url</code> host (the overlay DNS name or overlay IP) as a SAN;
 <code>check-config</code> fails otherwise. The overlay is transport only: TLS and client certificates stay
 mandatory over it.</p>
+<p>Registration code <code>allowed_sources</code> and tenant console <code>ip_allowlist</code> / <code>ip_blocklist</code> entries
+accept the presets <code>overlay-cgnat</code> (<code>100.64.0.0/10</code>) and <code>overlay-ula</code> (<code>fc00::/7</code>). Every overlay
+node shares those ranges, so they only keep out machines that are not on the overlay. Duplicate
+detection does not treat a move between an overlay and a direct address as a clone. The device
+list reports <code>via</code>, <code>source_address</code> and <code>connectivity</code> (see
+<a href="#connectivity-on-the-device-list">Connectivity on the device list</a>). The deployment guide is
+<a href="../../docs/deploy/overlay-network.html">docs/deploy/overlay-network.md</a>.</p>
 <h2 id="logs"><a class="header" href="#logs">Logs</a></h2>
 <p><code>serve</code> writes one JSON object per line to standard error: <code>timestamp</code>, <code>level</code>, <code>target</code>,
 <code>fields</code> (including <code>message</code>), <code>span</code> (the current span) and <code>spans</code> (every enclosing span, so
@@ -1180,6 +1188,24 @@ evidence. Retrying with the same token, change ID and request returns the saved
 receipt. GET <code>/api/v1/groups/{group}/analytics/hygiene/retire/{change_id}</code> with
 <code>policy:group_read:UUID</code> or <code>policy:tenant_read</code> to review it later. Publication
 requires a separate manual decision.</p>
+<h3 id="fleet-lab-routes-240"><a class="header" href="#fleet-lab-routes-240">Fleet lab routes (#240)</a></h3>
+<p><code>dev-server</code> writes a private <code>fleet-admin.token</code> with <code>enrol:read</code>, <code>enrol:write</code>,
+<code>devices:read</code>, <code>devices:write</code>, <code>health:tenant_read</code>, <code>policy:read</code> and <code>policy:write</code>, for
+<code>cargo xtask fleet</code> (<a href="../../docs/fleet-lab.html">fleet-lab.md</a>). <code>--bind</code> and <code>--server-name</code> put
+the listeners on a lab network under a name in the certificate. The unauthenticated <code>/dev/v1/*</code>
+routes still answer loopback callers only. <code>POST /api/v1/dev/policy</code> takes the same body as
+<code>POST /dev/v1/policy</code> with a <code>policy:write</code> bearer token, so a remote console can publish.
+<code>--enrol-rate</code> raises the per-source enrolment limit (default 10 a minute) for guests behind
+one NAT address, and <code>--checkin-interval</code> shortens the check-in interval.</p>
+<p><code>POST /api/v1/devices/{id}/check-in</code> requires <code>devices:write</code>. It queues a signed
+<code>ForceCheckIn</code> command for the device, valid for 10 minutes, and nudges the device over its
+push stream. It replies <code>202</code> with the <code>command_id</code>, or <code>404</code> for an unknown or revoked device.
+<code>GET /api/v1/devices/{id}/commands/{command_id}</code> requires <code>devices:read</code> and reports where that
+command stands: <code>pending</code>, or <code>acknowledged</code> with the agent's <code>status</code> and <code>acked_at</code>, the server
+time the acknowledgement arrived. An agent fetches and acknowledges commands inside a check-in,
+so a check-in after <code>acked_at</code> came after the command ran.
+Device rows in <code>GET /api/v1/devices</code> include <code>last_ip</code>, the source address of the latest
+check-in.</p>
 <h3 id="mode-on-the-device-list"><a class="header" href="#mode-on-the-device-list">Mode on the device list</a></h3>
 <p><code>GET /api/v1/devices</code> requires <code>devices:read</code> and lists the caller's tenant.
 Each device row includes two nullable fields.</p>
@@ -1219,6 +1245,18 @@ from older agents and built-in policies. A newer receipt supersedes older class
 evidence even when it contains aggregate mode alone. Migration 0029 stores
 class defaults alongside the aggregate, tied to the same receipt. Apply it
 before starting the updated server.</p>
+<h3 id="connectivity-on-the-device-list"><a class="header" href="#connectivity-on-the-device-list">Connectivity on the device list</a></h3>
+<p>Each row of <code>GET /api/v1/devices</code> also carries:</p>
+<ul>
+<li><strong><code>via</code></strong>: <code>overlay</code> when the last authenticated connection (enrolment or check-in) came from an
+overlay address (<code>100.64.0.0/10</code> or <code>fc00::/7</code>), otherwise <code>direct</code>. A relayed connection
+arrives from the relay's address. Null before any connection is recorded.</li>
+<li><strong><code>source_address</code></strong>: that connection's source address.</li>
+<li><strong><code>connectivity</code></strong>: <code>online</code> while the device holds a gRPC push stream, <code>polling</code> while its
+check-ins arrive within three check-in intervals, <code>offline</code> after that (or before the first
+check-in), and <code>stale</code> once the cleanup policy has marked it. Revoked devices are never
+<code>online</code>.</li>
+</ul>
 <h3 id="device-health"><a class="header" href="#device-health">Device health</a></h3>
 <p>The admin listener serves <code>GET /api/v1/devices/{device}/health</code>. A bearer
 token needs <code>health:tenant_read</code> or <code>health:group_read:UUID</code> for the
@@ -1459,6 +1497,39 @@ Each row's <code>dimensions.imported</code> maps file hashes to formats and thei
 Reported device names do not establish group membership, count as enrolled hosts, or
 authorize file retrieval. Imported-only recommendations enter manual review. Legacy and
 development uploads have no group. Re-upload them through the scoped route to include them.</p>
+<h2 id="coverage-and-enforcement-posture"><a class="header" href="#coverage-and-enforcement-posture">Coverage and enforcement posture</a></h2>
+<p><code>palisade_server::compliance::coverage</code> (<a href="https://github.com/jusso-dev/palisade/issues/209">#209</a>)
+computes where application control is actually in force. <code>coverage::evaluate</code> is a pure function of
+the host inventory (directory sync, asset feeds and agent check-ins), the compiled effective policy
+assigned to each host, the blocklist content packs, the thresholds and a caller-supplied time, so
+the report is deterministic and every list in it is sorted.</p>
+<ul>
+<li><strong>Asset class</strong> per host: <code>workstation</code>, <code>internet_facing_server</code>,
+<code>non_internet_facing_server</code> or <code>unknown</code>, from the OS product type, raised to internet-facing
+by the <code>internet-facing</code> tag, an internet-facing host group, a public interface address, an
+externally reachable listener or an attestation. Unknown hosts are listed for an administrator.</li>
+<li><strong>Status</strong>: hosts with no agent, or no check-in for 7 days, are <code>unregulated</code> and reported by OU
+and class. Hosts quiet for more than 24 hours are <code>stale</code> and never count as enforced.</li>
+<li><strong>File types</strong> (<code>exe</code>, <code>com</code>, <code>dll</code>, <code>ocx</code>, <code>ps1</code>, <code>bat</code>, <code>cmd</code>, <code>vbs</code>, <code>js</code>, <code>wsf</code>, <code>msi</code>,
+<code>msp</code>, <code>mst</code>, <code>chm</code>, <code>hta</code>, <code>cpl</code>, <code>sys</code>, <code>msix</code>) map to an enforcement domain and are
+<code>enforced</code>, <code>audit</code> or <code>not_covered</code>. <code>.cpl</code> needs both the control panel applet and module
+loads governed.</li>
+<li><strong>Locations</strong>: a path-only allow that reaches user profiles, temporary folders, removable
+media, network shares, alternate data streams or a directory the writable-path scan flagged
+makes the location <code>not_covered</code>, with the rule cited.</li>
+<li><strong>Blocklists</strong>: the recommended block list and the vulnerable driver blocklist per host, with
+the content-pack version and date, whether it is enforced, and whether it wins over allows.
+Memory integrity plus the OS-native blocklist activation event also counts for drivers.</li>
+<li><strong>Degradation flags</strong>: stale agent, policy behind or mismatched, agent-reported mode weaker
+than the compiled policy, local override, long maintenance, learning, OTP or tamper-off
+windows, more than 21 days in audit, permit-all policies and path-only allows on user-writable
+paths.</li>
+<li><strong>Rule methods</strong>: allows relying only on easily changed attributes, publisher allows without a
+product name, and the share of file-name-only allows.</li>
+<li><strong>Control outcomes</strong> for ISM-0843, 1490, 1656, 1870, 1871, 1657, 1544, 1658, 1659, 0846, 0955
+and 1471 (<code>effective</code>, <code>ineffective</code> or <code>not_applicable</code>, with evidence), and a posture score:
+effective controls among applicable ones, in basis points.</li>
+</ul>
 <h2 id="baselines-and-drift-reports"><a class="header" href="#baselines-and-drift-reports">Baselines and drift reports</a></h2>
 <p>The <code>baseline</code> module (<a href="https://github.com/jusso-dev/palisade/issues/77">#77</a>) keeps named,
 versioned, immutable snapshots of file identities, and reports how far devices have drifted from
@@ -1628,6 +1699,36 @@ the console events above.</p>
 <p><code>serve</code> mounts enrolment when configured with the ceremony CA artifacts. With PostgreSQL configured it reads device membership and current credentials from tenant-scoped tables. Development uses <code>MemoryStore</code>.</p>
 <p><code>dev-server</code> is the development path for the fake agent (<a href="https://github.com/jusso-dev/palisade/issues/334">#334</a>). It generates a throwaway CA, writes the TLS files and a <code>server.toml</code> into <code>&lt;DIR&gt;</code>, and serves enrolment, check-in and event upload on loopback. It prints a registration code and the CA pin (<code>sha256/&lt;hex&gt;</code> of the root key) to give the agent. The root certificate is written to <code>&lt;DIR&gt;/root.crt</code>. Uploaded events are kept in memory and appended to <code>&lt;DIR&gt;/events.jsonl</code>, one canonical event per line. <code>cargo xtask e2e</code> runs it with the fake agent (<a href="../../docs/dev/unix.html#the-fake-agent-and-a-development-server">docs/dev/unix.md</a>). Its admin listener also has unauthenticated, loopback-only development routes for the file repository: <code>POST /dev/v1/devices/{device}/commands</code> queues a command (for example <code>{"type":"upload_file","id":"&lt;uuidv7&gt;","sha256":"&lt;hex&gt;","reason":"triage","max_size":1048576,"requested_by":"me"}</code>), and <code>GET /dev/v1/repo/identities/{sha256}</code> and <code>GET /dev/v1/repo/files/{sha256}</code> return what arrived. The real admin API, with access control and audit, is #229.</p>
 <p>The development trust set also lists an <code>unlock-token</code> key, written to <code>&lt;DIR&gt;/unlock-token.key</code> (mode 0600 on Unix). <code>dev-unlock &lt;DIR&gt; --device &lt;ID&gt; --op stop,uninstall</code> prints a single-use break-glass unlock token (<a href="https://github.com/jusso-dev/palisade/issues/222">#222</a>) for that enrolled device, valid for an hour, which the agent accepts as <code>UNLOCK_TOKEN=</code> or <code>--unlock-stop=</code>. <code>cargo xtask vm hosted</code> uses it to stop and remove an enrolled agent. Production servers have no unlock key and no such command; issuance through the admin API is later work.</p>
+<h2 id="assessor-evidence-packs"><a class="header" href="#assessor-evidence-packs">Assessor evidence packs</a></h2>
+<p><code>compliance::evidence</code> (<a href="https://github.com/jusso-dev/palisade/issues/216">#216</a>) exports one
+self-contained, tamper-evident ZIP per maturity level and scope, organised by ISM control.
+Every route needs <code>compliance.export_evidence</code>, and generation is audited as
+<code>admin.evidence_pack.generated</code>.</p>
+<ul>
+<li><code>POST /api/v1/compliance/evidence-packs</code> with <code>{ target_level: ML1|ML2|ML3, strategies, scope: { group_ids, asset_classes }, as_of, sample_window_days (30), sample_size (50), include_raw_events, redaction_profile: hash_identities|include_identities }</code> starts a
+background job (<code>202</code>, <code>Location: /api/v1/jobs/{id}</code>). The job result names the pack.</li>
+<li><code>GET /api/v1/compliance/evidence-packs</code> lists stored packs with their SHA-256 and content
+digest; <code>GET .../{id}/download</code> returns the ZIP. Packs are kept for
+<code>[evidence].retention_days</code> (default 395, 13 months).</li>
+<li><code>POST /api/v1/compliance/attestations</code> records a manual attestation for a process control
+(ISM-0109, 0123, 0140, 1228, 1819, 1906, 1907), with base64 documents that later packs include
+and hash.</li>
+</ul>
+<p>The pack holds <code>index.html</code> (offline, no external assets), <code>summary.pdf</code>, <code>summary.json</code>,
+<code>controls/&lt;ISM-ID&gt;/evaluation.json</code> plus <code>evidence.json</code>, and <code>policy/</code>, <code>coverage/</code>, <code>events/</code>,
+<code>logging/</code> and <code>governance/</code> sections. <code>harness/</code>, <code>acl/</code> and <code>probes/</code> say explicitly that the
+server does not yet record that evidence (#210, #212, #213). Outcomes use the assessment guide
+vocabulary; hosts in audit mode never pass an enforcement control, and controls Palisade cannot
+see are <code>No visibility</code> until attested. <code>manifest.json</code> lists every file with its SHA-256 and
+size. When <code>[evidence].signing_key_file</code> names a <code>content-signing</code> key (PEM PKCS#8 P-384, a
+secret file), <code>manifest.sig</code> signs the exact manifest bytes under the
+<code>palisade-evidence-pack-v1</code> domain and the pack includes the public key and verification
+instructions. Check a pack offline with <code>pal evidence verify pack.zip --key evidence.pem</code>.</p>
+<p>Every evidence file depends only on the data at <code>as_of</code> and the parameters, so regenerating for
+the same <code>as_of</code> gives the same evaluation content and content digest; only the manifest's
+<code>generated_at</code> changes. By default usernames in event samples (including inside profile paths
+and command lines) and admin identities in audit excerpts become tenant-salted pseudonyms, and
+secrets are always redacted.</p>
 <h2 id="lookback-and-enforcement-readiness"><a class="header" href="#lookback-and-enforcement-readiness">Lookback and enforcement readiness</a></h2>
 <p>To end an active signed group Learning window early on a PostgreSQL-backed server,
 send <code>POST /api/v1/groups/{group}/policy/learning/end</code> with the current group bundle's

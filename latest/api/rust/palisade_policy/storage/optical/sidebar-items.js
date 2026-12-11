@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["OPTICAL_WRITE_OPCODES"],"enum":["PassThroughIoctl"],"fn":["block_pass_through","is_optical_write_cdb"]};

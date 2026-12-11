@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["attestation_csv","attestation_pdf","register_csv","register_pdf","register_rows"],"struct":["RegisterRow"]};

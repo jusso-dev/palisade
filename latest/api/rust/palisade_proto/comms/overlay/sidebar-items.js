@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["PRESET_CGNAT","PRESET_ULA"],"enum":["Via"],"fn":["is_cgnat","is_overlay","is_ula","preset"]};

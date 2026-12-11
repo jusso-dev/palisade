@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["render_osquery_page"],"struct":["LiveQueryRow","NodeResultView","OsqueryNodeRow","OsqueryView","QueryResultView","SavedQueryRow","TargetOption"]};

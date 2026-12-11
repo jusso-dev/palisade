@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MergeMode"],"fn":["merge"],"struct":["ChangeSet","RuleChange"]};

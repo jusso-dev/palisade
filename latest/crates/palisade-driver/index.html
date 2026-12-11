@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-39fc838b.js"></script>
+        <script src="../../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -187,13 +187,21 @@
                     <main>
                         <h1 id="palisade-driver"><a class="header" href="#palisade-driver">palisade-driver</a></h1>
 <p>An optional Windows kernel minifilter for enforcement gaps the OS-native policy formats cannot cover.</p>
-<p><strong>Status:</strong> skeleton. The crate compiles but has no functionality yet. Work is tracked in <a href="https://github.com/jusso-dev/palisade/issues/8">#8</a> and <a href="https://github.com/jusso-dev/palisade/issues/110">#110</a>.</p>
+<p><strong>Status:</strong> the kernel notification callbacks of <a href="https://github.com/jusso-dev/palisade/issues/111">#111</a> (process creation, image load, thread creation, object handles and the optional registry callback) are implemented as a portable engine with Windows kernel bindings. The minifilter, its filter port and <code>DriverEntry</code> are <a href="https://github.com/jusso-dev/palisade/issues/110">#110</a>; the epic is <a href="https://github.com/jusso-dev/palisade/issues/8">#8</a>.</p>
+<p>The crate has two layers:</p>
+<ul>
+<li><strong>The portable engine</strong> (<code>context</code>, <code>ring</code>, <code>handle</code>, <code>registry</code>, <code>registration</code>, <code>engine</code>, <code>text</code>). Every decision the callbacks make: the bounded PID → <code>{start_key, image_file_id, verdict_rule, tags}</code> process context table (the start key defeats PID reuse), the lossy-on-overflow async ring with its dropped-events counter, process-create veto and <code>subsystem_processes</code>, image-load attribution (<code>image_loaded_without_verdict</code>, main-image mismatch), remote-thread and injection-origin detection, handle access-right stripping with the generic memory access rules and rate-limited <code>handle_access_stripped</code> records, agent-key registry protection, break-glass windows (E09), and registration order with reverse-order rollback. It has no <code>unsafe</code> code and no OS calls, and its unit and acceptance tests run on every platform.</li>
+<li><strong>The kernel bindings</strong> (<code>kernel</code>, <code>wdk</code> feature, 64-bit Windows only, never in a test build). Thin callback shims that convert the OS structures into engine inputs and apply the engine's decisions. This is the only module that relaxes <code>unsafe_code</code> (<a href="../../docs/adr/0011-msrv-and-unsafe-code-policy.html">ADR 0011</a>).</li>
+</ul>
+<p>The image-load and thread callbacks never block; only process creation (through <code>CreationStatus</code>), handle creation (by stripping rights) and agent-key registry writes are refused. Blocking an image itself happens at section creation (#110).</p>
 <h2 id="allowed-dependencies"><a class="header" href="#allowed-dependencies">Allowed dependencies</a></h2>
 <p><code>palisade-core</code> only, without its <code>std</code> feature. No third-party crates. The rules are enforced by <code>cargo xtask check-deps</code>.</p>
 <h2 id="platform-support"><a class="header" href="#platform-support">Platform support</a></h2>
-<p>Placeholder <code>no_std</code> library on every platform. The real driver needs the Windows Driver Kit and is built separately, so it is left out of the workspace <code>default-members</code>.</p>
+<p>The portable engine builds and is tested on every platform as a <code>no_std</code> library. The kernel bindings build only for 64-bit Windows with the <code>wdk</code> feature, and link only in the separate driver build against the Windows Driver Kit, so the crate is left out of the workspace <code>default-members</code>. Driver Verifier and VM acceptance runs are follow-up work.</p>
 <h2 id="feature-flags"><a class="header" href="#feature-flags">Feature flags</a></h2>
-<p>None yet.</p>
+<ul>
+<li><code>wdk</code>: the <code>kernel</code> module (kernel callback bindings). Off by default; ignored on other targets and in test builds.</li>
+</ul>
 <h2 id="stability"><a class="header" href="#stability">Stability</a></h2>
 <p>Unstable and not published. Anything may change.</p>
 <hr>

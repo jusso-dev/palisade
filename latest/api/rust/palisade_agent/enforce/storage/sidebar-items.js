@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PnpKind","StorageEventKind"],"fn":["attach_event","classify_interface","decision_event","device_fields","device_install_deny_list"],"struct":["Actor","DeviceInstallDenyList","FakeStorageFacts","MountedVolume","ReadReportThrottle","StorageControl"],"trait":["StorageFacts"]};

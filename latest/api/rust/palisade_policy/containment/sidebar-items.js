@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["autopop","compile","events","model","pattern","templates","validate"]};

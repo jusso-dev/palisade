@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["AGENT_KEY_PREFIXES","IFEO_FRAGMENT"],"enum":["RegistryTarget","RegistryVerdict"],"fn":["classify","decide","record"],"struct":["RegistryWrite"]};

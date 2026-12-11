@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_COMMAND_LINE_CHARS","MAX_NESTING","MAX_SEGMENTS","SWITCH_BINARIES"],"struct":["LaunchCommandLine","Switch"]};

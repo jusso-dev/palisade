@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MemoryEvent","OsMitigationKind","TerminationReason"],"fn":["map_os_audit"],"struct":["OsMitigationAudit"]};

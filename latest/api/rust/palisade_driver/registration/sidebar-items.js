@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["OBJECT_CALLBACK_ALTITUDE","REGISTRATION_ORDER","REGISTRY_CALLBACK_ALTITUDE"],"enum":["CallbackKind"],"fn":["register_all"],"struct":["Registered","RegistrationError"],"trait":["CallbackApi"]};

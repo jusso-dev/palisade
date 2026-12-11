@@ -16,7 +16,7 @@
 <a href=#16 id=16 data-nosnippet>16</a>        batch: <span class="kw-2">&amp;</span>Batch,
 <a href=#17 id=17 data-nosnippet>17</a>        authority: <span class="kw-2">&amp;</span>Authority,
 <a href=#18 id=18 data-nosnippet>18</a>        now: Timestamp,
-<a href=#19 id=19 data-nosnippet>19</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;EventAck&gt;, DbError&gt; {
+<a href=#19 id=19 data-nosnippet>19</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;(EventAck, HashSet&lt;u64&gt;)&gt;, DbError&gt; {
 <a href=#20 id=20 data-nosnippet>20</a>        <span class="kw">let </span><span class="kw-2">mut </span>tx = <span class="self">self</span>.db.read_committed_tx(<span class="kw-2">&amp;</span>scope(device.tenant)).<span class="kw">await</span><span class="question-mark">?</span>;
 <a href=#21 id=21 data-nosnippet>21</a>        <span class="kw">let </span>tenant = uuid(device.tenant.<span class="number">0</span>);
 <a href=#22 id=22 data-nosnippet>22</a>        <span class="kw">let </span>host = uuid(device.device.<span class="number">0</span>);
@@ -104,13 +104,16 @@
 <a href=#104 id=104 data-nosnippet>104</a>            <span class="macro">tracing::warn!</span>(event=<span class="string">"events.chain_break"</span>, %tenant, device=%host, %seq,
 <a href=#105 id=105 data-nosnippet>105</a>                <span class="string">"event prev_hash does not match predecessor canonical digest"</span>);
 <a href=#106 id=106 data-nosnippet>106</a>        }
-<a href=#107 id=107 data-nosnippet>107</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(batch.acknowledge(device.device, |event| {
+<a href=#107 id=107 data-nosnippet>107</a>        <span class="kw">let </span>ack = batch.acknowledge(device.device, |event| {
 <a href=#108 id=108 data-nosnippet>108</a>            <span class="prelude-val">Ok</span>(<span class="kw">if </span>new.contains(<span class="kw-2">&amp;</span>event.seq.to_string()) {
 <a href=#109 id=109 data-nosnippet>109</a>                Stored::New
 <a href=#110 id=110 data-nosnippet>110</a>            } <span class="kw">else </span>{
 <a href=#111 id=111 data-nosnippet>111</a>                Stored::Duplicate
 <a href=#112 id=112 data-nosnippet>112</a>            })
-<a href=#113 id=113 data-nosnippet>113</a>        })))
-<a href=#114 id=114 data-nosnippet>114</a>    }
-<a href=#115 id=115 data-nosnippet>115</a>}
+<a href=#113 id=113 data-nosnippet>113</a>        });
+<a href=#114 id=114 data-nosnippet>114</a>        <span class="comment">// The newly stored sequence numbers, for syslog forwarding (#198).
+<a href=#115 id=115 data-nosnippet>115</a>        </span><span class="kw">let </span>new = new.iter().filter_map(|s| s.parse().ok()).collect();
+<a href=#116 id=116 data-nosnippet>116</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>((ack, new)))
+<a href=#117 id=117 data-nosnippet>117</a>    }
+<a href=#118 id=118 data-nosnippet>118</a>}
 </code></pre></div></section></main></body></html>

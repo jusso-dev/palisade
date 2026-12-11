@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-39fc838b.js"></script>
+        <script src="../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -221,6 +221,7 @@ the pinned toolchain and needs no other tools.</p>
 <tr><td><code>bench-compare --base &lt;commit&gt;</code></td><td>Runs every criterion bench at <code>&lt;commit&gt;</code> and at the working tree (twice each, alternating, keeping the faster), writes a comparison table to the job summary, and fails if a median is more than 10% slower with non-overlapping confidence intervals. Code: <code>src/bench_compare.rs</code>.</td></tr>
 <tr><td><code>fuzz [--seconds N] [--target NAME | --shard I/N]</code></td><td>Builds every cargo-fuzz target, seeds its corpus from the test fixtures, runs it for <code>N</code> seconds (default 60) and writes the results, with a base64 reproducer for each finding, to the job summary. Needs the pinned nightly and cargo-fuzz. Its tests keep the target list in step with each fuzz <code>Cargo.toml</code> and <code>fuzz.yml</code>. Code: <code>src/fuzz.rs</code>; see <code>docs/testing.md</code>.</td></tr>
 <tr><td><code>vm &lt;scenarios|hosted|image|test|matrix&gt;</code></td><td>Windows integration test harness (#26): lists scenarios, runs the hosted runner suite, builds/lists/deletes disposable Windows VM base images (<code>image build|list|delete</code>), runs YAML scenarios across parallel overlays (<code>test</code>), and evaluates the Essential Eight 16 file-type by location matrix (<code>matrix</code>). Code: <code>src/vm/</code> and <code>crates/palisade-vmtest</code>.</td></tr>
+<tr><td><code>fleet &lt;up|status|exec|down|console-check|smoke&gt;</code></td><td>The fleet lab (#240): N enrolled Windows VMs, each with its own overlay disk, managed from a remote console through the server API, and the hosted-runner smoke test with fake agents (<a href="../docs/fleet-lab.html">docs/fleet-lab.md</a>). Code: <code>src/fleet/</code>.</td></tr>
 </tbody>
 </table>
 </div>

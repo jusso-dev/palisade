@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DUAL_USE_OS_TOOLS","GENERIC_ALL","GENERIC_READ","GENERIC_WRITE","LSASS_PROTECTED_RIGHTS","MAXIMUM_ALLOWED","PROCESS_CREATE_THREAD","PROCESS_DUP_HANDLE","PROCESS_VM_READ"],"enum":["FileOp","FindingKind","ObjectKind","RegistryOp"],"struct":["CredentialGuard","Finding","HostScope","ProcessIdentity"]};

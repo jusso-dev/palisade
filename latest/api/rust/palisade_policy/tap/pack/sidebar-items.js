@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TAP_PACK_VERSION"],"fn":["builtin_exceptions","builtin_exploitables","builtin_protected_apps"]};

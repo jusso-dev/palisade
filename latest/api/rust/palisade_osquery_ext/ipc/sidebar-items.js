@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Answer","Parsed","ReadRequest"],"fn":["encode","ensure_read_only","parse_reply","query"],"trait":["Transport"]};

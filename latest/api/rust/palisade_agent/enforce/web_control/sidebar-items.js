@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["EVENT_TYPES","MAX_JUSTIFICATION_CHARS"],"enum":["RequestError"],"mod":["extension_gate","governance","native_messaging","policy_keys"],"struct":["AccessRequest","Viewer","WebControl","WebOutcome"]};

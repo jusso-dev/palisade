@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_CSV_LINES"],"enum":["CategoryLookup"],"fn":["valid_category_name"],"struct":["CsvCategoryProvider","CsvError","NoCategories"],"trait":["UrlCategoryProvider"]};

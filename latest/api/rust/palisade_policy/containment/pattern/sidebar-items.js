@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PathVar"],"fn":["classify"],"struct":["PathVars"]};

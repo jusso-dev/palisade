@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_ATTACHMENT_BYTES","MAX_LINK_SECS","MAX_PREAUTH_LINK_SECS","MAX_RECIPIENTS","MAX_RETRY_DELAY_SECS"],"enum":["Channel","DeliveryState","Format","LinkMode","Next","Recipient"],"struct":["DeliveryJob","DeliveryPlan","SignedLink","TenantDeliverySettings"]};

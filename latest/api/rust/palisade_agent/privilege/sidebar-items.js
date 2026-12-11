@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_ADMIN_RID","DOMAIN_ADMINS_RID","EPHEMERAL_ACCOUNT_PREFIX"],"enum":["AccountError","AccountKind"],"fn":["domain_of","is_cloud_sid","rid"],"mod":["controller","guard","hygiene","journal","mock","plan","principal","subsystem","sweep"],"struct":["LocalUser","Member"],"trait":["LocalAccounts","Now"]};

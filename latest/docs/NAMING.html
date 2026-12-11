@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-39fc838b.js"></script>
+        <script src="../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -214,6 +214,13 @@ system's policy schemas require. Those literals live only in compiler code and t
 PowerShell, Authenticode, ETW, NTFS, UAC, AMSI, Windows Installer (MSI), Group Policy,
 Active Directory, LDAP, OIDC, SAML, SCIM, syslog, CEF, LEEF, OpenTelemetry, OpenAPI,
 gRPC, Postgres, Essential Eight, ASD, ISM.</p>
+<h2 id="platform-specific-hosting-and-deployment-documentation"><a class="header" href="#platform-specific-hosting-and-deployment-documentation">Platform-specific hosting and deployment documentation</a></h2>
+<p>Core Rust crates (<code>crates/</code>), policy schemas, ADRs, and architecture concepts stay
+strictly vendor-neutral. Platform-specific hosting templates and deployment guides
+declared via <code>allow-prefix</code> in <a href="https://github.com/jusso-dev/palisade/blob/main/docs/banned-terms.txt">banned-terms.txt</a> explicitly name
+target cloud and on-premises platforms (such as hosting runtimes, container
+orchestrators, managed databases, and identity providers) so operators can deploy
+Palisade without translation ambiguity.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/NAMING.md"><code>docs/NAMING.md</code></a> on GitHub.</small></p>
 

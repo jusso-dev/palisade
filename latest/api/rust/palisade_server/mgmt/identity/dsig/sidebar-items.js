@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DSIG_NS"],"fn":["verify_enveloped"],"struct":["DsigError"]};

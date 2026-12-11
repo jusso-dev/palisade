@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["config","guard","os_ids","pattern","targets"]};

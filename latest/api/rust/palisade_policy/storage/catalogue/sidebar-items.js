@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_ATTACH_HISTORY","MAX_COMPUTERS_PER_DEVICE"],"enum":["DeviceState","StateSource"],"fn":["device_key"],"struct":["AttachRecord","AttachReport","CatalogueEntry","DeviceCatalogue","DeviceRules","ModelRule","SerialRule"]};

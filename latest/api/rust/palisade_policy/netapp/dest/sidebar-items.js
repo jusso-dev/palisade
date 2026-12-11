@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ENCRYPTED_DNS_ADDRS"],"enum":["HostPattern","NetScope"],"fn":["fold_host","fold_unc","parse_block","unc_server","under_suffix","valid_host"],"struct":["CompiledIntranet","UncPattern"]};

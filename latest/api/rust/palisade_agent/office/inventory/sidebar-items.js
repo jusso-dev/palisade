@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_LOCATIONS_PER_SCOPE"],"enum":["SettingSource","TrustedLocationScope"],"fn":["read_effective_settings"],"struct":["EffectiveAppSettings","EffectiveDword","EffectiveMacroSettings","TrustedLocation"]};

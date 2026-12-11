@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CLOUD_SYNC_ROOTS","DEFAULT_NEVER_AUTHORISED","DEFAULT_PROTECTED_EXTENSIONS","DESKTOP","DOCUMENTS","DOWNLOADS","MUSIC","PICTURES","VIDEOS","VOLUME_ROOTS"],"enum":["CanaryAttribute","Sensitivity"],"struct":["Behaviour","Buffer","Canary","RansomwareProtection","Recovery","Response"]};

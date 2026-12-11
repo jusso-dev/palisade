@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ACTION"],"enum":["Requester"],"fn":["generated_record","sign_artefact","verify_artefact"],"struct":["DetachedSignature"]};

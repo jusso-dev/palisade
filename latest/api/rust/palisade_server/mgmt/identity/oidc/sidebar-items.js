@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CLOCK_SKEW_SECS"],"enum":["ClientAuth"],"fn":["attributes_to_claims","authorization_url","b64url_sha256","claim_strings","https_host","pkce_challenge","private_key_jwt","token_request","validate_id_token"],"struct":["AuthRequest","IdToken","IdTokenExpectations","Jwk","Jwks","OidcError","PendingAuth","ProviderMetadata","TokenResponse"]};

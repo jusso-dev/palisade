@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DATASETS"],"enum":["Category","ColumnKind"],"fn":["dataset","definition"],"struct":["Column","Dataset"]};

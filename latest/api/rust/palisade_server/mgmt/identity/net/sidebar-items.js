@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_RESPONSE_BYTES"],"struct":["FetchError","FetchRequest","HyperFetch"],"trait":["HttpsFetch"],"type":["FetchFuture"]};

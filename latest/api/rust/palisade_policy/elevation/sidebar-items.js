@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["builtin_profiles","os_features","rules","templates"]};

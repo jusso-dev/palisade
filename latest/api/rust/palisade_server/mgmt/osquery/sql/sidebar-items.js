@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DENIED_TABLES","MAX_SQL_LEN"],"fn":["check_read_only"]};

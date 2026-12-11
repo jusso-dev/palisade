@@ -28,7 +28,7 @@
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../theme/palisade-1bbd7bbc.css">
+        <link rel="stylesheet" href="../theme/palisade-14fcfeb9.css">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1bc1a556.js";
+            window.path_to_searchindex_js = "../searchindex-319fe305.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-39fc838b.js"></script>
+        <script src="../toc-9b803587.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -366,7 +366,8 @@ let decision = subject(&amp;facts().sha256('a')).decide(&amp;policy);</code></pr
 <p><code>clippy.toml</code> allows <code>unwrap</code> and <code>expect</code> inside <code>#[test]</code> functions. Helpers outside them need
 <code>#![allow(clippy::unwrap_used)]</code> at the top of the test file, with a comment that says why.</p>
 <h2 id="windows-integration-harness"><a class="header" href="#windows-integration-harness">Windows integration harness</a></h2>
-<p><code>cargo xtask vm</code> is the Windows integration test harness (#26). This first part runs on what
+<p><code>cargo xtask vm</code> is the Windows integration test harness (#26). For N enrolled VMs managed from
+a remote console, see the <a href="fleet-lab.html">fleet lab</a> (#240). This first part runs on what
 GitHub-hosted Windows runners offer. They are disposable VMs themselves, so the harness installs
 Palisade straight onto the runner with no nested hypervisor. The CI <code>package</code> job runs it on
 <code>windows-latest</code> (x64) and <code>windows-11-arm</code> (ARM64), after the package smoke test.</p>
@@ -905,7 +906,7 @@ change to the command list, run <code>cargo insta test -p xtask</code> and revie
 <h2 id="fuzzing"><a class="header" href="#fuzzing">Fuzzing</a></h2>
 <p>Every parser of untrusted input has a coverage-guided fuzz target. The targets live in a
 separate cargo-fuzz workspace per crate (<code>crates/&lt;crate&gt;/fuzz/</code>), so normal builds never compile
-them, and only they need a nightly toolchain. There are three projects:</p>
+them, and only they need a nightly toolchain. There are five projects:</p>
 <ul>
 <li><code>crates/palisade-fileid/fuzz</code>, with fifteen targets: <code>pe_parse</code>, <code>version_info_parse</code>,
 <code>authenticode_ranges</code>, <code>authenticode_pkcs7</code>, <code>fsctx_parse</code>, <code>x509_chain</code>, <code>timestamp_crl</code>,
@@ -917,7 +918,9 @@ them, and only they need a nightly toolchain. There are three projects:</p>
 <code>sntp_reply</code> (the SNTP reply checker behind the server's clock health check, #224), and
 <code>unlock_token_decode</code> (break-glass unlock tokens in binary and text form, and their offline
 verification, #222), <code>evtx_file</code> (the exported event-log file reader that imports use,
-#73), and <code>discovery_import</code> (the CSV, osquery and offline-scan importers, #73).</li>
+#73), <code>discovery_import</code> (the CSV, osquery and offline-scan importers, #73), and
+<code>osquery_remote</code> (the osquery companion's remote API enrolment, distributed write and logger
+bodies, #370).</li>
 <li><code>crates/palisade-agent/fuzz</code>, with three targets: <code>kernel_records</code> (the kernel process
 provider's ETW record decoder and the process monitor that consumes it, #59),
 <code>eventlog_records</code> (the rendered event-log XML decoder and the ingest chain behind it, #58) and
@@ -928,6 +931,8 @@ the migrating and lenient readers, validation and the evaluator build), <code>fu
 <code>fuzz_wildcard_regex_compile</code> (compiling and matching wildcards, regular expressions and text
 values), <code>fuzz_bundle_decode</code> (the policy bundle's header-only and strict decoders, #43) and
 <code>fuzz_bundle_delta</code> (reading a bundle delta and applying it, #43, #325).</li>
+<li><code>crates/palisade-osquery-ext/fuzz</code>, with one target: <code>osquery_reply_parse</code> (the osquery
+extension's agent reply parser and the table generators behind it, #371).</li>
 </ul>
 <p>Target names are unique across projects, so <code>--target</code> names one without its project. Each fuzz
 workspace has its own committed <code>Cargo.lock</code>. Dependabot keeps it up to date, cargo-deny checks it against the root <code>deny.toml</code> on every PR and daily, and
@@ -2824,7 +2829,7 @@ spool snapshot are separate observations.</p>
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../docs/performance-report.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../docs/fleet-lab.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -2838,7 +2843,7 @@ spool snapshot are separate observations.</p>
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../docs/performance-report.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../docs/fleet-lab.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

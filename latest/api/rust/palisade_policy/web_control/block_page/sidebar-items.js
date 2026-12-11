@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MESSAGE","DEFAULT_TITLE"],"fn":["escape_html","expand","render","safe_image","safe_link","valid_colour"],"struct":["BlockPageContext"]};

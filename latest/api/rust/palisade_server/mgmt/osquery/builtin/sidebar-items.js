@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["builtin_queries"],"struct":["SavedQuery"]};

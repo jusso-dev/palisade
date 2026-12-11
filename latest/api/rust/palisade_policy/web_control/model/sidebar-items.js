@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_RULES","MAX_TAG_ENTRIES","MAX_VALUE_BYTES"],"enum":["CategoriesProvider","Management","MatchKind","QuicHandling","RequireExtensionAction","WebAction","WebDefault","WebMode"],"struct":["BlockPage","WebPolicy","WebPolicyError","WebRule"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["capabilities","com","dll","dotnet","packaged"]};
+window.SIDEBAR_ITEMS = {"mod":["callbacks","capabilities","child_process","com","containment_access","dll","dotnet","memory","packaged","storage","web_control"]};

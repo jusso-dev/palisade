@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["GateEvent","GateState","GateVerdict"],"fn":["user_message"],"struct":["ExtensionGate","GateTiming"]};

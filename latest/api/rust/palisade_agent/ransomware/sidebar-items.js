@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DetectionKind","Mode","Severity","Verdict"],"mod":["behaviour","buffer","canary","config","engine","entropy","locations","matcher","memory","recovery","response"],"struct":["Actor","Detection"]};

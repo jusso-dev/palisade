@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_LIST_ENTRIES"],"enum":["FeatureMode","ImageMatcher","MemoryFeature"],"mod":["bypass","detect","events","flags","plan"],"struct":["CompatibilityEntry","MemoryProtectionSettings","ProcessOverride","SettingsFinding"]};

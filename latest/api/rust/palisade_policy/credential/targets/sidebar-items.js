@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_TARGETS_YAML","MAX_TARGETS_BYTES"],"enum":["TargetsError"],"struct":["CredentialTargets","Owner","OwnerSpec","Target","TargetSpec"]};

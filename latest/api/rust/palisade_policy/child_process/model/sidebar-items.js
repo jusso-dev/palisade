@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_ENTRIES","MAX_VALUES","MAX_VALUE_CHARS"],"enum":["Depth","EntryAction","InteractionOp","ListMode","RuleState"],"mod":["access"],"struct":["AppInteractionSection","ChildProcessSection","CmdlineMatch","ControlEntry","ImageMatch","LibrarySelection","UserMatch"]};

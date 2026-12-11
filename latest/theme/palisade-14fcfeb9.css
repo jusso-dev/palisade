@@ -1,0 +1,65 @@
+/* Kelpie-aligned Palisade documentation palette and banner styling.
+   Palette: ink #0f172a, brand #1d4ed8, brand-deep #1e3a8a, amber #b45309,
+   paper #f1f5f9, tint #eff6ff, tint-amber #fffbeb, rule #cbd5e1. */
+:root {
+    --palisade-ink: #0f172a;
+    --palisade-muted: #475569;
+    --palisade-brand: #1d4ed8;
+    --palisade-brand-deep: #1e3a8a;
+    --palisade-amber: #b45309;
+    --palisade-paper: #f1f5f9;
+    --palisade-tint: #eff6ff;
+    --palisade-tint-amber: #fffbeb;
+    --palisade-rule: #cbd5e1;
+}
+.light {
+    --links: var(--palisade-brand);
+    --sidebar-active: var(--palisade-brand);
+    --table-header-bg: var(--palisade-ink);
+    --quote-border: var(--palisade-brand);
+    --quote-bg: var(--palisade-tint);
+}
+.light main table thead th {
+    background: var(--palisade-ink);
+    color: #ffffff;
+}
+.light main h1 {
+    border-bottom: 2px solid var(--palisade-brand);
+    padding-bottom: 0.25em;
+}
+.light main img {
+    border: 1px solid var(--palisade-rule);
+    border-radius: 6px;
+}
+
+/* The disclaimer banner and version switcher from theme/header.hbs. */
+.palisade-disclaimer {
+    /* mdBook pulls `.page` up by the menu bar's height to hide the
+       hover placeholder above the menu bar; push the banner back down. */
+    margin: var(--menu-bar-height) calc(0px - var(--page-padding)) 0;
+    padding: 0.6em 1em;
+    border-bottom: 2px solid var(--palisade-amber);
+    background: var(--palisade-tint-amber);
+    color: #451a03;
+    font-size: 0.9em;
+    line-height: 1.4;
+}
+.navy .palisade-disclaimer,
+.coal .palisade-disclaimer,
+.ayu .palisade-disclaimer {
+    background: #451a03;
+    color: #fffbeb;
+}
+.palisade-versions {
+    margin: 0 calc(0px - var(--page-padding));
+    display: flex;
+    gap: 0.5em;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 0.25em 1em;
+    font-size: 0.85em;
+}
+/* No switcher without a published version list (a local build). */
+.palisade-versions:has(select[hidden]) {
+    display: none;
+}

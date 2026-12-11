@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["UNREAD_SHELL_SEGMENT"],"enum":["BrokerKind","Effect","RuleSource"],"struct":["AppInteractionPolicy","BrokeredRequester","ChildProcessPolicy","Decision","InteractionRequest","LaunchRequest","OpenProcessDecision","OpenProcessRequest"]};
