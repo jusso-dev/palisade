@@ -180,6 +180,8 @@ pub struct MgmtState {
     /// Static policy linter summaries per published revision and audited
     /// publish overrides for E17 evidence (#191).
     pub policy_lint: Arc<crate::policy_lint::PolicyLintStore>,
+    /// Policy simulation jobs (7-day retention) and rollout-gate checks (#192).
+    pub policy_sim: Arc<crate::policy_sim::SimulationStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -284,6 +286,7 @@ impl MgmtState {
             dev_exceptions: Arc::new(crate::dev_exceptions::DevExceptionService::default()),
             api_catalogue: Arc::new(crate::api_catalogue::ApiCatalogueStore::default()),
             policy_lint: Arc::new(crate::policy_lint::PolicyLintStore::default()),
+            policy_sim: Arc::new(crate::policy_sim::SimulationStore::default()),
         }
     }
 

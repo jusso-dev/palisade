@@ -39,6 +39,7 @@ pub mod net;
 pub mod netobjects;
 pub mod notify;
 pub mod policy_lint;
+pub mod policy_sim;
 pub mod privilege_discovery;
 pub mod problem;
 pub mod recommend;
