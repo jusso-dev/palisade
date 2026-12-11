@@ -17,6 +17,7 @@ pub mod config;
 pub mod context_facts;
 pub mod control;
 pub mod credential;
+pub mod dev_folders;
 pub mod dev_posture;
 pub mod elevation_broker;
 pub mod elevation_cr;
