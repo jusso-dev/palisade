@@ -16,6 +16,7 @@ pub mod context_facts;
 pub mod control;
 pub mod credential;
 pub mod dev_posture;
+pub mod elevation_targets;
 pub mod enforce;
 pub mod enforcement;
 pub mod eventlog;
