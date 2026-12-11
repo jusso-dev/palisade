@@ -175,6 +175,8 @@ pub struct MgmtState {
     /// Developer workstation exemptions register, review campaigns and E17
     /// developer evidence (#172).
     pub dev_exceptions: Arc<crate::dev_exceptions::DevExceptionService>,
+    /// REST resource coverage catalogue store (#186).
+    pub api_catalogue: Arc<crate::api_catalogue::ApiCatalogueStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -277,6 +279,7 @@ impl MgmtState {
             signing_ca,
             ci_signing: Arc::new(crate::ci_signing::CiSigningStore::default()),
             dev_exceptions: Arc::new(crate::dev_exceptions::DevExceptionService::default()),
+            api_catalogue: Arc::new(crate::api_catalogue::ApiCatalogueStore::default()),
         }
     }
 

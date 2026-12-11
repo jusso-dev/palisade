@@ -2604,6 +2604,145 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Generate the E17 Developer workstations evidence pack section from a supplied snapshot",
         access: perm("compliance.view"),
     },
+    // REST resource coverage catalogue (#186)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/catalogue/coverage",
+        summary: "Inspect the live REST API resource coverage matrix (JSON or Markdown)",
+        access: perm("api.use"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/hashes/query",
+        summary: "Batch lookup up to 1000 SHA-256 hashes across tenant allow and block lists",
+        access: perm("file.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/hashes/batch",
+        summary: "Batch add or remove SHA-256 hashes in tenant allow or block lists (confirm required on remove)",
+        access: perm("rule.manage_hash"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/inventory/search",
+        summary: "Search observed fleet file inventory by name, hash, path, or publisher",
+        access: perm("file.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/certificates",
+        summary: "List observed code-signing certificates in the acting tenant",
+        access: perm("certificate.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/certificates/{id}",
+        summary: "Update trust state for an observed code-signing certificate",
+        access: perm("certificate.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/publishers",
+        summary: "List observed software publishers in the acting tenant",
+        access: perm("rule.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/publishers/{id}",
+        summary: "Update trust state for an observed software publisher",
+        access: perm("rule.manage_publisher"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/categories",
+        summary: "List policy and rule categories in the acting tenant",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/categories",
+        summary: "Create a policy and rule category",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/categories/{id}",
+        summary: "Update a policy and rule category",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/categories/{id}",
+        summary: "Delete a policy and rule category (requires Prefer: confirm or ?confirm=true)",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/scheduled-tasks",
+        summary: "List scheduled operational tasks for the acting tenant",
+        access: perm("deploy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/scheduled-tasks",
+        summary: "Create a scheduled operational task",
+        access: perm("deploy.execute"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/scheduled-tasks/{id}/actions/abort",
+        summary: "Abort a scheduled operational task",
+        access: perm("deploy.pause_resume"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/scheduled-tasks/{id}/actions/run-now",
+        summary: "Trigger immediate execution of a scheduled operational task",
+        access: perm("deploy.execute"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/settings/{section}",
+        summary: "Read a typed server settings section (smtp, auth, password_policy, retention, proxy)",
+        access: perm("instance.settings_view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/settings/{section}",
+        summary: "Update a typed server settings section (smtp, auth, password_policy, retention, proxy)",
+        access: perm("instance.settings_manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/imports",
+        summary: "Run a multi-format policy or hash import (dry_run, merge, or replace) with fidelity report",
+        access: perm("policy.import"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/imports/{id}",
+        summary: "Retrieve a recorded import job and its conversion fidelity report",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/exports/bundles",
+        summary: "Export a signed tenant and policy bundle",
+        access: perm("policy.export"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/scim/v2/Users",
+        summary: "List tenant user accounts as a SCIM 2.0 ListResponse",
+        access: perm("user.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/scim/v2/Groups",
+        summary: "List tenant RBAC groups as a SCIM 2.0 ListResponse",
+        access: perm("user.view"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -2767,6 +2906,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::signing_ca::routes::routes())
         .merge(crate::ci_signing::routes::routes())
         .merge(crate::dev_exceptions::routes::routes())
+        .merge(crate::api_catalogue::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
@@ -3872,7 +4012,10 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/ci-signing/certs"
             | "/api/v1/ci-signing/sources"
             | "/api/v1/ci-signing/submit"
-            | "/api/v1/ci-signing/releases/revoke",
+            | "/api/v1/ci-signing/releases/revoke"
+            | "/api/v1/categories"
+            | "/api/v1/scheduled-tasks"
+            | "/api/v1/imports",
         ) => ("201", "Created"),
         (
             "DELETE",
@@ -3891,7 +4034,8 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/integrations/itsm/connectors/{id}"
             | "/api/v1/ci-signing/oidc-providers/{id}"
             | "/api/v1/ci-signing/claim-mappings/{id}"
-            | "/api/v1/ci-signing/sources/{id}",
+            | "/api/v1/ci-signing/sources/{id}"
+            | "/api/v1/categories/{id}",
         ) => ("204", "No Content"),
         _ => ("200", "Success"),
     }
@@ -3947,6 +4091,13 @@ pub fn generate_openapi_spec() -> Value {
             .or_insert_with(|| Value::Object(Map::new()));
         if let Value::Object(methods) = entry {
             let mut op = Map::new();
+            op.insert(
+                "operationId".to_owned(),
+                json!(crate::api_catalogue::inventory::operation_id_for(
+                    spec.method,
+                    spec.path
+                )),
+            );
             op.insert("summary".to_owned(), json!(spec.summary));
             let path_params = openapi_path_parameters(spec.path);
             if !path_params.is_empty() {
@@ -9145,7 +9296,8 @@ mod tests {
                 .path
                 .replace("{id}", "00000000-0000-7000-8000-000000000001")
                 .replace("{group}", "00000000-0000-7000-8000-000000000001")
-                .replace("{delivery_id}", "00000000-0000-7000-8000-000000000002");
+                .replace("{delivery_id}", "00000000-0000-7000-8000-000000000002")
+                .replace("{section}", "smtp");
 
             match route.access {
                 RouteAccess::Public => {
