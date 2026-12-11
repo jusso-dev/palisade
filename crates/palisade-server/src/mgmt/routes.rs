@@ -1652,6 +1652,570 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Force-revoke a session-wide temporary admin grant",
         access: perm("jit_admin.approve"),
     },
+    // Offline challenge/response elevation codes (#159)
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/challenge-responses",
+        summary: "Generate an offline elevation challenge/response or proactive authorisation code",
+        access: perm("elevation.challenge.generate"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/challenge-responses/reconcile",
+        summary: "Reconcile offline elevation uses uploaded by reconnected devices",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/challenge-responses/grants",
+        summary: "List reconciled offline elevation grants and issuance records",
+        access: perm("elevation.view"),
+    },
+    // Privilege discovery, privilege monitoring, local-admin inventory & recommendations (#160)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/config",
+        summary: "Get tenant privilege discovery and monitoring configuration",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/privilege-discovery/config",
+        summary: "Update privilege discovery window, targets, exclusions, and monitoring settings",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/ingest",
+        summary: "Ingest an endpoint privilege discovery batch (admin tokens, standard apps, UAC prompts)",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/monitoring/ingest",
+        summary: "Ingest endpoint privilege monitoring reports for minimum-rights analysis",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/inventory/ingest",
+        summary: "Ingest endpoint local-admin and privileged-group inventory snapshot and group changes",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/applications",
+        summary: "List discovered applications requiring administrative rights",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/applications/{id}",
+        summary: "Get application privilege discovery drill-down and minimum-rights analysis",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/applications/{id}/hide",
+        summary: "Suppress an application from privilege discovery views and recommendations",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/applications/{id}/unhide",
+        summary: "Restore a previously hidden application to privilege discovery views",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/endpoints",
+        summary: "List endpoints with elevated launch metrics and local-admin counts",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/endpoints/{id}",
+        summary: "Get endpoint privilege discovery and local-admin inventory drill-down",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/users",
+        summary: "List users with elevated application activity and local-admin footprint",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/users/{id}",
+        summary: "Get user privilege discovery and privileged-group membership drill-down",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/dashboard/new-apps",
+        summary: "Dashboard of new applications first seen in period, split by admin-rights vs standard",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/inventory/admins",
+        summary: "Local-admin counts per host and users who hold local-admin rights anywhere",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/inventory/backup",
+        summary: "Export a pre-removal local-admin backup snapshot report",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/recommendations",
+        summary: "Generate automatic draft elevation rule proposals with reasoning and impact",
+        access: perm("recommendation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/recommendations/{id}/draft-rule",
+        summary: "Create a draft elevation rule from a recommendation or application",
+        access: perm("recommendation.apply"),
+    },
+    // Elevation audit trail, analytics and reports (#162)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/events",
+        summary: "List hash-chained elevation and privilege events",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/events/export",
+        summary: "Export elevation events as CSV",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/verify",
+        summary: "Verify the tenant's elevation event hash chain",
+        access: perm("audit.verify_chain"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/analytics",
+        summary: "Elevation console analytics with child-inheritance filter",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/audit/draft-rules",
+        summary: "Pre-fill draft elevation rules from selected events",
+        access: perm("rule.manage_elevation"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/reports/privileged-access-summary",
+        summary: "Weekly privileged access summary report",
+        access: perm("report.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/reports/local-admin-inventory",
+        summary: "Local admin inventory report",
+        access: perm("report.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/reports/non-compliant-usage",
+        summary: "Non-compliant (session admin) elevation usage report",
+        access: perm("report.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/audit/reports/unused-rules",
+        summary: "Unused elevation rules report (ISM-1582)",
+        access: perm("report.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/evidence/e17",
+        summary: "Restrict administrative privileges evidence dataset",
+        access: perm("compliance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/retention",
+        summary: "Get elevation event retention, partitions and drop log",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/elevation/audit/retention",
+        summary: "Set elevation event retention (minimum 365 days)",
+        access: perm_step_up("event.retention_manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/audit/retention/run",
+        summary: "Run the audited elevation event retention job",
+        access: perm_step_up("event.retention_manage"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/elevation/audit/preserve-list",
+        summary: "Replace the local admin preserve list",
+        access: perm("elevation.manage_policy"),
+    },
+    // Multi-channel approvals (#144)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/config",
+        summary: "Get the tenant's approval-channel configuration",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/approvals/channels/config",
+        summary: "Replace the tenant's approval-channel configuration",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/integrations",
+        summary: "List team-chat and inbound approval integrations (secrets redacted)",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/integrations",
+        summary: "Create an approval integration; returns the signing secret once",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/approvals/channels/integrations/{id}",
+        summary: "Delete an approval integration and its chat account links",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/integrations/{id}/card",
+        summary: "Render a team-chat approval card for a request",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/decisions",
+        summary: "List decisions made through approval channels",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/offer/{id}",
+        summary: "Get the caller's quick-decision offer for a request",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/email/{id}/links",
+        summary: "Issue signed single-use email approval links for one approver",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/email/inspect",
+        summary: "Read an email approval link for the confirmation page without changing state",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/email/redeem",
+        summary: "Redeem an email approval link as the signed-in bound approver",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/chat/{id}/callback",
+        summary: "HMAC-signed team-chat card callback (button press or account link)",
+        access: RouteAccess::Public,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/chat/{id}/link/confirm",
+        summary: "Confirm a team-chat account link code from a console session",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/mobile/queue",
+        summary: "Mobile approval queue with quick-decision offers",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/mobile/{id}/decide",
+        summary: "Quick decision from the mobile web app",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/push/subscriptions",
+        summary: "List the caller's web push subscriptions",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/push/subscriptions",
+        summary: "Register a web push subscription",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/approvals/channels/push/subscriptions/{id}",
+        summary: "Remove a web push subscription",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/inbound/{id}",
+        summary: "HMAC-signed inbound approval webhook with idempotency key",
+        access: RouteAccess::Public,
+    },
+    // Self-service application catalogue (#145)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/items",
+        summary: "List self-service catalogue items and versions",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/items",
+        summary: "Publish a self-service catalogue item version",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/items/{id}",
+        summary: "Get every version of a self-service catalogue item",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/items/{id}/enabled",
+        summary: "Enable or disable a self-service catalogue item",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/items/{id}/retire",
+        summary: "Retire one version of a self-service catalogue item",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/items/{id}/seats",
+        summary: "Seat report for a self-service catalogue item",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/items/{id}/seats/reclaim",
+        summary: "Reclaim unused licence seats",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/items/{id}/licence-key",
+        summary: "View an item's licence key (step-up MFA)",
+        access: perm_step_up("catalogue.licence.view_key"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/settings",
+        summary: "Get the catalogue taxonomy, blocklist mirror and category mappings",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/self-service/settings",
+        summary: "Replace the catalogue taxonomy, blocklist mirror and category mappings",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/preview",
+        summary: "Preview the catalogue as a given device and user",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/export",
+        summary: "Export the self-service catalogue as JSON",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/import",
+        summary: "Import self-service catalogue items from JSON",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/requests",
+        summary: "List catalogue install requests",
+        access: perm("catalogue.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/requests",
+        summary: "Request an item, or an app not in the catalogue",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/requests/{id}/resolve",
+        summary: "Approve or decline a catalogue install request",
+        access: perm("catalogue.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/self-service/logs",
+        summary: "Browse the catalogue install, uninstall and licence log",
+        access: perm("catalogue.view_logs"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/browse",
+        summary: "List the catalogue items visible to a device and user",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/alternatives",
+        summary: "Approved catalogue alternatives for a block dialog",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/install",
+        summary: "Broker a catalogue install: visibility, approval and seats",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/install/result",
+        summary: "Report a catalogue install result",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/uninstall",
+        summary: "Report a catalogue uninstall and release the seat",
+        access: perm("catalogue.install"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/self-service/entitlements",
+        summary: "Offline catalogue entitlements for a device",
+        access: perm("catalogue.install"),
+    },
+    // ITSM ticketing integration via REST (#203)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/itsm/connectors",
+        summary: "List ITSM connector definitions",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/connectors",
+        summary: "Create an ITSM connector from a JSON or YAML definition",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/itsm/connectors/{id}",
+        summary: "Get an ITSM connector definition",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/integrations/itsm/connectors/{id}",
+        summary: "Replace an ITSM connector definition",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/integrations/itsm/connectors/{id}",
+        summary: "Delete an ITSM connector; ticket links are kept",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/itsm/examples",
+        summary: "List the shipped example ITSM connector definitions",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/validate",
+        summary: "Validate an ITSM connector definition without saving it",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/connectors/{id}/test",
+        summary: "Dry-run an ITSM connector: render every request without sending",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/connectors/{id}/tickets",
+        summary: "Create or update the ticket for a Palisade object (idempotent)",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/connectors/{id}/poll",
+        summary: "Poll open tickets now and apply ticket-driven approval decisions",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/connectors/{id}/inbound",
+        summary: "Receive an HMAC-signed ticket state callback from the ITSM",
+        access: RouteAccess::Public,
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/itsm/links",
+        summary: "List ticket links with their sync state and errors",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/itsm/settings",
+        summary: "Get the tenant's ticket reference and post-request URL settings",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/integrations/itsm/settings",
+        summary: "Replace the tenant's ticket reference and post-request URL settings",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/references/validate",
+        summary: "Check a ticket reference against the ITSM for a change that may require one",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/post-request-url",
+        summary: "Render the tray's post-request URL and record the request",
+        access: perm("integration.view"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -1805,6 +2369,12 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::webhooks::routes::routes())
         .merge(crate::alerting::routes::routes())
         .merge(crate::elevation_jit::routes::routes())
+        .merge(crate::elevation_cr::routes::routes())
+        .merge(crate::privilege_discovery::routes::routes())
+        .merge(crate::elevation_audit::routes::routes())
+        .merge(crate::approval_channels::routes::routes())
+        .merge(crate::self_service::routes::routes())
+        .merge(crate::itsm::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
@@ -2899,9 +3469,12 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/api-clients"
             | "/api/v1/tokens"
             | "/api/v1/webhooks"
-            | "/api/v1/elevation/grants"
-            | "/api/v1/elevation/session-admin"
-            | "/api/v1/elevation/session-admin/ephemeral",
+            | "/api/v1/approvals/channels/integrations"
+            | "/api/v1/approvals/channels/email/{id}/links"
+            | "/api/v1/approvals/channels/push/subscriptions"
+            | "/api/v1/self-service/items"
+            | "/api/v1/self-service/requests"
+            | "/api/v1/integrations/itsm/connectors",
         ) => ("201", "Created"),
         (
             "DELETE",
@@ -2914,7 +3487,10 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/identity/connections/{id}"
             | "/api/v1/api-clients/{id}"
             | "/api/v1/tokens/{id}"
-            | "/api/v1/webhooks/{id}",
+            | "/api/v1/webhooks/{id}"
+            | "/api/v1/approvals/channels/integrations/{id}"
+            | "/api/v1/approvals/channels/push/subscriptions/{id}"
+            | "/api/v1/integrations/itsm/connectors/{id}",
         ) => ("204", "No Content"),
         _ => ("200", "Success"),
     }
@@ -8172,6 +8748,11 @@ mod tests {
                                 | "/api/v1/openapi.json"
                                 | "/api/v1/auth/login"
                                 | "/api/v1/oauth/token"
+                                | "/api/v1/approvals/channels/chat/{id}/callback"
+                                | "/api/v1/approvals/channels/inbound/{id}"
+                                // Authenticated by the connector's HMAC
+                                // signature, not a Palisade credential.
+                                | "/api/v1/integrations/itsm/connectors/{id}/inbound"
                         ),
                         "unexpected public route {}",
                         route.path
