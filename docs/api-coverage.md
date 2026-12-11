@@ -8,7 +8,7 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 
 | Metric | Value |
 | --- | ---: |
-| Live REST endpoints | 435 |
+| Live REST endpoints | 457 |
 | Covered resource families | 12 / 12 |
 | Mapped console actions | 46 / 46 (100.0%) |
 | RBAC permission catalogue validation | 100% valid |
@@ -21,15 +21,15 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 | 1 | Tenants | `tenants` | 9 | 1 |
 | 2 | Computers | `computers` | 22 | 3 |
 | 3 | Groups | `groups` | 9 | 2 |
-| 4 | Policies, Deployments & Promotions | `policies-deployments-promotions` | 47 | 4 |
+| 4 | Policies, Deployments & Promotions | `policies-deployments-promotions` | 50 | 4 |
 | 5 | Rules, Rule Groups & Categories | `rules-rule-groups-categories` | 21 | 3 |
 | 6 | Blocklists & Baselines | `blocklists-baselines` | 23 | 2 |
 | 7 | Files, Hashes, Certificates & Inventory | `files-hashes-certificates-inventory` | 40 | 5 |
 | 8 | Events, Audit & Policy Changes | `events-audit-policy-changes` | 48 | 5 |
 | 9 | Approvals, Exceptions, Overrides & Maintenance | `approvals-exceptions-overrides-maintenance` | 91 | 5 |
 | 10 | Self-Service, Messages & Branding | `self-service-messages-branding` | 30 | 3 |
-| 11 | Users, Roles, Clients, Webhooks & SCIM | `users-roles-clients-webhooks-scim` | 76 | 7 |
-| 12 | Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports & Jobs | `tasks-settings-health-imports-exports-jobs` | 19 | 6 |
+| 11 | Users, Roles, Clients, Webhooks & SCIM | `users-roles-clients-webhooks-scim` | 82 | 7 |
+| 12 | Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports & Jobs | `tasks-settings-health-imports-exports-jobs` | 32 | 6 |
 
 ## Console Page Action to OpenAPI `operationId` Mapping
 
@@ -156,7 +156,7 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `PUT` | `/api/v1/assignment-rules` | `put_assignment_rules` | `assignment_rule.manage` | - | Replace dynamic assignment rules (preserves catch-all) |
 | `POST` | `/api/v1/assignment-rules/preview` | `post_assignment_rules_preview` | `assignment_rule.view` | - | Preview computer moves for proposed assignment rules |
 
-### 4. Policies, Deployments & Promotions (47 endpoints)
+### 4. Policies, Deployments & Promotions (50 endpoints)
 
 | Method | Path | OpenAPI `operationId` | Permission / Access | Confirm | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -207,6 +207,9 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `GET` | `/api/v1/ci-signing/releases` | `get_ci_signing_releases` | `policy.view` | - | List tracked CI signed releases |
 | `POST` | `/api/v1/ci-signing/releases/promote` | `post_ci_signing_releases_promote` | `deploy.execute` | - | Promote a signed release to a deployment ring |
 | `POST` | `/api/v1/ci-signing/releases/revoke` | `post_ci_signing_releases_revoke` | `policy.approve_change` | - | Issue an emergency deny-wins revocation for a build artefact or version |
+| `GET` | `/api/v1/policies/{id}/lint-summary` | `get_policies_by_id_lint_summary` | `policy.view` | - | Get the latest stored static lint summary and revision history for a policy |
+| `POST` | `/api/v1/policies/{id}/lint-override` | `post_policies_by_id_lint_override` | `policy.approve_change` | - | Record an audited override acknowledging lint errors on a policy |
+| `POST` | `/api/v1/policies/{id}/actions/test` | `post_policies_by_id_actions_test` | `policy.view` | - | Synchronously test a single event against a policy and return decision + full rule trace |
 
 ### 5. Rules, Rule Groups & Categories (21 endpoints)
 
@@ -491,7 +494,7 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `POST` | `/api/v1/self-service/uninstall` | `post_self_service_uninstall` | `catalogue.install` | - | Report a catalogue uninstall and release the seat |
 | `POST` | `/api/v1/self-service/entitlements` | `post_self_service_entitlements` | `catalogue.install` | - | Offline catalogue entitlements for a device |
 
-### 11. Users, Roles, Clients, Webhooks & SCIM (76 endpoints)
+### 11. Users, Roles, Clients, Webhooks & SCIM (82 endpoints)
 
 | Method | Path | OpenAPI `operationId` | Permission / Access | Confirm | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -571,8 +574,14 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `POST` | `/api/v1/integrations/itsm/post-request-url` | `post_integrations_itsm_post_request_url` | `integration.view` | - | Render the tray's post-request URL and record the request |
 | `GET` | `/api/v1/scim/v2/Users` | `get_scim_v2_users` | `user.view` | - | List tenant user accounts as a SCIM 2.0 ListResponse |
 | `GET` | `/api/v1/scim/v2/Groups` | `get_scim_v2_groups` | `user.view` | - | List tenant RBAC groups as a SCIM 2.0 ListResponse |
+| `GET` | `/api/v1/integrations/otlp/config` | `get_integrations_otlp_config` | `integration.view` | - | Read the tenant OTLP/OpenTelemetry exporter configuration (secret references only) |
+| `PUT` | `/api/v1/integrations/otlp/config` | `put_integrations_otlp_config` | `integration.manage` | - | Update and validate the tenant OTLP/OpenTelemetry exporter configuration |
+| `POST` | `/api/v1/integrations/otlp/test` | `post_integrations_otlp_test` | `integration.manage` | - | Send a synthetic OTLP log probe to the configured collector |
+| `POST` | `/api/v1/integrations/otlp/flush` | `post_integrations_otlp_flush` | `integration.manage` | - | Flush queued OTLP logs, metrics snapshots, and trace spans for the tenant |
+| `GET` | `/api/v1/integrations/otlp/metrics` | `get_integrations_otlp_metrics` | `integration.view` | - | Inspect the current tenant server OTLP metrics snapshot |
+| `GET` | `/api/v1/integrations/otlp/status` | `get_integrations_otlp_status` | `integration.view` | - | Inspect tenant OTLP exporter queue depth, counters, and last error |
 
-### 12. Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports & Jobs (19 endpoints)
+### 12. Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports & Jobs (32 endpoints)
 
 | Method | Path | OpenAPI `operationId` | Permission / Access | Confirm | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -595,4 +604,17 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `POST` | `/api/v1/imports` | `post_imports` | `policy.import` | - | Run a multi-format policy or hash import (dry_run, merge, or replace) with fidelity report |
 | `GET` | `/api/v1/imports/{id}` | `get_imports_by_id` | `policy.view` | - | Retrieve a recorded import job and its conversion fidelity report |
 | `POST` | `/api/v1/exports/bundles` | `post_exports_bundles` | `policy.export` | - | Export a signed tenant and policy bundle |
+| `POST` | `/api/v1/lint` | `post_lint` | `policy.view` | - | Run static analysis and Essential Eight compliance linting on a policy bundle or stored policy |
+| `POST` | `/api/v1/simulations` | `post_simulations` | `policy.edit_draft` | - | Run a policy simulation against an event corpus with optional impact thresholds |
+| `GET` | `/api/v1/simulations/{id}` | `get_simulations_by_id` | `policy.view` | - | Get policy simulation progress, result, and rollout-gate verification (7-day retention) |
+| `GET` | `/api/v1/gitops-sources` | `get_gitops_sources` | `policy.view` | - | List GitOps pull-mode repository sources |
+| `POST` | `/api/v1/gitops-sources` | `post_gitops_sources` | `integration.manage` | - | Create a GitOps pull-mode repository source |
+| `GET` | `/api/v1/gitops-sources/{id}` | `get_gitops_sources_by_id` | `policy.view` | - | Get one GitOps pull-mode repository source |
+| `PATCH` | `/api/v1/gitops-sources/{id}` | `patch_gitops_sources_by_id` | `integration.manage` | - | Update a GitOps pull-mode repository source |
+| `DELETE` | `/api/v1/gitops-sources/{id}` | `delete_gitops_sources_by_id` | `integration.manage` | - | Delete a GitOps pull-mode repository source |
+| `POST` | `/api/v1/gitops-sources/{id}/sync` | `post_gitops_sources_by_id_sync` | `policy.approve_change` | - | Run an immediate pull-mode GitOps reconciliation sync |
+| `GET` | `/api/v1/gitops-sources/{id}/drift` | `get_gitops_sources_by_id_drift` | `policy.view` | - | Detect drift against Git HEAD and export a canonical YAML patch |
+| `POST` | `/api/v1/gitops-sources/{id}/break-glass` | `post_gitops_sources_by_id_break_glass` | `policy.approve_change` | - | Perform an audited break-glass edit on a Git-managed object |
+| `GET` | `/api/v1/gitops-sources/{id}/suggested-patches` | `get_gitops_sources_by_id_suggested_patches` | `policy.view` | - | List and export queued console-approved rules as YAML patches |
+| `POST` | `/api/v1/gitops-sources/{id}/hooks` | `post_gitops_sources_by_id_hooks` | `public` | - | Inbound HMAC-verified Git push webhook triggering pull-mode sync |
 
