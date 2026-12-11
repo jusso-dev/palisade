@@ -961,9 +961,15 @@ pub fn output_within(
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    let Some(status) = status else {
+        // Do not block joining reader threads after a timeout kill: an
+        // orphaned grandchild process (for example when `sh -c` forks) can
+        // keep pipe write ends open past the deadline.
+        return Ok(None);
+    };
     let stdout = stdout.join().unwrap_or_default();
     let stderr = stderr.join().unwrap_or_default();
-    Ok(status.map(|status| std::process::Output {
+    Ok(Some(std::process::Output {
         status,
         stdout,
         stderr,
@@ -1217,7 +1223,7 @@ mod tests {
     fn a_command_past_its_deadline_is_killed() {
         let started = std::time::Instant::now();
         let mut slow = Command::new("sh");
-        slow.args(["-c", "sleep 30"]);
+        slow.args(["-c", "exec sleep 30"]);
         assert!(
             output_within(&mut slow, Duration::from_millis(300))
                 .unwrap()

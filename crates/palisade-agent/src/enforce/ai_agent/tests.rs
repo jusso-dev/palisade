@@ -83,7 +83,7 @@ fn parse(out: &str) -> Value {
 fn discovers_config_dirs_per_profile() {
     let profiles = vec![PathBuf::from("/home/a"), PathBuf::from("/home/b")];
     let present = |p: &Path| {
-        let s = p.to_string_lossy();
+        let s = p.to_string_lossy().replace('\\', "/");
         s == "/home/a/.coding_cli" || s == "/home/b/.mcp_tool_server"
     };
     let found = discover_config_dirs(&AgentCatalogue::builtin(), &profiles, present);
@@ -93,7 +93,10 @@ fn discovers_config_dirs_per_profile() {
     assert_eq!(found[0].source, DiscoverySource::ConfigDir);
     assert_eq!(found[0].profile.as_deref(), Some("/home/a"));
     assert_eq!(found[1].agent_id, "mcp_tool_server");
-    assert_eq!(found[1].location, "/home/b/.mcp_tool_server");
+    assert_eq!(
+        found[1].location.replace('\\', "/"),
+        "/home/b/.mcp_tool_server"
+    );
     assert!(discover_config_dirs(&AgentCatalogue::builtin(), &profiles, |_| false).is_empty());
     assert_eq!(DiscoverySource::ConfigDir.as_str(), "config_dir");
     assert_eq!(DiscoverySource::Process.as_str(), "process");
