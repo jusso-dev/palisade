@@ -1507,6 +1507,103 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Rotate the signing secret, keeping the old one valid for an overlap window",
         access: perm("webhook.manage"),
     },
+    // ITSM ticketing integration via REST (#203)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/itsm/connectors",
+        summary: "List ITSM connector definitions",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/connectors",
+        summary: "Create an ITSM connector from a JSON or YAML definition",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/itsm/connectors/{id}",
+        summary: "Get an ITSM connector definition",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/integrations/itsm/connectors/{id}",
+        summary: "Replace an ITSM connector definition",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/integrations/itsm/connectors/{id}",
+        summary: "Delete an ITSM connector; ticket links are kept",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/itsm/examples",
+        summary: "List the shipped example ITSM connector definitions",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/validate",
+        summary: "Validate an ITSM connector definition without saving it",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/connectors/{id}/test",
+        summary: "Dry-run an ITSM connector: render every request without sending",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/connectors/{id}/tickets",
+        summary: "Create or update the ticket for a Palisade object (idempotent)",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/connectors/{id}/poll",
+        summary: "Poll open tickets now and apply ticket-driven approval decisions",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/connectors/{id}/inbound",
+        summary: "Receive an HMAC-signed ticket state callback from the ITSM",
+        access: RouteAccess::Public,
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/itsm/links",
+        summary: "List ticket links with their sync state and errors",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/itsm/settings",
+        summary: "Get the tenant's ticket reference and post-request URL settings",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/integrations/itsm/settings",
+        summary: "Replace the tenant's ticket reference and post-request URL settings",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/references/validate",
+        summary: "Check a ticket reference against the ITSM for a change that may require one",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/itsm/post-request-url",
+        summary: "Render the tray's post-request URL and record the request",
+        access: perm("integration.view"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -1659,6 +1756,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::api_auth::routes::routes())
         .merge(crate::webhooks::routes::routes())
         .merge(crate::alerting::routes::routes())
+        .merge(crate::itsm::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
@@ -2752,7 +2850,8 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/compliance/attestations"
             | "/api/v1/api-clients"
             | "/api/v1/tokens"
-            | "/api/v1/webhooks",
+            | "/api/v1/webhooks"
+            | "/api/v1/integrations/itsm/connectors",
         ) => ("201", "Created"),
         (
             "DELETE",
@@ -2765,7 +2864,8 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/identity/connections/{id}"
             | "/api/v1/api-clients/{id}"
             | "/api/v1/tokens/{id}"
-            | "/api/v1/webhooks/{id}",
+            | "/api/v1/webhooks/{id}"
+            | "/api/v1/integrations/itsm/connectors/{id}",
         ) => ("204", "No Content"),
         _ => ("200", "Success"),
     }
@@ -8023,6 +8123,9 @@ mod tests {
                                 | "/api/v1/openapi.json"
                                 | "/api/v1/auth/login"
                                 | "/api/v1/oauth/token"
+                                // Authenticated by the connector's HMAC
+                                // signature, not a Palisade credential.
+                                | "/api/v1/integrations/itsm/connectors/{id}/inbound"
                         ),
                         "unexpected public route {}",
                         route.path

@@ -1,0 +1,89 @@
+# Example ITSM connector: a table-style REST API (#203).
+#
+# Records live in tables under /api/table/<table>; reads return
+# {"result": {...}} and searches return {"result": [...]}. Copy this file,
+# point base_url at your instance and create the secrets it names.
+id: table-api
+name: Table-style ITSM
+description: Requested-item tickets in a table-style REST API, with ticket-driven approvals.
+base_url: https://itsm.example.com/api
+auth:
+  type: basic
+  username: palisade-integration
+  password_ref: itsm.table.password
+create:
+  method: POST
+  path: /table/requested_item
+  body: |
+    {
+      "short_description": "Palisade {{data.action_type}} request: {{data.file.name}} on {{data.computer.hostname}}",
+      "description": "{{data.justification | truncate(2000)}}",
+      "requested_for": "{{data.requestor.email}}",
+      "category": "security",
+      "correlation_id": "{{data.correlation_id}}",
+      "u_palisade_link": "{{data.console_url}}",
+      "u_requested_scope": "{{data.requested.scope}}",
+      "u_requested_duration": "{{data.requested.duration_secs}}",
+      "u_sha256": "{{data.file.sha256}}"
+    }
+update:
+  method: PATCH
+  path: /table/requested_item/{{data.ticket.id | urlencode}}
+  body: |
+    {
+      "u_palisade_decision": "{{data.decision.outcome}}",
+      "u_palisade_approver": "{{data.decision.approver}}",
+      "u_palisade_expires_at": "{{data.decision.expires_at}}",
+      "work_notes": "Palisade decision: {{data.decision.outcome}}. {{data.decision.comment | truncate(1000)}}"
+    }
+get:
+  method: GET
+  path: /table/requested_item/{{data.ticket.id | urlencode}}
+search:
+  method: GET
+  path: /table/requested_item?correlation_id={{data.correlation_id | urlencode}}&limit=1
+comment:
+  method: PATCH
+  path: /table/requested_item/{{data.ticket.id | urlencode}}
+  body: '{"comments": "{{data.comment | truncate(4000)}}"}'
+response:
+  id: $.result.id
+  number: $.result.number
+  url: $.result.link
+  state: $.result.approval
+  search_id: $.result[0].id
+state_map:
+  requested: pending
+  not yet requested: pending
+  approved: approved
+  fulfilled: approved
+  rejected: denied
+  cancelled: cancelled
+  withdrawn: cancelled
+field_map:
+  approver: $.result.approver.name
+  duration: $.result.u_approved_duration
+  scope: $.result.u_approved_scope
+  created_at: $.result.created_on
+  comments: $.result.comment_list
+  comment_id: $.id
+  comment_text: $.value
+poll_interval_secs: 60
+triggers:
+  - approval_created
+  - approval_decided
+  - alert_created
+  - maintenance_window_opened
+  - exception_expiring
+ticket_driven_approvals: true
+comment_sync: true
+allowed_reference_states:
+  - approved
+  - fulfilled
+cutoff_created_at: "2026-01-01T00:00:00Z"
+representative_service_user: palisade-integration
+webhook_inbound:
+  secret_ref: itsm.table.inbound
+  scheme: palisade_v1
+  ticket_id: $.record.id
+  state: $.record.approval

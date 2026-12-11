@@ -1236,9 +1236,36 @@ async fn serve_async(config: Config) -> ExitCode {
         }
     };
 
+    // ITSM ticketing (#203): SSRF-checked egress with TLS validation always
+    // on, secrets from `PALISADE_<NAME>` variables, and the jittered poller.
+    let itsm_worker = match crate::notify::channels::tls_client_config(true, &[]) {
+        Ok(tls) => {
+            mgmt_state.itsm.attach_network(
+                std::sync::Arc::new(crate::notify::channels::HyperTransport::new(
+                    std::sync::Arc::new(crate::notify::channels::TcpConnector::default()),
+                    tls,
+                )),
+                std::sync::Arc::new(crate::notify::egress::SystemResolver),
+                std::sync::Arc::new(crate::itsm::engine::EnvSecrets),
+                Some(std::sync::Arc::new(crate::itsm::engine::HyperMtlsFactory)),
+            );
+            Some(tokio::spawn(crate::itsm::routes::run_poller(
+                mgmt_state.clone(),
+                std::time::Duration::from_secs(10),
+            )))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "ITSM ticketing disabled: no usable TLS roots");
+            None
+        }
+    };
+
     signals.next().await;
     tracing::info!("shutdown signal received");
     governance_sweeper.abort();
+    if let Some(w) = itsm_worker {
+        w.abort();
+    }
     if let Some(w) = webhook_worker {
         w.abort();
     }

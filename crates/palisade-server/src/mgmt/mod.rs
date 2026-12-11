@@ -147,6 +147,9 @@ pub struct MgmtState {
     pub siem_export: Arc<crate::siem_export::SiemExportStore>,
     /// Alert and response rules engine, alerts and incidents (#201).
     pub alerting: Arc<crate::alerting::AlertingService>,
+    /// ITSM ticketing connectors, ticket links and ticket-driven
+    /// approvals (#203).
+    pub itsm: Arc<crate::itsm::ItsmService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -230,6 +233,7 @@ impl MgmtState {
             webhooks,
             siem_export: Arc::new(new_siem_export_store()),
             alerting: Arc::new(crate::alerting::AlertingService::default()),
+            itsm: Arc::new(crate::itsm::ItsmService::new()),
         }
     }
 
