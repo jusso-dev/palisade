@@ -2216,6 +2216,394 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Render the tray's post-request URL and record the request",
         access: perm("integration.view"),
     },
+    // Developer device profiles & audited developer mode (#163)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-mode/profiles",
+        summary: "List tenant developer device profiles",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/dev-mode/profiles/{id}",
+        summary: "Lint and upsert a tenant developer device profile",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-mode/status",
+        summary: "List active, pending, and suspended developer mode sessions",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/request",
+        summary: "Request or activate a session-scoped developer mode window",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/sessions/{id}/approve",
+        summary: "Approve a pending developer mode session request",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/sessions/{id}/renew",
+        summary: "Renew an active developer mode session with fresh justification",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/sessions/{id}/end",
+        summary: "End a developer mode session and record final match count",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/sessions/{id}/suspend",
+        summary: "Suspend a developer mode session due to high device risk",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-mode/history",
+        summary: "List per-user and per-device developer mode session history",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-mode/top-binaries",
+        summary: "List top binaries allowed by developer allowances for rule promotion",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/allow-events",
+        summary: "Record an unsampled developer-allowance execution event",
+        access: perm("elevation.manage_policy"),
+    },
+    // Internal code-signing CA and signing service (#166)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/ca",
+        summary: "Get code-signing CA hierarchy status, warnings, and renewal reminders",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/ca",
+        summary: "Create a Palisade-managed code-signing CA hierarchy with encrypted offline root export",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/ca/import",
+        summary: "Import an external code-signing CA chain or generate a PKCS#10 CSR",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/ca/csrs/{id}/complete",
+        summary: "Complete a pending external-PKI CSR with a signed certificate",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/certs",
+        summary: "List code-signing certificates and renewal reminders",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/certs",
+        summary: "Issue a code-signing, policy-signing, catalog-signing, or TSA certificate",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/certs/{id}/renew",
+        summary: "Re-key renew a signing certificate while preserving stable subject CN and O",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/certs/{id}/revoke",
+        summary: "Revoke a signing certificate with optional revoked_after cutoff semantics",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/crl",
+        summary: "Fetch the signed X.509v2 CRL and offline policy-bundle revocations",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/tsa/timestamp",
+        summary: "Issue a verifiable RFC 3161-style signed timestamp token",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/jobs",
+        summary: "List signing jobs",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/jobs",
+        summary: "Submit a signing job (full artefact, digest-only, or catalog hash list)",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/jobs/{id}",
+        summary: "Get details of a signing job",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/jobs/{id}/approve",
+        summary: "Second-person approve a pending release-tier signing job",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/jobs/{id}/reject",
+        summary: "Reject a pending release-tier signing job",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/artefacts/{id}",
+        summary: "Look up signed artefacts in inventory by pre-sign or post-sign SHA-256 hash",
+        access: perm("audit.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/signing/audit",
+        summary: "Query the append-only hash-chained signing audit log and chain verification",
+        access: perm("audit.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/signing/trust-rules/preview",
+        summary: "Preview publisher+product Palisade and OS-native RSA-only trust rules",
+        access: perm("policy.view"),
+    },
+    // CI build signing and auto-trust (#167)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/oidc-providers",
+        summary: "List CI OIDC workload identity providers",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/oidc-providers",
+        summary: "Create or update a CI OIDC workload identity provider",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/ci-signing/oidc-providers/{id}",
+        summary: "Delete a CI OIDC workload identity provider",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/claim-mappings",
+        summary: "List CI OIDC claim mapping rules",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/claim-mappings",
+        summary: "Create or update a CI OIDC claim mapping rule",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/ci-signing/claim-mappings/{id}",
+        summary: "Delete a CI OIDC claim mapping rule",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/certs",
+        summary: "List registered build-signing certificates",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/certs",
+        summary: "Register or update a build-signing certificate",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/sources",
+        summary: "List trusted_build_source policy objects",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/sources",
+        summary: "Create or update a trusted_build_source policy object",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/ci-signing/sources/{id}",
+        summary: "Delete a trusted_build_source policy object",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/submit",
+        summary: "Submit a CI build signing job and provenance statement",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/verify",
+        summary: "Verify artefact signature, revocation status, provenance, and ring trust",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/releases",
+        summary: "List tracked CI signed releases",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/releases/promote",
+        summary: "Promote a signed release to a deployment ring",
+        access: perm("deploy.execute"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/releases/revoke",
+        summary: "Issue an emergency deny-wins revocation for a build artefact or version",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/summary",
+        summary: "Get the Build trust observability summary",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/alerts",
+        summary: "List CI build-signing anomaly alerts",
+        access: perm("policy.view"),
+    },
+    // Developer workstation exemptions, risk trade-off table, campaigns & E17 evidence (#172)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/risk-table",
+        summary: "Get the machine-readable developer risk trade-off table",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions",
+        summary: "List tenant developer workstation exceptions",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions",
+        summary: "Create or auto-draft a developer workstation exception",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/{id}",
+        summary: "Get a single developer workstation exception",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/dev-exceptions/{id}",
+        summary: "Update a draft or pending developer workstation exception",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/{id}/submit",
+        summary: "Submit a draft developer exception for authority approval",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/{id}/approve",
+        summary: "Approve a developer exception and accept residual risk (review_by <= 365 days)",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/{id}/retire",
+        summary: "Permanently retire a developer workstation exception",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/expiry-sweep",
+        summary: "Run pre-expiry (30/7/1-day) alerting and automatic expiry sweep",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/alerts",
+        summary: "List pre-expiry and expiry alerts and events for developer exceptions",
+        access: perm("audit.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/unused-scan",
+        summary: "Flag active developer exceptions with zero hits in N days (default 60) for retirement",
+        access: perm("compliance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/campaigns",
+        summary: "List annual ISM-1582 developer-exception review campaigns",
+        access: perm("compliance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/campaigns",
+        summary: "Create an annual ISM-1582 developer-exception review campaign with 90-day usage stats",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/campaigns/{id}",
+        summary: "Get one ISM-1582 developer-exception review campaign",
+        access: perm("compliance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/campaigns/{id}/decide",
+        summary: "Record an attest, renew, or retire decision on a campaign item",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/evidence/e17",
+        summary: "Generate the E17 Developer workstations evidence pack section from live state",
+        access: perm("compliance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/evidence/e17",
+        summary: "Generate the E17 Developer workstations evidence pack section from a supplied snapshot",
+        access: perm("compliance.view"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -2375,6 +2763,10 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::approval_channels::routes::routes())
         .merge(crate::self_service::routes::routes())
         .merge(crate::itsm::routes::routes())
+        .merge(crate::dev_mode::routes::routes())
+        .merge(crate::signing_ca::routes::routes())
+        .merge(crate::ci_signing::routes::routes())
+        .merge(crate::dev_exceptions::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
@@ -3474,7 +3866,13 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/approvals/channels/push/subscriptions"
             | "/api/v1/self-service/items"
             | "/api/v1/self-service/requests"
-            | "/api/v1/integrations/itsm/connectors",
+            | "/api/v1/integrations/itsm/connectors"
+            | "/api/v1/ci-signing/oidc-providers"
+            | "/api/v1/ci-signing/claim-mappings"
+            | "/api/v1/ci-signing/certs"
+            | "/api/v1/ci-signing/sources"
+            | "/api/v1/ci-signing/submit"
+            | "/api/v1/ci-signing/releases/revoke",
         ) => ("201", "Created"),
         (
             "DELETE",
@@ -3490,7 +3888,10 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/webhooks/{id}"
             | "/api/v1/approvals/channels/integrations/{id}"
             | "/api/v1/approvals/channels/push/subscriptions/{id}"
-            | "/api/v1/integrations/itsm/connectors/{id}",
+            | "/api/v1/integrations/itsm/connectors/{id}"
+            | "/api/v1/ci-signing/oidc-providers/{id}"
+            | "/api/v1/ci-signing/claim-mappings/{id}"
+            | "/api/v1/ci-signing/sources/{id}",
         ) => ("204", "No Content"),
         _ => ("200", "Success"),
     }
