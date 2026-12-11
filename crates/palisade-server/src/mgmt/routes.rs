@@ -717,6 +717,121 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Revoke an armed install session",
         access: perm("approval.reject"),
     },
+    // Multi-channel approvals (#144)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/config",
+        summary: "Get the tenant's approval-channel configuration",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/approvals/channels/config",
+        summary: "Replace the tenant's approval-channel configuration",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/integrations",
+        summary: "List team-chat and inbound approval integrations (secrets redacted)",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/integrations",
+        summary: "Create an approval integration; returns the signing secret once",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/approvals/channels/integrations/{id}",
+        summary: "Delete an approval integration and its chat account links",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/integrations/{id}/card",
+        summary: "Render a team-chat approval card for a request",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/decisions",
+        summary: "List decisions made through approval channels",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/offer/{id}",
+        summary: "Get the caller's quick-decision offer for a request",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/email/{id}/links",
+        summary: "Issue signed single-use email approval links for one approver",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/email/inspect",
+        summary: "Read an email approval link for the confirmation page without changing state",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/email/redeem",
+        summary: "Redeem an email approval link as the signed-in bound approver",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/chat/{id}/callback",
+        summary: "HMAC-signed team-chat card callback (button press or account link)",
+        access: RouteAccess::Public,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/chat/{id}/link/confirm",
+        summary: "Confirm a team-chat account link code from a console session",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/mobile/queue",
+        summary: "Mobile approval queue with quick-decision offers",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/mobile/{id}/decide",
+        summary: "Quick decision from the mobile web app",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/approvals/channels/push/subscriptions",
+        summary: "List the caller's web push subscriptions",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/push/subscriptions",
+        summary: "Register a web push subscription",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/approvals/channels/push/subscriptions/{id}",
+        summary: "Remove a web push subscription",
+        access: perm("approval.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/approvals/channels/inbound/{id}",
+        summary: "HMAC-signed inbound approval webhook with idempotency key",
+        access: RouteAccess::Public,
+    },
     // M2 Controls: Override Codes, Windows, Exceptions, Updaters, Branding & Messages
     RouteSpec {
         method: "GET",
@@ -1649,6 +1764,7 @@ pub fn router(state: MgmtState) -> Router {
         .route("/api/v1/health/server/{id}/mute", post(server_health_mute))
         .route("/api/v1/stream", get(crate::console::sse_stream))
         .merge(super::approvals::routes())
+        .merge(crate::approval_channels::routes::routes())
         .merge(super::m2_controls::routes())
         .merge(super::osquery::routes())
         .merge(crate::governance::routes::routes())
@@ -2752,7 +2868,10 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/compliance/attestations"
             | "/api/v1/api-clients"
             | "/api/v1/tokens"
-            | "/api/v1/webhooks",
+            | "/api/v1/webhooks"
+            | "/api/v1/approvals/channels/integrations"
+            | "/api/v1/approvals/channels/email/{id}/links"
+            | "/api/v1/approvals/channels/push/subscriptions",
         ) => ("201", "Created"),
         (
             "DELETE",
@@ -2765,7 +2884,9 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/identity/connections/{id}"
             | "/api/v1/api-clients/{id}"
             | "/api/v1/tokens/{id}"
-            | "/api/v1/webhooks/{id}",
+            | "/api/v1/webhooks/{id}"
+            | "/api/v1/approvals/channels/integrations/{id}"
+            | "/api/v1/approvals/channels/push/subscriptions/{id}",
         ) => ("204", "No Content"),
         _ => ("200", "Success"),
     }
@@ -8023,6 +8144,8 @@ mod tests {
                                 | "/api/v1/openapi.json"
                                 | "/api/v1/auth/login"
                                 | "/api/v1/oauth/token"
+                                | "/api/v1/approvals/channels/chat/{id}/callback"
+                                | "/api/v1/approvals/channels/inbound/{id}"
                         ),
                         "unexpected public route {}",
                         route.path

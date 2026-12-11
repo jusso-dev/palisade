@@ -4,6 +4,7 @@
 pub mod alerting;
 pub mod analytics;
 pub mod api_auth;
+pub mod approval_channels;
 pub mod apps;
 pub mod baseline;
 pub mod catalogue;

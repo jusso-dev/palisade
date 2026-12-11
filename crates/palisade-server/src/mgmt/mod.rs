@@ -147,6 +147,9 @@ pub struct MgmtState {
     pub siem_export: Arc<crate::siem_export::SiemExportStore>,
     /// Alert and response rules engine, alerts and incidents (#201).
     pub alerting: Arc<crate::alerting::AlertingService>,
+    /// Multi-channel approvals: email links, mobile web app, team-chat
+    /// cards and the inbound approval webhook (#144).
+    pub approval_channels: Arc<crate::approval_channels::ApprovalChannelService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -230,6 +233,7 @@ impl MgmtState {
             webhooks,
             siem_export: Arc::new(new_siem_export_store()),
             alerting: Arc::new(crate::alerting::AlertingService::default()),
+            approval_channels: Arc::new(crate::approval_channels::ApprovalChannelService::default()),
         }
     }
 
