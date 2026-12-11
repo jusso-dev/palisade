@@ -171,6 +171,11 @@
         };
         window.addEventListener("pagehide", closeStream);
         window.addEventListener("beforeunload", closeStream);
+        window.addEventListener("pageshow", function (ev) {
+          if (ev.persisted) {
+            initLiveUpdates();
+          }
+        });
         return;
       } catch (_err) {
         /* Fall through to polling */

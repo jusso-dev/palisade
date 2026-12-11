@@ -103,3 +103,9 @@ allow-prefix docs/on-prem/ Platform-specific on-premises hosting guides (RHEL 9 
 allow-prefix docs/design/ Kelpie-branded PDF and Word document styling assets
 allow-prefix tools/docs/ Branded documentation build tooling
 allow-prefix docs/screenshots/ Rendered console PNG screenshots (binary raster images whose compressed byte streams can match short ASCII words by chance)
+allow docs/architecture/diagrams/export/01-system-architecture.png Binary PNG export (source .py, .drawio and .svg remain scanned)
+allow docs/architecture/diagrams/export/02-enforcement-and-containment.png Binary PNG export (source .py, .drawio and .svg remain scanned)
+allow docs/architecture/diagrams/export/03-elevation-and-developer-trust.png Binary PNG export (source .py, .drawio and .svg remain scanned)
+allow docs/architecture/diagrams/export/04-policy-as-code-and-gitops.png Binary PNG export (source .py, .drawio and .svg remain scanned)
+allow docs/architecture/diagrams/export/05-stride-threat-model.png Binary PNG export (source .py, .drawio and .svg remain scanned)
+allow docs/architecture/diagrams/export/06-bypass-attack-trees.png Binary PNG export (source .py, .drawio and .svg remain scanned)

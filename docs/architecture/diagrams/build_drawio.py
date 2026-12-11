@@ -804,12 +804,12 @@ def page_policy_as_code() -> Page:
 def page_stride_threat_model() -> Page:
     p = Page("p5", "05 STRIDE Threat Model", 1520, 900)
     p.header_bar(
-        "Palisade — STRIDE Threat Model & Trust Boundaries (TB-1 to TB-7)",
-        "Mapped directly to docs/security/threat-model.md threat IDs (T-drv, T-agent, T-store, T-api, T-console, T-db, T-sign, T-int, T-ci)",
+        "Palisade — STRIDE Threat Model & Trust Boundaries (TB-01 to TB-14)",
+        "Mapped to docs/security/threat-model.md threat tables (T-driver, T-agent, T-cache, T-api, T-console, T-db, T-signer, T-integ, T-ci)",
     )
 
-    # Top-left: TB-1 Endpoint User / Local Admin vs Privileged Agent
-    p.zone(24, 80, 456, 392, "TB-1 & TB-2: Endpoint Trust Boundaries", "Untrusted Local User / Admin vs SYSTEM Agent & Kernel Mode", Z_RED, dashed=True, title_colour=THREAT, tag="TB-1 / TB-2", tag_colour=THREAT)
+    # Top-left: TB-01 & TB-02 Endpoint Trust Boundaries (canonical threat-model IDs)
+    p.zone(24, 80, 456, 392, "TB-01 & TB-02: Endpoint Trust Boundaries", "User/Admin vs LocalSystem Agent (TB-02) & Kernel Boundary (TB-01)", Z_RED, dashed=True, title_colour=THREAT, tag="TB-01 / TB-02", tag_colour=THREAT)
 
     u_actor = p.card(42, 160, 198, 124, "Endpoint Actor (Untrusted)", (
         "Standard user OR compromised",
@@ -827,20 +827,20 @@ def page_stride_threat_model() -> Page:
         "Caller SID/token check on IPC",
     ), accent=MTLS, stroke=MTLS)
 
-    krn_box = p.card(42, 318, 422, 138, "TB-2: Kernel Boundary (OS-Native CI + Optional palisade-driver)", (
+    krn_box = p.card(42, 318, 422, 138, "TB-01: Kernel Boundary (OS-Native CI + Optional palisade-driver)", (
         "• OS-Native CI enforces baseline allowlist even if PalisadeAgent stops or crashes",
         "• \\PalisadePort ALPC enforces SYSTEM-only ACL + bounded message framing",
         "• Anti-TOCTOU section-sync handle verification + canonical NT path & reparse checks",
         "• HVCI-compatible, signed ELAM/Minifilter, zero kernel network parsing",
     ), accent=AMBER, stroke=AMBER)
 
-    # Threat badges cleanly positioned in dedicated badge row
+    # Threat badges matching exact docs/security/threat-model.md prefixes
     p.badge(42, 134, "T-agent-01..08", THREAT, w=98)
-    p.badge(148, 134, "T-store-01..05", THREAT, w=98)
-    p.badge(370, 294, "T-drv-01..06", THREAT, w=92)
+    p.badge(148, 134, "T-cache-01..05", THREAT, w=98)
+    p.badge(362, 294, "T-driver-01..06", THREAT, w=102)
 
-    # Center: TB-3 & TB-4 Network & Server Control Plane
-    p.zone(504, 80, 520, 392, "TB-3 & TB-4: Network & Server Control Plane", "Agent mTLS (:8444) · Admin HTTPS (:8443) · Dual-Surface Isolation", Z_BLUE, dashed=True, title_colour=BRAND_DEEP, tag="TB-3 / TB-4", tag_colour=BRAND)
+    # Center: TB-04 & TB-05 Network & Server Control Plane
+    p.zone(504, 80, 520, 392, "TB-04 & TB-05: Network & Server Control Plane", "Agent mTLS (:8444) · Admin HTTPS (:8443) · Dual-Surface Isolation", Z_BLUE, dashed=True, title_colour=BRAND_DEEP, tag="TB-04 / TB-05", tag_colour=BRAND)
 
     srv_agt = p.card(522, 160, 232, 134, "Agent mTLS Surface (:8444)", (
         "rustls asd-strict TLS 1.3 only",
@@ -868,10 +868,10 @@ def page_stride_threat_model() -> Page:
     p.badge(522, 134, "T-api-01..15", THREAT, w=90)
     p.badge(774, 134, "T-console-01..06", THREAT, w=110)
 
-    # Right: TB-5 & TB-6 Data, PKI & Release Supply Chain
-    p.zone(1048, 80, 448, 392, "TB-5 & TB-6: Data, PKI & Supply Chain", "Database Isolation · Offline Root CA · TUF Releases", Z_AMBER, dashed=True, title_colour=AMBER, tag="TB-5 / TB-6", tag_colour=AMBER)
+    # Right: TB-06, TB-07 & TB-09..14 Data, PKI & Release Supply Chain
+    p.zone(1048, 80, 448, 392, "TB-06, TB-07 & TB-11..13: Data, PKI & Supply Chain", "Database Isolation · Offline Root CA · TUF Releases", Z_AMBER, dashed=True, title_colour=AMBER, tag="TB-06..13", tag_colour=AMBER)
 
-    db_box = p.card(1066, 160, 200, 134, "TB-5: PostgreSQL 16", (
+    db_box = p.card(1066, 160, 200, 134, "TB-06: PostgreSQL 16", (
         "TLS verify-full (private net)",
         "Two-role split: owner vs app",
         "FORCE ROW LEVEL SECURITY",
@@ -879,7 +879,7 @@ def page_stride_threat_model() -> Page:
         "Legal holds block premature purge",
     ), accent=MTLS, stroke=MTLS)
 
-    pki_box = p.card(1280, 160, 198, 134, "TB-6: Offline Root & Signer", (
+    pki_box = p.card(1280, 160, 198, 134, "TB-07: Offline Root & Signer", (
         "Air-gapped Root CA ceremony",
         "Online Issuing CA (short-lived)",
         "Separate Policy & Unlock keys",
@@ -887,7 +887,7 @@ def page_stride_threat_model() -> Page:
         "Key-compromise rotation runbook",
     ), accent=PKI, stroke=PKI)
 
-    ci_box = p.card(1066, 318, 412, 138, "TB-6b: CI & TUF Release Pipeline (GitHub-Hosted Only)", (
+    ci_box = p.card(1066, 318, 412, 138, "TB-11..13: CI & TUF Release Pipeline (GitHub-Hosted Only)", (
         "• cargo-deny + cargo-audit + cargo-vet supply-chain lockfile verification",
         "• Zero unsafe core policy + 5 fuzz targets + gitleaks secret scanning",
         "• TUF-style signed release metadata (root -> targets -> snapshot -> timestamp)",
@@ -895,11 +895,11 @@ def page_stride_threat_model() -> Page:
     ), accent=OK, stroke=OK)
 
     p.badge(1066, 134, "T-db-01..05", THREAT, w=86)
-    p.badge(1280, 134, "T-sign-01..05", THREAT, w=96)
+    p.badge(1280, 134, "T-signer-01..05", THREAT, w=104)
     p.badge(1392, 294, "T-ci-01..05", THREAT, w=86)
 
-    # Bottom row: TB-7 External Integrations + STRIDE Summary Matrix
-    p.zone(24, 492, 456, 338, "TB-7: Outbound Integrations & Privacy", "SSRF, credential leakage & untrusted downstream", Z_VIOLET, dashed=True, title_colour=SEC, tag="TB-7", tag_colour=SEC)
+    # Bottom row: TB-08..10 External Integrations & Privacy + STRIDE Summary Matrix
+    p.zone(24, 492, 456, 338, "TB-08 & TB-09: Outbound Integrations & Privacy", "SSRF, credential leakage & untrusted downstream (incl. TB-14)", Z_VIOLET, dashed=True, title_colour=SEC, tag="TB-08 / TB-09", tag_colour=SEC)
     ext_box = p.card(42, 566, 422, 120, "SIEM, OTLP, Webhooks, ITSM, IdP & GitOps Egress", (
         "• Strict SSRF guard blocks loopback, RFC 1918, link-local & cloud metadata IPs",
         "• Outbound secrets referenced by Vault/KMS secret-ref only (never plaintext logs)",
@@ -912,7 +912,7 @@ def page_stride_threat_model() -> Page:
         "• Privacy export/delete APIs with legal-hold lock & audit trail",
         "• No secrets in URLs, CLI args, crash dumps or fleet evidence bundles",
     ), accent=MTLS, stroke=MTLS)
-    p.badge(42, 540, "T-int-01..06", THREAT, w=90)
+    p.badge(42, 540, "T-integ-01..06", THREAT, w=98)
 
     # STRIDE Matrix table card on bottom right
     p.zone(504, 492, 992, 338, "STRIDE Control Coverage Summary (Per Threat Category)", "Every threat ID in docs/security/threat-model.md maps to code mitigations (`// threat: T-*`) and automated tests", Z_SLATE, tag="STRIDE", tag_colour=INK)
@@ -965,20 +965,20 @@ def page_stride_threat_model() -> Page:
     # Cross-boundary flows
     p.flow(u_actor, agt_box, "IPC", THREAT, exit=(1, 0.5), entry=(0, 0.5))
     p.flow(agt_box, krn_box, "ALPC / CI", PKI, both=True, exit=(0.25, 1), entry=(0.64, 0))
-    p.flow(agt_box, srv_agt, "TB-3 mTLS", MTLS, both=True, exit=(1, 0.5), entry=(0, 0.5))
+    p.flow(agt_box, srv_agt, "TB-04 mTLS", MTLS, both=True, exit=(1, 0.5), entry=(0, 0.5))
     p.flow(srv_agt, srv_eng, "", MTLS, straight=True)
     p.flow(srv_adm, srv_eng, "", SYNC, straight=True)
-    p.flow(srv_eng, db_box, "TB-5 RLS", MTLS, exit=(1, 0.3), entry=(0, 0.5), points=[(1036, 359), (1036, 227)])
+    p.flow(srv_eng, db_box, "TB-06 RLS", MTLS, exit=(1, 0.3), entry=(0, 0.5), points=[(1036, 359), (1036, 227)])
     p.flow(pki_box, srv_eng, "Signed", PKI, kind="dashed", exit=(0.5, 1), entry=(0.88, 0), points=[(1379, 306), (948, 306)])
-    p.flow(srv_eng, ext_box, "TB-7 Egress", SEC, kind="dashed", exit=(0.12, 1), entry=(1, 0.35), points=[(580, 480), (492, 480), (492, 608)])
+    p.flow(srv_eng, ext_box, "TB-08 Egress", SEC, kind="dashed", exit=(0.12, 1), entry=(1, 0.35), points=[(580, 480), (492, 480), (492, 608)])
 
     p.legend(848, [
-        (THREAT, "TB-1 Untrusted Endpoint / Threat IDs"),
-        (MTLS, "TB-3 mTLS / TB-5 Postgres RLS"),
-        (SYNC, "TB-4 Admin HTTPS / Console Security"),
-        (PKI, "TB-2 Kernel IPC / TB-6 PKI & Signing"),
-        (SEC, "TB-7 Outbound SSRF & Privacy"),
-        (OK, "Supply Chain & Privilege Hardening"),
+        (THREAT, "TB-02 Endpoint / Threat IDs"),
+        (MTLS, "TB-04 mTLS / TB-06 Postgres RLS"),
+        (SYNC, "TB-05 Admin HTTPS / Console Security"),
+        (PKI, "TB-01 Kernel IPC / TB-07 PKI & Signing"),
+        (SEC, "TB-08/09 Outbound SSRF & Privacy"),
+        (OK, "TB-11..13 Supply Chain & Hardening"),
     ])
     return p
 
@@ -990,7 +990,7 @@ def page_attack_trees() -> Page:
     p = Page("p6", "06 Bypass Attack Trees", 1500, 860)
     p.header_bar(
         "Application Control Bypass Attack Trees & Palisade Mitigations",
-        "Visual summary of AT-01 through AT-19 from docs/security/threat-model.md · Mapped to MITRE ATT&CK techniques & automated verification",
+        "Representative attack trees from AT-01 through AT-19 in docs/security/threat-model.md (see full doc for AT-11 Safe Mode & AT-19 Trust-Source Abuse)",
     )
 
     # Root goal banner

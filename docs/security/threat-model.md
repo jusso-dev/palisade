@@ -213,7 +213,7 @@ source hosting platform and the package registry.
 
 ## Data-flow diagrams
 
-For a high-resolution visual summary of all trust boundaries (`TB-1`–`TB-7`), STRIDE threat IDs, and defence-in-depth controls, see the architecture workbook ([`docs/architecture/diagrams/palisade-architecture.drawio`](../architecture/diagrams/palisade-architecture.drawio)):
+For a high-resolution visual summary of the trust boundaries (`TB-01`–`TB-14`), STRIDE threat IDs, and defence-in-depth controls, see the architecture workbook ([`docs/architecture/diagrams/palisade-architecture.drawio`](../architecture/diagrams/palisade-architecture.drawio)):
 
 ![Palisade STRIDE Threat Model and Trust Boundaries](../architecture/diagrams/export/05-stride-threat-model.svg)
 

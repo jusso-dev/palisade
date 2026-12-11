@@ -22,7 +22,7 @@ See also: [Crate map](../book/src/reference/generated/crates.md), [Workspace rul
 
 ## 2. Pre-Execution Enforcement, Script Control & Application Containment
 
-Every execution, library load, driver load, or script invocation flows through shared pure-Rust `palisade-fileid` (Authenticode, PageHash, canonical NT path hygiene, reparse-point/junction/ADS rejection, Mark-of-the-Web origin) and `palisade-policy` (deterministic precedence per [ADR 0004](../adr/0004-default-rule-precedence-model.md) plus containment and explainable decision traces).
+Baseline allowlisting is enforced directly by Windows' compiled native Code Integrity / rule-collection policy in kernel mode, so it continues enforcing even if `palisade-agent` stops or crashes ([ADR 0002](../adr/0002-enforcement-strategy.md), [ADR 0012](../adr/0012-fail-open-vs-fail-closed-defaults.md)). For richer runtime decisions handled by the agent, optional minifilter driver (`palisade-driver`), and script adapters, evaluation flows through shared pure-Rust `palisade-fileid` (Authenticode, PageHash, canonical NT path hygiene, reparse-point/junction/ADS rejection, Mark-of-the-Web origin) and `palisade-policy` (deterministic precedence per [ADR 0004](../adr/0004-default-rule-precedence-model.md) plus containment and explainable decision traces).
 
 ![Pre-Execution Enforcement, Script Control and Application Containment Pipeline](diagrams/export/02-enforcement-and-containment.svg)
 
@@ -46,7 +46,7 @@ Policies can be authored declaratively in Git, checked against 52 static lint ru
 
 ## 5. STRIDE Threat Model & Bypass Attack Trees
 
-Every trust boundary (`TB-1` through `TB-7`), STRIDE threat ID (`T-drv-*`, `T-agent-*`, `T-store-*`, `T-api-*`, `T-console-*`, `T-db-*`, `T-sign-*`, `T-int-*`, `T-ci-*`), and application control bypass attack tree (`AT-01` through `AT-19`) is documented in full in the [Palisade Threat Model](../security/threat-model.md).
+Every trust boundary (`TB-01` through `TB-14`), STRIDE threat ID (`T-driver-*`, `T-agent-*`, `T-cache-*`, `T-api-*`, `T-console-*`, `T-db-*`, `T-signer-*`, `T-integ-*`, `T-ci-*`), and application control bypass attack tree (`AT-01` through `AT-19`) is documented in full in the [Palisade Threat Model](../security/threat-model.md).
 
 ![Palisade STRIDE Threat Model and Trust Boundaries](diagrams/export/05-stride-threat-model.svg)
 

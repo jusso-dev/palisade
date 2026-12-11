@@ -184,53 +184,77 @@ async function launchBrowser(opts) {
     "about:blank",
   ];
   const proc = spawn(chromeBin, args, { stdio: ["ignore", "pipe", "pipe"] });
-  let stderrBuf = "";
-  const wsEndpoint = await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      reject(new Error(`Timed out starting Chrome. stderr: ${stderrBuf.slice(-400)}`));
-    }, 15_000);
-    proc.stderr.on("data", (chunk) => {
-      stderrBuf += chunk.toString("utf8");
-      const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (m) {
-        clearTimeout(timeout);
-        resolve(m[1]);
-      }
-    });
-    proc.once("exit", (code) => {
-      clearTimeout(timeout);
-      reject(new Error(`Chrome exited early (${code}). stderr: ${stderrBuf.slice(-400)}`));
+  let exited = false;
+  const exitPromise = new Promise((resolve) => {
+    proc.once("exit", () => {
+      exited = true;
+      resolve();
     });
   });
 
-  const debugBase = wsEndpoint.replace(/^ws:/, "http:").replace(/\/devtools\/.*$/, "");
-  const targetsResp = await fetch(`${debugBase}/json/list`);
-  const targets = await targetsResp.json();
-  const pageTarget = targets.find((t) => t.type === "page") || targets[0];
-  if (!pageTarget || !pageTarget.webSocketDebuggerUrl) {
-    throw new Error("Could not find Chrome page debugging target");
+  async function terminateChrome() {
+    if (!exited) {
+      proc.kill("SIGTERM");
+      await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 500))]);
+    }
+    if (!exited) {
+      proc.kill("SIGKILL");
+      await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 500))]);
+    }
+    rmSync(userDataDir, { recursive: true, force: true });
   }
 
-  const cdp = new CdpClient(pageTarget.webSocketDebuggerUrl);
-  await cdp.connect();
-  await cdp.send("Page.enable");
-  await cdp.send("Runtime.enable");
-  await cdp.send("Network.enable");
-  await cdp.send("Emulation.setDeviceMetricsOverride", {
-    width: opts.viewportWidth,
-    height: opts.viewportHeight,
-    deviceScaleFactor: 2,
-    mobile: false,
-  });
+  let cdp = null;
+  try {
+    let stderrBuf = "";
+    const wsEndpoint = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        reject(new Error(`Timed out starting Chrome. stderr: ${stderrBuf.slice(-400)}`));
+      }, 15_000);
+      proc.stderr.on("data", (chunk) => {
+        stderrBuf += chunk.toString("utf8");
+        const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timeout);
+          resolve(m[1]);
+        }
+      });
+      proc.once("exit", (code) => {
+        clearTimeout(timeout);
+        reject(new Error(`Chrome exited early (${code}). stderr: ${stderrBuf.slice(-400)}`));
+      });
+    });
+
+    const debugBase = wsEndpoint.replace(/^ws:/, "http:").replace(/\/devtools\/.*$/, "");
+    const targetsResp = await fetch(`${debugBase}/json/list`);
+    const targets = await targetsResp.json();
+    const pageTarget = targets.find((t) => t.type === "page") || targets[0];
+    if (!pageTarget || !pageTarget.webSocketDebuggerUrl) {
+      throw new Error("Could not find Chrome page debugging target");
+    }
+
+    cdp = new CdpClient(pageTarget.webSocketDebuggerUrl);
+    await cdp.connect();
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Network.enable");
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: opts.viewportWidth,
+      height: opts.viewportHeight,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+  } catch (err) {
+    if (cdp) cdp.close();
+    await terminateChrome();
+    throw err;
+  }
 
   return {
     cdp,
     async close() {
       cdp.close();
-      proc.kill("SIGTERM");
-      await new Promise((r) => setTimeout(r, 300));
-      if (!proc.killed) proc.kill("SIGKILL");
-      rmSync(userDataDir, { recursive: true, force: true });
+      await terminateChrome();
     },
   };
 }
@@ -572,14 +596,13 @@ async function run() {
         method: "POST",
         headers: { ...apiAuthHeaders, "Content-Type": "application/json" },
         body: JSON.stringify({
-          policy_yaml: "version: 1\nmode: enforce\nrules: []\n",
+          yaml:
+            'schema_version: "1.0.0"\npolicy:\n  id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f\n  name: E2E Lint Check\n  revision: 1\n  mode: audit\n',
           format: "json",
         }),
       });
-      assert(
-        [200, 400, 422].includes(lint.status),
-        `POST /api/v1/lint unexpected status=${lint.status}`,
-      );
+      assert(lint.status === 200, `POST /api/v1/lint expected 200, got ${lint.status}: ${lint.text}`);
+      assert(lint.json && typeof lint.json === "object", "POST /api/v1/lint returned non-JSON");
 
       const gitops = await apiFetch(opts.baseUrl, "/api/v1/gitops-sources", {
         headers: apiAuthHeaders,
@@ -612,12 +635,16 @@ async function run() {
         method: "POST",
         headers: { ...apiAuthHeaders, "Content-Type": "application/json" },
         body: JSON.stringify({
-          sha256: ["0000000000000000000000000000000000000000000000000000000000000000"],
+          hashes: ["0000000000000000000000000000000000000000000000000000000000000000"],
         }),
       });
       assert(
-        [200, 400, 422].includes(hashes.status),
-        `POST /api/v1/hashes/query unexpected status=${hashes.status}`,
+        hashes.status === 200,
+        `POST /api/v1/hashes/query expected 200, got ${hashes.status}: ${hashes.text}`,
+      );
+      assert(
+        hashes.json && typeof hashes.json === "object",
+        "POST /api/v1/hashes/query returned non-JSON",
       );
     });
 

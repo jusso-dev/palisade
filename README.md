@@ -47,7 +47,7 @@ See the full 6-diagram suite in [docs/architecture/README.md](docs/architecture/
 
 ## Security architecture & STRIDE threat model
 
-Every trust boundary (`TB-1` to `TB-7`), STRIDE threat ID (`T-*`), and application control bypass attack tree (`AT-01` to `AT-19`) is tracked in [docs/security/threat-model.md](docs/security/threat-model.md) and linked directly from code mitigations and tests.
+Every trust boundary (`TB-01` to `TB-14`), STRIDE threat ID (`T-*`), and application control bypass attack tree (`AT-01` to `AT-19`) is tracked in [docs/security/threat-model.md](docs/security/threat-model.md) and linked directly from code mitigations and tests.
 
 ![Palisade STRIDE Threat Model and Trust Boundaries](docs/architecture/diagrams/export/05-stride-threat-model.svg)
 

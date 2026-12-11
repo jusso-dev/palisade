@@ -153,13 +153,14 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
     #[cfg(unix)]
     {
         use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
             .mode(0o600)
             .open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         f.write_all(bytes)?;
         f.flush()
     }
@@ -904,7 +905,7 @@ fn seed_events(state: &MgmtState, root_tid: &str, now: i64) {
         map.insert("publisher".to_owned(), json!(publisher));
         map.insert("parent".to_owned(), json!(parent));
         map.insert("rule".to_owned(), json!(rule));
-        map.insert("policy_revision".to_owned(), json!("v3"));
+        map.insert("policy_revision".to_owned(), json!(3));
         map.insert("command_line".to_owned(), json!(cmdline));
         map.insert(
             "sha256".to_owned(),

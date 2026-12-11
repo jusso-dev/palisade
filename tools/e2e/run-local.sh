@@ -53,7 +53,11 @@ demo_pw="$(python3 -c 'import secrets; print("PalDemo-" + secrets.token_urlsafe(
 echo "[e2e-local] Building palisade-server demo_console example..."
 (cd "$repo_root" && cargo build --locked -p palisade-server --example demo_console)
 
-bin_path="${CARGO_TARGET_DIR:-$repo_root/target}/debug/examples/demo_console"
+target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+if [[ "$target_dir" != /* ]]; then
+  target_dir="$repo_root/$target_dir"
+fi
+bin_path="$target_dir/debug/examples/demo_console"
 
 echo "[e2e-local] Starting ephemeral seeded demo server on 127.0.0.1:${port}..."
 PALISADE_DEMO_PORT="$port" \
