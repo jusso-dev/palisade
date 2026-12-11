@@ -32,6 +32,9 @@ smart-punctuation = false
 
 [output.html.search]
 enable = true
+# Index one search document per page (H1) to keep the search index under
+# mdBook's 10 MiB browser warning threshold across the 133+ reference pages.
+heading-split-level = 1
 
 [output.html.print]
 enable = true
