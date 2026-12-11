@@ -157,6 +157,9 @@ pub struct MgmtState {
     pub privilege_discovery: Arc<crate::privilege_discovery::PrivilegeDiscoveryStore>,
     /// Hash-chained elevation event log, analytics and reports (#162).
     pub elevation_audit: Arc<crate::elevation_audit::ElevationAuditService>,
+    /// Multi-channel approvals: email links, mobile web app, team-chat
+    /// cards and the inbound approval webhook (#144).
+    pub approval_channels: Arc<crate::approval_channels::ApprovalChannelService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -246,6 +249,7 @@ impl MgmtState {
                 crate::privilege_discovery::PrivilegeDiscoveryStore::default(),
             ),
             elevation_audit: Arc::new(crate::elevation_audit::ElevationAuditService::default()),
+            approval_channels: Arc::new(crate::approval_channels::ApprovalChannelService::default()),
         }
     }
 
