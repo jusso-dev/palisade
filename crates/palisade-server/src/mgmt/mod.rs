@@ -165,6 +165,8 @@ pub struct MgmtState {
     /// ITSM ticketing connectors, ticket links and ticket-driven
     /// approvals (#203).
     pub itsm: Arc<crate::itsm::ItsmService>,
+    /// Developer device profiles and audited developer mode sessions (#163).
+    pub dev_mode: Arc<crate::dev_mode::DevModeStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -257,6 +259,7 @@ impl MgmtState {
             approval_channels: Arc::new(crate::approval_channels::ApprovalChannelService::default()),
             self_service: Arc::new(crate::self_service::SelfServiceStore::default()),
             itsm: Arc::new(crate::itsm::ItsmService::new()),
+            dev_mode: Arc::new(crate::dev_mode::DevModeStore::default()),
         }
     }
 
