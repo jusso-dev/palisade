@@ -2185,8 +2185,25 @@ impl RbacStore {
     }
 
     /// Hydrates a persisted role from PostgreSQL into the in-memory RBAC store.
-    pub fn upsert_hydrated_role(&self, role: Role) {
-        self.lock().roles.insert(role.id.clone(), role);
+    ///
+    /// Built-in roles created by an earlier server release can hold a stale
+    /// permission snapshot in PostgreSQL; merge any newly added canonical
+    /// permissions for the matching built-in role so upgrades do not lock out
+    /// existing built-in administrators.
+    pub fn upsert_hydrated_role(&self, mut role: Role) {
+        let mut inner = self.lock();
+        if role.kind == RoleKind::Builtin
+            && let Some(canonical) = inner.roles.values().find(|r| {
+                r.kind == RoleKind::Builtin
+                    && r.id.starts_with("builtin:")
+                    && r.name.eq_ignore_ascii_case(&role.name)
+            })
+        {
+            let mut merged: BTreeSet<String> = role.permissions.into_iter().collect();
+            merged.extend(canonical.permissions.iter().cloned());
+            role.permissions = merged.into_iter().collect();
+        }
+        inner.roles.insert(role.id.clone(), role);
     }
 
     /// Hydrates a persisted role binding from PostgreSQL into the in-memory RBAC store.
@@ -3328,5 +3345,30 @@ mod tests {
         redact_record_fields(&mut row, &ro);
         assert_eq!(row["user_sid"], "[redacted]");
         assert_eq!(row["user_name"], "[redacted]");
+    }
+
+    #[test]
+    fn hydrated_builtin_role_merges_new_canonical_permissions() {
+        let store = RbacStore::default();
+        store.upsert_hydrated_role(Role {
+            id: "01a255bf-4099-7792-a0ef-02c05f07f988".to_owned(),
+            tenant_id: "tenant-a".to_owned(),
+            name: "Super Admin".to_owned(),
+            description: "Hydrated older Super Admin snapshot".to_owned(),
+            kind: RoleKind::Builtin,
+            permissions: vec!["group.view".to_owned()],
+            shareable: false,
+            enabled: true,
+            lock_policy_assignment: false,
+            revision: 1,
+        });
+        let hydrated = store
+            .get_role("01a255bf-4099-7792-a0ef-02c05f07f988")
+            .expect("hydrated role present");
+        let perms = hydrated.perm_set();
+        assert!(perms.contains("group.view"));
+        assert!(perms.contains("osquery.view"));
+        assert!(perms.contains("alert.view"));
+        assert!(perms.contains("alert_rule.manage"));
     }
 }
