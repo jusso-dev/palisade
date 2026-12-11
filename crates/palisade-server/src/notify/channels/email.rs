@@ -441,6 +441,7 @@ impl EmailSender {
         let resp = self
             .http
             .send(HttpRequest {
+                method: hyper::Method::POST,
                 url,
                 target,
                 headers: vec![("Accept".into(), "application/json".into())],
