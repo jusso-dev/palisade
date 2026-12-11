@@ -1148,6 +1148,43 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Send a synthetic event to a syslog destination and report the transport result",
         access: perm("integration.manage"),
     },
+    // OTLP / OpenTelemetry export integration (#200)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/otlp/config",
+        summary: "Read the tenant OTLP/OpenTelemetry exporter configuration (secret references only)",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/integrations/otlp/config",
+        summary: "Update and validate the tenant OTLP/OpenTelemetry exporter configuration",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/otlp/test",
+        summary: "Send a synthetic OTLP log probe to the configured collector",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/otlp/flush",
+        summary: "Flush queued OTLP logs, metrics snapshots, and trace spans for the tenant",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/otlp/metrics",
+        summary: "Inspect the current tenant server OTLP metrics snapshot",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/otlp/status",
+        summary: "Inspect tenant OTLP exporter queue depth, counters, and last error",
+        access: perm("integration.view"),
+    },
     // SIEM export: checkpoint pull, bulk export jobs and destinations (#199)
     RouteSpec {
         method: "GET",
@@ -2767,6 +2804,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::signing_ca::routes::routes())
         .merge(crate::ci_signing::routes::routes())
         .merge(crate::dev_exceptions::routes::routes())
+        .merge(crate::otlp_export::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,

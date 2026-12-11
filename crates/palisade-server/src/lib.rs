@@ -37,6 +37,7 @@ pub mod native_export;
 pub mod net;
 pub mod netobjects;
 pub mod notify;
+pub mod otlp_export;
 pub mod privilege_discovery;
 pub mod problem;
 pub mod recommend;

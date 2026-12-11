@@ -14,6 +14,7 @@ pub mod events;
 pub mod evidence_pack;
 pub mod local;
 pub mod mapping;
+pub mod otlp;
 pub mod pki;
 pub mod policy_bundle;
 pub mod secrets;
