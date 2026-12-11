@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_OUTBOX","MAX_POLICY_EXPIRY_SECS","SERVICE_IDENTITY"],"enum":["ActionSpec","ActionStatus","AgentAction","Verdict"],"fn":["attempt"],"struct":["ActionRecord","ActionRequest","AutomationAudit","GuardrailConfig","Guardrails","OutboxDispatcher"],"trait":["ActionDispatcher"]};

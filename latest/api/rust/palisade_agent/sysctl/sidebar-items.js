@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["EVENT_TYPES"],"fn":["outcome_of","permits"],"mod":["app_kill","eventlog","groups","service","terminate","uninstall"],"struct":["Attempt","MemorySink","Overrides","SysctlEvent"],"trait":["SysctlSink"]};

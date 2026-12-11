@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_BATCH_MAX_BYTES","DEFAULT_BATCH_MAX_EVENTS","DEFAULT_FLUSH_INTERVAL_SECS"],"enum":["AckMode","HostField"],"fn":["envelope","epoch_ms_time","lookup_path"],"struct":["HecConfig","HecSink"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_MEMBERS","MAX_NAME_CHARS","MIN_REFRESH_SECS"],"enum":["DomainPattern","FeedError","FeedPin","TagMember"],"fn":["accept_feed","lint_tag","parse_feed_body","sha256_hex"],"struct":["CompiledTag","Tag","TagFeed"],"type":["SignatureVerifier"]};

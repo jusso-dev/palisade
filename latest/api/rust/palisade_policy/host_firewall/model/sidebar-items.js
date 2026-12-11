@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Direction","EndpointKind","FirewallAction","FirewallMode","FirewallProtocol"],"mod":["limits"],"struct":["Endpoint","FirewallRule","FirewallScope","HostFirewallPolicy"]};

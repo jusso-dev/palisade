@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CONTEXT_SECS","INCIDENT_GROUP_SECS","MAX_ALERTS","MAX_INCIDENTS","MAX_NOTES","MAX_TIMELINE"],"enum":["AlertStatus","BookError","IdSource","IncidentStatus"],"struct":["Alert","AlertBook","Evidence","Incident","Note","RecordOutcome","TimelineEntry"]};

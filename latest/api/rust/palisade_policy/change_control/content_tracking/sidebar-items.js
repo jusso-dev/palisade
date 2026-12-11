@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_FILE_SIZE_KIB","DEFAULT_MAX_VERSIONS"],"enum":["DetectedEncoding","EncodingSetting","TrackMode"],"fn":["decode"],"struct":["CompiledTracking","ContentTracking","TrackedEntry"]};

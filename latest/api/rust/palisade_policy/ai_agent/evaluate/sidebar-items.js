@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_SEGMENTS","MAX_UNWRAP_DEPTH"],"enum":["AgentPolicyError"],"fn":["binary_name","effective_allow"],"struct":["AgentDecision","AgentPolicy","CommandRequest","ContainmentProfile"]};

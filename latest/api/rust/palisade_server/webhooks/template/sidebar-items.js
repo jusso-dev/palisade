@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_TEMPLATES","ENVELOPE_ROOTS","MAX_RENDERED_BYTES","MAX_TEMPLATE_BYTES","PLACEHOLDERS"],"enum":["EscapeContext","TemplateError"],"fn":["builtin"],"struct":["BuiltinTemplate","Template"]};

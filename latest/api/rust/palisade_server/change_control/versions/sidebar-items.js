@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_BLOB_BYTES"],"enum":["AuditAction","VersionError"],"fn":["compress","decompress"],"struct":["AuditRecord","ContentVersion","MemoryBlobs","NewVersion","VersionStore"],"trait":["BlobStore"]};

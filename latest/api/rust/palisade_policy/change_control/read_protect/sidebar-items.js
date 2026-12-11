@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ReadOperation"],"struct":["ReadDecision","ReadProtection","ReadProtectionEntry"]};

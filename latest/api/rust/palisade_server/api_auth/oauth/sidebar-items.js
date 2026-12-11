@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["AUDIENCE","DEFAULT_ACCESS_TOKEN_TTL_SECS","DEFAULT_ISSUER","JWT_ALG","JWT_TYP","MAX_ACCESS_TOKEN_TTL_SECS","MIN_ACCESS_TOKEN_TTL_SECS"],"enum":["JwtError"],"fn":["cert_thumbprint","looks_like_jwt","new_jti"],"struct":["AccessClaims","Confirmation","JwtSigner"]};

@@ -129,18 +129,19 @@
 <a href=#129 id=129 data-nosnippet>129</a>        }
 <a href=#130 id=130 data-nosnippet>130</a>        <span class="self">self</span>.transport
 <a href=#131 id=131 data-nosnippet>131</a>            .send(HttpRequest {
-<a href=#132 id=132 data-nosnippet>132</a>                url,
-<a href=#133 id=133 data-nosnippet>133</a>                target,
-<a href=#134 id=134 data-nosnippet>134</a>                headers,
-<a href=#135 id=135 data-nosnippet>135</a>                content_type: <span class="string">"application/json"</span>.into(),
-<a href=#136 id=136 data-nosnippet>136</a>                body,
-<a href=#137 id=137 data-nosnippet>137</a>            })
-<a href=#138 id=138 data-nosnippet>138</a>            .<span class="kw">await</span><span class="question-mark">?
-<a href=#139 id=139 data-nosnippet>139</a>            </span>.into_result(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"webhook `{}`"</span>, config.name))
-<a href=#140 id=140 data-nosnippet>140</a>            .map(|<span class="kw">_</span>| ())
-<a href=#141 id=141 data-nosnippet>141</a>    }
-<a href=#142 id=142 data-nosnippet>142</a>}
-<a href=#143 id=143 data-nosnippet>143</a>
-<a href=#144 id=144 data-nosnippet>144</a><span class="attr">#[cfg(test)]
-<a href=#145 id=145 data-nosnippet>145</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">mod </span>tests;
+<a href=#132 id=132 data-nosnippet>132</a>                method: hyper::Method::POST,
+<a href=#133 id=133 data-nosnippet>133</a>                url,
+<a href=#134 id=134 data-nosnippet>134</a>                target,
+<a href=#135 id=135 data-nosnippet>135</a>                headers,
+<a href=#136 id=136 data-nosnippet>136</a>                content_type: <span class="string">"application/json"</span>.into(),
+<a href=#137 id=137 data-nosnippet>137</a>                body,
+<a href=#138 id=138 data-nosnippet>138</a>            })
+<a href=#139 id=139 data-nosnippet>139</a>            .<span class="kw">await</span><span class="question-mark">?
+<a href=#140 id=140 data-nosnippet>140</a>            </span>.into_result(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"webhook `{}`"</span>, config.name))
+<a href=#141 id=141 data-nosnippet>141</a>            .map(|<span class="kw">_</span>| ())
+<a href=#142 id=142 data-nosnippet>142</a>    }
+<a href=#143 id=143 data-nosnippet>143</a>}
+<a href=#144 id=144 data-nosnippet>144</a>
+<a href=#145 id=145 data-nosnippet>145</a><span class="attr">#[cfg(test)]
+<a href=#146 id=146 data-nosnippet>146</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

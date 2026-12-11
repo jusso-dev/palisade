@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DestinationKind","ErrorClass","Failure"],"fn":["chunk_items","classify_status_or_transport","crc32","deliver","gunzip","gzip","hex","join","json_array"],"struct":["DestinationMetrics","EncodedBatch","ExportError","ExportEvent","HttpTarget","MetricsSnapshot","RetryPolicy"],"trait":["ExportDestination"]};

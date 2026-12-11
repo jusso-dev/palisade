@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CATALOGUE_VERSION","MAX_AGENT_ID_LEN","MAX_ENTRIES"],"enum":["CatalogueError","HarnessType"],"fn":["base_name","glob_match","valid_agent_id"],"struct":["AgentCatalogue","CatalogueEntry","IdentityMatcher","ProcessIdentity"]};

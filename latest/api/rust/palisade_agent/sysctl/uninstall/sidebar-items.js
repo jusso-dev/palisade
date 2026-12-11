@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["via_name"],"struct":["NoApprovals","UninstallGuard","UninstallOutcome"],"trait":["ElevationApprovals"]};

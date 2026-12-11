@@ -1329,7 +1329,7 @@
 <a href=#1329 id=1329 data-nosnippet>1329</a>    }
 <a href=#1330 id=1330 data-nosnippet>1330</a>}
 <a href=#1331 id=1331 data-nosnippet>1331</a>
-<a href=#1332 id=1332 data-nosnippet>1332</a><span class="kw">fn </span>match_subject(row: <span class="kw-2">&amp;</span>Map&lt;String, Value&gt;, kind: <span class="kw-2">&amp;</span>str, subject_id: <span class="kw-2">&amp;</span>str) -&gt; bool {
+<a href=#1332 id=1332 data-nosnippet>1332</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>match_subject(row: <span class="kw-2">&amp;</span>Map&lt;String, Value&gt;, kind: <span class="kw-2">&amp;</span>str, subject_id: <span class="kw-2">&amp;</span>str) -&gt; bool {
 <a href=#1333 id=1333 data-nosnippet>1333</a>    <span class="kw">match </span>kind {
 <a href=#1334 id=1334 data-nosnippet>1334</a>        <span class="string">"user" </span>=&gt; [<span class="string">"user_name"</span>, <span class="string">"user_sid"</span>, <span class="string">"user"</span>, <span class="string">"email"</span>].iter().any(|k| {
 <a href=#1335 id=1335 data-nosnippet>1335</a>            row.get(<span class="kw-2">*</span>k)

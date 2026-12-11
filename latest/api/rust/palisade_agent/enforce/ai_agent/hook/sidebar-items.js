@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["APPROVAL_NOTE","MAX_REQUEST_BYTES"],"enum":["HookError"],"struct":["HookRequest","HookResponse","HookService","ProcessVerdict"]};

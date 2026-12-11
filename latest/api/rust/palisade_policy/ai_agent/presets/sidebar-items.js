@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_SOURCE_HOSTS","PRESET_NAMES"],"fn":["by_name","coding_agent_project_contained","coding_agent_read_only","local_llm_runtime","mcp_server_contained"]};

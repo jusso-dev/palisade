@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["AUTH_PER_IP_PER_MIN","AUTH_PER_USER_PER_MIN","BASE_LOCKOUT_SECS","BRUTE_FORCE_WINDOW_SECS","MAX_IP_FAILURES","MAX_LOCKOUT_SECS","MAX_USER_FAILURES"],"enum":["EndpointClass"],"fn":["classify"],"struct":["BruteForceGuard","Decision","RateLimits","TokenBucketLimiter"]};

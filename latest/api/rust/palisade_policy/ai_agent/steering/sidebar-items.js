@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_ALTERNATIVES","MAX_ECHOED_COMMAND_CHARS","MAX_EXPLANATION_CHARS"],"enum":["Actor","ApprovalError","ApprovalState","NextStep","ReasonCode","SteeringError"],"fn":["render"],"struct":["ApprovalRequest","Approver","DenyRateLimiter","SteeringResponse","SteeringTemplate","SteeringVars"]};

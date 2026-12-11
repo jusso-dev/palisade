@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ACCOUNT_AUDIT_PREREQUISITE","ACCOUNT_EVENT_IDS"],"enum":["BuiltinPack","DecidedBy","FilterAction","FilterExpr","FilterField","FilterOp","FimEventKind","MonitorRule","ProgramMatch","Subject"],"fn":["account_event_kind"],"struct":["AdvancedFilter","CompiledMonitor","FimEvent","FimVerdict","IntegrityMonitor","ObjectState","VolumeControl"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_BYTES","DEFAULT_MAX_EVENTS","TOKEN_REFRESH_SKEW_SECS"],"enum":["ClientCredential"],"fn":["column_type","flatten","record","snake_case","table_schema"],"struct":["DcrConfig","DcrSink","OAuth2Client","OAuth2Settings"]};

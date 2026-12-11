@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CONTEXT","MAX_EDIT_DISTANCE"],"enum":["DiffLine","SyntaxHint"],"fn":["unified"],"struct":["Hunk","UnifiedDiff"]};

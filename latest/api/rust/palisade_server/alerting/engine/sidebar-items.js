@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_EVENTS_PER_WINDOW","MAX_EVIDENCE"],"enum":["ThreatLevel"],"fn":["backtest","event_id","event_secs"],"struct":["BacktestReport","Checkpoint","Detection","Engine","EngineConfig","ThreatConfig"]};

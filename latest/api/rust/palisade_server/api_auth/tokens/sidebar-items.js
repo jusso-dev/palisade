@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BODY_LEN","CRC_LEN","TOKEN_REGEX"],"enum":["TokenFormatError","TokenKind"],"fn":["generate","redact","validate_offline"],"struct":["TokenHasher"]};

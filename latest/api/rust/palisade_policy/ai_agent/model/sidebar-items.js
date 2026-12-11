@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_DENY_EXIT_CODE","DEFAULT_MAX_DEPTH","MAX_RULES"],"enum":["AgentAction","Guardrail","PolicyMode"],"struct":["AgentPolicySection","AgentRule","BlocklistEntry","BlocklistException","CommandMatch","RateLimit"]};

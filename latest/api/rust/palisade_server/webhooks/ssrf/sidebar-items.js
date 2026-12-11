@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_REDIRECTS"],"fn":["embedded_ipv4","is_blocked_ip"],"struct":["SsrfError","SsrfPolicy"]};

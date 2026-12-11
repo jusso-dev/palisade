@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FwVerdict"],"fn":["fold_name","has_errors","lint_policy"],"struct":["CompiledFirewall","FirewallFacts","FlowRequest","FwDecision","KeywordGrant"]};

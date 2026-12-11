@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_ROTATION_OVERLAP_SECS","DEFAULT_TOLERANCE_SECS","ID_HEADER","SECRET_PREFIX","SIGNATURE_HEADER","TIMESTAMP_HEADER"],"enum":["VerifyError"],"fn":["generate_secret","sign","signature_header","verify"],"struct":["SigningKeys"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_ADDRS_PER_DEVICE"],"enum":["NetObjectError","ObjectTarget"],"struct":["AddressReport","InterfaceAddr","NetObject","NetObjectRegistry","ObjectDelta","TenantObjects"]};

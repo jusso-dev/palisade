@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Identity","ProtectVerdict","ProtectionMode","Severity"],"fn":["is_absolute","is_ancestor","is_registry_name","normalise_path","relative","within"],"mod":["content_tracking","fim","os_ids","presets","read_protect","write_protect"],"struct":["Actor","AllowRuleRef","ChangeControl","Finding","ProcessFacts","TrustedProcess","WindowState"]};

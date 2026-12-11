@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_OFFLINE_SECS"],"fn":["builtin_rules"]};

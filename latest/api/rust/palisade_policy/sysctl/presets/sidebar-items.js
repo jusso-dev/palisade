@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["PALISADE_IMAGES","PRESET_PREFIX","PRODUCT_NAME_PATTERN"],"fn":["apply_self_protection","self_protection"]};
