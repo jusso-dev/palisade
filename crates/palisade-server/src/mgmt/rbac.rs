@@ -1488,6 +1488,42 @@ define_catalogue!(
         true,
         true
     ),
+    // Alerting and incidents (5, #201). Appended so existing ordinals never move.
+    (
+        "alert.view",
+        "alerting",
+        "View alerts, alert rules, incidents and host threat scores",
+        false,
+        true
+    ),
+    (
+        "alert.triage",
+        "alerting",
+        "Acknowledge, resolve, suppress and assign alerts",
+        false,
+        true
+    ),
+    (
+        "alert_rule.manage",
+        "alerting",
+        "Create, edit, import, back-test and evaluate alert rules",
+        true,
+        true
+    ),
+    (
+        "alert.confirm_action",
+        "alerting",
+        "Confirm or decline automated response actions awaiting confirmation",
+        true,
+        true
+    ),
+    (
+        "incident.manage",
+        "alerting",
+        "Create and update incidents, add notes and group alerts",
+        false,
+        true
+    ),
 );
 
 /// Looks up a permission definition by its dotted identifier.
@@ -1573,6 +1609,23 @@ impl PermSet {
             self.0[2] | other.0[2],
             self.0[3] | other.0[3],
         ])
+    }
+
+    /// Intersection of two permission sets.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self([
+            self.0[0] & other.0[0],
+            self.0[1] & other.0[1],
+            self.0[2] & other.0[2],
+            self.0[3] & other.0[3],
+        ])
+    }
+
+    /// Returns `true` if no permission is set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0[0] == 0 && self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0
     }
 
     /// Returns `true` iff every permission in `self` is also in `superset`.
@@ -1866,6 +1919,8 @@ pub fn builtin_roles() -> Vec<Role> {
         "assignment_rule.manage",
         "maintenance.start_le_1h",
         "maintenance.start_le_24h",
+        "alert.triage",
+        "incident.manage",
     ] {
         computer_manager.insert(p);
     }
@@ -1879,6 +1934,7 @@ pub fn builtin_roles() -> Vec<Role> {
         "computer.force_checkin",
         "computer.rescan_baseline",
         "computer.retrieve_logs",
+        "alert.triage",
     ] {
         helpdesk.insert(p);
     }

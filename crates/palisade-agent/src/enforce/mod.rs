@@ -1,5 +1,8 @@
 //! User-mode Epic #8 enforcement evaluators and driver-absent fallback (#104–#107, #109, #111, #113).
 //!
+//! - [`ai_agent`]: AI-agent session attribution, discovery, the
+//!   pre-execution hook protocol and the process-level check for the
+//!   deny-by-default agent command policy (#102).
 //! - [`callbacks`]: agent half of the kernel notification callbacks: the
 //!   `ProcessCreate` decision, image-load, remote-thread, handle and
 //!   registry findings, ring drop accounting, and the driver callback
@@ -34,6 +37,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ai_agent;
 pub mod callbacks;
 pub mod capabilities;
 pub mod child_process;

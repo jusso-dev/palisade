@@ -49,8 +49,15 @@ pub const REQUEST_ID: HeaderName = HeaderName::from_static("palisade-request-id"
 const MAX_REQUEST_ID: usize = 64;
 
 /// Headers from an original error response that survive normalisation.
-const KEPT_ERROR_HEADERS: [HeaderName; 3] =
-    [header::ALLOW, header::RETRY_AFTER, header::WWW_AUTHENTICATE];
+const KEPT_ERROR_HEADERS: [HeaderName; 6] = [
+    header::ALLOW,
+    header::RETRY_AFTER,
+    header::WWW_AUTHENTICATE,
+    // IETF `RateLimit-*` fields on API credential responses (#187).
+    HeaderName::from_static("ratelimit-limit"),
+    HeaderName::from_static("ratelimit-remaining"),
+    HeaderName::from_static("ratelimit-reset"),
+];
 
 /// The request ID of the current request, available as a request
 /// extension to every layer and handler inside the first one.

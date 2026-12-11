@@ -1,8 +1,10 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+pub mod ai_agent;
 pub mod analysis;
 pub mod bundle;
+pub mod change_control;
 pub mod child_process;
 pub mod condition;
 pub mod containment;
@@ -19,6 +21,7 @@ pub mod exceptions;
 pub mod facts;
 pub mod hashset;
 pub mod hierarchy;
+pub mod host_firewall;
 pub mod interop;
 pub mod learning;
 pub mod lenient;
@@ -38,6 +41,7 @@ pub mod schema;
 pub mod scope;
 pub mod scripts;
 pub mod storage;
+pub mod sysctl;
 pub mod tap;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;

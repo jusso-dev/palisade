@@ -1148,6 +1148,188 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Send a synthetic event to a syslog destination and report the transport result",
         access: perm("integration.manage"),
     },
+    // SIEM export: checkpoint pull, bulk export jobs and destinations (#199)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/pull/events",
+        summary: "Pull execution events after an opaque checkpoint (limit <= 10000)",
+        access: perm("event.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/pull/admin-audit",
+        summary: "Pull admin audit records after an opaque checkpoint",
+        access: perm("audit.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/pull/policy-changes",
+        summary: "Pull policy and rule changes with typed diffs after an opaque checkpoint",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/destinations",
+        summary: "List SIEM push destinations with sent, failed, latency and backlog metrics",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/exports",
+        summary: "List bulk export jobs",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/siem/exports",
+        summary: "Queue a bulk CSV, NDJSON or XML export job",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/exports/{id}",
+        summary: "Get a bulk export job with its progress",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/siem/exports/{id}/cancel",
+        summary: "Cancel a queued or running bulk export job",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/siem/exports/{id}/download-url",
+        summary: "Issue a time-limited signed download link for a finished export",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/exports/{id}/download",
+        summary: "Download a finished export with its signed token",
+        access: perm("event.export"),
+    },
+    // Alert and response rules engine, alerts and incidents (#201)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alerts",
+        summary: "List alerts with status, severity, rule and host filters",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/alerts/evaluate",
+        summary: "Evaluate canonical events against the tenant's alert rules",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alerts/threat-scores",
+        summary: "List hosts with a decaying threat score",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alerts/{id}",
+        summary: "Get an alert with evidence and action log",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/alerts/{id}",
+        summary: "Acknowledge, resolve, suppress or assign an alert",
+        access: perm("alert.triage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/alerts/{id}/confirm-action",
+        summary: "Confirm or decline an automated action awaiting confirmation",
+        access: perm("alert.confirm_action"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alert-rules",
+        summary: "List alert rules",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/alert-rules",
+        summary: "Create an alert rule",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alert-rules/export",
+        summary: "Export alert rules as YAML",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/alert-rules/import",
+        summary: "Import alert rules from YAML",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/alert-rules/backtest",
+        summary: "Back-test alert rules against historic events",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/alert-rules/{id}",
+        summary: "Get an alert rule",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/alert-rules/{id}",
+        summary: "Replace an alert rule",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/alert-rules/{id}",
+        summary: "Delete an alert rule",
+        access: perm("alert_rule.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/incidents",
+        summary: "List incidents",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/incidents",
+        summary: "Create an incident from alerts",
+        access: perm("incident.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/incidents/{id}",
+        summary: "Get an incident with notes and timeline",
+        access: perm("alert.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/incidents/{id}",
+        summary: "Update an incident's status or assignee, or add a note",
+        access: perm("incident.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/incidents/{id}/alerts",
+        summary: "Add alerts to an incident",
+        access: perm("incident.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/incidents/{id}/export",
+        summary: "Export an incident as JSON for incident reporting",
+        access: perm("alert.view"),
+    },
     // Live SSE event stream (#136)
     RouteSpec {
         method: "GET",
@@ -1184,6 +1366,146 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         path: "/api/v1/compliance/attestations",
         summary: "List manual attestations for process controls",
         access: perm("compliance.export_evidence"),
+    },
+    // API credentials, OAuth2 client credentials and introspection (#187)
+    RouteSpec {
+        method: "GET",
+        path: "/.well-known/jwks.json",
+        summary: "JSON Web Key Set for verifying OAuth access tokens",
+        access: RouteAccess::Public,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/oauth/token",
+        summary: "OAuth2 client-credentials grant returning an Ed25519 JWT access token",
+        access: RouteAccess::Public,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/oauth/revoke",
+        summary: "Revoke an OAuth access token by adding its jti to the revocation list",
+        access: perm_step_up("api_client.manage_any"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/me",
+        summary: "Introspect the caller: principal, permissions, tenants, expiry and rate tier",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/api-clients",
+        summary: "List API clients (service accounts) with usage and expiry",
+        access: perm("api_client.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/api-clients",
+        summary: "Create an API client; the secret is shown once",
+        access: perm_step_up("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/api-clients/{id}",
+        summary: "Get an API client",
+        access: perm("api_client.view"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/api-clients/{id}",
+        summary: "Delete an API client and its secrets",
+        access: perm_step_up("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/api-clients/{id}/actions/rotate",
+        summary: "Issue a new API client secret with an overlap window for the old one",
+        access: perm_step_up("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/api-clients/{id}/actions/disable",
+        summary: "Disable an API client without deleting it",
+        access: perm("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/api-clients/{id}/actions/enable",
+        summary: "Re-enable a disabled API client",
+        access: perm("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/tokens",
+        summary: "List the caller's personal access tokens",
+        access: perm("api.use"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/tokens",
+        summary: "Create a personal access token; the token is shown once",
+        access: perm_step_up("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/tokens/{id}",
+        summary: "Revoke one of the caller's personal access tokens",
+        access: perm("api.use"),
+    },
+    // Outbound webhooks and event subscriptions (#188)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/webhooks",
+        summary: "List webhook subscriptions (secrets redacted)",
+        access: perm("webhook.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/webhooks",
+        summary: "Create a webhook subscription; returns the signing secret once",
+        access: perm("webhook.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/webhooks/{id}",
+        summary: "Get a webhook subscription (secrets redacted)",
+        access: perm("webhook.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/webhooks/{id}",
+        summary: "Replace a webhook subscription; omitted secrets are kept",
+        access: perm("webhook.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/webhooks/{id}",
+        summary: "Delete a webhook subscription",
+        access: perm("webhook.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/webhooks/{id}/test",
+        summary: "Send a signed ping event synchronously and return the attempt",
+        access: perm("webhook.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/webhooks/{id}/deliveries",
+        summary: "List a webhook's deliveries and attempt history (credentials redacted)",
+        access: perm("webhook.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/webhooks/{id}/deliveries/{delivery_id}/replay",
+        summary: "Queue a dead-lettered or finished delivery again",
+        access: perm("webhook.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/webhooks/{id}/rotate-secret",
+        summary: "Rotate the signing secret, keeping the old one valid for an overlap window",
+        access: perm("webhook.manage"),
     },
 ];
 
@@ -1332,7 +1654,15 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::governance::routes::routes())
         .merge(super::identity::routes::routes())
         .merge(super::syslog_output::routes())
+        .merge(crate::siem_export::routes::routes())
         .merge(crate::compliance::routes::routes())
+        .merge(crate::api_auth::routes::routes())
+        .merge(crate::webhooks::routes::routes())
+        .merge(crate::alerting::routes::routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::api_auth::routes::credential_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             resolve_client_ip_middleware,
@@ -2100,6 +2430,13 @@ pub(crate) fn resolve_principal(
     user_agent: &str,
     now_secs: i64,
 ) -> Result<Principal, Box<Response>> {
+    // API clients, PATs and OAuth access tokens (#187).
+    if let Some(resolved) =
+        crate::api_auth::routes::principal_for(state, headers, client_ip, user_agent, now_secs)
+    {
+        return resolved;
+    }
+
     // Prefer Authorization: Bearer <token> for API calls.
     if let Some(auth_hdr) = headers
         .get(header::AUTHORIZATION)
@@ -2385,7 +2722,13 @@ async fn about() -> Response {
 
 fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
     match (spec.method, spec.path) {
-        ("POST", "/api/v1/jobs" | "/api/v1/compliance/evidence-packs") => ("202", "Accepted"),
+        (
+            "POST",
+            "/api/v1/jobs"
+            | "/api/v1/compliance/evidence-packs"
+            | "/api/v1/webhooks/{id}/deliveries/{delivery_id}/replay"
+            | "/api/v1/siem/exports",
+        ) => ("202", "Accepted"),
         ("POST", "/api/v1/groups/batch") => ("207", "Multi-Status"),
         (
             "POST",
@@ -2406,7 +2749,10 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/privacy/legal-holds"
             | "/api/v1/identity/connections"
             | "/api/v1/identity/connections/{id}/scim-token"
-            | "/api/v1/compliance/attestations",
+            | "/api/v1/compliance/attestations"
+            | "/api/v1/api-clients"
+            | "/api/v1/tokens"
+            | "/api/v1/webhooks",
         ) => ("201", "Created"),
         (
             "DELETE",
@@ -2416,7 +2762,10 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/policies/{id}/lock"
             | "/api/v1/rule-groups/{id}"
             | "/api/v1/saved-searches/{id}"
-            | "/api/v1/identity/connections/{id}",
+            | "/api/v1/identity/connections/{id}"
+            | "/api/v1/api-clients/{id}"
+            | "/api/v1/tokens/{id}"
+            | "/api/v1/webhooks/{id}",
         ) => ("204", "No Content"),
         _ => ("200", "Success"),
     }
@@ -7239,6 +7588,13 @@ async fn privacy_delete(
                 &req.subject_kind,
                 &req.subject_id,
             );
+            state
+                .siem_export
+                .delete_where(&principal.acting_tenant, |r| {
+                    r.body.as_object().is_some_and(|m| {
+                        super::api::match_subject(m, &req.subject_kind, &req.subject_id)
+                    })
+                });
             Ok(removed)
         }
     };
@@ -7653,7 +8009,8 @@ mod tests {
             let sample_uri = route
                 .path
                 .replace("{id}", "00000000-0000-7000-8000-000000000001")
-                .replace("{group}", "00000000-0000-7000-8000-000000000001");
+                .replace("{group}", "00000000-0000-7000-8000-000000000001")
+                .replace("{delivery_id}", "00000000-0000-7000-8000-000000000002");
 
             match route.access {
                 RouteAccess::Public => {
@@ -7661,9 +8018,11 @@ mod tests {
                         matches!(
                             route.path,
                             "/.well-known/security.txt"
+                                | "/.well-known/jwks.json"
                                 | "/api/v1/about"
                                 | "/api/v1/openapi.json"
                                 | "/api/v1/auth/login"
+                                | "/api/v1/oauth/token"
                         ),
                         "unexpected public route {}",
                         route.path

@@ -1211,9 +1211,37 @@ async fn serve_async(config: Config) -> ExitCode {
         std::time::Duration::from_secs(15 * 60),
     ));
 
+    // Outbound webhook dispatcher (#188): connects only to addresses that
+    // passed the SSRF check, with TLS validation always on.
+    let webhook_worker = match crate::notify::channels::tls_client_config(true, &[]) {
+        Ok(tls) => {
+            let transport =
+                std::sync::Arc::new(crate::webhooks::delivery::HyperWebhookTransport::new(
+                    std::sync::Arc::new(crate::notify::channels::TcpConnector::default()),
+                    tls,
+                ));
+            mgmt_state.webhooks.attach_network(
+                transport,
+                std::sync::Arc::new(crate::notify::egress::SystemResolver),
+            );
+            Some(tokio::spawn(crate::webhooks::delivery::run_worker(
+                std::sync::Arc::clone(&mgmt_state.webhooks),
+                std::sync::Arc::new(palisade_proto::pki::SystemClock),
+                std::time::Duration::from_secs(1),
+            )))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "webhook delivery disabled: no usable TLS roots");
+            None
+        }
+    };
+
     signals.next().await;
     tracing::info!("shutdown signal received");
     governance_sweeper.abort();
+    if let Some(w) = webhook_worker {
+        w.abort();
+    }
     if let Some(w) = watcher {
         w.abort();
     }

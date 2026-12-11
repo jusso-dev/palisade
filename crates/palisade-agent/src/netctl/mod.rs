@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dns;
+pub mod host_firewall;
 pub mod notify;
 pub mod redirector;
 

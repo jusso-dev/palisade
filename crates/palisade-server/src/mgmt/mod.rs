@@ -137,6 +137,16 @@ pub struct MgmtState {
     pub syslog_output: Arc<OnceLock<Arc<crate::forward::Forwarder>>>,
     /// Assessor evidence packs and manual attestations (#216).
     pub evidence: Arc<crate::compliance::evidence::EvidenceStore>,
+    /// API clients, personal access tokens, OAuth signing keys and
+    /// per-credential rate limits (#187).
+    pub api_auth: Arc<crate::api_auth::ApiAuthStore>,
+    /// Outbound webhook subscriptions, delivery queue and log (#188).
+    pub webhooks: Arc<crate::webhooks::WebhookService>,
+    /// SIEM checkpoint pull streams, bulk export jobs and push destination
+    /// metrics (#199).
+    pub siem_export: Arc<crate::siem_export::SiemExportStore>,
+    /// Alert and response rules engine, alerts and incidents (#201).
+    pub alerting: Arc<crate::alerting::AlertingService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -183,6 +193,7 @@ impl MgmtState {
         let m2_controls = Arc::new(m2_controls::M2ControlsStore::default());
         m2_controls.seed_defaults_for_tenant(&root.id, (now_ms / 1000).cast_signed());
         let (events_tx, _) = tokio::sync::broadcast::channel(256);
+        let webhooks = Arc::new(crate::webhooks::WebhookService::new(Arc::clone(&tenants)));
 
         Self {
             auth: Arc::new(auth::AuthStore::with_params(argon2_params)),
@@ -215,7 +226,20 @@ impl MgmtState {
             clock,
             syslog_output: Arc::new(OnceLock::new()),
             evidence: Arc::new(crate::compliance::evidence::EvidenceStore::default()),
+            api_auth: Arc::new(crate::api_auth::ApiAuthStore::new()),
+            webhooks,
+            siem_export: Arc::new(new_siem_export_store()),
+            alerting: Arc::new(crate::alerting::AlertingService::default()),
         }
+    }
+
+    /// Stores an execution event for search (#202) and appends it to the
+    /// tenant's SIEM pull stream (#199).
+    pub fn ingest_event(&self, tenant_id: &str, event: serde_json::Map<String, serde_json::Value>) {
+        let now_ms = i64::try_from(clock_millis(self.clock.as_ref())).unwrap_or(i64::MAX);
+        self.siem_export
+            .ingest_event(tenant_id, now_ms, event.clone());
+        self.events.ingest(tenant_id, event);
     }
 
     /// Attaches the outbound syslog forwarder (#198). Returns `false` if one
@@ -301,10 +325,17 @@ impl MgmtState {
         event_type: impl Into<String>,
         payload: serde_json::Value,
     ) {
+        let event_type = event_type.into();
+        self.webhooks.publish_live(
+            tenant_id,
+            &event_type,
+            &payload,
+            self.clock.now().unix_micros() / 1000,
+        );
         let ev = LiveEvent {
             id: self.next_id().to_string(),
             tenant_id: tenant_id.to_owned(),
-            event_type: event_type.into(),
+            event_type,
             payload,
             timestamp: self.now_rfc3339(),
         };
@@ -343,6 +374,8 @@ impl MgmtState {
     }
 
     fn forward_audit(&self, entry: &audit::AuditEntry) {
+        let now_ms = i64::try_from(clock_millis(self.clock.as_ref())).unwrap_or(i64::MAX);
+        self.siem_export.ingest_audit(entry, now_ms);
         if let Some(fwd) = self.syslog_output.get() {
             fwd.offer_audit(entry);
         }
@@ -626,6 +659,15 @@ struct HydratedBindingRow {
     valid_until_secs: Option<i64>,
     source: String,
     granted_by: Option<Uuid>,
+}
+
+/// A SIEM export store keyed from fresh random bytes. Checkpoints stay
+/// valid for the life of the process.
+#[allow(clippy::expect_used)]
+fn new_siem_export_store() -> crate::siem_export::SiemExportStore {
+    let key = auth::random_bytes::<32>().unwrap_or([0x5a; 32]);
+    crate::siem_export::SiemExportStore::with_key(&key)
+        .expect("AES-256-GCM accepts every 32-byte key")
 }
 
 fn clock_millis(clock: &dyn Clock) -> u64 {

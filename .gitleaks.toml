@@ -13,6 +13,12 @@ description = "Palisade admin API token (pal_<env>_<id>_<secret>)"
 regex = '''\bpal_[a-z0-9]{1,16}_[A-Za-z0-9]{8}_[A-Za-z0-9]{20,64}\b'''
 keywords = ["pal_"]
 
+[[rules]]
+id = "palisade-api-credential"
+description = "Palisade API credential (pal_<pat|svc|ent>_<base62>_<crc32>, #187)"
+regex = '''\bpal_(?:pat|svc|ent)_[0-9A-Za-z]{43}_[0-9A-Za-z]{6}\b'''
+keywords = ["pal_pat_", "pal_svc_", "pal_ent_"]
+
 [allowlist]
 description = "Allowlist verified non-secret hashes, UUIDv7 policy IDs, TEST-ONLY fixtures, and build output"
 paths = [

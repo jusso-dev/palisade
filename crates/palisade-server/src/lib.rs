@@ -1,10 +1,13 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+pub mod alerting;
 pub mod analytics;
+pub mod api_auth;
 pub mod apps;
 pub mod baseline;
 pub mod catalogue;
+pub mod change_control;
 pub mod cli;
 pub mod clock;
 pub mod compliance;
@@ -24,6 +27,7 @@ pub mod lookback;
 pub mod mgmt;
 pub mod native_export;
 pub mod net;
+pub mod netobjects;
 pub mod notify;
 pub mod problem;
 pub mod recommend;
@@ -32,8 +36,10 @@ pub mod reports;
 pub mod reputation;
 pub mod secret;
 pub mod server;
+pub mod siem_export;
 pub mod telemetry;
 pub mod tls;
 pub mod token;
 pub mod unlock;
 pub mod update;
+pub mod webhooks;

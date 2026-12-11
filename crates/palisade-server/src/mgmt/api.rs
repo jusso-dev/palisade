@@ -1329,7 +1329,7 @@ impl EventSearchStore {
     }
 }
 
-fn match_subject(row: &Map<String, Value>, kind: &str, subject_id: &str) -> bool {
+pub(crate) fn match_subject(row: &Map<String, Value>, kind: &str, subject_id: &str) -> bool {
     match kind {
         "user" => ["user_name", "user_sid", "user", "email"].iter().any(|k| {
             row.get(*k)
