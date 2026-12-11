@@ -23,6 +23,7 @@ pub mod elevation_prompts;
 pub mod elevation_targets;
 pub mod elevation_risk;
 pub mod elevation_jit;
+pub mod elevation_cr;
 pub mod enforce;
 pub mod enforcement;
 pub mod eventlog;

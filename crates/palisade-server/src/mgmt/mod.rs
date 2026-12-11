@@ -150,6 +150,8 @@ pub struct MgmtState {
     /// JIT per-process elevation grants, auto-approval, and opt-in
     /// compatibility modes (#158).
     pub elevation_jit: Arc<crate::elevation_jit::ElevationJitStore>,
+    /// Offline challenge/response elevation generator, keys, and reconciliation (#159).
+    pub elevation_cr: Arc<crate::elevation_cr::ElevationCrStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -234,6 +236,7 @@ impl MgmtState {
             siem_export: Arc::new(new_siem_export_store()),
             alerting: Arc::new(crate::alerting::AlertingService::default()),
             elevation_jit: Arc::new(crate::elevation_jit::ElevationJitStore::default()),
+            elevation_cr: Arc::new(crate::elevation_cr::ElevationCrStore::default()),
         }
     }
 
