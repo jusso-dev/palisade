@@ -172,6 +172,9 @@ pub struct MgmtState {
     pub signing_ca: Arc<crate::signing_ca::SigningCaService>,
     /// CI build signing, OIDC federation, provenance and release rings (#167).
     pub ci_signing: Arc<crate::ci_signing::CiSigningStore>,
+    /// Developer workstation exemptions register, review campaigns and E17
+    /// developer evidence (#172).
+    pub dev_exceptions: Arc<crate::dev_exceptions::DevExceptionService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -273,6 +276,7 @@ impl MgmtState {
             dev_mode: Arc::new(crate::dev_mode::DevModeStore::default()),
             signing_ca,
             ci_signing: Arc::new(crate::ci_signing::CiSigningStore::default()),
+            dev_exceptions: Arc::new(crate::dev_exceptions::DevExceptionService::default()),
         }
     }
 
