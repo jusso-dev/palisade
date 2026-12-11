@@ -1507,6 +1507,25 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Rotate the signing secret, keeping the old one valid for an overlap window",
         access: perm("webhook.manage"),
     },
+    // Offline challenge/response elevation codes (#159)
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/challenge-responses",
+        summary: "Generate an offline elevation challenge/response or proactive authorisation code",
+        access: perm("elevation.challenge.generate"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/challenge-responses/reconcile",
+        summary: "Reconcile offline elevation uses uploaded by reconnected devices",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/challenge-responses/grants",
+        summary: "List reconciled offline elevation grants and issuance records",
+        access: perm("elevation.view"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -1659,6 +1678,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::api_auth::routes::routes())
         .merge(crate::webhooks::routes::routes())
         .merge(crate::alerting::routes::routes())
+        .merge(crate::elevation_cr::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,

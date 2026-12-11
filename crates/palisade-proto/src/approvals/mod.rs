@@ -6,6 +6,7 @@
 
 pub mod armed_install;
 pub mod challenge_response;
+pub mod elevation_cr_crypto;
 pub mod governance;
 pub mod model;
 pub mod state_machine;
