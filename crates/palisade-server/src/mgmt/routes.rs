@@ -2604,6 +2604,67 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Generate the E17 Developer workstations evidence pack section from a supplied snapshot",
         access: perm("compliance.view"),
     },
+    // GitOps pull-mode sources, sync, drift, break-glass & push webhooks (#193)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/gitops-sources",
+        summary: "List GitOps pull-mode repository sources",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/gitops-sources",
+        summary: "Create a GitOps pull-mode repository source",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/gitops-sources/{id}",
+        summary: "Get one GitOps pull-mode repository source",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/gitops-sources/{id}",
+        summary: "Update a GitOps pull-mode repository source",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/gitops-sources/{id}",
+        summary: "Delete a GitOps pull-mode repository source",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/gitops-sources/{id}/sync",
+        summary: "Run an immediate pull-mode GitOps reconciliation sync",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/gitops-sources/{id}/drift",
+        summary: "Detect drift against Git HEAD and export a canonical YAML patch",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/gitops-sources/{id}/break-glass",
+        summary: "Perform an audited break-glass edit on a Git-managed object",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/gitops-sources/{id}/suggested-patches",
+        summary: "List and export queued console-approved rules as YAML patches",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/gitops-sources/{id}/hooks",
+        summary: "Inbound HMAC-verified Git push webhook triggering pull-mode sync",
+        access: RouteAccess::Public,
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -2767,6 +2828,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::signing_ca::routes::routes())
         .merge(crate::ci_signing::routes::routes())
         .merge(crate::dev_exceptions::routes::routes())
+        .merge(crate::gitops::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
@@ -9163,6 +9225,9 @@ mod tests {
                                 // Authenticated by the connector's HMAC
                                 // signature, not a Palisade credential.
                                 | "/api/v1/integrations/itsm/connectors/{id}/inbound"
+                                // Authenticated by the GitOps source's HMAC
+                                // webhook secret, not a Palisade credential.
+                                | "/api/v1/gitops-sources/{id}/hooks"
                         ),
                         "unexpected public route {}",
                         route.path

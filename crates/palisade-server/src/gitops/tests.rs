@@ -1,0 +1,811 @@
+//! Unit and HTTP integration tests for server-side GitOps sync, console
+//! locking, break-glass drift, signed commits, console approvals, and inbound
+//! HMAC push webhooks (#193).
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt as _;
+use palisade_policy::gitops::layout::{ScaffoldOptions, scaffold_repo};
+use palisade_policy::gitops::plan::ResourceKind;
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+
+use crate::mgmt::MgmtState;
+use crate::mgmt::routes::router;
+use crate::token::CreateTokenRequest;
+use palisade_proto::events::TenantId;
+
+use super::store::{
+    AllowedSigner, CommitSignature, ConsoleApprovalMode, ConsoleApprovalOutcome,
+    DriftResolutionMode, FetchedCommit, InMemoryGitFetcher, PolicySourceKind, SignerKeyKind,
+    SyncStatus, compute_github_hmac_hex, compute_palisade_hmac_hex,
+};
+
+fn issue_admin_bearer(state: &MgmtState, perms: Vec<&str>) -> String {
+    let scopes = if perms.is_empty() {
+        vec!["*".to_owned()]
+    } else {
+        perms.into_iter().map(str::to_owned).collect()
+    };
+    let issued = state
+        .api_tokens
+        .issue(
+            CreateTokenRequest {
+                tenant: TenantId(state.root_tenant_id),
+                env: "test".to_owned(),
+                scopes,
+                description: "gitops test admin".to_owned(),
+                created_by: "gitops-test".to_owned(),
+                expires_at: None,
+            },
+            state.clock.now(),
+        )
+        .unwrap();
+    format!("Bearer {}", issued.token.expose())
+}
+
+async fn send_req(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    auth: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(a) = auth {
+        builder = builder.header(header::AUTHORIZATION, a);
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let req_body = match body {
+        Some(v) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(&v).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let resp = app
+        .clone()
+        .oneshot(builder.body(req_body).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json_val = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, json_val)
+}
+
+fn sample_commit(sha: &str, files: BTreeMap<String, String>) -> FetchedCommit {
+    FetchedCommit {
+        sha: sha.to_owned(),
+        author: "Alice Example <alice@example.internal>".to_owned(),
+        message: "Update workstation baseline".to_owned(),
+        pr_url: Some("https://forge.example.internal/org/policy/pull/193".to_owned()),
+        signature: None,
+        files,
+    }
+}
+
+fn sign_commit_hmac(commit: &mut FetchedCommit, key_id: &str, signer_key: &str) {
+    let payload = format!("tree {} parent 0000", commit.sha);
+    let msg = format!("{}:{payload}", commit.sha);
+    let tag = compute_github_hmac_hex(signer_key.as_bytes(), msg.as_bytes());
+    commit.signature = Some(CommitSignature {
+        kind: SignerKeyKind::Ssh,
+        key_id: key_id.to_owned(),
+        payload,
+        signature_blob: format!("sig-hmac:{tag}"),
+    });
+}
+
+#[tokio::test]
+async fn crud_secret_redaction_and_validation() {
+    let state = MgmtState::for_tests();
+    let app = router(state.clone());
+    let bearer = issue_admin_bearer(&state, vec![]);
+
+    // Reject interval < 60s.
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/gitops-sources",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "name": "too-fast",
+            "repo_url": "https://git.example.internal/org/policy.git",
+            "ref": "main",
+            "env": "staging",
+            "interval_secs": 30
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Reject plaintext embedded credentials in repo_url.
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/gitops-sources",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "name": "embedded-creds",
+            "repo_url": "https://user:pass@git.example.internal/org/policy.git",
+            "ref": "main",
+            "env": "staging"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Create valid source with credential_secret and webhook_secret -> neither returned!
+    let (st, created) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/gitops-sources",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "name": "prod-policy",
+            "repo_url": "https://git.example.internal/org/policy.git",
+            "ref": "refs/heads/main",
+            "path": "",
+            "env": "prod",
+            "credential_ref": "vault://gitops/deploy-key",
+            "credential_secret": "TEST-ONLY-deploy-secret-value",
+            "webhook_secret": "TEST-ONLY-webhook-secret-value",
+            "prune": true,
+            "auto_deploy": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let raw_str = serde_json::to_string(&created).unwrap();
+    assert!(!raw_str.contains("deploy-secret-value"));
+    assert!(!raw_str.contains("webhook-secret-value"));
+    assert_eq!(created["has_credentials"], true);
+    assert_eq!(created["webhook_secret_configured"], true);
+    assert_eq!(created["interval_secs"], 300);
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    // GET & LIST never expose secrets.
+    let (st, fetched) = send_req(
+        &app,
+        Method::GET,
+        &format!("/api/v1/gitops-sources/{id}"),
+        Some(&bearer),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fetched["id"], id);
+
+    let (st, list) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/gitops-sources",
+        Some(&bearer),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+
+    // PATCH pause -> sync fails with 409 Conflict -> resume.
+    let (st, patched) = send_req(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/gitops-sources/{id}"),
+        Some(&bearer),
+        &[],
+        Some(json!({ "paused": true, "interval_secs": 120 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patched["status"], "paused");
+    assert_eq!(patched["interval_secs"], 120);
+
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/gitops-sources/{id}/sync"),
+        Some(&bearer),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // DELETE removes source.
+    let (st, deleted) = send_req(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/gitops-sources/{id}"),
+        Some(&bearer),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(deleted["deleted"], true);
+}
+
+#[tokio::test]
+async fn pull_sync_signed_commits_break_glass_drift_and_auto_revert() {
+    let state = MgmtState::for_tests();
+    let fetcher = Arc::new(InMemoryGitFetcher::default());
+    state.gitops.set_fetcher(Arc::clone(&fetcher) as Arc<_>);
+    let app = router(state.clone());
+    let bearer = issue_admin_bearer(&state, vec![]);
+    let mut live_rx = state.subscribe_live_events();
+
+    let signer_key = "TEST-ONLY-ssh-ed25519-key-material";
+    let (st, src) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/gitops-sources",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "name": "signed-prod",
+            "repo_url": "ssh://git.example.internal/org/policy.git",
+            "ref": "main",
+            "env": "prod",
+            "prune": true,
+            "auto_deploy": true,
+            "require_signed_commits": true,
+            "allowed_signers": [{
+                "id": "SHA256:alice-key",
+                "kind": "ssh",
+                "public_key": signer_key,
+                "label": "Alice"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let source_id = src["id"].as_str().unwrap().to_owned();
+
+    // 1. Unsigned commit MUST be rejected and emit gitops.sync_failed.
+    let files = scaffold_repo(&ScaffoldOptions::default());
+    fetcher.set_commit(
+        "ssh://git.example.internal/org/policy.git",
+        "main",
+        sample_commit("1111111111111111111111111111111111111111", files.clone()),
+    );
+    let (st, failed) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/gitops-sources/{source_id}/sync"),
+        Some(&bearer),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(failed["status"], "failed");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("commit is not signed")
+    );
+    let ev = live_rx.try_recv().unwrap();
+    assert_eq!(ev.event_type, "gitops.sync_failed");
+
+    // 2. Signed commit succeeds, locks objects, records PolicyVersionSource, emits gitops.sync_succeeded.
+    let mut signed = sample_commit("2222222222222222222222222222222222222222", files.clone());
+    sign_commit_hmac(&mut signed, "SHA256:alice-key", signer_key);
+    fetcher.set_commit("ssh://git.example.internal/org/policy.git", "main", signed);
+
+    let (st, ok_sync) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/gitops-sources/{source_id}/sync"),
+        Some(&bearer),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok_sync["status"], "synced");
+    assert_eq!(ok_sync["deployed"], true);
+    assert_eq!(ok_sync["verified_signer"]["key_id"], "SHA256:alice-key");
+    let ev = live_rx.try_recv().unwrap();
+    assert_eq!(ev.event_type, "gitops.sync_succeeded");
+
+    // Verify console lock banner and PolicyVersionSource provenance.
+    let policy_id = "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f";
+    let lock = state
+        .gitops
+        .object_lock(
+            &state.root_tenant_id.to_string(),
+            ResourceKind::Policy,
+            policy_id,
+        )
+        .unwrap();
+    assert_eq!(
+        lock.banner,
+        "Managed by Git: ssh://git.example.internal/org/policy.git@2222222222222222222222222222222222222222"
+    );
+    assert!(!lock.drifted);
+
+    let history = state
+        .gitops
+        .version_history(&state.root_tenant_id.to_string());
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].source.kind, PolicySourceKind::Gitops);
+    assert_eq!(
+        history[0].source.commit_sha.as_deref(),
+        Some("2222222222222222222222222222222222222222")
+    );
+    assert!(history[0].source.pr_url.is_some());
+
+    // 3. Break-glass edit without reason fails validation.
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/gitops-sources/{source_id}/break-glass"),
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "kind": "policy",
+            "id": policy_id,
+            "reason": "   ",
+            "new_spec": {"id": policy_id, "name": "Workstation Baseline", "mode": "audit"}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Audited break-glass edit marks drifted and emits gitops.drift_detected.
+    let (st, bg) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/gitops-sources/{source_id}/break-glass"),
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "kind": "policy",
+            "id": policy_id,
+            "reason": "INC-9001 emergency audit fallback",
+            "new_spec": {
+                "id": policy_id,
+                "name": "Workstation Baseline",
+                "mode": "audit",
+                "rules": []
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bg["lock"]["drifted"], true);
+    assert_eq!(
+        bg["lock"]["break_glass_reason"],
+        "INC-9001 emergency audit fallback"
+    );
+    let ev = live_rx.try_recv().unwrap();
+    assert_eq!(ev.event_type, "gitops.drift_detected");
+
+    // 5. GET /drift reports field diffs and canonical YAML patch export.
+    let (st, drift_resp) = send_req(
+        &app,
+        Method::GET,
+        &format!("/api/v1/gitops-sources/{source_id}/drift"),
+        Some(&bearer),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(drift_resp["drift"]["drifted"].as_array().unwrap().len(), 1);
+    assert!(
+        drift_resp["drift_patch_yaml"]
+            .as_str()
+            .unwrap()
+            .contains("set_mode: audit")
+    );
+
+    // 6. Next sync reverts drifted object back to Git HEAD (`mode: enforce` in prod overlay)!
+    let (st, revert_sync) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/gitops-sources/{source_id}/sync"),
+        Some(&bearer),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(revert_sync["status"], "synced");
+    let lock_after = state
+        .gitops
+        .object_lock(
+            &state.root_tenant_id.to_string(),
+            ResourceKind::Policy,
+            policy_id,
+        )
+        .unwrap();
+    assert!(!lock_after.drifted);
+    let live_pol = state
+        .gitops
+        .list_live_objects(&state.root_tenant_id.to_string())
+        .into_iter()
+        .find(|o| o.id == policy_id)
+        .unwrap();
+    assert_eq!(live_pol.spec["mode"], "enforce");
+}
+
+#[tokio::test]
+async fn inbound_hmac_webhook_lint_blocking_and_console_approval_modes() {
+    let state = MgmtState::for_tests();
+    let fetcher = Arc::new(InMemoryGitFetcher::default());
+    state.gitops.set_fetcher(Arc::clone(&fetcher) as Arc<_>);
+    let app = router(state.clone());
+    let bearer = issue_admin_bearer(&state, vec![]);
+
+    let webhook_secret = "TEST-ONLY-hmac-webhook-secret";
+    let (st, src) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/gitops-sources",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "name": "webhook-staging",
+            "repo_url": "https://git.example.internal/org/policy.git",
+            "ref": "refs/heads/main",
+            "env": "staging",
+            "webhook_secret": webhook_secret,
+            "console_approval_mode": { "mode": "suggested_patch_queue" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let source_id = src["id"].as_str().unwrap().to_owned();
+
+    let files = scaffold_repo(&ScaffoldOptions::default());
+    fetcher.set_commit(
+        "https://git.example.internal/org/policy.git",
+        "refs/heads/main",
+        sample_commit("3333333333333333333333333333333333333333", files.clone()),
+    );
+
+    let payload = json!({
+        "ref": "refs/heads/main",
+        "after": "3333333333333333333333333333333333333333",
+        "pusher": "ci-bot"
+    });
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+
+    // 1. Missing HMAC header -> 401 Unauthorized (no Bearer auth needed on public hook!).
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/gitops-sources/{source_id}/hooks"),
+        None,
+        &[],
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2. Valid X-Palisade-Signature triggers pull sync -> 200 OK synced.
+    let now = state.now_secs();
+    let pal_sig = format!(
+        "t={now},v1={}",
+        compute_palisade_hmac_hex(webhook_secret.as_bytes(), now, &payload_bytes)
+    );
+    let (st, hook_ok) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/gitops-sources/{source_id}/hooks"),
+        None,
+        &[("x-palisade-signature", &pal_sig)],
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hook_ok["status"], "synced");
+    assert_eq!(hook_ok["pending_manual_deploy"], true);
+
+    // 3. Valid X-Hub-Signature-256 on another branch is cleanly ignored.
+    let other_payload = json!({
+        "ref": "refs/heads/feature-x",
+        "after": "4444444444444444444444444444444444444444"
+    });
+    let other_bytes = serde_json::to_vec(&other_payload).unwrap();
+    let hub_sig = format!(
+        "sha256={}",
+        compute_github_hmac_hex(webhook_secret.as_bytes(), &other_bytes)
+    );
+    let (st, ignored) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/gitops-sources/{source_id}/hooks"),
+        None,
+        &[("x-hub-signature-256", &hub_sig)],
+        Some(other_payload),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ignored["ignored"], true);
+
+    // 4. Commit with PAL2001 user-writable allow rule fails lint and blocks sync!
+    let mut bad_files = files.clone();
+    bad_files.insert(
+        "policies/baseline.yaml".to_owned(),
+        "\
+id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f
+name: Workstation Baseline
+mode: audit
+rules:
+  - id: r-bad
+    action: allow
+    rule_type: path
+    match_value: \"%UserProfile%\\\\Downloads\\\\*\"
+    owner: dev
+    justification: risky
+"
+        .to_owned(),
+    );
+    fetcher.set_commit(
+        "https://git.example.internal/org/policy.git",
+        "refs/heads/main",
+        sample_commit("5555555555555555555555555555555555555555", bad_files),
+    );
+    let (st, lint_fail) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/gitops-sources/{source_id}/sync"),
+        Some(&bearer),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(lint_fail["status"], "failed");
+    assert!(lint_fail["error"].as_str().unwrap().contains("PAL2001"));
+
+    // 5. Console-approved rule queued as suggested patch and exported as JSON + YAML.
+    let tid = state.root_tenant_id.to_string();
+    let queued = state
+        .gitops
+        .record_console_approval_rule(
+            &tid,
+            &source_id,
+            "sug-1".to_owned(),
+            "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
+            "r-console-1",
+            json!({"id": "r-console-1", "action": "allow", "rule_type": "hash", "match_value": "abcd"}),
+            "helpdesk-1",
+            "Ticket INC-42",
+            now,
+        )
+        .unwrap();
+    assert!(matches!(
+        queued,
+        ConsoleApprovalOutcome::QueuedSuggestedPatch(_)
+    ));
+
+    let (st, sug_json) = send_req(
+        &app,
+        Method::GET,
+        &format!("/api/v1/gitops-sources/{source_id}/suggested-patches"),
+        Some(&bearer),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sug_json["items"].as_array().unwrap().len(), 1);
+    assert!(
+        sug_json["patch_yaml"]
+            .as_str()
+            .unwrap()
+            .contains("add_rules:")
+    );
+
+    let (st, sug_yaml) = send_req(
+        &app,
+        Method::GET,
+        &format!("/api/v1/gitops-sources/{source_id}/suggested-patches?format=yaml"),
+        Some(&bearer),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        sug_yaml
+            .as_str()
+            .unwrap()
+            .contains("target_id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f")
+    );
+
+    // 6. Switch to UnmanagedRuleGroup mode -> console approval creates unmanaged rule group
+    //    which survives GitOps sync with prune=true!
+    let (st, _) = send_req(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/gitops-sources/{source_id}"),
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "prune": true,
+            "console_approval_mode": {
+                "mode": "unmanaged_rule_group",
+                "rule_group_name": "Console Additions"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let added = state
+        .gitops
+        .record_console_approval_rule(
+            &tid,
+            &source_id,
+            "sug-2".to_owned(),
+            "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
+            "r-console-2",
+            json!({"id": "r-console-2", "action": "allow", "rule_type": "hash", "match_value": "ef01"}),
+            "helpdesk-2",
+            "Ticket INC-43",
+            now,
+        )
+        .unwrap();
+    assert!(matches!(
+        added,
+        ConsoleApprovalOutcome::AddedToUnmanagedRuleGroup { .. }
+    ));
+
+    // Restore valid commit and sync with prune=true -> unmanaged console additions remain intact!
+    fetcher.set_commit(
+        "https://git.example.internal/org/policy.git",
+        "refs/heads/main",
+        sample_commit("6666666666666666666666666666666666666666", files),
+    );
+    let sync_out = state.gitops.sync_source(&tid, &source_id, now).unwrap();
+    assert_eq!(sync_out.status, SyncStatus::Synced);
+    let live_ids: Vec<String> = state
+        .gitops
+        .list_live_objects(&tid)
+        .into_iter()
+        .map(|o| o.id)
+        .collect();
+    assert!(
+        live_ids.contains(&"console-additions-01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f".to_owned())
+    );
+
+    // Verify ReportOnly drift mode leaves status OutOfSync instead of overwriting.
+    let _ = state.gitops.patch_source(
+        &tid,
+        &source_id,
+        super::store::PatchSourceInput {
+            drift_resolution: Some(DriftResolutionMode::ReportOnly),
+            console_approval_mode: Some(ConsoleApprovalMode::SuggestedPatchQueue),
+            ..Default::default()
+        },
+        now,
+    );
+    let _ = state
+        .gitops
+        .apply_break_glass_edit(
+            &tid,
+            &source_id,
+            super::store::BreakGlassEditRequest {
+                kind: ResourceKind::Policy,
+                id: "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f".to_owned(),
+                reason: "Inspect drift".to_owned(),
+                new_spec: json!({"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f", "mode": "enforce"}),
+            },
+            "admin",
+            now,
+        )
+        .unwrap();
+    let report_only = state.gitops.sync_source(&tid, &source_id, now).unwrap();
+    assert_eq!(report_only.status, SyncStatus::OutOfSync);
+    assert!(report_only.drift_detected.unwrap().is_drifted());
+}
+
+#[test]
+fn ed25519_commit_signature_and_test_failure_gating() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+    use super::store::{CommitSignatureVerifier as _, DefaultSignatureVerifier, GitOpsService};
+
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let pub_hex: String = kp
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let payload = "tree abcdef parent 123456";
+    let sig = kp.sign(payload.as_bytes());
+    let sig_hex: String = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+
+    let commit = FetchedCommit {
+        sha: "7777777777777777777777777777777777777777".to_owned(),
+        author: "Bob".to_owned(),
+        message: "Signed with Ed25519".to_owned(),
+        pr_url: None,
+        signature: Some(CommitSignature {
+            kind: SignerKeyKind::Ssh,
+            key_id: "bob-ed25519".to_owned(),
+            payload: payload.to_owned(),
+            signature_blob: sig_hex,
+        }),
+        files: BTreeMap::new(),
+    };
+
+    let allowed = vec![AllowedSigner {
+        id: "bob-ed25519".to_owned(),
+        kind: SignerKeyKind::Ssh,
+        public_key: format!("ed25519-hex:{pub_hex}"),
+        label: Some("Bob".to_owned()),
+    }];
+    let verifier = DefaultSignatureVerifier;
+    let verified = verifier.verify(&commit, &allowed).unwrap();
+    assert_eq!(verified.key_id, "bob-ed25519");
+
+    // Failing policy test under tests/ blocks pull sync.
+    let svc = GitOpsService::default();
+    let fetcher = Arc::new(InMemoryGitFetcher::default());
+    svc.set_fetcher(Arc::clone(&fetcher) as Arc<_>);
+    let mut files = scaffold_repo(&ScaffoldOptions::default());
+    files.insert(
+        "tests/gate.yaml".to_owned(),
+        "cases:\n  - name: must_block\n    expect_pass: false\n".to_owned(),
+    );
+    fetcher.set_commit(
+        "https://git.example.internal/org/policy.git",
+        "main",
+        sample_commit("8888888888888888888888888888888888888888", files),
+    );
+    let src = svc
+        .create_source(
+            "t1",
+            "src-test".to_owned(),
+            super::store::CreateSourceInput {
+                id: Some("src-test".to_owned()),
+                name: "test-gate".to_owned(),
+                repo_url: "https://git.example.internal/org/policy.git".to_owned(),
+                git_ref: "main".to_owned(),
+                path: String::new(),
+                env: "staging".to_owned(),
+                credential_ref: None,
+                credential_secret: None,
+                interval_secs: None,
+                webhook_secret: None,
+                prune: false,
+                auto_deploy: false,
+                require_signed_commits: false,
+                allowed_signers: Vec::new(),
+                console_approval_mode: ConsoleApprovalMode::SuggestedPatchQueue,
+                drift_resolution: DriftResolutionMode::RevertOnNextSync,
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+    let outcome = svc.sync_source("t1", &src.id, 1_700_000_005).unwrap();
+    assert_eq!(outcome.status, SyncStatus::Failed);
+    assert!(outcome.error.unwrap().contains("policy tests failed"));
+}
