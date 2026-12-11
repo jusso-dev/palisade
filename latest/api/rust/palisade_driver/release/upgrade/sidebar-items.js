@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_PLAN_STEPS"],"enum":["AuthorisationScope","InstallMechanism","InstallPlanError","InstallStep","UninstallError","UninstallStep","UpgradeError","UpgradeState"],"fn":["authorise_uninstall","build_install_plan"],"struct":["DriverUpgradeMachine","InstallPlan","InstallRequest","UninstallAuthorisation","UninstallPlan","UninstallRequest"]};

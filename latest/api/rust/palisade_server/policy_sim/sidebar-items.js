@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SIMULATION_RETENTION_SECS"],"enum":["PolicySimServerError","SimulationResult","SimulationStatus"],"fn":["compile_managed_policy","parse_canonical_policy_value","resolve_managed_policy"],"mod":["routes"],"struct":["RolloutGateVerification","SimulationProgress","SimulationRecord","SimulationStore"]};

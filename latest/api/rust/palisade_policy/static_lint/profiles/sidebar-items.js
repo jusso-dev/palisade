@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ProfileId","RuleAction","SuppressionTarget"],"fn":["extract_yaml_suppressions","profile_default_severity"],"struct":["ConfigError","InlineSuppression","LintConfig","ScopedSuppression"]};

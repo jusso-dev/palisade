@@ -1,0 +1,525 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Driver release and crash triage runbook - Palisade</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="Palisade: an educational Windows application allowlisting project">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../../css/general-2459343d.css">
+        <link rel="stylesheet" href="../../css/chrome-ae938929.css">
+        <link rel="stylesheet" href="../../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../../theme/palisade-14fcfeb9.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../../searchindex-efb20cb2.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../../toc-9e8b9810.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div class="palisade-disclaimer" role="note" aria-label="Disclaimer">
+                    <strong>Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.</strong>
+                </div>
+                <nav class="palisade-versions" aria-label="Documentation version">
+                    <label for="palisade-version-select">Version</label>
+                    <select id="palisade-version-select" hidden></select>
+                </nav>
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Palisade</h1>
+
+                    <div class="right-buttons">
+                        <a href="../../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/jusso-dev/palisade" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="driver-release-engineering-signing-and-crash-triage-runbook"><a class="header" href="#driver-release-engineering-signing-and-crash-triage-runbook">Driver Release Engineering, Signing, and Crash Triage Runbook</a></h1>
+<blockquote>
+<p><strong>Audience:</strong> Release engineers, security engineers, and incident responders building, signing, certifying, deploying, triaging, or recovering <code>palisade-driver</code>.</p>
+<p><strong>Related issues:</strong> #112 (driver signing, attestation, early-launch, and release engineering), #110 (minifilter architecture), #111 (kernel notification callbacks), #85 (signed native policies and custom kernel signers), #221 / ADR 0021 (optional PPL and ELAM).</p>
+<p><strong>Essential Eight / ISM mapping:</strong> ISM-0846 (tamper-resistant enforcement), ISM-1658 &amp; ISM-1659 (Palisade's own kernel driver satisfies the same signing and blocklist scrutiny required of every other driver).</p>
+</blockquote>
+<hr>
+<h2 id="1-signing-routes-overview"><a class="header" href="#1-signing-routes-overview">1. Signing Routes Overview</a></h2>
+<p>64-bit Windows requires kernel drivers to carry a signature accepted by the OS code-integrity subsystem. Legacy cross-signed certificates have been rejected for new drivers since mid-2021 and are explicitly blocked by <code>palisade_driver::release::hvci::verify_signing_chain</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Route</th><th>Target SKU / Environment</th><th>Required Credentials &amp; EKU</th><th>Secure Boot &amp; HVCI</th><th>Notes</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Lab test-signing</strong> (<code>LabTestSigned</code>)</td><td>Throwaway lab VMs (<code>palisade-lab</code>) only</td><td>Self-signed code-signing cert (<code>1.3.6.1.5.5.7.3.3</code>)</td><td>Secure Boot <strong>OFF</strong>, <code>testsigning on</code>; test with HVCI both on and off</td><td>Never ship or enable on developer workstations or production hosts.</td></tr>
+<tr><td><strong>Attestation signing</strong> (<code>ReleaseAttestation</code>)</td><td>Production Windows client SKUs (e.g. Windows 11 24H2)</td><td>EV code-signing certificate in HSM (CAB submission) → portal attestation signature (<code>1.3.6.1.4.1.311.10.3.5.1</code>)</td><td>Secure Boot <strong>ON</strong>, HVCI <strong>ON</strong></td><td>Not certified for Windows Server SKUs or <code>RequireCertifiedDrivers</code> policies.</td></tr>
+<tr><td><strong>Hardware certification</strong> (<code>HlkCertified</code>)</td><td>Windows Client, Windows Server, and <code>RequireCertifiedDrivers</code> (native option 7)</td><td>HLK filter test playlist + HLKX submission → certification EKU (<code>1.3.6.1.4.1.311.10.3.5</code>)</td><td>Secure Boot <strong>ON</strong>, HVCI <strong>ON</strong></td><td>Required for Server SKUs and strict certified-driver-only policies.</td></tr>
+<tr><td><strong>Custom kernel signer</strong> (<code>CustomKernelSigner</code>)</td><td>Self-hosted organisations on supported builds (#85)</td><td>Organisation CA enrolled as a signed kernel-mode code-integrity signer</td><td>Secure Boot <strong>ON</strong>, HVCI <strong>ON</strong></td><td>Allows private builds without third-party portal submission.</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="open-source-governance--ev-certificate-custody"><a class="header" href="#open-source-governance--ev-certificate-custody">Open-Source Governance &amp; EV Certificate Custody</a></h3>
+<ul>
+<li>Release signing requires an Extended Validation (EV) code-signing certificate stored in a hardware security module (HSM) under E18 key custody controls, paired with an organisation account on the OS vendor's hardware developer portal.</li>
+<li><strong>Open governance decision (prior to M2 release):</strong> Confirm which legal entity or fiscal sponsor holds the EV certificate and portal account, and record the dual-control signing ceremony in the release notes.</li>
+</ul>
+<hr>
+<h2 id="2-reproducible-driver-builds--verification"><a class="header" href="#2-reproducible-driver-builds--verification">2. Reproducible Driver Builds &amp; Verification</a></h2>
+<p>Every release candidate builds both <strong>x64</strong> (<code>x86_64-pc-windows-msvc</code>) and <strong>ARM64</strong> (<code>aarch64-pc-windows-msvc</code>) driver artefacts deterministically.</p>
+<h3 id="21-pinned-inputs--linker-flags"><a class="header" href="#21-pinned-inputs--linker-flags">2.1 Pinned Inputs &amp; Linker Flags</a></h3>
+<ol>
+<li>Pin exact toolchain versions in CI (<code>ReproducibleBuildSpec</code>):
+<ul>
+<li><code>SOURCE_DATE_EPOCH</code> set to the release commit timestamp (also drives the INF <code>DriverVer</code> date via <code>MinifilterInfConfig::render</code>).</li>
+<li>Pinned WDK / EWDK version and Rust toolchain from <code>rust-toolchain.toml</code>.</li>
+</ul>
+</li>
+<li>Link every <code>.sys</code> image with mandatory hardening and reproducibility flags:
+<ul>
+<li><code>/INTEGRITYCHECK</code> — required by Windows for <code>ObRegisterCallbacks</code> and process callbacks (#111).</li>
+<li><code>/guard:cf</code> — Kernel Control Flow Guard.</li>
+<li><code>/CETCOMPAT</code> — CET shadow-stack compatibility (x64).</li>
+<li><code>/Brepro</code> — deterministic PE header timestamps and debug GUIDs.</li>
+<li><code>/PDBALTPATH:%_PDB%</code> — strips local build machine directory paths from the PE debug directory.</li>
+</ul>
+</li>
+<li>Generate the deterministic minifilter INF (<code>ActivityMonitor</code> class by default, <code>DefaultInstance</code> + altitude <code>365100</code>, <code>StartType = 1</code> system default or <code>StartType = 0</code> boot-start with SafeBoot keys when Safe Mode driver enforcement is enabled).</li>
+</ol>
+<h3 id="22-static-hvci-readiness--reproducibility-gate"><a class="header" href="#22-static-hvci-readiness--reproducibility-gate">2.2 Static HVCI Readiness &amp; Reproducibility Gate</a></h3>
+<p>Before submitting any binary for signing, CI runs:</p>
+<ol>
+<li><strong>Dual-build reproducibility diff (<code>diff_builds</code>):</strong> Build x64 and ARM64 twice on clean runners with the same <code>SOURCE_DATE_EPOCH</code>, generate <code>SbomManifest</code>, and verify zero <code>HashMismatch</code>, <code>SizeMismatch</code>, <code>MissingInSecond</code>, or <code>UnexpectedInSecond</code> findings.</li>
+<li><strong>Static HVCI verification (<code>verify_hvci_readiness</code>):</strong>
+<ul>
+<li>Rejects any PE section with both <code>IMAGE_SCN_MEM_WRITE</code> and <code>IMAGE_SCN_MEM_EXECUTE</code> (RWX).</li>
+<li>Verifies <code>SectionAlignment &gt;= 0x1000</code> (power of two) and aligned section virtual addresses.</li>
+<li>Verifies <code>/INTEGRITYCHECK</code>, <code>NX_COMPAT</code>, <code>/guard:cf</code>, and <code>/CETCOMPAT</code> (x64).</li>
+<li>Rejects deprecated executable pool imports (<code>ExAllocatePool</code>, <code>ExAllocatePoolWithTag</code>, etc.) and confirms NX-only pool allocations (<code>ExAllocatePool2</code> / <code>NonPagedPoolNx</code>).</li>
+</ul>
+</li>
+<li><strong>Driver Verifier Code Integrity option (lab VM):</strong> Enable Driver Verifier with the Code Integrity check (<code>verifier /flags 0x02000000 /driver palisade.sys</code>) and exercise process/image/handle/registry load paths under both HVCI off and HVCI on.</li>
+</ol>
+<h3 id="23-symbol-handling"><a class="header" href="#23-symbol-handling">2.3 Symbol Handling</a></h3>
+<ul>
+<li><strong>Private PDBs:</strong> Archive full private <code>.pdb</code> files to the internal private symbol store immediately after linking; never publish private PDBs publicly.</li>
+<li><strong>Public stripped PDBs:</strong> Strip private type and source-line internals (<code>pdbcopy</code> / linker <code>/PDBSTRIPPED</code>) and publish stripped public <code>.pdb</code> files to the public symbol store for community <code>!analyze</code> crash triage.</li>
+</ul>
+<hr>
+<h2 id="3-lab-test-signing-workflow-throwaway-vms-only"><a class="header" href="#3-lab-test-signing-workflow-throwaway-vms-only">3. Lab Test-Signing Workflow (Throwaway VMs Only)</a></h2>
+<blockquote>
+<p><strong>Warning:</strong> Test signing disables production kernel signature enforcement and requires Secure Boot off. Never enable <code>testsigning</code> on developer workstations, CI runners, or production machines.</p>
+</blockquote>
+<ol>
+<li>Snapshot a throwaway <code>palisade-lab</code> Windows VM (test both x64 and ARM64). Disable Secure Boot in VM firmware.</li>
+<li>Enable test signing inside the VM and reboot:
+<pre><code class="language-cmd">bcdedit /set testsigning on
+shutdown /r /t 0
+</code></pre>
+</li>
+<li>Generate a lab test code-signing certificate (SHA-256) and import its public certificate into <code>LocalMachine\Root</code> and <code>LocalMachine\TrustedPublisher</code>.</li>
+<li>Sign <code>palisade.sys</code> and <code>palisade.cat</code> with SHA-256 file and page hashes (<code>/fd sha256 /ph</code>).</li>
+<li>Validate the test signature post-build using <code>palisade-fileid</code> and <code>verify_signing_chain</code> (<code>SigningRoute::LabTestSigned</code>, <code>TargetSku::LabVm</code>).</li>
+<li>Install via the staging plan (<code>SetupCopyOEMInf</code> / <code>InfDefaultInstall</code>) and run the VM matrix with Memory Integrity (HVCI) both <strong>off</strong> and <strong>on</strong>.</li>
+</ol>
+<hr>
+<h2 id="4-release-ev-hsm-cab-signing--portal-attestation-submission"><a class="header" href="#4-release-ev-hsm-cab-signing--portal-attestation-submission">4. Release EV HSM CAB Signing &amp; Portal Attestation Submission</a></h2>
+<ol>
+<li><strong>Create the driver submission CAB</strong> containing the reproducible x64 and ARM64 <code>.sys</code> binaries, deterministic <code>.inf</code>, and matching <code>.pdb</code> metadata as required by the DDF layout (<code>makecab /f palisade-driver.ddf</code>).</li>
+<li><strong>Sign the CAB with the EV HSM certificate</strong> (dual-control ceremony; token/PIN never exported to disk):
+<ul>
+<li>Use SHA-256 digest (<code>/fd sha256</code>) and an RFC 3161 timestamp server (<code>/tr &lt;tsa-url&gt; /td sha256</code>).</li>
+</ul>
+</li>
+<li><strong>Submit for attestation signing</strong> through the OS vendor's hardware developer portal:
+<ul>
+<li>Automated release path: submit via the portal's submission REST API using short-lived OIDC/client credentials from key custody.</li>
+<li>Manual fallback: upload the EV-signed <code>.cab</code> in the portal UI, select target client OS releases (x64 + ARM64), and trigger attestation signing.</li>
+</ul>
+</li>
+<li><strong>Download and verify the signed package:</strong>
+<ul>
+<li>Extract the returned <code>.sys</code> and <code>.cat</code> files.</li>
+<li>Inspect the signing chain, SHA-256 file/page hashes, RFC 3161 timestamp, and EKUs with <code>palisade-fileid</code> (E03).</li>
+<li>Run <code>verify_signing_chain</code> (<code>SigningRoute::ReleaseAttestation</code>, <code>TargetSku::ProductionClient</code>) and confirm zero violations and <code>cross_signed == false</code>.</li>
+</ul>
+</li>
+<li><strong>Publish release artefacts:</strong> Publish the signed driver package, SBOM/hash manifest (<code>SbomManifest</code>), stripped public PDBs, and manual release checklist sign-off in the release notes.</li>
+</ol>
+<hr>
+<h2 id="5-hardware-certification-hlk-checklist"><a class="header" href="#5-hardware-certification-hlk-checklist">5. Hardware Certification (HLK) Checklist</a></h2>
+<p>Required for <strong>Windows Server</strong> SKUs and endpoints enforcing <code>RequireCertifiedDrivers</code> (native policy option 7).</p>
+<ul>
+<li><input disabled="" type="checkbox"> Provision an isolated HLK Controller and clean test clients for <strong>x64</strong> and <strong>ARM64</strong> (Client + Server SKUs) with Secure Boot and HVCI enabled.</li>
+<li><input disabled="" type="checkbox"> Install the test-signed or pre-certification driver build and load the official <strong>Filesystem Filter Driver</strong> HLK test playlist.</li>
+<li><input disabled="" type="checkbox"> Execute the full filter playlist (including Driver Verifier Code Integrity, Hypervisor Code Integrity Readiness, Plug and Play / Power, and Minifilter stress suites).</li>
+<li><input disabled="" type="checkbox"> Verify zero failures and archive complete HLK logs and <code>.hlkx</code> package in release storage.</li>
+<li><input disabled="" type="checkbox"> Sign the <code>.hlkx</code> package with the project's EV HSM certificate and submit to the hardware developer portal for certification signing.</li>
+<li><input disabled="" type="checkbox"> Download the certified driver package and verify via <code>palisade-fileid</code> + <code>verify_signing_chain</code> (<code>SigningRoute::HlkCertified</code>, <code>TargetSku::StrictCertifiedOnly</code>) that the certification EKU <strong><code>1.3.6.1.4.1.311.10.3.5</code></strong> is present.</li>
+</ul>
+<hr>
+<h2 id="6-self-hosted-custom-kernel-signer-route-85"><a class="header" href="#6-self-hosted-custom-kernel-signer-route-85">6. Self-Hosted Custom Kernel Signer Route (#85)</a></h2>
+<p>Organisations deploying privately built or privately modified Palisade drivers on supported Windows builds can load the driver without portal submission by using an organisation-owned custom kernel signer:</p>
+<ol>
+<li>Issue a dedicated kernel code-signing certificate from the organisation's offline/HSM internal CA carrying the code-signing EKU (<code>1.3.6.1.5.5.7.3.3</code>).</li>
+<li>Add that signer certificate as a kernel-mode signing rule in the organisation's <strong>signed</strong> OS-native code integrity policy (#85) and deploy the policy to endpoints (do not combine with <code>RequireCertifiedDrivers</code> unless an explicit allow rule covers the signer).</li>
+<li>Sign <code>palisade.sys</code> and <code>palisade.cat</code> with SHA-256 file + page hashes (<code>/fd sha256 /ph</code>) and an RFC 3161 timestamp.</li>
+<li>Verify with <code>palisade-fileid</code> and <code>verify_signing_chain</code> (<code>SigningRoute::CustomKernelSigner</code>).</li>
+</ol>
+<hr>
+<h2 id="7-optional-elam--ppl-service-protection"><a class="header" href="#7-optional-elam--ppl-service-protection">7. Optional ELAM &amp; PPL Service Protection</a></h2>
+<p>As decided in <a href="../adr/0021-protected-process-light.html">ADR 0021</a>, ELAM-backed Protected Process Light (PPL) is <strong>opt-in</strong> for organisations eligible for the OS vendor's antimalware partner programme. Standard Palisade builds rely on E18 handle-callback protection (<code>ObRegisterCallbacks</code>, #111).</p>
+<ul>
+<li><strong>Resource section:</strong> Generate the ELAM certificate-info <code>.rc</code> resource via <code>palisade_driver::release::elam::render_elam_resource_rc</code> (or <code>docs/spikes/ppl/elam-cert-info.py</code>), listing the SHA-256 (<code>0x800C</code>) TBS hash of the <code>palisade-agent</code> signer certificate and never listing the code-signing EKU (<code>1.3.6.1.5.5.7.3.3</code>) inside the resource.</li>
+<li><strong>Report-only boot callback:</strong> Palisade's ELAM boot-driver callback (<code>ReportOnlyBootClassifier</code>) records boot-start driver hashes for telemetry and <strong>always</strong> returns <code>BdCbClassificationUnknown</code> (<code>0</code>) so it never blocks boot.</li>
+<li><strong>Install-time opt-out:</strong> Pass <code>PALISADE_ENABLE_SERVICE_PROTECTION=0</code> to the MSI installer to explicitly opt out of PPL service protection; the agent automatically falls back to E18 handle-callback protection.</li>
+</ul>
+<hr>
+<h2 id="8-crash-triage-analyze--live-diagnostics"><a class="header" href="#8-crash-triage-analyze--live-diagnostics">8. Crash Triage (<code>!analyze</code>) &amp; Live Diagnostics</a></h2>
+<h3 id="81-symbol-server-setup"><a class="header" href="#81-symbol-server-setup">8.1 Symbol Server Setup</a></h3>
+<p>Configure the kernel debugger (<code>windbg</code> / <code>kd</code>) symbol path with the OS public symbols and the appropriate Palisade symbol store (private store for internal engineers, stripped public store for community triage):</p>
+<pre><code class="language-text">.sympath srv*C:\Symbols*https://symbols.palisade.example/public;srv*C:\Symbols*&lt;os-public-symbol-server&gt;
+.reload /f palisade.sys
+!analyze -v
+</code></pre>
+<h3 id="82-pool-tag-registry"><a class="header" href="#82-pool-tag-registry">8.2 Pool Tag Registry</a></h3>
+<p>Use <code>!poolused 2</code> or <code>!poolfind &lt;Tag&gt;</code> in the kernel debugger to inspect Palisade kernel memory usage:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Tag</th><th>Little-Endian Hex</th><th>Subsystem</th><th>Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td><code>PlsD</code></td><td><code>0x44736C50</code></td><td><code>driver-core</code></td><td>Minifilter registration state, communication port, and callback engine</td></tr>
+<tr><td><code>PlsC</code></td><td><code>0x43736C50</code></td><td><code>context-table</code></td><td>Per-process context table, stream contexts, and verdict cache entries</td></tr>
+<tr><td><code>PlsR</code></td><td><code>0x52736C50</code></td><td><code>event-ring</code></td><td>Lossy asynchronous notification ring and telemetry batch buffers</td></tr>
+<tr><td><code>PlsE</code></td><td><code>0x45736C50</code></td><td><code>elam</code></td><td>Report-only early-launch boot-driver observation records</td></tr>
+<tr><td><code>PlsB</code></td><td><code>0x42736C50</code></td><td><code>crash-triage</code></td><td>Non-paged secondary crash dump buffer for <code>KeRegisterBugCheckReasonCallback</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="83-decoding-bugcheck-secondary-data"><a class="header" href="#83-decoding-bugcheck-secondary-data">8.3 Decoding BugCheck Secondary Data</a></h3>
+<p><code>palisade-driver</code> registers a <code>KeRegisterBugCheckReasonCallback</code> (<code>KbCallbackSecondaryDumpData</code>) callback tagged with GUID <strong><code>{9E4B2F10-7C8A-4B5D-A321-6E8F04D1C2B9}</code></strong>.</p>
+<ol>
+<li>
+<p>In the kernel debugger, enumerate secondary dump blocks and locate the Palisade tag:</p>
+<pre><code class="language-text">.enumtag
+</code></pre>
+</li>
+<li>
+<p>Dump the 64-byte binary block (magic prefix <code>PLSB</code>, little-endian):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Offset</th><th>Size</th><th>Field</th><th>Notes</th></tr>
+</thead>
+<tbody>
+<tr><td><code>0x00</code></td><td>4</td><td><code>magic</code></td><td>ASCII <code>"PLSB"</code></td></tr>
+<tr><td><code>0x04</code></td><td>2</td><td><code>format_version</code></td><td><code>1</code></td></tr>
+<tr><td><code>0x06</code></td><td>2</td><td><code>flags</code></td><td><code>0x1</code> pass-through, <code>0x2</code> ELAM active, <code>0x4</code> Safe Mode boot, <code>0x8</code> upgrade pending</td></tr>
+<tr><td><code>0x08</code></td><td>8</td><td><code>driver_version</code></td><td>Four <code>u16</code> values: <code>major</code>, <code>minor</code>, <code>patch</code>, <code>build</code></td></tr>
+<tr><td><code>0x10</code></td><td>4</td><td><code>abi_version</code></td><td>Packed <code>(major &lt;&lt; 16) | minor</code></td></tr>
+<tr><td><code>0x14</code></td><td>8</td><td><code>policy_generation</code></td><td>Active policy generation at crash time</td></tr>
+<tr><td><code>0x1C</code></td><td>4</td><td><code>in_flight_requests</code></td><td>Number of verdict requests in flight</td></tr>
+<tr><td><code>0x20</code></td><td>4</td><td><code>active_process_contexts</code></td><td>Tracked live process contexts</td></tr>
+<tr><td><code>0x24</code></td><td>8</td><td><code>ring_dropped_events</code></td><td>Cumulative dropped async events</td></tr>
+<tr><td><code>0x2C</code></td><td>16</td><td><code>tag_guid</code></td><td><code>{9E4B2F10-7C8A-4B5D-A321-6E8F04D1C2B9}</code></td></tr>
+<tr><td><code>0x3C</code></td><td>4</td><td><code>crc32</code></td><td>IEEE CRC-32 over bytes <code>0x00..0x3C</code></td></tr>
+</tbody>
+</table>
+</div>
+</li>
+<li>
+<p>Parse the raw 64 bytes with <code>BugCheckSecondaryData::from_bytes</code> and render the triage report with <code>format_analyze_summary</code>.</p>
+</li>
+</ol>
+<h3 id="84-wpp--tracelogging-diagnostic-levels"><a class="header" href="#84-wpp--tracelogging-diagnostic-levels">8.4 WPP / TraceLogging Diagnostic Levels</a></h3>
+<p><code>palisade-driver</code> exposes TraceLogging / WPP provider <strong><code>{4F7A1C32-2D19-48E6-B5A0-81C3E9D4A671}</code></strong> controlled by the agent log-level setting (E04):</p>
+<ul>
+<li>Levels: <code>0</code> (<code>Off</code>), <code>1</code> (<code>Error</code>), <code>2</code> (<code>Warn</code>, default), <code>3</code> (<code>Info</code>), <code>4</code> (<code>Debug</code>), <code>5</code> (<code>Trace</code>).</li>
+<li>Keywords: <code>0x01</code> lifecycle, <code>0x02</code> verdict, <code>0x04</code> callbacks, <code>0x08</code> ABI, <code>0x10</code> tamper, <code>0x20</code> upgrade (<code>0x3F</code> all).</li>
+<li>Capture an ETL trace on a live host:
+<pre><code class="language-cmd">logman start PalisadeDriverTrace -p {4F7A1C32-2D19-48E6-B5A0-81C3E9D4A671} 0x3F 4 -o C:\Windows\Temp\palisade-driver.etl -ets
+rem Reproduce issue, then stop:
+logman stop PalisadeDriverTrace -ets
+</code></pre>
+</li>
+</ul>
+<hr>
+<h2 id="9-winre-safe-kill-switch-recovery"><a class="header" href="#9-winre-safe-kill-switch-recovery">9. WinRE Safe Kill Switch Recovery</a></h2>
+<p>If <code>palisade-driver</code> prevents normal boot (for example due to a third-party filter conflict or kernel bugcheck during startup), use the boot-read safe kill switch from the <strong>Windows Recovery Environment (WinRE)</strong> without removing OS-native code integrity policies.</p>
+<h3 id="91-how-the-kill-switch-works"><a class="header" href="#91-how-the-kill-switch-works">9.1 How the Kill Switch Works</a></h3>
+<ul>
+<li>During <code>DriverEntry</code>, <code>palisade-driver</code> reads the <code>REG_DWORD</code> value <code>Disabled</code> under:
+<pre><code class="language-text">HKLM\SYSTEM\CurrentControlSet\Services\PalisadeDriver\Parameters
+</code></pre>
+</li>
+<li>At runtime, this key is protected by E18 registry tamper protection (<code>AGENT_KEY_PREFIXES</code>), and the decision is latched once at boot (<code>BootKillSwitch::evaluate_at_boot</code>).</li>
+<li>If <code>Disabled</code> is non-zero (e.g. <code>1</code>), <code>DriverEntry</code> aborts cleanly before registering the minifilter or callbacks, allowing Windows to boot normally.</li>
+</ul>
+<h3 id="92-winre-recovery-procedure"><a class="header" href="#92-winre-recovery-procedure">9.2 WinRE Recovery Procedure</a></h3>
+<ol>
+<li><strong>Enter WinRE Command Prompt:</strong> Interrupt boot three times (or boot from Windows installation media) → <strong>Troubleshoot</strong> → <strong>Advanced options</strong> → <strong>Command Prompt</strong>.</li>
+<li><strong>Unlock encrypted OS volume (if full-disk encryption is active):</strong>
+<pre><code class="language-cmd">manage-bde -unlock C: -RecoveryPassword &lt;48-DIGIT-RECOVERY-KEY&gt;
+</code></pre>
+</li>
+<li><strong>Identify the Windows volume letter</strong> (<code>&lt;OSVOL&gt;</code>, often <code>D:</code> or <code>C:</code> in WinRE):
+<pre><code class="language-cmd">diskpart
+list volume
+exit
+</code></pre>
+</li>
+<li><strong>Load the offline SYSTEM registry hive:</strong>
+<pre><code class="language-cmd">reg load HKLM\OFFLINE_SYS &lt;OSVOL&gt;\Windows\System32\config\SYSTEM
+</code></pre>
+</li>
+<li><strong>Determine the active ControlSet</strong> (<code>Current</code> value under <code>Select</code>, usually <code>1</code> → <code>ControlSet001</code>):
+<pre><code class="language-cmd">reg query HKLM\OFFLINE_SYS\Select /v Current
+</code></pre>
+</li>
+<li><strong>Set <code>Disabled = 1</code></strong> on the active ControlSet (substitute <code>ControlSet001</code> if <code>Current</code> differs):
+<pre><code class="language-cmd">reg add "HKLM\OFFLINE_SYS\ControlSet001\Services\PalisadeDriver\Parameters" /v Disabled /t REG_DWORD /d 1 /f
+</code></pre>
+</li>
+<li><strong>Unload the offline hive cleanly</strong> (mandatory so changes flush to disk):
+<pre><code class="language-cmd">reg unload HKLM\OFFLINE_SYS
+</code></pre>
+</li>
+<li><strong>Reboot into Windows.</strong> Confirm the system starts normally, collect <code>%SystemRoot%\MEMORY.DMP</code> / <code>%SystemRoot%\Minidump\*.dmp</code> and <code>palisade-driver.etl</code> for <code>!analyze</code> triage, and note that OS-native code integrity policies remain enforcing (ADR 0018).</li>
+<li><strong>Re-enable the driver once remediated:</strong> After upgrading to a fixed build, clear <code>Disabled</code> back to <code>0</code> through the authorised E18 servicing flow and reboot.</li>
+</ol>
+<hr>
+<h2 id="10-staged-upgrades--controlled-e18-uninstall"><a class="header" href="#10-staged-upgrades--controlled-e18-uninstall">10. Staged Upgrades &amp; Controlled E18 Uninstall</a></h2>
+<h3 id="101-reboot-swap-sys-upgrades"><a class="header" href="#101-reboot-swap-sys-upgrades">10.1 Reboot-Swap <code>.sys</code> Upgrades</a></h3>
+<p>Production builds of <code>palisade-driver</code> do not expose live driver unload:</p>
+<ol>
+<li>The agent MSI verifies the new <code>.sys</code> signature and static HVCI readiness, stages the binary alongside the active driver, and schedules a boot-time swap (<code>MoveFileEx</code> / <code>PendingFileRenameOperations</code>).</li>
+<li><strong>Until reboot:</strong> The previously loaded driver continues enforcing policy, and endpoint heartbeats/inventory continue reporting the <strong>old</strong> running driver version while flagging <code>reboot_required = true</code> and the staged target version.</li>
+<li><strong>After reboot:</strong> The OS swaps in the new <code>.sys</code> before <code>DriverEntry</code> runs; the agent confirms the booted version matches the staged target (or records a rollback event if the old binary booted).</li>
+<li><strong>ABI compatibility window:</strong> Within one major ABI version, the driver supports <code>N-1</code> agents. If a driver and agent ever experience a major mismatch or unsupported minor gap, the driver <strong>stays loaded in fail-safe pass-through</strong> and emits structured ABI telemetry until the agent finishes upgrading, then automatically resumes enforcement.</li>
+</ol>
+<h3 id="102-controlled-e18-authorised-code-uninstall"><a class="header" href="#102-controlled-e18-authorised-code-uninstall">10.2 Controlled E18 Authorised-Code Uninstall</a></h3>
+<p>Removing <code>palisade-driver</code> in production requires a single-use, time-bounded E18 authorisation code scoped specifically to <code>DriverUninstall</code> (<code>authorise_uninstall</code>):</p>
+<ol>
+<li>Issue a single-use <code>DriverUninstall</code> authorisation code from the control plane with a short expiry window.</li>
+<li>Supply the code to the agent/MSI uninstall flow. Expired, wrong-scope, invalid, or already-redeemed codes are refused.</li>
+<li>Execution order enforced by <code>UninstallPlan</code>:
+<ul>
+<li>Consume the single-use authorisation code.</li>
+<li>If PPL is active, the protected service clears its own launch protection (<code>SERVICE_LAUNCH_PROTECTED_NONE</code>) before stopping itself.</li>
+<li>Stop <code>PalisadeAgent</code>, delete the <code>PalisadeDriver</code> service entry, and schedule deletion of <code>palisade.sys</code> on the next reboot.</li>
+<li>If the optional ELAM driver is installed, remove it strictly <strong>after</strong> the protected service has been removed.</li>
+<li>Emit an immutable E18 uninstall audit record and reboot to complete <code>.sys</code> removal.</li>
+</ul>
+</li>
+</ol>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/runbooks/driver-release-and-triage.md"><code>docs/runbooks/driver-release-and-triage.md</code></a> on GitHub.</small></p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../../docs/runbooks/native-ci-recovery.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../../docs/security/av-edr-coexistence.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../../docs/runbooks/native-ci-recovery.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../../docs/security/av-edr-coexistence.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../../mark-09e88c2c.min.js"></script>
+        <script src="../../searcher-c2a407aa.js"></script>
+
+        <script src="../../clipboard-1626706a.min.js"></script>
+        <script src="../../highlight-abc7f01d.js"></script>
+        <script src="../../book-a0b12cfe.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../../theme/palisade-c327a96e.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

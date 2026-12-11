@@ -1,0 +1,453 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/palisade-driver/src/release/elam.rs`."><title>elam.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="palisade_driver" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">palisade_driver/release/</div>elam.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Optional Early-Launch Antimalware (ELAM) driver metadata, certificate-hash
+<a href=#2 id=2 data-nosnippet>2</a>//! resource encoding, report-only boot-driver classification, and PPL opt-out
+<a href=#3 id=3 data-nosnippet>3</a>//! / handle-callback fallback (#112, ADR 0021).
+<a href=#4 id=4 data-nosnippet>4</a>//!
+<a href=#5 id=5 data-nosnippet>5</a>//! Because production ELAM signing requires membership in the OS vendor's
+<a href=#6 id=6 data-nosnippet>6</a>//! antimalware partner programme, ELAM support is strictly optional and off by
+<a href=#7 id=7 data-nosnippet>7</a>//! default. When disabled, unsigned, or opted out via
+<a href=#8 id=8 data-nosnippet>8</a>//! `PALISADE_ENABLE_SERVICE_PROTECTION=0`, service protection falls back to
+<a href=#9 id=9 data-nosnippet>9</a>//! the E18 handle-callback protection implemented in [`crate::handle`] (#111).
+<a href=#10 id=10 data-nosnippet>10</a>
+<a href=#11 id=11 data-nosnippet>11</a></span><span class="attr">#![forbid(unsafe_code)]
+<a href=#12 id=12 data-nosnippet>12</a>
+<a href=#13 id=13 data-nosnippet>13</a></span><span class="kw">use </span>core::fmt;
+<a href=#14 id=14 data-nosnippet>14</a>
+<a href=#15 id=15 data-nosnippet>15</a><span class="kw">use </span><span class="kw">crate</span>::release::hvci::CODE_SIGNING_EKU_OID;
+<a href=#16 id=16 data-nosnippet>16</a>
+<a href=#17 id=17 data-nosnippet>17</a><span class="doccomment">/// MSI / installer opt-out property controlling PPL service protection (#112).
+<a href=#18 id=18 data-nosnippet>18</a>///
+<a href=#19 id=19 data-nosnippet>19</a>/// Setting `PALISADE_ENABLE_SERVICE_PROTECTION=0` disables PPL registration
+<a href=#20 id=20 data-nosnippet>20</a>/// even on builds with the optional ELAM component enabled.
+<a href=#21 id=21 data-nosnippet>21</a></span><span class="kw">pub const </span>SERVICE_PROTECTION_PROPERTY: <span class="kw-2">&amp;</span>str = <span class="string">"PALISADE_ENABLE_SERVICE_PROTECTION"</span>;
+<a href=#22 id=22 data-nosnippet>22</a>
+<a href=#23 id=23 data-nosnippet>23</a><span class="doccomment">/// Fixed OS-lookup resource name for the ELAM certificate-info table.
+<a href=#24 id=24 data-nosnippet>24</a></span><span class="kw">pub const </span>ELAM_RESOURCE_NAME: <span class="kw-2">&amp;</span>str = <span class="string">"MicrosoftElamCertificateInfo"</span>;
+<a href=#25 id=25 data-nosnippet>25</a>
+<a href=#26 id=26 data-nosnippet>26</a><span class="doccomment">/// Fixed OS-lookup resource type identifier for the ELAM certificate-info table.
+<a href=#27 id=27 data-nosnippet>27</a></span><span class="kw">pub const </span>ELAM_RESOURCE_TYPE: <span class="kw-2">&amp;</span>str = <span class="string">"MSElamCertInfoID"</span>;
+<a href=#28 id=28 data-nosnippet>28</a>
+<a href=#29 id=29 data-nosnippet>29</a><span class="doccomment">/// Maximum EKU OIDs permitted per ELAM certificate entry by Windows Code Integrity.
+<a href=#30 id=30 data-nosnippet>30</a></span><span class="kw">pub const </span>MAX_ELAM_EKUS_PER_ENTRY: usize = <span class="number">3</span>;
+<a href=#31 id=31 data-nosnippet>31</a>
+<a href=#32 id=32 data-nosnippet>32</a><span class="doccomment">/// Maximum character length of one EKU OID string in the ELAM resource.
+<a href=#33 id=33 data-nosnippet>33</a></span><span class="kw">pub const </span>MAX_ELAM_EKU_OID_LEN: usize = <span class="number">63</span>;
+<a href=#34 id=34 data-nosnippet>34</a>
+<a href=#35 id=35 data-nosnippet>35</a><span class="doccomment">/// Maximum boot-driver observations retained in the report-only ELAM ring.
+<a href=#36 id=36 data-nosnippet>36</a></span><span class="kw">pub const </span>MAX_BOOT_DRIVER_OBSERVATIONS: usize = <span class="number">64</span>;
+<a href=#37 id=37 data-nosnippet>37</a>
+<a href=#38 id=38 data-nosnippet>38</a><span class="doccomment">/// `wincrypt.h` `CALG_*` hash algorithm identifiers accepted by the OS ELAM
+<a href=#39 id=39 data-nosnippet>39</a>/// certificate-info resource parser.
+<a href=#40 id=40 data-nosnippet>40</a></span><span class="attr">#[repr(u16)]
+<a href=#41 id=41 data-nosnippet>41</a>#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+<a href=#42 id=42 data-nosnippet>42</a></span><span class="kw">pub enum </span>ElamHashAlgorithm {
+<a href=#43 id=43 data-nosnippet>43</a>    <span class="doccomment">/// `CALG_SHA1` (`0x8004`, 40 hex chars).
+<a href=#44 id=44 data-nosnippet>44</a>    </span>Sha1 = <span class="number">0x8004</span>,
+<a href=#45 id=45 data-nosnippet>45</a>    <span class="doccomment">/// `CALG_SHA_256` (`0x800C`, 64 hex chars — recommended).
+<a href=#46 id=46 data-nosnippet>46</a>    </span>Sha256 = <span class="number">0x800C</span>,
+<a href=#47 id=47 data-nosnippet>47</a>    <span class="doccomment">/// `CALG_SHA_384` (`0x800D`, 96 hex chars).
+<a href=#48 id=48 data-nosnippet>48</a>    </span>Sha384 = <span class="number">0x800D</span>,
+<a href=#49 id=49 data-nosnippet>49</a>    <span class="doccomment">/// `CALG_SHA_512` (`0x800E`, 128 hex chars).
+<a href=#50 id=50 data-nosnippet>50</a>    </span>Sha512 = <span class="number">0x800E</span>,
+<a href=#51 id=51 data-nosnippet>51</a>}
+<a href=#52 id=52 data-nosnippet>52</a>
+<a href=#53 id=53 data-nosnippet>53</a><span class="kw">impl </span>ElamHashAlgorithm {
+<a href=#54 id=54 data-nosnippet>54</a>    <span class="doccomment">/// Numeric `CALG_*` constant emitted into the `.rc` resource.
+<a href=#55 id=55 data-nosnippet>55</a>    </span><span class="attr">#[must_use]
+<a href=#56 id=56 data-nosnippet>56</a>    </span><span class="kw">pub const fn </span>calg_id(<span class="self">self</span>) -&gt; u16 {
+<a href=#57 id=57 data-nosnippet>57</a>        <span class="self">self </span><span class="kw">as </span>u16
+<a href=#58 id=58 data-nosnippet>58</a>    }
+<a href=#59 id=59 data-nosnippet>59</a>
+<a href=#60 id=60 data-nosnippet>60</a>    <span class="doccomment">/// Exact expected hexadecimal length of a TBS certificate hash for this algorithm.
+<a href=#61 id=61 data-nosnippet>61</a>    </span><span class="attr">#[must_use]
+<a href=#62 id=62 data-nosnippet>62</a>    </span><span class="kw">pub const fn </span>hex_len(<span class="self">self</span>) -&gt; usize {
+<a href=#63 id=63 data-nosnippet>63</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#64 id=64 data-nosnippet>64</a>            <span class="self">Self</span>::Sha1 =&gt; <span class="number">40</span>,
+<a href=#65 id=65 data-nosnippet>65</a>            <span class="self">Self</span>::Sha256 =&gt; <span class="number">64</span>,
+<a href=#66 id=66 data-nosnippet>66</a>            <span class="self">Self</span>::Sha384 =&gt; <span class="number">96</span>,
+<a href=#67 id=67 data-nosnippet>67</a>            <span class="self">Self</span>::Sha512 =&gt; <span class="number">128</span>,
+<a href=#68 id=68 data-nosnippet>68</a>        }
+<a href=#69 id=69 data-nosnippet>69</a>    }
+<a href=#70 id=70 data-nosnippet>70</a>}
+<a href=#71 id=71 data-nosnippet>71</a>
+<a href=#72 id=72 data-nosnippet>72</a><span class="doccomment">/// One signer certificate entry encoded in the ELAM driver's resource section.
+<a href=#73 id=73 data-nosnippet>73</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+<a href=#74 id=74 data-nosnippet>74</a></span><span class="kw">pub struct </span>ElamCertEntry&lt;<span class="lifetime">'a</span>&gt; {
+<a href=#75 id=75 data-nosnippet>75</a>    <span class="doccomment">/// Uppercase or lowercase hexadecimal TBS certificate hash of the Palisade
+<a href=#76 id=76 data-nosnippet>76</a>    /// agent signer certificate.
+<a href=#77 id=77 data-nosnippet>77</a>    </span><span class="kw">pub </span>tbs_hash_hex: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>str,
+<a href=#78 id=78 data-nosnippet>78</a>    <span class="doccomment">/// Digest algorithm matching the TBS hash.
+<a href=#79 id=79 data-nosnippet>79</a>    </span><span class="kw">pub </span>algorithm: ElamHashAlgorithm,
+<a href=#80 id=80 data-nosnippet>80</a>    <span class="doccomment">/// Up to 3 additional EKU OIDs (AND-ed) that the signer must carry.
+<a href=#81 id=81 data-nosnippet>81</a>    /// Must NOT include the standard code-signing EKU (`1.3.6.1.5.5.7.3.3`).
+<a href=#82 id=82 data-nosnippet>82</a>    </span><span class="kw">pub </span>eku_oids: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>[<span class="kw-2">&amp;</span><span class="lifetime">'a </span>str],
+<a href=#83 id=83 data-nosnippet>83</a>}
+<a href=#84 id=84 data-nosnippet>84</a>
+<a href=#85 id=85 data-nosnippet>85</a><span class="doccomment">/// Validation or formatting errors for ELAM certificate-info resources.
+<a href=#86 id=86 data-nosnippet>86</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+<a href=#87 id=87 data-nosnippet>87</a></span><span class="kw">pub enum </span>ElamResourceError {
+<a href=#88 id=88 data-nosnippet>88</a>    <span class="doccomment">/// At least one certificate entry is required.
+<a href=#89 id=89 data-nosnippet>89</a>    </span>EmptyEntries,
+<a href=#90 id=90 data-nosnippet>90</a>    <span class="doccomment">/// Hex digest length did not match the algorithm or contained non-hex bytes.
+<a href=#91 id=91 data-nosnippet>91</a>    </span>InvalidHashHex,
+<a href=#92 id=92 data-nosnippet>92</a>    <span class="doccomment">/// Entry declared more than [`MAX_ELAM_EKUS_PER_ENTRY`] EKUs.
+<a href=#93 id=93 data-nosnippet>93</a>    </span>TooManyEkus,
+<a href=#94 id=94 data-nosnippet>94</a>    <span class="doccomment">/// An EKU string is not a valid dotted numeric OID or exceeds [`MAX_ELAM_EKU_OID_LEN`].
+<a href=#95 id=95 data-nosnippet>95</a>    </span>InvalidEkuOid,
+<a href=#96 id=96 data-nosnippet>96</a>    <span class="doccomment">/// The standard code-signing EKU (`1.3.6.1.5.5.7.3.3`) must be on the chain,
+<a href=#97 id=97 data-nosnippet>97</a>    /// never listed inside the ELAM resource.
+<a href=#98 id=98 data-nosnippet>98</a>    </span>CodeSigningEkuForbiddenInResource,
+<a href=#99 id=99 data-nosnippet>99</a>    <span class="doccomment">/// Output writer failed.
+<a href=#100 id=100 data-nosnippet>100</a>    </span>FormatFailed,
+<a href=#101 id=101 data-nosnippet>101</a>}
+<a href=#102 id=102 data-nosnippet>102</a>
+<a href=#103 id=103 data-nosnippet>103</a><span class="kw">impl </span>From&lt;fmt::Error&gt; <span class="kw">for </span>ElamResourceError {
+<a href=#104 id=104 data-nosnippet>104</a>    <span class="kw">fn </span>from(<span class="kw">_</span>: fmt::Error) -&gt; <span class="self">Self </span>{
+<a href=#105 id=105 data-nosnippet>105</a>        <span class="self">Self</span>::FormatFailed
+<a href=#106 id=106 data-nosnippet>106</a>    }
+<a href=#107 id=107 data-nosnippet>107</a>}
+<a href=#108 id=108 data-nosnippet>108</a>
+<a href=#109 id=109 data-nosnippet>109</a><span class="kw">impl </span>ElamCertEntry&lt;<span class="lifetime">'_</span>&gt; {
+<a href=#110 id=110 data-nosnippet>110</a>    <span class="doccomment">/// Validates one ELAM signer certificate entry against OS Code Integrity rules.
+<a href=#111 id=111 data-nosnippet>111</a>    ///
+<a href=#112 id=112 data-nosnippet>112</a>    /// # Errors
+<a href=#113 id=113 data-nosnippet>113</a>    ///
+<a href=#114 id=114 data-nosnippet>114</a>    /// Returns [`ElamResourceError`] if the hash or any EKU OID is invalid.
+<a href=#115 id=115 data-nosnippet>115</a>    </span><span class="kw">pub fn </span>validate(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;(), ElamResourceError&gt; {
+<a href=#116 id=116 data-nosnippet>116</a>        <span class="kw">if </span><span class="self">self</span>.tbs_hash_hex.len() != <span class="self">self</span>.algorithm.hex_len()
+<a href=#117 id=117 data-nosnippet>117</a>            || !<span class="self">self</span>.tbs_hash_hex.bytes().all(|b| b.is_ascii_hexdigit())
+<a href=#118 id=118 data-nosnippet>118</a>        {
+<a href=#119 id=119 data-nosnippet>119</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ElamResourceError::InvalidHashHex);
+<a href=#120 id=120 data-nosnippet>120</a>        }
+<a href=#121 id=121 data-nosnippet>121</a>        <span class="kw">if </span><span class="self">self</span>.eku_oids.len() &gt; MAX_ELAM_EKUS_PER_ENTRY {
+<a href=#122 id=122 data-nosnippet>122</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ElamResourceError::TooManyEkus);
+<a href=#123 id=123 data-nosnippet>123</a>        }
+<a href=#124 id=124 data-nosnippet>124</a>        <span class="kw">for </span><span class="kw-2">&amp;</span>oid <span class="kw">in </span><span class="self">self</span>.eku_oids {
+<a href=#125 id=125 data-nosnippet>125</a>            <span class="kw">if </span>oid == CODE_SIGNING_EKU_OID {
+<a href=#126 id=126 data-nosnippet>126</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(ElamResourceError::CodeSigningEkuForbiddenInResource);
+<a href=#127 id=127 data-nosnippet>127</a>            }
+<a href=#128 id=128 data-nosnippet>128</a>            <span class="kw">if </span>!is_valid_dotted_oid(oid) || oid.len() &gt; MAX_ELAM_EKU_OID_LEN {
+<a href=#129 id=129 data-nosnippet>129</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(ElamResourceError::InvalidEkuOid);
+<a href=#130 id=130 data-nosnippet>130</a>            }
+<a href=#131 id=131 data-nosnippet>131</a>        }
+<a href=#132 id=132 data-nosnippet>132</a>        <span class="prelude-val">Ok</span>(())
+<a href=#133 id=133 data-nosnippet>133</a>    }
+<a href=#134 id=134 data-nosnippet>134</a>}
+<a href=#135 id=135 data-nosnippet>135</a>
+<a href=#136 id=136 data-nosnippet>136</a><span class="doccomment">/// Renders a deterministic Windows `.rc` resource script encoding the Palisade
+<a href=#137 id=137 data-nosnippet>137</a>/// agent signer certificate hashes for PPL antimalware signer level.
+<a href=#138 id=138 data-nosnippet>138</a>///
+<a href=#139 id=139 data-nosnippet>139</a>/// # Errors
+<a href=#140 id=140 data-nosnippet>140</a>///
+<a href=#141 id=141 data-nosnippet>141</a>/// Returns [`ElamResourceError`] if `entries` is empty, any entry fails
+<a href=#142 id=142 data-nosnippet>142</a>/// validation, or `out` cannot accept the formatted script.
+<a href=#143 id=143 data-nosnippet>143</a></span><span class="kw">pub fn </span>render_elam_resource_rc(
+<a href=#144 id=144 data-nosnippet>144</a>    entries: <span class="kw-2">&amp;</span>[ElamCertEntry&lt;<span class="lifetime">'_</span>&gt;],
+<a href=#145 id=145 data-nosnippet>145</a>    out: <span class="kw-2">&amp;mut </span><span class="kw">impl </span>fmt::Write,
+<a href=#146 id=146 data-nosnippet>146</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(), ElamResourceError&gt; {
+<a href=#147 id=147 data-nosnippet>147</a>    <span class="kw">if </span>entries.is_empty() {
+<a href=#148 id=148 data-nosnippet>148</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ElamResourceError::EmptyEntries);
+<a href=#149 id=149 data-nosnippet>149</a>    }
+<a href=#150 id=150 data-nosnippet>150</a>    <span class="kw">for </span>entry <span class="kw">in </span>entries {
+<a href=#151 id=151 data-nosnippet>151</a>        entry.validate()<span class="question-mark">?</span>;
+<a href=#152 id=152 data-nosnippet>152</a>    }
+<a href=#153 id=153 data-nosnippet>153</a>
+<a href=#154 id=154 data-nosnippet>154</a>    <span class="macro">writeln!</span>(
+<a href=#155 id=155 data-nosnippet>155</a>        out,
+<a href=#156 id=156 data-nosnippet>156</a>        <span class="string">"// Deterministic ELAM certificate-info resource generated by palisade-driver (#112)"
+<a href=#157 id=157 data-nosnippet>157</a>    </span>)<span class="question-mark">?</span>;
+<a href=#158 id=158 data-nosnippet>158</a>    <span class="macro">writeln!</span>(out, <span class="string">"{ELAM_RESOURCE_NAME} {ELAM_RESOURCE_TYPE}"</span>)<span class="question-mark">?</span>;
+<a href=#159 id=159 data-nosnippet>159</a>    <span class="macro">writeln!</span>(out, <span class="string">"{{"</span>)<span class="question-mark">?</span>;
+<a href=#160 id=160 data-nosnippet>160</a>    <span class="macro">writeln!</span>(out, <span class="string">"    {},"</span>, entries.len())<span class="question-mark">?</span>;
+<a href=#161 id=161 data-nosnippet>161</a>    <span class="kw">for </span>(idx, entry) <span class="kw">in </span>entries.iter().enumerate() {
+<a href=#162 id=162 data-nosnippet>162</a>        <span class="macro">write!</span>(out, <span class="string">"    L\""</span>)<span class="question-mark">?</span>;
+<a href=#163 id=163 data-nosnippet>163</a>        <span class="kw">for </span>b <span class="kw">in </span>entry.tbs_hash_hex.bytes() {
+<a href=#164 id=164 data-nosnippet>164</a>            out.write_char(b.to_ascii_uppercase() <span class="kw">as </span>char)<span class="question-mark">?</span>;
+<a href=#165 id=165 data-nosnippet>165</a>        }
+<a href=#166 id=166 data-nosnippet>166</a>        <span class="macro">writeln!</span>(out, <span class="string">"\\0\","</span>)<span class="question-mark">?</span>;
+<a href=#167 id=167 data-nosnippet>167</a>        <span class="macro">writeln!</span>(out, <span class="string">"    0x{:04X},"</span>, entry.algorithm.calg_id())<span class="question-mark">?</span>;
+<a href=#168 id=168 data-nosnippet>168</a>        <span class="macro">write!</span>(out, <span class="string">"    L\""</span>)<span class="question-mark">?</span>;
+<a href=#169 id=169 data-nosnippet>169</a>        <span class="kw">for </span>(eku_idx, oid) <span class="kw">in </span>entry.eku_oids.iter().enumerate() {
+<a href=#170 id=170 data-nosnippet>170</a>            <span class="kw">if </span>eku_idx &gt; <span class="number">0 </span>{
+<a href=#171 id=171 data-nosnippet>171</a>                out.write_char(<span class="string">';'</span>)<span class="question-mark">?</span>;
+<a href=#172 id=172 data-nosnippet>172</a>            }
+<a href=#173 id=173 data-nosnippet>173</a>            out.write_str(oid)<span class="question-mark">?</span>;
+<a href=#174 id=174 data-nosnippet>174</a>        }
+<a href=#175 id=175 data-nosnippet>175</a>        <span class="kw">if </span>idx + <span class="number">1 </span>&lt; entries.len() {
+<a href=#176 id=176 data-nosnippet>176</a>            <span class="macro">writeln!</span>(out, <span class="string">"\\0\","</span>)<span class="question-mark">?</span>;
+<a href=#177 id=177 data-nosnippet>177</a>        } <span class="kw">else </span>{
+<a href=#178 id=178 data-nosnippet>178</a>            <span class="macro">writeln!</span>(out, <span class="string">"\\0\""</span>)<span class="question-mark">?</span>;
+<a href=#179 id=179 data-nosnippet>179</a>        }
+<a href=#180 id=180 data-nosnippet>180</a>    }
+<a href=#181 id=181 data-nosnippet>181</a>    <span class="macro">writeln!</span>(out, <span class="string">"}}"</span>)<span class="question-mark">?</span>;
+<a href=#182 id=182 data-nosnippet>182</a>    <span class="prelude-val">Ok</span>(())
+<a href=#183 id=183 data-nosnippet>183</a>}
+<a href=#184 id=184 data-nosnippet>184</a>
+<a href=#185 id=185 data-nosnippet>185</a><span class="doccomment">/// Optional ELAM build and install configuration.
+<a href=#186 id=186 data-nosnippet>186</a></span><span class="attr">#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+<a href=#187 id=187 data-nosnippet>187</a></span><span class="kw">pub struct </span>ElamConfig {
+<a href=#188 id=188 data-nosnippet>188</a>    <span class="doccomment">/// Whether the optional `elam` build feature/component is compiled in.
+<a href=#189 id=189 data-nosnippet>189</a>    </span><span class="kw">pub </span>elam_feature_enabled: bool,
+<a href=#190 id=190 data-nosnippet>190</a>    <span class="doccomment">/// Whether the ELAM driver carries a valid partner-programme ELAM signature
+<a href=#191 id=191 data-nosnippet>191</a>    /// (never true for test-signed lab builds in production).
+<a href=#192 id=192 data-nosnippet>192</a>    </span><span class="kw">pub </span>elam_signature_valid: bool,
+<a href=#193 id=193 data-nosnippet>193</a>    <span class="doccomment">/// Whether at least one valid agent signer certificate hash is embedded.
+<a href=#194 id=194 data-nosnippet>194</a>    </span><span class="kw">pub </span>has_signer_hashes: bool,
+<a href=#195 id=195 data-nosnippet>195</a>}
+<a href=#196 id=196 data-nosnippet>196</a>
+<a href=#197 id=197 data-nosnippet>197</a><span class="doccomment">/// Parsed value of the `PALISADE_ENABLE_SERVICE_PROTECTION` installer property.
+<a href=#198 id=198 data-nosnippet>198</a></span><span class="attr">#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+<a href=#199 id=199 data-nosnippet>199</a></span><span class="kw">pub enum </span>ServiceProtectionProperty {
+<a href=#200 id=200 data-nosnippet>200</a>    <span class="doccomment">/// Property omitted or `"1"`: allow ELAM/PPL protection when available.
+<a href=#201 id=201 data-nosnippet>201</a>    </span><span class="attr">#[default]
+<a href=#202 id=202 data-nosnippet>202</a>    </span>Enabled,
+<a href=#203 id=203 data-nosnippet>203</a>    <span class="doccomment">/// `PALISADE_ENABLE_SERVICE_PROTECTION=0`: explicit install-time opt-out.
+<a href=#204 id=204 data-nosnippet>204</a>    </span>OptedOut,
+<a href=#205 id=205 data-nosnippet>205</a>}
+<a href=#206 id=206 data-nosnippet>206</a>
+<a href=#207 id=207 data-nosnippet>207</a><span class="doccomment">/// Error when `PALISADE_ENABLE_SERVICE_PROTECTION` has a value other than `"0"` or `"1"`.
+<a href=#208 id=208 data-nosnippet>208</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+<a href=#209 id=209 data-nosnippet>209</a></span><span class="kw">pub struct </span>InvalidServiceProtectionProperty;
+<a href=#210 id=210 data-nosnippet>210</a>
+<a href=#211 id=211 data-nosnippet>211</a><span class="kw">impl </span>ServiceProtectionProperty {
+<a href=#212 id=212 data-nosnippet>212</a>    <span class="doccomment">/// Parses the optional property string.
+<a href=#213 id=213 data-nosnippet>213</a>    ///
+<a href=#214 id=214 data-nosnippet>214</a>    /// - `None` or `Some("1")` -&gt; [`Self::Enabled`]
+<a href=#215 id=215 data-nosnippet>215</a>    /// - `Some("0")` -&gt; [`Self::OptedOut`]
+<a href=#216 id=216 data-nosnippet>216</a>    /// - Anything else -&gt; `Err(InvalidServiceProtectionProperty)`
+<a href=#217 id=217 data-nosnippet>217</a>    ///
+<a href=#218 id=218 data-nosnippet>218</a>    /// # Errors
+<a href=#219 id=219 data-nosnippet>219</a>    ///
+<a href=#220 id=220 data-nosnippet>220</a>    /// Returns [`InvalidServiceProtectionProperty`] for unrecognised strings.
+<a href=#221 id=221 data-nosnippet>221</a>    </span><span class="kw">pub fn </span>parse(raw: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, InvalidServiceProtectionProperty&gt; {
+<a href=#222 id=222 data-nosnippet>222</a>        <span class="kw">match </span>raw {
+<a href=#223 id=223 data-nosnippet>223</a>            <span class="prelude-val">None </span>| <span class="prelude-val">Some</span>(<span class="string">"1"</span>) =&gt; <span class="prelude-val">Ok</span>(<span class="self">Self</span>::Enabled),
+<a href=#224 id=224 data-nosnippet>224</a>            <span class="prelude-val">Some</span>(<span class="string">"0"</span>) =&gt; <span class="prelude-val">Ok</span>(<span class="self">Self</span>::OptedOut),
+<a href=#225 id=225 data-nosnippet>225</a>            <span class="prelude-val">Some</span>(<span class="kw">_</span>) =&gt; <span class="prelude-val">Err</span>(InvalidServiceProtectionProperty),
+<a href=#226 id=226 data-nosnippet>226</a>        }
+<a href=#227 id=227 data-nosnippet>227</a>    }
+<a href=#228 id=228 data-nosnippet>228</a>}
+<a href=#229 id=229 data-nosnippet>229</a>
+<a href=#230 id=230 data-nosnippet>230</a><span class="doccomment">/// Why service protection fell back from ELAM/PPL to handle-callback protection.
+<a href=#231 id=231 data-nosnippet>231</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+<a href=#232 id=232 data-nosnippet>232</a></span><span class="kw">pub enum </span>ElamFallbackReason {
+<a href=#233 id=233 data-nosnippet>233</a>    <span class="doccomment">/// The optional `elam` component is not enabled in this build.
+<a href=#234 id=234 data-nosnippet>234</a>    </span>ElamFeatureDisabled,
+<a href=#235 id=235 data-nosnippet>235</a>    <span class="doccomment">/// The installer passed `PALISADE_ENABLE_SERVICE_PROTECTION=0`.
+<a href=#236 id=236 data-nosnippet>236</a>    </span>InstallOptOut,
+<a href=#237 id=237 data-nosnippet>237</a>    <span class="doccomment">/// The installer passed an invalid value for `PALISADE_ENABLE_SERVICE_PROTECTION`.
+<a href=#238 id=238 data-nosnippet>238</a>    </span>InvalidPropertyValue,
+<a href=#239 id=239 data-nosnippet>239</a>    <span class="doccomment">/// No valid partner-programme ELAM signature is present.
+<a href=#240 id=240 data-nosnippet>240</a>    </span>ElamNotSigned,
+<a href=#241 id=241 data-nosnippet>241</a>    <span class="doccomment">/// No valid agent signer certificate hash entries were configured.
+<a href=#242 id=242 data-nosnippet>242</a>    </span>MissingSignerHashes,
+<a href=#243 id=243 data-nosnippet>243</a>}
+<a href=#244 id=244 data-nosnippet>244</a>
+<a href=#245 id=245 data-nosnippet>245</a><span class="doccomment">/// Resolved service-protection mechanism for `palisade-agent`.
+<a href=#246 id=246 data-nosnippet>246</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+<a href=#247 id=247 data-nosnippet>247</a></span><span class="kw">pub enum </span>ServiceProtectionResolution {
+<a href=#248 id=248 data-nosnippet>248</a>    <span class="doccomment">/// Agent service runs as a Protected Process Light (`SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT`)
+<a href=#249 id=249 data-nosnippet>249</a>    /// backed by the ELAM driver resource, with handle callbacks as defence in depth.
+<a href=#250 id=250 data-nosnippet>250</a>    </span>PplAntimalwareLight,
+<a href=#251 id=251 data-nosnippet>251</a>    <span class="doccomment">/// Falls back to E18 `ObRegisterCallbacks` handle-callback protection (#111).
+<a href=#252 id=252 data-nosnippet>252</a>    </span>HandleCallbackFallback {
+<a href=#253 id=253 data-nosnippet>253</a>        <span class="doccomment">/// Reason ELAM/PPL was not activated.
+<a href=#254 id=254 data-nosnippet>254</a>        </span>reason: ElamFallbackReason,
+<a href=#255 id=255 data-nosnippet>255</a>    },
+<a href=#256 id=256 data-nosnippet>256</a>}
+<a href=#257 id=257 data-nosnippet>257</a>
+<a href=#258 id=258 data-nosnippet>258</a><span class="kw">impl </span>ServiceProtectionResolution {
+<a href=#259 id=259 data-nosnippet>259</a>    <span class="doccomment">/// Returns `true` if PPL antimalware light is active.
+<a href=#260 id=260 data-nosnippet>260</a>    </span><span class="attr">#[must_use]
+<a href=#261 id=261 data-nosnippet>261</a>    </span><span class="kw">pub const fn </span>uses_ppl(<span class="self">self</span>) -&gt; bool {
+<a href=#262 id=262 data-nosnippet>262</a>        <span class="macro">matches!</span>(<span class="self">self</span>, <span class="self">Self</span>::PplAntimalwareLight)
+<a href=#263 id=263 data-nosnippet>263</a>    }
+<a href=#264 id=264 data-nosnippet>264</a>
+<a href=#265 id=265 data-nosnippet>265</a>    <span class="doccomment">/// Returns `true` when E18 handle-callback protection is active (always true
+<a href=#266 id=266 data-nosnippet>266</a>    /// as either the fallback or defence in depth).
+<a href=#267 id=267 data-nosnippet>267</a>    </span><span class="attr">#[must_use]
+<a href=#268 id=268 data-nosnippet>268</a>    </span><span class="kw">pub const fn </span>uses_handle_callbacks(<span class="self">self</span>) -&gt; bool {
+<a href=#269 id=269 data-nosnippet>269</a>        <span class="bool-val">true
+<a href=#270 id=270 data-nosnippet>270</a>    </span>}
+<a href=#271 id=271 data-nosnippet>271</a>}
+<a href=#272 id=272 data-nosnippet>272</a>
+<a href=#273 id=273 data-nosnippet>273</a><span class="doccomment">/// Resolves whether the agent service runs under ELAM-backed PPL or falls back
+<a href=#274 id=274 data-nosnippet>274</a>/// to handle-callback protection (#111, #112, ADR 0021).
+<a href=#275 id=275 data-nosnippet>275</a></span><span class="attr">#[must_use]
+<a href=#276 id=276 data-nosnippet>276</a></span><span class="kw">pub fn </span>resolve_service_protection(
+<a href=#277 id=277 data-nosnippet>277</a>    config: <span class="kw-2">&amp;</span>ElamConfig,
+<a href=#278 id=278 data-nosnippet>278</a>    install_property_raw: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#279 id=279 data-nosnippet>279</a>) -&gt; ServiceProtectionResolution {
+<a href=#280 id=280 data-nosnippet>280</a>    <span class="kw">let </span>property = <span class="kw">match </span>ServiceProtectionProperty::parse(install_property_raw) {
+<a href=#281 id=281 data-nosnippet>281</a>        <span class="prelude-val">Ok</span>(prop) =&gt; prop,
+<a href=#282 id=282 data-nosnippet>282</a>        <span class="prelude-val">Err</span>(InvalidServiceProtectionProperty) =&gt; {
+<a href=#283 id=283 data-nosnippet>283</a>            <span class="kw">return </span>ServiceProtectionResolution::HandleCallbackFallback {
+<a href=#284 id=284 data-nosnippet>284</a>                reason: ElamFallbackReason::InvalidPropertyValue,
+<a href=#285 id=285 data-nosnippet>285</a>            };
+<a href=#286 id=286 data-nosnippet>286</a>        }
+<a href=#287 id=287 data-nosnippet>287</a>    };
+<a href=#288 id=288 data-nosnippet>288</a>
+<a href=#289 id=289 data-nosnippet>289</a>    <span class="kw">if </span>property == ServiceProtectionProperty::OptedOut {
+<a href=#290 id=290 data-nosnippet>290</a>        <span class="kw">return </span>ServiceProtectionResolution::HandleCallbackFallback {
+<a href=#291 id=291 data-nosnippet>291</a>            reason: ElamFallbackReason::InstallOptOut,
+<a href=#292 id=292 data-nosnippet>292</a>        };
+<a href=#293 id=293 data-nosnippet>293</a>    }
+<a href=#294 id=294 data-nosnippet>294</a>    <span class="kw">if </span>!config.elam_feature_enabled {
+<a href=#295 id=295 data-nosnippet>295</a>        <span class="kw">return </span>ServiceProtectionResolution::HandleCallbackFallback {
+<a href=#296 id=296 data-nosnippet>296</a>            reason: ElamFallbackReason::ElamFeatureDisabled,
+<a href=#297 id=297 data-nosnippet>297</a>        };
+<a href=#298 id=298 data-nosnippet>298</a>    }
+<a href=#299 id=299 data-nosnippet>299</a>    <span class="kw">if </span>!config.elam_signature_valid {
+<a href=#300 id=300 data-nosnippet>300</a>        <span class="kw">return </span>ServiceProtectionResolution::HandleCallbackFallback {
+<a href=#301 id=301 data-nosnippet>301</a>            reason: ElamFallbackReason::ElamNotSigned,
+<a href=#302 id=302 data-nosnippet>302</a>        };
+<a href=#303 id=303 data-nosnippet>303</a>    }
+<a href=#304 id=304 data-nosnippet>304</a>    <span class="kw">if </span>!config.has_signer_hashes {
+<a href=#305 id=305 data-nosnippet>305</a>        <span class="kw">return </span>ServiceProtectionResolution::HandleCallbackFallback {
+<a href=#306 id=306 data-nosnippet>306</a>            reason: ElamFallbackReason::MissingSignerHashes,
+<a href=#307 id=307 data-nosnippet>307</a>        };
+<a href=#308 id=308 data-nosnippet>308</a>    }
+<a href=#309 id=309 data-nosnippet>309</a>    ServiceProtectionResolution::PplAntimalwareLight
+<a href=#310 id=310 data-nosnippet>310</a>}
+<a href=#311 id=311 data-nosnippet>311</a>
+<a href=#312 id=312 data-nosnippet>312</a><span class="doccomment">/// Windows `BDCB_CLASSIFICATION` values returned from a boot-driver callback.
+<a href=#313 id=313 data-nosnippet>313</a></span><span class="attr">#[repr(u32)]
+<a href=#314 id=314 data-nosnippet>314</a>#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+<a href=#315 id=315 data-nosnippet>315</a></span><span class="kw">pub enum </span>BootDriverClassification {
+<a href=#316 id=316 data-nosnippet>316</a>    <span class="doccomment">/// `BdCbClassificationUnknown` — OS proceeds normally without blocking.
+<a href=#317 id=317 data-nosnippet>317</a>    </span>Unknown = <span class="number">0</span>,
+<a href=#318 id=318 data-nosnippet>318</a>    <span class="doccomment">/// `BdCbClassificationKnownGood` — driver is explicitly known good.
+<a href=#319 id=319 data-nosnippet>319</a>    </span>KnownGood = <span class="number">1</span>,
+<a href=#320 id=320 data-nosnippet>320</a>    <span class="doccomment">/// `BdCbClassificationKnownBad` — OS blocks non-critical boot driver (NEVER emitted by Palisade).
+<a href=#321 id=321 data-nosnippet>321</a>    </span>KnownBad = <span class="number">2</span>,
+<a href=#322 id=322 data-nosnippet>322</a>    <span class="doccomment">/// `BdCbClassificationKnownBadImage` — OS blocks even critical boot driver (NEVER emitted by Palisade).
+<a href=#323 id=323 data-nosnippet>323</a>    </span>KnownBadCritical = <span class="number">3</span>,
+<a href=#324 id=324 data-nosnippet>324</a>}
+<a href=#325 id=325 data-nosnippet>325</a>
+<a href=#326 id=326 data-nosnippet>326</a><span class="kw">impl </span>BootDriverClassification {
+<a href=#327 id=327 data-nosnippet>327</a>    <span class="doccomment">/// Returns `true` if this classification would instruct the OS to block a boot driver.
+<a href=#328 id=328 data-nosnippet>328</a>    </span><span class="attr">#[must_use]
+<a href=#329 id=329 data-nosnippet>329</a>    </span><span class="kw">pub const fn </span>blocks_boot_driver(<span class="self">self</span>) -&gt; bool {
+<a href=#330 id=330 data-nosnippet>330</a>        <span class="macro">matches!</span>(<span class="self">self</span>, <span class="self">Self</span>::KnownBad | <span class="self">Self</span>::KnownBadCritical)
+<a href=#331 id=331 data-nosnippet>331</a>    }
+<a href=#332 id=332 data-nosnippet>332</a>}
+<a href=#333 id=333 data-nosnippet>333</a>
+<a href=#334 id=334 data-nosnippet>334</a><span class="doccomment">/// Boot-start driver metadata passed to the ELAM boot-driver callback
+<a href=#335 id=335 data-nosnippet>335</a>/// (`BDCB_IMAGE_INFORMATION`).
+<a href=#336 id=336 data-nosnippet>336</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+<a href=#337 id=337 data-nosnippet>337</a></span><span class="kw">pub struct </span>BootDriverInfo&lt;<span class="lifetime">'a</span>&gt; {
+<a href=#338 id=338 data-nosnippet>338</a>    <span class="doccomment">/// Image file name (e.g. `\SystemRoot\System32\drivers\disk.sys`).
+<a href=#339 id=339 data-nosnippet>339</a>    </span><span class="kw">pub </span>image_name: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>str,
+<a href=#340 id=340 data-nosnippet>340</a>    <span class="doccomment">/// Service registry path.
+<a href=#341 id=341 data-nosnippet>341</a>    </span><span class="kw">pub </span>registry_path: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>str,
+<a href=#342 id=342 data-nosnippet>342</a>    <span class="doccomment">/// SHA-256 (or zero-padded) image hash reported by the boot loader.
+<a href=#343 id=343 data-nosnippet>343</a>    </span><span class="kw">pub </span>image_hash: [u8; <span class="number">32</span>],
+<a href=#344 id=344 data-nosnippet>344</a>    <span class="doccomment">/// Algorithm used for `image_hash`.
+<a href=#345 id=345 data-nosnippet>345</a>    </span><span class="kw">pub </span>hash_algorithm: ElamHashAlgorithm,
+<a href=#346 id=346 data-nosnippet>346</a>    <span class="doccomment">/// Whether the boot loader reported the driver as unsigned or anomalous.
+<a href=#347 id=347 data-nosnippet>347</a>    </span><span class="kw">pub </span>flagged_anomalous: bool,
+<a href=#348 id=348 data-nosnippet>348</a>}
+<a href=#349 id=349 data-nosnippet>349</a>
+<a href=#350 id=350 data-nosnippet>350</a><span class="doccomment">/// Compact fixed-size boot-driver observation recorded during early boot.
+<a href=#351 id=351 data-nosnippet>351</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+<a href=#352 id=352 data-nosnippet>352</a></span><span class="kw">pub struct </span>BootDriverObservation {
+<a href=#353 id=353 data-nosnippet>353</a>    <span class="doccomment">/// Hash reported by the boot loader.
+<a href=#354 id=354 data-nosnippet>354</a>    </span><span class="kw">pub </span>image_hash: [u8; <span class="number">32</span>],
+<a href=#355 id=355 data-nosnippet>355</a>    <span class="doccomment">/// Algorithm of `image_hash`.
+<a href=#356 id=356 data-nosnippet>356</a>    </span><span class="kw">pub </span>hash_algorithm: ElamHashAlgorithm,
+<a href=#357 id=357 data-nosnippet>357</a>    <span class="doccomment">/// Whether the image was flagged anomalous for post-boot reporting.
+<a href=#358 id=358 data-nosnippet>358</a>    </span><span class="kw">pub </span>flagged_anomalous: bool,
+<a href=#359 id=359 data-nosnippet>359</a>    <span class="doccomment">/// Classification returned to the OS (always [`BootDriverClassification::Unknown`]).
+<a href=#360 id=360 data-nosnippet>360</a>    </span><span class="kw">pub </span>returned_classification: BootDriverClassification,
+<a href=#361 id=361 data-nosnippet>361</a>}
+<a href=#362 id=362 data-nosnippet>362</a>
+<a href=#363 id=363 data-nosnippet>363</a><span class="doccomment">/// Report-only ELAM boot-driver classification callback (#112).
+<a href=#364 id=364 data-nosnippet>364</a>///
+<a href=#365 id=365 data-nosnippet>365</a>/// Records every boot-start driver for post-boot telemetry and **never blocks**
+<a href=#366 id=366 data-nosnippet>366</a>/// any driver from loading.
+<a href=#367 id=367 data-nosnippet>367</a></span><span class="attr">#[derive(Clone, Copy, Debug)]
+<a href=#368 id=368 data-nosnippet>368</a></span><span class="kw">pub struct </span>ReportOnlyBootClassifier {
+<a href=#369 id=369 data-nosnippet>369</a>    observations: [<span class="prelude-ty">Option</span>&lt;BootDriverObservation&gt;; MAX_BOOT_DRIVER_OBSERVATIONS],
+<a href=#370 id=370 data-nosnippet>370</a>    len: usize,
+<a href=#371 id=371 data-nosnippet>371</a>    total_observed: u64,
+<a href=#372 id=372 data-nosnippet>372</a>    anomalous_observed: u64,
+<a href=#373 id=373 data-nosnippet>373</a>}
+<a href=#374 id=374 data-nosnippet>374</a>
+<a href=#375 id=375 data-nosnippet>375</a><span class="kw">impl </span>Default <span class="kw">for </span>ReportOnlyBootClassifier {
+<a href=#376 id=376 data-nosnippet>376</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
+<a href=#377 id=377 data-nosnippet>377</a>        <span class="self">Self</span>::new()
+<a href=#378 id=378 data-nosnippet>378</a>    }
+<a href=#379 id=379 data-nosnippet>379</a>}
+<a href=#380 id=380 data-nosnippet>380</a>
+<a href=#381 id=381 data-nosnippet>381</a><span class="kw">impl </span>ReportOnlyBootClassifier {
+<a href=#382 id=382 data-nosnippet>382</a>    <span class="doccomment">/// Creates an empty boot-driver observation collector.
+<a href=#383 id=383 data-nosnippet>383</a>    </span><span class="attr">#[must_use]
+<a href=#384 id=384 data-nosnippet>384</a>    </span><span class="kw">pub const fn </span>new() -&gt; <span class="self">Self </span>{
+<a href=#385 id=385 data-nosnippet>385</a>        <span class="self">Self </span>{
+<a href=#386 id=386 data-nosnippet>386</a>            observations: [<span class="prelude-val">None</span>; MAX_BOOT_DRIVER_OBSERVATIONS],
+<a href=#387 id=387 data-nosnippet>387</a>            len: <span class="number">0</span>,
+<a href=#388 id=388 data-nosnippet>388</a>            total_observed: <span class="number">0</span>,
+<a href=#389 id=389 data-nosnippet>389</a>            anomalous_observed: <span class="number">0</span>,
+<a href=#390 id=390 data-nosnippet>390</a>        }
+<a href=#391 id=391 data-nosnippet>391</a>    }
+<a href=#392 id=392 data-nosnippet>392</a>
+<a href=#393 id=393 data-nosnippet>393</a>    <span class="doccomment">/// Processes one boot-driver callback notification.
+<a href=#394 id=394 data-nosnippet>394</a>    ///
+<a href=#395 id=395 data-nosnippet>395</a>    /// Always returns [`BootDriverClassification::Unknown`] so boot is never
+<a href=#396 id=396 data-nosnippet>396</a>    /// blocked, while recording the observation for post-boot agent telemetry.
+<a href=#397 id=397 data-nosnippet>397</a>    </span><span class="kw">pub fn </span>classify(<span class="kw-2">&amp;mut </span><span class="self">self</span>, info: <span class="kw-2">&amp;</span>BootDriverInfo&lt;<span class="lifetime">'_</span>&gt;) -&gt; BootDriverClassification {
+<a href=#398 id=398 data-nosnippet>398</a>        <span class="kw">let </span>classification = BootDriverClassification::Unknown;
+<a href=#399 id=399 data-nosnippet>399</a>        <span class="self">self</span>.total_observed = <span class="self">self</span>.total_observed.saturating_add(<span class="number">1</span>);
+<a href=#400 id=400 data-nosnippet>400</a>        <span class="kw">if </span>info.flagged_anomalous {
+<a href=#401 id=401 data-nosnippet>401</a>            <span class="self">self</span>.anomalous_observed = <span class="self">self</span>.anomalous_observed.saturating_add(<span class="number">1</span>);
+<a href=#402 id=402 data-nosnippet>402</a>        }
+<a href=#403 id=403 data-nosnippet>403</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(slot) = <span class="self">self</span>.observations.get_mut(<span class="self">self</span>.len) {
+<a href=#404 id=404 data-nosnippet>404</a>            <span class="kw-2">*</span>slot = <span class="prelude-val">Some</span>(BootDriverObservation {
+<a href=#405 id=405 data-nosnippet>405</a>                image_hash: info.image_hash,
+<a href=#406 id=406 data-nosnippet>406</a>                hash_algorithm: info.hash_algorithm,
+<a href=#407 id=407 data-nosnippet>407</a>                flagged_anomalous: info.flagged_anomalous,
+<a href=#408 id=408 data-nosnippet>408</a>                returned_classification: classification,
+<a href=#409 id=409 data-nosnippet>409</a>            });
+<a href=#410 id=410 data-nosnippet>410</a>            <span class="self">self</span>.len += <span class="number">1</span>;
+<a href=#411 id=411 data-nosnippet>411</a>        }
+<a href=#412 id=412 data-nosnippet>412</a>        classification
+<a href=#413 id=413 data-nosnippet>413</a>    }
+<a href=#414 id=414 data-nosnippet>414</a>
+<a href=#415 id=415 data-nosnippet>415</a>    <span class="doccomment">/// Total number of boot-start drivers observed.
+<a href=#416 id=416 data-nosnippet>416</a>    </span><span class="attr">#[must_use]
+<a href=#417 id=417 data-nosnippet>417</a>    </span><span class="kw">pub const fn </span>total_observed(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; u64 {
+<a href=#418 id=418 data-nosnippet>418</a>        <span class="self">self</span>.total_observed
+<a href=#419 id=419 data-nosnippet>419</a>    }
+<a href=#420 id=420 data-nosnippet>420</a>
+<a href=#421 id=421 data-nosnippet>421</a>    <span class="doccomment">/// Total number of anomalous boot-start drivers observed (reported, never blocked).
+<a href=#422 id=422 data-nosnippet>422</a>    </span><span class="attr">#[must_use]
+<a href=#423 id=423 data-nosnippet>423</a>    </span><span class="kw">pub const fn </span>anomalous_observed(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; u64 {
+<a href=#424 id=424 data-nosnippet>424</a>        <span class="self">self</span>.anomalous_observed
+<a href=#425 id=425 data-nosnippet>425</a>    }
+<a href=#426 id=426 data-nosnippet>426</a>
+<a href=#427 id=427 data-nosnippet>427</a>    <span class="doccomment">/// Iterates over buffered boot-driver observations.
+<a href=#428 id=428 data-nosnippet>428</a>    </span><span class="kw">pub fn </span>observations(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw">impl </span>Iterator&lt;Item = BootDriverObservation&gt; + <span class="lifetime">'_ </span>{
+<a href=#429 id=429 data-nosnippet>429</a>        <span class="self">self</span>.observations.iter().take(<span class="self">self</span>.len).filter_map(|o| <span class="kw-2">*</span>o)
+<a href=#430 id=430 data-nosnippet>430</a>    }
+<a href=#431 id=431 data-nosnippet>431</a>}
+<a href=#432 id=432 data-nosnippet>432</a>
+<a href=#433 id=433 data-nosnippet>433</a><span class="kw">fn </span>is_valid_dotted_oid(oid: <span class="kw-2">&amp;</span>str) -&gt; bool {
+<a href=#434 id=434 data-nosnippet>434</a>    <span class="kw">let </span><span class="kw-2">mut </span>arcs = oid.split(<span class="string">'.'</span>);
+<a href=#435 id=435 data-nosnippet>435</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(first) = arcs.next() <span class="kw">else </span>{
+<a href=#436 id=436 data-nosnippet>436</a>        <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#437 id=437 data-nosnippet>437</a>    };
+<a href=#438 id=438 data-nosnippet>438</a>    <span class="kw">if </span>!<span class="macro">matches!</span>(first, <span class="string">"0" </span>| <span class="string">"1" </span>| <span class="string">"2"</span>) {
+<a href=#439 id=439 data-nosnippet>439</a>        <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#440 id=440 data-nosnippet>440</a>    }
+<a href=#441 id=441 data-nosnippet>441</a>    <span class="kw">let </span><span class="kw-2">mut </span>count = <span class="number">1usize</span>;
+<a href=#442 id=442 data-nosnippet>442</a>    <span class="kw">for </span>arc <span class="kw">in </span>arcs {
+<a href=#443 id=443 data-nosnippet>443</a>        <span class="kw">if </span>arc.is_empty() || !arc.bytes().all(|b| b.is_ascii_digit()) {
+<a href=#444 id=444 data-nosnippet>444</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#445 id=445 data-nosnippet>445</a>        }
+<a href=#446 id=446 data-nosnippet>446</a>        <span class="kw">if </span>arc.len() &gt; <span class="number">1 </span>&amp;&amp; arc.starts_with(<span class="string">'0'</span>) {
+<a href=#447 id=447 data-nosnippet>447</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#448 id=448 data-nosnippet>448</a>        }
+<a href=#449 id=449 data-nosnippet>449</a>        count += <span class="number">1</span>;
+<a href=#450 id=450 data-nosnippet>450</a>    }
+<a href=#451 id=451 data-nosnippet>451</a>    count &gt;= <span class="number">2
+<a href=#452 id=452 data-nosnippet>452</a></span>}
+</code></pre></div></section></main></body></html>

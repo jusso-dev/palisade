@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_CACHE_CAPACITY","DEFAULT_SECOND_LOOK_WINDOW_SECS"],"enum":["CacheLookup","CacheMissReason","InvalidationReason","SecondLookReason"],"fn":["fnv1a_ascii_ci"],"struct":["CacheStats","FileOriginRecord","StreamContext","StreamContextCache","StreamKey"]};

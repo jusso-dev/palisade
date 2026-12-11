@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["SpanKind","SpanStatusCode"],"fn":["api_request_span","policy_pipeline_span"],"struct":["ApiRequestSpanInput","ExportTraceServiceRequest","PolicyPipelineSpanInput","ResourceSpans","ScopeSpans","Span","SpanEvent","SpanId","SpanStatus","TraceId"]};

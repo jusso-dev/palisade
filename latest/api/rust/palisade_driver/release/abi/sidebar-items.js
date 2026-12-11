@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_ABI_TELEMETRY_EVENTS"],"enum":["AbiEnforcementAction","AbiMismatchReason","AbiOperatingState","AbiTelemetryKind","CompatibilityMode"],"struct":["AbiNegotiator","AbiTelemetryCounters","AbiTelemetryEvent","NegotiationResult"]};

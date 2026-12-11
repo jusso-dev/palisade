@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["approvals","comms","discovery","driver","elevation_events","encode","eventlog","events","evidence_pack","local","mapping","pki","policy_bundle","secrets","sntp","support_bundle","syslog","tray","update"]};
+window.SIDEBAR_ITEMS = {"mod":["approvals","comms","discovery","driver","driver_wire","elevation_events","encode","eventlog","events","evidence_pack","local","mapping","otlp","pki","policy_bundle","secrets","sntp","support_bundle","syslog","tray","update"]};

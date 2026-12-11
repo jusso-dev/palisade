@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["format_changed_events_csv","format_diff_html","format_diff_json","format_diff_markdown","format_diff_text","format_single_html","format_single_json","format_single_markdown","format_single_text"]};

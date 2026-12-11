@@ -1,0 +1,669 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Minifilter driver architecture - Palisade</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="Palisade: an educational Windows application allowlisting project">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../../css/general-2459343d.css">
+        <link rel="stylesheet" href="../../css/chrome-ae938929.css">
+        <link rel="stylesheet" href="../../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../../theme/palisade-14fcfeb9.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../../searchindex-efb20cb2.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../../toc-9e8b9810.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div class="palisade-disclaimer" role="note" aria-label="Disclaimer">
+                    <strong>Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.</strong>
+                </div>
+                <nav class="palisade-versions" aria-label="Documentation version">
+                    <label for="palisade-version-select">Version</label>
+                    <select id="palisade-version-select" hidden></select>
+                </nav>
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Palisade</h1>
+
+                    <div class="right-buttons">
+                        <a href="../../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/jusso-dev/palisade" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="palisade-minifilter-driver-architecture-110"><a class="header" href="#palisade-minifilter-driver-architecture-110">Palisade Minifilter Driver Architecture (#110)</a></h1>
+<p>This document defines the architecture, pre-execution blocking model, wire ABI,
+port security, caching semantics, and operational readiness plan for the
+optional Palisade Windows filesystem minifilter driver (<code>palisade-driver</code>).</p>
+<p>Per <a href="../adr/0002-enforcement-strategy.html">ADR 0002</a>, the minifilter is an
+optional layered enforcement component that narrows execution beyond the
+OS-native code integrity baseline for rules requiring runtime context (user,
+parent process, command line, alternate data streams, removable/network media,
+and file origin/owner).</p>
+<hr>
+<h2 id="1-rust-in-kernel-maturity-and-two-layer-split"><a class="header" href="#1-rust-in-kernel-maturity-and-two-layer-split">1. Rust-in-Kernel Maturity and Two-Layer Split</a></h2>
+<p><code>palisade-driver</code> is structured into two strictly separated layers:</p>
+<ol>
+<li>
+<p><strong>Portable decision core (<code>#![no_std]</code>, <code>#![forbid(unsafe_code)]</code>)</strong>:</p>
+<ul>
+<li>Contains <code>minifilter::{port, cache, callbacks, exclusions}</code> (#110) and
+the kernel notification engine (<code>context</code>, <code>engine</code>, <code>handle</code>, <code>registry</code>,
+<code>registration</code>, <code>ring</code>, <code>text</code>, #111).</li>
+<li>Zero heap allocations: every table (<code>StreamContextCache</code>, <code>FilterPort</code>
+in-flight queue, <code>VolumeTable</code>, <code>ExclusionRegistry</code>, <code>TrustedAgentList</code>)
+uses fixed-capacity structures so memory usage is statically bounded.</li>
+<li>Zero OS calls and zero <code>unsafe</code> blocks, allowing full unit, adversarial,
+and 10k-event stress testing on every host OS.</li>
+<li>Depends exclusively on <code>palisade-core</code> (<code>default-features = false</code>).</li>
+</ul>
+</li>
+<li>
+<p><strong>Thin Windows Driver Kit (WDK) FFI shim (<code>kernel</code> module, <code>wdk</code> feature,
+<code>x86_64</code> / <code>arm64</code> Windows only)</strong>:</p>
+<ul>
+<li>The sole allowlisted <code>unsafe</code> boundary in <code>palisade-driver</code>
+(<a href="../adr/0011-msrv-and-unsafe-code-policy.html">ADR 0011</a>, tracked in
+<code>unsafe-allowlist.txt</code>).</li>
+<li>Converts <code>FLT_CALLBACK_DATA</code>, <code>PCFLT_RELATED_OBJECTS</code>, <code>UNICODE_STRING</code>,
+and Filter Communication Port buffers into plain inputs for the portable
+engine and applies the returned <code>NTSTATUS</code> (<code>STATUS_SUCCESS</code> or
+<code>STATUS_ACCESS_DENIED</code>).</li>
+</ul>
+</li>
+</ol>
+<h3 id="maturity-assessment"><a class="header" href="#maturity-assessment">Maturity Assessment</a></h3>
+<p>Using <code>#![no_std]</code> Rust in the Windows kernel offers strong memory-safety
+guarantees for parser, cache, and state-machine code, but carries real
+ecosystem risks:</p>
+<ul>
+<li><strong>Panic / unwinding</strong>: kernel builds must compile with <code>panic = "abort"</code> and
+forbid panicking paths (<code>unwrap_used</code>, <code>expect_used</code>, checked arithmetic,
+and bounds-checked slicing).</li>
+<li><strong>WDK binding churn</strong>: upstream Rust WDK crates track evolving Windows SDK
+headers and linker flags across Windows 10/11 and Server releases.</li>
+<li><strong>Certification tooling</strong>: hardware certification and static driver
+verification pipelines are historically C-first.</li>
+</ul>
+<hr>
+<h2 id="2-c-fallback-plan"><a class="header" href="#2-c-fallback-plan">2. C Fallback Plan</a></h2>
+<p>If Rust-in-kernel faces a blocking regression, the architecture supports a
+low-friction fallback to a thin C driver without disturbing user-mode
+components or policy semantics.</p>
+<h3 id="explicit-fallback-triggers"><a class="header" href="#explicit-fallback-triggers">Explicit Fallback Triggers</a></h3>
+<p>Switch the kernel shim (or full driver) to C if any of the following occur:</p>
+<ol>
+<li><strong>Certification blocker</strong>: Hardware Lab Kit (HLK) / attestation signing
+rejects Rust-compiled <code>.sys</code> binaries or fails Code Integrity / HVCI
+verification due to compiler-emitted sections or relocations.</li>
+<li><strong>WDK ABI breakage</strong>: A supported Windows release introduces WDK header or
+mitigation changes that Rust WDK bindings cannot track within one release
+cycle.</li>
+<li><strong>Toolchain / MSRV blocker</strong>: Kernel-mode linking or <code>no_std</code> codegen
+introduces unresolvable Driver Verifier or stack-usage regressions.</li>
+</ol>
+<h3 id="fallback-seam"><a class="header" href="#fallback-seam">Fallback Seam</a></h3>
+<ul>
+<li><strong>Shared <code>#[repr(C)]</code> wire ABI</strong>: <code>palisade-core::driver_abi</code> and
+<code>palisade-proto::driver_wire</code> define explicit <code>#[repr(C)]</code> headers
+(<code>WireHeader</code>, <code>VerdictRequestFixed</code>, <code>VerdictReplyFixed</code>) and canonical
+little-endian framing with <code>N-1</code> minor version negotiation.</li>
+<li>A C shim implements the exact same <code>\PalisadePort</code> framing, callback
+registration order, pool tags (<code>PlsD</code> / <code>PlsC</code>), and <code>StreamContext</code> cache
+invariants. Neither <code>palisade-agent</code> nor <code>palisade-proto</code> requires any
+protocol change.</li>
+<li>Alternatively, the portable <code>#![no_std]</code> Rust core can be compiled as a
+<code>staticlib</code> invoked from a thin C <code>DriverEntry</code> / Filter Manager wrapper if
+only the WDK binding layer is affected.</li>
+</ul>
+<hr>
+<h2 id="3-altitude-allocation-and-coexistence"><a class="header" href="#3-altitude-allocation-and-coexistence">3. Altitude Allocation and Coexistence</a></h2>
+<p>Windows Filter Manager orders minifilters by numeric altitude within load
+order groups:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Load Order Group</th><th>Altitude Range</th><th>Role</th></tr>
+</thead>
+<tbody>
+<tr><td><code>FSFilter Activity Monitor</code></td><td><code>360000</code> – <code>389999</code></td><td>Preferred group for application control and pre-execution policy gating</td></tr>
+<tr><td><code>FSFilter Anti-Virus</code></td><td><code>320000</code> – <code>329999</code></td><td>Alternative group if ordered alongside antimalware scanners</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="altitude-strategy"><a class="header" href="#altitude-strategy">Altitude Strategy</a></h3>
+<ul>
+<li><strong>Development / lab test altitude</strong>: <code>365100</code> (inside <code>FSFilter Activity Monitor</code>), coordinated with <code>ObRegisterCallbacks</code> and <code>CmRegisterCallbackEx</code>
+altitudes in <code>palisade-driver::registration</code>.</li>
+<li><strong>Production release</strong>: Request an officially assigned altitude from the OS
+vendor's Filter Manager altitude registry before any production signing
+submission; never ship a hardcoded unallocated altitude in signed releases.</li>
+<li><strong>Coexistence with AV/EDR filters</strong>:
+<ul>
+<li>Placing Palisade in <code>FSFilter Activity Monitor</code> (<code>360000</code>–<code>389999</code>) sits
+above <code>FSFilter Anti-Virus</code> (<code>320000</code>–<code>329999</code>), allowing Palisade to
+deny unauthorized section creation quickly while avoiding re-entrancy
+deadlocks with lower-layer antimalware scanners.</li>
+<li>Coexisting filters are inventoried by the agent capability matrix (#113)
+and surfaced via <code>CapabilityAlert::CoexistenceConflict</code> when conflicts are
+detected.</li>
+<li>Known storage/backup filter deadlocks can be mitigated through audited
+<strong>path interoperability exclusions</strong>, which require a mandatory written
+justification.</li>
+</ul>
+</li>
+</ul>
+<hr>
+<h2 id="4-lazy-name-normalization"><a class="header" href="#4-lazy-name-normalization">4. Lazy Name Normalization</a></h2>
+<p>Querying <code>FltGetFileNameInformation(..., FLT_FILE_NAME_NORMALIZED)</code> resolves
+short (8.3) names, mount points, and symbolic links, but is expensive because
+it may issue directory queries down the filesystem stack.</p>
+<p>Palisade applies a two-tier <strong>lazy name normalization</strong> strategy:</p>
+<ol>
+<li>
+<p><strong>Fast path (<code>FLT_FILE_NAME_OPENED</code>)</strong>:</p>
+<ul>
+<li>Used for non-executable / non-<code>SyncTypeCreateSection</code> pass-throughs,
+trusted-agent/break-glass checks, default ADS/network/removable blocks,
+and <strong><code>StreamContext</code> cache hits</strong> keyed by <code>(volume_serial, file_id, stream_hash)</code> validated against <code>usn_or_last_write</code>.</li>
+<li>Zero <code>FLT_FILE_NAME_NORMALIZED</code> calls are issued on warm cache hits.</li>
+</ul>
+</li>
+<li>
+<p><strong>Slow path (<code>FLT_FILE_NAME_NORMALIZED</code>)</strong>:</p>
+<ul>
+<li>Invoked lazily only on cache misses, <strong>Second look</strong> re-evaluations, and
+path interoperability exclusion checks before dispatching a
+<code>VerdictRequest</code> over <code>\PalisadePort</code>.</li>
+<li>Guarantees the user-mode policy engine always evaluates canonical paths,
+defeating 8.3 short-name, casing, and reparse-point alias bypasses.</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="5-section-sync-and-process-notify-correlation"><a class="header" href="#5-section-sync-and-process-notify-correlation">5. Section-Sync and Process-Notify Correlation</a></h2>
+<p>Pre-execution blocking is anchored in <code>IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION</code>
+and correlated with the kernel notification callbacks (#111):</p>
+<p><svg id="mermaid-diagram-4675236514735849999" width="100%" xmlns="http://www.w3.org/2000/svg" class="flowchart" style="max-width: 1172.99609375px;" viewbox="0 0 1172.99609375 1843.421875" role="graphics-document document" aria-roledescription="flowchart-v2"><style>#mermaid-diagram-4675236514735849999{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;fill:#333;}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#mermaid-diagram-4675236514735849999 .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#mermaid-diagram-4675236514735849999 .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#mermaid-diagram-4675236514735849999 .error-icon{fill:#552222;}#mermaid-diagram-4675236514735849999 .error-text{fill:#552222;stroke:#552222;}#mermaid-diagram-4675236514735849999 .edge-thickness-normal{stroke-width:1px;}#mermaid-diagram-4675236514735849999 .edge-thickness-thick{stroke-width:3.5px;}#mermaid-diagram-4675236514735849999 .edge-pattern-solid{stroke-dasharray:0;}#mermaid-diagram-4675236514735849999 .edge-thickness-invisible{stroke-width:0;fill:none;}#mermaid-diagram-4675236514735849999 .edge-pattern-dashed{stroke-dasharray:3;}#mermaid-diagram-4675236514735849999 .edge-pattern-dotted{stroke-dasharray:2;}#mermaid-diagram-4675236514735849999 .marker{fill:#333333;stroke:#333333;}#mermaid-diagram-4675236514735849999 .marker.cross{stroke:#333333;}#mermaid-diagram-4675236514735849999 svg{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;}#mermaid-diagram-4675236514735849999 p{margin:0;}#mermaid-diagram-4675236514735849999 .label{font-family:"trebuchet ms",verdana,arial,sans-serif;color:#333;}#mermaid-diagram-4675236514735849999 .cluster-label text{fill:#333;}#mermaid-diagram-4675236514735849999 .cluster-label span{color:#333;}#mermaid-diagram-4675236514735849999 .cluster-label span p{background-color:transparent;}#mermaid-diagram-4675236514735849999 .label text,#mermaid-diagram-4675236514735849999 span{fill:#333;color:#333;}#mermaid-diagram-4675236514735849999 .node rect,#mermaid-diagram-4675236514735849999 .node circle,#mermaid-diagram-4675236514735849999 .node ellipse,#mermaid-diagram-4675236514735849999 .node polygon,#mermaid-diagram-4675236514735849999 .node path{fill:#ECECFF;stroke:#9370DB;stroke-width:1px;}#mermaid-diagram-4675236514735849999 .rough-node .label text,#mermaid-diagram-4675236514735849999 .node .label text,#mermaid-diagram-4675236514735849999 .image-shape .label,#mermaid-diagram-4675236514735849999 .icon-shape .label{text-anchor:middle;}#mermaid-diagram-4675236514735849999 .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#mermaid-diagram-4675236514735849999 .rough-node .label,#mermaid-diagram-4675236514735849999 .node .label,#mermaid-diagram-4675236514735849999 .image-shape .label,#mermaid-diagram-4675236514735849999 .icon-shape .label{text-align:center;}#mermaid-diagram-4675236514735849999 .node.clickable{cursor:pointer;}#mermaid-diagram-4675236514735849999 .root .anchor path{fill:#333333!important;stroke-width:0;stroke:#333333;}#mermaid-diagram-4675236514735849999 .arrowheadPath{fill:#333333;}#mermaid-diagram-4675236514735849999 .edgePath .path{stroke:#333333;stroke-width:2.0px;}#mermaid-diagram-4675236514735849999 .flowchart-link{stroke:#333333;fill:none;}#mermaid-diagram-4675236514735849999 .edgeLabel{background-color:rgba(232,232,232, 0.8);text-align:center;}#mermaid-diagram-4675236514735849999 .edgeLabel p{background-color:rgba(232,232,232, 0.8);}#mermaid-diagram-4675236514735849999 .edgeLabel rect{opacity:0.5;background-color:rgba(232,232,232, 0.8);fill:rgba(232,232,232, 0.8);}#mermaid-diagram-4675236514735849999 .labelBkg{background-color:rgba(232, 232, 232, 0.5);}#mermaid-diagram-4675236514735849999 .cluster rect{fill:#ffffde;stroke:#aaaa33;stroke-width:1px;}#mermaid-diagram-4675236514735849999 .cluster text{fill:#333;}#mermaid-diagram-4675236514735849999 .cluster span{color:#333;}#mermaid-diagram-4675236514735849999 div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:12px;background:hsl(80, 100%, 96.2745098039%);border:1px solid #aaaa33;border-radius:2px;pointer-events:none;z-index:100;}#mermaid-diagram-4675236514735849999 .flowchartTitleText{text-anchor:middle;font-size:18px;fill:#333;}#mermaid-diagram-4675236514735849999 rect.text{fill:none;stroke-width:0;}#mermaid-diagram-4675236514735849999 .icon-shape,#mermaid-diagram-4675236514735849999 .image-shape{background-color:rgba(232,232,232, 0.8);text-align:center;}#mermaid-diagram-4675236514735849999 .icon-shape p,#mermaid-diagram-4675236514735849999 .image-shape p{background-color:rgba(232,232,232, 0.8);padding:2px;}#mermaid-diagram-4675236514735849999 .icon-shape rect,#mermaid-diagram-4675236514735849999 .image-shape rect{opacity:0.5;background-color:rgba(232,232,232, 0.8);fill:rgba(232,232,232, 0.8);}#mermaid-diagram-4675236514735849999 .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#mermaid-diagram-4675236514735849999 .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#mermaid-diagram-4675236514735849999 :root{--mermaid-font-family:"trebuchet ms",verdana,arial,sans-serif;}</style><g><marker id="mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd" class="marker flowchart-v2" viewbox="0 0 10 10" refx="5" refy="5" markerunits="userSpaceOnUse" markerwidth="8" markerheight="8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-diagram-4675236514735849999_flowchart-v2-pointStart" class="marker flowchart-v2" viewbox="0 0 10 10" refx="4.5" refy="5" markerunits="userSpaceOnUse" markerwidth="8" markerheight="8" orient="auto"><path d="M 0 5 L 10 10 L 10 0 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-diagram-4675236514735849999_flowchart-v2-circleEnd" class="marker flowchart-v2" viewbox="0 0 10 10" refx="11" refy="5" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-diagram-4675236514735849999_flowchart-v2-circleStart" class="marker flowchart-v2" viewbox="0 0 10 10" refx="-1" refy="5" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-diagram-4675236514735849999_flowchart-v2-crossEnd" class="marker cross flowchart-v2" viewbox="0 0 11 11" refx="12" refy="5.2" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-diagram-4675236514735849999_flowchart-v2-crossStart" class="marker cross flowchart-v2" viewbox="0 0 11 11" refx="-1" refy="5.2" markerunits="userSpaceOnUse" markerwidth="11" markerheight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><g class="root"><g class="clusters"></g><g class="edgePaths"><path d="M138,86L138,90.167C138,94.333,138,102.667,138,129C138,155.333,138,199.667,138,221.833L138,244" id="L_A_B_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_A_B_0" data-points="W3sieCI6MTM4LCJ5Ijo4Nn0seyJ4IjoxMzgsInkiOjExMX0seyJ4IjoxMzgsInkiOjI0OH1d" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M562.109,86L562.109,90.167C562.109,94.333,562.109,102.667,562.109,110.333C562.109,118,562.109,125,562.109,128.5L562.109,132" id="L_C_D_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_C_D_0" data-points="W3sieCI6NTYyLjEwOTM3NSwieSI6ODZ9LHsieCI6NTYyLjEwOTM3NSwieSI6MTExfSx7IngiOjU2Mi4xMDkzNzUsInkiOjEzNn1d" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M497.019,348.909L482.034,365.924C467.049,382.94,437.079,416.97,422.094,441.485C407.109,466,407.109,481,407.109,488.5L407.109,496" id="L_D_E_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_D_E_0" data-points="W3sieCI6NDk3LjAxODc0MDU1ODkxMjQsInkiOjM0OC45MDkzNjU1NTg5MTI0fSx7IngiOjQwNy4xMDkzNzUsInkiOjQ1MX0seyJ4Ijo0MDcuMTA5Mzc1LCJ5Ijo1MDB9XQ==" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M627.2,348.909L642.185,365.924C657.17,382.94,687.14,416.97,702.124,439.485C717.109,462,717.109,473,717.109,478.5L717.109,484" id="L_D_F_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_D_F_0" data-points="W3sieCI6NjI3LjIwMDAwOTQ0MTA4NzYsInkiOjM0OC45MDkzNjU1NTg5MTI0fSx7IngiOjcxNy4xMDkzNzUsInkiOjQ1MX0seyJ4Ijo3MTcuMTA5Mzc1LCJ5Ijo0ODh9XQ==" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M587.293,590L571.597,596.167C555.9,602.333,524.507,614.667,508.81,650.167C493.113,685.667,493.113,744.333,493.113,803C493.113,861.667,493.113,920.333,493.113,964.333C493.113,1008.333,493.113,1037.667,493.113,1065C493.113,1092.333,493.113,1117.667,493.113,1154.118C493.113,1190.57,493.113,1238.141,493.113,1287.711C493.113,1337.281,493.113,1388.852,494.325,1420.152C495.538,1451.453,497.962,1462.484,499.174,1468L500.386,1473.515" id="L_F_G_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_F_G_0" data-points="W3sieCI6NTg3LjI5MzQ1NzAzMTI1LCJ5Ijo1OTB9LHsieCI6NDkzLjExMzI4MTI1LCJ5Ijo2Mjd9LHsieCI6NDkzLjExMzI4MTI1LCJ5Ijo4MDN9LHsieCI6NDkzLjExMzI4MTI1LCJ5Ijo5Nzl9LHsieCI6NDkzLjExMzI4MTI1LCJ5IjoxMDY3fSx7IngiOjQ5My4xMTMyODEyNSwieSI6MTE0M30seyJ4Ijo0OTMuMTEzMjgxMjUsInkiOjEyODUuNzEwOTM3NX0seyJ4Ijo0OTMuMTEzMjgxMjUsInkiOjE0NDAuNDIxODc1fSx7IngiOjUwMS4yNDQ4MDY0NjMwNjgyLCJ5IjoxNDc3LjQyMTg3NX1d" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M767.53,590L773.626,596.167C779.723,602.333,791.916,614.667,798.013,626.333C804.109,638,804.109,649,804.109,654.5L804.109,660" id="L_F_H_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_F_H_0" data-points="W3sieCI6NzY3LjUyOTgyOTU0NTQ1NDUsInkiOjU5MH0seyJ4Ijo4MDQuMTA5Mzc1LCJ5Ijo2Mjd9LHsieCI6ODA0LjEwOTM3NSwieSI6NjY0fV0=" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M742.062,879.953L728.751,896.46C715.441,912.968,688.82,945.984,675.51,971.992C662.199,998,662.199,1017,662.199,1026.5L662.199,1036" id="L_H_I_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_H_I_0" data-points="W3sieCI6NzQyLjA2MTkzMzgyNTMzNjQsInkiOjg3OS45NTI1NTg4MjUzMzY0fSx7IngiOjY2Mi4xOTkyMTg3NSwieSI6OTc5fSx7IngiOjY2Mi4xOTkyMTg3NSwieSI6MTA0MH1d" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M866.157,879.953L879.467,896.46C892.778,912.968,919.399,945.984,932.709,967.992C946.02,990,946.02,1001,946.02,1006.5L946.02,1012" id="L_H_J_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_H_J_0" data-points="W3sieCI6ODY2LjE1NjgxNjE3NDY2MzYsInkiOjg3OS45NTI1NTg4MjUzMzY0fSx7IngiOjk0Ni4wMTk1MzEyNSwieSI6OTc5fSx7IngiOjk0Ni4wMTk1MzEyNSwieSI6MTAxNn1d" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M946.02,1118L946.02,1122.167C946.02,1126.333,946.02,1134.667,946.02,1142.333C946.02,1150,946.02,1157,946.02,1160.5L946.02,1164" id="L_J_K_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_J_K_0" data-points="W3sieCI6OTQ2LjAxOTUzMTI1LCJ5IjoxMTE4fSx7IngiOjk0Ni4wMTk1MzEyNSwieSI6MTE0M30seyJ4Ijo5NDYuMDE5NTMxMjUsInkiOjExNjh9XQ==" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M878.984,1336.387L856.047,1353.726C833.111,1371.065,787.237,1405.743,748.881,1429.01C710.526,1452.277,679.688,1464.132,664.269,1470.059L648.851,1475.987" id="L_K_G_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_K_G_0" data-points="W3sieCI6ODc4Ljk4NDI1Mzk4ODUzNzgsInkiOjEzMzYuMzg2NTk3NzM4NTM3OH0seyJ4Ijo3NDEuMzYzMjgxMjUsInkiOjE0NDAuNDIxODc1fSx7IngiOjY0NS4xMTY5NjU1NTM5NzczLCJ5IjoxNDc3LjQyMTg3NX1d" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M975.068,1374.374L978.674,1385.382C982.281,1396.39,989.494,1418.406,993.1,1436.914C996.707,1455.422,996.707,1470.422,996.707,1477.922L996.707,1485.422" id="L_K_L_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_K_L_0" data-points="W3sieCI6OTc1LjA2NzgyMDExMzEwOTEsInkiOjEzNzQuMzczNTg2MTM2ODkxfSx7IngiOjk5Ni43MDcwMzEyNSwieSI6MTQ0MC40MjE4NzV9LHsieCI6OTk2LjcwNzAzMTI1LCJ5IjoxNDg5LjQyMTg3NX1d" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M996.707,1567.422L996.707,1573.589C996.707,1579.755,996.707,1592.089,996.707,1601.755C996.707,1611.422,996.707,1618.422,996.707,1621.922L996.707,1625.422" id="L_L_M_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_L_M_0" data-points="W3sieCI6OTk2LjcwNzAzMTI1LCJ5IjoxNTY3LjQyMTg3NX0seyJ4Ijo5OTYuNzA3MDMxMjUsInkiOjE2MDQuNDIxODc1fSx7IngiOjk5Ni43MDcwMzEyNSwieSI6MTYyOS40MjE4NzV9XQ==" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path><path d="M996.707,1707.422L996.707,1711.589C996.707,1715.755,996.707,1724.089,996.707,1731.755C996.707,1739.422,996.707,1746.422,996.707,1749.922L996.707,1753.422" id="L_M_N_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_M_N_0" data-points="W3sieCI6OTk2LjcwNzAzMTI1LCJ5IjoxNzA3LjQyMTg3NX0seyJ4Ijo5OTYuNzA3MDMxMjUsInkiOjE3MzIuNDIxODc1fSx7IngiOjk5Ni43MDcwMzEyNSwieSI6MTc1Ny40MjE4NzV9XQ==" marker-end="url(#mermaid-diagram-4675236514735849999_flowchart-v2-pointEnd)"></path></g><g class="edgeLabels"><g class="edgeLabel"><g class="label" data-id="L_A_B_0" transform="translate(0, 0)"><foreignobject width="0" height="0">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"></span></div>
+</foreignobject></g></g><g class="edgeLabel"><g class="label" data-id="L_C_D_0" transform="translate(0, 0)"><foreignobject width="0" height="0">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"></span></div>
+</foreignobject></g></g><g class="edgeLabel" transform="translate(407.109375, 451)"><g class="label" data-id="L_D_E_0" transform="translate(-10.2265625, -12)"><foreignobject width="20.453125" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
+<p>No</p>
+</span></div>
+</foreignobject></g></g><g class="edgeLabel" transform="translate(717.109375, 451)"><g class="label" data-id="L_D_F_0" transform="translate(-13.0546875, -12)"><foreignobject width="26.109375" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
+<p>Yes</p>
+</span></div>
+</foreignobject></g></g><g class="edgeLabel" transform="translate(493.11328125, 1067)"><g class="label" data-id="L_F_G_0" transform="translate(-25.3515625, -12)"><foreignobject width="50.703125" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
+<p>Denied</p>
+</span></div>
+</foreignobject></g></g><g class="edgeLabel" transform="translate(804.109375, 627)"><g class="label" data-id="L_F_H_0" transform="translate(-32.0234375, -12)"><foreignobject width="64.046875" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
+<p>Continue</p>
+</span></div>
+</foreignobject></g></g><g class="edgeLabel" transform="translate(662.19921875, 979)"><g class="label" data-id="L_H_I_0" transform="translate(-68.03125, -12)"><foreignobject width="136.0625" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
+<p>Hit (Opened name)</p>
+</span></div>
+</foreignobject></g></g><g class="edgeLabel" transform="translate(946.01953125, 979)"><g class="label" data-id="L_H_J_0" transform="translate(-69.8125, -12)"><foreignobject width="139.625" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
+<p>Miss / Second Look</p>
+</span></div>
+</foreignobject></g></g><g class="edgeLabel"><g class="label" data-id="L_J_K_0" transform="translate(0, 0)"><foreignobject width="0" height="0">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"></span></div>
+</foreignobject></g></g><g class="edgeLabel" transform="translate(769.04631, 1419.49475)"><g class="label" data-id="L_K_G_0" transform="translate(-18.6796875, -12)"><foreignobject width="37.359375" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
+<p>Deny</p>
+</span></div>
+</foreignobject></g></g><g class="edgeLabel" transform="translate(996.70703125, 1440.421875)"><g class="label" data-id="L_K_L_0" transform="translate(-62.6953125, -12)"><foreignobject width="125.390625" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel">
+<p>Allow / AuditAllow</p>
+</span></div>
+</foreignobject></g></g><g class="edgeLabel"><g class="label" data-id="L_L_M_0" transform="translate(0, 0)"><foreignobject width="0" height="0">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"></span></div>
+</foreignobject></g></g><g class="edgeLabel"><g class="label" data-id="L_M_N_0" transform="translate(0, 0)"><foreignobject width="0" height="0">
+<div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel"></span></div>
+</foreignobject></g></g></g><g class="nodes"><g class="node default" id="flowchart-A-0" transform="translate(138, 47)"><rect class="basic label-container" style="" x="-130" y="-39" width="260" height="78"></rect><g class="label" style="" transform="translate(-100, -24)"><rect></rect><foreignobject width="200" height="48">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
+<p>IRP_MJ_CREATE (FILE_EXECUTE)</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-B-1" transform="translate(138, 275)"><rect class="basic label-container" style="" x="-101.7421875" y="-27" width="203.484375" height="54"></rect><g class="label" style="" transform="translate(-71.7421875, -12)"><rect></rect><foreignobject width="143.484375" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
+<p>Track execute intent</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-C-2" transform="translate(562.109375, 47)"><rect class="basic label-container" style="" x="-244.109375" y="-39" width="488.21875" height="78"></rect><g class="label" style="" transform="translate(-214.109375, -24)"><rect></rect><foreignobject width="428.21875" height="48">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
+<p>IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION Pre-Op</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-D-3" transform="translate(562.109375, 275)"><polygon points="139,0 278,-139 139,-278 0,-139" class="label-container" transform="translate(-138.5, 139)"></polygon><g class="label" style="" transform="translate(-100, -24)"><rect></rect><foreignobject width="200" height="48">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
+<p>SyncTypeCreateSection + PAGE_EXECUTE*?</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-E-5" transform="translate(407.109375, 539)"><rect class="basic label-container" style="" x="-130" y="-39" width="260" height="78"></rect><g class="label" style="" transform="translate(-100, -24)"><rect></rect><foreignobject width="200" height="48">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
+<p>Pass through (STATUS_SUCCESS)</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-F-7" transform="translate(717.109375, 539)"><rect class="basic label-container" style="" x="-130" y="-51" width="260" height="102"></rect><g class="label" style="" transform="translate(-100, -36)"><rect></rect><foreignobject width="200" height="72">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
+<p>Check TrustedAgent / BreakGlass / ADS / Volume Policy / Process Exclusion</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-G-9" transform="translate(512.453125, 1528.421875)"><rect class="basic label-container" style="" x="-134.6171875" y="-51" width="269.234375" height="102"></rect><g class="label" style="" transform="translate(-104.6171875, -36)"><rect></rect><foreignobject width="209.234375" height="72">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
+<p>Return STATUS_ACCESS_DENIED before code runs</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-H-11" transform="translate(804.109375, 803)"><polygon points="139,0 278,-139 139,-278 0,-139" class="label-container" transform="translate(-138.5, 139)"></polygon><g class="label" style="" transform="translate(-100, -24)"><rect></rect><foreignobject width="200" height="48">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
+<p>StreamContext Cache Lookup</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-I-13" transform="translate(662.19921875, 1067)"><rect class="basic label-container" style="" x="-103.8203125" y="-27" width="207.640625" height="54"></rect><g class="label" style="" transform="translate(-73.8203125, -12)"><rect></rect><foreignobject width="147.640625" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
+<p>Apply cached verdict</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-J-15" transform="translate(946.01953125, 1067)"><rect class="basic label-container" style="" x="-130" y="-51" width="260" height="102"></rect><g class="label" style="" transform="translate(-100, -36)"><rect></rect><foreignobject width="200" height="72">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
+<p>Lazy Normalized name + Query Agent via \PalisadePort</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-K-17" transform="translate(946.01953125, 1285.7109375)"><polygon points="117.7109375,0 235.421875,-117.7109375 117.7109375,-235.421875 0,-117.7109375" class="label-container" transform="translate(-117.2109375, 117.7109375)"></polygon><g class="label" style="" transform="translate(-90.7109375, -12)"><rect></rect><foreignobject width="181.421875" height="24">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="nodeLabel">
+<p>VerdictReply / 5s Timeout</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-L-21" transform="translate(996.70703125, 1528.421875)"><rect class="basic label-container" style="" x="-130" y="-39" width="260" height="78"></rect><g class="label" style="" transform="translate(-100, -24)"><rect></rect><foreignobject width="200" height="48">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
+<p>Update StreamContext + STATUS_SUCCESS</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-M-23" transform="translate(996.70703125, 1668.421875)"><rect class="basic label-container" style="" x="-168.2890625" y="-39" width="336.578125" height="78"></rect><g class="label" style="" transform="translate(-138.2890625, -24)"><rect></rect><foreignobject width="276.578125" height="48">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
+<p>PsSetCreateProcessNotifyRoutineEx2 (Parent / Cmdline / Subsystem)</p>
+</span></div>
+</foreignobject></g></g><g class="node default" id="flowchart-N-25" transform="translate(996.70703125, 1796.421875)"><rect class="basic label-container" style="" x="-150.9609375" y="-39" width="301.921875" height="78"></rect><g class="label" style="" transform="translate(-120.9609375, -24)"><rect></rect><foreignobject width="241.921875" height="48">
+<div xmlns="http://www.w3.org/1999/xhtml" style="display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;"><span class="nodeLabel">
+<p>PsSetLoadImageNotifyRoutineEx (Observe-only attribution)</p>
+</span></div>
+</foreignobject></g></g></g></g></g></svg></p>
+<h3 id="key-callback-responsibilities"><a class="header" href="#key-callback-responsibilities">Key Callback Responsibilities</a></h3>
+<ul>
+<li>
+<p><strong><code>IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION</code> (pre-op)</strong>:</p>
+<ul>
+<li>Intercepts <code>SyncTypeCreateSection</code> with <code>PAGE_EXECUTE*</code> (<code>PAGE_EXECUTE</code>,
+<code>PAGE_EXECUTE_READ</code>, <code>PAGE_EXECUTE_READWRITE</code>, <code>PAGE_EXECUTE_WRITECOPY</code>).</li>
+<li>Returns <code>STATUS_ACCESS_DENIED</code> (<code>0xC0000022</code>) <strong>before</strong> any instruction
+in the target EXE, DLL, SYS, CPL, or ADS can execute.</li>
+<li><strong><code>DataExec</code></strong> (non-image data sections mapped executable): audited by
+default (<code>DataExecPolicy::AuditDefault</code>), configurable to <code>Enforce</code>.</li>
+<li><strong>Alternate Data Streams (ADS)</strong>: named streams (<code>file:stream</code>) are denied
+by default (<code>AdsPolicy::DenyByDefault</code>) and keyed independently in
+<code>StreamContextCache</code> so an ADS never inherits the default <code>$DATA</code> stream's
+cached Allow verdict.</li>
+<li><strong>Volume policies</strong> (<code>VolumeContext</code>: <code>Fixed | Removable | Network | Optical | Virtual</code>):
+<ul>
+<li><code>network_execution</code>: <code>Evaluate</code> or <code>DenyAll</code>.</li>
+<li><code>removable_execution</code>: <code>Evaluate</code>, <code>SignatureRulesOnly</code> (unsigned
+binaries denied in-kernel; signed binaries forwarded with signature-only
+flag), or <code>DenyAll</code>.</li>
+</ul>
+</li>
+<li><strong><code>blocked_exe_ux</code></strong>:
+<ul>
+<li><code>Fail</code> (default): fails section creation with <code>STATUS_ACCESS_DENIED</code>.</li>
+<li><code>MessageStub</code>: still fails process creation with <code>STATUS_ACCESS_DENIED</code>
+and <strong>never</strong> redirects the executable image to a stub binary; emits a
+<code>NotifierRequest</code> asking the user-mode agent to display a notification in
+the caller's Terminal Services session.</li>
+</ul>
+</li>
+<li><strong>No implicit administrator or <code>SYSTEM</code> exemption</strong>: elevated and <code>SYSTEM</code>
+tokens are evaluated identically to standard users. Only the explicit
+<code>TrustedAgentList</code>, an active time-bounded <code>BreakGlassState</code> (capped at 4
+hours), or audited exclusions bypass blocking.</li>
+</ul>
+</li>
+<li>
+<p><strong><code>IRP_MJ_CREATE</code> (post-op)</strong>:</p>
+<ul>
+<li>Tracks handles opened with <code>FILE_EXECUTE</code> / <code>GENERIC_EXECUTE</code> desired
+access to correlate execute intent with subsequent section creation.</li>
+</ul>
+</li>
+<li>
+<p><strong><code>IRP_MJ_WRITE</code>, <code>IRP_MJ_SET_INFORMATION</code>, <code>IRP_MJ_CLEANUP</code></strong>:</p>
+<ul>
+<li><code>IRP_MJ_WRITE</code>: invalidates the file's <code>StreamContext</code> cache entries,
+clears any cached SHA-256 digest, and records writer <code>origin_pid</code> and
+<code>owner_sid</code> attribution.</li>
+<li><code>IRP_MJ_SET_INFORMATION</code>: invalidates cached verdicts on rename, hard-link
+creation, and delete disposition.</li>
+<li><code>IRP_MJ_CLEANUP</code>: on handles closed after writing, finalizes origin/owner
+attribution and guarantees cache invalidation.</li>
+</ul>
+</li>
+<li>
+<p><strong>Cache &amp; Second Look</strong>:</p>
+<ul>
+<li><code>StreamContext</code> caches <code>(file_id, usn_or_last_write, verdict, policy_generation, hash_cached)</code>.</li>
+<li>On policy generation change (or while a policy update is in progress),
+cached entries undergo a <strong>Second look</strong> re-evaluation within the
+configured window (default 10 seconds), passing <code>hash_cached</code> so the agent
+can re-evaluate new rules without re-hashing unchanged files.</li>
+</ul>
+</li>
+<li>
+<p><strong>Correlation with #111 Callbacks</strong>:</p>
+<ul>
+<li><code>PsSetCreateProcessNotifyRoutineEx2</code> receives the full command line,
+creator PID/TID (defeating PPID spoofing), and subsystem flags after
+primary section creation, and can veto via <code>CreationStatus</code>.</li>
+<li><code>PsSetLoadImageNotifyRoutineEx</code> is strictly observe-only; it verifies that
+every user-mode image load was preceded by a section-sync verdict and flags
+any gap as <code>image_loaded_without_verdict</code>.</li>
+</ul>
+</li>
+</ul>
+<hr>
+<h2 id="6-filter-communication-port-security-and-failure-handling"><a class="header" href="#6-filter-communication-port-security-and-failure-handling">6. Filter Communication Port Security and Failure Handling</a></h2>
+<p><code>\PalisadePort</code> connects <code>palisade-driver</code> to <code>palisade-agent</code>:</p>
+<ul>
+<li><strong>Single-connection security</strong>:
+<ul>
+<li>Port security descriptor enforces a <strong>SYSTEM-only DACL</strong> (<code>S-1-5-18</code>).</li>
+<li><code>FilterConnectCommunicationPort</code> rejects any caller that is not
+<code>LocalSystem</code>, fails the minimum code-signing level (<code>SignerLevel</code>), is not
+present in the explicit allowed-client binary list, attempts a second
+simultaneous connection, or fails <code>N-1</code> ABI version negotiation.</li>
+</ul>
+</li>
+<li><strong>Bounded concurrency &amp; back-pressure</strong>:
+<ul>
+<li>In-flight verdict queue is statically bounded (default <strong>256</strong> requests).</li>
+<li>Requests arriving when the queue is full trigger immediate back-pressure
+fallback (<code>FallbackReason::BackPressure</code>) and increment
+<code>backpressure_rejections</code> without blocking kernel threads indefinitely or
+growing memory.</li>
+</ul>
+</li>
+<li><strong>Hard 5-second timeout &amp; failure modes</strong> (<a href="../adr/0018-fail-open-vs-fail-closed-defaults-revised.html">ADR 0018</a>):
+<ul>
+<li>Any request waiting longer than <code>verdict_timeout_ms</code> (default 5,000 ms)
+or arriving while the agent is disconnected resolves via <code>DriverFailureMode</code>:
+<ul>
+<li><code>FailSafe</code>: returns <code>AuditAllow</code> while OS-native code integrity remains
+enforcing.</li>
+<li><code>FailSecure</code>: allows only OS-signed or boot-cached binaries and denies
+all others with <code>STATUS_ACCESS_DENIED</code>.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><strong>Automatic recovery</strong>:
+<ul>
+<li>On agent crash/disconnect (<code>FilterDisconnectNotify</code>), all pending in-flight
+requests fail over cleanly.</li>
+<li>When the agent restarts and passes <code>\PalisadePort</code> authentication, normal
+verdict dispatch resumes automatically and increments <code>reconnects</code>.</li>
+</ul>
+</li>
+</ul>
+<hr>
+<h2 id="7-driver-verifier-and-hvci-readiness"><a class="header" href="#7-driver-verifier-and-hvci-readiness">7. Driver Verifier and HVCI Readiness</a></h2>
+<p>To qualify for Windows hardware certification and hypervisor-enforced code
+integrity (HVCI):</p>
+<ul>
+<li><strong>Non-Paged NX pool allocations only</strong>:
+<ul>
+<li>All dynamic allocations in the WDK shim use <code>ExAllocatePool2</code> with
+<code>POOL_FLAG_NON_PAGED</code> (non-executable) and explicit four-byte pool tags:
+<ul>
+<li><code>PlsD</code> (<code>POOL_TAG_DRIVER</code>) for driver/port/context state.</li>
+<li><code>PlsC</code> (<code>POOL_TAG_CACHE</code>) for <code>StreamContext</code> verdict cache entries.</li>
+</ul>
+</li>
+<li>No RWX sections, no self-modifying code, and no executable pool tags.</li>
+</ul>
+</li>
+<li><strong>IRQL discipline</strong>:
+<ul>
+<li><code>IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION</code> executes at <code>PASSIVE_LEVEL</code>;
+<code>\PalisadePort</code> synchronous waits (<code>FltSendMessage</code>) are issued only at
+<code>PASSIVE_LEVEL</code> with no spinlocks held.</li>
+<li>Short-lived locks protecting cache/port tables are never held across
+<code>FltSendMessage</code> or filename queries.</li>
+</ul>
+</li>
+<li><strong>Dev-only unload guard</strong>:
+<ul>
+<li>Production builds always return <code>STATUS_FLT_DO_NOT_DETACH</code> from
+<code>FilterUnloadCallback</code> for non-mandatory unload attempts, defeating
+<code>fltmc unload</code> tampering.</li>
+<li>Voluntary unload is permitted only when <strong>both</strong> compiled as a development
+build and explicitly configured with <code>allow_unload_dev_only = true</code>.</li>
+</ul>
+</li>
+<li><strong>Driver Verifier qualification matrix</strong> (executed in the Windows VM test
+harness before any release):
+<ul>
+<li>Standard settings: Special Pool, Pool Tracking, Force IRQL Checking,
+Deadlock Detection, I/O Verification, Security Checks, and DDI Compliance.</li>
+<li>HVCI / Code Integrity verification enabled (<code>verifier /flags 0x02000000</code>
+plus Memory Integrity active on the test VM) alongside <code>fltmc</code> attach /
+detach stress and simulated agent crash/restart loops.</li>
+</ul>
+</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/minifilter-driver.md"><code>docs/architecture/minifilter-driver.md</code></a> on GitHub.</small></p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../../docs/workspace.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../../docs/adr/index.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../../docs/workspace.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../../docs/adr/index.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../../mark-09e88c2c.min.js"></script>
+        <script src="../../searcher-c2a407aa.js"></script>
+
+        <script src="../../clipboard-1626706a.min.js"></script>
+        <script src="../../highlight-abc7f01d.js"></script>
+        <script src="../../book-a0b12cfe.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../../theme/palisade-c327a96e.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

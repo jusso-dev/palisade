@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CANONICAL_DIRS","CONFIG_FILE","GITATTRIBUTES_FILE","LINT_CONFIG_FILE"],"enum":["LayoutError","PromotionStrategy"],"fn":["load_layout_from_map","scaffold_repo"],"struct":["EnvironmentConfig","LintConfig","LoadedBundle","PolicyPatch","RepoConfig","ScaffoldOptions","ServerConfig","SimulationThresholds","TenantMapping"]};

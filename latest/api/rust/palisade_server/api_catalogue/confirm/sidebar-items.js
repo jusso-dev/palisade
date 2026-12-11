@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CONFIRM_QUERY_PARAM","PREFER_HEADER","SENSITIVE_ENDPOINT_POLICIES"],"enum":["ConfirmationSource","SensitiveEndpointKind"],"fn":["emit_sensitive_audit","has_prefer_confirm","has_query_confirm","require_destructive_confirm"],"struct":["SensitiveEndpointPolicy"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["LogBodyFormat","SeverityNumber"],"fn":["event_to_log_record","events_to_export_request"],"struct":["ExportLogsServiceRequest","LogMapperOptions","LogRecord","ResourceLogs","ScopeLogs"]};

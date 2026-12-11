@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["abi_major"],"mod":["context","engine","handle","registration","registry","ring","text"]};
+window.SIDEBAR_ITEMS = {"fn":["abi_major"],"mod":["context","engine","handle","minifilter","registration","registry","release","ring","text"]};

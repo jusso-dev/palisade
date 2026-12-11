@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SARIF_SCHEMA_URI"],"fn":["format_human","format_json","format_junit","format_sarif"]};

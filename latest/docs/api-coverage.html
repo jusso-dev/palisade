@@ -1,0 +1,943 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>REST API coverage matrix - Palisade</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="Palisade: an educational Windows application allowlisting project">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-2459343d.css">
+        <link rel="stylesheet" href="../css/chrome-ae938929.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../theme/palisade-14fcfeb9.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-efb20cb2.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-9e8b9810.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div class="palisade-disclaimer" role="note" aria-label="Disclaimer">
+                    <strong>Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.</strong>
+                </div>
+                <nav class="palisade-versions" aria-label="Documentation version">
+                    <label for="palisade-version-select">Version</label>
+                    <select id="palisade-version-select" hidden></select>
+                </nav>
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Palisade</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/jusso-dev/palisade" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="palisade-rest-api-resource-coverage-matrix-186"><a class="header" href="#palisade-rest-api-resource-coverage-matrix-186">Palisade REST API Resource Coverage Matrix (#186)</a></h1>
+<!-- Generated deterministically by `palisade_server::api_catalogue::inventory::render_coverage_markdown()`. Do not hand-edit. -->
+<p>This document maps every live management-plane REST endpoint in <code>ROUTE_SPECS</code> across all 12 canonical resource families, verifies every route's RBAC permission against the permission catalogue, and maps web console page actions to OpenAPI 3.1 <code>operationId</code>s.</p>
+<h2 id="coverage-summary"><a class="header" href="#coverage-summary">Coverage Summary</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Metric</th><th style="text-align: right">Value</th></tr>
+</thead>
+<tbody>
+<tr><td>Live REST endpoints</td><td style="text-align: right">457</td></tr>
+<tr><td>Covered resource families</td><td style="text-align: right">12 / 12</td></tr>
+<tr><td>Mapped console actions</td><td style="text-align: right">46 / 46 (100.0%)</td></tr>
+<tr><td>RBAC permission catalogue validation</td><td style="text-align: right">100% valid</td></tr>
+<tr><td>Sensitive &amp; destructive endpoint policies</td><td style="text-align: right">10</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="resource-families-12"><a class="header" href="#resource-families-12">Resource Families (12)</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: right">#</th><th>Family</th><th>Slug</th><th style="text-align: right">Live Endpoints</th><th style="text-align: right">Mapped Console Actions</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: right">1</td><td>Tenants</td><td><code>tenants</code></td><td style="text-align: right">9</td><td style="text-align: right">1</td></tr>
+<tr><td style="text-align: right">2</td><td>Computers</td><td><code>computers</code></td><td style="text-align: right">22</td><td style="text-align: right">3</td></tr>
+<tr><td style="text-align: right">3</td><td>Groups</td><td><code>groups</code></td><td style="text-align: right">9</td><td style="text-align: right">2</td></tr>
+<tr><td style="text-align: right">4</td><td>Policies, Deployments &amp; Promotions</td><td><code>policies-deployments-promotions</code></td><td style="text-align: right">50</td><td style="text-align: right">4</td></tr>
+<tr><td style="text-align: right">5</td><td>Rules, Rule Groups &amp; Categories</td><td><code>rules-rule-groups-categories</code></td><td style="text-align: right">21</td><td style="text-align: right">3</td></tr>
+<tr><td style="text-align: right">6</td><td>Blocklists &amp; Baselines</td><td><code>blocklists-baselines</code></td><td style="text-align: right">23</td><td style="text-align: right">2</td></tr>
+<tr><td style="text-align: right">7</td><td>Files, Hashes, Certificates &amp; Inventory</td><td><code>files-hashes-certificates-inventory</code></td><td style="text-align: right">40</td><td style="text-align: right">5</td></tr>
+<tr><td style="text-align: right">8</td><td>Events, Audit &amp; Policy Changes</td><td><code>events-audit-policy-changes</code></td><td style="text-align: right">48</td><td style="text-align: right">5</td></tr>
+<tr><td style="text-align: right">9</td><td>Approvals, Exceptions, Overrides &amp; Maintenance</td><td><code>approvals-exceptions-overrides-maintenance</code></td><td style="text-align: right">91</td><td style="text-align: right">5</td></tr>
+<tr><td style="text-align: right">10</td><td>Self-Service, Messages &amp; Branding</td><td><code>self-service-messages-branding</code></td><td style="text-align: right">30</td><td style="text-align: right">3</td></tr>
+<tr><td style="text-align: right">11</td><td>Users, Roles, Clients, Webhooks &amp; SCIM</td><td><code>users-roles-clients-webhooks-scim</code></td><td style="text-align: right">82</td><td style="text-align: right">7</td></tr>
+<tr><td style="text-align: right">12</td><td>Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs</td><td><code>tasks-settings-health-imports-exports-jobs</code></td><td style="text-align: right">32</td><td style="text-align: right">6</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="console-page-action-to-openapi-operationid-mapping"><a class="header" href="#console-page-action-to-openapi-operationid-mapping">Console Page Action to OpenAPI <code>operationId</code> Mapping</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Console Page</th><th>Action</th><th>Family</th><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th></tr>
+</thead>
+<tbody>
+<tr><td><code>/login</code></td><td>Sign in with credentials and optional MFA</td><td>Users, Roles, Clients, Webhooks &amp; SCIM</td><td><code>POST</code></td><td><code>/api/v1/auth/login</code></td><td><code>post_auth_login</code></td></tr>
+<tr><td><code>/logout</code></td><td>Sign out and revoke current session</td><td>Users, Roles, Clients, Webhooks &amp; SCIM</td><td><code>POST</code></td><td><code>/api/v1/auth/logout</code></td><td><code>post_auth_logout</code></td></tr>
+<tr><td><code>/dashboard</code></td><td>View server health indicators</td><td>Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs</td><td><code>GET</code></td><td><code>/api/v1/health/server</code></td><td><code>get_health_server</code></td></tr>
+<tr><td><code>/dashboard</code></td><td>Subscribe to live console updates stream</td><td>Events, Audit &amp; Policy Changes</td><td><code>GET</code></td><td><code>/api/v1/stream</code></td><td><code>get_stream</code></td></tr>
+<tr><td><code>/dashboard</code></td><td>View tenant hierarchy and context switcher</td><td>Tenants</td><td><code>GET</code></td><td><code>/api/v1/tenants</code></td><td><code>get_tenants</code></td></tr>
+<tr><td><code>/computers</code></td><td>List computer groups and enforcement modes</td><td>Groups</td><td><code>GET</code></td><td><code>/api/v1/groups</code></td><td><code>get_groups</code></td></tr>
+<tr><td><code>/computers</code></td><td>Preview dynamic group assignment rules</td><td>Groups</td><td><code>POST</code></td><td><code>/api/v1/assignment-rules/preview</code></td><td><code>post_assignment_rules_preview</code></td></tr>
+<tr><td><code>/computers</code></td><td>Inspect computer effective policy (RSoP)</td><td>Computers</td><td><code>GET</code></td><td><code>/api/v1/computers/{id}/effective-policy</code></td><td><code>get_computers_by_id_effective_policy</code></td></tr>
+<tr><td><code>/policies</code></td><td>List managed policies and draft status</td><td>Policies, Deployments &amp; Promotions</td><td><code>GET</code></td><td><code>/api/v1/policies</code></td><td><code>get_policies</code></td></tr>
+<tr><td><code>/policies</code></td><td>Publish reviewed policy revision</td><td>Policies, Deployments &amp; Promotions</td><td><code>POST</code></td><td><code>/api/v1/policies/{id}/publish</code></td><td><code>post_policies_by_id_publish</code></td></tr>
+<tr><td><code>/policies</code></td><td>Start staged ring deployment</td><td>Policies, Deployments &amp; Promotions</td><td><code>POST</code></td><td><code>/api/v1/deployments</code></td><td><code>post_deployments</code></td></tr>
+<tr><td><code>/policies</code></td><td>Manage reusable rule groups</td><td>Rules, Rule Groups &amp; Categories</td><td><code>GET</code></td><td><code>/api/v1/rule-groups</code></td><td><code>get_rule_groups</code></td></tr>
+<tr><td><code>/policies</code></td><td>List and organise rule categories</td><td>Rules, Rule Groups &amp; Categories</td><td><code>GET</code></td><td><code>/api/v1/categories</code></td><td><code>get_categories</code></td></tr>
+<tr><td><code>/policies</code></td><td>Delete category with destructive confirmation</td><td>Rules, Rule Groups &amp; Categories</td><td><code>DELETE</code></td><td><code>/api/v1/categories/{id}</code></td><td><code>delete_categories_by_id</code></td></tr>
+<tr><td><code>/policies</code></td><td>Import multi-format policy bundle with fidelity report</td><td>Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs</td><td><code>POST</code></td><td><code>/api/v1/imports</code></td><td><code>post_imports</code></td></tr>
+<tr><td><code>/policies</code></td><td>Export signed tenant policy bundle</td><td>Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs</td><td><code>POST</code></td><td><code>/api/v1/exports/bundles</code></td><td><code>post_exports_bundles</code></td></tr>
+<tr><td><code>/files</code></td><td>Search fleet file inventory by name, hash, or path</td><td>Files, Hashes, Certificates &amp; Inventory</td><td><code>GET</code></td><td><code>/api/v1/inventory/search</code></td><td><code>get_inventory_search</code></td></tr>
+<tr><td><code>/files</code></td><td>Batch query SHA-256 hashes across allow and block lists</td><td>Files, Hashes, Certificates &amp; Inventory</td><td><code>POST</code></td><td><code>/api/v1/hashes/query</code></td><td><code>post_hashes_query</code></td></tr>
+<tr><td><code>/files</code></td><td>Batch add or remove allow/block hashes</td><td>Files, Hashes, Certificates &amp; Inventory</td><td><code>POST</code></td><td><code>/api/v1/hashes/batch</code></td><td><code>post_hashes_batch</code></td></tr>
+<tr><td><code>/files</code></td><td>List and update observed signing certificate trust state</td><td>Files, Hashes, Certificates &amp; Inventory</td><td><code>PATCH</code></td><td><code>/api/v1/certificates/{id}</code></td><td><code>patch_certificates_by_id</code></td></tr>
+<tr><td><code>/files</code></td><td>List and update observed software publisher trust state</td><td>Files, Hashes, Certificates &amp; Inventory</td><td><code>PATCH</code></td><td><code>/api/v1/publishers/{id}</code></td><td><code>patch_publishers_by_id</code></td></tr>
+<tr><td><code>/osquery</code></td><td>List enrolled osquery companion nodes</td><td>Computers</td><td><code>GET</code></td><td><code>/api/v1/osquery/nodes</code></td><td><code>get_osquery_nodes</code></td></tr>
+<tr><td><code>/osquery/run</code></td><td>Run ad-hoc osquery live query</td><td>Computers</td><td><code>POST</code></td><td><code>/api/v1/osquery/queries</code></td><td><code>post_osquery_queries</code></td></tr>
+<tr><td><code>/events</code></td><td>Search execution events with PQL</td><td>Events, Audit &amp; Policy Changes</td><td><code>POST</code></td><td><code>/api/v1/events/search</code></td><td><code>post_events_search</code></td></tr>
+<tr><td><code>/events</code></td><td>Manage saved PQL event searches</td><td>Events, Audit &amp; Policy Changes</td><td><code>GET</code></td><td><code>/api/v1/saved-searches</code></td><td><code>get_saved_searches</code></td></tr>
+<tr><td><code>/events</code></td><td>Inspect and verify hash-chained admin audit log</td><td>Events, Audit &amp; Policy Changes</td><td><code>GET</code></td><td><code>/api/v1/audit/verify</code></td><td><code>get_audit_verify</code></td></tr>
+<tr><td><code>/approvals</code></td><td>View pending approval request queue</td><td>Approvals, Exceptions, Overrides &amp; Maintenance</td><td><code>GET</code></td><td><code>/api/v1/approvals</code></td><td><code>get_approvals</code></td></tr>
+<tr><td><code>/approvals</code></td><td>Approve a pending user execution request</td><td>Approvals, Exceptions, Overrides &amp; Maintenance</td><td><code>POST</code></td><td><code>/api/v1/approvals/{id}/approve</code></td><td><code>post_approvals_by_id_approve</code></td></tr>
+<tr><td><code>/approvals</code></td><td>Issue scoped offline override code</td><td>Approvals, Exceptions, Overrides &amp; Maintenance</td><td><code>POST</code></td><td><code>/api/v1/override-codes</code></td><td><code>post_override_codes</code></td></tr>
+<tr><td><code>/approvals</code></td><td>Manage maintenance windows</td><td>Approvals, Exceptions, Overrides &amp; Maintenance</td><td><code>GET</code></td><td><code>/api/v1/windows</code></td><td><code>get_windows</code></td></tr>
+<tr><td><code>/approvals</code></td><td>Manage policy exceptions</td><td>Approvals, Exceptions, Overrides &amp; Maintenance</td><td><code>GET</code></td><td><code>/api/v1/exceptions</code></td><td><code>get_exceptions</code></td></tr>
+<tr><td><code>/messages</code></td><td>View and customise end-user block/prompt message templates</td><td>Self-Service, Messages &amp; Branding</td><td><code>GET</code></td><td><code>/api/v1/messages</code></td><td><code>get_messages</code></td></tr>
+<tr><td><code>/branding</code></td><td>Update console and tray branding configuration</td><td>Self-Service, Messages &amp; Branding</td><td><code>PUT</code></td><td><code>/api/v1/branding</code></td><td><code>put_branding</code></td></tr>
+<tr><td><code>/branding</code></td><td>Manage self-service application catalogue items</td><td>Self-Service, Messages &amp; Branding</td><td><code>GET</code></td><td><code>/api/v1/self-service/items</code></td><td><code>get_self_service_items</code></td></tr>
+<tr><td><code>/reports</code></td><td>List assessor compliance evidence packs</td><td>Blocklists &amp; Baselines</td><td><code>GET</code></td><td><code>/api/v1/compliance/evidence-packs</code></td><td><code>get_compliance_evidence_packs</code></td></tr>
+<tr><td><code>/reports/executive</code></td><td>Review privilege discovery and baseline applications</td><td>Blocklists &amp; Baselines</td><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/applications</code></td><td><code>get_privilege_discovery_applications</code></td></tr>
+<tr><td><code>/reports/readiness</code></td><td>Review ruleset governance register and readiness</td><td>Policies, Deployments &amp; Promotions</td><td><code>GET</code></td><td><code>/api/v1/governance/register</code></td><td><code>get_governance_register</code></td></tr>
+<tr><td><code>/reports/agents</code></td><td>Schedule and trigger fleet operational tasks</td><td>Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs</td><td><code>POST</code></td><td><code>/api/v1/scheduled-tasks/{id}/actions/run-now</code></td><td><code>post_scheduled_tasks_by_id_actions_run_now</code></td></tr>
+<tr><td><code>/reports/e8</code></td><td>Generate Essential Eight elevation evidence pack</td><td>Events, Audit &amp; Policy Changes</td><td><code>GET</code></td><td><code>/api/v1/elevation/audit/evidence/e17</code></td><td><code>get_elevation_audit_evidence_e17</code></td></tr>
+<tr><td><code>/settings</code></td><td>List console user accounts</td><td>Users, Roles, Clients, Webhooks &amp; SCIM</td><td><code>GET</code></td><td><code>/api/v1/users</code></td><td><code>get_users</code></td></tr>
+<tr><td><code>/settings</code></td><td>List RBAC roles and permission catalogue</td><td>Users, Roles, Clients, Webhooks &amp; SCIM</td><td><code>GET</code></td><td><code>/api/v1/rbac/roles</code></td><td><code>get_rbac_roles</code></td></tr>
+<tr><td><code>/settings</code></td><td>Manage API clients and personal access tokens</td><td>Users, Roles, Clients, Webhooks &amp; SCIM</td><td><code>GET</code></td><td><code>/api/v1/api-clients</code></td><td><code>get_api_clients</code></td></tr>
+<tr><td><code>/settings</code></td><td>Manage outbound webhook subscriptions</td><td>Users, Roles, Clients, Webhooks &amp; SCIM</td><td><code>GET</code></td><td><code>/api/v1/webhooks</code></td><td><code>get_webhooks</code></td></tr>
+<tr><td><code>/settings</code></td><td>List SCIM 2.0 users and groups</td><td>Users, Roles, Clients, Webhooks &amp; SCIM</td><td><code>GET</code></td><td><code>/api/v1/scim/v2/Users</code></td><td><code>get_scim_v2_users</code></td></tr>
+<tr><td><code>/settings</code></td><td>View and update typed server settings sections</td><td>Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs</td><td><code>PUT</code></td><td><code>/api/v1/settings/{section}</code></td><td><code>put_settings_by_section</code></td></tr>
+<tr><td><code>/settings</code></td><td>Inspect REST API resource coverage matrix</td><td>Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs</td><td><code>GET</code></td><td><code>/api/v1/catalogue/coverage</code></td><td><code>get_catalogue_coverage</code></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="destructive-confirmation--high-severity-audit-controls"><a class="header" href="#destructive-confirmation--high-severity-audit-controls">Destructive Confirmation &amp; High-Severity Audit Controls</a></h2>
+<p>Destructive operations marked <strong>Yes</strong> below enforce RFC 7240 <code>Prefer: confirm</code> (or <code>?confirm=true</code>) and return <code>428 Precondition Required</code> (RFC 9457 Problem Details) when absent.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>Classification</th><th>Confirm Required</th><th>Min Audit Severity</th><th>Rationale</th></tr>
+</thead>
+<tbody>
+<tr><td><code>POST</code></td><td><code>/api/v1/override-codes</code></td><td><code>override_code</code></td><td>No</td><td><code>critical</code></td><td>Issuing offline override codes bypasses normal enforcement controls</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/override-codes/{id}/revoke</code></td><td><code>override_code</code></td><td>No</td><td><code>critical</code></td><td>Revoking offline override codes alters break-glass posture</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/osquery/enroll-secrets</code></td><td><code>enrolment_key</code></td><td>No</td><td><code>critical</code></td><td>Issuing enrolment secrets allows new endpoints to join the fleet</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/compliance/evidence-packs/{id}/download</code></td><td><code>file_download</code></td><td>No</td><td><code>warning</code></td><td>Downloading evidence archives exports sensitive compliance telemetry</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/siem/exports/{id}/download</code></td><td><code>file_download</code></td><td>No</td><td><code>warning</code></td><td>Downloading SIEM export bundles exposes bulk execution history</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/webhooks/{id}/rotate-secret</code></td><td><code>webhook_secret</code></td><td>No</td><td><code>critical</code></td><td>Rotating outbound webhook HMAC secrets exposes fresh signing material once</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/hashes/batch</code></td><td><code>bulk_hash_mutation</code></td><td>Yes</td><td><code>warning</code></td><td>Bulk hash removal requires Prefer: confirm or ?confirm=true and warning audit</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/categories/{id}</code></td><td><code>destructive_delete</code></td><td>Yes</td><td><code>warning</code></td><td>Deleting a category requires Prefer: confirm or ?confirm=true and warning audit</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/settings/{section}</code></td><td><code>settings_mutation</code></td><td>No</td><td><code>warning</code></td><td>Mutating global or tenant server settings changes security posture</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/exports/bundles</code></td><td><code>bundle_export</code></td><td>No</td><td><code>warning</code></td><td>Exporting signed policy bundles extracts full tenant policy state</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="endpoint-catalogue-by-resource-family"><a class="header" href="#endpoint-catalogue-by-resource-family">Endpoint Catalogue by Resource Family</a></h2>
+<h3 id="1-tenants-9-endpoints"><a class="header" href="#1-tenants-9-endpoints">1. Tenants (9 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code></td><td><code>/api/v1/tenants</code></td><td><code>get_tenants</code></td><td><code>tenant.view</code></td><td>-</td><td>List tenants in scope</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/tenants</code></td><td><code>post_tenants</code></td><td><code>tenant.create</code></td><td>-</td><td>Create a child organisation or template tenant</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/tenants/{id}</code></td><td><code>get_tenants_by_id</code></td><td><code>tenant.view</code></td><td>-</td><td>Get a tenant by ID or slug</td></tr>
+<tr><td><code>PATCH</code></td><td><code>/api/v1/tenants/{id}</code></td><td><code>patch_tenants_by_id</code></td><td><code>tenant.update</code></td><td>-</td><td>Update tenant metadata or settings (If-Match ETag)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/tenants/{id}/suspend</code></td><td><code>post_tenants_by_id_suspend</code></td><td><code>tenant.suspend</code></td><td>-</td><td>Suspend a tenant</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/tenants/{id}/resume</code></td><td><code>post_tenants_by_id_resume</code></td><td><code>tenant.suspend</code></td><td>-</td><td>Resume a suspended tenant</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/tenants/{id}</code></td><td><code>delete_tenants_by_id</code></td><td><code>tenant.delete</code> (step-up)</td><td>-</td><td>Soft-delete a tenant with slug confirmation</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/tenants/{id}/clone-from-template</code></td><td><code>post_tenants_by_id_clone_from_template</code></td><td><code>tenant.create</code></td><td>-</td><td>Clone groups and settings from a template tenant</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/tenants/{id}/support-access</code></td><td><code>put_tenants_by_id_support_access</code></td><td><code>tenant.support_access_manage</code> (step-up)</td><td>-</td><td>Configure hosting operator support access dial</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="2-computers-22-endpoints"><a class="header" href="#2-computers-22-endpoints">2. Computers (22 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code></td><td><code>/api/v1/computers/{id}/effective-policy</code></td><td><code>get_computers_by_id_effective_policy</code></td><td><code>computer.view_details</code></td><td>-</td><td>Compute effective policy (RSoP) summary for a computer</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/osquery/nodes</code></td><td><code>get_osquery_nodes</code></td><td><code>osquery.view</code></td><td>-</td><td>List enrolled osquery companion nodes and their mapped computers</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/osquery/nodes/{id}/revoke</code></td><td><code>post_osquery_nodes_by_id_revoke</code></td><td><code>osquery.manage</code></td><td>-</td><td>Revoke an osquery node key</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/osquery/enroll-secrets</code></td><td><code>post_osquery_enroll_secrets</code></td><td><code>osquery.manage</code></td><td>-</td><td>Register a tenant osquery enrolment secret</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/osquery/saved-queries</code></td><td><code>get_osquery_saved_queries</code></td><td><code>osquery.view</code></td><td>-</td><td>List built-in and saved osquery queries</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/osquery/saved-queries</code></td><td><code>post_osquery_saved_queries</code></td><td><code>osquery.manage</code></td><td>-</td><td>Save a read-only osquery query</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/osquery/saved-queries/{id}</code></td><td><code>delete_osquery_saved_queries_by_id</code></td><td><code>osquery.manage</code></td><td>-</td><td>Delete a saved osquery query</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/osquery/queries</code></td><td><code>get_osquery_queries</code></td><td><code>osquery.view</code></td><td>-</td><td>List live osquery queries</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/osquery/queries</code></td><td><code>post_osquery_queries</code></td><td><code>osquery.query</code></td><td>-</td><td>Queue a read-only live osquery query against nodes, computers or groups</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/osquery/queries/{id}</code></td><td><code>get_osquery_queries_by_id</code></td><td><code>osquery.view</code></td><td>-</td><td>Get one live osquery query with its results</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/osquery/queries/{id}/cancel</code></td><td><code>post_osquery_queries_by_id_cancel</code></td><td><code>osquery.query</code></td><td>-</td><td>Cancel a live osquery query</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/dev-mode/profiles</code></td><td><code>get_dev_mode_profiles</code></td><td><code>policy.view</code></td><td>-</td><td>List tenant developer device profiles</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/dev-mode/profiles/{id}</code></td><td><code>put_dev_mode_profiles_by_id</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Lint and upsert a tenant developer device profile</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/dev-mode/status</code></td><td><code>get_dev_mode_status</code></td><td><code>elevation.view</code></td><td>-</td><td>List active, pending, and suspended developer mode sessions</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-mode/request</code></td><td><code>post_dev_mode_request</code></td><td><code>elevation.approve</code></td><td>-</td><td>Request or activate a session-scoped developer mode window</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-mode/sessions/{id}/approve</code></td><td><code>post_dev_mode_sessions_by_id_approve</code></td><td><code>elevation.approve</code></td><td>-</td><td>Approve a pending developer mode session request</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-mode/sessions/{id}/renew</code></td><td><code>post_dev_mode_sessions_by_id_renew</code></td><td><code>elevation.approve</code></td><td>-</td><td>Renew an active developer mode session with fresh justification</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-mode/sessions/{id}/end</code></td><td><code>post_dev_mode_sessions_by_id_end</code></td><td><code>elevation.approve</code></td><td>-</td><td>End a developer mode session and record final match count</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-mode/sessions/{id}/suspend</code></td><td><code>post_dev_mode_sessions_by_id_suspend</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Suspend a developer mode session due to high device risk</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/dev-mode/history</code></td><td><code>get_dev_mode_history</code></td><td><code>elevation.view</code></td><td>-</td><td>List per-user and per-device developer mode session history</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/dev-mode/top-binaries</code></td><td><code>get_dev_mode_top_binaries</code></td><td><code>elevation.view</code></td><td>-</td><td>List top binaries allowed by developer allowances for rule promotion</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-mode/allow-events</code></td><td><code>post_dev_mode_allow_events</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Record an unsampled developer-allowance execution event</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="3-groups-9-endpoints"><a class="header" href="#3-groups-9-endpoints">3. Groups (9 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code></td><td><code>/api/v1/groups</code></td><td><code>get_groups</code></td><td><code>group.view</code></td><td>-</td><td>List computer groups (cursor paginated)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/groups</code></td><td><code>post_groups</code></td><td><code>group.create</code></td><td>-</td><td>Create a computer group (supports Idempotency-Key)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/groups/batch</code></td><td><code>post_groups_batch</code></td><td><code>group.create</code></td><td>-</td><td>Batch create computer groups (207 Multi-Status)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/groups/{group}</code></td><td><code>get_groups_by_group</code></td><td><code>group.view</code></td><td>-</td><td>Get a computer group with ETag</td></tr>
+<tr><td><code>PATCH</code></td><td><code>/api/v1/groups/{group}</code></td><td><code>patch_groups_by_group</code></td><td><code>group.update</code></td><td>-</td><td>Update a computer group (If-Match ETag)</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/groups/{group}</code></td><td><code>delete_groups_by_group</code></td><td><code>group.delete</code></td><td>-</td><td>Delete a computer group</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/assignment-rules</code></td><td><code>get_assignment_rules</code></td><td><code>assignment_rule.view</code></td><td>-</td><td>List ordered dynamic assignment rules</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/assignment-rules</code></td><td><code>put_assignment_rules</code></td><td><code>assignment_rule.manage</code></td><td>-</td><td>Replace dynamic assignment rules (preserves catch-all)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/assignment-rules/preview</code></td><td><code>post_assignment_rules_preview</code></td><td><code>assignment_rule.view</code></td><td>-</td><td>Preview computer moves for proposed assignment rules</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="4-policies-deployments--promotions-50-endpoints"><a class="header" href="#4-policies-deployments--promotions-50-endpoints">4. Policies, Deployments &amp; Promotions (50 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code></td><td><code>/api/v1/policies</code></td><td><code>get_policies</code></td><td><code>policy.view</code></td><td>-</td><td>List managed policies</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/policies</code></td><td><code>post_policies</code></td><td><code>policy.create</code></td><td>-</td><td>Create a managed policy</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/policies/{id}</code></td><td><code>get_policies_by_id</code></td><td><code>policy.view</code></td><td>-</td><td>Get a managed policy</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/policies/{id}</code></td><td><code>delete_policies_by_id</code></td><td><code>policy.delete</code></td><td>-</td><td>Soft-delete a policy into the recycle bin</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/policies/{id}/restore</code></td><td><code>post_policies_by_id_restore</code></td><td><code>policy.restore</code></td><td>-</td><td>Restore a policy from the recycle bin (inactive)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/policies/{id}/lock</code></td><td><code>post_policies_by_id_lock</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Acquire or heartbeat a policy check-out lock</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/policies/{id}/lock</code></td><td><code>delete_policies_by_id_lock</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Release or override a policy check-out lock</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/policies/{id}/draft</code></td><td><code>put_policies_by_id_draft</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Save a policy draft</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/policies/{id}/draft/submit</code></td><td><code>post_policies_by_id_draft_submit</code></td><td><code>policy.submit_for_review</code></td><td>-</td><td>Submit a policy draft for two-person review</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/policies/{id}/draft/review</code></td><td><code>post_policies_by_id_draft_review</code></td><td><code>policy.approve_change</code></td><td>-</td><td>Approve, request changes, or reject a submitted draft</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/policies/{id}/publish</code></td><td><code>post_policies_by_id_publish</code></td><td><code>policy.publish</code></td><td>-</td><td>Publish a draft to an immutable content-addressed revision</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/policies/{id}/revisions</code></td><td><code>get_policies_by_id_revisions</code></td><td><code>policy.view_history</code></td><td>-</td><td>List immutable policy revisions</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/policies/{id}/diff</code></td><td><code>get_policies_by_id_diff</code></td><td><code>policy.view_history</code></td><td>-</td><td>Semantic rule-ID diff between two revisions (JSON or Markdown)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/policies/{id}/rollback</code></td><td><code>post_policies_by_id_rollback</code></td><td><code>policy.rollback</code></td><td>-</td><td>Forward-only rollback to a previous revision</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/deployments/queue</code></td><td><code>get_deployments_queue</code></td><td><code>deploy.view</code></td><td>-</td><td>List published revisions pending deployment</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/deployments</code></td><td><code>get_deployments</code></td><td><code>deploy.view</code></td><td>-</td><td>List policy deployments</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/deployments</code></td><td><code>post_deployments</code></td><td><code>deploy.execute</code></td><td>-</td><td>Start an immediate, ring, or canary deployment</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/deployments/{id}</code></td><td><code>get_deployments_by_id</code></td><td><code>deploy.view</code></td><td>-</td><td>Get deployment status and ring states</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/deployments/{id}/evaluate</code></td><td><code>post_deployments_by_id_evaluate</code></td><td><code>deploy.pause_resume</code></td><td>-</td><td>Evaluate active ring gates against metrics</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/deployments/{id}/pause</code></td><td><code>post_deployments_by_id_pause</code></td><td><code>deploy.pause_resume</code></td><td>-</td><td>Pause an active deployment</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/deployments/{id}/resume</code></td><td><code>post_deployments_by_id_resume</code></td><td><code>deploy.pause_resume</code></td><td>-</td><td>Resume a paused deployment</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/deployments/{id}/abort</code></td><td><code>post_deployments_by_id_abort</code></td><td><code>deploy.pause_resume</code></td><td>-</td><td>Abort a deployment</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/deployments/{id}/advance</code></td><td><code>post_deployments_by_id_advance</code></td><td><code>deploy.pause_resume</code></td><td>-</td><td>Advance active ring immediately</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/emergency-lockdown</code></td><td><code>get_emergency_lockdown</code></td><td><code>deploy.view</code></td><td>-</td><td>Get current emergency lockdown status</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/emergency-lockdown</code></td><td><code>post_emergency_lockdown</code></td><td><code>deploy.emergency_lockdown</code> (step-up)</td><td>-</td><td>Trigger tenant-wide emergency lockdown (step-up MFA)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/emergency-lockdown/restore</code></td><td><code>post_emergency_lockdown_restore</code></td><td><code>deploy.restore_from_lockdown</code> (step-up)</td><td>-</td><td>Restore exact pre-lockdown modes from snapshot</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/governance/settings</code></td><td><code>get_governance_settings</code></td><td><code>governance.view</code></td><td>-</td><td>Get tenant ruleset governance settings</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/governance/settings</code></td><td><code>put_governance_settings</code></td><td><code>governance.manage</code></td><td>-</td><td>Update tenant ruleset governance settings</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/governance/signals</code></td><td><code>post_governance_signals</code></td><td><code>governance.manage</code></td><td>-</td><td>Merge rule-hit, certificate and reputation risk signals</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/governance/campaigns</code></td><td><code>get_governance_campaigns</code></td><td><code>governance.view</code></td><td>-</td><td>List ruleset review campaigns</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/governance/campaigns</code></td><td><code>post_governance_campaigns</code></td><td><code>governance.manage</code></td><td>-</td><td>Start an on-demand ruleset review campaign</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/governance/campaigns/{id}</code></td><td><code>get_governance_campaigns_by_id</code></td><td><code>governance.view</code></td><td>-</td><td>Get a review campaign with its items and risk signals</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/governance/campaigns/{id}/decisions</code></td><td><code>post_governance_campaigns_by_id_decisions</code></td><td><code>governance.review</code></td><td>-</td><td>Record an attest, renew, modify or retire decision</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/governance/campaigns/{id}/complete</code></td><td><code>post_governance_campaigns_by_id_complete</code></td><td><code>governance.manage</code></td><td>-</td><td>Complete a campaign and sign its attestation record</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/governance/campaigns/{id}/notifications</code></td><td><code>get_governance_campaigns_by_id_notifications</code></td><td><code>governance.view</code></td><td>-</td><td>Campaign notification schedule and sent notifications</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/governance/prompts</code></td><td><code>get_governance_prompts</code></td><td><code>governance.view</code></td><td>-</td><td>Review prompts and overdue banner for the caller</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/governance/controls</code></td><td><code>get_governance_controls</code></td><td><code>governance.view</code></td><td>-</td><td>ISM-1582, ISM-1676 and ISM-1647 control status</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/governance/stale</code></td><td><code>get_governance_stale</code></td><td><code>governance.view</code></td><td>-</td><td>Stale-rule report</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/governance/queue</code></td><td><code>post_governance_queue</code></td><td><code>governance.manage</code></td><td>-</td><td>Add stale items to the next campaign or propose retirement</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/governance/rules</code></td><td><code>get_governance_rules</code></td><td><code>governance.view</code></td><td>-</td><td>Per-rule ownership and review metadata</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/governance/register</code></td><td><code>get_governance_register</code></td><td><code>exception.view</code></td><td>-</td><td>Exception register view and CSV/PDF export</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/governance/attestations/{id}</code></td><td><code>get_governance_attestations_by_id</code></td><td><code>governance.view</code></td><td>-</td><td>Get or export a signed attestation record</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/governance/attestations/{id}/verify</code></td><td><code>get_governance_attestations_by_id_verify</code></td><td><code>governance.view</code></td><td>-</td><td>Verify an attestation's signature and audit chaining</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/governance/publish-check/{id}</code></td><td><code>post_governance_publish_check_by_id</code></td><td><code>policy.publish</code></td><td>-</td><td>Check a policy draft against the governance publish gates</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/ci-signing/releases</code></td><td><code>get_ci_signing_releases</code></td><td><code>policy.view</code></td><td>-</td><td>List tracked CI signed releases</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/ci-signing/releases/promote</code></td><td><code>post_ci_signing_releases_promote</code></td><td><code>deploy.execute</code></td><td>-</td><td>Promote a signed release to a deployment ring</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/ci-signing/releases/revoke</code></td><td><code>post_ci_signing_releases_revoke</code></td><td><code>policy.approve_change</code></td><td>-</td><td>Issue an emergency deny-wins revocation for a build artefact or version</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/policies/{id}/lint-summary</code></td><td><code>get_policies_by_id_lint_summary</code></td><td><code>policy.view</code></td><td>-</td><td>Get the latest stored static lint summary and revision history for a policy</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/policies/{id}/lint-override</code></td><td><code>post_policies_by_id_lint_override</code></td><td><code>policy.approve_change</code></td><td>-</td><td>Record an audited override acknowledging lint errors on a policy</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/policies/{id}/actions/test</code></td><td><code>post_policies_by_id_actions_test</code></td><td><code>policy.view</code></td><td>-</td><td>Synchronously test a single event against a policy and return decision + full rule trace</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="5-rules-rule-groups--categories-21-endpoints"><a class="header" href="#5-rules-rule-groups--categories-21-endpoints">5. Rules, Rule Groups &amp; Categories (21 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code></td><td><code>/api/v1/rule-groups</code></td><td><code>get_rule_groups</code></td><td><code>rule_group.view</code></td><td>-</td><td>List reusable rule groups</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/rule-groups</code></td><td><code>post_rule_groups</code></td><td><code>rule_group.manage_own</code></td><td>-</td><td>Create a reusable rule group with cycle detection</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/rule-groups/{id}</code></td><td><code>put_rule_groups_by_id</code></td><td><code>rule_group.manage_own</code></td><td>-</td><td>Update a reusable rule group</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/rule-groups/{id}</code></td><td><code>delete_rule_groups_by_id</code></td><td><code>rule_group.manage_own</code></td><td>-</td><td>Delete an unreferenced reusable rule group</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/updaters</code></td><td><code>get_updaters</code></td><td><code>catalogue.view</code></td><td>-</td><td>List approved updater catalogue definitions</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/updaters</code></td><td><code>post_updaters</code></td><td><code>catalogue.manage</code></td><td>-</td><td>Create a signer-anchored updater catalogue entry</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/updaters/{id}</code></td><td><code>get_updaters_by_id</code></td><td><code>catalogue.view</code></td><td>-</td><td>Get one updater catalogue entry</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/updaters/{id}</code></td><td><code>put_updaters_by_id</code></td><td><code>catalogue.manage</code></td><td>-</td><td>Update an updater catalogue entry</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/updaters/{id}</code></td><td><code>delete_updaters_by_id</code></td><td><code>catalogue.manage</code></td><td>-</td><td>Delete an updater catalogue entry</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/alert-rules</code></td><td><code>get_alert_rules</code></td><td><code>alert.view</code></td><td>-</td><td>List alert rules</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/alert-rules</code></td><td><code>post_alert_rules</code></td><td><code>alert_rule.manage</code></td><td>-</td><td>Create an alert rule</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/alert-rules/export</code></td><td><code>get_alert_rules_export</code></td><td><code>alert.view</code></td><td>-</td><td>Export alert rules as YAML</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/alert-rules/import</code></td><td><code>post_alert_rules_import</code></td><td><code>alert_rule.manage</code></td><td>-</td><td>Import alert rules from YAML</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/alert-rules/backtest</code></td><td><code>post_alert_rules_backtest</code></td><td><code>alert_rule.manage</code></td><td>-</td><td>Back-test alert rules against historic events</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/alert-rules/{id}</code></td><td><code>get_alert_rules_by_id</code></td><td><code>alert.view</code></td><td>-</td><td>Get an alert rule</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/alert-rules/{id}</code></td><td><code>put_alert_rules_by_id</code></td><td><code>alert_rule.manage</code></td><td>-</td><td>Replace an alert rule</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/alert-rules/{id}</code></td><td><code>delete_alert_rules_by_id</code></td><td><code>alert_rule.manage</code></td><td>-</td><td>Delete an alert rule</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/categories</code></td><td><code>get_categories</code></td><td><code>policy.view</code></td><td>-</td><td>List policy and rule categories in the acting tenant</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/categories</code></td><td><code>post_categories</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Create a policy and rule category</td></tr>
+<tr><td><code>PATCH</code></td><td><code>/api/v1/categories/{id}</code></td><td><code>patch_categories_by_id</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Update a policy and rule category</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/categories/{id}</code></td><td><code>delete_categories_by_id</code></td><td><code>policy.edit_draft</code></td><td>Yes</td><td>Delete a policy and rule category (requires Prefer: confirm or ?confirm=true)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="6-blocklists--baselines-23-endpoints"><a class="header" href="#6-blocklists--baselines-23-endpoints">6. Blocklists &amp; Baselines (23 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>POST</code></td><td><code>/api/v1/compliance/evidence-packs</code></td><td><code>post_compliance_evidence_packs</code></td><td><code>compliance.export_evidence</code></td><td>-</td><td>Generate a signed assessor evidence pack (background job, #216)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/compliance/evidence-packs</code></td><td><code>get_compliance_evidence_packs</code></td><td><code>compliance.export_evidence</code></td><td>-</td><td>List stored assessor evidence packs with their hashes</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/compliance/evidence-packs/{id}/download</code></td><td><code>get_compliance_evidence_packs_by_id_download</code></td><td><code>compliance.export_evidence</code></td><td>-</td><td>Download an assessor evidence pack ZIP</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/compliance/attestations</code></td><td><code>post_compliance_attestations</code></td><td><code>compliance.export_evidence</code></td><td>-</td><td>Record a manual attestation for a process control</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/compliance/attestations</code></td><td><code>get_compliance_attestations</code></td><td><code>compliance.export_evidence</code></td><td>-</td><td>List manual attestations for process controls</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/config</code></td><td><code>get_privilege_discovery_config</code></td><td><code>elevation.view</code></td><td>-</td><td>Get tenant privilege discovery and monitoring configuration</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/privilege-discovery/config</code></td><td><code>put_privilege_discovery_config</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Update privilege discovery window, targets, exclusions, and monitoring settings</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/privilege-discovery/ingest</code></td><td><code>post_privilege_discovery_ingest</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Ingest an endpoint privilege discovery batch (admin tokens, standard apps, UAC prompts)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/privilege-discovery/monitoring/ingest</code></td><td><code>post_privilege_discovery_monitoring_ingest</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Ingest endpoint privilege monitoring reports for minimum-rights analysis</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/privilege-discovery/inventory/ingest</code></td><td><code>post_privilege_discovery_inventory_ingest</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Ingest endpoint local-admin and privileged-group inventory snapshot and group changes</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/applications</code></td><td><code>get_privilege_discovery_applications</code></td><td><code>elevation.view</code></td><td>-</td><td>List discovered applications requiring administrative rights</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/applications/{id}</code></td><td><code>get_privilege_discovery_applications_by_id</code></td><td><code>elevation.view</code></td><td>-</td><td>Get application privilege discovery drill-down and minimum-rights analysis</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/privilege-discovery/applications/{id}/hide</code></td><td><code>post_privilege_discovery_applications_by_id_hide</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Suppress an application from privilege discovery views and recommendations</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/privilege-discovery/applications/{id}/unhide</code></td><td><code>post_privilege_discovery_applications_by_id_unhide</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Restore a previously hidden application to privilege discovery views</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/endpoints</code></td><td><code>get_privilege_discovery_endpoints</code></td><td><code>elevation.view</code></td><td>-</td><td>List endpoints with elevated launch metrics and local-admin counts</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/endpoints/{id}</code></td><td><code>get_privilege_discovery_endpoints_by_id</code></td><td><code>elevation.view</code></td><td>-</td><td>Get endpoint privilege discovery and local-admin inventory drill-down</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/users</code></td><td><code>get_privilege_discovery_users</code></td><td><code>elevation.view</code></td><td>-</td><td>List users with elevated application activity and local-admin footprint</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/users/{id}</code></td><td><code>get_privilege_discovery_users_by_id</code></td><td><code>elevation.view</code></td><td>-</td><td>Get user privilege discovery and privileged-group membership drill-down</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/dashboard/new-apps</code></td><td><code>get_privilege_discovery_dashboard_new_apps</code></td><td><code>elevation.view</code></td><td>-</td><td>Dashboard of new applications first seen in period, split by admin-rights vs standard</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/inventory/admins</code></td><td><code>get_privilege_discovery_inventory_admins</code></td><td><code>elevation.view</code></td><td>-</td><td>Local-admin counts per host and users who hold local-admin rights anywhere</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/inventory/backup</code></td><td><code>get_privilege_discovery_inventory_backup</code></td><td><code>elevation.view</code></td><td>-</td><td>Export a pre-removal local-admin backup snapshot report</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privilege-discovery/recommendations</code></td><td><code>get_privilege_discovery_recommendations</code></td><td><code>recommendation.view</code></td><td>-</td><td>Generate automatic draft elevation rule proposals with reasoning and impact</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/privilege-discovery/recommendations/{id}/draft-rule</code></td><td><code>post_privilege_discovery_recommendations_by_id_draft_rule</code></td><td><code>recommendation.apply</code></td><td>-</td><td>Create a draft elevation rule from a recommendation or application</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="7-files-hashes-certificates--inventory-40-endpoints"><a class="header" href="#7-files-hashes-certificates--inventory-40-endpoints">7. Files, Hashes, Certificates &amp; Inventory (40 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code></td><td><code>/api/v1/signing/ca</code></td><td><code>get_signing_ca</code></td><td><code>policy.view</code></td><td>-</td><td>Get code-signing CA hierarchy status, warnings, and renewal reminders</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/signing/ca</code></td><td><code>post_signing_ca</code></td><td><code>integration.manage</code></td><td>-</td><td>Create a Palisade-managed code-signing CA hierarchy with encrypted offline root export</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/signing/ca/import</code></td><td><code>post_signing_ca_import</code></td><td><code>integration.manage</code></td><td>-</td><td>Import an external code-signing CA chain or generate a PKCS#10 CSR</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/signing/ca/csrs/{id}/complete</code></td><td><code>post_signing_ca_csrs_by_id_complete</code></td><td><code>integration.manage</code></td><td>-</td><td>Complete a pending external-PKI CSR with a signed certificate</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/signing/certs</code></td><td><code>get_signing_certs</code></td><td><code>policy.view</code></td><td>-</td><td>List code-signing certificates and renewal reminders</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/signing/certs</code></td><td><code>post_signing_certs</code></td><td><code>integration.manage</code></td><td>-</td><td>Issue a code-signing, policy-signing, catalog-signing, or TSA certificate</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/signing/certs/{id}/renew</code></td><td><code>post_signing_certs_by_id_renew</code></td><td><code>integration.manage</code></td><td>-</td><td>Re-key renew a signing certificate while preserving stable subject CN and O</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/signing/certs/{id}/revoke</code></td><td><code>post_signing_certs_by_id_revoke</code></td><td><code>integration.manage</code></td><td>-</td><td>Revoke a signing certificate with optional revoked_after cutoff semantics</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/signing/crl</code></td><td><code>get_signing_crl</code></td><td><code>policy.view</code></td><td>-</td><td>Fetch the signed X.509v2 CRL and offline policy-bundle revocations</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/signing/tsa/timestamp</code></td><td><code>post_signing_tsa_timestamp</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Issue a verifiable RFC 3161-style signed timestamp token</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/signing/jobs</code></td><td><code>get_signing_jobs</code></td><td><code>policy.view</code></td><td>-</td><td>List signing jobs</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/signing/jobs</code></td><td><code>post_signing_jobs</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Submit a signing job (full artefact, digest-only, or catalog hash list)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/signing/jobs/{id}</code></td><td><code>get_signing_jobs_by_id</code></td><td><code>policy.view</code></td><td>-</td><td>Get details of a signing job</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/signing/jobs/{id}/approve</code></td><td><code>post_signing_jobs_by_id_approve</code></td><td><code>policy.approve_change</code></td><td>-</td><td>Second-person approve a pending release-tier signing job</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/signing/jobs/{id}/reject</code></td><td><code>post_signing_jobs_by_id_reject</code></td><td><code>policy.approve_change</code></td><td>-</td><td>Reject a pending release-tier signing job</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/signing/artefacts/{id}</code></td><td><code>get_signing_artefacts_by_id</code></td><td><code>audit.view</code></td><td>-</td><td>Look up signed artefacts in inventory by pre-sign or post-sign SHA-256 hash</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/signing/audit</code></td><td><code>get_signing_audit</code></td><td><code>audit.view</code></td><td>-</td><td>Query the append-only hash-chained signing audit log and chain verification</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/signing/trust-rules/preview</code></td><td><code>post_signing_trust_rules_preview</code></td><td><code>policy.view</code></td><td>-</td><td>Preview publisher+product Palisade and OS-native RSA-only trust rules</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/ci-signing/oidc-providers</code></td><td><code>get_ci_signing_oidc_providers</code></td><td><code>integration.view</code></td><td>-</td><td>List CI OIDC workload identity providers</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/ci-signing/oidc-providers</code></td><td><code>post_ci_signing_oidc_providers</code></td><td><code>integration.manage</code></td><td>-</td><td>Create or update a CI OIDC workload identity provider</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/ci-signing/oidc-providers/{id}</code></td><td><code>delete_ci_signing_oidc_providers_by_id</code></td><td><code>integration.manage</code></td><td>-</td><td>Delete a CI OIDC workload identity provider</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/ci-signing/claim-mappings</code></td><td><code>get_ci_signing_claim_mappings</code></td><td><code>integration.view</code></td><td>-</td><td>List CI OIDC claim mapping rules</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/ci-signing/claim-mappings</code></td><td><code>post_ci_signing_claim_mappings</code></td><td><code>integration.manage</code></td><td>-</td><td>Create or update a CI OIDC claim mapping rule</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/ci-signing/claim-mappings/{id}</code></td><td><code>delete_ci_signing_claim_mappings_by_id</code></td><td><code>integration.manage</code></td><td>-</td><td>Delete a CI OIDC claim mapping rule</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/ci-signing/certs</code></td><td><code>get_ci_signing_certs</code></td><td><code>policy.view</code></td><td>-</td><td>List registered build-signing certificates</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/ci-signing/certs</code></td><td><code>post_ci_signing_certs</code></td><td><code>integration.manage</code></td><td>-</td><td>Register or update a build-signing certificate</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/ci-signing/sources</code></td><td><code>get_ci_signing_sources</code></td><td><code>policy.view</code></td><td>-</td><td>List trusted_build_source policy objects</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/ci-signing/sources</code></td><td><code>post_ci_signing_sources</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Create or update a trusted_build_source policy object</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/ci-signing/sources/{id}</code></td><td><code>delete_ci_signing_sources_by_id</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Delete a trusted_build_source policy object</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/ci-signing/submit</code></td><td><code>post_ci_signing_submit</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Submit a CI build signing job and provenance statement</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/ci-signing/verify</code></td><td><code>post_ci_signing_verify</code></td><td><code>policy.view</code></td><td>-</td><td>Verify artefact signature, revocation status, provenance, and ring trust</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/ci-signing/summary</code></td><td><code>get_ci_signing_summary</code></td><td><code>policy.view</code></td><td>-</td><td>Get the Build trust observability summary</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/ci-signing/alerts</code></td><td><code>get_ci_signing_alerts</code></td><td><code>policy.view</code></td><td>-</td><td>List CI build-signing anomaly alerts</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/hashes/query</code></td><td><code>post_hashes_query</code></td><td><code>file.view</code></td><td>-</td><td>Batch lookup up to 1000 SHA-256 hashes across tenant allow and block lists</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/hashes/batch</code></td><td><code>post_hashes_batch</code></td><td><code>rule.manage_hash</code></td><td>Yes</td><td>Batch add or remove SHA-256 hashes in tenant allow or block lists (confirm required on remove)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/inventory/search</code></td><td><code>get_inventory_search</code></td><td><code>file.view</code></td><td>-</td><td>Search observed fleet file inventory by name, hash, path, or publisher</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/certificates</code></td><td><code>get_certificates</code></td><td><code>certificate.view</code></td><td>-</td><td>List observed code-signing certificates in the acting tenant</td></tr>
+<tr><td><code>PATCH</code></td><td><code>/api/v1/certificates/{id}</code></td><td><code>patch_certificates_by_id</code></td><td><code>certificate.manage</code></td><td>-</td><td>Update trust state for an observed code-signing certificate</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/publishers</code></td><td><code>get_publishers</code></td><td><code>rule.view</code></td><td>-</td><td>List observed software publishers in the acting tenant</td></tr>
+<tr><td><code>PATCH</code></td><td><code>/api/v1/publishers/{id}</code></td><td><code>patch_publishers_by_id</code></td><td><code>rule.manage_publisher</code></td><td>-</td><td>Update trust state for an observed software publisher</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="8-events-audit--policy-changes-48-endpoints"><a class="header" href="#8-events-audit--policy-changes-48-endpoints">8. Events, Audit &amp; Policy Changes (48 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code></td><td><code>/api/v1/audit</code></td><td><code>get_audit</code></td><td><code>audit.view</code></td><td>-</td><td>Query or checkpoint-pull the admin audit log</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/audit/verify</code></td><td><code>get_audit_verify</code></td><td><code>audit.verify_chain</code></td><td>-</td><td>Verify the tenant admin audit SHA-256 hash chain</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/events/search</code></td><td><code>post_events_search</code></td><td><code>event.view</code></td><td>-</td><td>Search tamper-evident execution events with PQL</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/saved-searches</code></td><td><code>get_saved_searches</code></td><td><code>event.view</code></td><td>-</td><td>List saved PQL searches</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/saved-searches</code></td><td><code>post_saved_searches</code></td><td><code>event.saved_search_manage</code></td><td>-</td><td>Create a saved PQL search</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/saved-searches/{id}</code></td><td><code>delete_saved_searches_by_id</code></td><td><code>event.saved_search_manage</code></td><td>-</td><td>Delete a saved PQL search</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/privacy/export</code></td><td><code>post_privacy_export</code></td><td><code>privacy.manage</code> (step-up)</td><td>-</td><td>Export data-subject records (audited)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/privacy/delete</code></td><td><code>post_privacy_delete</code></td><td><code>privacy.manage</code> (step-up)</td><td>-</td><td>Delete data-subject records honoring legal holds</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/privacy/legal-holds</code></td><td><code>get_privacy_legal_holds</code></td><td><code>privacy.manage</code></td><td>-</td><td>List legal holds</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/privacy/legal-holds</code></td><td><code>post_privacy_legal_holds</code></td><td><code>privacy.manage</code></td><td>-</td><td>Create a legal hold</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/privacy/legal-holds/{id}</code></td><td><code>delete_privacy_legal_holds_by_id</code></td><td><code>privacy.manage</code></td><td>-</td><td>Release a legal hold</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/siem/pull/events</code></td><td><code>get_siem_pull_events</code></td><td><code>event.view</code></td><td>-</td><td>Pull execution events after an opaque checkpoint (limit &lt;= 10000)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/siem/pull/admin-audit</code></td><td><code>get_siem_pull_admin_audit</code></td><td><code>audit.view</code></td><td>-</td><td>Pull admin audit records after an opaque checkpoint</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/siem/pull/policy-changes</code></td><td><code>get_siem_pull_policy_changes</code></td><td><code>policy.view</code></td><td>-</td><td>Pull policy and rule changes with typed diffs after an opaque checkpoint</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/siem/destinations</code></td><td><code>get_siem_destinations</code></td><td><code>integration.view</code></td><td>-</td><td>List SIEM push destinations with sent, failed, latency and backlog metrics</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/siem/exports</code></td><td><code>get_siem_exports</code></td><td><code>event.export</code></td><td>-</td><td>List bulk export jobs</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/siem/exports</code></td><td><code>post_siem_exports</code></td><td><code>event.export</code></td><td>-</td><td>Queue a bulk CSV, NDJSON or XML export job</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/siem/exports/{id}</code></td><td><code>get_siem_exports_by_id</code></td><td><code>event.export</code></td><td>-</td><td>Get a bulk export job with its progress</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/siem/exports/{id}/cancel</code></td><td><code>post_siem_exports_by_id_cancel</code></td><td><code>event.export</code></td><td>-</td><td>Cancel a queued or running bulk export job</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/siem/exports/{id}/download-url</code></td><td><code>post_siem_exports_by_id_download_url</code></td><td><code>event.export</code></td><td>-</td><td>Issue a time-limited signed download link for a finished export</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/siem/exports/{id}/download</code></td><td><code>get_siem_exports_by_id_download</code></td><td><code>event.export</code></td><td>-</td><td>Download a finished export with its signed token</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/alerts</code></td><td><code>get_alerts</code></td><td><code>alert.view</code></td><td>-</td><td>List alerts with status, severity, rule and host filters</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/alerts/evaluate</code></td><td><code>post_alerts_evaluate</code></td><td><code>alert_rule.manage</code></td><td>-</td><td>Evaluate canonical events against the tenant's alert rules</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/alerts/threat-scores</code></td><td><code>get_alerts_threat_scores</code></td><td><code>alert.view</code></td><td>-</td><td>List hosts with a decaying threat score</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/alerts/{id}</code></td><td><code>get_alerts_by_id</code></td><td><code>alert.view</code></td><td>-</td><td>Get an alert with evidence and action log</td></tr>
+<tr><td><code>PATCH</code></td><td><code>/api/v1/alerts/{id}</code></td><td><code>patch_alerts_by_id</code></td><td><code>alert.triage</code></td><td>-</td><td>Acknowledge, resolve, suppress or assign an alert</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/alerts/{id}/confirm-action</code></td><td><code>post_alerts_by_id_confirm_action</code></td><td><code>alert.confirm_action</code></td><td>-</td><td>Confirm or decline an automated action awaiting confirmation</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/incidents</code></td><td><code>get_incidents</code></td><td><code>alert.view</code></td><td>-</td><td>List incidents</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/incidents</code></td><td><code>post_incidents</code></td><td><code>incident.manage</code></td><td>-</td><td>Create an incident from alerts</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/incidents/{id}</code></td><td><code>get_incidents_by_id</code></td><td><code>alert.view</code></td><td>-</td><td>Get an incident with notes and timeline</td></tr>
+<tr><td><code>PATCH</code></td><td><code>/api/v1/incidents/{id}</code></td><td><code>patch_incidents_by_id</code></td><td><code>incident.manage</code></td><td>-</td><td>Update an incident's status or assignee, or add a note</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/incidents/{id}/alerts</code></td><td><code>post_incidents_by_id_alerts</code></td><td><code>incident.manage</code></td><td>-</td><td>Add alerts to an incident</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/incidents/{id}/export</code></td><td><code>get_incidents_by_id_export</code></td><td><code>alert.view</code></td><td>-</td><td>Export an incident as JSON for incident reporting</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/stream</code></td><td><code>get_stream</code></td><td><code>tenant.view</code></td><td>-</td><td>Tenant-scoped Server-Sent Events live update stream</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/audit/events</code></td><td><code>get_elevation_audit_events</code></td><td><code>elevation.view</code></td><td>-</td><td>List hash-chained elevation and privilege events</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/audit/events/export</code></td><td><code>get_elevation_audit_events_export</code></td><td><code>event.export</code></td><td>-</td><td>Export elevation events as CSV</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/audit/verify</code></td><td><code>get_elevation_audit_verify</code></td><td><code>audit.verify_chain</code></td><td>-</td><td>Verify the tenant's elevation event hash chain</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/audit/analytics</code></td><td><code>get_elevation_audit_analytics</code></td><td><code>elevation.view</code></td><td>-</td><td>Elevation console analytics with child-inheritance filter</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/audit/draft-rules</code></td><td><code>post_elevation_audit_draft_rules</code></td><td><code>rule.manage_elevation</code></td><td>-</td><td>Pre-fill draft elevation rules from selected events</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/audit/reports/privileged-access-summary</code></td><td><code>get_elevation_audit_reports_privileged_access_summary</code></td><td><code>report.view</code></td><td>-</td><td>Weekly privileged access summary report</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/audit/reports/local-admin-inventory</code></td><td><code>get_elevation_audit_reports_local_admin_inventory</code></td><td><code>report.view</code></td><td>-</td><td>Local admin inventory report</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/audit/reports/non-compliant-usage</code></td><td><code>get_elevation_audit_reports_non_compliant_usage</code></td><td><code>report.view</code></td><td>-</td><td>Non-compliant (session admin) elevation usage report</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/audit/reports/unused-rules</code></td><td><code>post_elevation_audit_reports_unused_rules</code></td><td><code>report.view</code></td><td>-</td><td>Unused elevation rules report (ISM-1582)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/audit/evidence/e17</code></td><td><code>get_elevation_audit_evidence_e17</code></td><td><code>compliance.view</code></td><td>-</td><td>Restrict administrative privileges evidence dataset</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/audit/retention</code></td><td><code>get_elevation_audit_retention</code></td><td><code>elevation.view</code></td><td>-</td><td>Get elevation event retention, partitions and drop log</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/elevation/audit/retention</code></td><td><code>put_elevation_audit_retention</code></td><td><code>event.retention_manage</code> (step-up)</td><td>-</td><td>Set elevation event retention (minimum 365 days)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/audit/retention/run</code></td><td><code>post_elevation_audit_retention_run</code></td><td><code>event.retention_manage</code> (step-up)</td><td>-</td><td>Run the audited elevation event retention job</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/elevation/audit/preserve-list</code></td><td><code>put_elevation_audit_preserve_list</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Replace the local admin preserve list</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="9-approvals-exceptions-overrides--maintenance-91-endpoints"><a class="header" href="#9-approvals-exceptions-overrides--maintenance-91-endpoints">9. Approvals, Exceptions, Overrides &amp; Maintenance (91 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code></td><td><code>/api/v1/approvals</code></td><td><code>get_approvals</code></td><td><code>approval.view</code></td><td>-</td><td>List tenant approval requests with SLA status</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals</code></td><td><code>post_approvals</code></td><td><code>approval.view</code></td><td>-</td><td>Submit an approval request to the tenant queue</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/approvals/{id}</code></td><td><code>get_approvals_by_id</code></td><td><code>approval.view</code></td><td>-</td><td>Get one approval request and its immutable event history</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/{id}/approve</code></td><td><code>post_approvals_by_id_approve</code></td><td><code>approval.approve_computer</code></td><td>-</td><td>Approve an approval request with separation-of-duties enforcement</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/{id}/deny</code></td><td><code>post_approvals_by_id_deny</code></td><td><code>approval.reject</code></td><td>-</td><td>Deny an approval request</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/{id}/escalate</code></td><td><code>post_approvals_by_id_escalate</code></td><td><code>approval.escalation_optional</code></td><td>-</td><td>Escalate an approval request with mandatory reason</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/{id}/expire</code></td><td><code>post_approvals_by_id_expire</code></td><td><code>approval.reject</code></td><td>-</td><td>Expire an approval request</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/{id}/preview-rule</code></td><td><code>post_approvals_by_id_preview_rule</code></td><td><code>approval.view</code></td><td>-</td><td>Preview a workbench policy rule draft for an approval request</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/challenge-response/respond</code></td><td><code>post_challenge_response_respond</code></td><td><code>override.generate</code></td><td>-</td><td>Compute an offline 8-digit Challenge/Response answer</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/challenge-response/log</code></td><td><code>get_challenge_response_log</code></td><td><code>override.view_usage</code></td><td>-</td><td>List offline Challenge/Response issuance log</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/armed-installs</code></td><td><code>get_armed_installs</code></td><td><code>approval.view</code></td><td>-</td><td>List armed install sessions</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/armed-installs</code></td><td><code>post_armed_installs</code></td><td><code>approval.approve_computer</code></td><td>-</td><td>Arm a single-endpoint installer session with mandatory reason and TTL cap</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/armed-installs/{id}/revoke</code></td><td><code>post_armed_installs_by_id_revoke</code></td><td><code>approval.reject</code></td><td>-</td><td>Revoke an armed install session</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/override-codes</code></td><td><code>get_override_codes</code></td><td><code>override.view_usage</code></td><td>-</td><td>List offline override code grants</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/override-codes</code></td><td><code>post_override_codes</code></td><td><code>override.generate</code></td><td>-</td><td>Derive a 10-digit HKDF+HOTP offline override code</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/override-codes/{id}/revoke</code></td><td><code>post_override_codes_by_id_revoke</code></td><td><code>override.revoke</code></td><td>-</td><td>Revoke an offline override code</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/windows</code></td><td><code>get_windows</code></td><td><code>maintenance.start_end</code></td><td>-</td><td>List maintenance, update and learning windows with active evaluation</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/windows</code></td><td><code>post_windows</code></td><td><code>maintenance.start_end</code></td><td>-</td><td>Create a time-boxed or RRULE recurring maintenance window</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/windows/{id}</code></td><td><code>get_windows_by_id</code></td><td><code>maintenance.start_end</code></td><td>-</td><td>Get one maintenance window</td></tr>
+<tr><td><code>PATCH</code></td><td><code>/api/v1/windows/{id}</code></td><td><code>patch_windows_by_id</code></td><td><code>maintenance.start_end</code></td><td>-</td><td>Update a maintenance window</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/windows/{id}/end</code></td><td><code>post_windows_by_id_end</code></td><td><code>maintenance.start_end</code></td><td>-</td><td>End a maintenance window early</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/windows/{id}/active</code></td><td><code>get_windows_by_id_active</code></td><td><code>maintenance.start_end</code></td><td>-</td><td>Evaluate whether a maintenance window is active at a timestamp</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/exceptions</code></td><td><code>get_exceptions</code></td><td><code>exception.view</code></td><td>-</td><td>List governed exception register entries</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/exceptions</code></td><td><code>post_exceptions</code></td><td><code>exception.manage</code></td><td>-</td><td>Create a policy exception (enforcing blocklist-always-wins)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/exceptions/{id}</code></td><td><code>get_exceptions_by_id</code></td><td><code>exception.view</code></td><td>-</td><td>Get one policy exception</td></tr>
+<tr><td><code>PATCH</code></td><td><code>/api/v1/exceptions/{id}</code></td><td><code>patch_exceptions_by_id</code></td><td><code>exception.manage</code></td><td>-</td><td>Update a policy exception</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/exceptions/{id}</code></td><td><code>delete_exceptions_by_id</code></td><td><code>exception.manage</code></td><td>-</td><td>Revoke a policy exception</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/exceptions/{id}/accept-risk</code></td><td><code>post_exceptions_by_id_accept_risk</code></td><td><code>risk.accept</code></td><td>-</td><td>Accept residual risk on a pending high-risk exception</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/grants</code></td><td><code>get_elevation_grants</code></td><td><code>elevation.view</code></td><td>-</td><td>List per-process JIT elevation grants</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/grants</code></td><td><code>post_elevation_grants</code></td><td><code>elevation.approve</code></td><td>-</td><td>Create a per-process JIT elevation grant (request, proactive, bulk, or self-elevation)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/grants/auto-approval</code></td><td><code>get_elevation_grants_auto_approval</code></td><td><code>elevation.view</code></td><td>-</td><td>Get tenant threshold auto-approval policy and distinct approver evidence</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/elevation/grants/auto-approval</code></td><td><code>put_elevation_grants_auto_approval</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Update tenant threshold auto-approval policy</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/grants/device-risk</code></td><td><code>post_elevation_grants_device_risk</code></td><td><code>elevation.approve</code></td><td>-</td><td>Report device risk escalation to revoke active grants on high risk</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/grants/{id}</code></td><td><code>get_elevation_grants_by_id</code></td><td><code>elevation.view</code></td><td>-</td><td>Get one per-process JIT elevation grant</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/grants/{id}/approve</code></td><td><code>post_elevation_grants_by_id_approve</code></td><td><code>elevation.approve</code></td><td>-</td><td>Approve a pending per-process JIT elevation grant</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/grants/{id}/reject</code></td><td><code>post_elevation_grants_by_id_reject</code></td><td><code>elevation.approve</code></td><td>-</td><td>Reject a pending per-process JIT elevation grant</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/grants/{id}/arm</code></td><td><code>post_elevation_grants_by_id_arm</code></td><td><code>elevation.approve</code></td><td>-</td><td>Arm a per-process JIT grant for hash-pinned arm-and-trigger mode</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/grants/{id}/trigger</code></td><td><code>post_elevation_grants_by_id_trigger</code></td><td><code>elevation.approve</code></td><td>-</td><td>Trigger an armed grant when the hash-pinned target launches</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/grants/{id}/start-now</code></td><td><code>post_elevation_grants_by_id_start_now</code></td><td><code>elevation.approve</code></td><td>-</td><td>Start a delayed-start approved grant immediately</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/grants/{id}/revoke</code></td><td><code>post_elevation_grants_by_id_revoke</code></td><td><code>elevation.approve</code></td><td>-</td><td>Revoke a per-process JIT elevation grant</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/session-admin</code></td><td><code>get_elevation_session_admin</code></td><td><code>elevation.view</code></td><td>-</td><td>List opt-in session-wide temporary admin grants (e8_compliant=false)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/session-admin</code></td><td><code>post_elevation_session_admin</code></td><td><code>jit_admin.approve</code></td><td>-</td><td>Request or activate an opt-in session-wide temporary admin grant</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/session-admin/policy</code></td><td><code>get_elevation_session_admin_policy</code></td><td><code>elevation.view</code></td><td>-</td><td>Get tenant opt-in session-admin and ephemeral-admin compatibility policies</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/elevation/session-admin/policy</code></td><td><code>put_elevation_session_admin_policy</code></td><td><code>elevation.manage_policy</code></td><td>-</td><td>Update tenant opt-in session-admin and ephemeral-admin compatibility policies</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/session-admin/ephemeral</code></td><td><code>get_elevation_session_admin_ephemeral</code></td><td><code>elevation.view</code></td><td>-</td><td>List opt-in one-time ephemeral local admin account grants (e8_compliant=false)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/session-admin/ephemeral</code></td><td><code>post_elevation_session_admin_ephemeral</code></td><td><code>jit_admin.approve</code></td><td>-</td><td>Provision an opt-in one-time ephemeral local admin account for a per-file target</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/session-admin/ephemeral/{id}/revoke</code></td><td><code>post_elevation_session_admin_ephemeral_by_id_revoke</code></td><td><code>jit_admin.approve</code></td><td>-</td><td>Revoke an active one-time ephemeral local admin account grant</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/session-admin/{id}</code></td><td><code>get_elevation_session_admin_by_id</code></td><td><code>elevation.view</code></td><td>-</td><td>Get one session-wide temporary admin grant</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/session-admin/{id}/approve</code></td><td><code>post_elevation_session_admin_by_id_approve</code></td><td><code>jit_admin.approve</code></td><td>-</td><td>Approve a pending session-wide temporary admin grant</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/session-admin/{id}/extend</code></td><td><code>post_elevation_session_admin_by_id_extend</code></td><td><code>jit_admin.approve</code></td><td>-</td><td>Extend an active session-wide temporary admin grant within limits</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/session-admin/{id}/end</code></td><td><code>post_elevation_session_admin_by_id_end</code></td><td><code>jit_admin.approve</code></td><td>-</td><td>End an active session-wide temporary admin grant early</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/session-admin/{id}/revoke</code></td><td><code>post_elevation_session_admin_by_id_revoke</code></td><td><code>jit_admin.approve</code></td><td>-</td><td>Force-revoke a session-wide temporary admin grant</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/challenge-responses</code></td><td><code>post_elevation_challenge_responses</code></td><td><code>elevation.challenge.generate</code></td><td>-</td><td>Generate an offline elevation challenge/response or proactive authorisation code</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/elevation/challenge-responses/reconcile</code></td><td><code>post_elevation_challenge_responses_reconcile</code></td><td><code>elevation.approve</code></td><td>-</td><td>Reconcile offline elevation uses uploaded by reconnected devices</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/elevation/challenge-responses/grants</code></td><td><code>get_elevation_challenge_responses_grants</code></td><td><code>elevation.view</code></td><td>-</td><td>List reconciled offline elevation grants and issuance records</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/approvals/channels/config</code></td><td><code>get_approvals_channels_config</code></td><td><code>integration.view</code></td><td>-</td><td>Get the tenant's approval-channel configuration</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/approvals/channels/config</code></td><td><code>put_approvals_channels_config</code></td><td><code>integration.manage</code></td><td>-</td><td>Replace the tenant's approval-channel configuration</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/approvals/channels/integrations</code></td><td><code>get_approvals_channels_integrations</code></td><td><code>integration.view</code></td><td>-</td><td>List team-chat and inbound approval integrations (secrets redacted)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/channels/integrations</code></td><td><code>post_approvals_channels_integrations</code></td><td><code>integration.manage</code></td><td>-</td><td>Create an approval integration; returns the signing secret once</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/approvals/channels/integrations/{id}</code></td><td><code>delete_approvals_channels_integrations_by_id</code></td><td><code>integration.manage</code></td><td>-</td><td>Delete an approval integration and its chat account links</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/channels/integrations/{id}/card</code></td><td><code>post_approvals_channels_integrations_by_id_card</code></td><td><code>integration.view</code></td><td>-</td><td>Render a team-chat approval card for a request</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/approvals/channels/decisions</code></td><td><code>get_approvals_channels_decisions</code></td><td><code>approval.view</code></td><td>-</td><td>List decisions made through approval channels</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/approvals/channels/offer/{id}</code></td><td><code>get_approvals_channels_offer_by_id</code></td><td><code>approval.view</code></td><td>-</td><td>Get the caller's quick-decision offer for a request</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/channels/email/{id}/links</code></td><td><code>post_approvals_channels_email_by_id_links</code></td><td><code>integration.manage</code></td><td>-</td><td>Issue signed single-use email approval links for one approver</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/channels/email/inspect</code></td><td><code>post_approvals_channels_email_inspect</code></td><td><code>authenticated_self</code></td><td>-</td><td>Read an email approval link for the confirmation page without changing state</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/channels/email/redeem</code></td><td><code>post_approvals_channels_email_redeem</code></td><td><code>authenticated_self</code></td><td>-</td><td>Redeem an email approval link as the signed-in bound approver</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/channels/chat/{id}/callback</code></td><td><code>post_approvals_channels_chat_by_id_callback</code></td><td><code>public</code></td><td>-</td><td>HMAC-signed team-chat card callback (button press or account link)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/channels/chat/{id}/link/confirm</code></td><td><code>post_approvals_channels_chat_by_id_link_confirm</code></td><td><code>authenticated_self</code></td><td>-</td><td>Confirm a team-chat account link code from a console session</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/approvals/channels/mobile/queue</code></td><td><code>get_approvals_channels_mobile_queue</code></td><td><code>approval.view</code></td><td>-</td><td>Mobile approval queue with quick-decision offers</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/channels/mobile/{id}/decide</code></td><td><code>post_approvals_channels_mobile_by_id_decide</code></td><td><code>approval.view</code></td><td>-</td><td>Quick decision from the mobile web app</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/approvals/channels/push/subscriptions</code></td><td><code>get_approvals_channels_push_subscriptions</code></td><td><code>approval.view</code></td><td>-</td><td>List the caller's web push subscriptions</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/channels/push/subscriptions</code></td><td><code>post_approvals_channels_push_subscriptions</code></td><td><code>approval.view</code></td><td>-</td><td>Register a web push subscription</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/approvals/channels/push/subscriptions/{id}</code></td><td><code>delete_approvals_channels_push_subscriptions_by_id</code></td><td><code>approval.view</code></td><td>-</td><td>Remove a web push subscription</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/approvals/channels/inbound/{id}</code></td><td><code>post_approvals_channels_inbound_by_id</code></td><td><code>public</code></td><td>-</td><td>HMAC-signed inbound approval webhook with idempotency key</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/dev-exceptions/risk-table</code></td><td><code>get_dev_exceptions_risk_table</code></td><td><code>policy.view</code></td><td>-</td><td>Get the machine-readable developer risk trade-off table</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/dev-exceptions</code></td><td><code>get_dev_exceptions</code></td><td><code>policy.view</code></td><td>-</td><td>List tenant developer workstation exceptions</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-exceptions</code></td><td><code>post_dev_exceptions</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Create or auto-draft a developer workstation exception</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/dev-exceptions/{id}</code></td><td><code>get_dev_exceptions_by_id</code></td><td><code>policy.view</code></td><td>-</td><td>Get a single developer workstation exception</td></tr>
+<tr><td><code>PATCH</code></td><td><code>/api/v1/dev-exceptions/{id}</code></td><td><code>patch_dev_exceptions_by_id</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Update a draft or pending developer workstation exception</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-exceptions/{id}/submit</code></td><td><code>post_dev_exceptions_by_id_submit</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Submit a draft developer exception for authority approval</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-exceptions/{id}/approve</code></td><td><code>post_dev_exceptions_by_id_approve</code></td><td><code>policy.approve_change</code></td><td>-</td><td>Approve a developer exception and accept residual risk (review_by &lt;= 365 days)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-exceptions/{id}/retire</code></td><td><code>post_dev_exceptions_by_id_retire</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Permanently retire a developer workstation exception</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-exceptions/expiry-sweep</code></td><td><code>post_dev_exceptions_expiry_sweep</code></td><td><code>policy.approve_change</code></td><td>-</td><td>Run pre-expiry (30/7/1-day) alerting and automatic expiry sweep</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/dev-exceptions/alerts</code></td><td><code>get_dev_exceptions_alerts</code></td><td><code>audit.view</code></td><td>-</td><td>List pre-expiry and expiry alerts and events for developer exceptions</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-exceptions/unused-scan</code></td><td><code>post_dev_exceptions_unused_scan</code></td><td><code>compliance.view</code></td><td>-</td><td>Flag active developer exceptions with zero hits in N days (default 60) for retirement</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/dev-exceptions/campaigns</code></td><td><code>get_dev_exceptions_campaigns</code></td><td><code>compliance.view</code></td><td>-</td><td>List annual ISM-1582 developer-exception review campaigns</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-exceptions/campaigns</code></td><td><code>post_dev_exceptions_campaigns</code></td><td><code>policy.approve_change</code></td><td>-</td><td>Create an annual ISM-1582 developer-exception review campaign with 90-day usage stats</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/dev-exceptions/campaigns/{id}</code></td><td><code>get_dev_exceptions_campaigns_by_id</code></td><td><code>compliance.view</code></td><td>-</td><td>Get one ISM-1582 developer-exception review campaign</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-exceptions/campaigns/{id}/decide</code></td><td><code>post_dev_exceptions_campaigns_by_id_decide</code></td><td><code>policy.approve_change</code></td><td>-</td><td>Record an attest, renew, or retire decision on a campaign item</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/dev-exceptions/evidence/e17</code></td><td><code>get_dev_exceptions_evidence_e17</code></td><td><code>compliance.view</code></td><td>-</td><td>Generate the E17 Developer workstations evidence pack section from live state</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/dev-exceptions/evidence/e17</code></td><td><code>post_dev_exceptions_evidence_e17</code></td><td><code>compliance.view</code></td><td>-</td><td>Generate the E17 Developer workstations evidence pack section from a supplied snapshot</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="10-self-service-messages--branding-30-endpoints"><a class="header" href="#10-self-service-messages--branding-30-endpoints">10. Self-Service, Messages &amp; Branding (30 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code></td><td><code>/api/v1/branding</code></td><td><code>get_branding</code></td><td><code>tenant.view</code></td><td>-</td><td>Get effective tenant branding configuration</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/branding</code></td><td><code>put_branding</code></td><td><code>branding.manage</code></td><td>-</td><td>Update tenant branding configuration with WCAG AA contrast validation</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/messages</code></td><td><code>get_messages</code></td><td><code>message.view</code></td><td>-</td><td>List tenant custom dialog and block message templates</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/messages</code></td><td><code>post_messages</code></td><td><code>message.manage</code></td><td>-</td><td>Create a custom dialog or block message template</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/messages/{id}</code></td><td><code>get_messages_by_id</code></td><td><code>message.view</code></td><td>-</td><td>Get one message template</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/messages/{id}</code></td><td><code>put_messages_by_id</code></td><td><code>message.manage</code></td><td>-</td><td>Update a message template</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/messages/{id}</code></td><td><code>delete_messages_by_id</code></td><td><code>message.manage</code></td><td>-</td><td>Delete a message template</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/self-service/items</code></td><td><code>get_self_service_items</code></td><td><code>catalogue.view</code></td><td>-</td><td>List self-service catalogue items and versions</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/items</code></td><td><code>post_self_service_items</code></td><td><code>catalogue.manage</code></td><td>-</td><td>Publish a self-service catalogue item version</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/self-service/items/{id}</code></td><td><code>get_self_service_items_by_id</code></td><td><code>catalogue.view</code></td><td>-</td><td>Get every version of a self-service catalogue item</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/items/{id}/enabled</code></td><td><code>post_self_service_items_by_id_enabled</code></td><td><code>catalogue.manage</code></td><td>-</td><td>Enable or disable a self-service catalogue item</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/items/{id}/retire</code></td><td><code>post_self_service_items_by_id_retire</code></td><td><code>catalogue.manage</code></td><td>-</td><td>Retire one version of a self-service catalogue item</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/self-service/items/{id}/seats</code></td><td><code>get_self_service_items_by_id_seats</code></td><td><code>catalogue.view</code></td><td>-</td><td>Seat report for a self-service catalogue item</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/items/{id}/seats/reclaim</code></td><td><code>post_self_service_items_by_id_seats_reclaim</code></td><td><code>catalogue.manage</code></td><td>-</td><td>Reclaim unused licence seats</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/self-service/items/{id}/licence-key</code></td><td><code>get_self_service_items_by_id_licence_key</code></td><td><code>catalogue.licence.view_key</code> (step-up)</td><td>-</td><td>View an item's licence key (step-up MFA)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/self-service/settings</code></td><td><code>get_self_service_settings</code></td><td><code>catalogue.view</code></td><td>-</td><td>Get the catalogue taxonomy, blocklist mirror and category mappings</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/self-service/settings</code></td><td><code>put_self_service_settings</code></td><td><code>catalogue.manage</code></td><td>-</td><td>Replace the catalogue taxonomy, blocklist mirror and category mappings</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/preview</code></td><td><code>post_self_service_preview</code></td><td><code>catalogue.view</code></td><td>-</td><td>Preview the catalogue as a given device and user</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/self-service/export</code></td><td><code>get_self_service_export</code></td><td><code>catalogue.view</code></td><td>-</td><td>Export the self-service catalogue as JSON</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/import</code></td><td><code>post_self_service_import</code></td><td><code>catalogue.manage</code></td><td>-</td><td>Import self-service catalogue items from JSON</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/self-service/requests</code></td><td><code>get_self_service_requests</code></td><td><code>catalogue.view</code></td><td>-</td><td>List catalogue install requests</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/requests</code></td><td><code>post_self_service_requests</code></td><td><code>catalogue.install</code></td><td>-</td><td>Request an item, or an app not in the catalogue</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/requests/{id}/resolve</code></td><td><code>post_self_service_requests_by_id_resolve</code></td><td><code>catalogue.manage</code></td><td>-</td><td>Approve or decline a catalogue install request</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/self-service/logs</code></td><td><code>get_self_service_logs</code></td><td><code>catalogue.view_logs</code></td><td>-</td><td>Browse the catalogue install, uninstall and licence log</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/browse</code></td><td><code>post_self_service_browse</code></td><td><code>catalogue.install</code></td><td>-</td><td>List the catalogue items visible to a device and user</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/alternatives</code></td><td><code>post_self_service_alternatives</code></td><td><code>catalogue.install</code></td><td>-</td><td>Approved catalogue alternatives for a block dialog</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/install</code></td><td><code>post_self_service_install</code></td><td><code>catalogue.install</code></td><td>-</td><td>Broker a catalogue install: visibility, approval and seats</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/install/result</code></td><td><code>post_self_service_install_result</code></td><td><code>catalogue.install</code></td><td>-</td><td>Report a catalogue install result</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/uninstall</code></td><td><code>post_self_service_uninstall</code></td><td><code>catalogue.install</code></td><td>-</td><td>Report a catalogue uninstall and release the seat</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/self-service/entitlements</code></td><td><code>post_self_service_entitlements</code></td><td><code>catalogue.install</code></td><td>-</td><td>Offline catalogue entitlements for a device</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="11-users-roles-clients-webhooks--scim-82-endpoints"><a class="header" href="#11-users-roles-clients-webhooks--scim-82-endpoints">11. Users, Roles, Clients, Webhooks &amp; SCIM (82 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>POST</code></td><td><code>/api/v1/auth/login</code></td><td><code>post_auth_login</code></td><td><code>public</code></td><td>-</td><td>Authenticate with local credentials and optional TOTP/recovery code</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/auth/logout</code></td><td><code>post_auth_logout</code></td><td><code>authenticated_self</code></td><td>-</td><td>Terminate the current session</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/auth/logout-all</code></td><td><code>post_auth_logout_all</code></td><td><code>authenticated_self</code></td><td>-</td><td>Revoke all active sessions for the current user</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/auth/step-up</code></td><td><code>post_auth_step_up</code></td><td><code>authenticated_self</code></td><td>-</td><td>Re-authenticate to refresh step-up auth_time</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/auth/sessions</code></td><td><code>get_auth_sessions</code></td><td><code>authenticated_self</code></td><td>-</td><td>List active sessions for the current user</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/auth/sessions/{id}</code></td><td><code>delete_auth_sessions_by_id</code></td><td><code>authenticated_self</code></td><td>-</td><td>Revoke one active session</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/auth/mfa/enrol</code></td><td><code>post_auth_mfa_enrol</code></td><td><code>authenticated_self</code></td><td>-</td><td>Start TOTP MFA enrolment (QR + 10 recovery codes)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/auth/mfa/verify</code></td><td><code>post_auth_mfa_verify</code></td><td><code>authenticated_self</code></td><td>-</td><td>Verify a live TOTP code to activate MFA</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/users</code></td><td><code>get_users</code></td><td><code>user.view</code></td><td>-</td><td>List user accounts in tenant</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/users</code></td><td><code>post_users</code></td><td><code>user.invite</code></td><td>-</td><td>Create a local user account</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/rbac/permissions</code></td><td><code>get_rbac_permissions</code></td><td><code>role.view</code></td><td>-</td><td>List the published granular permission catalogue</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/rbac/roles</code></td><td><code>get_rbac_roles</code></td><td><code>role.view</code></td><td>-</td><td>List built-in and custom roles</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/rbac/roles</code></td><td><code>post_rbac_roles</code></td><td><code>role.manage</code></td><td>-</td><td>Create a custom or shared role</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/rbac/roles/{id}</code></td><td><code>put_rbac_roles_by_id</code></td><td><code>role.manage</code></td><td>-</td><td>Update a custom role</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/rbac/roles/{id}</code></td><td><code>delete_rbac_roles_by_id</code></td><td><code>role.manage</code></td><td>-</td><td>Delete a custom role</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/rbac/bindings</code></td><td><code>get_rbac_bindings</code></td><td><code>role_binding.view</code></td><td>-</td><td>List scoped RBAC role bindings</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/rbac/bindings</code></td><td><code>post_rbac_bindings</code></td><td><code>role_binding.manage</code></td><td>-</td><td>Grant a scoped RBAC role binding</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/rbac/bindings/{id}</code></td><td><code>delete_rbac_bindings_by_id</code></td><td><code>role_binding.manage</code></td><td>-</td><td>Revoke a scoped RBAC role binding</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/rbac/explain</code></td><td><code>get_rbac_explain</code></td><td><code>role.view</code></td><td>-</td><td>Explain why a principal can or cannot perform an action</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/identity/connections</code></td><td><code>get_identity_connections</code></td><td><code>idp.view</code></td><td>-</td><td>List OIDC, SAML, LDAP and SCIM identity connections (secrets redacted)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/identity/connections</code></td><td><code>post_identity_connections</code></td><td><code>idp.manage</code> (step-up)</td><td>-</td><td>Create an identity connection</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/identity/connections/{id}</code></td><td><code>get_identity_connections_by_id</code></td><td><code>idp.view</code></td><td>-</td><td>Get one identity connection (secrets redacted)</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/identity/connections/{id}</code></td><td><code>put_identity_connections_by_id</code></td><td><code>idp.manage</code> (step-up)</td><td>-</td><td>Replace an identity connection's settings</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/identity/connections/{id}</code></td><td><code>delete_identity_connections_by_id</code></td><td><code>idp.manage</code> (step-up)</td><td>-</td><td>Delete an identity connection</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/identity/connections/{id}/scim-token</code></td><td><code>post_identity_connections_by_id_scim_token</code></td><td><code>scim.manage</code> (step-up)</td><td>-</td><td>Issue or rotate a SCIM bearer token (shown once)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/identity/connections/{id}/directory-sync</code></td><td><code>get_identity_connections_by_id_directory_sync</code></td><td><code>idp.view</code></td><td>-</td><td>Directory sync status and synced groups</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/identity/connections/{id}/directory-sync</code></td><td><code>post_identity_connections_by_id_directory_sync</code></td><td><code>directory_connector.manage</code> (step-up)</td><td>-</td><td>Ingest an LDAP / Active Directory sync batch (full or delta)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/identity/connections/{id}/privileged-accounts</code></td><td><code>get_identity_connections_by_id_privileged_accounts</code></td><td><code>idp.view</code></td><td>-</td><td>Privileged directory account findings (ISM-1647/1648 evidence)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/identity/role-mappings</code></td><td><code>get_identity_role_mappings</code></td><td><code>idp.view</code></td><td>-</td><td>List ordered group-to-role mapping rules</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/identity/role-mappings</code></td><td><code>put_identity_role_mappings</code></td><td><code>role_binding.manage</code> (step-up)</td><td>-</td><td>Replace ordered group-to-role mapping rules</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/identity/role-mappings/preview</code></td><td><code>post_identity_role_mappings_preview</code></td><td><code>idp.view</code></td><td>-</td><td>Preview which roles a user or claim set would receive</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/identity/sso-policy</code></td><td><code>get_identity_sso_policy</code></td><td><code>idp.view</code></td><td>-</td><td>Get the tenant console SSO policy</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/identity/sso-policy</code></td><td><code>put_identity_sso_policy</code></td><td><code>idp.manage</code> (step-up)</td><td>-</td><td>Update the tenant console SSO policy</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/integrations/syslog</code></td><td><code>get_integrations_syslog</code></td><td><code>integration.view</code></td><td>-</td><td>List syslog output destinations with queue and delivery status</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/integrations/syslog/{id}/test</code></td><td><code>post_integrations_syslog_by_id_test</code></td><td><code>integration.manage</code></td><td>-</td><td>Send a synthetic event to a syslog destination and report the transport result</td></tr>
+<tr><td><code>GET</code></td><td><code>/.well-known/jwks.json</code></td><td><code>get_well_known_jwks_json</code></td><td><code>public</code></td><td>-</td><td>JSON Web Key Set for verifying OAuth access tokens</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/oauth/token</code></td><td><code>post_oauth_token</code></td><td><code>public</code></td><td>-</td><td>OAuth2 client-credentials grant returning an Ed25519 JWT access token</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/oauth/revoke</code></td><td><code>post_oauth_revoke</code></td><td><code>api_client.manage_any</code> (step-up)</td><td>-</td><td>Revoke an OAuth access token by adding its jti to the revocation list</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/me</code></td><td><code>get_me</code></td><td><code>authenticated_self</code></td><td>-</td><td>Introspect the caller: principal, permissions, tenants, expiry and rate tier</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/api-clients</code></td><td><code>get_api_clients</code></td><td><code>api_client.view</code></td><td>-</td><td>List API clients (service accounts) with usage and expiry</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/api-clients</code></td><td><code>post_api_clients</code></td><td><code>api_client.manage_own</code> (step-up)</td><td>-</td><td>Create an API client; the secret is shown once</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/api-clients/{id}</code></td><td><code>get_api_clients_by_id</code></td><td><code>api_client.view</code></td><td>-</td><td>Get an API client</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/api-clients/{id}</code></td><td><code>delete_api_clients_by_id</code></td><td><code>api_client.manage_own</code> (step-up)</td><td>-</td><td>Delete an API client and its secrets</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/api-clients/{id}/actions/rotate</code></td><td><code>post_api_clients_by_id_actions_rotate</code></td><td><code>api_client.manage_own</code> (step-up)</td><td>-</td><td>Issue a new API client secret with an overlap window for the old one</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/api-clients/{id}/actions/disable</code></td><td><code>post_api_clients_by_id_actions_disable</code></td><td><code>api_client.manage_own</code></td><td>-</td><td>Disable an API client without deleting it</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/api-clients/{id}/actions/enable</code></td><td><code>post_api_clients_by_id_actions_enable</code></td><td><code>api_client.manage_own</code></td><td>-</td><td>Re-enable a disabled API client</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/tokens</code></td><td><code>get_tokens</code></td><td><code>api.use</code></td><td>-</td><td>List the caller's personal access tokens</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/tokens</code></td><td><code>post_tokens</code></td><td><code>api_client.manage_own</code> (step-up)</td><td>-</td><td>Create a personal access token; the token is shown once</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/tokens/{id}</code></td><td><code>delete_tokens_by_id</code></td><td><code>api.use</code></td><td>-</td><td>Revoke one of the caller's personal access tokens</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/webhooks</code></td><td><code>get_webhooks</code></td><td><code>webhook.view</code></td><td>-</td><td>List webhook subscriptions (secrets redacted)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/webhooks</code></td><td><code>post_webhooks</code></td><td><code>webhook.manage</code></td><td>-</td><td>Create a webhook subscription; returns the signing secret once</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/webhooks/{id}</code></td><td><code>get_webhooks_by_id</code></td><td><code>webhook.view</code></td><td>-</td><td>Get a webhook subscription (secrets redacted)</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/webhooks/{id}</code></td><td><code>put_webhooks_by_id</code></td><td><code>webhook.manage</code></td><td>-</td><td>Replace a webhook subscription; omitted secrets are kept</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/webhooks/{id}</code></td><td><code>delete_webhooks_by_id</code></td><td><code>webhook.manage</code></td><td>-</td><td>Delete a webhook subscription</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/webhooks/{id}/test</code></td><td><code>post_webhooks_by_id_test</code></td><td><code>webhook.manage</code></td><td>-</td><td>Send a signed ping event synchronously and return the attempt</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/webhooks/{id}/deliveries</code></td><td><code>get_webhooks_by_id_deliveries</code></td><td><code>webhook.view</code></td><td>-</td><td>List a webhook's deliveries and attempt history (credentials redacted)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/webhooks/{id}/deliveries/{delivery_id}/replay</code></td><td><code>post_webhooks_by_id_deliveries_by_delivery_id_replay</code></td><td><code>webhook.manage</code></td><td>-</td><td>Queue a dead-lettered or finished delivery again</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/webhooks/{id}/rotate-secret</code></td><td><code>post_webhooks_by_id_rotate_secret</code></td><td><code>webhook.manage</code></td><td>-</td><td>Rotate the signing secret, keeping the old one valid for an overlap window</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/integrations/itsm/connectors</code></td><td><code>get_integrations_itsm_connectors</code></td><td><code>integration.view</code></td><td>-</td><td>List ITSM connector definitions</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/integrations/itsm/connectors</code></td><td><code>post_integrations_itsm_connectors</code></td><td><code>integration.manage</code></td><td>-</td><td>Create an ITSM connector from a JSON or YAML definition</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/integrations/itsm/connectors/{id}</code></td><td><code>get_integrations_itsm_connectors_by_id</code></td><td><code>integration.view</code></td><td>-</td><td>Get an ITSM connector definition</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/integrations/itsm/connectors/{id}</code></td><td><code>put_integrations_itsm_connectors_by_id</code></td><td><code>integration.manage</code></td><td>-</td><td>Replace an ITSM connector definition</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/integrations/itsm/connectors/{id}</code></td><td><code>delete_integrations_itsm_connectors_by_id</code></td><td><code>integration.manage</code></td><td>-</td><td>Delete an ITSM connector; ticket links are kept</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/integrations/itsm/examples</code></td><td><code>get_integrations_itsm_examples</code></td><td><code>integration.view</code></td><td>-</td><td>List the shipped example ITSM connector definitions</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/integrations/itsm/validate</code></td><td><code>post_integrations_itsm_validate</code></td><td><code>integration.manage</code></td><td>-</td><td>Validate an ITSM connector definition without saving it</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/integrations/itsm/connectors/{id}/test</code></td><td><code>post_integrations_itsm_connectors_by_id_test</code></td><td><code>integration.manage</code></td><td>-</td><td>Dry-run an ITSM connector: render every request without sending</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/integrations/itsm/connectors/{id}/tickets</code></td><td><code>post_integrations_itsm_connectors_by_id_tickets</code></td><td><code>integration.manage</code></td><td>-</td><td>Create or update the ticket for a Palisade object (idempotent)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/integrations/itsm/connectors/{id}/poll</code></td><td><code>post_integrations_itsm_connectors_by_id_poll</code></td><td><code>integration.manage</code></td><td>-</td><td>Poll open tickets now and apply ticket-driven approval decisions</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/integrations/itsm/connectors/{id}/inbound</code></td><td><code>post_integrations_itsm_connectors_by_id_inbound</code></td><td><code>public</code></td><td>-</td><td>Receive an HMAC-signed ticket state callback from the ITSM</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/integrations/itsm/links</code></td><td><code>get_integrations_itsm_links</code></td><td><code>integration.view</code></td><td>-</td><td>List ticket links with their sync state and errors</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/integrations/itsm/settings</code></td><td><code>get_integrations_itsm_settings</code></td><td><code>integration.view</code></td><td>-</td><td>Get the tenant's ticket reference and post-request URL settings</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/integrations/itsm/settings</code></td><td><code>put_integrations_itsm_settings</code></td><td><code>integration.manage</code></td><td>-</td><td>Replace the tenant's ticket reference and post-request URL settings</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/integrations/itsm/references/validate</code></td><td><code>post_integrations_itsm_references_validate</code></td><td><code>integration.view</code></td><td>-</td><td>Check a ticket reference against the ITSM for a change that may require one</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/integrations/itsm/post-request-url</code></td><td><code>post_integrations_itsm_post_request_url</code></td><td><code>integration.view</code></td><td>-</td><td>Render the tray's post-request URL and record the request</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/scim/v2/Users</code></td><td><code>get_scim_v2_users</code></td><td><code>user.view</code></td><td>-</td><td>List tenant user accounts as a SCIM 2.0 ListResponse</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/scim/v2/Groups</code></td><td><code>get_scim_v2_groups</code></td><td><code>user.view</code></td><td>-</td><td>List tenant RBAC groups as a SCIM 2.0 ListResponse</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/integrations/otlp/config</code></td><td><code>get_integrations_otlp_config</code></td><td><code>integration.view</code></td><td>-</td><td>Read the tenant OTLP/OpenTelemetry exporter configuration (secret references only)</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/integrations/otlp/config</code></td><td><code>put_integrations_otlp_config</code></td><td><code>integration.manage</code></td><td>-</td><td>Update and validate the tenant OTLP/OpenTelemetry exporter configuration</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/integrations/otlp/test</code></td><td><code>post_integrations_otlp_test</code></td><td><code>integration.manage</code></td><td>-</td><td>Send a synthetic OTLP log probe to the configured collector</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/integrations/otlp/flush</code></td><td><code>post_integrations_otlp_flush</code></td><td><code>integration.manage</code></td><td>-</td><td>Flush queued OTLP logs, metrics snapshots, and trace spans for the tenant</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/integrations/otlp/metrics</code></td><td><code>get_integrations_otlp_metrics</code></td><td><code>integration.view</code></td><td>-</td><td>Inspect the current tenant server OTLP metrics snapshot</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/integrations/otlp/status</code></td><td><code>get_integrations_otlp_status</code></td><td><code>integration.view</code></td><td>-</td><td>Inspect tenant OTLP exporter queue depth, counters, and last error</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="12-agent-packages-enrolment-tasks-settings-health-imports-exports--jobs-32-endpoints"><a class="header" href="#12-agent-packages-enrolment-tasks-settings-health-imports-exports--jobs-32-endpoints">12. Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs (32 endpoints)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code></td><td><code>/.well-known/security.txt</code></td><td><code>get_well_known_security_txt</code></td><td><code>public</code></td><td>-</td><td>RFC 9116 vulnerability disclosure metadata</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/about</code></td><td><code>get_about</code></td><td><code>public</code></td><td>-</td><td>Server version, API version, schema version, and features</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/openapi.json</code></td><td><code>get_openapi_json</code></td><td><code>public</code></td><td>-</td><td>Generated OpenAPI 3.1 specification</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/jobs</code></td><td><code>get_jobs</code></td><td><code>instance.health_view</code></td><td>-</td><td>List background jobs</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/jobs</code></td><td><code>post_jobs</code></td><td><code>api.use</code></td><td>-</td><td>Enqueue an async background job (202 Accepted)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/jobs/{id}</code></td><td><code>get_jobs_by_id</code></td><td><code>api.use</code></td><td>-</td><td>Poll status of an async background job</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/jobs/{id}</code></td><td><code>delete_jobs_by_id</code></td><td><code>api.use</code></td><td>-</td><td>Cancel a queued or running background job</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/health/server</code></td><td><code>get_health_server</code></td><td><code>instance.health_view</code></td><td>-</td><td>Structured server health indicators</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/health/server/{id}/mute</code></td><td><code>post_health_server_by_id_mute</code></td><td><code>instance.settings_manage</code></td><td>-</td><td>Mute a server health indicator with reason</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/catalogue/coverage</code></td><td><code>get_catalogue_coverage</code></td><td><code>api.use</code></td><td>-</td><td>Inspect the live REST API resource coverage matrix (JSON or Markdown)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/scheduled-tasks</code></td><td><code>get_scheduled_tasks</code></td><td><code>deploy.view</code></td><td>-</td><td>List scheduled operational tasks for the acting tenant</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/scheduled-tasks</code></td><td><code>post_scheduled_tasks</code></td><td><code>deploy.execute</code></td><td>-</td><td>Create a scheduled operational task</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/scheduled-tasks/{id}/actions/abort</code></td><td><code>post_scheduled_tasks_by_id_actions_abort</code></td><td><code>deploy.pause_resume</code></td><td>-</td><td>Abort a scheduled operational task</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/scheduled-tasks/{id}/actions/run-now</code></td><td><code>post_scheduled_tasks_by_id_actions_run_now</code></td><td><code>deploy.execute</code></td><td>-</td><td>Trigger immediate execution of a scheduled operational task</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/settings/{section}</code></td><td><code>get_settings_by_section</code></td><td><code>instance.settings_view</code></td><td>-</td><td>Read a typed server settings section (smtp, auth, password_policy, retention, proxy)</td></tr>
+<tr><td><code>PUT</code></td><td><code>/api/v1/settings/{section}</code></td><td><code>put_settings_by_section</code></td><td><code>instance.settings_manage</code></td><td>-</td><td>Update a typed server settings section (smtp, auth, password_policy, retention, proxy)</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/imports</code></td><td><code>post_imports</code></td><td><code>policy.import</code></td><td>-</td><td>Run a multi-format policy or hash import (dry_run, merge, or replace) with fidelity report</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/imports/{id}</code></td><td><code>get_imports_by_id</code></td><td><code>policy.view</code></td><td>-</td><td>Retrieve a recorded import job and its conversion fidelity report</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/exports/bundles</code></td><td><code>post_exports_bundles</code></td><td><code>policy.export</code></td><td>-</td><td>Export a signed tenant and policy bundle</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/lint</code></td><td><code>post_lint</code></td><td><code>policy.view</code></td><td>-</td><td>Run static analysis and Essential Eight compliance linting on a policy bundle or stored policy</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/simulations</code></td><td><code>post_simulations</code></td><td><code>policy.edit_draft</code></td><td>-</td><td>Run a policy simulation against an event corpus with optional impact thresholds</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/simulations/{id}</code></td><td><code>get_simulations_by_id</code></td><td><code>policy.view</code></td><td>-</td><td>Get policy simulation progress, result, and rollout-gate verification (7-day retention)</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/gitops-sources</code></td><td><code>get_gitops_sources</code></td><td><code>policy.view</code></td><td>-</td><td>List GitOps pull-mode repository sources</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/gitops-sources</code></td><td><code>post_gitops_sources</code></td><td><code>integration.manage</code></td><td>-</td><td>Create a GitOps pull-mode repository source</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/gitops-sources/{id}</code></td><td><code>get_gitops_sources_by_id</code></td><td><code>policy.view</code></td><td>-</td><td>Get one GitOps pull-mode repository source</td></tr>
+<tr><td><code>PATCH</code></td><td><code>/api/v1/gitops-sources/{id}</code></td><td><code>patch_gitops_sources_by_id</code></td><td><code>integration.manage</code></td><td>-</td><td>Update a GitOps pull-mode repository source</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/gitops-sources/{id}</code></td><td><code>delete_gitops_sources_by_id</code></td><td><code>integration.manage</code></td><td>-</td><td>Delete a GitOps pull-mode repository source</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/gitops-sources/{id}/sync</code></td><td><code>post_gitops_sources_by_id_sync</code></td><td><code>policy.approve_change</code></td><td>-</td><td>Run an immediate pull-mode GitOps reconciliation sync</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/gitops-sources/{id}/drift</code></td><td><code>get_gitops_sources_by_id_drift</code></td><td><code>policy.view</code></td><td>-</td><td>Detect drift against Git HEAD and export a canonical YAML patch</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/gitops-sources/{id}/break-glass</code></td><td><code>post_gitops_sources_by_id_break_glass</code></td><td><code>policy.approve_change</code></td><td>-</td><td>Perform an audited break-glass edit on a Git-managed object</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/gitops-sources/{id}/suggested-patches</code></td><td><code>get_gitops_sources_by_id_suggested_patches</code></td><td><code>policy.view</code></td><td>-</td><td>List and export queued console-approved rules as YAML patches</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/gitops-sources/{id}/hooks</code></td><td><code>post_gitops_sources_by_id_hooks</code></td><td><code>public</code></td><td>-</td><td>Inbound HMAC-verified Git push webhook triggering pull-mode sync</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/api-coverage.md"><code>docs/api-coverage.md</code></a> on GitHub.</small></p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../docs/book/src/reference/api.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../docs/NAMING.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../docs/book/src/reference/api.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../docs/NAMING.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-c2a407aa.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-a0b12cfe.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../theme/palisade-c327a96e.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

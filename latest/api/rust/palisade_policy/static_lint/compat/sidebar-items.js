@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LARGE_HASH_CLUSTER_THRESHOLD","MAX_ACTIVE_NATIVE_POLICIES","MDM_LIMIT_SIZE_BYTES","MDM_WARN_SIZE_BYTES"],"fn":["is_simple_glob_regex"],"struct":["CompatAndStylePass"]};

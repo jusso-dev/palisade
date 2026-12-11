@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["INTERPRETER_BINARIES","KNOWN_USER_WRITABLE_SUBFOLDERS","RECOMMENDED_LOLBINS"],"fn":["is_broad_path_wildcard","is_user_writable_path"],"struct":["SecurityPass"]};

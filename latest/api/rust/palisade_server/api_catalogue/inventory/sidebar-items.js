@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CONSOLE_ACTION_MAPPINGS"],"enum":["ResourceFamily"],"fn":["build_coverage_report","classify_family","operation_id_for","render_coverage_markdown","validate_catalogue"],"struct":["CatalogueEndpointEntry","ConsoleActionMapping","CoverageReport","FamilyCoverageSummary"]};

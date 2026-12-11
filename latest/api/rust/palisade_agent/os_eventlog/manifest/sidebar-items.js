@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TEMPLATE_FIELDS"],"enum":["ManifestValidationError"],"fn":["generate_manifest_xml","manifest_events_namespace","manifest_win_namespace","validate_manifest_xml"],"struct":["ManifestConfig","ManifestValidationReport"]};

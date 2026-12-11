@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_OVERRIDE_REASON_LEN","MIN_OVERRIDE_REASON_LEN"],"fn":["convert_managed_policy"],"mod":["routes"],"struct":["LintOverrideRecord","PolicyLintStore","StoredLintSummary","StoredSuppression"]};

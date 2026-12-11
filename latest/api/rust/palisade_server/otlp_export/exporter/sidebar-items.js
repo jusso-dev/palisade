@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_PENDING_EVENTS_PER_TENANT","MAX_PENDING_SPANS_PER_TENANT"],"enum":["OtlpExportError","OtlpSignal"],"struct":["FlushReport","MockOtlpTransport","NoopOtlpTransport","OtlpDeliveryRequest","OtlpDeliveryResponse","OtlpExportService","OtlpTenantStatus","OtlpTestResult","OtlpTransportError"],"trait":["OtlpTransport"]};

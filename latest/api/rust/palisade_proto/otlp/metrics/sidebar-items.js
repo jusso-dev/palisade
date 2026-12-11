@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AggregationTemporality","MetricData","MetricNumber"],"fn":["build_agent_metrics_request","build_server_metrics_request"],"struct":["AgentMetricsSnapshot","ExportMetricsServiceRequest","Gauge","Histogram","HistogramDataPoint","HistogramSnapshot","Metric","NumberDataPoint","ResourceMetrics","ScopeMetrics","ServerMetricsSnapshot","Sum"]};
