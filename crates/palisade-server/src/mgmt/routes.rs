@@ -2216,6 +2216,73 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Render the tray's post-request URL and record the request",
         access: perm("integration.view"),
     },
+    // Developer device profiles & audited developer mode (#163)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-mode/profiles",
+        summary: "List tenant developer device profiles",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/dev-mode/profiles/{id}",
+        summary: "Lint and upsert a tenant developer device profile",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-mode/status",
+        summary: "List active, pending, and suspended developer mode sessions",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/request",
+        summary: "Request or activate a session-scoped developer mode window",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/sessions/{id}/approve",
+        summary: "Approve a pending developer mode session request",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/sessions/{id}/renew",
+        summary: "Renew an active developer mode session with fresh justification",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/sessions/{id}/end",
+        summary: "End a developer mode session and record final match count",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/sessions/{id}/suspend",
+        summary: "Suspend a developer mode session due to high device risk",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-mode/history",
+        summary: "List per-user and per-device developer mode session history",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-mode/top-binaries",
+        summary: "List top binaries allowed by developer allowances for rule promotion",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-mode/allow-events",
+        summary: "Record an unsampled developer-allowance execution event",
+        access: perm("elevation.manage_policy"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -2375,6 +2442,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::approval_channels::routes::routes())
         .merge(crate::self_service::routes::routes())
         .merge(crate::itsm::routes::routes())
+        .merge(crate::dev_mode::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
