@@ -20,6 +20,7 @@ pub mod credential;
 pub mod dev_mode;
 pub mod dev_folders;
 pub mod dev_posture;
+pub mod devtrust;
 pub mod elevation_broker;
 pub mod elevation_cr;
 pub mod elevation_jit;
