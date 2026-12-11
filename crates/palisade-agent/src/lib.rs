@@ -26,6 +26,7 @@ pub mod elevation_risk;
 pub mod elevation_targets;
 pub mod enforce;
 pub mod enforcement;
+pub mod ephemeral_trust;
 pub mod eventlog;
 pub mod facts;
 #[cfg(windows)]
