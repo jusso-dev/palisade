@@ -102,10 +102,6 @@ async fn start_with_agent_routes(
         .with_routes(config::ListenerKind::Admin, dev.update_routes())
         .with_routes(config::ListenerKind::Admin, dev.unlock_routes())
         .with_routes(
-            config::ListenerKind::Admin,
-            dev.service.operator_routes(dev.unlock_tokens.clone()),
-        )
-        .with_routes(
             config::ListenerKind::Agent,
             agent_routes(dev.service.agent_routes()),
         )

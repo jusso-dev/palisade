@@ -787,7 +787,9 @@ proptest! {
             prop_assert_eq!(parsed.severity, syslog_severity(e.severity));
             prop_assert_eq!(parsed.app_name.as_deref(), Some("palisade"));
             if o.framing == Framing::Rfc5424 {
-                prop_assert_eq!(parsed.msg_id.as_deref(), Some(e.event_type.as_str()));
+                // RFC 5424 §6.2.7 caps MSGID at 32 PRINTUSASCII bytes.
+                let expected_msg_id = escape::header_token(e.event_type.as_str(), 32);
+                prop_assert_eq!(parsed.msg_id.as_deref(), Some(expected_msg_id.as_str()));
             }
             if o.encoding == Encoding::Json && !m.truncated {
                 prop_assert_eq!(Event::from_json(&parsed.raw_message).unwrap(), e);
