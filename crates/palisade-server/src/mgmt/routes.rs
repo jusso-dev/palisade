@@ -1507,6 +1507,115 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Rotate the signing secret, keeping the old one valid for an overlap window",
         access: perm("webhook.manage"),
     },
+    // Privilege discovery, privilege monitoring, local-admin inventory & recommendations (#160)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/config",
+        summary: "Get tenant privilege discovery and monitoring configuration",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/privilege-discovery/config",
+        summary: "Update privilege discovery window, targets, exclusions, and monitoring settings",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/ingest",
+        summary: "Ingest an endpoint privilege discovery batch (admin tokens, standard apps, UAC prompts)",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/monitoring/ingest",
+        summary: "Ingest endpoint privilege monitoring reports for minimum-rights analysis",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/inventory/ingest",
+        summary: "Ingest endpoint local-admin and privileged-group inventory snapshot and group changes",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/applications",
+        summary: "List discovered applications requiring administrative rights",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/applications/{id}",
+        summary: "Get application privilege discovery drill-down and minimum-rights analysis",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/applications/{id}/hide",
+        summary: "Suppress an application from privilege discovery views and recommendations",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/applications/{id}/unhide",
+        summary: "Restore a previously hidden application to privilege discovery views",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/endpoints",
+        summary: "List endpoints with elevated launch metrics and local-admin counts",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/endpoints/{id}",
+        summary: "Get endpoint privilege discovery and local-admin inventory drill-down",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/users",
+        summary: "List users with elevated application activity and local-admin footprint",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/users/{id}",
+        summary: "Get user privilege discovery and privileged-group membership drill-down",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/dashboard/new-apps",
+        summary: "Dashboard of new applications first seen in period, split by admin-rights vs standard",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/inventory/admins",
+        summary: "Local-admin counts per host and users who hold local-admin rights anywhere",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/inventory/backup",
+        summary: "Export a pre-removal local-admin backup snapshot report",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/privilege-discovery/recommendations",
+        summary: "Generate automatic draft elevation rule proposals with reasoning and impact",
+        access: perm("recommendation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/privilege-discovery/recommendations/{id}/draft-rule",
+        summary: "Create a draft elevation rule from a recommendation or application",
+        access: perm("recommendation.apply"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -1659,6 +1768,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::api_auth::routes::routes())
         .merge(crate::webhooks::routes::routes())
         .merge(crate::alerting::routes::routes())
+        .merge(crate::privilege_discovery::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
