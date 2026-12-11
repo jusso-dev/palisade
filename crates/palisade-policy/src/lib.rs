@@ -18,6 +18,7 @@ pub mod demand;
 pub mod dev_mode;
 pub mod dev_folders;
 pub mod devtrust;
+pub mod dev_subsystems;
 pub mod dsl;
 pub mod elevation;
 pub mod elevation_hardening;
