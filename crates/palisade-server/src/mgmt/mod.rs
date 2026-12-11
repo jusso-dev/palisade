@@ -145,6 +145,8 @@ pub struct MgmtState {
     /// SIEM checkpoint pull streams, bulk export jobs and push destination
     /// metrics (#199).
     pub siem_export: Arc<crate::siem_export::SiemExportStore>,
+    /// Alert and response rules engine, alerts and incidents (#201).
+    pub alerting: Arc<crate::alerting::AlertingService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -227,6 +229,7 @@ impl MgmtState {
             api_auth: Arc::new(crate::api_auth::ApiAuthStore::new()),
             webhooks,
             siem_export: Arc::new(new_siem_export_store()),
+            alerting: Arc::new(crate::alerting::AlertingService::default()),
         }
     }
 

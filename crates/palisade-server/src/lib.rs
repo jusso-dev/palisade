@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+pub mod alerting;
 pub mod analytics;
 pub mod api_auth;
 pub mod apps;
