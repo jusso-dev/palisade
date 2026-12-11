@@ -8,6 +8,7 @@ pub mod admin;
 pub mod approvals;
 pub mod boot;
 pub mod bootstrap;
+pub mod brokered_access;
 pub mod change_control;
 pub mod cli;
 pub mod clock;
