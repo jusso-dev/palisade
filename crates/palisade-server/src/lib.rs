@@ -26,6 +26,7 @@ pub mod health;
 pub mod http;
 pub mod inbox;
 pub mod ingest;
+pub mod itsm;
 pub mod learning;
 pub mod lookback;
 pub mod mgmt;
