@@ -2216,6 +2216,109 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Render the tray's post-request URL and record the request",
         access: perm("integration.view"),
     },
+    // Developer workstation exemptions, risk trade-off table, campaigns & E17 evidence (#172)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/risk-table",
+        summary: "Get the machine-readable developer risk trade-off table",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions",
+        summary: "List tenant developer workstation exceptions",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions",
+        summary: "Create or auto-draft a developer workstation exception",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/{id}",
+        summary: "Get a single developer workstation exception",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/dev-exceptions/{id}",
+        summary: "Update a draft or pending developer workstation exception",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/{id}/submit",
+        summary: "Submit a draft developer exception for authority approval",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/{id}/approve",
+        summary: "Approve a developer exception and accept residual risk (review_by <= 365 days)",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/{id}/retire",
+        summary: "Permanently retire a developer workstation exception",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/expiry-sweep",
+        summary: "Run pre-expiry (30/7/1-day) alerting and automatic expiry sweep",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/alerts",
+        summary: "List pre-expiry and expiry alerts and events for developer exceptions",
+        access: perm("audit.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/unused-scan",
+        summary: "Flag active developer exceptions with zero hits in N days (default 60) for retirement",
+        access: perm("compliance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/campaigns",
+        summary: "List annual ISM-1582 developer-exception review campaigns",
+        access: perm("compliance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/campaigns",
+        summary: "Create an annual ISM-1582 developer-exception review campaign with 90-day usage stats",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/campaigns/{id}",
+        summary: "Get one ISM-1582 developer-exception review campaign",
+        access: perm("compliance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/campaigns/{id}/decide",
+        summary: "Record an attest, renew, or retire decision on a campaign item",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/dev-exceptions/evidence/e17",
+        summary: "Generate the E17 Developer workstations evidence pack section from live state",
+        access: perm("compliance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/dev-exceptions/evidence/e17",
+        summary: "Generate the E17 Developer workstations evidence pack section from a supplied snapshot",
+        access: perm("compliance.view"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -2375,6 +2478,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::approval_channels::routes::routes())
         .merge(crate::self_service::routes::routes())
         .merge(crate::itsm::routes::routes())
+        .merge(crate::dev_exceptions::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,

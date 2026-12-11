@@ -165,6 +165,9 @@ pub struct MgmtState {
     /// ITSM ticketing connectors, ticket links and ticket-driven
     /// approvals (#203).
     pub itsm: Arc<crate::itsm::ItsmService>,
+    /// Developer workstation exemptions register, review campaigns and E17
+    /// developer evidence (#172).
+    pub dev_exceptions: Arc<crate::dev_exceptions::DevExceptionService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -257,6 +260,7 @@ impl MgmtState {
             approval_channels: Arc::new(crate::approval_channels::ApprovalChannelService::default()),
             self_service: Arc::new(crate::self_service::SelfServiceStore::default()),
             itsm: Arc::new(crate::itsm::ItsmService::new()),
+            dev_exceptions: Arc::new(crate::dev_exceptions::DevExceptionService::default()),
         }
     }
 

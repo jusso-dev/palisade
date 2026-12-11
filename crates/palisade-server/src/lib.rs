@@ -15,6 +15,7 @@ pub mod compliance;
 pub mod config;
 pub mod console;
 pub mod db;
+pub mod dev_exceptions;
 pub mod discovery;
 pub mod elevation_audit;
 pub mod elevation_cr;
