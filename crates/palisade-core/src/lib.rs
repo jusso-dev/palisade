@@ -17,6 +17,7 @@ pub mod platform;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod time;
+pub mod token;
 pub mod upcase;
 mod verification;
 mod version;

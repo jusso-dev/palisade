@@ -45,6 +45,7 @@ pub mod sysctl;
 pub mod tap;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
+pub mod token_profiles;
 pub mod trace;
 pub mod trust;
 pub mod unknown;
