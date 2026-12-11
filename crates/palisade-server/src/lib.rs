@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod analytics;
+pub mod api_auth;
 pub mod apps;
 pub mod baseline;
 pub mod catalogue;
