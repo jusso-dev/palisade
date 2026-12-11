@@ -170,6 +170,8 @@ pub struct MgmtState {
     /// Internal code-signing CA, RFC 3161 TSA, signing job service and trust
     /// rule generator (#166).
     pub signing_ca: Arc<crate::signing_ca::SigningCaService>,
+    /// CI build signing, OIDC federation, provenance and release rings (#167).
+    pub ci_signing: Arc<crate::ci_signing::CiSigningStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -270,6 +272,7 @@ impl MgmtState {
             itsm: Arc::new(crate::itsm::ItsmService::new()),
             dev_mode: Arc::new(crate::dev_mode::DevModeStore::default()),
             signing_ca,
+            ci_signing: Arc::new(crate::ci_signing::CiSigningStore::default()),
         }
     }
 
