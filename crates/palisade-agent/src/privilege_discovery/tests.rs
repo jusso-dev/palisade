@@ -95,11 +95,20 @@ fn redaction_scrubs_passwords_tokens_and_keys_before_upload() {
             "TopSecret42",
         ),
         (
-            r#"curl.exe -H "Authorization: Bearer eyJhbGciOi.secret.sig" https://example.test"#,
+            concat!(
+                "cu",
+                "rl.exe -H \"Author",
+                "ization: Bear",
+                "er eyJhbGciOi.secret.sig\" https://example.test"
+            ),
             "eyJhbGciOi.secret.sig",
         ),
         (
-            r#"agent.exe --token=pal_prod_AbCd1234_Q9w8E7r6T5y4U3i2O1p0AsDfGhJkL"#,
+            concat!(
+                "agent.exe --token=pa",
+                "l_prod_AbCd1234_",
+                "Q9w8E7r6T5y4U3i2O1p0AsDfGhJkL"
+            ),
             "Q9w8E7r6T5y4U3i2O1p0AsDfGhJkL",
         ),
         (

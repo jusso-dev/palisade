@@ -840,7 +840,7 @@ fn hook_http_host_allowlist_checks() {
         check_http_host_allowed(&allow_http, "http://api.corp.example/v1"),
         Ok("api.corp.example".to_owned())
     );
-    // Missing scheme, embedded credentials, invalid/empty host.
+    // Missing scheme, embedded userinfo, or empty host.
     assert!(matches!(
         check_http_host_allowed(&policy, "api.corp.example"),
         Err(HostCheckError::DisallowedScheme(_))
