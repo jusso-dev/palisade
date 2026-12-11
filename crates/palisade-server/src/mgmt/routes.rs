@@ -1185,6 +1185,91 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "List manual attestations for process controls",
         access: perm("compliance.export_evidence"),
     },
+    // API credentials, OAuth2 client credentials and introspection (#187)
+    RouteSpec {
+        method: "GET",
+        path: "/.well-known/jwks.json",
+        summary: "JSON Web Key Set for verifying OAuth access tokens",
+        access: RouteAccess::Public,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/oauth/token",
+        summary: "OAuth2 client-credentials grant returning an Ed25519 JWT access token",
+        access: RouteAccess::Public,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/oauth/revoke",
+        summary: "Revoke an OAuth access token by adding its jti to the revocation list",
+        access: perm_step_up("api_client.manage_any"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/me",
+        summary: "Introspect the caller: principal, permissions, tenants, expiry and rate tier",
+        access: RouteAccess::AuthenticatedSelf,
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/api-clients",
+        summary: "List API clients (service accounts) with usage and expiry",
+        access: perm("api_client.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/api-clients",
+        summary: "Create an API client; the secret is shown once",
+        access: perm_step_up("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/api-clients/{id}",
+        summary: "Get an API client",
+        access: perm("api_client.view"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/api-clients/{id}",
+        summary: "Delete an API client and its secrets",
+        access: perm_step_up("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/api-clients/{id}/actions/rotate",
+        summary: "Issue a new API client secret with an overlap window for the old one",
+        access: perm_step_up("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/api-clients/{id}/actions/disable",
+        summary: "Disable an API client without deleting it",
+        access: perm("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/api-clients/{id}/actions/enable",
+        summary: "Re-enable a disabled API client",
+        access: perm("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/tokens",
+        summary: "List the caller's personal access tokens",
+        access: perm("api.use"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/tokens",
+        summary: "Create a personal access token; the token is shown once",
+        access: perm_step_up("api_client.manage_own"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/tokens/{id}",
+        summary: "Revoke one of the caller's personal access tokens",
+        access: perm("api.use"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -1333,6 +1418,11 @@ pub fn router(state: MgmtState) -> Router {
         .merge(super::identity::routes::routes())
         .merge(super::syslog_output::routes())
         .merge(crate::compliance::routes::routes())
+        .merge(crate::api_auth::routes::routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::api_auth::routes::credential_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             resolve_client_ip_middleware,
@@ -2100,6 +2190,13 @@ pub(crate) fn resolve_principal(
     user_agent: &str,
     now_secs: i64,
 ) -> Result<Principal, Box<Response>> {
+    // API clients, PATs and OAuth access tokens (#187).
+    if let Some(resolved) =
+        crate::api_auth::routes::principal_for(state, headers, client_ip, user_agent, now_secs)
+    {
+        return resolved;
+    }
+
     // Prefer Authorization: Bearer <token> for API calls.
     if let Some(auth_hdr) = headers
         .get(header::AUTHORIZATION)
@@ -2406,7 +2503,9 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/privacy/legal-holds"
             | "/api/v1/identity/connections"
             | "/api/v1/identity/connections/{id}/scim-token"
-            | "/api/v1/compliance/attestations",
+            | "/api/v1/compliance/attestations"
+            | "/api/v1/api-clients"
+            | "/api/v1/tokens",
         ) => ("201", "Created"),
         (
             "DELETE",
@@ -2416,7 +2515,9 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/policies/{id}/lock"
             | "/api/v1/rule-groups/{id}"
             | "/api/v1/saved-searches/{id}"
-            | "/api/v1/identity/connections/{id}",
+            | "/api/v1/identity/connections/{id}"
+            | "/api/v1/api-clients/{id}"
+            | "/api/v1/tokens/{id}",
         ) => ("204", "No Content"),
         _ => ("200", "Success"),
     }
@@ -7661,9 +7762,11 @@ mod tests {
                         matches!(
                             route.path,
                             "/.well-known/security.txt"
+                                | "/.well-known/jwks.json"
                                 | "/api/v1/about"
                                 | "/api/v1/openapi.json"
                                 | "/api/v1/auth/login"
+                                | "/api/v1/oauth/token"
                         ),
                         "unexpected public route {}",
                         route.path

@@ -2270,6 +2270,8 @@ async fn scim_store_user(
         },
     );
     if !f.active {
+        // Personal access tokens stop working with the account (#187).
+        state.api_auth.revoke_user_pats(&user.id, now);
         let revoked = state
             .auth
             .set_user_active(&user.id, false, now)
@@ -2482,6 +2484,7 @@ async fn scim_delete_user(
         state.rbac.revoke_binding(&b.id);
     }
     state.identity.remove_scim_user(&id);
+    state.api_auth.revoke_user_pats(&id, now);
     if !state.auth.delete_user(&id, now) {
         return scim_status(403, "this account cannot be deleted through SCIM");
     }

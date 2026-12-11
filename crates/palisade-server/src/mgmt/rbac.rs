@@ -1575,6 +1575,23 @@ impl PermSet {
         ])
     }
 
+    /// Intersection of two permission sets.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self([
+            self.0[0] & other.0[0],
+            self.0[1] & other.0[1],
+            self.0[2] & other.0[2],
+            self.0[3] & other.0[3],
+        ])
+    }
+
+    /// Returns `true` if no permission is set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0[0] == 0 && self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0
+    }
+
     /// Returns `true` iff every permission in `self` is also in `superset`.
     #[must_use]
     pub const fn is_subset_of(self, superset: Self) -> bool {

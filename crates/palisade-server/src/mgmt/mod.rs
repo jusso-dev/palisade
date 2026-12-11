@@ -137,6 +137,9 @@ pub struct MgmtState {
     pub syslog_output: Arc<OnceLock<Arc<crate::forward::Forwarder>>>,
     /// Assessor evidence packs and manual attestations (#216).
     pub evidence: Arc<crate::compliance::evidence::EvidenceStore>,
+    /// API clients, personal access tokens, OAuth signing keys and
+    /// per-credential rate limits (#187).
+    pub api_auth: Arc<crate::api_auth::ApiAuthStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -215,6 +218,7 @@ impl MgmtState {
             clock,
             syslog_output: Arc::new(OnceLock::new()),
             evidence: Arc::new(crate::compliance::evidence::EvidenceStore::default()),
+            api_auth: Arc::new(crate::api_auth::ApiAuthStore::new()),
         }
     }
 
