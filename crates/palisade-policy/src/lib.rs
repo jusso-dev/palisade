@@ -13,6 +13,7 @@ pub mod decision;
 pub mod demand;
 pub mod dsl;
 pub mod elevation;
+pub mod elevation_rules;
 pub mod engine;
 pub mod evaluate;
 pub mod exceptions;
