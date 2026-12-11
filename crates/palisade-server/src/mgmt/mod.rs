@@ -177,6 +177,9 @@ pub struct MgmtState {
     pub dev_exceptions: Arc<crate::dev_exceptions::DevExceptionService>,
     /// REST resource coverage catalogue store (#186).
     pub api_catalogue: Arc<crate::api_catalogue::ApiCatalogueStore>,
+    /// Static policy linter summaries per published revision and audited
+    /// publish overrides for E17 evidence (#191).
+    pub policy_lint: Arc<crate::policy_lint::PolicyLintStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -280,6 +283,7 @@ impl MgmtState {
             ci_signing: Arc::new(crate::ci_signing::CiSigningStore::default()),
             dev_exceptions: Arc::new(crate::dev_exceptions::DevExceptionService::default()),
             api_catalogue: Arc::new(crate::api_catalogue::ApiCatalogueStore::default()),
+            policy_lint: Arc::new(crate::policy_lint::PolicyLintStore::default()),
         }
     }
 

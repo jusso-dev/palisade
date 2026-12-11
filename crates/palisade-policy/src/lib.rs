@@ -54,6 +54,7 @@ pub mod reference;
 pub mod schema;
 pub mod scope;
 pub mod scripts;
+pub mod static_lint;
 pub mod storage;
 pub mod sysctl;
 pub mod tap;
