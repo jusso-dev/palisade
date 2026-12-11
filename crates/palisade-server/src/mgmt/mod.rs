@@ -165,6 +165,8 @@ pub struct MgmtState {
     /// ITSM ticketing connectors, ticket links and ticket-driven
     /// approvals (#203).
     pub itsm: Arc<crate::itsm::ItsmService>,
+    /// CI build signing, OIDC federation, provenance and release rings (#167).
+    pub ci_signing: Arc<crate::ci_signing::CiSigningStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -257,6 +259,7 @@ impl MgmtState {
             approval_channels: Arc::new(crate::approval_channels::ApprovalChannelService::default()),
             self_service: Arc::new(crate::self_service::SelfServiceStore::default()),
             itsm: Arc::new(crate::itsm::ItsmService::new()),
+            ci_signing: Arc::new(crate::ci_signing::CiSigningStore::default()),
         }
     }
 

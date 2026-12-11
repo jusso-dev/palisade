@@ -9,6 +9,7 @@ pub mod apps;
 pub mod baseline;
 pub mod catalogue;
 pub mod change_control;
+pub mod ci_signing;
 pub mod cli;
 pub mod clock;
 pub mod compliance;

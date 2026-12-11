@@ -2216,6 +2216,115 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Render the tray's post-request URL and record the request",
         access: perm("integration.view"),
     },
+    // CI build signing and auto-trust (#167)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/oidc-providers",
+        summary: "List CI OIDC workload identity providers",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/oidc-providers",
+        summary: "Create or update a CI OIDC workload identity provider",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/ci-signing/oidc-providers/{id}",
+        summary: "Delete a CI OIDC workload identity provider",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/claim-mappings",
+        summary: "List CI OIDC claim mapping rules",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/claim-mappings",
+        summary: "Create or update a CI OIDC claim mapping rule",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/ci-signing/claim-mappings/{id}",
+        summary: "Delete a CI OIDC claim mapping rule",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/certs",
+        summary: "List registered build-signing certificates",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/certs",
+        summary: "Register or update a build-signing certificate",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/sources",
+        summary: "List trusted_build_source policy objects",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/sources",
+        summary: "Create or update a trusted_build_source policy object",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/ci-signing/sources/{id}",
+        summary: "Delete a trusted_build_source policy object",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/submit",
+        summary: "Submit a CI build signing job and provenance statement",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/verify",
+        summary: "Verify artefact signature, revocation status, provenance, and ring trust",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/releases",
+        summary: "List tracked CI signed releases",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/releases/promote",
+        summary: "Promote a signed release to a deployment ring",
+        access: perm("deploy.execute"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/ci-signing/releases/revoke",
+        summary: "Issue an emergency deny-wins revocation for a build artefact or version",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/summary",
+        summary: "Get the Build trust observability summary",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/ci-signing/alerts",
+        summary: "List CI build-signing anomaly alerts",
+        access: perm("policy.view"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -2375,6 +2484,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::approval_channels::routes::routes())
         .merge(crate::self_service::routes::routes())
         .merge(crate::itsm::routes::routes())
+        .merge(crate::ci_signing::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
@@ -3474,7 +3584,13 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/approvals/channels/push/subscriptions"
             | "/api/v1/self-service/items"
             | "/api/v1/self-service/requests"
-            | "/api/v1/integrations/itsm/connectors",
+            | "/api/v1/integrations/itsm/connectors"
+            | "/api/v1/ci-signing/oidc-providers"
+            | "/api/v1/ci-signing/claim-mappings"
+            | "/api/v1/ci-signing/certs"
+            | "/api/v1/ci-signing/sources"
+            | "/api/v1/ci-signing/submit"
+            | "/api/v1/ci-signing/releases/revoke",
         ) => ("201", "Created"),
         (
             "DELETE",
@@ -3490,7 +3606,10 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/webhooks/{id}"
             | "/api/v1/approvals/channels/integrations/{id}"
             | "/api/v1/approvals/channels/push/subscriptions/{id}"
-            | "/api/v1/integrations/itsm/connectors/{id}",
+            | "/api/v1/integrations/itsm/connectors/{id}"
+            | "/api/v1/ci-signing/oidc-providers/{id}"
+            | "/api/v1/ci-signing/claim-mappings/{id}"
+            | "/api/v1/ci-signing/sources/{id}",
         ) => ("204", "No Content"),
         _ => ("200", "Success"),
     }
