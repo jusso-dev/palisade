@@ -1,4 +1,4 @@
-//! OAuth2 client-credentials access tokens: Ed25519-signed JWTs with a
+//! OAuth2 client-credentials access tokens (Ed25519-signed JWTs) with a
 //! rotating `kid`, a published JWKS, and strict header checks that reject
 //! `alg` confusion (#187).
 //!
