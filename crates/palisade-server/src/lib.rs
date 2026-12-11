@@ -24,6 +24,7 @@ pub mod lookback;
 pub mod mgmt;
 pub mod native_export;
 pub mod net;
+pub mod netobjects;
 pub mod notify;
 pub mod problem;
 pub mod recommend;

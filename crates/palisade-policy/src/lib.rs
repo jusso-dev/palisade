@@ -19,6 +19,7 @@ pub mod exceptions;
 pub mod facts;
 pub mod hashset;
 pub mod hierarchy;
+pub mod host_firewall;
 pub mod interop;
 pub mod learning;
 pub mod lenient;
