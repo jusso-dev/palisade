@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["auto_approve","grants","routes","session_admin"],"struct":["ApproveGrantInput","ArmRequest","AutoApprovalMeta","CreateGrantInput","ElevationJitStore","GrantListFilter","HighRiskRevocationReport"]};

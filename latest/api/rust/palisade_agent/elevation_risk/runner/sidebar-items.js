@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["HookDialogKind","HookHostError","HookLogLevel","HookRuntimeError"],"fn":["run_offline_hook_test","verify_powershell_signer"],"struct":["HookDialogResponse","HookHostBridge","HookLogEntry","HookRunResult","HookRunner","HttpGetResponse","OfflineHookHost","OfflineHookTestResult"],"trait":["HookHostServices","HookRuntime"],"type":["HookFuture"]};

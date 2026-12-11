@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_REFERENCE_CHARS","MAX_RENDERED_URL_BYTES","MAX_URL_TEMPLATE_BYTES","URL_PLACEHOLDERS"],"enum":["ReferenceTarget"],"fn":["normalise_reference","percent_encode","validate_reference"],"struct":["ItsmSettings","PostRequestUrl","PostRequestValues","ReferenceCheck"]};

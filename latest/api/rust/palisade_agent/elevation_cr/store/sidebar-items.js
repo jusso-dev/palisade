@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ELEVATION_CR_STORE_PURPOSE"],"enum":["ElevationCrEvent","ElevationCrStoreError"],"struct":["ClockRollbackGuard","ElevationCrStore","FileSealedBackend","GrantedElevation","InMemorySealedBackend","LockoutRecord","OfflineElevationRecord","PendingChallengeRecord","PersistedAuthorisation"],"trait":["ElevationCrStoreBackend"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_LINK_TTL_SECS","MAX_LINK_TTL_SECS","MAX_TOKEN_LEN","MIN_LINK_TTL_SECS"],"enum":["LinkAction","LinkError"],"fn":["confirm_url","token_ref"],"struct":["EmailLinkRegistry","IssuedLinks","LinkClaims"]};

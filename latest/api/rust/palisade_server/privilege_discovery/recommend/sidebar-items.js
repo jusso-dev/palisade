@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DraftRuleMatch","ElevationProfile","ProposalAction","RuleMatchOverride"],"fn":["build_policy_rule","derive_minimum_rights","generate_proposal_for_app","generate_recommendations","is_lolbin"],"struct":["DraftRuleSpec","ElevationRuleProposal","RecommendationThresholds"]};

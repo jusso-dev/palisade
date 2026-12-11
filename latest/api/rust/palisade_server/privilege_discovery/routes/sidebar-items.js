@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["PERM_MANAGE","PERM_RECOMMEND_APPLY","PERM_RECOMMEND_VIEW","PERM_VIEW"],"fn":["routes"]};

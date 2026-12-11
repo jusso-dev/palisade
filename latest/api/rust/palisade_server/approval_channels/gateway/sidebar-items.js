@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ChannelOutcome","GatewayError"],"fn":["audit_channel_event","channel_offer","decide_via_channel","issue_email_links","quick_offer"],"struct":["AuditActor","ChannelDecisionInput","ChannelDecisionRecord","ChannelMeta","ChannelRequestContext","DualControlLedger","QuickOffer"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["armed_install","challenge_response","governance","model","state_machine"]};
+window.SIDEBAR_ITEMS = {"mod":["armed_install","challenge_response","elevation_cr_crypto","governance","model","state_machine"]};

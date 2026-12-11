@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_DEVICE_RISK_TTL_SECS"],"mod":["runner"],"struct":["ActiveJitGrant","DeviceRiskCache","DeviceRiskSnapshot","ElevationEvaluationOutcome","ElevationRiskCoordinator","ElevationRiskEvent","JitGrantRegistry","JitRevocationReport","MemoryRiskEventSink","RecordingTerminator"],"trait":["ProcessTerminator","RiskEventSink"]};

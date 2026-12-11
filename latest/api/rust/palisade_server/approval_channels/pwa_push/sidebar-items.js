@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COALESCE_WINDOW_SECS","MAX_ENDPOINT_LEN","MAX_SUBSCRIPTIONS_PER_USER"],"enum":["MobileView","PushKind"],"struct":["DueBatch","MobileDecisionInput","MobileQueueItem","PushDetails","PushPayload","PushRegistry","PushSubscription","PushSubscriptionInput","PushSubscriptionView"]};

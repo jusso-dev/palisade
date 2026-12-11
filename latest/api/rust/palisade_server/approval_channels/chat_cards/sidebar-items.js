@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CALLBACK_WINDOW_SECS","LINK_CODE_TTL_SECS","MAX_CHAT_USER_ID_LEN"],"enum":["CallbackError","CardFormat"],"fn":["build_card","build_outcome_card","link_account_message","sign_callback","verify_callback"],"struct":["CardSummary","ChatAccountLink","ChatCallback","ChatRegistry"]};

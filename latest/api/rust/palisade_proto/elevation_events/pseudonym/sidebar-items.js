@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MIN_KEY_LEN","PSEUDONYM_PREFIX"],"enum":["IdentifierClass","PseudonymKeyError"],"fn":["is_pseudonym"],"struct":["PseudonymKey"]};

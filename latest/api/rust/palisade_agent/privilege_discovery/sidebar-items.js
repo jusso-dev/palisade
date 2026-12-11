@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["EVENT_GROUP_MEMBERSHIP_CHANGED","EVENT_MONITOR_ACTIVITY","EVENT_PROCESS_ADMIN_TOKEN","EVENT_UAC_PROMPT","MAX_PARENT_CHAIN_DEPTH"],"mod":["collector","inventory","monitor"],"struct":["DiscoveryError","ImageIdentity","ParentProcessRef"]};

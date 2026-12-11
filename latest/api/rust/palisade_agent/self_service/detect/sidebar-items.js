@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Detection","DetectionRule","FileState","RegistryState"],"fn":["compare_versions","evaluate","hklm_path","is_product_code","render_value"],"struct":["RegistryDetection"],"trait":["DetectionHost"]};

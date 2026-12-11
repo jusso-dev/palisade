@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["IDEMPOTENCY_HEADER","IDEMPOTENCY_TTL_SECS","MAX_BODY_LEN","MAX_IDEMPOTENCY_KEY_LEN","RATE_LIMIT_PER_MIN","REPLAY_WINDOW_SECS","SIGNATURE_HEADER"],"enum":["IdempotencyClaim","MappedOutcome","SignatureError"],"fn":["sign","valid_idempotency_key","verify"],"struct":["InboundDecision","InboundMapping","InboundRegistry","StoredResponse"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["AUTH_BLOB_PREFIX","AUTH_SIGN_DOMAIN","MAX_FIELD_STR_LEN","MODE_L_AAD_DOMAIN","MODE_L_KDF_SALT","MODE_L_MAX_BLOB_BYTES","MODE_L_WIRE_VERSION","REQUEST_BLOB_PREFIX"],"fn":["base32_decode","base32_encode"],"struct":["ModeLRequestPayload","SealedModeLRequest","SignedAuthorisationClaims","SignedAuthorisationEnvelope"]};

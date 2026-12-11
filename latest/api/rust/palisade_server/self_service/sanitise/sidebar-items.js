@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["sanitise_markdown","sanitise_svg"],"struct":["SanitiseError"]};

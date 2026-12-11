@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["InstallerTrust","LocalReputationBand","LocalSignatureSignal","LocalSourceKind","OsReputationVerdict"],"struct":["LocalReputationScore","LocalReputationSignals"]};
