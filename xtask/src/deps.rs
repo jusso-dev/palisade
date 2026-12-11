@@ -1,8 +1,8 @@
 //! `cargo xtask check-deps`: the allowed dependency directions between crates.
 //!
 //! The layering is `core` <- `fileid` <- `policy` <- `proto` <- {`agent`,
-//! `server`, `cli`, `tray`}. `console` may use only `proto`, and `driver` may
-//! use only `core` without its `std` feature. Every workspace crate must have
+//! `server`, `cli`, `tray`, `osquery-ext`}. `console` may use only `proto`,
+//! and `driver` may use only `core` without its `std` feature. Every workspace crate must have
 //! an entry in [`ALLOWED`], so a new crate cannot skip the rules. Crates in
 //! [`NO_THIRD_PARTY`] may have no third-party dependencies of any kind.
 //!
@@ -36,11 +36,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     ("palisade-cli", PROTO_USERS),
     ("palisade-tray", PROTO_USERS),
+    ("palisade-osquery-ext", PROTO_USERS),
     ("palisade-console", &["palisade-proto"]),
     ("palisade-driver", &["palisade-core"]),
     ("palisade-harness", &["palisade-core"]),
     ("palisade-vmtest", &["palisade-core"]),
-    ("xtask", &["palisade-vmtest"]),
+    ("xtask", &["palisade-fileid", "palisade-vmtest"]),
 ];
 
 /// The workspace crates and the crates each may depend on, in layering
@@ -88,6 +89,11 @@ const BANNED: &[(&str, &[&str], &str)] = &[
             "tokio-postgres",
         ],
         "the privileged agent must not carry a server or database stack",
+    ),
+    (
+        "palisade-agent",
+        &["osquery", "osquery-rust", "osquery-rust-ng"],
+        "osquery is a server-side companion only and never part of the agent (ADR 0022)",
     ),
 ];
 

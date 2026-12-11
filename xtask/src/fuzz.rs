@@ -157,6 +157,10 @@ const DISCOVERY_SEEDS: Seed = Seed {
     test: "evtx",
     name: "write_discovery_fuzz_seeds",
 };
+const OSQUERY_REMOTE_SEEDS: Seed = Seed {
+    test: "osquery_remote",
+    name: "write_osquery_remote_fuzz_seeds",
+};
 const UNLOCK_SEEDS: Seed = Seed {
     test: "unlock",
     name: "write_unlock_fuzz_seeds",
@@ -176,6 +180,10 @@ const AUTHORIZATION_HEADER_SEEDS: Seed = Seed {
 const SYSLOG_SEEDS: Seed = Seed {
     test: "syslog",
     name: "write_syslog_fuzz_seeds",
+};
+const SYSLOG_ENCODE_SEEDS: Seed = Seed {
+    test: "syslog",
+    name: "write_syslog_encode_fuzz_seeds",
 };
 const LOCAL_IPC_SEEDS: Seed = Seed {
     test: "local_ipc",
@@ -208,6 +216,16 @@ const HASH_SET_SEEDS: Seed = Seed {
 const CMDLINE_SEEDS: Seed = Seed {
     test: "fuzz_seeds",
     name: "write_cmdline_fuzz_seeds",
+};
+
+const OSQUERY_REPLY_SEEDS: Seed = Seed {
+    test: "fuzz_seeds",
+    name: "write_osquery_reply_fuzz_seeds",
+};
+
+const VBA_SEEDS: Seed = Seed {
+    test: "fuzz_seeds",
+    name: "write_vba_fuzz_seeds",
 };
 
 const KERNEL_SEEDS: Seed = Seed {
@@ -384,6 +402,11 @@ pub const PROJECTS: &[Project] = &[
                 seeds: &[DISCOVERY_SEEDS],
             },
             Target {
+                name: "osquery_remote",
+                dict: None,
+                seeds: &[OSQUERY_REMOTE_SEEDS],
+            },
+            Target {
                 name: "sealed_key_open",
                 dict: None,
                 seeds: &[SEALED_KEY_SEEDS],
@@ -404,11 +427,25 @@ pub const PROJECTS: &[Project] = &[
                 seeds: &[SYSLOG_SEEDS],
             },
             Target {
+                name: "syslog_encode",
+                dict: None,
+                seeds: &[SYSLOG_ENCODE_SEEDS],
+            },
+            Target {
                 name: "local_ipc_decode",
                 dict: None,
                 seeds: &[LOCAL_IPC_SEEDS],
             },
         ],
+    },
+    Project {
+        dir: "crates/palisade-osquery-ext/fuzz",
+        package: "palisade-osquery-ext",
+        targets: &[Target {
+            name: "osquery_reply_parse",
+            dict: None,
+            seeds: &[OSQUERY_REPLY_SEEDS],
+        }],
     },
     Project {
         dir: "crates/palisade-policy/fuzz",
@@ -448,6 +485,16 @@ pub const PROJECTS: &[Project] = &[
                 name: "fuzz_hash_set",
                 dict: None,
                 seeds: &[HASH_SET_SEEDS],
+            },
+            Target {
+                name: "fuzz_child_cmdline_normalize",
+                dict: None,
+                seeds: &[CMDLINE_SEEDS],
+            },
+            Target {
+                name: "fuzz_vba_normalize",
+                dict: None,
+                seeds: &[VBA_SEEDS],
             },
         ],
     },

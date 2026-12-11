@@ -1,0 +1,16 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Print every lab device: hostname, device id, agent version, policy revision, mode, connected-via, last check-in
+
+Usage: cargo xtask fleet status [OPTIONS]
+
+Options:
+      --lab <dir>
+          The lab directory: state, secrets (mode 0600), evidence and reports
+          
+          [default: target/fleet-lab]
+
+  -h, --help
+          Print help

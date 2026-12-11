@@ -1,0 +1,58 @@
+# Antrea CNI NetworkPolicy (default CNI in VMware Tanzu Kubernetes Grid).
+# Restricts PostgreSQL 16 ingress strictly to palisade-server pods on TCP 5432,
+# and restricts Contour Envoy ingress to Admin (:8443) and Agent (:8444).
+apiVersion: crd.antrea.io/v1beta1
+kind: NetworkPolicy
+metadata:
+  name: palisade-postgres-strict
+  namespace: palisade
+spec:
+  priority: 10
+  tier: application
+  appliedTo:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: palisade-postgres
+  ingress:
+    - action: Allow
+      name: allow-palisade-server-tls
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: palisade-server
+      ports:
+        - protocol: TCP
+          port: 5432
+    - action: Drop
+      name: drop-all-other-postgres
+      from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+---
+apiVersion: crd.antrea.io/v1beta1
+kind: NetworkPolicy
+metadata:
+  name: palisade-contour-ingress
+  namespace: palisade
+spec:
+  priority: 10
+  tier: application
+  appliedTo:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: palisade-server
+  ingress:
+    - action: Allow
+      name: allow-contour-envoy
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tanzu-system-ingress
+          podSelector:
+            matchLabels:
+              app: envoy
+      ports:
+        - protocol: TCP
+          port: 8443
+        - protocol: TCP
+          port: 8444

@@ -115,6 +115,22 @@ impl Validator {
             }
         }
 
+        // 2b. Validate office suite macro controls (#101).
+        for (suffix, message) in cfg.office_macro.problems() {
+            self.push(
+                ErrorCode::InvalidScriptSettings,
+                &format!("{base}/office_macro/{suffix}"),
+                message,
+            );
+        }
+        for (suffix, message) in cfg.office_macro_policy.problems() {
+            self.push(
+                ErrorCode::InvalidScriptSettings,
+                &format!("{base}/office_macro_policy/{suffix}"),
+                message,
+            );
+        }
+
         // 3. Validate custom types & registry invariants (#92).
         let registry = match cfg.build_registry() {
             Ok((reg, warnings)) => {
@@ -570,6 +586,29 @@ mod tests {
         assert!(
             errs.iter()
                 .any(|e| e.code == ErrorCode::InvalidScriptSettings)
+        );
+    }
+
+    #[test]
+    fn office_macro_problems_are_reported_at_their_paths() {
+        let mut scripts = ScriptSettings::default();
+        scripts.office_macro.publisher_review_days = 0;
+        scripts.office_macro_policy.office_version = "sixteen".to_owned();
+        let mut doc = PolicyBuilder::new().build();
+        doc.policy.settings.scripts = Some(scripts);
+        let errs = doc.validate().unwrap_err();
+        let paths: Vec<&str> = errs
+            .iter()
+            .filter(|e| e.code == ErrorCode::InvalidScriptSettings)
+            .map(|e| e.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"/policy/settings/scripts/office_macro/publisher_review_days"),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&"/policy/settings/scripts/office_macro_policy/office_version"),
+            "{paths:?}"
         );
     }
 }

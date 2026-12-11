@@ -20,6 +20,8 @@ pkcs11 = ["palisade-proto/pkcs11"]
 # Encodes the update-signing key and public keys (`pal update`, #226).
 base64 = { workspace = true }
 clap = { workspace = true }
+# `pal completion` (#189).
+clap_complete = { workspace = true }
 # `content-rules`: the deep tier's content tags (#44).
 palisade-fileid = { workspace = true, features = ["content-rules"] }
 # Evaluates policies and builds decision traces for `pal policy test` (#71).
@@ -29,6 +31,14 @@ palisade-policy = { workspace = true }
 palisade-proto = { workspace = true, features = ["issuance", "local-ipc"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# TLS for the management API client (#189): the ring provider, OS roots.
+ring = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+# Connection profiles in `config.toml` (#189).
+toml = { workspace = true, features = ["display"] }
+# Blocking HTTPS client for the management API commands (#189).
+ureq = { workspace = true }
 # Wipes the update-signing key once it is used.
 zeroize = { workspace = true }
 

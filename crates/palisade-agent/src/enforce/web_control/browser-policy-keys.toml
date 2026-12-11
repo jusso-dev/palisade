@@ -1,0 +1,128 @@
+# Browser policy keys for web control and browser governance (#184).
+#
+# Each browser family reads its enterprise policies from a registry key
+# under HKLM. The root of that key depends on the publisher and product,
+# so it is not in this file: the administrator lists each managed browser
+# with its family and policy root in the agent's settings, for example
+# `SOFTWARE\Policies\<Publisher>\<Product>`. This file maps Palisade's
+# settings to the value names and data each family understands, below
+# that root. Value names are the families' published policy names.
+#
+# Each `[[family.setting]]`:
+#   setting  the Palisade setting it implements
+#   when     the setting value that writes it
+#   subkey   a subkey under the root, or "" for the root itself
+#   name     the value name ("{n}" is a 1-based list index)
+#   kind     dword | string | list (one string value per entry, named 1, 2, ...)
+#   data     the data for dword and string kinds
+
+[[chromium.setting]]
+setting = "private_browsing"
+when = "manage"
+subkey = ""
+name = "IncognitoModeAvailability"
+kind = "dword"
+# 1: private windows are not available.
+data = "1"
+
+[[chromium.setting]]
+setting = "quic"
+when = "disable"
+subkey = ""
+name = "QuicAllowed"
+kind = "dword"
+data = "0"
+
+[[chromium.setting]]
+setting = "doh"
+when = "manage"
+subkey = ""
+name = "DnsOverHttpsMode"
+kind = "string"
+data = "off"
+
+[[chromium.setting]]
+setting = "extension_default"
+when = "deny"
+subkey = "ExtensionInstallBlocklist"
+name = "{n}"
+kind = "list"
+data = "*"
+
+[[chromium.setting]]
+setting = "extension_allow"
+when = "always"
+subkey = "ExtensionInstallAllowlist"
+name = "{n}"
+kind = "list"
+data = ""
+
+[[chromium.setting]]
+setting = "extension_block"
+when = "always"
+subkey = "ExtensionInstallBlocklist"
+name = "{n}"
+kind = "list"
+data = ""
+
+[[chromium.setting]]
+setting = "extension_force"
+when = "always"
+subkey = "ExtensionInstallForcelist"
+name = "{n}"
+kind = "list"
+data = ""
+
+[[chromium.setting]]
+setting = "native_host"
+when = "always"
+subkey = "NativeMessagingAllowlist"
+name = "{n}"
+kind = "list"
+data = ""
+
+[[gecko.setting]]
+setting = "private_browsing"
+when = "manage"
+subkey = ""
+name = "DisablePrivateBrowsing"
+kind = "dword"
+data = "1"
+
+[[gecko.setting]]
+setting = "quic"
+when = "disable"
+subkey = "Preferences"
+name = "network.http.http3.enable"
+kind = "string"
+data = "false"
+
+[[gecko.setting]]
+setting = "doh"
+when = "manage"
+subkey = "DNSOverHTTPS"
+name = "Enabled"
+kind = "dword"
+data = "0"
+
+[[gecko.setting]]
+setting = "doh"
+when = "manage"
+subkey = "DNSOverHTTPS"
+name = "Locked"
+kind = "dword"
+data = "1"
+
+[[gecko.setting]]
+setting = "extension_settings"
+when = "always"
+subkey = ""
+name = "ExtensionSettings"
+kind = "string"
+data = ""
+
+# The legacy OS browser engine has no extension or private-window
+# policies that Palisade manages; it is governed through the execution
+# engine (report or block its invocation).
+[legacy]
+setting = []

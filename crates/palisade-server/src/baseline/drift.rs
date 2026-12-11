@@ -207,7 +207,7 @@ impl Filters {
         self.approved_state.is_none_or(|wanted| wanted == approved)
     }
 
-    fn keeps(&self, f: &Finding) -> bool {
+    pub(crate) fn keeps(&self, f: &Finding) -> bool {
         let e = f.current.as_ref().or(f.reference.as_ref());
         let Some(e) = e else {
             return false;
@@ -364,7 +364,7 @@ fn runs(kind: FileKind) -> bool {
     kind != FileKind::Other
 }
 
-fn rate(
+pub(crate) fn rate(
     change: Change,
     e: &Entry,
     executed: bool,
@@ -567,6 +567,17 @@ pub(crate) fn entry_exec_mismatches(
         });
     }
     out
+}
+
+/// Most drift first: `risk_drift`, then `drift`, then device ID.
+pub(crate) fn sort_devices(devices: &mut [DeviceDrift]) {
+    devices.sort_by(|a, b| {
+        b.metrics
+            .risk_drift
+            .cmp(&a.metrics.risk_drift)
+            .then_with(|| b.metrics.drift.cmp(&a.metrics.drift))
+            .then_with(|| a.device.cmp(&b.device))
+    });
 }
 
 pub(crate) fn sort_findings(out: &mut [Finding]) {
@@ -1195,13 +1206,7 @@ pub(super) fn finish_run(
     id: Uuid7,
     at: Timestamp,
 ) -> Run {
-    devices.sort_by(|a, b| {
-        b.metrics
-            .risk_drift
-            .cmp(&a.metrics.risk_drift)
-            .then_with(|| b.metrics.drift.cmp(&a.metrics.drift))
-            .then_with(|| a.device.cmp(&b.device))
-    });
+    sort_devices(&mut devices);
     let mut totals = Metrics::default();
     let mut alerts = Vec::new();
     for d in &devices {

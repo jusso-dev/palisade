@@ -20,6 +20,7 @@ nav-catalogue = Catalogue
 nav-files = Files
 nav-publishers = Certificates & Publishers
 nav-applications = Applications
+nav-osquery = Live Queries
 nav-events-group = Events
 nav-executions = Executions
 nav-admin-audit = Admin Audit
@@ -66,6 +67,12 @@ dashboard-workflow-title = Workflow & SLA
 dashboard-deploy-title = Deployments & Content Versions
 dashboard-health-title = Server Health
 
+# Reports (#214)
+reports-executive-title = Executive Summary
+reports-readiness-title = Enforcement Readiness
+reports-agents-title = Agent & Fleet Health
+reports-e8-title = Essential Eight Posture
+
 # Computers
 computers-title = Managed Computers
 computers-bulk-actions = Bulk actions
@@ -84,6 +91,7 @@ policies-messages-title = Message & Dialog Designer
 
 # Files & Catalogue
 files-title = Files & Catalogue
+osquery-title = Live Queries (osquery companion)
 files-publishers-title = Certificates & Publishers
 files-applications-title = Applications
 

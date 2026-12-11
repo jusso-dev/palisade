@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use palisade_vmtest::backend::hyperv::{HyperVBackend, HyperVConfig};
 use palisade_vmtest::backend::qemu::{QemuConfig, QemuKvmBackend, TCG_SLOW_MODE_NOTE};
 use palisade_vmtest::backend::virtualization::{VirtualizationBackend, VirtualizationConfig};
-use palisade_vmtest::backend::{MockEnforcementMode, MockVmBackend, VmArch, VmBackend, VmSpec};
+use palisade_vmtest::backend::{
+    ExecAs, ExecRequest, MockEnforcementMode, MockVmBackend, VmArch, VmBackend, VmSpec,
+};
 use palisade_vmtest::clock::FixedClock;
 use palisade_vmtest::error::VmError;
 use palisade_vmtest::guest_helper::{
@@ -30,7 +32,9 @@ use palisade_vmtest::report::{
     write_html_matrix_report, write_matrix_junit_xml, write_matrix_markdown,
     write_scenario_junit_xml, write_scenario_markdown,
 };
-use palisade_vmtest::runner::{RunOptions, ScenarioStatus, run_scenario, run_scenarios_parallel};
+use palisade_vmtest::runner::{
+    RunOptions, ScenarioStatus, run_scenario, run_scenario_on, run_scenarios_parallel,
+};
 use palisade_vmtest::scenario::{
     ExpectedOutcome, StepKind, TemplateContext, load_scenarios_from_dir, parse_scenario_yaml,
     render_template,
@@ -705,6 +709,216 @@ fn parallel_runner_cleans_up_overlays_unless_keep_is_set() {
     assert_eq!(backend_keep.active_ids().len(), specs.len());
     assert!(backend_keep.destroyed_ids().is_empty());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fleet_guests_reach_only_their_forwards_and_bridge() {
+    // #240: a fleet guest keeps `restrict=on`; its only other destinations
+    // are the guest forwards (the server's ports) and an operator bridge.
+    let dir = temp_dir("fleet-net");
+    let mut spec = VmSpec::isolated(
+        "pal-fleet-01",
+        "win11-24h2",
+        VmArch::X64,
+        dir.join("base.qcow2"),
+        dir.clone(),
+    );
+    let plain = QemuKvmBackend::new()
+        .build_launch_args(&spec, &dir.join("o.qcow2"), &dir.join("m.sock"), 2222, true)
+        .join(" ");
+    assert!(!plain.contains("guestfwd") && !plain.contains("bridge"));
+    spec.guest_forwards = vec![palisade_vmtest::backend::GuestForward {
+        guest_addr: "10.0.2.100".parse().unwrap(),
+        guest_port: 8443,
+        host_addr: "127.0.0.1".parse().unwrap(),
+        host_port: 8443,
+    }];
+    spec.bridge = Some("br-lab".to_owned());
+    let joined = QemuKvmBackend::new()
+        .build_launch_args(&spec, &dir.join("o.qcow2"), &dir.join("m.sock"), 2222, true)
+        .join(" ");
+    assert!(joined.contains("restrict=on"), "{joined}");
+    assert!(
+        joined.contains("guestfwd=tcp:10.0.2.100:8443-tcp:127.0.0.1:8443"),
+        "{joined}"
+    );
+    assert!(joined.contains("bridge,id=net1,br=br-lab"), "{joined}");
+    // Older serialised specs without the fields still parse.
+    let old = serde_json::to_value(VmSpec::isolated(
+        "x",
+        "win11-24h2",
+        VmArch::X64,
+        dir.join("b"),
+        dir.clone(),
+    ))
+    .unwrap();
+    assert!(old.get("guest_forwards").is_none() && old.get("bridge").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_scenario_runs_in_place_on_an_existing_vm() {
+    // #240: `fleet exec` runs on the lab's VMs without creating, reverting
+    // or destroying them, and always collects evidence.
+    let dir = temp_dir("in-place");
+    let backend = MockVmBackend::with_default_mode(MockEnforcementMode::Enforce);
+    let spec = VmSpec::isolated(
+        "pal-fleet-01",
+        "win11-24h2",
+        VmArch::X64,
+        dir.join("base.mock"),
+        dir.join("vms"),
+    );
+    let vm = backend.create(&spec).unwrap();
+    backend.start(&vm).unwrap();
+    let scenario = load_scenarios_from_dir(&workspace_root().join("tests/vm/scenarios"))
+        .unwrap()
+        .into_iter()
+        .map(|(_, s)| s)
+        .find(|s| s.name == "fleet-block-fixture")
+        .unwrap();
+    let clock = FixedClock::new(1_764_000_000_000_000);
+    let opts = RunOptions::new(
+        "fleet",
+        GuestOs::Win1124h2,
+        VmArch::X64,
+        dir.join("base.mock"),
+        dir.join("out"),
+    );
+    let evidence = dir.join("out/evidence/pal-fleet-01");
+    // Not yet installed: the service check fails, as on an unenrolled VM.
+    let r = run_scenario_on(&scenario, &vm, &backend, &clock, &opts, &evidence);
+    assert!(matches!(r.status, ScenarioStatus::Failed(_)), "{r:?}");
+    backend
+        .exec(
+            &vm,
+            &ExecRequest::new("msiexec.exe", vec!["/i".into()], ExecAs::PalAdmin),
+        )
+        .unwrap();
+    let r = run_scenario_on(&scenario, &vm, &backend, &clock, &opts, &evidence);
+    assert_eq!(r.status, ScenarioStatus::Passed, "{r:?}");
+    assert!(r.kept_vm);
+    assert_eq!(r.evidence_error, None);
+    assert!(evidence.join("agent.log").is_file());
+    assert_eq!(backend.active_ids(), ["pal-fleet-01"]);
+    assert!(backend.destroyed_ids().is_empty());
+    // An evidence path that is a regular file: the scenario still passes,
+    // and the failed collection is reported apart from the verdict.
+    // (Without its own `collect` step, which would fail the scenario.)
+    let mut no_collect = scenario.clone();
+    no_collect
+        .steps
+        .retain(|s| s.id.as_deref() != Some("collect-evidence"));
+    let blocked = dir.join("out/evidence/not-a-dir");
+    fs::write(&blocked, b"x").unwrap();
+    let r = run_scenario_on(&no_collect, &vm, &backend, &clock, &opts, &blocked);
+    assert_eq!(r.status, ScenarioStatus::Passed, "{r:?}");
+    assert!(r.evidence_error.is_some(), "{r:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_mock_answers_events_only_through_the_packaged_cli() {
+    // The packaged `pal.exe` has `agent events tail`, not `events`; the mock
+    // refuses the old form so a mock pass cannot hide it.
+    let dir = temp_dir("events-cli");
+    let backend = MockVmBackend::with_default_mode(MockEnforcementMode::Enforce);
+    let vm = backend
+        .create(&VmSpec::isolated(
+            "v",
+            "win11-24h2",
+            VmArch::X64,
+            dir.join("base.mock"),
+            dir.join("vms"),
+        ))
+        .unwrap();
+    backend.start(&vm).unwrap();
+    let pal = |args: &[&str]| {
+        backend
+            .exec(
+                &vm,
+                &ExecRequest::new(
+                    "pal.exe",
+                    args.iter().map(|a| (*a).to_owned()).collect(),
+                    ExecAs::PalAdmin,
+                ),
+            )
+            .unwrap()
+    };
+    assert_ne!(pal(&["events", "--json"]).exit_code, 0);
+    let tail = pal(&["agent", "events", "tail", "--json"]);
+    assert_eq!(tail.exit_code, 0);
+    let doc: serde_json::Value = serde_json::from_str(&tail.stdout).unwrap();
+    assert!(doc["events"].is_array(), "{doc}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_block_is_verified_from_runtime_events_with_the_agents_outcome_names() {
+    // A real block leaves a canonical `blocked` event in the agent's runtime
+    // sink, and no explain trace; the check must read the sink.
+    let dir = temp_dir("runtime-events");
+    let backend = MockVmBackend::with_default_mode(MockEnforcementMode::Enforce);
+    let vm = backend
+        .create(&VmSpec::isolated(
+            "v",
+            "win11-24h2",
+            VmArch::X64,
+            dir.join("base.mock"),
+            dir.join("vms"),
+        ))
+        .unwrap();
+    backend.start(&vm).unwrap();
+    let fixture = dir.join("b.exe");
+    fs::write(&fixture, b"benign\r\n").unwrap();
+    backend
+        .copy_in(&vm, &fixture, r"C:\Users\paluser\AppData\Local\Temp\b.exe")
+        .unwrap();
+    let helper = backend
+        .exec(
+            &vm,
+            &ExecRequest::new(
+                "pal-guest-helper.exe",
+                vec![
+                    "--target".to_owned(),
+                    r"C:\Users\paluser\AppData\Local\Temp\b.exe".to_owned(),
+                    "--marker".to_owned(),
+                    r"C:\Users\paluser\AppData\Local\Temp\b.marker".to_owned(),
+                ],
+                ExecAs::PalUser,
+            ),
+        )
+        .unwrap();
+    let report: palisade_vmtest::guest_helper::HelperReport =
+        serde_json::from_str(helper.stdout.trim()).unwrap();
+    let sink = backend
+        .exec(
+            &vm,
+            &ExecRequest::new(
+                "powershell.exe",
+                vec![
+                    "-Command".to_owned(),
+                    palisade_vmtest::runner::runtime_events_script(),
+                ],
+                ExecAs::PalAdmin,
+            ),
+        )
+        .unwrap();
+    assert!(
+        sink.stdout.contains(r#""outcome":"blocked""#),
+        "{}",
+        sink.stdout
+    );
+    palisade_vmtest::runner::verify_run_outcome(
+        "run",
+        r"C:\Users\paluser\AppData\Local\Temp\b.exe",
+        palisade_vmtest::scenario::ExpectedOutcome::Blocked,
+        &report,
+        &vm,
+        &backend,
+    )
+    .unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
 

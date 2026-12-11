@@ -1,0 +1,151 @@
+/* Palisade Branded Documentation: print stylesheet for WeasyPrint.
+   Kelpie-aligned brand palette:
+   ink #0f172a (deep operational navy), brand #1d4ed8 (action blue),
+   brand-deep #1e3a8a (deep royal navy), amber #b45309 (warm tan/amber accent),
+   paper #f1f5f9 (cool slate tint), tint #eff6ff, tint-amber #fffbeb, rule #cbd5e1.
+   Fonts: DM Sans, Sora, DM Mono (SIL Open Font License 1.1). */
+
+@font-face { font-family: "DM Sans"; font-weight: 400; src: url("fonts/DMSans-Regular.ttf"); }
+@font-face { font-family: "DM Sans"; font-weight: 600; src: url("fonts/DMSans-SemiBold.ttf"); }
+@font-face { font-family: "DM Sans"; font-weight: 700; src: url("fonts/DMSans-SemiBold.ttf"); }
+@font-face { font-family: "Sora"; font-weight: 700; src: url("fonts/Sora-Bold.ttf"); }
+@font-face { font-family: "DM Mono"; font-weight: 400; src: url("fonts/DMMono-Regular.ttf"); }
+
+:root {
+  --ink: #0f172a;
+  --muted: #475569;
+  --brand: #1d4ed8;
+  --brand-deep: #1e3a8a;
+  --amber: #b45309;
+  --paper: #f1f5f9;
+  --tint: #eff6ff;
+  --tint-amber: #fffbeb;
+  --rule: #cbd5e1;
+}
+
+/* ---------- Pages ---------- */
+
+@page {
+  size: A4;
+  margin: 24mm 18mm 22mm 18mm;
+  @top-left { content: "Palisade Hosting Documentation"; font: 400 7.5pt "DM Sans"; color: #475569; vertical-align: bottom; padding-bottom: 3mm; }
+  @top-right { content: string(chapter); font: 400 7.5pt "DM Sans"; color: #475569; vertical-align: bottom; padding-bottom: 3mm; }
+  @bottom-left { content: "Version 1.0 · 10-12-2026"; font: 400 7.5pt "DM Sans"; color: #475569; vertical-align: top; padding-top: 3mm; }
+  @bottom-right { content: "Page " counter(page) " of " counter(pages); font: 400 7.5pt "DM Sans"; color: #475569; vertical-align: top; padding-top: 3mm; }
+}
+
+@page cover {
+  margin: 24mm 0 22mm 0;
+  @top-left { content: none; }
+  @top-right { content: none; }
+  @bottom-left { content: none; }
+  @bottom-right { content: none; }
+}
+
+@page landscape {
+  size: A4 landscape;
+  margin: 20mm 14mm 18mm 14mm;
+}
+
+/* ---------- Base ---------- */
+
+html { font-family: "DM Sans", "Helvetica Neue", Arial, sans-serif; font-size: 9.5pt; line-height: 1.46; color: var(--ink); }
+body { margin: 0; }
+p { margin: 0 0 2.4mm 0; orphans: 3; widows: 3; text-align: left; hyphens: manual; }
+a { color: var(--brand); text-decoration: none; }
+strong, b { font-weight: 600; }
+code { font-family: "DM Mono", monospace; font-size: 0.85em; background: var(--paper); padding: 0.2mm 0.8mm; border-radius: 1mm; word-break: break-word; color: var(--ink); }
+pre { font-family: "DM Mono", monospace; font-size: 7.5pt; line-height: 1.42; background: var(--paper); border: 0.25mm solid var(--rule);
+      border-left: 0.9mm solid var(--brand); padding: 2.4mm 3mm; margin: 1.2mm 0 3.2mm 0; white-space: pre-wrap; word-break: break-word;
+      page-break-inside: avoid; }
+pre code { background: none; padding: 0; font-size: inherit; }
+ul, ol { margin: 0 0 2.6mm 0; padding-left: 5.5mm; }
+li { margin-bottom: 0.9mm; }
+li > p { margin-bottom: 1mm; }
+hr { border: none; border-top: 0.3mm solid var(--rule); margin: 4mm 0; }
+blockquote { margin: 2mm 0 3mm 0; padding: 2.2mm 3.5mm; background: var(--tint); border-left: 1mm solid var(--brand); }
+blockquote p:last-child { margin-bottom: 0; }
+
+/* ---------- Headings ---------- */
+
+h1, h2, h3, h4 { font-family: "Sora", "DM Sans", sans-serif; font-weight: 700; color: var(--ink); page-break-after: avoid; break-after: avoid; }
+h1 { font-size: 18.5pt; line-height: 1.22; margin: 0 0 5mm 0; padding-bottom: 2.5mm; border-bottom: 0.7mm solid var(--brand);
+     page-break-before: always; string-set: chapter content(text); }
+h1 .header-section-number { color: var(--brand); margin-right: 3mm; }
+h2 { font-size: 12.2pt; margin: 6mm 0 2.4mm 0; color: var(--ink); }
+h3 { font-size: 10.3pt; margin: 4.4mm 0 1.8mm 0; color: var(--brand-deep); }
+h4 { font-size: 9.6pt; margin: 3.4mm 0 1.4mm 0; font-family: "DM Sans"; font-weight: 600; color: var(--ink); }
+h2 .header-section-number, h3 .header-section-number { color: var(--brand); margin-right: 2mm; }
+h2 + *, h3 + *, h4 + * { page-break-before: avoid; break-before: avoid; }
+
+/* ---------- Tables ---------- */
+
+table { width: 100%; border-collapse: collapse; margin: 1.2mm 0 4mm 0; font-size: 8.2pt; line-height: 1.36; page-break-inside: auto; }
+thead { display: table-header-group; }
+tr { page-break-inside: avoid; break-inside: avoid; }
+th { background: var(--ink); color: #ffffff; font-weight: 600; text-align: left; padding: 1.6mm 2mm; vertical-align: bottom; }
+td { padding: 1.4mm 2mm; border-bottom: 0.25mm solid var(--rule); vertical-align: top; }
+tbody tr:nth-child(even) td { background: #f8fafc; }
+td code { white-space: normal; font-size: 0.84em; }
+caption { caption-side: top; text-align: left; font-size: 8.4pt; font-weight: 600; color: var(--muted); padding: 0 0 1.4mm 0; }
+table.compact { font-size: 7.7pt; }
+
+main { counter-reset: figure table; }
+main table caption::before { counter-increment: table; content: "Table " counter(table) ". "; color: var(--brand); }
+
+/* ---------- Figures ---------- */
+
+figure { margin: 2.5mm 0 5mm 0; page-break-inside: avoid; break-inside: avoid; text-align: center; }
+figure img { max-width: 100%; max-height: 205mm; border: 0.25mm solid var(--rule); border-radius: 1.5mm; }
+figcaption { font-size: 8.3pt; color: var(--muted); margin-top: 1.6mm; text-align: left; }
+main figcaption::before { counter-increment: figure; content: "Figure " counter(figure) ". "; color: var(--brand); font-weight: 600; }
+figure.narrow img { max-width: 66%; }
+figure.small img { max-width: 48%; }
+
+.landscape { page: landscape; page-break-before: always; break-before: page; }
+.landscape figure { margin: 0; }
+.landscape figure img { max-height: 158mm; }
+.landscape + * { page-break-before: always; }
+
+/* ---------- Callouts ---------- */
+
+.note { background: var(--paper); border-left: 1mm solid #64748b; padding: 2.2mm 3.5mm; margin: 1.4mm 0 3.2mm 0; }
+.important { background: var(--tint); border-left: 1mm solid var(--brand); padding: 2.2mm 3.5mm; margin: 1.4mm 0 3.2mm 0; }
+.warning { background: var(--tint-amber); border-left: 1mm solid var(--amber); padding: 2.2mm 3.5mm; margin: 1.4mm 0 3.2mm 0; }
+.note p:last-child, .important p:last-child, .warning p:last-child { margin-bottom: 0; }
+
+/* ---------- Cover ---------- */
+
+.cover { page: cover; position: relative; height: 251mm; padding: 0 22mm; }
+.cover-band { position: absolute; left: 0; right: 0; top: 0; height: 7mm; background: linear-gradient(90deg, var(--ink) 0%, var(--brand) 78%, var(--amber) 100%); }
+.cover-brand-row { display: flex; align-items: center; gap: 5mm; padding-top: 32mm; }
+.cover-logo { width: 26mm; height: 26mm; border-radius: 4mm; border: 0.4mm solid var(--rule); }
+.cover-tagline { font: 600 9.5pt "DM Sans"; letter-spacing: 1.4pt; text-transform: uppercase; color: var(--amber); }
+.cover-kicker { margin: 16mm 0 0 0; font: 600 11pt "DM Sans"; letter-spacing: 1.6pt; text-transform: uppercase; color: var(--brand); }
+.cover-title { font: 700 46pt/1.05 "Sora"; margin: 3mm 0 0 0; padding: 0; border: none; page-break-before: avoid; string-set: none; color: var(--ink); }
+.cover-name { font: 700 16.5pt/1.25 "Sora"; margin: 3mm 0 0 0; color: var(--ink); }
+.cover-sub { font-size: 11.5pt; color: var(--muted); margin: 3mm 0 18mm 0; max-width: 145mm; }
+.cover-meta { width: 148mm; font-size: 9.2pt; }
+.cover-meta th { background: none; color: var(--muted); font-weight: 600; width: 34mm; padding: 1.9mm 0; border-bottom: 0.25mm solid var(--rule); }
+.cover-meta td { padding: 1.9mm 0; background: none !important; color: var(--ink); }
+
+/* ---------- Document control ---------- */
+
+.control { page-break-before: always; }
+.control h2 { font-size: 13.5pt; margin-top: 0; padding-bottom: 1.5mm; border-bottom: 0.4mm solid var(--rule); }
+.control h2 ~ h2 { margin-top: 7mm; }
+
+/* ---------- Table of contents ---------- */
+
+.toc { page-break-before: always; }
+.toc-title { font: 700 18.5pt "Sora"; margin: 0 0 5mm 0; padding-bottom: 2.5mm; border-bottom: 0.7mm solid var(--brand); }
+.toc ul { list-style: none; padding-left: 0; margin: 0; }
+.toc ul ul { padding-left: 8mm; margin-bottom: 1.2mm; }
+.toc li { margin: 0; }
+.toc > ul > li { margin-top: 2.1mm; }
+.toc > ul > li > a { font-weight: 600; font-size: 9.8pt; }
+.toc ul ul a { font-size: 8.7pt; }
+.toc a { color: var(--ink); display: block; }
+.toc a::after { content: leader(dotted) " " target-counter(attr(href), page); color: var(--muted); font-weight: 400; }
+.toc .toc-section-number { display: inline-block; min-width: 9mm; color: var(--brand); }
+.toc ul ul .toc-section-number { min-width: 10mm; }

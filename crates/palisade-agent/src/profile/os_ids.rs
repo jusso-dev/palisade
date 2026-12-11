@@ -166,3 +166,109 @@ pub const LEGACY_MSI_SCRIPT_CHANNEL: &str = "Microsoft-Windows-AppLocker/MSI and
 pub const SMA_DLL_NAME: &str = "System.Management.Automation.dll";
 /// Canonical PowerShell native-image automation runtime DLL name (#94).
 pub const SMA_NI_DLL_NAME: &str = "System.Management.Automation.ni.dll";
+/// UAC and other machine security options set by Group Policy (#210).
+pub const UAC_POLICY_SYSTEM: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+/// Windows PowerShell Module Logging module list (#210, ISM-1623).
+pub const PS_MODULE_LOGGING_NAMES_POLICY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging\ModuleNames";
+/// Protected event logging policy key (#210, ISM-1624).
+pub const PROTECTED_EVENT_LOGGING_POLICY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows\EventLog\ProtectedEventLogging";
+/// Virtualisation-based security configuration key (#210).
+pub const DEVICE_GUARD: &str = r"SYSTEM\CurrentControlSet\Control\DeviceGuard";
+/// Hypervisor-enforced code integrity (memory integrity) scenario key (#210, ISM-1896).
+pub const DEVICE_GUARD_HVCI_SCENARIO: &str =
+    r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
+/// Virtualisation-based security Group Policy key (#210, ISM-1896, ISM-1686).
+pub const DEVICE_GUARD_POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\DeviceGuard";
+/// Local Security Authority configuration key (#210, ISM-1861, ISM-1686).
+pub const LSA: &str = r"SYSTEM\CurrentControlSet\Control\Lsa";
+/// Credential delegation Group Policy key (#210, ISM-1897).
+pub const CREDENTIALS_DELEGATION_POLICY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation";
+/// UEFI Secure Boot state key (#210).
+pub const SECURE_BOOT_STATE: &str = r"SYSTEM\CurrentControlSet\Control\SecureBoot\State";
+/// OS attack-surface-reduction rule states set by Group Policy (#210, ISM-1667..1670).
+pub const ASR_RULES_POLICY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR\Rules";
+/// Per-user office suite word processor security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_WORD_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\Word\Security";
+/// Per-user office suite spreadsheet security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_EXCEL_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\Excel\Security";
+/// Per-user office suite presentation security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_POWERPOINT_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\PowerPoint\Security";
+/// Per-user office suite database security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_ACCESS_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\Access\Security";
+/// Per-user office suite diagramming security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_VISIO_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\Visio\Security";
+/// Per-user office suite shared security policy, under `HKU\<sid>` (#210).
+pub const OFFICE_COMMON_SECURITY_POLICY: &str =
+    r"Software\Policies\Microsoft\Office\16.0\Common\Security";
+/// OS attack-surface-reduction Group Policy key holding the feature switch (#210).
+pub const ASR_POLICY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR";
+/// Office suite install root, present when the suite is installed (#210).
+pub const OFFICE_INSTALL_ROOT: &str = r"SOFTWARE\Microsoft\Office\16.0\Common\InstallRoot";
+/// Office suite install root of a 32-bit MSI install on 64-bit Windows (#210).
+pub const OFFICE_INSTALL_ROOT_WOW64: &str =
+    r"SOFTWARE\WOW6432Node\Microsoft\Office\16.0\Common\InstallRoot";
+/// Office suite streaming-install configuration key (#210).
+pub const OFFICE_STREAMING_INSTALL: &str = r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration";
+/// Office suite MSI per-application key root; an installed application has
+/// `<root>\<App>\InstallRoot` (#210).
+pub const OFFICE_APP_ROOT: &str = r"SOFTWARE\Microsoft\Office\16.0";
+/// Office suite 32-bit MSI per-application key root on 64-bit Windows (#210).
+pub const OFFICE_APP_ROOT_WOW64: &str = r"SOFTWARE\WOW6432Node\Microsoft\Office\16.0";
+/// Office suite streaming-install per-application key root, in the
+/// streaming install's virtual machine hive (#210).
+pub const OFFICE_STREAMING_APP_ROOT: &str =
+    r"SOFTWARE\Microsoft\Office\ClickToRun\REGISTRY\MACHINE\Software\Microsoft\Office\16.0";
+/// Office suite 32-bit streaming-install per-application key root (#210).
+pub const OFFICE_STREAMING_APP_ROOT_WOW64: &str = r"SOFTWARE\Microsoft\Office\ClickToRun\REGISTRY\MACHINE\Software\Wow6432Node\Microsoft\Office\16.0";
+/// Registered application paths; an installed application's executable has
+/// a subkey here, whatever the install technology (#210).
+pub const APP_PATHS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
+/// Registered application paths of 32-bit applications on 64-bit Windows (#210).
+pub const APP_PATHS_WOW64: &str =
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths";
+/// Local account records in the security accounts database, by RID in
+/// eight-digit uppercase hex (SYSTEM only; #210).
+pub const SAM_ACCOUNT_USERS: &str = r"SAM\SAM\Domains\Account\Users";
+/// Local administrator password management state from the device
+/// management channel (#210, ISM-1685).
+pub const LOCAL_ADMIN_PASSWORD_CSP: &str = r"SOFTWARE\Microsoft\Policies\LAPS";
+/// Local administrator password management Group Policy key (#210, ISM-1685).
+pub const LOCAL_ADMIN_PASSWORD_POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\LAPS";
+/// Legacy local administrator password management Group Policy key (#210, ISM-1685).
+pub const LOCAL_ADMIN_PASSWORD_LEGACY_POLICY: &str = r"SOFTWARE\Policies\Microsoft Services\AdmPwd";
+/// The OS developer-mode setting (#169): `AllowDevelopmentWithoutDevLicense`
+/// = 1 when developer mode is on.
+pub const APP_MODEL_UNLOCK: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock";
+/// The value under [`APP_MODEL_UNLOCK`] for developer mode (#169).
+pub const ALLOW_DEV_WITHOUT_LICENSE: &str = "AllowDevelopmentWithoutDevLicense";
+/// The loader options of the running boot (`SystemStartOptions`, #169).
+pub const CONTROL_KEY: &str = r"SYSTEM\CurrentControlSet\Control";
+/// The value under [`CONTROL_KEY`] holding the running boot's options.
+pub const SYSTEM_START_OPTIONS: &str = "SystemStartOptions";
+/// Hypervisor-enforced code integrity scenario key (#169): `Enabled` = 1.
+pub const HVCI_SCENARIO: &str =
+    r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
+/// Code-integrity configuration (#169): `VulnerableDriverBlocklistEnable` = 0
+/// turns the vulnerable-driver blocklist off.
+pub const CI_CONFIG: &str = r"SYSTEM\CurrentControlSet\Control\CI\Config";
+/// The value under [`CI_CONFIG`] for the vulnerable-driver blocklist.
+pub const VULNERABLE_DRIVER_BLOCKLIST: &str = "VulnerableDriverBlocklistEnable";
+/// The value under [`CURRENT_VERSION`] holding the OS build number, a
+/// string such as `22621`.
+pub const CURRENT_BUILD_NUMBER: &str = "CurrentBuildNumber";
+/// The value under [`CI_POLICY_KEY`] holding the Smart App Control state:
+/// 1 is on (enforced), 2 evaluation, 0 off.
+pub const SMART_APP_CONTROL_STATE: &str = "VerifiedAndReputablePolicyState";
+/// The value under [`CI_POLICY_KEY`] that is 1 when the OS edition runs in
+/// S mode.
+pub const S_MODE_POLICY: &str = "SkuPolicyRequired";

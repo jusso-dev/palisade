@@ -170,11 +170,21 @@ async fn request_id_and_problems(mut req: Request, next: Next) -> Response {
     res
 }
 
+/// Response extension marking an error body whose format is defined by an
+/// external wire protocol (SCIM 2.0 errors, RFC 7644 §3.12), so it is sent
+/// as-is instead of being replaced by a problem document (#204).
+#[derive(Clone, Copy, Debug)]
+pub struct ProtocolErrorBody;
+
 /// Replaces an error response with its problem document. A response that
-/// carries a [`Problem`] is rendered from it. Any other error response is
-/// replaced by the generic problem for its status, keeping only the headers
-/// in [`KEPT_ERROR_HEADERS`].
+/// carries a [`Problem`] is rendered from it. A response marked
+/// [`ProtocolErrorBody`] is kept. Any other error response is replaced by
+/// the generic problem for its status, keeping only the headers in
+/// [`KEPT_ERROR_HEADERS`].
 fn normalise(res: Response, request_id: &str) -> Response {
+    if res.extensions().get::<ProtocolErrorBody>().is_some() {
+        return res;
+    }
     if let Some(problem) = res.extensions().get::<Problem>() {
         let mut out = problem.render(request_id);
         copy_kept_headers(res.headers(), out.headers_mut());

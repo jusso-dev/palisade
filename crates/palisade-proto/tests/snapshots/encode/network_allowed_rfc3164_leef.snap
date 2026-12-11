@@ -1,0 +1,4 @@
+---
+source: crates/palisade-proto/src/encode/tests.rs
+---
+<134>Nov 24 03:15:22 WS-0001 palisade: LEEF:2.0|Palisade|Palisade|1.2.3|network.app.decision|x09|devTime=2026-11-24T03:15:22.123Z	devTimeFormat=yyyy-MM-dd'T'HH:mm:ss.SSSX	cat=network	sev=2	src=10.1.2.3	srcPort=50123	dst=198.51.100.7	dstPort=443	proto=tcp	srcHostName=WS-0001	identSrc=10.1.2.3	resource=updates.example.test	action=connect	outcome=allowed	palisade_event_id=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f	palisade_event_type=network.app.decision	palisade_tenant=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f	palisade_host_id=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f	palisade_msg=A connection was allowed.

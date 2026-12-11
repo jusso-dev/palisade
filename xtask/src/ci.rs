@@ -197,6 +197,10 @@ pub const STEPS: &[Step] = &[
         ..step("e2e", "cargo xtask e2e")
     },
     Step {
+        only_on: Some("unix"),
+        ..step("e2e", "cargo xtask fleet smoke --count 5")
+    },
+    Step {
         env: &[("RUSTDOCFLAGS", "-D warnings")],
         slow: true,
         ..step(
@@ -256,6 +260,13 @@ pub const STEPS: &[Step] = &[
         ..step(
             "deps",
             "cargo deny --locked --manifest-path crates/palisade-policy/fuzz/Cargo.toml --config deny.toml check",
+        )
+    },
+    Step {
+        tool: Some(DENY),
+        ..step(
+            "deps",
+            "cargo deny --locked --manifest-path crates/palisade-osquery-ext/fuzz/Cargo.toml --config deny.toml check",
         )
     },
     Step {

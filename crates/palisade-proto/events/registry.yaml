@@ -6,6 +6,9 @@
 #
 # Each entry:
 #   type         dotted name, lowercase: `<area>.<what>`
+#   signature_id stable numeric ID, used as the CEF signature ID on syslog
+#                output (#198). Unique, never reused or renumbered: a new
+#                type takes the next free number.
 #   category     one of the envelope `category` values
 #   severity     default severity, 0 to 10 (a mapping entry may override it)
 #   required     the field sets every event of this type must carry
@@ -20,9 +23,10 @@
 # `since`, and `schema_version` below becomes that version. Removing a type,
 # or changing an existing type's category or required field sets, is a
 # major change. The test `released_types_are_unchanged` holds the 1.0 list.
-schema_version: 1.10.0
+schema_version: 1.11.0
 types:
   - type: exec.decision
+    signature_id: 1001
     category: execution
     severity: 3
     required: [file]
@@ -30,6 +34,7 @@ types:
     since: 1.0.0
     description: An executable was allowed, blocked or audited.
   - type: library.decision
+    signature_id: 1002
     category: library
     severity: 3
     required: [file]
@@ -37,6 +42,7 @@ types:
     since: 1.0.0
     description: A library load into a process was allowed, blocked or audited.
   - type: driver.decision
+    signature_id: 1003
     category: driver
     severity: 5
     required: [file]
@@ -44,6 +50,7 @@ types:
     since: 1.0.0
     description: A kernel driver load was allowed, blocked or audited.
   - type: script.decision
+    signature_id: 1004
     category: script
     severity: 3
     required: [script]
@@ -51,6 +58,7 @@ types:
     since: 1.0.0
     description: A script was allowed, blocked or audited.
   - type: installer.decision
+    signature_id: 1005
     category: installer
     severity: 3
     required: [file]
@@ -58,6 +66,7 @@ types:
     since: 1.0.0
     description: An installer package was allowed, blocked or audited.
   - type: packaged_app.decision
+    signature_id: 1006
     category: packaged_app
     severity: 3
     required: [file]
@@ -65,6 +74,7 @@ types:
     since: 1.0.0
     description: A packaged app's installation or activation was allowed, blocked or audited.
   - type: com.decision
+    signature_id: 1007
     category: execution
     severity: 3
     required: [native]
@@ -72,6 +82,7 @@ types:
     since: 1.0.0
     description: A COM class activation was allowed, blocked or audited.
   - type: exec.origin_check
+    signature_id: 1008
     category: execution
     severity: 1
     required: [file, native]
@@ -79,6 +90,7 @@ types:
     since: 1.0.0
     description: The OS checked a file's managed-installer or reputation origin claims. Diagnostic only, not the final decision.
   - type: policy.applied
+    signature_id: 1009
     category: policy
     severity: 2
     required: []
@@ -86,6 +98,7 @@ types:
     since: 1.0.0
     description: A policy was applied, or was already current.
   - type: policy.failed
+    signature_id: 1010
     category: policy
     severity: 7
     required: []
@@ -93,6 +106,7 @@ types:
     since: 1.0.0
     description: A policy could not be applied or activated.
   - type: policy.activated
+    signature_id: 1011
     category: policy
     severity: 2
     required: []
@@ -100,6 +114,7 @@ types:
     since: 1.0.0
     description: A policy became active in the enforcement engine.
   - type: agent.started
+    signature_id: 1012
     category: agent
     severity: 2
     required: []
@@ -107,6 +122,7 @@ types:
     since: 1.0.0
     description: The agent started.
   - type: agent.stopped
+    signature_id: 1013
     category: agent
     severity: 4
     required: []
@@ -114,6 +130,7 @@ types:
     since: 1.0.0
     description: The agent stopped.
   - type: agent.health
+    signature_id: 1014
     category: agent
     severity: 1
     required: [agent]
@@ -121,6 +138,7 @@ types:
     since: 1.0.0
     description: A periodic report of the agent's health and counters.
   - type: agent.tamper
+    signature_id: 1015
     category: agent
     severity: 9
     required: []
@@ -128,6 +146,7 @@ types:
     since: 1.0.0
     description: An attempt to tamper with the agent, its configuration or its data was detected.
   - type: agent.throttled
+    signature_id: 1016
     category: agent
     severity: 5
     required: [agent]
@@ -135,6 +154,7 @@ types:
     since: 1.0.0
     description: The agent throttled events because of their rate.
   - type: agent.dropped
+    signature_id: 1017
     category: agent
     severity: 7
     required: [agent]
@@ -142,6 +162,7 @@ types:
     since: 1.0.0
     description: The agent dropped events, and reports how many.
   - type: agent.clock_unsynced
+    signature_id: 1018
     category: agent
     severity: 5
     required: []
@@ -149,6 +170,7 @@ types:
     since: 1.0.0
     description: The agent's wall clock is not synchronised, so event times may be wrong.
   - type: process.created
+    signature_id: 1019
     category: execution
     severity: 2
     required: [process]
@@ -156,6 +178,7 @@ types:
     since: 1.1.0
     description: The OS reported a new process, with its command line where collected (ISM-1889).
   - type: script.block_logged
+    signature_id: 1020
     category: script
     severity: 2
     required: [script]
@@ -163,6 +186,7 @@ types:
     since: 1.1.0
     description: The script interpreter logged the text of a script block it ran (ISM-1623).
   - type: script.language_audit
+    signature_id: 1021
     category: script
     severity: 4
     required: [restriction]
@@ -170,6 +194,7 @@ types:
     since: 1.1.0
     description: The script interpreter reported a restriction it would apply in constrained language mode.
   - type: containment.decision
+    signature_id: 1022
     category: containment
     severity: 4
     required: [process]
@@ -177,6 +202,7 @@ types:
     since: 1.1.0
     description: A contained application's access to a file, registry key, process or the network was allowed, blocked or audited.
   - type: device.attached
+    signature_id: 1023
     category: device
     severity: 2
     required: [device]
@@ -184,6 +210,7 @@ types:
     since: 1.1.0
     description: A peripheral device was connected.
   - type: device.detached
+    signature_id: 1024
     category: device
     severity: 1
     required: [device]
@@ -191,6 +218,7 @@ types:
     since: 1.1.0
     description: A peripheral device was disconnected.
   - type: storage.decision
+    signature_id: 1025
     category: device
     severity: 4
     required: [device]
@@ -198,6 +226,7 @@ types:
     since: 1.1.0
     description: Access to a removable or external storage device was allowed, blocked, made read-only or audited.
   - type: network.app.decision
+    signature_id: 1026
     category: network
     severity: 3
     required: [network]
@@ -205,6 +234,7 @@ types:
     since: 1.1.0
     description: An application's network connection was allowed, blocked or audited.
   - type: network.host.decision
+    signature_id: 1027
     category: network
     severity: 3
     required: [network]
@@ -212,6 +242,7 @@ types:
     since: 1.1.0
     description: A connection to or from the device was allowed, blocked or audited by host network control.
   - type: web.decision
+    signature_id: 1028
     category: web
     severity: 3
     required: [network]
@@ -219,6 +250,7 @@ types:
     since: 1.1.0
     description: Access to a web address was allowed, blocked or audited.
   - type: elevation.requested
+    signature_id: 1029
     category: elevation
     severity: 4
     required: [elevation]
@@ -226,6 +258,7 @@ types:
     since: 1.1.0
     description: A user asked to run something with elevated rights.
   - type: elevation.decision
+    signature_id: 1030
     category: elevation
     severity: 5
     required: [elevation]
@@ -233,6 +266,7 @@ types:
     since: 1.1.0
     description: Elevated rights were granted, refused or cancelled.
   - type: elevation.ended
+    signature_id: 1031
     category: elevation
     severity: 3
     required: [elevation]
@@ -240,6 +274,7 @@ types:
     since: 1.1.0
     description: An elevation grant ended or expired.
   - type: approval.requested
+    signature_id: 1032
     category: approval
     severity: 3
     required: [approval]
@@ -247,6 +282,7 @@ types:
     since: 1.1.0
     description: A user asked for an approval.
   - type: approval.decided
+    signature_id: 1033
     category: approval
     severity: 4
     required: [approval]
@@ -254,6 +290,7 @@ types:
     since: 1.1.0
     description: An approval request was approved, denied, expired or cancelled.
   - type: exception.created
+    signature_id: 1034
     category: exception
     severity: 5
     required: [admin]
@@ -261,6 +298,7 @@ types:
     since: 1.1.0
     description: A policy exception was created.
   - type: exception.changed
+    signature_id: 1035
     category: exception
     severity: 5
     required: [admin]
@@ -268,6 +306,7 @@ types:
     since: 1.1.0
     description: A policy exception was changed.
   - type: exception.removed
+    signature_id: 1036
     category: exception
     severity: 4
     required: [admin]
@@ -275,6 +314,7 @@ types:
     since: 1.1.0
     description: A policy exception was removed.
   - type: exception.expired
+    signature_id: 1037
     category: exception
     severity: 3
     required: []
@@ -282,6 +322,7 @@ types:
     since: 1.1.0
     description: A policy exception reached its end date.
   - type: otp.session.started
+    signature_id: 1038
     category: exception
     severity: 7
     required: [approval]
@@ -289,6 +330,7 @@ types:
     since: 1.1.0
     description: An offline override code started a session in which the policy is relaxed.
   - type: otp.session.ended
+    signature_id: 1039
     category: exception
     severity: 4
     required: [approval]
@@ -296,6 +338,7 @@ types:
     since: 1.1.0
     description: An offline override session ended.
   - type: admin.action
+    signature_id: 1040
     category: admin_audit
     severity: 4
     required: [admin]
@@ -303,6 +346,7 @@ types:
     since: 1.1.0
     description: An administrator, API client or job changed something on the server.
   - type: admin.login
+    signature_id: 1041
     category: admin_audit
     severity: 2
     required: [admin]
@@ -310,6 +354,7 @@ types:
     since: 1.1.0
     description: A person or client signed in to the server.
   - type: admin.login_failed
+    signature_id: 1042
     category: admin_audit
     severity: 5
     required: [admin]
@@ -317,6 +362,7 @@ types:
     since: 1.1.0
     description: A sign-in to the server failed.
   - type: identity.logon
+    signature_id: 1043
     category: identity
     severity: 2
     required: [user]
@@ -324,6 +370,7 @@ types:
     since: 1.1.0
     description: An account logged on to the device.
   - type: identity.logon_failed
+    signature_id: 1044
     category: identity
     severity: 5
     required: [user]
@@ -331,6 +378,7 @@ types:
     since: 1.1.0
     description: A logon to the device failed.
   - type: identity.local_group.changed
+    signature_id: 1045
     category: identity
     severity: 6
     required: [identity]
@@ -338,6 +386,7 @@ types:
     since: 1.1.0
     description: A member was added to or removed from a security group (ISM-1650).
   - type: identity.group.changed
+    signature_id: 1046
     category: identity
     severity: 6
     required: [identity]
@@ -345,6 +394,7 @@ types:
     since: 1.1.0
     description: A member was added to or removed from a directory global or universal security group (ISM-1650).
   - type: detection.log_cleared
+    signature_id: 1047
     category: detection
     severity: 9
     required: []
@@ -352,6 +402,7 @@ types:
     since: 1.1.0
     description: An event log was cleared.
   - type: detection.audit_policy_changed
+    signature_id: 1048
     category: detection
     severity: 7
     required: [audit_policy]
@@ -359,6 +410,7 @@ types:
     since: 1.1.0
     description: The OS audit policy was changed.
   - type: integrity.fim.changed
+    signature_id: 1049
     category: integrity
     severity: 5
     required: [file, fim]
@@ -366,6 +418,7 @@ types:
     since: 1.1.0
     description: A monitored file was created, changed, renamed or deleted.
   - type: compliance.probe.result
+    signature_id: 1050
     category: compliance
     severity: 3
     required: [probe]
@@ -373,6 +426,7 @@ types:
     since: 1.1.0
     description: A compliance probe reported its result.
   - type: policy.signature.invalid
+    signature_id: 1051
     category: policy
     severity: 8
     required: [policy]
@@ -380,6 +434,7 @@ types:
     since: 1.2.0
     description: A policy bundle had no valid signature from a trusted policy-signing key. It was rejected, or loaded only because the signature mode is audit or warn.
   - type: policy.rollback_rejected
+    signature_id: 1052
     category: policy
     severity: 8
     required: [policy]
@@ -387,6 +442,7 @@ types:
     since: 1.2.0
     description: A policy bundle was rejected because its version is below the highest version this device has accepted for its target.
   - type: policy.target_mismatch
+    signature_id: 1053
     category: policy
     severity: 7
     required: [policy]
@@ -394,6 +450,7 @@ types:
     since: 1.2.0
     description: A policy bundle was rejected because its tenant or target does not match this device's enrolment.
   - type: policy.stale
+    signature_id: 1054
     category: policy
     severity: 5
     required: [policy]
@@ -401,6 +458,7 @@ types:
     since: 1.2.0
     description: No newer policy arrived within the staleness window, or the policy is past its expiry. The device keeps enforcing it.
   - type: policy.lkg_loaded
+    signature_id: 1055
     category: policy
     severity: 9
     required: [policy]
@@ -408,6 +466,7 @@ types:
     since: 1.2.0
     description: The active policy failed its integrity check at load, so the previous policy it directly replaced was loaded instead.
   - type: policy.emergency_loaded
+    signature_id: 1056
     category: policy
     severity: 9
     required: []
@@ -415,6 +474,7 @@ types:
     since: 1.2.0
     description: No cached policy could be loaded after a policy had been accepted, so the built-in emergency policy was loaded.
   - type: policy.schema_unsupported
+    signature_id: 1057
     category: policy
     severity: 6
     required: [policy]
@@ -422,6 +482,7 @@ types:
     since: 1.2.0
     description: A policy bundle uses a schema this agent does not support. It was rejected and the last known good policy stays in force.
   - type: tamper.policy.rollback_suspected
+    signature_id: 1058
     category: agent
     severity: 9
     required: []
@@ -429,6 +490,7 @@ types:
     since: 1.2.0
     description: The copies of the policy anti-rollback record disagree, one is missing or corrupt, or no cached policy meets the recorded version.
   - type: learning.item
+    signature_id: 1059
     category: policy
     severity: 2
     required: [file, learning]
@@ -436,6 +498,7 @@ types:
     since: 1.5.0
     description: A file seen during a learning window was learned, or put in the not-learned queue for a decision.
   - type: policy.mode_changed
+    signature_id: 1060
     category: policy
     severity: 5
     required: [mode_change]
@@ -443,6 +506,7 @@ types:
     since: 1.6.0
     description: The device's enforcement mode changed.
   - type: policy.native_diagnostic
+    signature_id: 1061
     category: policy
     severity: 2
     required: []
@@ -450,6 +514,7 @@ types:
     since: 1.8.0
     description: The OS reported a code integrity or rule-collection diagnostic.
   - type: agent.chain_reset
+    signature_id: 1062
     category: agent
     severity: 7
     required: [agent]
@@ -457,6 +522,7 @@ types:
     since: 1.9.0
     description: The device event hash chain was initialised or reset (for example after reinstall), signed by the device key.
   - type: agent.ingest.lagging
+    signature_id: 1063
     category: agent
     severity: 6
     required: [agent]
@@ -464,6 +530,7 @@ types:
     since: 1.9.0
     description: Event-log ingestion fell behind due to queue depth or bookmark lag.
   - type: process.exited
+    signature_id: 1064
     category: execution
     severity: 1
     required: [process]
@@ -471,6 +538,7 @@ types:
     since: 1.9.0
     description: The OS reported that a process exited.
   - type: identity.privilege.assigned
+    signature_id: 1065
     category: identity
     severity: 4
     required: [user]
@@ -478,6 +546,7 @@ types:
     since: 1.9.0
     description: Special privileges were assigned to a new logon (ISM-1509).
   - type: identity.account.changed
+    signature_id: 1066
     category: identity
     severity: 5
     required: [identity]
@@ -485,6 +554,7 @@ types:
     since: 1.9.0
     description: A user account was created, modified, enabled, disabled, deleted or had its password changed (ISM-1650).
   - type: detection.service.changed
+    signature_id: 1067
     category: detection
     severity: 5
     required: []
@@ -492,9 +562,146 @@ types:
     since: 1.9.0
     description: An OS service was installed or had its startup configuration changed.
   - type: script.host.activity
+    signature_id: 1068
     category: script
     severity: 2
     required: []
     summarisable: false
     since: 1.9.0
     description: A script interpreter logged module execution or host lifecycle activity (ISM-1623).
+  - type: credential.access.denied
+    signature_id: 1069
+    category: containment
+    severity: 7
+    required: [process]
+    summarisable: true
+    since: 1.10.0
+    description: A process was blocked from reading or changing a protected credential store, such as browser saved logins, IT tool secrets or an OS credential hive (#181).
+  - type: credential.access.detected
+    signature_id: 1070
+    category: containment
+    severity: 6
+    required: [process]
+    summarisable: true
+    since: 1.10.0
+    description: A process read or changed a protected credential store, or ran a credential-harvesting command, and the rule group is in detect mode (#181).
+  - type: credential.lsass_access
+    signature_id: 1071
+    category: containment
+    severity: 8
+    required: [process]
+    summarisable: false
+    since: 1.10.0
+    description: A process asked for memory-read, handle-duplication or thread-creation access to the local security authority process; the rights were stripped in block mode (#181).
+  - type: credential.lure.used
+    signature_id: 1072
+    category: detection
+    severity: 9
+    required: [user]
+    summarisable: false
+    since: 1.10.0
+    description: A decoy local administrator account or decoy saved credential was used, which only an attacker harvesting credentials would do (#181).
+  - type: boot.tamper.denied
+    signature_id: 1073
+    category: detection
+    severity: 8
+    required: [process]
+    summarisable: false
+    since: 1.10.0
+    description: A boot-configuration change to safe boot, test signing, kernel debugging or disabled integrity checks was blocked or detected (#181).
+  - type: privilege.admin_removed
+    signature_id: 1074
+    category: identity
+    severity: 6
+    required: [identity]
+    summarisable: false
+    since: 1.11.0
+    description: The agent removed a member from a local privileged group, or reported that it would (ISM-1650).
+  - type: privilege.admin_restored
+    signature_id: 1075
+    category: identity
+    severity: 5
+    required: [identity]
+    summarisable: false
+    since: 1.11.0
+    description: The agent restored a privileged group's membership from a snapshot.
+  - type: privilege.group_change_reverted
+    signature_id: 1076
+    category: identity
+    severity: 7
+    required: [identity]
+    summarisable: false
+    since: 1.11.0
+    description: The agent reverted an unauthorised addition to a protected privileged group (ISM-1650).
+  - type: privilege.account_creation_reverted
+    signature_id: 1077
+    category: identity
+    severity: 7
+    required: [identity]
+    summarisable: false
+    since: 1.11.0
+    description: The agent disabled a local account created by a process that may not create accounts.
+  - type: web.denied
+    signature_id: 1078
+    category: web
+    severity: 4
+    required: [network]
+    summarisable: false
+    since: 1.11.0
+    description: Web control denied access to a web address and showed the block page (#184).
+  - type: web.redirected
+    signature_id: 1079
+    category: web
+    severity: 3
+    required: [network]
+    summarisable: false
+    since: 1.11.0
+    description: Web control redirected a request for a web address (#184).
+  - type: web.allowed
+    signature_id: 1080
+    category: web
+    severity: 1
+    required: [network]
+    summarisable: true
+    since: 1.11.0
+    description: Web control allowed a request; sampled, and off by default (#184).
+  - type: web.request.created
+    signature_id: 1081
+    category: web
+    severity: 3
+    required: [network]
+    summarisable: false
+    since: 1.11.0
+    description: A user asked for access to a blocked web address from the block page (#184).
+  - type: browser.extension.blocked
+    signature_id: 1082
+    category: web
+    severity: 5
+    required: []
+    summarisable: false
+    since: 1.11.0
+    description: A browser extension that policy does not allow was removed or disabled (#184).
+  - type: browser.extension.allowed
+    signature_id: 1083
+    category: web
+    severity: 1
+    required: []
+    summarisable: true
+    since: 1.11.0
+    description: A browser extension that policy allows was first seen in a profile (#184).
+  - type: browser.extension.audited
+    signature_id: 1084
+    category: web
+    severity: 3
+    required: []
+    summarisable: false
+    since: 1.11.0
+    description: A browser extension would have been blocked, but extension control is in audit mode (#184).
+  - type: browser.extension.tampered
+    signature_id: 1085
+    category: web
+    severity: 7
+    required: []
+    summarisable: false
+    since: 1.11.0
+    description: An allowed browser extension's files differ from its store package, so it was blocked (#184).

@@ -23,6 +23,7 @@ struct RegistryDoc {
 struct Entry {
     #[serde(rename = "type")]
     name: String,
+    signature_id: u32,
     category: Category,
     severity: u8,
     required: Vec<FieldSet>,
@@ -43,7 +44,14 @@ fn load() -> RegistryDoc {
         "the registry's schema_version must be the crate's CURRENT"
     );
     let mut names = BTreeSet::new();
+    let mut last_signature_id = 0;
     for entry in &doc.types {
+        assert!(
+            entry.signature_id > last_signature_id,
+            "`{}`: signature_id must be above every earlier one (append new types with the next free number)",
+            entry.name
+        );
+        last_signature_id = entry.signature_id;
         assert!(
             valid_name(&entry.name),
             "`{}` is not a dotted lowercase name",
@@ -164,6 +172,12 @@ fn generate_rust(doc: &RegistryDoc) -> String {
         format!("{:?}", e.name)
     });
     method(
+        "signature_id",
+        "The stable numeric ID, used as the CEF signature ID (#198).",
+        "u32",
+        &|e| e.signature_id.to_string(),
+    );
+    method(
         "category",
         "The category every event of this type has.",
         "Category",
@@ -222,7 +236,7 @@ fn generate_markdown(doc: &RegistryDoc) -> String {
     let w = &mut out;
     let _ = writeln!(
         w,
-        "# Event types\n\n<!-- @generated from `registry.yaml`. Do not edit by hand. Regenerate with `PALISADE_BLESS=1 cargo test -p palisade-proto --lib registry`. -->\n\nRegistry schema version {}.\n\n| Type | Category | Default severity | Required field sets | Summarisable | Since | Description |\n|---|---|---|---|---|---|---|",
+        "# Event types\n\n<!-- @generated from `registry.yaml`. Do not edit by hand. Regenerate with `PALISADE_BLESS=1 cargo test -p palisade-proto --lib registry`. -->\n\nRegistry schema version {}.\n\n| Type | Signature ID | Category | Default severity | Required field sets | Summarisable | Since | Description |\n|---|---|---|---|---|---|---|---|",
         doc.schema_version
     );
     for e in &doc.types {
@@ -237,8 +251,9 @@ fn generate_markdown(doc: &RegistryDoc) -> String {
         };
         let _ = writeln!(
             w,
-            "| `{}` | `{}` | {} | {} | {} | {} | {} |",
+            "| `{}` | {} | `{}` | {} | {} | {} | {} | {} |",
             e.name,
+            e.signature_id,
             json_name(&e.category),
             e.severity,
             req,
@@ -281,6 +296,7 @@ fn registry_matches_generated_enum() {
         assert_eq!(
             (
                 entry.name.as_str(),
+                entry.signature_id,
                 entry.category,
                 entry.severity,
                 entry.required.as_slice(),
@@ -289,6 +305,7 @@ fn registry_matches_generated_enum() {
             ),
             (
                 ty.as_str(),
+                ty.signature_id(),
                 ty.category(),
                 ty.default_severity().get(),
                 ty.required(),
@@ -319,6 +336,21 @@ const RELEASED_1_0: &[(&str, &str, &[&str])] = &[
     ("agent.dropped", "agent", &["agent"]),
     ("agent.clock_unsynced", "agent", &[]),
 ];
+
+/// Signature IDs are part of the syslog output contract (#198): a SIEM rule
+/// keyed on one must keep matching. The 1.0 types hold 1001 to 1018.
+#[test]
+fn released_signature_ids_are_unchanged() {
+    let doc = load();
+    for (i, (name, _, _)) in RELEASED_1_0.iter().enumerate() {
+        let entry = doc.types.iter().find(|e| e.name == *name).unwrap();
+        assert_eq!(
+            u64::from(entry.signature_id),
+            1001 + i as u64,
+            "`{name}`: signature_id changed"
+        );
+    }
+}
 
 #[test]
 fn released_types_are_unchanged() {

@@ -1,0 +1,4 @@
+---
+source: crates/palisade-proto/src/encode/tests.rs
+---
+<133>Nov 24 03:15:22 WS-0001 palisade: LEEF:2.0|Palisade|Palisade|1.2.3|admin.action|x09|devTime=2026-11-24T03:15:22.123Z	devTimeFormat=yyyy-MM-dd'T'HH:mm:ss.SSSX	cat=admin_audit	sev=4	src=192.0.2.10	srcHostName=WS-0001	identSrc=10.1.2.3	resource=Workstations	action=update	outcome=info	palisade_event_id=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f	palisade_event_type=admin.action	palisade_tenant=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f	palisade_host_id=01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f	palisade_actor=bob@example.test	palisade_msg=An administrator changed a policy.

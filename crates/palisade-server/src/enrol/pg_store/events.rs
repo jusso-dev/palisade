@@ -16,7 +16,7 @@ impl PgEnrolStore {
         batch: &Batch,
         authority: &Authority,
         now: Timestamp,
-    ) -> Result<Option<EventAck>, DbError> {
+    ) -> Result<Option<(EventAck, HashSet<u64>)>, DbError> {
         let mut tx = self.db.read_committed_tx(&scope(device.tenant)).await?;
         let tenant = uuid(device.tenant.0);
         let host = uuid(device.device.0);
@@ -104,12 +104,15 @@ impl PgEnrolStore {
             tracing::warn!(event="events.chain_break", %tenant, device=%host, %seq,
                 "event prev_hash does not match predecessor canonical digest");
         }
-        Ok(Some(batch.acknowledge(device.device, |event| {
+        let ack = batch.acknowledge(device.device, |event| {
             Ok(if new.contains(&event.seq.to_string()) {
                 Stored::New
             } else {
                 Stored::Duplicate
             })
-        })))
+        });
+        // The newly stored sequence numbers, for syslog forwarding (#198).
+        let new = new.iter().filter_map(|s| s.parse().ok()).collect();
+        Ok(Some((ack, new)))
     }
 }

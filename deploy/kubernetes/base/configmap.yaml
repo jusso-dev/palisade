@@ -1,0 +1,59 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: palisade-server-config
+  namespace: palisade
+data:
+  server.toml: |
+    [deployment]
+    profile = "standard"
+
+    [tls]
+    cert_file = "/etc/palisade/tls/tls.crt"
+    key_file = "/run/palisade/secrets/tls.key"
+    min_version = "1.2"
+    profile = "default"
+
+    [listen.admin]
+    bind = "0.0.0.0"
+    port = 8443
+    public_url = "https://palisade-admin.corp.example"
+    body_limit_bytes = 16777216
+    request_timeout_secs = 30
+    max_connections = 4096
+
+    [listen.agent]
+    bind = "0.0.0.0"
+    port = 8444
+    public_url = "https://palisade-agent.corp.example:8444"
+    client_ca_file = "/etc/palisade/ca/agent-ca.crt"
+    body_limit_bytes = 8388608
+    request_timeout_secs = 30
+    max_connections = 4096
+
+    [listen.metrics]
+    bind = "127.0.0.1"
+    port = 9464
+
+    [shutdown]
+    grace_secs = 30
+
+    [log]
+    level = "info"
+
+    [database]
+    host = "palisade-postgres.palisade.svc.cluster.local"
+    port = 5432
+    name = "palisade"
+    user = "palisade_app"
+    password_file = "/run/palisade/secrets/db-runtime.password"
+    tls = "verify-full"
+    ca_file = "/etc/palisade/ca/db-ca.crt"
+    max_connections = 16
+    connect_timeout_secs = 5
+    auto_migrate = false
+
+    [clock]
+    ntp_servers = ["ntp.corp.example"]
+    max_offset_ms = 1000
+    check_interval_secs = 64

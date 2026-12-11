@@ -11,6 +11,7 @@ use super::amsi_rules::{ContentRule, DotNetReflectionSettings};
 use super::child_process::ProtectedDescendantConfig;
 use super::lolbin::LolbinSubPackId;
 use super::mode::{EffectiveScriptMode, ScriptMasterMode, ScriptModeResolution, ScriptTypeMode};
+use super::office_macro::{OfficeMacroPolicySettings, OfficeMacroSettings};
 use super::powershell::PowerShellSettings;
 use super::registry::{RegistryIssue, ScriptRegistry, ScriptType, ScriptTypeId};
 use crate::model::ControlLevel;
@@ -290,6 +291,10 @@ pub struct ScriptSettings {
     /// Protected-descendant ("never spawn") enforcement configs (#100).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protected_descendants: Vec<ProtectedDescendantConfig>,
+    /// Runtime controls for the `office_macro` pseudo-type (#101).
+    pub office_macro: OfficeMacroSettings,
+    /// Optional management of the office suite's macro policy values (#101).
+    pub office_macro_policy: OfficeMacroPolicySettings,
 }
 
 impl Default for ScriptSettings {
@@ -315,6 +320,8 @@ impl Default for ScriptSettings {
             amsi: AmsiSettings::default(),
             lolbin_packs: BTreeMap::new(),
             protected_descendants: Vec::new(),
+            office_macro: OfficeMacroSettings::default(),
+            office_macro_policy: OfficeMacroPolicySettings::default(),
         }
     }
 }

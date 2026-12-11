@@ -24,7 +24,8 @@ base64 = { workspace = true }
 clap = { workspace = true }
 form_urlencoded = { workspace = true }
 hmac = { workspace = true }
-# The notification webhook and OAuth2 token client (#205).
+# The notification webhook and OAuth2 token client (#205); the client side is
+# also used for outbound identity provider requests (#204).
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-util = { workspace = true }
@@ -47,12 +48,20 @@ palisade-policy = { workspace = true }
 # hashed static assets mounted on the admin listener (#136, #137, #147, #148).
 palisade-console = { workspace = true }
 miniz_oxide = { workspace = true }
+# XML parsing for SAML 2.0 responses and metadata (#204), strict mode only.
+quick-xml = { workspace = true }
+# RSA-OAEP key transport for encrypted SAML assertions (#204), and a seeded
+# RNG to generate throwaway test keys.
+rand_core = { workspace = true }
+rsa = { workspace = true }
 pdf-writer = { workspace = true }
 regex-automata = { workspace = true }
 ring = { workspace = true }
 rusqlite = { workspace = true, features = ["cache", "fallible_uint"] }
 rustls = { workspace = true }
-# OS root store for notification egress TLS (#205). Already in the tree.
+# OS root store for notification egress TLS (#205), TLS to identity
+# providers (#204), and syslog TLS destinations without a configured CA
+# bundle (#198).
 rustls-native-certs = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }
@@ -76,6 +85,8 @@ zeroize = { workspace = true }
 palisade-fileid = { workspace = true, features = ["file-security"] }
 
 [dev-dependencies]
+# Policy builders for the coverage tests (#209).
+palisade-policy = { workspace = true, features = ["test-util"] }
 tonic = { workspace = true, features = ["channel"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 

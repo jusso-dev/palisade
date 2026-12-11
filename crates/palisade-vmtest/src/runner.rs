@@ -50,6 +50,11 @@ pub struct ScenarioRunResult {
     pub evidence_dir: PathBuf,
     /// Whether the VM overlay was kept on disk (`--keep`).
     pub kept_vm: bool,
+    /// Why evidence collection failed, when it did: kept apart from
+    /// `status`, so a passing scenario does not hide missing evidence and a
+    /// failing one keeps its own error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_error: Option<String>,
 }
 
 /// Configuration for running one or more scenarios against a [`VmBackend`].
@@ -129,6 +134,7 @@ pub fn run_scenario(
             seconds: 0.0,
             evidence_dir,
             kept_vm: false,
+            evidence_error: None,
         };
     }
 
@@ -158,6 +164,7 @@ pub fn run_scenario(
                 seconds: elapsed_secs(start_mono, clock.monotonic()),
                 evidence_dir,
                 kept_vm: false,
+                evidence_error: None,
             };
         }
     };
@@ -232,6 +239,65 @@ pub fn run_scenario(
         seconds: elapsed_secs(start_mono, clock.monotonic()),
         evidence_dir,
         kept_vm: options.keep,
+        evidence_error: None,
+    }
+}
+
+/// Runs `spec` on an existing, running VM (#240: a fleet lab member) in
+/// place: no overlay is created, reverted, stopped or destroyed, because the
+/// fleet owns the VM's lifetime. Evidence goes to `evidence_dir`, always
+/// collected (a fleet run reports evidence for every VM), and is scrubbed of
+/// `options.credentials` only: a caller with other secrets (the fleet lab's
+/// token and registration code) scrubs them itself. A collection failure is
+/// reported in [`ScenarioRunResult::evidence_error`], apart from the verdict.
+#[must_use]
+pub fn run_scenario_on(
+    spec: &ScenarioSpec,
+    vm: &VmHandle,
+    backend: &dyn VmBackend,
+    clock: &dyn Clock,
+    options: &RunOptions,
+    evidence_dir: &Path,
+) -> ScenarioRunResult {
+    let start_mono = clock.monotonic();
+    let result = (|| -> Result<()> {
+        let mut ctx = options.template_ctx.clone();
+        for (k, raw_v) in &spec.vars {
+            let expanded = render_template(raw_v, &ctx)?;
+            ctx.vars.insert(k.clone(), expanded);
+        }
+        for (index, step) in spec.steps.iter().enumerate() {
+            execute_step(step, index, vm, backend, &ctx, evidence_dir, options)?;
+        }
+        Ok(())
+    })();
+    let failed = result.is_err();
+    let status = match result {
+        Ok(()) => ScenarioStatus::Passed,
+        Err(VmError::Assertion(msg)) => ScenarioStatus::Failed(msg),
+        Err(VmError::LauncherError(msg)) => ScenarioStatus::Error(msg),
+        Err(err) => ScenarioStatus::Error(err.to_string()),
+    };
+    let evidence_error = collect_evidence(
+        vm,
+        backend,
+        evidence_dir,
+        &[],
+        false,
+        failed,
+        options.credentials.as_ref(),
+    )
+    .err()
+    .map(|e| e.to_string());
+    ScenarioRunResult {
+        scenario: spec.name.clone(),
+        os: options.os.as_str().to_owned(),
+        arch: options.arch,
+        status,
+        seconds: elapsed_secs(start_mono, clock.monotonic()),
+        evidence_dir: evidence_dir.to_path_buf(),
+        kept_vm: true,
+        evidence_error,
     }
 }
 
@@ -568,7 +634,8 @@ fn execute_step(
                     c.to_ascii_lowercase()
                         .contains(&channel.to_ascii_lowercase())
                 });
-                let id_ok = ev["event_type"].as_str() == Some(id_str.as_str());
+                let id_ok = ev["event_type"].as_str() == Some(id_str.as_str())
+                    || ev["source"]["event_id"].as_u64() == Some(u64::from(event_id));
                 let contains_ok = contains.as_deref().is_none_or(|needle| {
                     ev.to_string()
                         .to_ascii_lowercase()
@@ -786,22 +853,124 @@ pub fn verify_run_outcome(
     }
 }
 
-/// Fetches the guest Palisade event queue as JSON values.
+/// The agent's runtime event sink in a guest: every kept canonical event,
+/// one JSON object per line (`[local_events] enabled = true`, #197). It is
+/// the record of what the agent actually decided at run time; the
+/// `pal agent events tail` store holds only operator `explain` traces, so
+/// it is no evidence that an execution happened.
+pub const RUNTIME_EVENTS_FILE: &str = r"C:\ProgramData\Palisade\events\events.jsonl";
+
+/// How many of the newest runtime events a check reads.
+pub const RUNTIME_EVENTS_TAIL: u32 = 1000;
+
+/// The guest script that prints the newest runtime events. A missing sink
+/// fails it, rather than reading as "no events".
+#[must_use]
+pub fn runtime_events_script() -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         if (-not (Test-Path -LiteralPath '{RUNTIME_EVENTS_FILE}')) \
+         {{ throw 'no runtime event sink at {RUNTIME_EVENTS_FILE}: set [local_events] enabled = true in agent.toml' }}; \
+         Get-Content -LiteralPath '{RUNTIME_EVENTS_FILE}' -Tail {RUNTIME_EVENTS_TAIL} -Encoding UTF8"
+    )
+}
+
+/// Fetches the agent's recent runtime events from its local event sink
+/// ([`RUNTIME_EVENTS_FILE`]). A failed read is an error, not an empty list.
 pub(crate) fn fetch_palisade_events(
     vm: &VmHandle,
     backend: &dyn VmBackend,
 ) -> Result<Vec<serde_json::Value>> {
     let req = ExecRequest::new(
-        "pal.exe",
-        vec!["events".to_owned(), "--json".to_owned()],
+        "powershell.exe",
+        vec![
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            runtime_events_script(),
+        ],
         ExecAs::PalAdmin,
     );
     let out = backend.exec(vm, &req)?;
-    if out.stdout.trim().is_empty() {
-        return Ok(Vec::new());
+    if out.exit_code != 0 {
+        return Err(VmError::LauncherError(format!(
+            "reading the agent's runtime events ({RUNTIME_EVENTS_FILE}) exited {}: {}",
+            out.exit_code,
+            out.stderr.trim()
+        )));
     }
-    serde_json::from_str::<Vec<serde_json::Value>>(out.stdout.trim())
-        .map_err(|e| VmError::Parse(format!("decoding guest event queue JSON: {e}")))
+    parse_runtime_events(&out.stdout)
+}
+
+/// Reads runtime event lines (canonical events, one per line) into the
+/// fields scenario checks match on. Blank lines are skipped; a line that is
+/// not a JSON object is an error.
+pub fn parse_runtime_events(stdout: &str) -> Result<Vec<serde_json::Value>> {
+    stdout
+        .lines()
+        .map(|l| l.trim().trim_start_matches('\u{feff}'))
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let ev: serde_json::Value = serde_json::from_str(line)
+                .map_err(|e| VmError::Parse(format!("decoding a runtime event line: {e}")))?;
+            if !ev.is_object() {
+                return Err(VmError::Parse(
+                    "a runtime event line is not a JSON object".to_owned(),
+                ));
+            }
+            Ok(normalize_event(ev))
+        })
+        .collect()
+}
+
+/// The check vocabulary (`allow`, `deny`, `audit`, `prompt`) for an
+/// outcome as the agent writes it: a canonical event's `allowed`,
+/// `blocked` or `audited`, or a decision trace's lowercased policy outcome
+/// (`blocked`, `allowedaudit`, `allowedoverride`, `pendinguser`).
+#[must_use]
+pub fn normalize_outcome(outcome: &str) -> Option<&'static str> {
+    match outcome.to_ascii_lowercase().as_str() {
+        "allow" | "allowed" | "allowedoverride" => Some("allow"),
+        "deny" | "block" | "blocked" => Some("deny"),
+        "audit" | "audited" | "allowedaudit" => Some("audit"),
+        "prompt" | "prompted" | "pendinguser" => Some("prompt"),
+        _ => None,
+    }
+}
+
+/// Adds the fields scenario checks match on to one event, keeping fields
+/// already present: the normalised `outcome`, `target_path` (from a
+/// canonical event's `file.path`, or a trace's `path`), `channel` (from
+/// `source.channel`) and `event_type`.
+fn normalize_event(mut ev: serde_json::Value) -> serde_json::Value {
+    let Some(map) = ev.as_object_mut() else {
+        return ev;
+    };
+    if let Some(outcome) = map
+        .get("outcome")
+        .and_then(|o| o.as_str())
+        .and_then(normalize_outcome)
+    {
+        map.insert("outcome".to_owned(), outcome.into());
+    }
+    if !map.contains_key("target_path") {
+        let path = map
+            .get("file")
+            .and_then(|f| f.get("path").or_else(|| f.get("path_normalised")))
+            .or_else(|| map.get("path"))
+            .cloned();
+        if let Some(path) = path {
+            map.insert("target_path".to_owned(), path);
+        }
+    }
+    if !map.contains_key("channel")
+        && let Some(channel) = map.get("source").and_then(|s| s.get("channel")).cloned()
+    {
+        map.insert("channel".to_owned(), channel);
+    }
+    map.entry("event_type")
+        .or_insert_with(|| "exec.decision".into());
+    ev
 }
 
 /// Collects structured diagnostic evidence into `evidence_dir`:
@@ -964,5 +1133,67 @@ fn elapsed_secs(
     )]
     {
         (micros as f64) / 1_000_000.0
+    }
+}
+
+#[cfg(test)]
+mod runtime_events_tests {
+    use super::*;
+
+    #[test]
+    fn events_come_from_the_runtime_sink_not_the_explain_store() {
+        let script = runtime_events_script();
+        assert!(script.contains(RUNTIME_EVENTS_FILE), "{script}");
+        assert!(script.contains("-Tail 1000"), "{script}");
+        assert!(
+            script.contains("throw"),
+            "a missing sink must fail: {script}"
+        );
+        assert!(!script.contains("events tail"), "{script}");
+    }
+
+    #[test]
+    fn canonical_runtime_events_are_read_with_the_agents_outcomes() {
+        // Two canonical events as the sink writes them, and a blank line.
+        let lines = concat!(
+            r#"{"event_type":"exec.decision","outcome":"blocked","file":{"path":"C:\\Users\\paluser\\AppData\\Local\\Temp\\pal-fleet-fixture.exe"}}"#,
+            "\n\n",
+            r#"{"event_type":"exec.decision","outcome":"audited","file":{"path_normalised":"%TEMP%\\a.exe"},"source":{"channel":"CodeIntegrity/Operational","event_id":3077}}"#,
+            "\n"
+        );
+        let events = parse_runtime_events(lines).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["outcome"], "deny");
+        assert!(
+            events[0]["target_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("pal-fleet-fixture.exe")
+        );
+        assert_eq!(events[1]["outcome"], "audit");
+        assert_eq!(events[1]["target_path"], "%TEMP%\\a.exe");
+        assert_eq!(events[1]["channel"], "CodeIntegrity/Operational");
+        assert!(parse_runtime_events("not json").is_err());
+        assert!(parse_runtime_events("[1]").is_err());
+        assert!(parse_runtime_events("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_agents_outcome_spellings_are_normalised() {
+        // `StoredTrace::from_trace` lowercases the policy outcome's Debug
+        // name; canonical events use snake_case.
+        for (raw, want) in [
+            ("blocked", "deny"),
+            ("Blocked", "deny"),
+            ("allowedaudit", "audit"),
+            ("audited", "audit"),
+            ("allowed", "allow"),
+            ("allowedoverride", "allow"),
+            ("pendinguser", "prompt"),
+        ] {
+            assert_eq!(normalize_outcome(raw), Some(want), "{raw}");
+        }
+        assert_eq!(normalize_outcome("ignored"), None);
+        assert_eq!(normalize_outcome("none"), None);
     }
 }

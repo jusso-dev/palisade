@@ -13,6 +13,11 @@
 //!   repository root) is not scanned. It is for the rare file that must
 //!   contain an identifier the operating system requires, such as a fixed
 //!   XML namespace. The path must exist, and the reason must not be empty.
+//! - `allow-prefix <dir>/ <reason>`: every file under `<dir>/` is exempt from
+//!   general vendor-name checks on path and contents (for platform-specific
+//!   hosting IaC and branded deployment documentation). Hard-forbidden build
+//!   service terms (`crate::workflows::FORBIDDEN_TERM_DIGESTS`) remain checked
+//!   on every path and file unconditionally.
 //! - blank lines and lines starting with `#`.
 //!
 //! Every tracked and untracked-but-not-ignored file is scanned, and so is
@@ -40,6 +45,9 @@ pub struct List {
     pub terms: Vec<(usize, String)>,
     /// Paths that are not scanned, with the line they were allowed on.
     pub allowed: Vec<(String, usize)>,
+    /// Directory prefixes exempt from general vendor-name checks (still subject
+    /// to hard-forbidden build service digests), with the line they were declared on.
+    pub allowed_prefixes: Vec<(String, usize)>,
 }
 
 /// Parses [`LIST_PATH`]. Errors name the line.
@@ -81,8 +89,18 @@ pub fn parse_list(source: &str) -> Result<List, Vec<String>> {
             (Some("allow"), _, _) => {
                 errors.push(format!("{at}: expected `allow <path> <reason>`"));
             }
+            (Some("allow-prefix"), Some(prefix), Some(reason))
+                if prefix.ends_with('/') && prefix.len() > 1 && !reason.trim().is_empty() =>
+            {
+                list.allowed_prefixes.push((prefix.to_owned(), number));
+            }
+            (Some("allow-prefix"), _, _) => {
+                errors.push(format!(
+                    "{at}: expected `allow-prefix <dir>/ <reason>`"
+                ));
+            }
             _ => errors.push(format!(
-                "{at}: expected `term <length> <sha256>` or `allow <path> <reason>`"
+                "{at}: expected `term <length> <sha256>`, `allow <path> <reason>`, or `allow-prefix <dir>/ <reason>`"
             )),
         }
     }
@@ -195,18 +213,38 @@ pub fn check(root: &Path, files: &[String], list: &List) -> Result<Vec<String>, 
             ));
         }
     }
+    let hard_forbidden: Vec<(usize, String)> = crate::workflows::FORBIDDEN_TERM_DIGESTS
+        .iter()
+        .map(|&(len, digest)| (len, digest.to_owned()))
+        .collect();
+    for (prefix, line) in &list.allowed_prefixes {
+        if !files.iter().any(|p| p.starts_with(prefix.as_str())) {
+            violations.push(format!(
+                "{LIST_PATH}:{line}: `allow-prefix {prefix}`: no matching files in the repository"
+            ));
+        }
+    }
     for path in files {
-        if !find(path.as_bytes(), &list.terms).is_empty() {
+        let prefix_allowed = list
+            .allowed_prefixes
+            .iter()
+            .any(|(prefix, _)| path.starts_with(prefix.as_str()));
+        let active_terms = if prefix_allowed {
+            &hard_forbidden
+        } else {
+            &list.terms
+        };
+        if !find(path.as_bytes(), active_terms).is_empty() {
             violations.push(format!(
                 "{path}: the path contains a banned term (docs/NAMING.md)"
             ));
         }
-        if allowed.contains(path.as_str()) {
+        if !prefix_allowed && allowed.contains(path.as_str()) {
             continue;
         }
         let bytes =
             std::fs::read(root.join(path)).map_err(|e| format!("cannot read {path}: {e}"))?;
-        for line in find(&bytes, &list.terms) {
+        for line in find(&bytes, active_terms) {
             violations.push(format!(
                 "{path}:{line}: banned vendor or product name; use the neutral term from docs/NAMING.md"
             ));

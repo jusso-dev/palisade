@@ -36,6 +36,10 @@ use palisade_console::pages::dashboard::{DashboardView, render_dashboard_page};
 use palisade_console::pages::events::{EventsSearchView, ExecutionEventRow, render_events_page};
 use palisade_console::pages::files::{FileRow, render_files_list_page};
 use palisade_console::pages::login::{LoginView, render_login_page};
+use palisade_console::pages::osquery::{
+    LiveQueryRow, NodeResultView, OsqueryNodeRow, OsqueryView, QueryResultView, SavedQueryRow,
+    TargetOption, render_osquery_page,
+};
 use palisade_console::pages::policies::{
     MessageDesignerView, PolicySummaryRow, render_message_designer_page, render_policies_list_page,
 };
@@ -68,6 +72,8 @@ use crate::mgmt::routes::{
 };
 
 /// Cookie name used for pre-login double-submit CSRF verification on `POST /login`.
+mod reports;
+
 const LOGIN_CSRF_COOKIE: &str = "palisade_login_csrf";
 
 /// Mounts all server-rendered `palisade-console` HTML pages and hashed static
@@ -81,11 +87,18 @@ pub fn router(state: MgmtState) -> Router {
         .route("/computers", get(console_computers))
         .route("/policies", get(console_policies))
         .route("/files", get(console_files))
+        .route("/osquery", get(console_osquery))
+        .route("/osquery/run", post(console_osquery_run))
         .route("/events", get(console_events))
         .route("/approvals", get(console_approvals))
         .route("/settings", get(console_settings))
         .route("/messages", get(console_messages))
         .route("/branding", get(console_branding))
+        .route("/reports", get(console_reports_root))
+        .route("/reports/executive", get(reports::console_report_executive))
+        .route("/reports/readiness", get(reports::console_report_readiness))
+        .route("/reports/agents", get(reports::console_report_agents))
+        .route("/reports/e8", get(reports::console_report_e8))
         .route("/static/{hash}/{file}", get(static_hashed_asset))
         .route("/assets/{file}", get(assets_file))
         .layer(middleware::from_fn_with_state(
@@ -230,6 +243,12 @@ fn build_console_context(
         .lockdown_status(tenant_id)
         .filter(|l| l.active)
         .map(|l| format!("Emergency lockdown active: {}", l.reason));
+    // Overdue ruleset reviews (#211) share the alert banner slot.
+    let governance_banner = crate::governance::routes::console_banner(state, tenant_id);
+    let lockdown_banner = match (lockdown_banner, governance_banner) {
+        (Some(l), Some(g)) => Some(format!("{l}. {g}")),
+        (l, g) => l.or(g),
+    };
     let locale = query_params
         .get("locale")
         .cloned()
@@ -672,6 +691,10 @@ async fn console_dashboard(
     html_response(StatusCode::OK, render_dashboard_page(&ctx, &view))
 }
 
+async fn console_reports_root() -> Response {
+    Redirect::to("/reports/executive").into_response()
+}
+
 async fn console_computers(
     State(state): State<MgmtState>,
     headers: HeaderMap,
@@ -865,6 +888,220 @@ async fn console_files(
         StatusCode::OK,
         render_files_list_page(&ctx, &pql_query, &files),
     )
+}
+
+fn unix_rfc3339(secs: i64) -> String {
+    jiff::Timestamp::from_second(secs)
+        .map(|t| t.to_string())
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+fn osquery_view(
+    state: &MgmtState,
+    tenant_id: &str,
+    selected: Option<&str>,
+    flash: Option<(String, String)>,
+) -> OsqueryView {
+    use crate::mgmt::osquery::{OsqueryDistributedQuery, device_label};
+
+    let computers = state.groups.list_computers(tenant_id);
+    state.osquery.refresh_mappings(tenant_id, &computers);
+    let computer_name = |id: Option<&str>| {
+        id.and_then(|id| computers.iter().find(|c| c.id == id))
+            .map(|c| c.hostname.clone())
+    };
+    let nodes = state.osquery.list_nodes(tenant_id);
+    let row = |q: &OsqueryDistributedQuery| LiveQueryRow {
+        id: q.id.clone(),
+        name: q.name.clone(),
+        targets: q.target_summary.clone(),
+        progress: format!("{} / {}", q.results.len(), q.target_node_ids.len()),
+        status: q.status.as_str().to_owned(),
+        created_by: q.created_by.clone(),
+        created_at: unix_rfc3339(q.created_at_unix_secs),
+    };
+    let selected = selected
+        .and_then(|id| state.osquery.get_query(tenant_id, id))
+        .map(|q| QueryResultView {
+            query: row(&q),
+            sql: q.sql.clone(),
+            nodes: q
+                .results
+                .iter()
+                .map(|(node_id, r)| {
+                    let node = nodes.iter().find(|n| &n.id == node_id);
+                    let columns: Vec<String> = r
+                        .rows
+                        .iter()
+                        .flat_map(|row| row.keys().cloned())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    NodeResultView {
+                        node: node.map_or_else(|| node_id.clone(), device_label),
+                        computer: computer_name(node.and_then(|n| n.computer_id.as_deref())),
+                        status: r.status,
+                        message: r.message.clone(),
+                        rows: r
+                            .rows
+                            .iter()
+                            .take(500)
+                            .map(|row| {
+                                columns
+                                    .iter()
+                                    .map(|c| row.get(c).cloned().unwrap_or_default())
+                                    .collect()
+                            })
+                            .collect(),
+                        columns,
+                        row_count: r.row_count,
+                        evidence_items: r.evidence_items,
+                    }
+                })
+                .collect(),
+        });
+    OsqueryView {
+        nodes: nodes
+            .iter()
+            .map(|n| OsqueryNodeRow {
+                id: n.id.clone(),
+                hostname: n.hostname.clone(),
+                hardware_uuid: n.hardware_uuid.clone(),
+                computer: computer_name(n.computer_id.as_deref()),
+                version: format!(
+                    "{} {}",
+                    n.platform.as_deref().unwrap_or(""),
+                    n.osquery_version.as_deref().unwrap_or("")
+                )
+                .trim()
+                .to_owned(),
+                last_seen: unix_rfc3339(n.last_seen_at_unix_secs),
+                revoked: n.revoked,
+            })
+            .collect(),
+        saved: state
+            .osquery
+            .list_saved(tenant_id)
+            .into_iter()
+            .map(|q| SavedQueryRow {
+                id: q.id,
+                name: q.name,
+                description: q.description,
+                sql: q.sql,
+                built_in: q.built_in,
+            })
+            .collect(),
+        groups: state
+            .groups
+            .list_groups(tenant_id)
+            .into_iter()
+            .map(|g| TargetOption {
+                id: g.id,
+                label: g.name,
+            })
+            .collect(),
+        recent: state
+            .osquery
+            .list_queries(tenant_id)
+            .iter()
+            .take(50)
+            .map(row)
+            .collect(),
+        selected,
+        flash,
+    }
+}
+
+async fn console_osquery(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw_q): RawQuery,
+) -> Response {
+    let principal = match require_console_page(&state, &headers, "/osquery", "osquery.view") {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let q = parse_query_map(raw_q.as_deref());
+    let selected = q.get("query").cloned();
+    let ctx = build_console_context(
+        &state,
+        &principal,
+        &headers,
+        "/osquery",
+        vec![Breadcrumb::current("Live Queries")],
+        q,
+    );
+    let view = osquery_view(&state, &principal.acting_tenant, selected.as_deref(), None);
+    html_response(StatusCode::OK, render_osquery_page(&ctx, &view))
+}
+
+/// Queues a live query from the console form (CSRF double-submit, `osquery.query`).
+async fn console_osquery_run(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match require_console_page(&state, &headers, "/osquery", "osquery.query") {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let form = parse_form_fields(&body);
+    let csrf_cookie = extract_cookie_from_headers(&headers, CSRF_COOKIE_NAME);
+    let csrf_ok = matches!(
+        (csrf_cookie, form.get("csrf_token")),
+        (Some(a), Some(b)) if !a.is_empty() && ct_eq(a.as_bytes(), b.as_bytes())
+    );
+    if !csrf_ok {
+        return problem_resp(
+            StatusCode::FORBIDDEN,
+            "csrf-invalid",
+            "Forbidden",
+            "missing or invalid CSRF token on the live query form",
+        );
+    }
+    let pick = |k: &str, none: &str| {
+        form.get(k)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty() && v != none)
+    };
+    let saved = pick("saved_query_id", "custom");
+    let req = crate::mgmt::osquery::LiveQueryRequest {
+        sql: if saved.is_none() {
+            pick("sql", "")
+        } else {
+            None
+        },
+        saved_query_id: saved,
+        node_ids: pick("node_id", "all").into_iter().collect(),
+        group_ids: pick("group_id", "none").into_iter().collect(),
+        ..Default::default()
+    };
+    let outcome = crate::mgmt::osquery::queue_live_query(&state, &principal, &headers, req).await;
+    match outcome {
+        Ok(q) => Redirect::to(&format!("/osquery?query={}", q.id)).into_response(),
+        Err(res) => {
+            let status = res.status();
+            let detail = match res.extensions().get::<crate::problem::Problem>() {
+                Some(p) => p.detail.clone(),
+                None => "the live query was not queued".to_owned(),
+            };
+            let ctx = build_console_context(
+                &state,
+                &principal,
+                &headers,
+                "/osquery",
+                vec![Breadcrumb::current("Live Queries")],
+                BTreeMap::new(),
+            );
+            let view = osquery_view(
+                &state,
+                &principal.acting_tenant,
+                None,
+                Some((detail, "danger".to_owned())),
+            );
+            html_response(status, render_osquery_page(&ctx, &view))
+        }
+    }
 }
 
 async fn console_events(
@@ -1599,6 +1836,8 @@ mod tests {
             applied_revisions: BTreeMap::new(),
             mode: EnforcementMode::Enforce,
             disabled: false,
+            hardware_uuid: None,
+            hardware_serial: None,
         });
 
         let app = full_admin_router(state.clone());
@@ -1648,6 +1887,10 @@ mod tests {
             "/settings",
             "/messages",
             "/branding",
+            "/reports/executive",
+            "/reports/readiness",
+            "/reports/agents",
+            "/reports/e8",
         ] {
             let res = app
                 .clone()
@@ -1678,6 +1921,12 @@ mod tests {
             .unwrap();
             if path == "/computers" {
                 assert!(html.contains("WS-LIVE-01"), "live computer missing");
+            }
+            if path == "/reports/e8" {
+                assert!(html.contains("ISM-0843"), "posture grid missing");
+            }
+            if path == "/reports/agents" {
+                assert!(html.contains("Windows 11 Enterprise"), "live OS missing");
             }
         }
 
@@ -2354,5 +2603,153 @@ mod tests {
             queries[0].status,
             crate::mgmt::osquery::DistributedQueryStatus::Completed
         );
+    }
+    #[tokio::test]
+    async fn console_osquery_page_runs_audited_live_queries_with_csrf_and_rbac() {
+        let state = MgmtState::for_tests();
+        let root_tid = state.root_tenant_id.to_string();
+        seed_user_with_role(
+            &state,
+            &root_tid,
+            "osqadmin",
+            "osquery-admin-pass-14+",
+            "builtin:super_admin",
+        );
+        seed_user_with_role(
+            &state,
+            &root_tid,
+            "viewer",
+            "osquery-viewer-pass-14+",
+            "builtin:read_only",
+        );
+        state
+            .osquery
+            .register_enroll_secret(&root_tid, "osquery-tenant-secret-123456");
+        let app = full_admin_router(state.clone());
+
+        // Enrol one node so the run form has a target.
+        let enroll = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/osquery/enroll")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "enroll_secret": "osquery-tenant-secret-123456",
+                            "host_details": { "system_info": { "uuid": "4c4c4544-0042-3510-8051-b4c04f4a3132", "hostname": "ws-osq" } }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enroll.status(), StatusCode::OK);
+
+        // Read-only role: no osquery.view, so no page.
+        let (viewer_cookie, _) =
+            login_cookie_header(&app, "viewer", "osquery-viewer-pass-14+").await;
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::get("/osquery")
+                    .header(header::COOKIE, &viewer_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let (cookie, csrf) = login_cookie_header(&app, "osqadmin", "osquery-admin-pass-14+").await;
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get("/osquery")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let html =
+            String::from_utf8(to_bytes(page.into_body(), 1 << 22).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains("ws-osq") && html.contains("Running processes"));
+        assert!(html.contains("Run live query"));
+
+        let run = |token: &str, sql: &str| {
+            let form = form_urlencoded::Serializer::new(String::new())
+                .append_pair("csrf_token", token)
+                .append_pair("saved_query_id", "custom")
+                .append_pair("sql", sql)
+                .append_pair("node_id", "all")
+                .append_pair("group_id", "none")
+                .finish();
+            Request::post("/osquery/run")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap()
+        };
+
+        let bad_csrf = app.clone().oneshot(run("wrong", "SELECT 1")).await.unwrap();
+        assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+
+        let refused = app
+            .clone()
+            .oneshot(run(&csrf, "DELETE FROM processes"))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let html = String::from_utf8(
+            to_bytes(refused.into_body(), 1 << 22)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            html.contains("read-only"),
+            "the refusal is shown on the page"
+        );
+
+        let ok = app
+            .clone()
+            .oneshot(run(&csrf, "SELECT pid, path FROM processes"))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        let location = ok.headers()[header::LOCATION].to_str().unwrap().to_owned();
+        assert!(location.starts_with("/osquery?query="));
+        let queries = state.osquery.list_queries(&root_tid);
+        assert_eq!(queries.len(), 1);
+        assert!(
+            state
+                .audit
+                .list(&root_tid, None, 1000)
+                .iter()
+                .any(|e| e.action == "osquery.live_query_queued")
+        );
+
+        let result = app
+            .clone()
+            .oneshot(
+                Request::get(&location)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(result.into_body(), 1 << 22)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("osquery advisory evidence"));
     }
 }

@@ -1,0 +1,28 @@
+# Azure Container Registry Tasks (BuildKit) definition for palisade-server.
+# Builds linux/amd64 natively inside ACR without requiring a local Docker daemon.
+#
+# Usage:
+#   az acr run \
+#     --registry "$ACR_NAME" \
+#     --resource-group "$RG_NAME" \
+#     --file deploy/azure/acr-build.yaml \
+#     --platform linux/amd64 \
+#     --set "TAG=0.1.0-$(git rev-parse --short=7 HEAD)" \
+#     --set "TARGET=distroless" \
+#     .
+version: v1.1.0
+steps:
+  - id: build-palisade-server
+    cmd: >-
+      docker build
+      --file deploy/container/Containerfile
+      --target {{.Values.TARGET}}
+      --platform linux/amd64
+      --tag {{.Run.Registry}}/palisade-server:{{.Values.TAG}}
+      --label org.opencontainers.image.revision={{.Run.ID}}
+      .
+    env:
+      - DOCKER_BUILDKIT=1
+  - id: push-palisade-server
+    push:
+      - "{{.Run.Registry}}/palisade-server:{{.Values.TAG}}"

@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: palisade
+
+resources:
+  - ../../kubernetes/base
+  - contour-httpproxy.yaml
+  - cert-manager-certificates.yaml
+  - vsphere-postgres-statefulset.yaml
+  - antrea-networkpolicy.yaml
+  - velero-backup-schedule.yaml
+
+patches:
+  - target:
+      kind: Deployment
+      name: palisade-server
+    patch: |-
+      - op: add
+        path: /spec/template/spec/imagePullSecrets
+        value:
+          - name: harbor-registry-pull

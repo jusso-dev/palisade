@@ -4,6 +4,17 @@
 
 Enumerations, identifiers and string formats used by the [Palisade policy document](index.md).
 
+## AdminRemovalMode
+
+What the agent does about members of the local privileged groups.
+
+| Value | Meaning |
+|---|---|
+| `off` | Nothing. The default. |
+| `report_only` | Work out the exact change list for the device and report it, without changing anything (dry run, the "backup report"). |
+| `remove_once` | Remove the members once, then only report until the policy changes. |
+| `enforce` | Remove the members on agent start, on policy apply, on group-change events and every `sweep_minutes`. |
+
 ## AdvancedValue
 
 A scalar value in `advanced`.
@@ -64,6 +75,16 @@ through the recommendation guardrails (#69, #75).
 | `never` | Learned items enter the review queue only; never auto-promoted (the default). |
 | `daily` | Eligible learned items that pass every `#75` guardrail are promoted once per day. |
 | `on_window_end` | Eligible learned items that pass every `#75` guardrail are promoted when the learning window ends. |
+
+## BuiltinAdmin
+
+What happens to the built-in Administrator account (RID 500). It is
+never removed from `Administrators`.
+
+| Value | Meaning |
+|---|---|
+| `keep` | Leave it as it is. The default. |
+| `disable` | Disable it, but only when the agent verifies a recovery path: an OS-native local administrator password solution is configured, or a preserved directory principal stays in `Administrators`. Otherwise it is kept and the sweep reports why. |
 
 ## Cadence
 
@@ -256,6 +277,16 @@ How serious an event is (#16).
 | `medium` | Medium. |
 | `high` | High. |
 | `critical` | Critical. |
+
+## FeatureMode
+
+How a feature runs (#108).
+
+| Value | Meaning |
+|---|---|
+| `off` | Not applied. |
+| `audit` | Violations are reported, nothing is blocked or terminated. For `kill_on_ban` this is report-only. |
+| `enforce` | Violations are blocked, or the process is terminated. |
 
 ## Field
 
@@ -502,6 +533,44 @@ Whether a decision produces a local event.
 | `sampled` | A sample of decisions produces events. |
 | `never` | No event. |
 
+## Managed
+
+A setting that Palisade either leaves alone or turns on (#101).
+
+| Value | Meaning |
+|---|---|
+| `unmanaged` | Not managed by Palisade. |
+| `enabled` | Enforced on. |
+
+## MemberAction
+
+What happens to a member that is removed from a privileged group.
+
+| Value | Meaning |
+|---|---|
+| `remove` | Remove it from the group only. |
+| `move_to_users` | Remove it, and make sure every removed local or directory user is a member of `Users`, so it can still sign in interactively. The default. |
+
+## MemoryFeature
+
+One memory-protection feature (#108).
+
+| Value | Meaning |
+|---|---|
+| `nx_enforce` | Data pages (stack and heap) cannot execute. |
+| `force_relocate_images` | Rebase images that opted out of address randomisation, and refuse images without relocations. |
+| `bottom_up_randomisation` | Randomise stack and heap bases. |
+| `high_entropy` | High-entropy (64-bit) randomisation of stack and heap bases. |
+| `control_flow_guard` | Control-flow integrity checks on indirect calls. |
+| `shellcode_api_guard` | Block sensitive API calls from private executable memory. |
+| `dynamic_code_prohibit` | Block creation of new executable memory. Opt-in per process: it breaks just-in-time compilers. |
+| `signed_images_only` | Only images signed by the OS vendor or its app store may load. Opt-in per process. |
+| `block_remote_images` | Images may not load from remote (network) locations. |
+| `block_low_integrity_images` | Images with a low mandatory integrity label may not load. |
+| `child_process_block` | The process may not create children. Opt-in per process. |
+| `image_hijack_detect` | Verify a listed parent's child maps the image it asked for. |
+| `kill_on_ban` | Terminate processes running, or that loaded, a newly banned image. |
+
 ## MeteredPolicy
 
 Upload behavior on a metered network.
@@ -544,6 +613,16 @@ Whether the user is shown a notification (#11).
 The class of object being evaluated. Scripts are `script.<kind>`.
 
 Values: `executable`, `library`, `driver`, `script.powershell`, `script.batch`, `script.cmd`, `script.vbscript`, `script.jscript`, `script.wsf`, `script.wsc`, `script.python`, `script.java`, `script.reg`, `script.other`, `installer`, `compiled_html`, `html_application`, `control_panel_applet`, `packaged_app`, `command`, `com_object`.
+
+## OfficeMacroPolicyMode
+
+How the agent treats `office_macro_policy` (#101).
+
+| Value | Meaning |
+|---|---|
+| `off` | Neither read nor written. |
+| `audit_only` | Report drift from the desired values without writing them. |
+| `enforce` | Write the desired values into each user's policy hive at logon. |
 
 ## OnBattery
 
@@ -632,6 +711,16 @@ OS script-logging posture (`scripts.os_logging.mode`, #97).
 | `audit_only` | Audit current OS script-logging compliance without modifying registry keys. |
 | `enforce` | Actively configure and verify OS script-logging registry keys (ISM-1623, default). |
 
+## PackagerPrompt
+
+OLE package activation prompt (`packager_prompt`, #101, ISM-1542).
+
+| Value | Meaning |
+|---|---|
+| `unmanaged` | Not managed by Palisade. |
+| `prompt` | Prompt before activating an OLE package (value 1). |
+| `disallow` | Never activate OLE packages (value 2). |
+
 ## Pin
 
 `latest` (the newest version) or one version number.
@@ -691,6 +780,25 @@ Which `priority` number wins.
 | `lower_wins` | The lowest number wins. The default. |
 | `higher_wins` | The highest number wins. |
 
+## PrivilegedGroup
+
+A well-known local privileged group, named by role so it matches on
+every language edition of the OS.
+
+| Value | Meaning |
+|---|---|
+| `administrators` | `BUILTIN\Administrators` (`S-1-5-32-544`). |
+| `power_users` | `BUILTIN\Power Users` (`S-1-5-32-547`). |
+| `account_operators` | `BUILTIN\Account Operators` (`S-1-5-32-548`). |
+| `server_operators` | `BUILTIN\Server Operators` (`S-1-5-32-549`). |
+| `print_operators` | `BUILTIN\Print Operators` (`S-1-5-32-550`). |
+| `backup_operators` | `BUILTIN\Backup Operators` (`S-1-5-32-551`). |
+| `ras_and_ias_servers` | `BUILTIN\RAS and IAS Servers` (`S-1-5-32-553`). |
+| `network_configuration_operators` | `BUILTIN\Network Configuration Operators` (`S-1-5-32-556`). |
+| `remote_desktop_users` | `BUILTIN\Remote Desktop Users` (`S-1-5-32-555`). |
+| `hyper_v_administrators` | `BUILTIN\Hyper-V Administrators` (`S-1-5-32-578`). |
+| `remote_management_users` | `BUILTIN\Remote Management Users` (`S-1-5-32-580`). |
+
 ## PromptOption
 
 An answer the user may give to a prompt.
@@ -701,6 +809,16 @@ An answer the user may give to a prompt.
 | `allow_always_local` | Run it, and approve its hash on this device (`crate::unknown::LocalApproval`). The approval is uploaded for review, and is temporary for objects from the internet, removable media or a network. |
 | `request_approval` | Do not run it, and ask an administrator to approve it (#11). |
 | `block` | Do not run it. |
+
+## ProtectionMode
+
+Who may add members to the protected groups.
+
+| Value | Meaning |
+|---|---|
+| `off` | No protection. The default. |
+| `elevated_apps` | Processes elevated by Palisade, or running in a session-admin grant (#158), may not add members: their additions are reverted. |
+| `everyone_except_preserved` | Every addition is reverted, also by real administrators, unless the actor is preserved in `admin_removal.preserve` or uses a support token. |
 
 ## PsScriptBlockLoggingMode
 
@@ -854,6 +972,18 @@ Per-script-type mode override (`script_control.types[<id>].mode`, #92).
 | `audit` | Audit this script type (never stricter than the master mode). |
 | `enforce` | Enforce this script type when the master switch is also `enforce`. |
 
+## SensitiveApi
+
+A sensitive API call `shellcode_api_guard` checks the origin of.
+
+| Value | Meaning |
+|---|---|
+| `process_create` | Creating a process. |
+| `remote_thread_create` | Creating a thread in another process. |
+| `file_delete` | Deleting a file. |
+| `file_write` | Writing a file. |
+| `image_map` | Mapping an image section. |
+
 ## SessionType
 
 How a session was started.
@@ -902,6 +1032,16 @@ compares (#31).
 | `cn` | The common name. |
 | `o` | The organisation. |
 | `full_dn` | The whole distinguished name, as RFC 4514 writes it. |
+
+## SubsystemProcessMode
+
+Policy for Linux-subsystem and pico processes, which native formats cannot control (#111).
+
+| Value | Meaning |
+|---|---|
+| `allow` | Subsystem processes run; the decision still goes through the agent's rules. |
+| `audit` | Subsystem processes run and every start is recorded as `would_block`. |
+| `deny` | Subsystem process creation fails with `STATUS_ACCESS_DENIED`. |
 
 ## TamperLevel
 
@@ -1031,6 +1171,17 @@ Type: string; format `date`.
 A UUID version 7 in canonical lowercase form.
 
 Type: string; matches `^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`.
+
+## VbaWarnings
+
+VBA macro notification setting (`vba_warnings`, #101).
+
+| Value | Meaning |
+|---|---|
+| `unmanaged` | Not managed by Palisade. |
+| `disable_all` | Disable all macros without notification (value 4). |
+| `disable_except_signed` | Disable all macros except digitally signed macros (value 3). |
+| `disable_with_notification` | Disable all macros with notification (value 2). |
 
 ## VdiIdentityMode
 

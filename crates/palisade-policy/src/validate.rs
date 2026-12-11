@@ -18,9 +18,11 @@ mod actions;
 mod catch_all;
 mod lifecycle;
 pub(crate) use lifecycle::{governance_mode, governance_problems};
+mod memory;
 mod mode;
 mod perf;
 mod precedence;
+mod privilege;
 mod scope;
 mod scripts;
 mod unknown;
@@ -248,6 +250,10 @@ error_codes! {
     LogonGraceEnabled => "logon_grace_enabled" [warn],
     /// Script control settings are malformed or missing a required risk acknowledgement.
     InvalidScriptSettings => "invalid_script_settings",
+    /// Memory protection settings are malformed (#108).
+    InvalidMemoryProtection => "invalid_memory_protection",
+    /// A memory protection setting is risky or has no effect (#108).
+    MemoryProtectionAdvice => "memory_protection_advice" [warn],
     /// A custom script type overlaps an extension owned by a built-in script type.
     CustomScriptTypeExtensionOverlap => "custom_script_type_extension_overlap" [warn],
     /// A script allow rule pins a publisher/issuer/root without product, leaf thumbprint, or hash (ISM-1471).
@@ -258,6 +264,16 @@ error_codes! {
     RawPowerShellParamMatch => "raw_powershell_param_match" [warn],
     /// A permitting rule discriminates a script host solely via command line or module name.
     CmdlineOnlyAllow => "cmdline_only_allow" [warn],
+    /// An `admin_removal`, `privileged_groups` or `admin_hygiene` setting is malformed (#161).
+    InvalidPrivilegeSettings => "invalid_privilege_settings",
+    /// Removal or protection leaves only the built-in administrator as a recovery principal (#161).
+    PrivilegeNoRecoveryPrincipal => "privilege_no_recovery_principal" [warn],
+    /// `builtin_admin: disable` applies only once the agent verifies a recovery path (#161).
+    BuiltinAdminDisableNeedsRecovery => "builtin_admin_disable_needs_recovery" [warn],
+    /// `restore_on_uninstall` gives standing admin rights back when the agent is removed (#161).
+    RestoreOnUninstall => "restore_on_uninstall" [warn],
+    /// A preserved principal lacks a justification, owner or review date (ISM-1647, #161).
+    PreservedPrincipalUnreviewed => "preserved_principal_unreviewed" [warn],
 }
 
 impl fmt::Display for ErrorCode {
@@ -481,6 +497,8 @@ impl Validator {
         self.lifecycle(doc);
         self.perf_and_exclusions(doc);
         self.scripts(doc);
+        self.privilege(doc);
+        self.memory_protection(doc);
         if policy.precedence_model == PrecedenceModel::AllowWins {
             self.push(
                 ErrorCode::AllowWinsNotRecommended,

@@ -251,6 +251,12 @@
   /* Confirmation dialogs & typed confirmations */
   function bindModalsAndConfirmations() {
     document.addEventListener("click", function (ev) {
+      var printBtn = ev.target.closest("[data-print]");
+      if (printBtn) {
+        ev.preventDefault();
+        window.print();
+        return;
+      }
       var openBtn = ev.target.closest("[data-open-modal]");
       if (openBtn) {
         ev.preventDefault();

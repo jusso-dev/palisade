@@ -175,7 +175,10 @@ impl AgentService for Service {
                 kind: Kind::PolicyAvailable as i32,
             }));
         }
+        // The device counts as `online` while this task holds the stream (#239).
+        let connected = svc.push_streams.open(device.device);
         tokio::spawn(async move {
+            let _connected = connected;
             loop {
                 let kind = tokio::select! {
                     () = tx.closed() => return,

@@ -20,6 +20,7 @@ mod devcontainer;
 mod dist;
 mod docs;
 mod e2e;
+mod fleet;
 mod fuzz;
 mod fuzz_locks;
 mod help;
@@ -197,6 +198,7 @@ fn main() -> ExitCode {
         C::Golden { update } => golden(update),
         C::Fuzz(args) => run_fuzz(&args.to_words()),
         C::Vm(command) => run_vm(command),
+        C::Fleet(command) => run_fleet(command),
         C::GenFileidFixtures(args) => gen_fileid_fixtures(&args),
         C::E2e { events_out } => match e2e::run(&workspace_root(), events_out.as_deref()) {
             Ok(summary) => {
@@ -525,6 +527,120 @@ fn gen_fileid_fixtures(args: &cli::GenFileidFixturesArgs) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `cargo xtask fleet`: see `src/fleet/mod.rs`.
+fn run_fleet(command: cli::FleetCommand) -> ExitCode {
+    use cli::FleetCommand as F;
+    let root = workspace_root();
+    let done = |result: Result<(String, bool), String>| match result {
+        Ok((text, true)) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Ok((text, false)) => {
+            println!("{text}");
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("fleet: error: {error}");
+            ExitCode::FAILURE
+        }
+    };
+    match command {
+        F::Up(args) => done(fleet_up_options(args).and_then(|opts| {
+            let state = fleet::lab::up(&root, &opts)?;
+            Ok((
+                format!(
+                    "fleet up: {} VM(s) on `{}`{}; state in {}",
+                    state.members.len(),
+                    state.network,
+                    state
+                        .up_seconds
+                        .map(|s| format!(", all online in {s:.1} s"))
+                        .unwrap_or_default(),
+                    opts.lab.display()
+                ),
+                true,
+            ))
+        })),
+        F::Status(lab) => done(fleet::lab::status(&lab.lab)),
+        F::Exec { scenario, lab, msi } => done(
+            fleet::lab::find_scenario(&root, &scenario).and_then(|spec| {
+                let (report, ok) = fleet::lab::exec(&lab.lab, &spec, msi.as_deref(), None)?;
+                let md = std::fs::read_to_string(&report).unwrap_or_default();
+                let _ = write_step_summary(&md);
+                Ok((
+                    format!(
+                        "{md}
+Report: {}",
+                        report.display()
+                    ),
+                    ok,
+                ))
+            }),
+        ),
+        F::Down { lab, keep } => done(fleet::lab::down(&lab.lab, keep).map(|s| (s, true))),
+        F::ConsoleCheck(a) => done(
+            fleet::lab::console_options(
+                &a.lab.lab,
+                a.server,
+                a.token_file,
+                a.ca_file,
+                a.group,
+                a.expect,
+                a.sla,
+            )
+            .and_then(|opts| fleet::lab::console_check(&opts))
+            .map(|(path, ok)| (format!("Report: {}", path.display()), ok)),
+        ),
+        F::Smoke { count, out } => done(fleet::lab::smoke(&root, count, &out).map(|s| (s, true))),
+    }
+}
+
+fn fleet_up_options(args: Box<cli::FleetUpArgs>) -> Result<fleet::lab::UpOptions, String> {
+    let args = *args;
+    use palisade_vmtest::backend::{BackendKind, VmArch};
+    use palisade_vmtest::image::GuestOs;
+    let os = args
+        .os
+        .iter()
+        .map(|o| GuestOs::parse(o.trim()).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let bind = args
+        .bind
+        .map(|b| {
+            b.parse()
+                .map_err(|_| format!("--bind `{b}` is not an IP address"))
+        })
+        .transpose()?;
+    Ok(fleet::lab::UpOptions {
+        count: args.count,
+        os,
+        arch: VmArch::parse(&args.arch).map_err(|e| e.to_string())?,
+        server: fleet::ServerChoice::parse(&args.server)?,
+        network: fleet::NetworkProfile::parse(&args.network)?,
+        bridge: args.bridge,
+        bind,
+        server_name: args.server_name,
+        token_file: args.token_file,
+        code_file: args.code_file,
+        ca_pin_file: args.ca_pin_file,
+        ca_file: args.ca_file,
+        group: args.group,
+        allow_egress: fleet::network::parse_cidrs(&args.allow_egress)?,
+        msi: args.msi,
+        backend: args
+            .backend
+            .as_deref()
+            .map_or_else(|| Ok(BackendKind::host_default()), BackendKind::parse)
+            .map_err(|e| e.to_string())?,
+        store: args.store,
+        guest_bootstrap: args.guest_bootstrap,
+        timeout: std::time::Duration::from_secs(args.timeout),
+        memory_mib: args.memory_mib,
+        lab: args.lab.lab,
+    })
 }
 
 /// `cargo xtask vm`: see `src/vm/mod.rs`.

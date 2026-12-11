@@ -1,0 +1,9 @@
+domain,categories
+# Example category data for the CSV category provider (#184).
+# Palisade bundles no category data; supply your own list in this format:
+# one `domain,category[;category...]` per line. A domain covers every name
+# under it, and the most specific listed domain wins.
+example.com,example;documentation
+news.example.com,news
+games.example.net,games
+video.example.org,streaming;media

@@ -1,0 +1,10 @@
+resource_group_name   = "rg-palisade-prod"
+location              = "australiaeast"
+environment_name      = "prod"
+image                 = "palisadeprodacr000000.azurecr.io/palisade-server@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+admin_public_hostname = "palisade-admin.corp.example"
+agent_public_hostname = "palisade-agent.corp.example"
+tls_profile           = "asd-strict"
+postgres_sku_name     = "GP_Standard_D2ds_v4"
+internal_ingress_only = true
+log_retention_days    = 365

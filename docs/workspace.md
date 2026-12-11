@@ -26,8 +26,8 @@ and the workspace `[lints]`, and takes every dependency from `[workspace.depende
 
 ## Dependency directions
 
-`core` ← `fileid` ← `policy` ← `proto` ← {`agent`, `server`, `cli`, `tray`}. `console` may use only
-`proto`, and `driver` only `core` without `std`. `policy` never reaches `tokio`, `reqwest`,
+`core` ← `fileid` ← `policy` ← `proto` ← {`agent`, `server`, `cli`, `tray`, `osquery-ext`}.
+`console` may use only `proto`, and `driver` only `core` without `std`. `policy` never reaches `tokio`, `reqwest`,
 `windows` or `windows-sys`, and `agent` never reaches a server or database stack. Enforced by
 `cargo xtask check-deps`.
 

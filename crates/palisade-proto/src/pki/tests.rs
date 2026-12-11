@@ -256,6 +256,14 @@ fn domain_prefixes_are_distinct_and_nul_terminated() {
             Domain::Catalogue.signed_by(p),
             p == KeyPurpose::ContentSigning
         );
+        assert_eq!(
+            Domain::Attestation.signed_by(p),
+            p == KeyPurpose::ContentSigning
+        );
+        assert_eq!(
+            Domain::EvidencePack.signed_by(p),
+            p == KeyPurpose::ContentSigning
+        );
     }
 }
 

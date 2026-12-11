@@ -1,0 +1,1220 @@
+# Essential Eight (ML1–ML3) and related ISM controls: the machine-readable
+# control catalogue (#208). Wording is quoted from the ISM, published by the
+# Australian Signals Directorate under CC BY 4.0; text in [brackets] replaces
+# commercial product names (docs/NAMING.md). See compliance/ATTRIBUTION.md.
+# The ISM is authoritative. Loaded and validated by
+# `palisade_server::compliance::catalogue`; `cargo test -p palisade-server`
+# fails on dangling evaluator references.
+format: palisade.compliance.catalogue.v1
+framework: e8-ism
+version: "2026.09.4-1"
+source: ISM OSCAL release 2026.09.4
+
+# `level_scope`: which asset classes each maturity level assesses. At each
+# level a control's scope is narrowed to these; `organisation` is always kept.
+# A strategy without `level_scope` assesses a control's whole scope.
+# `complete: true` means every ML1–ML3 requirement of the strategy is listed;
+# rollups of incomplete strategies are reported as such. `shared_with` lists
+# the other strategies a control is also a requirement of (the maturity model
+# repeats the event logging and incident response controls).
+strategies:
+  - id: application_control
+    title: "Application control"
+    complete: true
+    level_scope:
+      ML1: [workstation]
+      ML2: [workstation, internet_facing_server]
+      ML3: [workstation, internet_facing_server, non_internet_facing_server]
+  - id: uah
+    title: "User application hardening"
+    complete: true
+  - id: macros
+    title: "Configure macro settings"
+    complete: true
+  - id: rap
+    title: "Restrict administrative privileges"
+    complete: true
+  - id: patching
+    title: "Patching"
+    complete: false
+  - id: logging
+    title: "Event logging"
+    complete: true
+  - id: os_hardening
+    title: "Operating system hardening"
+    complete: true
+
+evaluators:
+  - id: coverage.enforcement
+    kind: coverage_query
+    cadence: hourly
+    description: "Hosts of the asset class have a healthy agent enforcing application control (#209)."
+  - id: coverage.user_profile_locations
+    kind: coverage_query
+    cadence: hourly
+    description: "User profile and temporary folders are covered by default-deny (#209)."
+  - id: coverage.other_locations
+    kind: coverage_query
+    cadence: hourly
+    description: "Locations other than user profile and temporary folders are covered (#209)."
+  - id: coverage.object_types
+    kind: coverage_query
+    cadence: hourly
+    description: "Every executable content type has an enforcing mode (#209)."
+  - id: coverage.driver_control
+    kind: coverage_query
+    cadence: hourly
+    description: "Driver load control is active (#209)."
+  - id: coverage.blocklist_versions
+    kind: coverage_query
+    cadence: hourly
+    description: "The active recommended block rules and vulnerable driver blocklist versions are current (#209)."
+  - id: coverage.agent_self_protection
+    kind: coverage_query
+    cadence: hourly
+    description: "Agent self-protection is healthy and no bypass is active (#209)."
+  - id: coverage.asset_discovery
+    kind: coverage_query
+    cadence: daily
+    description: "The asset inventory is refreshed at least fortnightly (#209)."
+  - id: coverage.unsupported_software
+    kind: coverage_query
+    cadence: daily
+    description: "Inventoried applications and operating systems are within vendor support (#209)."
+  - id: policy.recommended_blocklist
+    kind: policy_inspection
+    cadence: hourly
+    description: "The compiled policy contains the recommended block rules in the mandatory-deny tier, overriding allows."
+  - id: policy.vulnerable_driver_blocklist
+    kind: policy_inspection
+    cadence: hourly
+    description: "The compiled policy contains the vulnerable driver blocklist."
+  - id: policy.rule_identities
+    kind: policy_inspection
+    cadence: hourly
+    description: "Allow rules use hash, publisher (with product) or path identities."
+  - id: policy.path_rule_writability
+    kind: policy_inspection
+    cadence: hourly
+    description: "Path allow rules only match where unapproved users cannot write or change permissions."
+  - id: policy.script_engines
+    kind: policy_inspection
+    cadence: hourly
+    description: "Script execution engines are denied to unprivileged users."
+  - id: policy.child_process_rules
+    kind: policy_inspection
+    cadence: hourly
+    description: "Palisade rules block office suite and PDF application child processes."
+    alternate_for: [ISM-1667, ISM-1670]
+  - id: probe.legacy_browser_engine
+    kind: probe
+    cadence: hourly
+    description: "The legacy OS web browser is disabled or removed (#210)."
+  - id: probe.browser_hardening
+    kind: probe
+    cadence: hourly
+    description: "Effective web browser hardening settings (#210)."
+  - id: probe.office_attack_surface
+    kind: probe
+    cadence: hourly
+    description: "Office suite attack-surface-reduction rule state (#210)."
+  - id: probe.office_ole_packager
+    kind: probe
+    cadence: hourly
+    description: "The OLE package activation setting (#210)."
+  - id: probe.office_hardening
+    kind: probe
+    cadence: hourly
+    description: "Effective office suite hardening settings (#210)."
+  - id: probe.pdf_attack_surface
+    kind: probe
+    cadence: hourly
+    description: "PDF application attack-surface-reduction rule state (#210)."
+  - id: probe.pdf_hardening
+    kind: probe
+    cadence: hourly
+    description: "Effective PDF application hardening settings (#210)."
+  - id: probe.powershell_logging
+    kind: probe
+    cadence: hourly
+    description: "PowerShell module, script block and transcription logging settings (#210)."
+  - id: probe.powershell_protected_event_logging
+    kind: probe
+    cadence: hourly
+    description: "Protected event logging configuration (#210)."
+  - id: probe.process_creation_auditing
+    kind: probe
+    cadence: hourly
+    description: "Command-line process creation auditing (#210)."
+  - id: probe.legacy_runtime
+    kind: probe
+    cadence: hourly
+    description: "The legacy managed-code runtime is disabled or removed (#210)."
+  - id: probe.powershell_v2
+    kind: probe
+    cadence: hourly
+    description: "PowerShell 2.0 is disabled or removed (#210)."
+  - id: probe.powershell_language_mode
+    kind: probe
+    cadence: hourly
+    description: "PowerShell language mode for unprivileged users (#210)."
+  - id: probe.macro_policy
+    kind: probe
+    cadence: hourly
+    description: "Effective macro policy (#210)."
+  - id: probe.macro_trusted_locations
+    kind: probe
+    cadence: hourly
+    description: "Trusted Location ACLs (#210)."
+  - id: probe.logon_rights
+    kind: probe
+    cadence: hourly
+    description: "Logon rights separating privileged and unprivileged environments (#210)."
+  - id: probe.memory_integrity
+    kind: probe
+    cadence: hourly
+    description: "Memory integrity state (#210)."
+  - id: probe.lsa_protection
+    kind: probe
+    cadence: hourly
+    description: "LSA protection state (#210)."
+  - id: probe.credential_isolation
+    kind: probe
+    cadence: hourly
+    description: "OS credential isolation state (#210)."
+  - id: probe.remote_credential_protection
+    kind: probe
+    cadence: hourly
+    description: "OS remote credential protection configuration (#210)."
+  - id: governance.ruleset_review
+    kind: governance
+    cadence: daily
+    description: "Ruleset review campaigns completed within 12 months (#211)."
+  - id: governance.trusted_publisher_review
+    kind: governance
+    cadence: daily
+    description: "Trusted publisher list validated within 12 months (#211)."
+  - id: harness.execution
+    kind: harness_test
+    cadence: daily
+    description: "Assessor-style execution tests from user-writable locations (#213)."
+  - id: harness.blocklist
+    kind: harness_test
+    cadence: daily
+    description: "Execution tests of recommended block rule entries (#213)."
+  - id: harness.driver_load
+    kind: harness_test
+    cadence: daily
+    description: "Unapproved test driver load (#213)."
+  - id: harness.script_engines
+    kind: harness_test
+    cadence: daily
+    description: "Script engine, PowerShell 2.0 downgrade and language mode tests (#213)."
+  - id: harness.child_process
+    kind: harness_test
+    cadence: daily
+    description: "Office suite and PDF application child-process tests (#213)."
+  - id: logs.application_control_events
+    kind: log_evidence
+    cadence: hourly
+    description: "Allowed and blocked events arrive from every in-scope host (#217)."
+  - id: logs.integrity
+    kind: log_evidence
+    cadence: hourly
+    description: "Event store hash chains and signed anchors verify (#202, #217)."
+  - id: logs.timely_analysis
+    kind: log_evidence
+    cadence: daily
+    description: "Events from the asset class are triaged within the configured time (#217)."
+  - id: logs.powershell_events
+    kind: log_evidence
+    cadence: hourly
+    description: "PowerShell logging events arrive centrally (#217)."
+  - id: logs.process_creation_events
+    kind: log_evidence
+    cadence: hourly
+    description: "Process creation events with command lines arrive centrally (#217)."
+  - id: logs.privileged_access_events
+    kind: log_evidence
+    cadence: hourly
+    description: "Privileged access events arrive centrally (#217)."
+  - id: logs.account_management_events
+    kind: log_evidence
+    cadence: hourly
+    description: "Privileged account and group management events arrive centrally (#217)."
+  - id: logs.event_fields
+    kind: log_evidence
+    cadence: hourly
+    description: "Events use the canonical structured schema with the ISM-0585 fields (#217)."
+  - id: logs.time_source
+    kind: log_evidence
+    cadence: hourly
+    description: "Host clocks are synchronised (#217)."
+  - id: logs.central_facility
+    kind: log_evidence
+    cadence: hourly
+    description: "The central event store receives events promptly (#217)."
+  - id: logs.transport_encryption
+    kind: log_evidence
+    cadence: daily
+    description: "Agent-server transport uses approved encryption (#217)."
+  - id: logs.access_control
+    kind: log_evidence
+    cadence: daily
+    description: "Event reads are restricted by RBAC (#217)."
+  - id: logs.retention
+    kind: log_evidence
+    cadence: daily
+    description: "Retention keeps events searchable for at least 12 months (#217)."
+  - id: attestation.incident_response
+    kind: manual_attestation
+    cadence: daily
+    description: "Attested incident analysis, reporting and response records."
+  - id: attestation.records_retention
+    kind: manual_attestation
+    cadence: daily
+    description: "Attested records retention schedule."
+  - id: attestation.macro_review
+    kind: manual_attestation
+    cadence: daily
+    description: "Attested macro review before signing or trusting."
+  - id: attestation.privileged_accounts
+    kind: manual_attestation
+    cadence: daily
+    description: "Attested privileged account lifecycle records."
+  - id: attestation.privileged_environments
+    kind: manual_attestation
+    cadence: daily
+    description: "Attested privileged operating environment design."
+  - id: attestation.credential_management
+    kind: manual_attestation
+    cadence: daily
+    description: "Attested credential management for break glass, local administrator and service accounts."
+  - id: attestation.vulnerability_scanning
+    kind: manual_attestation
+    cadence: daily
+    description: "Attested driver vulnerability scan reports."
+
+controls:
+  - ism_id: ISM-0843
+    title: "Application control on workstations"
+    wording: "Application control is implemented on workstations."
+    strategy: application_control
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "On a sample of workstations, attempt to run a benign test executable as a standard user from a user-writable folder; confirm it is blocked and the block is logged."
+    product_role: enforce
+    evaluators: [coverage.enforcement, harness.execution]
+  - ism_id: ISM-1870
+    title: "User profiles and temporary folders covered"
+    wording: "Application control is applied to user profiles and temporary folders used by operating systems, web browsers and email clients."
+    strategy: application_control
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Run benign test files of each executable content type from user profile and temporary folders used by the operating system, web browsers and email clients; confirm each is blocked."
+    product_role: enforce
+    evaluators: [coverage.user_profile_locations, harness.execution]
+  - ism_id: ISM-1657
+    title: "Executable content restricted to an approved set"
+    wording: "Application control restricts the execution of executables, libraries, scripts, installers, compiled HTML, HTML applications and control panel applets to an organisation-approved set."
+    strategy: application_control
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Attempt to run test executables, libraries, scripts, installers, compiled HTML, HTML applications and control panel applets; confirm only approved items run."
+    product_role: enforce
+    evaluators: [coverage.object_types, harness.execution]
+  - ism_id: ISM-1490
+    title: "Application control on internet-facing servers"
+    wording: "Application control is implemented on internet-facing servers."
+    strategy: application_control
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [internet_facing_server]
+    assessor_test: "On each internet-facing server, attempt to run a benign test executable from a writable folder; confirm it is blocked and the block is logged."
+    product_role: enforce
+    evaluators: [coverage.enforcement, harness.execution]
+    notes: "Not applicable when the tenant has no internet-facing servers."
+  - ism_id: ISM-1871
+    title: "All other locations covered"
+    wording: "Application control is applied to all locations other than user profiles and temporary folders used by operating systems, web browsers and email clients."
+    strategy: application_control
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Run benign test files from writable locations outside user profiles and temporary folders, including removable media and network shares; confirm they are blocked."
+    product_role: enforce
+    evaluators: [coverage.other_locations, harness.execution]
+  - ism_id: ISM-1544
+    title: "Recommended application blocklist implemented"
+    wording: "[The OS vendor]’s recommended application blocklist is implemented."
+    strategy: application_control
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Review the ruleset for the OS vendor's recommended block rules and attempt to run a listed binary that an allow rule would otherwise match; confirm it is blocked."
+    product_role: enforce
+    evaluators: [policy.recommended_blocklist, coverage.blocklist_versions, harness.blocklist]
+    notes: "Palisade evaluates the recommended block rules in the non-overridable mandatory-deny tier (ADR 0004)."
+  - ism_id: ISM-1582
+    title: "Rulesets validated at least annually"
+    wording: "Application control rulesets are validated at least annually."
+    strategy: application_control
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Request evidence of the most recent ruleset validation, with its date, scope and approver; confirm it is less than 12 months old."
+    product_role: process
+    evaluators: [governance.ruleset_review]
+  - ism_id: ISM-1660
+    title: "Allowed and blocked events centrally logged"
+    wording: "Allowed and blocked application control events are centrally logged."
+    strategy: application_control
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Trigger an allowed and a blocked execution, then find both events in the central logging facility with the required fields."
+    product_role: verify
+    evaluators: [logs.application_control_events]
+  - ism_id: ISM-1815
+    title: "Event logs protected from modification and deletion"
+    wording: "Event logs are protected from unauthorised modification and deletion."
+    strategy: application_control
+    shared_with: [uah, rap]
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Review access controls and integrity protection on the central logging facility; confirm an unauthorised user cannot modify or delete an event."
+    product_role: verify
+    evaluators: [logs.integrity]
+  - ism_id: ISM-1906
+    title: "Internet-facing server event logs analysed promptly"
+    wording: "Event logs from internet-facing servers are analysed in a timely manner to detect cyber security events."
+    strategy: application_control
+    shared_with: [uah, rap]
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [internet_facing_server]
+    assessor_test: "Review evidence that event logs from internet-facing servers are analysed promptly, such as alert triage records and their timings."
+    product_role: verify
+    evaluators: [logs.timely_analysis]
+  - ism_id: ISM-1228
+    title: "Cyber security events analysed promptly"
+    wording: "Cyber security events are analysed in a timely manner to identify cyber security incidents."
+    strategy: application_control
+    shared_with: [uah, rap]
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Discuss and sight records showing cyber security events are analysed promptly to identify incidents."
+    product_role: process
+    evaluators: [attestation.incident_response]
+  - ism_id: ISM-0123
+    title: "Incidents reported to the CISO"
+    wording: "Cyber security incidents are reported to the chief information security officer, or one of their delegates, as soon as possible after they occur or are discovered."
+    strategy: application_control
+    shared_with: [uah, rap]
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Sight incident records showing reports to the chief information security officer or a delegate, with timings."
+    product_role: process
+    evaluators: [attestation.incident_response]
+  - ism_id: ISM-0140
+    title: "Incidents reported to ASD"
+    wording: "Cyber security incidents are reported to ASD as soon as possible after they occur or are discovered."
+    strategy: application_control
+    shared_with: [uah, rap]
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Sight incident records showing reports to ASD, with timings."
+    product_role: process
+    evaluators: [attestation.incident_response]
+  - ism_id: ISM-1819
+    title: "Incident response plan enacted"
+    wording: "Following the identification of a cyber security incident, the cyber security incident response plan is enacted."
+    strategy: application_control
+    shared_with: [uah, rap]
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Sight the incident response plan and records showing it was enacted after an identified incident."
+    product_role: process
+    evaluators: [attestation.incident_response]
+  - ism_id: ISM-1656
+    title: "Application control on non-internet-facing servers"
+    wording: "Application control is implemented on non-internet-facing servers."
+    strategy: application_control
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [non_internet_facing_server]
+    assessor_test: "On a sample of non-internet-facing servers, attempt to run a benign test executable from a writable folder; confirm it is blocked and the block is logged."
+    product_role: enforce
+    evaluators: [coverage.enforcement, harness.execution]
+  - ism_id: ISM-1658
+    title: "Drivers restricted to an approved set"
+    wording: "Application control restricts the execution of drivers to an organisation-approved set."
+    strategy: application_control
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Attempt to load a benign unapproved test driver; confirm the load is blocked and logged."
+    product_role: enforce
+    evaluators: [coverage.driver_control, harness.driver_load]
+  - ism_id: ISM-1659
+    title: "Vulnerable driver blocklist implemented"
+    wording: "[The OS vendor]’s vulnerable driver blocklist is implemented."
+    strategy: application_control
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Confirm the OS vendor's vulnerable driver blocklist is active and current on each host."
+    product_role: enforce
+    evaluators: [policy.vulnerable_driver_blocklist, coverage.blocklist_versions]
+  - ism_id: ISM-1907
+    title: "Non-internet-facing server event logs analysed promptly"
+    wording: "Event logs from non-internet-facing servers are analysed in a timely manner to detect cyber security events."
+    strategy: application_control
+    shared_with: [uah, rap]
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [non_internet_facing_server]
+    assessor_test: "Review evidence that event logs from non-internet-facing servers are analysed promptly."
+    product_role: verify
+    evaluators: [logs.timely_analysis]
+  - ism_id: ISM-0109
+    title: "Workstation event logs analysed promptly"
+    wording: "Event logs from workstations are analysed in a timely manner to detect cyber security events."
+    strategy: application_control
+    shared_with: [uah, rap]
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Review evidence that event logs from workstations are analysed promptly."
+    product_role: verify
+    evaluators: [logs.timely_analysis]
+  - ism_id: ISM-0955
+    title: "Hash, publisher or path rules"
+    wording: "Application control is implemented using cryptographic hash rules, publisher certificate rules or path rules."
+    strategy: application_control
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Review the ruleset; confirm every allow rule uses a cryptographic hash, publisher certificate or path identity."
+    product_role: enforce
+    evaluators: [policy.rule_identities]
+  - ism_id: ISM-1471
+    title: "Publisher rules name the publisher and product"
+    wording: "When implementing application control using publisher certificate rules, publisher names and product names are used."
+    strategy: application_control
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Review publisher rules; confirm each names both the publisher and the product."
+    product_role: enforce
+    evaluators: [policy.rule_identities]
+  - ism_id: ISM-1392
+    title: "Path rules only where approved users can write"
+    wording: "When implementing application control using path rules, only approved users can modify approved files and write to approved folders."
+    strategy: application_control
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "For each path rule, check the folder and file permissions; confirm only approved users can write or modify."
+    product_role: enforce
+    evaluators: [policy.path_rule_writability]
+  - ism_id: ISM-1746
+    title: "Path rules only where approved users can change permissions"
+    wording: "When implementing application control using path rules, only approved users can change file system permissions for approved files and folders."
+    strategy: application_control
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "For each path rule, check who can change permissions on the files and folders; confirm only approved users can."
+    product_role: enforce
+    evaluators: [policy.path_rule_writability]
+  - ism_id: ISM-0846
+    title: "Users cannot disable or bypass application control"
+    wording: "Users cannot disable or bypass application control, and are not exempted from application control, except when using local administrator accounts or break glass accounts."
+    strategy: application_control
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "As a standard user, attempt to stop, disable or bypass application control; confirm the attempt fails and is logged."
+    product_role: enforce
+    evaluators: [coverage.agent_self_protection]
+  - ism_id: ISM-1491
+    title: "Script execution engines blocked for unprivileged users"
+    wording: "Unprivileged human users are prevented from running script execution engines, including:\n\n- Windows Script Host (cscript.exe and wscript.exe)\n- PowerShell (powershell.exe, powershell_ise.exe and pwsh.exe)\n- Command Prompt (cmd.exe)\n- Windows Management Instrumentation (wmic.exe)\n- [The OS] Hypertext Markup Language (HTML) Application Host (mshta.exe)."
+    strategy: os_hardening
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "As an unprivileged user, attempt to start each listed script execution engine; confirm each is blocked."
+    product_role: enforce
+    evaluators: [policy.script_engines, harness.script_engines]
+  - ism_id: ISM-0585
+    title: "Required event details captured"
+    wording: "For each event logged, the date and time of the event, the relevant user or process, the relevant filename, the event description, and the information technology equipment involved are captured."
+    strategy: logging
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [organisation]
+    assessor_test: "Inspect a sample of events for the date and time, user or process, filename, description and host."
+    product_role: verify
+    evaluators: [logs.event_fields]
+  - ism_id: ISM-0988
+    title: "Accurate time source for event logging"
+    wording: "An accurate and consistent time source is used for event logging."
+    strategy: logging
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Confirm each host synchronises its clock with an accurate and consistent time source."
+    product_role: verify
+    evaluators: [logs.time_source]
+  - ism_id: ISM-1405
+    title: "Centralised event logging facility"
+    wording: "A centralised event logging facility is implemented."
+    strategy: logging
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [organisation]
+    assessor_test: "Confirm a centralised event logging facility exists and receives events from in-scope hosts."
+    product_role: verify
+    evaluators: [logs.central_facility]
+  - ism_id: ISM-1959
+    title: "Consistent and structured event format"
+    wording: "To the extent possible, event logs are captured and stored in a consistent and structured format."
+    strategy: logging
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [organisation]
+    assessor_test: "Inspect a sample of events; confirm a consistent, structured format."
+    product_role: verify
+    evaluators: [logs.event_fields]
+  - ism_id: ISM-1983
+    title: "Events sent to the central facility promptly"
+    wording: "Event logs sent to a centralised event logging facility are sent as soon as possible after they occur."
+    strategy: logging
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Compare event times with arrival times at the central facility; confirm events arrive promptly."
+    product_role: verify
+    evaluators: [logs.central_facility]
+  - ism_id: ISM-1984
+    title: "Events encrypted in transit"
+    wording: "Event logs sent to a centralised event logging facility are encrypted in transit using Australian Signals Directorate (ASD)-approved cryptography."
+    strategy: logging
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [organisation]
+    assessor_test: "Review the transport configuration between hosts and the central facility; confirm approved encryption."
+    product_role: verify
+    evaluators: [logs.transport_encryption]
+  - ism_id: ISM-1985
+    title: "Event logs protected from unauthorised access"
+    wording: "Event logs are protected from unauthorised access."
+    strategy: logging
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [organisation]
+    assessor_test: "Review read access to the central facility; confirm unauthorised users cannot read events."
+    product_role: verify
+    evaluators: [logs.access_control]
+  - ism_id: ISM-1988
+    title: "Event logs retained and searchable for 12 months"
+    wording: "Event logs are retained in a searchable manner for at least 12 months."
+    strategy: logging
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [organisation]
+    assessor_test: "Search for events at least 12 months old; confirm they are retained and searchable."
+    product_role: verify
+    evaluators: [logs.retention]
+  - ism_id: ISM-1989
+    title: "Records retention requirements met"
+    wording: "Event logs are retained as per minimum retention requirements for various classes of records as set out by the National Archives of Australia’s Administrative Functions Disposal Authority Express (AFDA Express) Version 2 publication."
+    strategy: logging
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [organisation]
+    assessor_test: "Sight the retention schedule and confirm it meets the applicable records disposal authority."
+    product_role: process
+    evaluators: [attestation.records_retention]
+  - ism_id: ISM-1624
+    title: "Script block logs protected"
+    wording: "PowerShell script block logs are protected by Protected Event Logging functionality."
+    strategy: logging
+    e8_levels: []
+    baseline: ism_non_e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Confirm protected event logging is configured for PowerShell script block logs."
+    product_role: verify
+    evaluators: [probe.powershell_protected_event_logging]
+  - ism_id: ISM-1654
+    title: "Legacy OS web browser disabled or removed"
+    wording: "[The legacy OS web browser] is disabled or removed."
+    strategy: uah
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Check whether the legacy OS web browser is present or can be launched."
+    product_role: verify
+    evaluators: [probe.legacy_browser_engine]
+  - ism_id: ISM-1486
+    title: "Web browsers do not process Java from the internet"
+    wording: "Web browsers do not process Java from the internet."
+    strategy: uah
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Browse to a test page with Java content; confirm the browser does not process it."
+    product_role: verify
+    evaluators: [probe.browser_hardening]
+  - ism_id: ISM-1485
+    title: "Web browsers do not process web advertisements"
+    wording: "Web browsers do not process web advertisements from the internet."
+    strategy: uah
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Browse to a test page with advertisements; confirm they are not processed."
+    product_role: verify
+    evaluators: [probe.browser_hardening]
+  - ism_id: ISM-1585
+    title: "Web browser security settings cannot be changed by users"
+    wording: "Web browser security settings cannot be changed by human users."
+    strategy: uah
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "As a standard user, attempt to change browser security settings; confirm they are enforced by policy."
+    product_role: verify
+    evaluators: [probe.browser_hardening]
+  - ism_id: ISM-1412
+    title: "Web browsers hardened using ASD and vendor guidance"
+    wording: "Web browsers are hardened using ASD and vendor hardening guidance, with the most restrictive guidance taking precedence when conflicts occur."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Compare the effective browser configuration with ASD and vendor hardening guidance."
+    product_role: verify
+    evaluators: [probe.browser_hardening]
+  - ism_id: ISM-1667
+    title: "Office suite blocked from creating child processes"
+    wording: "[The office suite] is blocked from creating child processes."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Open a test document that attempts to start a child process; confirm it is blocked."
+    product_role: verify
+    evaluators: [probe.office_attack_surface, harness.child_process]
+    notes: "Palisade child-process rules count as an alternate control when the OS attack-surface-reduction rule is absent."
+  - ism_id: ISM-1668
+    title: "Office suite blocked from creating executable content"
+    wording: "[The office suite] is blocked from creating executable content."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Confirm the attack-surface-reduction rule that blocks executable content creation is enforced."
+    product_role: verify
+    evaluators: [probe.office_attack_surface]
+  - ism_id: ISM-1669
+    title: "Office suite blocked from injecting code into other processes"
+    wording: "[The office suite] is blocked from injecting code into other processes."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Confirm the attack-surface-reduction rule that blocks code injection is enforced."
+    product_role: verify
+    evaluators: [probe.office_attack_surface]
+  - ism_id: ISM-1542
+    title: "OLE package activation prevented"
+    wording: "[The office suite] is configured to prevent activation of Object Linking and Embedding packages."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Open a test document with an embedded OLE package; confirm it cannot be activated."
+    product_role: verify
+    evaluators: [probe.office_ole_packager]
+  - ism_id: ISM-1859
+    title: "Office suites hardened using ASD and vendor guidance"
+    wording: "Office productivity suites are hardened using ASD and vendor hardening guidance, with the most restrictive guidance taking precedence when conflicts occur."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Compare the effective office suite configuration with ASD and vendor hardening guidance."
+    product_role: verify
+    evaluators: [probe.office_hardening]
+  - ism_id: ISM-1823
+    title: "Office suite security settings cannot be changed by users"
+    wording: "Office productivity suite security settings cannot be changed by human users."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "As a standard user, attempt to change office suite security settings; confirm they are enforced by policy."
+    product_role: verify
+    evaluators: [probe.office_hardening]
+  - ism_id: ISM-1670
+    title: "PDF applications blocked from creating child processes"
+    wording: "PDF applications are blocked from creating child processes."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Open a test PDF that attempts to start a child process; confirm it is blocked."
+    product_role: verify
+    evaluators: [probe.pdf_attack_surface, harness.child_process]
+    notes: "Palisade child-process rules count as an alternate control when the OS attack-surface-reduction rule is absent."
+  - ism_id: ISM-1860
+    title: "PDF applications hardened using ASD and vendor guidance"
+    wording: "PDF applications are hardened using ASD and vendor hardening guidance, with the most restrictive guidance taking precedence when conflicts occur."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Compare the effective PDF application configuration with ASD and vendor hardening guidance."
+    product_role: verify
+    evaluators: [probe.pdf_hardening]
+  - ism_id: ISM-1824
+    title: "PDF application security settings cannot be changed by users"
+    wording: "PDF application security settings cannot be changed by human users."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "As a standard user, attempt to change PDF application security settings; confirm they are enforced by policy."
+    product_role: verify
+    evaluators: [probe.pdf_hardening]
+  - ism_id: ISM-1623
+    title: "PowerShell logging events centrally logged"
+    wording: "PowerShell module logging, script block logging and transcription events are centrally logged."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Confirm module, script block and transcription logging are enabled and the events reach the central facility."
+    product_role: verify
+    evaluators: [probe.powershell_logging, logs.powershell_events]
+  - ism_id: ISM-1889
+    title: "Command-line process creation events centrally logged"
+    wording: "Command line process creation events are centrally logged."
+    strategy: uah
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Confirm command-line process creation auditing is enabled and the events reach the central facility."
+    product_role: verify
+    evaluators: [probe.process_creation_auditing, logs.process_creation_events]
+  - ism_id: ISM-1655
+    title: "Legacy managed-code runtime disabled or removed"
+    wording: "[The legacy managed-code runtime] 3.5 (includes 2.0 and 3.0) is disabled or removed."
+    strategy: uah
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Check whether the legacy managed-code runtime is installed or enabled."
+    product_role: verify
+    evaluators: [probe.legacy_runtime]
+  - ism_id: ISM-1621
+    title: "PowerShell 2.0 disabled or removed"
+    wording: "Windows PowerShell 2.0 is disabled or removed."
+    strategy: uah
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Attempt to start PowerShell 2.0; confirm it is unavailable."
+    product_role: verify
+    evaluators: [probe.powershell_v2, harness.script_engines]
+  - ism_id: ISM-1622
+    title: "PowerShell Constrained Language Mode"
+    wording: "PowerShell is configured to use Constrained Language Mode."
+    strategy: uah
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "As a standard user, check the PowerShell language mode; confirm it is Constrained Language Mode."
+    product_role: verify
+    evaluators: [probe.powershell_language_mode, harness.script_engines]
+  - ism_id: ISM-1671
+    title: "Macros disabled without a business requirement"
+    wording: "[The office suite] macros are disabled for human users that do not have a demonstrated business requirement."
+    strategy: macros
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Compare macro policy assignments with the list of users with an approved business requirement."
+    product_role: verify
+    evaluators: [probe.macro_policy]
+  - ism_id: ISM-1488
+    title: "Macros from the internet blocked"
+    wording: "[The office suite] macros in files originating from the internet are blocked."
+    strategy: macros
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Open a test document with a macro and an internet origin marker; confirm the macro is blocked."
+    product_role: verify
+    evaluators: [probe.macro_policy]
+  - ism_id: ISM-1672
+    title: "Macro antivirus scanning enabled"
+    wording: "[The office suite] macro antivirus scanning is enabled."
+    strategy: macros
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Confirm macro runtime scanning is enabled by policy."
+    product_role: verify
+    evaluators: [probe.macro_policy]
+  - ism_id: ISM-1489
+    title: "Macro security settings cannot be changed by users"
+    wording: "[The office suite] macro security settings cannot be changed by human users."
+    strategy: macros
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "As a standard user, attempt to change macro security settings; confirm they are enforced by policy."
+    product_role: verify
+    evaluators: [probe.macro_policy]
+  - ism_id: ISM-1673
+    title: "Macros blocked from Win32 API calls"
+    wording: "[The office suite] macros are blocked from making Win32 API calls."
+    strategy: macros
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Confirm the attack-surface-reduction rule that blocks Win32 API calls from macros is enforced."
+    product_role: verify
+    evaluators: [probe.office_attack_surface]
+  - ism_id: ISM-1674
+    title: "Only sandboxed, trusted-location or trusted-publisher macros run"
+    wording: "Only [the office suite] macros running from within a sandboxed environment, a Trusted Location or that are digitally signed by a trusted publisher are allowed to execute."
+    strategy: macros
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Open test documents with unsigned macros outside Trusted Locations; confirm they do not run."
+    product_role: verify
+    evaluators: [probe.macro_policy]
+  - ism_id: ISM-1890
+    title: "Macros checked before signing or trusting"
+    wording: "[The office suite] macros are checked to ensure they are free of malicious code before being digitally signed or placed within Trusted Locations."
+    strategy: macros
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Sight the process and records for checking macros before they are signed or placed in Trusted Locations."
+    product_role: process
+    evaluators: [attestation.macro_review]
+  - ism_id: ISM-1487
+    title: "Trusted Location write access restricted"
+    wording: "Only privileged human users responsible for checking that [the office suite] macros are free of malicious code can write to and modify content within Trusted Locations."
+    strategy: macros
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Review Trusted Location permissions; confirm only the responsible privileged users can write to them."
+    product_role: verify
+    evaluators: [probe.macro_trusted_locations]
+  - ism_id: ISM-1675
+    title: "Untrusted-publisher macros cannot be enabled"
+    wording: "[The office suite] macros digitally signed by an untrusted publisher cannot be enabled via the Message Bar or Backstage View."
+    strategy: macros
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Open a test document with a macro signed by an untrusted publisher; confirm it cannot be enabled."
+    product_role: verify
+    evaluators: [probe.macro_policy]
+  - ism_id: ISM-1891
+    title: "Only V3-signed macros can be enabled"
+    wording: "[The office suite] macros digitally signed by signatures other than V3 signatures cannot be enabled via the Message Bar or Backstage View."
+    strategy: macros
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Open a test document with a macro signed by a non-V3 signature; confirm it cannot be enabled."
+    product_role: verify
+    evaluators: [probe.macro_policy]
+  - ism_id: ISM-1676
+    title: "Trusted publishers validated annually"
+    wording: "[The office suite]’s list of trusted publishers is validated at least annually."
+    strategy: macros
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Sight evidence that the list of trusted publishers was validated in the last 12 months."
+    product_role: process
+    evaluators: [governance.trusted_publisher_review]
+  - ism_id: ISM-1507
+    title: "Privileged access requests validated"
+    wording: "Requests for privileged access to systems and their resources are validated when first requested."
+    strategy: rap
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Sight records showing requests for privileged access are validated when first requested."
+    product_role: process
+    evaluators: [attestation.privileged_accounts]
+  - ism_id: ISM-0445
+    title: "Dedicated privileged accounts"
+    wording: "Privileged human users are assigned a dedicated privileged user account to be used solely for duties requiring privileged access."
+    strategy: rap
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Compare privileged users with their accounts; confirm privileged duties use dedicated accounts."
+    product_role: process
+    evaluators: [attestation.privileged_accounts]
+  - ism_id: ISM-1175
+    title: "Privileged accounts blocked from internet, email and web"
+    wording: "Privileged user accounts (excluding those explicitly authorised to access online services) are prevented from accessing the internet, email and web services."
+    strategy: rap
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Log on with a privileged account and attempt to browse the web and read email; confirm both are blocked."
+    product_role: process
+    evaluators: [attestation.privileged_environments]
+  - ism_id: ISM-1883
+    title: "Online services for privileged accounts limited"
+    wording: "Privileged user accounts explicitly authorised to access online services are strictly limited to only what is required for users to undertake their duties or functions."
+    strategy: rap
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Review privileged accounts authorised for online services; confirm access is limited to their duties."
+    product_role: process
+    evaluators: [attestation.privileged_environments]
+  - ism_id: ISM-1380
+    title: "Separate privileged and unprivileged environments"
+    wording: "Privileged human users use separate privileged and unprivileged operating environments."
+    strategy: rap
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Confirm privileged users work in separate privileged and unprivileged operating environments."
+    product_role: process
+    evaluators: [attestation.privileged_environments]
+  - ism_id: ISM-1688
+    title: "Unprivileged accounts cannot log on to privileged environments"
+    wording: "Unprivileged user accounts cannot be used to log on to privileged operating environments."
+    strategy: rap
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Attempt to log on to a privileged environment with an unprivileged account; confirm it is denied."
+    product_role: verify
+    evaluators: [probe.logon_rights]
+  - ism_id: ISM-1689
+    title: "Privileged accounts cannot log on to unprivileged environments"
+    wording: "Privileged user accounts (excluding local administrator accounts) cannot be used to log on to unprivileged operating environments."
+    strategy: rap
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Attempt to log on to an unprivileged environment with a privileged account; confirm it is denied."
+    product_role: verify
+    evaluators: [probe.logon_rights]
+  - ism_id: ISM-1647
+    title: "Privileged access disabled after 12 months unless revalidated"
+    wording: "Privileged access to systems and their resources are disabled after 12 months unless revalidated."
+    strategy: rap
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Review privileged accounts for revalidation dates; confirm none is older than 12 months."
+    product_role: process
+    evaluators: [attestation.privileged_accounts]
+  - ism_id: ISM-1648
+    title: "Privileged access disabled after 45 days of inactivity"
+    wording: "Privileged access to systems and their resources are disabled after 45 days of inactivity."
+    strategy: rap
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Review privileged accounts for last logon; confirm inactive accounts are disabled."
+    product_role: process
+    evaluators: [attestation.privileged_accounts]
+  - ism_id: ISM-1687
+    title: "Privileged environments not virtualised in unprivileged ones"
+    wording: "Privileged operating environments are not virtualised within unprivileged operating environments."
+    strategy: rap
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Confirm privileged operating environments do not run inside unprivileged ones."
+    product_role: process
+    evaluators: [attestation.privileged_environments]
+  - ism_id: ISM-1387
+    title: "Administration through jump servers"
+    wording: "Administrative activities are conducted through jump servers."
+    strategy: rap
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Confirm administrative activities are conducted through jump servers."
+    product_role: process
+    evaluators: [attestation.privileged_environments]
+  - ism_id: ISM-1685
+    title: "Break glass, local administrator and service credentials managed"
+    wording: "Credentials for break glass accounts, local administrator accounts and service accounts are long, unique, unpredictable and managed."
+    strategy: rap
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Sight how break glass, local administrator and service account credentials are generated and managed."
+    product_role: process
+    evaluators: [attestation.credential_management]
+  - ism_id: ISM-1509
+    title: "Privileged access events centrally logged"
+    wording: "Privileged access events are centrally logged."
+    strategy: rap
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Use a privileged account, then find the events in the central logging facility."
+    product_role: verify
+    evaluators: [logs.privileged_access_events]
+  - ism_id: ISM-1650
+    title: "Privileged account and group changes centrally logged"
+    wording: "Privileged user account and security group management events are centrally logged."
+    strategy: rap
+    e8_levels: [ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Change a privileged group membership in a test, then find the events in the central logging facility."
+    product_role: verify
+    evaluators: [logs.account_management_events]
+  - ism_id: ISM-1508
+    title: "Privileged access limited to duties"
+    wording: "Privileged access to systems and their resources is limited to only what is required for users to undertake their duties or functions."
+    strategy: rap
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Review privileged access assignments against duties."
+    product_role: process
+    evaluators: [attestation.privileged_accounts]
+  - ism_id: ISM-1649
+    title: "Just-in-time administration"
+    wording: "Just-in-time administration is used for the administration of systems and their resources."
+    strategy: rap
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Confirm administrative access is granted just in time and removed afterwards."
+    product_role: process
+    evaluators: [attestation.privileged_accounts]
+  - ism_id: ISM-1898
+    title: "Secure Admin Workstations"
+    wording: "Secure Admin Workstations are used in the performance of administrative activities."
+    strategy: rap
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Confirm administrative activities are performed from secure admin workstations."
+    product_role: process
+    evaluators: [attestation.privileged_environments]
+  - ism_id: ISM-1896
+    title: "Memory integrity enabled"
+    wording: "Memory integrity functionality is enabled."
+    strategy: rap
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Check that memory integrity is enabled and running on each host."
+    product_role: verify
+    evaluators: [probe.memory_integrity]
+  - ism_id: ISM-1861
+    title: "LSA protection enabled"
+    wording: "Local Security Authority protection functionality is enabled."
+    strategy: rap
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Check that Local Security Authority protection is enabled and running on each host."
+    product_role: verify
+    evaluators: [probe.lsa_protection]
+  - ism_id: ISM-1686
+    title: "Credential isolation enabled"
+    wording: "[OS credential isolation] functionality is enabled."
+    strategy: rap
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Check that OS credential isolation is enabled and running on each host."
+    product_role: verify
+    evaluators: [probe.credential_isolation]
+  - ism_id: ISM-1897
+    title: "Remote credential protection enabled"
+    wording: "[OS remote credential protection] functionality is enabled."
+    strategy: rap
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation]
+    assessor_test: "Check that OS remote credential protection is configured."
+    product_role: verify
+    evaluators: [probe.remote_credential_protection]
+  - ism_id: ISM-1807
+    title: "Automated asset discovery at least fortnightly"
+    wording: "An automated method of asset discovery is used at least fortnightly to support the detection of assets for subsequent vulnerability scanning activities."
+    strategy: patching
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Sight the asset discovery method and confirm it runs at least fortnightly."
+    product_role: verify
+    evaluators: [coverage.asset_discovery]
+  - ism_id: ISM-0304
+    title: "Unsupported other applications removed"
+    wording: "Applications other than office productivity suites, web browsers and their extensions, email clients, PDF applications, [a legacy browser plug-in], and security products that are no longer supported by vendors are removed."
+    strategy: patching
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Compare installed applications with vendor support status; confirm unsupported ones are removed."
+    product_role: verify
+    evaluators: [coverage.unsupported_software]
+  - ism_id: ISM-1704
+    title: "Unsupported internet-facing applications removed"
+    wording: "Office productivity suites, web browsers and their extensions, email clients, PDF applications, [a legacy browser plug-in], and security products that are no longer supported by vendors are removed."
+    strategy: patching
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Compare installed office suites, browsers, email clients, PDF applications and security products with vendor support status."
+    product_role: verify
+    evaluators: [coverage.unsupported_software]
+  - ism_id: ISM-1501
+    title: "Unsupported operating systems replaced"
+    wording: "Operating systems that are no longer supported by vendors are replaced."
+    strategy: patching
+    e8_levels: [ML1, ML2, ML3]
+    baseline: e8
+    scope: [workstation, internet_facing_server, non_internet_facing_server]
+    assessor_test: "Compare operating system versions with vendor support status."
+    product_role: verify
+    evaluators: [coverage.unsupported_software]
+  - ism_id: ISM-1703
+    title: "Fortnightly driver vulnerability scanning"
+    wording: "A vulnerability scanner is used at least fortnightly to identify missing patches or updates for vulnerabilities in drivers."
+    strategy: patching
+    e8_levels: [ML3]
+    baseline: e8
+    scope: [organisation]
+    assessor_test: "Sight vulnerability scan reports for drivers from the last fortnight."
+    product_role: process
+    evaluators: [attestation.vulnerability_scanning]

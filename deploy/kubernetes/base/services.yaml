@@ -1,0 +1,53 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: palisade-admin
+  namespace: palisade
+  labels:
+    app.kubernetes.io/name: palisade-server
+    app.kubernetes.io/component: admin
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: palisade-server
+  ports:
+    - name: https
+      port: 8443
+      targetPort: admin-https
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: palisade-agent
+  namespace: palisade
+  labels:
+    app.kubernetes.io/name: palisade-server
+    app.kubernetes.io/component: agent
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: palisade-server
+  ports:
+    - name: mtls
+      port: 8444
+      targetPort: agent-mtls
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: palisade-metrics
+  namespace: palisade
+  labels:
+    app.kubernetes.io/name: palisade-server
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: palisade-server
+  ports:
+    - name: metrics
+      port: 9464
+      targetPort: metrics
+      protocol: TCP

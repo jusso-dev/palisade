@@ -83,3 +83,39 @@ pub const OS_WINDOWS_SIGNER_CN: &str = "Microsoft Windows";
 
 /// Common Name substring identifying OS vendor corporate signing certificates (#91).
 pub const OS_VENDOR_SIGNER_CN: &str = "Microsoft Corporation";
+
+/// Per-user and per-machine office suite policy root, relative to the hive (#101).
+pub const OFFICE_POLICY_ROOT: &str = r"Software\Policies\Microsoft\Office";
+
+/// Per-user office suite preference root (Trust Center user choices), relative to the hive (#101).
+pub const OFFICE_USER_ROOT: &str = r"Software\Microsoft\Office";
+
+/// Policy key holding the VBA signature-scheme settings, relative to the hive (#101).
+pub const VBA_POLICY_SECURITY: &str = r"Software\Policies\Microsoft\VBA\Security";
+
+/// User preference key holding the VBA signature-scheme settings, relative to the hive (#101).
+pub const VBA_USER_SECURITY: &str = r"Software\Microsoft\VBA\Security";
+
+/// Office suite application registry subkeys, in `OfficeApp` declaration order:
+/// word processor, spreadsheet, presentation, database, diagramming, desktop
+/// publishing, mail client (#101).
+pub const OFFICE_APP_SUBKEYS: [&str; 7] = [
+    "Word",
+    "Excel",
+    "PowerPoint",
+    "Access",
+    "Visio",
+    "Publisher",
+    "Outlook",
+];
+
+/// Office suite application image names, in `OfficeApp` declaration order (#101).
+pub const OFFICE_APP_IMAGES: [&str; 7] = [
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "msaccess.exe",
+    "visio.exe",
+    "mspub.exe",
+    "outlook.exe",
+];

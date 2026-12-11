@@ -1139,6 +1139,18 @@ impl EventSearchStore {
             .push(event);
     }
 
+    /// Every stored event record for `tenant_id`, unredacted, for server-side
+    /// evidence assembly (#216). Callers apply their own redaction.
+    #[must_use]
+    pub fn records_for_tenant(&self, tenant_id: &str) -> Vec<Map<String, Value>> {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(tenant_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Executes a PQL event search with mandatory time bound, permission checks,
     /// and field-level redaction (#131, #132, #202).
     pub fn search(

@@ -10,6 +10,7 @@ pub mod mode;
 pub mod perf;
 pub mod precedence;
 pub mod preset;
+pub mod privilege;
 pub(crate) mod settings;
 mod tree;
 pub mod unknown;
@@ -28,12 +29,17 @@ pub use lifecycle::{
     Date, FindingSeverity, GovernanceSettings, OnExpire, RiskRating, RuleSource, Timestamp,
 };
 pub use mode::{ImplicitBaselineOnEnforce, ModeOptions, ModeTimeBox};
+pub use palisade_core::driver_abi::SubsystemProcessMode;
 pub use palisade_core::{Mode, ObjectType, PolicyId, RuleId, RuleSetId, SchemaVersion, ScriptKind};
 pub use perf::{
     CpuPercent, OnBattery, PerfBudgets, PerfDeviceClass, PerfExclusion, PerfExclusions,
     PerfSettings,
 };
 pub use precedence::{AllowTiebreak, PrecedenceOptions, PriorityDirection, TierTiebreak};
+pub use privilege::{
+    AdminHygieneSettings, AdminRemovalMode, AdminRemovalSettings, BuiltinAdmin, MemberAction,
+    PreservedPrincipal, PrivilegedGroup, PrivilegedGroupProtection, ProtectionMode,
+};
 pub use settings::{
     AdvancedValue, AllowedEventsMode, BreakGlassSettings, CaseSensitivityFamily, CommsEndpoint,
     CommsSettings, ControlLevel, EndpointMode, EventFieldPredicate, EventFilterExpr, EventFilterOp,

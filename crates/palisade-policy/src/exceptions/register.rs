@@ -113,6 +113,8 @@ pub enum ExceptionKind {
     ElevationRule,
     /// Developer exemption (E13).
     DeveloperExemption,
+    /// Per-process memory-protection bypass (#108).
+    MemoryProtectionBypass,
 }
 
 impl ExceptionKind {
@@ -135,6 +137,7 @@ impl ExceptionKind {
         Self::ArmedInstall,
         Self::ElevationRule,
         Self::DeveloperExemption,
+        Self::MemoryProtectionBypass,
     ];
 
     /// Canonical snake-case identifier.
@@ -158,6 +161,7 @@ impl ExceptionKind {
             Self::ArmedInstall => "armed_install",
             Self::ElevationRule => "elevation_rule",
             Self::DeveloperExemption => "developer_exemption",
+            Self::MemoryProtectionBypass => "memory_protection_bypass",
         }
     }
 
@@ -189,6 +193,7 @@ impl ExceptionKind {
             Self::ArmedInstall => RelaxationKind::ArmedInstallSession,
             Self::ElevationRule => RelaxationKind::ElevationRule,
             Self::DeveloperExemption => RelaxationKind::DeveloperExemption,
+            Self::MemoryProtectionBypass => RelaxationKind::MemoryProtectionBypass,
         }
     }
 }

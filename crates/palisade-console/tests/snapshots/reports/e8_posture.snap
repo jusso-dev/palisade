@@ -1,0 +1,145 @@
+---
+source: crates/palisade-console/tests/reports.rs
+---
+<div class="page-header">
+<div>
+<h1 class="page-title">Essential Eight Posture</h1>
+<p class="page-subtitle">Evaluated 2026-12-10T00:00:00Z</p>
+</div>
+</div>
+<nav class="tabs no-print" aria-label="Reports">
+<a class="tab-link" href="/reports/executive">Executive Summary</a>
+<a class="tab-link" href="/reports/readiness">Enforcement Readiness</a>
+<a class="tab-link" href="/reports/agents">Agent &amp; Fleet Health</a>
+<a class="tab-link" href="/reports/e8" aria-current="page">Essential Eight Posture</a>
+</nav>
+<section class="card notice notice-danger" role="status" aria-label="Accepted risks">
+<h2 class="card-title">Accepted risks</h2>
+<p>
+<span class="badge badge-info">Open: 4</span> <span class="badge badge-warn">Expiring within 30 days: 1</span> <span class="badge badge-danger">Past expiry: 2</span> <a href="/approvals/exceptions">Review the exception register</a>
+</p>
+</section>
+<section class="card">
+<h2 class="card-title">Maturity by strategy</h2>
+<div class="table-wrap">
+<table class="data-table">
+<caption class="table-caption">Achieved and target maturity level per Essential Eight strategy</caption>
+<thead>
+<tr>
+<th scope="col">Strategy</th>
+<th scope="col">Achieved</th>
+<th scope="col">Target</th>
+<th scope="col">Controls evaluated</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Application control</td>
+<td>
+<span class="badge badge-warn">ML1</span>
+</td>
+<td>ML2</td>
+<td>3</td>
+</tr>
+<tr>
+<td>Restrict administrative privileges</td>
+<td>
+<span class="badge badge-warn">ML0</span>
+</td>
+<td>ML2</td>
+<td>0</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section class="card">
+<div class="card-header">
+<h2 class="card-title">Application control</h2>
+<span class="badge badge-warn">Achieved ML1 of target ML2</span>
+</div>
+<div class="table-wrap">
+<table class="data-table">
+<caption class="table-caption">Application control ISM controls</caption>
+<thead>
+<tr>
+<th scope="col">Control</th>
+<th scope="col">Requirement</th>
+<th scope="col">Level</th>
+<th scope="col">Outcome</th>
+<th scope="col">Evidence</th>
+<th scope="col">Last evaluated</th>
+<th scope="col">Trend</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<a class="mono" href="/compliance/controls/ISM-0843" aria-label="ISM-0843 evidence">ISM-0843</a>
+</td>
+<td>Requirement ISM-0843</td>
+<td>ML1</td>
+<td>
+<span class="badge badge-ok">Effective</span>
+</td>
+<td>Good</td>
+<td>2026-12-10T00:00:00Z</td>
+<td>
+<span>
+<svg class="sparkline" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<polyline points="0,6 50,4 100,1" vector-effect="non-scaling-stroke">
+</polyline>
+</svg>
+<span class="sr-only">80%, 90%, 100%</span>
+</span>
+</td>
+</tr>
+<tr>
+<td>
+<a class="mono" href="/compliance/controls/ISM-1490" aria-label="ISM-1490 evidence">ISM-1490</a>
+</td>
+<td>Requirement ISM-1490</td>
+<td>ML2</td>
+<td>
+<span class="badge badge-danger">Not effective</span>
+</td>
+<td>Good</td>
+<td>2026-12-10T00:00:00Z</td>
+<td>
+<span>
+<svg class="sparkline" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<polyline points="0,1 100,6" vector-effect="non-scaling-stroke">
+</polyline>
+</svg>
+<span class="sr-only">50%, 40%</span>
+</span>
+</td>
+</tr>
+<tr>
+<td>
+<a class="mono" href="/compliance/controls/ISM-1656" aria-label="ISM-1656 evidence">ISM-1656</a>
+</td>
+<td>Requirement ISM-1656</td>
+<td>ML3</td>
+<td>
+<span class="badge badge-warn">No visibility</span>
+</td>
+<td>Good</td>
+<td>2026-12-10T00:00:00Z</td>
+<td>
+<span>
+<span class="kpi-meta">No history yet</span>
+</span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section class="card">
+<div class="card-header">
+<h2 class="card-title">Restrict administrative privileges</h2>
+<span class="badge badge-warn">Achieved ML0 of target ML2</span>
+</div>
+<p class="page-subtitle">No controls evaluated yet for this strategy.</p>
+</section>

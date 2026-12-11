@@ -193,6 +193,165 @@
         }
       ]
     },
+    "AdminHygieneSettings": {
+      "additionalProperties": false,
+      "description": "Privileged-account hygiene evidence (`admin_hygiene`, #161). The agent\nverifies and reports; it never changes passwords.",
+      "properties": {
+        "builtin_admin_password_max_age_days": {
+          "default": 30,
+          "description": "Flag the built-in administrator password when it is older than this,\nin days: 1 to 365, default 30.",
+          "format": "uint16",
+          "maximum": 365,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Report hygiene evidence. On by default once the block is present.",
+          "type": "boolean"
+        },
+        "inactive_days": {
+          "default": 45,
+          "description": "Flag local administrators that have not signed in for longer than\nthis, in days (ISM-1648): 1 to 3650, default 45.",
+          "format": "uint16",
+          "maximum": 3650,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "require_password_solution": {
+          "default": true,
+          "description": "Report a failure when no OS-native local administrator password\nsolution is configured (ISM-1685). On by default.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "AdminRemovalMode": {
+      "description": "What the agent does about members of the local privileged groups.",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Nothing. The default.",
+          "type": "string"
+        },
+        {
+          "const": "report_only",
+          "description": "Work out the exact change list for the device and report it, without\nchanging anything (dry run, the \"backup report\").",
+          "type": "string"
+        },
+        {
+          "const": "remove_once",
+          "description": "Remove the members once, then only report until the policy changes.",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Remove the members on agent start, on policy apply, on group-change\nevents and every `sweep_minutes`.",
+          "type": "string"
+        }
+      ]
+    },
+    "AdminRemovalSettings": {
+      "additionalProperties": false,
+      "description": "Removal of standing local administrator rights (`admin_removal`, #161).",
+      "properties": {
+        "action_on_member": {
+          "$ref": "#/$defs/MemberAction",
+          "default": "move_to_users",
+          "description": "What happens to a removed member. Default: `move_to_users`."
+        },
+        "break_glass_account": {
+          "description": "The device's break-glass account, by SID or name. Always preserved,\nand never disabled.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "builtin_admin": {
+          "$ref": "#/$defs/BuiltinAdmin",
+          "default": "keep",
+          "description": "What happens to the built-in Administrator account. Default: `keep`."
+        },
+        "custom_groups": {
+          "description": "More local groups to sweep, by SID or by name.",
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "force_logoff_after_minutes": {
+          "description": "Sign removed users out this many minutes after removal (1 to 10080).\nOff by default.",
+          "format": "uint32",
+          "maximum": 10080,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "groups": {
+          "default": [
+            "administrators"
+          ],
+          "description": "The well-known groups that are swept. Default: `administrators`.",
+          "items": {
+            "$ref": "#/$defs/PrivilegedGroup"
+          },
+          "maxItems": 11,
+          "type": "array"
+        },
+        "kill_elevated_processes_of_removed_users": {
+          "description": "End the elevated processes of removed users at once. Off by default.",
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/AdminRemovalMode",
+          "default": "off",
+          "description": "What the agent does. Off by default."
+        },
+        "notify_logoff": {
+          "default": true,
+          "description": "Ask removed users who are signed in to sign out, since their current\ntoken keeps administrative rights until they do. On by default.",
+          "type": "boolean"
+        },
+        "preserve": {
+          "description": "Principals that are never removed (exclusions).",
+          "items": {
+            "$ref": "#/$defs/PreservedPrincipal"
+          },
+          "maxItems": 1024,
+          "type": "array"
+        },
+        "preserve_domain_admins": {
+          "default": true,
+          "description": "Preserve the domain's `Domain Admins` group (RID 512) and the\ndomain-joined device's own administrator principals. On by default.",
+          "type": "boolean"
+        },
+        "restore_on_disable": {
+          "default": true,
+          "description": "Restore the snapshot taken before the first removal when the policy\nturns removal off. On by default.",
+          "type": "boolean"
+        },
+        "restore_on_uninstall": {
+          "description": "Restore the snapshot when the agent is uninstalled. Off by default:\nan uninstall is often an attacker's goal, and restoring standing admin\nrights on the way out would reward it.",
+          "type": "boolean"
+        },
+        "sweep_minutes": {
+          "default": 60,
+          "description": "Minutes between sweeps in `enforce` mode: 5 to 1440, default 60.",
+          "format": "uint16",
+          "maximum": 1440,
+          "minimum": 5,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "AdvancedValue": {
       "anyOf": [
         {
@@ -437,6 +596,21 @@
         }
       },
       "type": "object"
+    },
+    "BuiltinAdmin": {
+      "description": "What happens to the built-in Administrator account (RID 500). It is\nnever removed from `Administrators`.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "Leave it as it is. The default.",
+          "type": "string"
+        },
+        {
+          "const": "disable",
+          "description": "Disable it, but only when the agent verifies a recovery path: an\nOS-native local administrator password solution is configured, or a\npreserved directory principal stays in `Administrators`. Otherwise it\nis kept and the sweep reports why.",
+          "type": "string"
+        }
+      ]
     },
     "Cadence": {
       "description": "When the agent refreshes a probed fact (#33, #329). The result is cached\nin the context until then.",
@@ -697,6 +871,38 @@
           "type": "boolean"
         }
       },
+      "type": "object"
+    },
+    "CompatibilityEntry": {
+      "additionalProperties": false,
+      "description": "A compatibility exclusion: a known sandboxed or JIT application that a\nfeature must not touch (#108).",
+      "properties": {
+        "features": {
+          "description": "The features it is excluded from. Empty excludes every feature\nexcept `kill_on_ban`, which never takes compatibility exclusions.",
+          "items": {
+            "$ref": "#/$defs/MemoryFeature"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "id": {
+          "description": "Stable ID, for traces and events.",
+          "type": "string"
+        },
+        "matcher": {
+          "$ref": "#/$defs/ImageMatcher",
+          "description": "Hash- or publisher-based identity of the application."
+        },
+        "reason": {
+          "description": "Why it is excluded.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "matcher",
+        "reason"
+      ],
       "type": "object"
     },
     "CompliancePreset": {
@@ -1743,6 +1949,26 @@
         }
       ]
     },
+    "FeatureMode": {
+      "description": "How a feature runs (#108).",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Not applied.",
+          "type": "string"
+        },
+        {
+          "const": "audit",
+          "description": "Violations are reported, nothing is blocked or terminated. For\n`kill_on_ban` this is report-only.",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Violations are blocked, or the process is terminated.",
+          "type": "string"
+        }
+      ]
+    },
     "Field": {
       "description": "The identity facts a criterion can test (#31).\n\nThis is the part of the #31 catalogue that has a matcher: hashes, the\nsigner and its certificates, the path and the version resource. The\nother families (packaged apps, installers, ownership, origin and process\nrelationships) arrive in later minor versions, each with its facts and\nmatcher.",
       "oneOf": [
@@ -2583,6 +2809,94 @@
         }
       ]
     },
+    "ImageMatcher": {
+      "description": "Identifies a process image for overrides, compatibility entries,\nbypasses and the never-kill list.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The image file name, case-insensitive (`browser.exe`). This is the\nonly matcher the per-image registry fallback can apply, because the\nOS keys that configuration by file name.",
+          "properties": {
+            "kind": {
+              "const": "file_name",
+              "type": "string"
+            },
+            "name": {
+              "description": "File name without a directory.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The full image path, case-insensitive, with `*` and `?` wildcards.",
+          "properties": {
+            "kind": {
+              "const": "path_glob",
+              "type": "string"
+            },
+            "pattern": {
+              "description": "Path pattern (`C:\\Program Files\\App\\*.exe`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The whole-file SHA-256 of the image, as hex.",
+          "properties": {
+            "digest": {
+              "description": "64 hex digits, either case.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "sha256",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "digest"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A verified publisher, and optionally its product name.",
+          "properties": {
+            "kind": {
+              "const": "publisher",
+              "type": "string"
+            },
+            "product": {
+              "description": "Version-resource product name, case-insensitive.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "subject": {
+              "description": "Leaf certificate subject publisher, case-insensitive.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "subject"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ImplicitBaselineOnEnforce": {
       "description": "Whether files on a device become visible, time-bounded device-local allows\nwhen the device transitions into `enforce` mode (#69).",
       "oneOf": [
@@ -3039,6 +3353,21 @@
       },
       "type": "object"
     },
+    "Managed": {
+      "description": "A setting that Palisade either leaves alone or turns on (#101).",
+      "oneOf": [
+        {
+          "const": "unmanaged",
+          "description": "Not managed by Palisade.",
+          "type": "string"
+        },
+        {
+          "const": "enabled",
+          "description": "Enforced on.",
+          "type": "string"
+        }
+      ]
+    },
     "Match": {
       "description": "A condition tree (#33).\n\nEach node is an object with exactly one key: `all`, `any`, `not`,\n`criterion` or `ref`.",
       "oneOf": [
@@ -3116,6 +3445,141 @@
           "type": "object"
         }
       ]
+    },
+    "MemberAction": {
+      "description": "What happens to a member that is removed from a privileged group.",
+      "oneOf": [
+        {
+          "const": "remove",
+          "description": "Remove it from the group only.",
+          "type": "string"
+        },
+        {
+          "const": "move_to_users",
+          "description": "Remove it, and make sure every removed local or directory user is a\nmember of `Users`, so it can still sign in interactively. The default.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryFeature": {
+      "description": "One memory-protection feature (#108).",
+      "oneOf": [
+        {
+          "const": "nx_enforce",
+          "description": "Data pages (stack and heap) cannot execute.",
+          "type": "string"
+        },
+        {
+          "const": "force_relocate_images",
+          "description": "Rebase images that opted out of address randomisation, and refuse\nimages without relocations.",
+          "type": "string"
+        },
+        {
+          "const": "bottom_up_randomisation",
+          "description": "Randomise stack and heap bases.",
+          "type": "string"
+        },
+        {
+          "const": "high_entropy",
+          "description": "High-entropy (64-bit) randomisation of stack and heap bases.",
+          "type": "string"
+        },
+        {
+          "const": "control_flow_guard",
+          "description": "Control-flow integrity checks on indirect calls.",
+          "type": "string"
+        },
+        {
+          "const": "shellcode_api_guard",
+          "description": "Block sensitive API calls from private executable memory.",
+          "type": "string"
+        },
+        {
+          "const": "dynamic_code_prohibit",
+          "description": "Block creation of new executable memory. Opt-in per process: it\nbreaks just-in-time compilers.",
+          "type": "string"
+        },
+        {
+          "const": "signed_images_only",
+          "description": "Only images signed by the OS vendor or its app store may load.\nOpt-in per process.",
+          "type": "string"
+        },
+        {
+          "const": "block_remote_images",
+          "description": "Images may not load from remote (network) locations.",
+          "type": "string"
+        },
+        {
+          "const": "block_low_integrity_images",
+          "description": "Images with a low mandatory integrity label may not load.",
+          "type": "string"
+        },
+        {
+          "const": "child_process_block",
+          "description": "The process may not create children. Opt-in per process.",
+          "type": "string"
+        },
+        {
+          "const": "image_hijack_detect",
+          "description": "Verify a listed parent's child maps the image it asked for.",
+          "type": "string"
+        },
+        {
+          "const": "kill_on_ban",
+          "description": "Terminate processes running, or that loaded, a newly banned image.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryProtectionSettings": {
+      "additionalProperties": false,
+      "description": "The `MemoryProtection` policy section (#108).",
+      "properties": {
+        "compatibility": {
+          "description": "Compatibility exclusions.",
+          "items": {
+            "$ref": "#/$defs/CompatibilityEntry"
+          },
+          "type": "array"
+        },
+        "features": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FeatureMode"
+          },
+          "description": "The fleet-wide mode of each feature. A missing feature is `off`;\n`kill_on_ban` is always off in a new policy.",
+          "type": "object"
+        },
+        "hijack_parents": {
+          "description": "Parents whose children `image_hijack_detect` verifies. Empty\nverifies every child while the feature is on.",
+          "items": {
+            "$ref": "#/$defs/ImageMatcher"
+          },
+          "type": "array"
+        },
+        "never_kill": {
+          "description": "Images `kill_on_ban` never terminates, on top of the agent's own\nnever-kill list. A match raises an alert instead.",
+          "items": {
+            "$ref": "#/$defs/ImageMatcher"
+          },
+          "type": "array"
+        },
+        "overrides": {
+          "description": "Per-process overrides, in order.",
+          "items": {
+            "$ref": "#/$defs/ProcessOverride"
+          },
+          "type": "array"
+        },
+        "shellcode_apis": {
+          "description": "The API calls `shellcode_api_guard` checks. Empty means the\nlow-false-positive default: process and remote-thread creation.",
+          "items": {
+            "$ref": "#/$defs/SensitiveApi"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "type": "object"
     },
     "Metadata": {
       "additionalProperties": false,
@@ -3717,6 +4181,160 @@
       ],
       "type": "string"
     },
+    "OfficeAppMacroSettings": {
+      "additionalProperties": false,
+      "description": "Macro settings for one office suite application (#101).",
+      "properties": {
+        "block_internet_macros": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Block macros in files carrying an internet-zone Mark-of-the-Web."
+        },
+        "block_network_trusted_locations": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Disallow Trusted Locations on network shares."
+        },
+        "disable_trusted_locations": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Disable every Trusted Location."
+        },
+        "disable_unsigned_addins": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Require add-ins to be signed by a trusted publisher."
+        },
+        "no_trust_bar_for_unsigned": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Hide the message bar that lets users enable unsigned or untrusted-publisher content (ISM-1675)."
+        },
+        "packager_prompt": {
+          "$ref": "#/$defs/PackagerPrompt",
+          "default": "unmanaged",
+          "description": "OLE package activation prompt."
+        },
+        "vba_warnings": {
+          "$ref": "#/$defs/VbaWarnings",
+          "default": "unmanaged",
+          "description": "VBA macro notification setting."
+        }
+      },
+      "type": "object"
+    },
+    "OfficeMacroPolicyMode": {
+      "description": "How the agent treats `office_macro_policy` (#101).",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Neither read nor written.",
+          "type": "string"
+        },
+        {
+          "const": "audit_only",
+          "description": "Report drift from the desired values without writing them.",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "Write the desired values into each user's policy hive at logon.",
+          "type": "string"
+        }
+      ]
+    },
+    "OfficeMacroPolicySettings": {
+      "additionalProperties": false,
+      "description": "Optional management of the office suite's macro policy values (`scripts.office_macro_policy`, #101).",
+      "properties": {
+        "apps": {
+          "additionalProperties": {
+            "$ref": "#/$defs/OfficeAppMacroSettings"
+          },
+          "description": "Per-application overrides of `defaults` (managed fields replace the default).",
+          "type": "object"
+        },
+        "block_xlm_macros": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Prevent the spreadsheet from running XLM (4.0) macros."
+        },
+        "defaults": {
+          "$ref": "#/$defs/OfficeAppMacroSettings",
+          "default": {
+            "block_internet_macros": "unmanaged",
+            "block_network_trusted_locations": "unmanaged",
+            "disable_trusted_locations": "unmanaged",
+            "disable_unsigned_addins": "unmanaged",
+            "no_trust_bar_for_unsigned": "unmanaged",
+            "packager_prompt": "unmanaged",
+            "vba_warnings": "unmanaged"
+          },
+          "description": "Settings applied to every application that supports them."
+        },
+        "macro_runtime_scan": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Scan every document's macros at runtime through AMSI (ISM-1672)."
+        },
+        "mode": {
+          "$ref": "#/$defs/OfficeMacroPolicyMode",
+          "default": "off",
+          "description": "Whether the agent audits or enforces the values (default `off`)."
+        },
+        "office_version": {
+          "default": "16.0",
+          "description": "Office suite version subkey (default `16.0`).",
+          "maxLength": 8,
+          "minLength": 3,
+          "type": "string"
+        },
+        "require_v3_signatures": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Only trust VBA macros that use V3 signatures (ISM-1891)."
+        },
+        "vba_off": {
+          "$ref": "#/$defs/Managed",
+          "default": "unmanaged",
+          "description": "Turn VBA off for every office suite application (ISM-1671)."
+        }
+      },
+      "type": "object"
+    },
+    "OfficeMacroSettings": {
+      "additionalProperties": false,
+      "description": "Runtime controls for the `office_macro` pseudo-type (`scripts.office_macro`, #101).",
+      "properties": {
+        "block_from_internet_origin": {
+          "default": true,
+          "description": "Block macros from documents with an internet origin (Mark-of-the-Web\nzone 3 or 4, or a Palisade internet origin) unless signed by a trusted publisher.",
+          "type": "boolean"
+        },
+        "builtin_macro_pack": {
+          "default": true,
+          "description": "Enable the built-in macro behaviour content pack.",
+          "type": "boolean"
+        },
+        "publisher_review_days": {
+          "default": 365,
+          "description": "Days between trusted publisher reviews (1 to 365, default 365).",
+          "format": "uint16",
+          "maximum": 365,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "trusted_publishers": {
+          "description": "Publishers whose signed macros are trusted (ISM-1674, ISM-1676).",
+          "items": {
+            "$ref": "#/$defs/TrustedMacroPublisher"
+          },
+          "maxItems": 256,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "OnBattery": {
       "description": "What background work does when the device is on battery below 20%.",
       "oneOf": [
@@ -4062,6 +4680,26 @@
         "dn"
       ],
       "type": "object"
+    },
+    "PackagerPrompt": {
+      "description": "OLE package activation prompt (`packager_prompt`, #101, ISM-1542).",
+      "oneOf": [
+        {
+          "const": "unmanaged",
+          "description": "Not managed by Palisade.",
+          "type": "string"
+        },
+        {
+          "const": "prompt",
+          "description": "Prompt before activating an OLE package (value 1).",
+          "type": "string"
+        },
+        {
+          "const": "disallow",
+          "description": "Never activate OLE packages (value 2).",
+          "type": "string"
+        }
+      ]
     },
     "PerfBudgets": {
       "additionalProperties": false,
@@ -4540,6 +5178,28 @@
       "additionalProperties": false,
       "description": "Settings that apply to the whole policy. Every field is optional in a\ndocument and has the default shown in the schema.",
       "properties": {
+        "admin_hygiene": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdminHygieneSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional privileged-account hygiene evidence (#161, ISM-1647, ISM-1648, ISM-1685)."
+        },
+        "admin_removal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdminRemovalSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional removal of standing local administrator rights (#161)."
+        },
         "admin_sids": {
           "description": "Additional Windows SIDs treated as administrators by path-ACL checks\non top of the built-in OS administrator set (SYSTEM, Administrators,\nTrustedInstaller, etc.) (#328). Additive only: the built-in set\nalways applies. At most 64 SIDs; malformed SIDs fail validation.",
           "items": {
@@ -4734,6 +5394,17 @@
           "minimum": 1,
           "type": "integer"
         },
+        "memory_protection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryProtectionSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional memory protection and exploit-mitigation settings (#108)."
+        },
         "override_durations": {
           "description": "Durations, in minutes, offered for override sessions (#9). At most 5\nslots, each at most 10080. `0` marks a disabled slot.",
           "items": {
@@ -4752,6 +5423,17 @@
           "maximum": 604800,
           "minimum": 60,
           "type": "integer"
+        },
+        "privileged_groups": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrivilegedGroupProtection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional detect-and-revert protection of privileged local groups (#161)."
         },
         "script_control": {
           "$ref": "#/$defs/ControlLevel",
@@ -4790,6 +5472,10 @@
             }
           ],
           "description": "Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100)."
+        },
+        "subsystem_processes": {
+          "$ref": "#/$defs/SubsystemProcessMode",
+          "description": "Linux-subsystem and pico processes, which native policy formats cannot\ncontrol (#111): `allow`, `audit` (record every start) or `deny`. Pair\n`deny` with blocklist entries for the subsystem launchers. Needs the\nPalisade driver."
         },
         "tamper": {
           "anyOf": [
@@ -5012,6 +5698,65 @@
         }
       ]
     },
+    "PreservedPrincipal": {
+      "additionalProperties": false,
+      "description": "A principal that is never removed from the privileged groups.",
+      "properties": {
+        "auto_remove_on_expiry": {
+          "description": "Stop preserving the principal once `preserve_review_by` has passed.",
+          "type": "boolean"
+        },
+        "hosts": {
+          "description": "Only on devices whose host name matches one of these case-insensitive\nwildcards. Empty: every device.",
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "preserve_justification": {
+          "description": "Why the principal keeps administrative rights (ISM-1647).",
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preserve_owner": {
+          "description": "Who is accountable for the principal's rights (ISM-1647).",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preserve_review_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcDate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the principal's rights must next be revalidated, at most 12\nmonths ahead (ISM-1647). After this date the agent reports an expired\nreview."
+        },
+        "principal": {
+          "description": "The user or group: a SID (`S-1-5-21-…-1104`, `S-1-12-1-…` for a\ncloud-directory principal), a name (`helpdesk`), a qualified name\n(`CORP\\\\Domain Admins`), or a case-insensitive wildcard over the qualified\nname (`CORP\\\\it-*`). A name without a domain matches any domain.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "principal"
+      ],
+      "type": "object"
+    },
     "PrincipalRef": {
       "description": "A user or group (#38). Each is an object with one key, the kind.",
       "oneOf": [
@@ -5122,6 +5867,140 @@
           "type": "string"
         }
       ]
+    },
+    "PrivilegedGroup": {
+      "description": "A well-known local privileged group, named by role so it matches on\nevery language edition of the OS.",
+      "oneOf": [
+        {
+          "const": "administrators",
+          "description": "`BUILTIN\\Administrators` (`S-1-5-32-544`).",
+          "type": "string"
+        },
+        {
+          "const": "power_users",
+          "description": "`BUILTIN\\Power Users` (`S-1-5-32-547`).",
+          "type": "string"
+        },
+        {
+          "const": "account_operators",
+          "description": "`BUILTIN\\Account Operators` (`S-1-5-32-548`).",
+          "type": "string"
+        },
+        {
+          "const": "server_operators",
+          "description": "`BUILTIN\\Server Operators` (`S-1-5-32-549`).",
+          "type": "string"
+        },
+        {
+          "const": "print_operators",
+          "description": "`BUILTIN\\Print Operators` (`S-1-5-32-550`).",
+          "type": "string"
+        },
+        {
+          "const": "backup_operators",
+          "description": "`BUILTIN\\Backup Operators` (`S-1-5-32-551`).",
+          "type": "string"
+        },
+        {
+          "const": "ras_and_ias_servers",
+          "description": "`BUILTIN\\RAS and IAS Servers` (`S-1-5-32-553`).",
+          "type": "string"
+        },
+        {
+          "const": "network_configuration_operators",
+          "description": "`BUILTIN\\Network Configuration Operators` (`S-1-5-32-556`).",
+          "type": "string"
+        },
+        {
+          "const": "remote_desktop_users",
+          "description": "`BUILTIN\\Remote Desktop Users` (`S-1-5-32-555`).",
+          "type": "string"
+        },
+        {
+          "const": "hyper_v_administrators",
+          "description": "`BUILTIN\\Hyper-V Administrators` (`S-1-5-32-578`).",
+          "type": "string"
+        },
+        {
+          "const": "remote_management_users",
+          "description": "`BUILTIN\\Remote Management Users` (`S-1-5-32-580`).",
+          "type": "string"
+        }
+      ]
+    },
+    "PrivilegedGroupProtection": {
+      "additionalProperties": false,
+      "description": "Privileged-group protection (`privileged_groups`, #161).\n\nDetect and revert: when a protected group gains a member (event-log\n4732, 4728 or 4756, or a difference between two polls) that the mode does\nnot allow, the agent removes the member at once and reports\n`privilege.group_change_reverted` with the actor. This leaves a short\nwindow in which the member is in the group. Intercepting the OS's account\ndatabase calls would close it, but needs hooks inside the OS security\nprocess and does not work with LSA protection, so it is not done.",
+      "properties": {
+        "custom_groups": {
+          "description": "More protected local groups, by SID or by name.",
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "groups": {
+          "default": [
+            "administrators",
+            "power_users",
+            "account_operators",
+            "server_operators",
+            "print_operators",
+            "backup_operators",
+            "ras_and_ias_servers",
+            "network_configuration_operators",
+            "remote_desktop_users",
+            "hyper_v_administrators",
+            "remote_management_users"
+          ],
+          "description": "The protected well-known groups. Default: all of them.",
+          "items": {
+            "$ref": "#/$defs/PrivilegedGroup"
+          },
+          "maxItems": 11,
+          "type": "array"
+        },
+        "mode": {
+          "$ref": "#/$defs/ProtectionMode",
+          "default": "off",
+          "description": "Who may add members. Off by default."
+        },
+        "protect_local_account_creation": {
+          "description": "Also detect local accounts created by processes the mode does not\nallow, and disable them.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ProcessOverride": {
+      "additionalProperties": false,
+      "description": "Per-process feature modes (#108). The first matching override wins for\neach feature it lists.",
+      "properties": {
+        "features": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FeatureMode"
+          },
+          "description": "The modes it sets.",
+          "type": "object"
+        },
+        "id": {
+          "description": "Stable ID, for traces and events.",
+          "type": "string"
+        },
+        "matcher": {
+          "$ref": "#/$defs/ImageMatcher",
+          "description": "Which processes it applies to."
+        }
+      },
+      "required": [
+        "id",
+        "matcher",
+        "features"
+      ],
+      "type": "object"
     },
     "ProcessScope": {
       "additionalProperties": false,
@@ -5253,6 +6132,26 @@
         }
       },
       "type": "object"
+    },
+    "ProtectionMode": {
+      "description": "Who may add members to the protected groups.",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "No protection. The default.",
+          "type": "string"
+        },
+        {
+          "const": "elevated_apps",
+          "description": "Processes elevated by Palisade, or running in a session-admin grant\n(#158), may not add members: their additions are reverted.",
+          "type": "string"
+        },
+        {
+          "const": "everyone_except_preserved",
+          "description": "Every addition is reverted, also by real administrators, unless the\nactor is preserved in `admin_removal.preserve` or uses a support token.",
+          "type": "string"
+        }
+      ]
     },
     "PsScriptBlockLoggingMode": {
       "description": "PowerShell Script Block Logging granularity (`scripts.os_logging.ps_script_block_logging`, #97).",
@@ -6170,6 +7069,36 @@
           },
           "description": "Windows Installer (`.msi`/`.msp`/`.mst`/`.msu`) settings (#98)."
         },
+        "office_macro": {
+          "$ref": "#/$defs/OfficeMacroSettings",
+          "default": {
+            "block_from_internet_origin": true,
+            "builtin_macro_pack": true,
+            "publisher_review_days": 365
+          },
+          "description": "Runtime controls for the `office_macro` pseudo-type (#101)."
+        },
+        "office_macro_policy": {
+          "$ref": "#/$defs/OfficeMacroPolicySettings",
+          "default": {
+            "block_xlm_macros": "unmanaged",
+            "defaults": {
+              "block_internet_macros": "unmanaged",
+              "block_network_trusted_locations": "unmanaged",
+              "disable_trusted_locations": "unmanaged",
+              "disable_unsigned_addins": "unmanaged",
+              "no_trust_bar_for_unsigned": "unmanaged",
+              "packager_prompt": "unmanaged",
+              "vba_warnings": "unmanaged"
+            },
+            "macro_runtime_scan": "unmanaged",
+            "mode": "off",
+            "office_version": "16.0",
+            "require_v3_signatures": "unmanaged",
+            "vba_off": "unmanaged"
+          },
+          "description": "Optional management of the office suite's macro policy values (#101)."
+        },
         "open_as_executable_processes": {
           "description": "Additional processor image names subject to `read_as_execute` interception.",
           "items": {
@@ -6386,6 +7315,36 @@
         }
       },
       "type": "object"
+    },
+    "SensitiveApi": {
+      "description": "A sensitive API call `shellcode_api_guard` checks the origin of.",
+      "oneOf": [
+        {
+          "const": "process_create",
+          "description": "Creating a process.",
+          "type": "string"
+        },
+        {
+          "const": "remote_thread_create",
+          "description": "Creating a thread in another process.",
+          "type": "string"
+        },
+        {
+          "const": "file_delete",
+          "description": "Deleting a file.",
+          "type": "string"
+        },
+        {
+          "const": "file_write",
+          "description": "Writing a file.",
+          "type": "string"
+        },
+        {
+          "const": "image_map",
+          "description": "Mapping an image section.",
+          "type": "string"
+        }
+      ]
     },
     "SessionFilter": {
       "additionalProperties": false,
@@ -6624,6 +7583,26 @@
         }
       ]
     },
+    "SubsystemProcessMode": {
+      "description": "Policy for Linux-subsystem and pico processes, which native formats cannot control (#111).",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "Subsystem processes run; the decision still goes through the agent's rules.",
+          "type": "string"
+        },
+        {
+          "const": "audit",
+          "description": "Subsystem processes run and every start is recorded as `would_block`.",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "Subsystem process creation fails with `STATUS_ACCESS_DENIED`.",
+          "type": "string"
+        }
+      ]
+    },
     "TamperLevel": {
       "description": "Tamper protection enforcement level delivered by policy (#220).",
       "oneOf": [
@@ -6778,6 +7757,43 @@
           "type": "string"
         }
       ]
+    },
+    "TrustedMacroPublisher": {
+      "additionalProperties": false,
+      "description": "A trusted macro publisher approved by policy (#101, ISM-1676).",
+      "properties": {
+        "name": {
+          "description": "Display name of the publisher.",
+          "type": "string"
+        },
+        "review_owner": {
+          "description": "Person or team accountable for the publisher.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reviewed_on": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcDate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Date the publisher was last reviewed."
+        },
+        "sha256_thumbprint": {
+          "description": "SHA-256 thumbprint of the publisher's signing certificate (64 hex digits).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sha256_thumbprint"
+      ],
+      "type": "object"
     },
     "UiSettings": {
       "additionalProperties": false,
@@ -7294,6 +8310,31 @@
       "description": "A UUID version 7 in canonical lowercase form.",
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
       "type": "string"
+    },
+    "VbaWarnings": {
+      "description": "VBA macro notification setting (`vba_warnings`, #101).",
+      "oneOf": [
+        {
+          "const": "unmanaged",
+          "description": "Not managed by Palisade.",
+          "type": "string"
+        },
+        {
+          "const": "disable_all",
+          "description": "Disable all macros without notification (value 4).",
+          "type": "string"
+        },
+        {
+          "const": "disable_except_signed",
+          "description": "Disable all macros except digitally signed macros (value 3).",
+          "type": "string"
+        },
+        {
+          "const": "disable_with_notification",
+          "description": "Disable all macros with notification (value 2).",
+          "type": "string"
+        }
+      ]
     },
     "VdiIdentityMode": {
       "description": "How the server manages device records for VDI clones (#68).",

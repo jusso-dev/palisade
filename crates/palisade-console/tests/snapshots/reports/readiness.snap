@@ -1,0 +1,227 @@
+---
+source: crates/palisade-console/tests/reports.rs
+---
+<div class="page-header">
+<div>
+<h1 class="page-title">Enforcement Readiness</h1>
+<p class="page-subtitle">Ready to enforce after 7 consecutive days with at most 2 new unapproved files and 200 would-block events per day</p>
+</div>
+</div>
+<nav class="tabs no-print" aria-label="Reports">
+<a class="tab-link" href="/reports/executive">Executive Summary</a>
+<a class="tab-link" href="/reports/readiness" aria-current="page">Enforcement Readiness</a>
+<a class="tab-link" href="/reports/agents">Agent &amp; Fleet Health</a>
+<a class="tab-link" href="/reports/e8">Essential Eight Posture</a>
+</nav>
+<form class="table-toolbar no-print" method="get" action="/reports/readiness" aria-label="Readiness thresholds">
+<label for="readiness-window">Quiet days <input class="input" id="readiness-window" type="number" min="0" name="window" value="7">
+</label>
+<label for="readiness-max_new">Max unapproved files per day <input class="input" id="readiness-max_new" type="number" min="0" name="max_new" value="2">
+</label>
+<label for="readiness-max_block">Max would-block events per day <input class="input" id="readiness-max_block" type="number" min="0" name="max_block" value="200">
+</label>
+<button class="btn" type="submit">Apply</button>
+</form>
+<section class="card">
+<h2 class="card-title">Audit-mode groups</h2>
+<div class="table-wrap">
+<table class="data-table">
+<caption class="table-caption">Enforcement readiness per audit-mode group</caption>
+<thead>
+<tr>
+<th scope="col">Group</th>
+<th scope="col">Computers</th>
+<th scope="col">Days in audit</th>
+<th scope="col">Would-block trend</th>
+<th scope="col">Pending approvals</th>
+<th scope="col">Status</th>
+<th scope="col">Projected ready date</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<a href="/computers?q=group">Lab</a>
+</td>
+<td>3</td>
+<td>10</td>
+<td>
+<svg class="sparkline" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<polyline points="0,23 11,1 22,23 33,23 44,23 55,23 66,23 77,23 88,23 100,23" vector-effect="non-scaling-stroke">
+</polyline>
+</svg>
+</td>
+<td>1</td>
+<td>
+<span class="badge badge-ok">Ready to enforce</span>
+</td>
+<td>Now</td>
+</tr>
+<tr>
+<td>Finance</td>
+<td>12</td>
+<td>4</td>
+<td>
+<svg class="sparkline" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<polyline points="0,23 33,23 66,23 100,1" vector-effect="non-scaling-stroke">
+</polyline>
+</svg>
+</td>
+<td>0</td>
+<td>
+<span class="badge badge-warn">Not ready: 0 of 7 quiet days</span>
+</td>
+<td>2025-12-17</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<details class="card">
+<summary>Lab: daily activity</summary>
+<div class="table-wrap">
+<table class="data-table">
+<caption class="table-caption">Lab daily would-block events and unapproved files</caption>
+<thead>
+<tr>
+<th scope="col">Day</th>
+<th scope="col">Would-block events</th>
+<th scope="col">Unapproved files</th>
+<th scope="col">Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2025-11-30</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-01</td>
+<td>500</td>
+<td>9</td>
+<td>
+<span class="badge badge-danger">Over threshold</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-02</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-03</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-04</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-05</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-06</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-07</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-08</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-09</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</details>
+<details class="card">
+<summary>Finance: daily activity</summary>
+<div class="table-wrap">
+<table class="data-table">
+<caption class="table-caption">Finance daily would-block events and unapproved files</caption>
+<thead>
+<tr>
+<th scope="col">Day</th>
+<th scope="col">Would-block events</th>
+<th scope="col">Unapproved files</th>
+<th scope="col">Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2025-12-06</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-07</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-08</td>
+<td>0</td>
+<td>0</td>
+<td>
+<span class="badge badge-ok">Quiet</span>
+</td>
+</tr>
+<tr>
+<td>2025-12-09</td>
+<td>250</td>
+<td>1</td>
+<td>
+<span class="badge badge-danger">Over threshold</span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</details>

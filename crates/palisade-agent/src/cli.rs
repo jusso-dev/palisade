@@ -25,6 +25,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --status [--json] | --show-config [--json] [--config <path>]
        palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config <path>]
+       palisade-agent --diag-connectivity [--json] [--config <path>]
        palisade-agent --selftest-e8 [--json] [--signing-key-file <path|->] [--force-non-representative] [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
@@ -79,6 +80,11 @@ Modes:
                      scans in progress in the committed local store.
   --selftest         Run agent self-tests (ETW, Code Integrity, policy vectors,
                      spool R/W, store integrity, server reachability, cert).
+  --diag-connectivity
+                     For each configured endpoint, in route order: DNS
+                     result, TCP connect, TLS handshake and pin check, mTLS,
+                     one request round trip and the path MTU estimate. Exit
+                     0 first endpoint reachable, 1 only a fallback, 3 none.
   --explain <file|pid>
                      Explain a file or a running Windows process. A bare
                      decimal selects a PID. Use a path for a numeric filename.
@@ -93,7 +99,8 @@ Options:
   --config <path>    Configuration file. Without it, the agent reads
                      %ProgramData%\\Palisade\\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
-  --json             Format --status, --show-config or --explain output as JSON.
+  --json             Format --status, --show-config, --diag-connectivity or
+                     --explain output as JSON.
   --user <sid>       Evaluate --explain with this user SID. Token groups,
                      elevation and other session facts remain unknown.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
@@ -146,6 +153,8 @@ pub enum Mode {
     Selftest,
     /// Run Essential Eight coverage self-test (`pal selftest e8`, #103, #230).
     SelftestE8,
+    /// Probe every configured endpoint (`pal agent diag connectivity`, #239).
+    DiagConnectivity,
     /// Explain what the policy decides for one file (#61, #67).
     Explain,
     /// Evaluate the image of a running Windows process.
@@ -403,6 +412,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--show-config") => set_mode(&mut mode, Mode::ShowConfig)?,
             Some("--selftest") => set_mode(&mut mode, Mode::Selftest)?,
             Some("--selftest-e8") => set_mode(&mut mode, Mode::SelftestE8)?,
+            Some("--diag-connectivity") => set_mode(&mut mode, Mode::DiagConnectivity)?,
             Some("--signing-key-file") => {
                 set_path(&mut signing_key_file, "--signing-key-file", args.next())?;
             }
@@ -577,6 +587,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
                 | Mode::ShowConfig
                 | Mode::Selftest
                 | Mode::SelftestE8
+                | Mode::DiagConnectivity
         )
     {
         return Err(CliError::WrongMode("--json"));
@@ -1233,5 +1244,23 @@ mod tests {
             parse_strs(&["--selftest", "--signing-key-file", "e8.key"]),
             Err(CliError::WrongMode("--signing-key-file"))
         );
+    }
+
+    #[test]
+    fn diag_connectivity_mode_accepts_json_and_config_only() {
+        let parsed =
+            parse_strs(&["--diag-connectivity", "--json", "--config", "agent.toml"]).unwrap();
+        assert_eq!(parsed.mode, Mode::DiagConnectivity);
+        assert!(parsed.json);
+        assert_eq!(parsed.config, Some(PathBuf::from("agent.toml")));
+        assert_eq!(
+            parse_strs(&["--diag-connectivity", "--console"]),
+            Err(CliError::ConflictingModes)
+        );
+        assert_eq!(
+            parse_strs(&["--diag-connectivity", "--server", "https://x"]),
+            Err(CliError::WrongMode("--server"))
+        );
+        assert!(USAGE.contains("--diag-connectivity"));
     }
 }

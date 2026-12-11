@@ -1,0 +1,135 @@
+---
+source: crates/palisade-console/tests/reports.rs
+---
+<div class="page-header">
+<div>
+<h1 class="page-title">Executive Summary</h1>
+<p class="page-subtitle">Acme Australia · Last 30 days · Generated 2026-12-10T00:00:00Z</p>
+</div>
+<div class="btn-group no-print">
+<button class="btn" type="button" data-print="">Print</button>
+</div>
+</div>
+<nav class="tabs no-print" aria-label="Reports">
+<a class="tab-link" href="/reports/executive" aria-current="page">Executive Summary</a>
+<a class="tab-link" href="/reports/readiness">Enforcement Readiness</a>
+<a class="tab-link" href="/reports/agents">Agent &amp; Fleet Health</a>
+<a class="tab-link" href="/reports/e8">Essential Eight Posture</a>
+</nav>
+<section class="kpi-grid" aria-label="Headline measures">
+<div class="kpi-card">
+<div class="kpi-label">Enforced coverage</div>
+<div class="kpi-value">80%</div>
+<div class="kpi-meta">Computers enforcing application control</div>
+</div>
+<div class="kpi-card">
+<div class="kpi-label">Blocked executions</div>
+<div class="kpi-value">1,234</div>
+<div class="kpi-meta">Audit would-block: 56</div>
+</div>
+<div class="kpi-card">
+<div class="kpi-label">Exceptions open</div>
+<div class="kpi-value">4</div>
+<div class="kpi-meta">
+<span>
+<span class="badge badge-warn">Expiring: 1</span> <span class="badge badge-ok">Past expiry: 0</span>
+</span>
+</div>
+</div>
+<div class="kpi-card">
+<div class="kpi-label">Ready to enforce</div>
+<div class="kpi-value">1 of 2</div>
+<div class="kpi-meta">
+<a href="/reports/readiness">Audit-mode groups meeting the readiness thresholds</a>
+</div>
+</div>
+</section>
+<div class="two-col">
+<section class="card">
+<h2 class="card-title">Coverage by asset class</h2>
+<div class="table-wrap">
+<table class="data-table">
+<caption class="table-caption">Enforcement coverage by asset class</caption>
+<thead>
+<tr>
+<th scope="col">Asset class</th>
+<th scope="col">Computers</th>
+<th scope="col">Enforcing</th>
+<th scope="col">Coverage</th>
+<th scope="col">Gaps</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Workstations</td>
+<td>8</td>
+<td>6</td>
+<td>
+<span class="bar-cell">
+<svg class="bar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<rect class="bar-svg-track" width="100" height="8">
+</rect>
+<rect class="bar-svg-fill" width="75" height="8">
+</rect>
+</svg>75%</span>
+</td>
+<td>
+<a href="/computers?q=ws">2</a>
+</td>
+</tr>
+<tr>
+<td>Servers</td>
+<td>2</td>
+<td>2</td>
+<td>
+<span class="bar-cell">
+<svg class="bar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<rect class="bar-svg-track" width="100" height="8">
+</rect>
+<rect class="bar-svg-fill" width="100" height="8">
+</rect>
+</svg>100%</span>
+</td>
+<td>0</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section class="card">
+<div class="card-header">
+<h2 class="card-title">Essential Eight maturity</h2>
+<a class="btn no-print" href="/reports/e8">Control detail</a>
+</div>
+<div class="table-wrap">
+<table class="data-table">
+<caption class="table-caption">Achieved and target maturity per strategy</caption>
+<thead>
+<tr>
+<th scope="col">Strategy</th>
+<th scope="col">Achieved</th>
+<th scope="col">Target</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Application control</td>
+<td>
+<span class="badge badge-warn">ML1</span>
+</td>
+<td>ML2</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+</div>
+<section class="card">
+<h2 class="card-title">Top risks</h2>
+<ol class="risk-list">
+<li>
+<span class="badge badge-warn">Medium</span> <a href="/computers?q=ws">2 workstations not enforcing</a>
+<span class="kpi-meta"> — Audit computers are coverage gaps.</span>
+</li>
+</ol>
+</section>

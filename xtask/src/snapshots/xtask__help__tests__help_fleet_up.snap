@@ -1,0 +1,90 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Clone N VMs from the harness `clean` image, enrol them silently and wait until every device is online
+
+Usage: cargo xtask fleet up [OPTIONS] --count <n>
+
+Options:
+      --count <n>
+          Number of VMs (1 to 64)
+
+      --os <os[,os]>
+          Guest OS images, comma-separated, assigned round-robin (win11-24h2, server2025, ...)
+          
+          [default: win11-24h2]
+
+      --arch <arch>
+          Target CPU architecture (x64 or arm64)
+          
+          [default: x64]
+
+      --server <local|url>
+          `local` starts a development server on this host; a URL targets an existing server
+          
+          [default: local]
+
+      --network <profile>
+          How guests reach the server: nat (forwarded to this host only), bridged or overlay
+          
+          [default: nat]
+
+      --bridge <name>
+          The host bridge guests join for bridged and overlay networks
+
+      --bind <addr>
+          Address the local server binds for bridged and overlay networks (default: loopback)
+
+      --server-name <name>
+          DNS name guests and consoles use for the local server (default: localhost)
+
+      --token-file <path>
+          File holding the operator API token for a remote server (`*_file`; never pass it inline)
+
+      --code-file <path>
+          File holding a group-scoped registration code for a remote server (`*_file`)
+
+      --ca-pin-file <path>
+          File holding the remote server's CA pin (sha256/...)
+
+      --ca-file <path>
+          The remote server's root CA certificate (PEM), when it is not in the system's roots
+
+      --allow-egress <cidr>
+          A network guests may also reach under bridged or overlay, such as the overlay's range (repeatable; everything else is blocked)
+
+      --group <uuid>
+          The remote server's group the lab code enrols into (needs an enrol:write token)
+
+      --msi <path>
+          The Palisade MSI package installed on every guest
+
+      --backend <backend>
+          Hypervisor backend (qemu-kvm, hyper-v, virtualization, or mock; default: host native)
+
+      --store <dir>
+          Directory storing built base images and manifests
+          
+          [default: target/vm-images]
+
+      --guest-bootstrap <path>
+          Guest bootstrap hook run on every guest before the agent installs (overlay networks); it must join the guest to the operator's overlay and never print credentials
+
+      --timeout <secs>
+          Seconds every device has to show online
+          
+          [default: 900]
+
+      --memory-mib <mib>
+          Memory per VM in MiB
+          
+          [default: 4096]
+
+      --lab <dir>
+          The lab directory: state, secrets (mode 0600), evidence and reports
+          
+          [default: target/fleet-lab]
+
+  -h, --help
+          Print help

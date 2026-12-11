@@ -13,10 +13,12 @@ flowchart RL
     server --> console
     cli --> proto
     tray --> proto
+    osquery-ext --> proto
     console --> proto
     driver --> core
     harness --> core
     vmtest --> core
+    xtask --> fileid
     xtask --> vmtest
 ```
 
@@ -30,8 +32,9 @@ flowchart RL
 | [`palisade-server`](../../../../../crates/palisade-server/README.md) | The central management server: policy distribution, approvals, inventory and event storage. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`, `palisade-console` |
 | [`palisade-cli`](../../../../../crates/palisade-cli/README.md) | The `pal` command-line tool for policy-as-code and administration. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto` |
 | [`palisade-tray`](../../../../../crates/palisade-tray/README.md) | The per-session user notifier and request UI that runs in each Windows user session. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto` |
+| [`palisade-osquery-ext`](../../../../../crates/palisade-osquery-ext/README.md) | Optional, read-only Palisade tables for osquery, from the agent's local admin IPC. | `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto` |
 | [`palisade-console`](../../../../../crates/palisade-console/README.md) | The web console frontend and the code that embeds its assets. | `palisade-proto` |
 | [`palisade-driver`](../../../../../crates/palisade-driver/README.md) | An optional Windows kernel minifilter for enforcement gaps the OS-native policy formats cannot cover. | `palisade-core` |
 | [`palisade-harness`](../../../../../crates/palisade-harness/README.md) | Assessor-style Essential Eight application control test harness ([#213](https://github.com/jusso-dev/palisade/issues/213)). It stages benign, hash-pinned test artefacts of every executable content type in every location a standard user can write to, tries to run each one, and records whether it ran. The library is shared by the agent and the standalone `pal-harness` binary, which runs without a server and writes a JSON report and an HTML summary. | `palisade-core` |
 | [`palisade-vmtest`](../../../../../crates/palisade-vmtest/README.md) | Development-only Windows VM integration test harness (#26), kept outside every shipped Palisade binary. It provides the `VmBackend` abstraction, hypervisor drivers (Linux QEMU/KVM with ARM64 TCG fallback, Windows built-in hypervisor management, an optional desktop OS virtualization backend on ARM64 hosts, and a deterministic in-memory mock backend), unattended Windows image generation, the YAML scenario DSL validated against `schemas/vm/scenario.v1.json`, the Essential Eight file-type by location matrix runner, JUnit/Markdown/HTML reporting, and the test-only `pal-guest-helper` guest binary. | `palisade-core` |
-| [`xtask`](../../../../../xtask/README.md) | Repository automation for Palisade, run as `cargo xtask <command>` (the alias is in `.cargo/config.toml`). It is a normal workspace crate, so it builds with the pinned toolchain and needs no other tools. | `palisade-vmtest` |
+| [`xtask`](../../../../../xtask/README.md) | Repository automation for Palisade, run as `cargo xtask <command>` (the alias is in `.cargo/config.toml`). It is a normal workspace crate, so it builds with the pinned toolchain and needs no other tools. | `palisade-fileid`, `palisade-vmtest` |

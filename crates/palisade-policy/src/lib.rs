@@ -3,25 +3,33 @@
 
 pub mod analysis;
 pub mod bundle;
+pub mod child_process;
 pub mod condition;
+pub mod containment;
+pub mod containment_access;
 pub mod context;
+pub mod credential;
 pub mod decision;
 pub mod demand;
 pub mod dsl;
+pub mod elevation;
 pub mod engine;
 pub mod evaluate;
 pub mod exceptions;
 pub mod facts;
 pub mod hashset;
 pub mod hierarchy;
+pub mod interop;
 pub mod learning;
 pub mod lenient;
 pub mod library;
 pub mod lifecycle;
+pub mod memory;
 pub mod migrate;
 pub mod mode;
 pub mod model;
 pub mod native;
+pub mod netapp;
 pub mod ops;
 pub mod precedence;
 #[doc(hidden)]
@@ -29,12 +37,15 @@ pub mod reference;
 pub mod schema;
 pub mod scope;
 pub mod scripts;
+pub mod storage;
+pub mod tap;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod trace;
 pub mod trust;
 pub mod unknown;
 pub mod validate;
+pub mod web_control;
 
 #[cfg(test)]
 mod roundtrip_tests;

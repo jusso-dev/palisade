@@ -195,7 +195,8 @@ and control panel item enforcement (#98, M2).
 
 ## Windows integration harness
 
-`cargo xtask vm` is the Windows integration test harness (#26). This first part runs on what
+`cargo xtask vm` is the Windows integration test harness (#26). For N enrolled VMs managed from
+a remote console, see the [fleet lab](fleet-lab.md) (#240). This first part runs on what
 GitHub-hosted Windows runners offer. They are disposable VMs themselves, so the harness installs
 Palisade straight onto the runner with no nested hypervisor. The CI `package` job runs it on
 `windows-latest` (x64) and `windows-11-arm` (ARM64), after the package smoke test.
@@ -788,7 +789,7 @@ change to the command list, run `cargo insta test -p xtask` and review.
 
 Every parser of untrusted input has a coverage-guided fuzz target. The targets live in a
 separate cargo-fuzz workspace per crate (`crates/<crate>/fuzz/`), so normal builds never compile
-them, and only they need a nightly toolchain. There are three projects:
+them, and only they need a nightly toolchain. There are five projects:
 
 - `crates/palisade-fileid/fuzz`, with fifteen targets: `pe_parse`, `version_info_parse`,
   `authenticode_ranges`, `authenticode_pkcs7`, `fsctx_parse`, `x509_chain`, `timestamp_crl`,
@@ -800,7 +801,9 @@ them, and only they need a nightly toolchain. There are three projects:
   `sntp_reply` (the SNTP reply checker behind the server's clock health check, #224), and
   `unlock_token_decode` (break-glass unlock tokens in binary and text form, and their offline
   verification, #222), `evtx_file` (the exported event-log file reader that imports use,
-  #73), and `discovery_import` (the CSV, osquery and offline-scan importers, #73).
+  #73), `discovery_import` (the CSV, osquery and offline-scan importers, #73), and
+  `osquery_remote` (the osquery companion's remote API enrolment, distributed write and logger
+  bodies, #370).
 - `crates/palisade-agent/fuzz`, with three targets: `kernel_records` (the kernel process
   provider's ETW record decoder and the process monitor that consumes it, #59),
   `eventlog_records` (the rendered event-log XML decoder and the ingest chain behind it, #58) and
@@ -811,6 +814,8 @@ them, and only they need a nightly toolchain. There are three projects:
   `fuzz_wildcard_regex_compile` (compiling and matching wildcards, regular expressions and text
   values), `fuzz_bundle_decode` (the policy bundle's header-only and strict decoders, #43) and
   `fuzz_bundle_delta` (reading a bundle delta and applying it, #43, #325).
+- `crates/palisade-osquery-ext/fuzz`, with one target: `osquery_reply_parse` (the osquery
+  extension's agent reply parser and the table generators behind it, #371).
 
 Target names are unique across projects, so `--target` names one without its project. Each fuzz
 workspace has its own committed `Cargo.lock`. Dependabot keeps it up to date, cargo-deny checks it against the root `deny.toml` on every PR and daily, and

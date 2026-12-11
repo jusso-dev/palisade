@@ -1,0 +1,30 @@
+[package]
+name = "palisade-osquery-ext"
+description = "Optional, read-only Palisade tables for osquery, from the agent's local admin IPC."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "palisade-osquery-ext"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+# The versioned local IPC frames and their bounded reply decoder (#56, #67).
+palisade-proto = { workspace = true, features = ["local-ipc"] }
+serde_json = { workspace = true }
+
+# The verified pipe client: the service process pin, the signer check and
+# the named pipe transport, as `pal` uses them.
+[target.'cfg(windows)'.dependencies]
+palisade-fileid = { workspace = true, features = ["pipe-client"] }
+tokio = { workspace = true, features = ["rt", "time", "io-util", "net"] }
+windows-service = { workspace = true }
+
+[lints]
+workspace = true

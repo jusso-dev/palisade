@@ -37,6 +37,7 @@ use super::*;
 use crate::policy_cache::MemoryProtector;
 use palisade_proto::events::Text;
 
+mod connectivity;
 mod diagnostics;
 mod event_load;
 mod initial_learning;

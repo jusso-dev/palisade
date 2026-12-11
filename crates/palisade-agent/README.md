@@ -51,6 +51,10 @@ max_blocking_threads = 8              # 1..=256; file I/O and hashing pool
 level = "info"                        # "error" | "warn" | "info" | "debug" | "trace"
 files = 10                            # 1..=100; log files kept, the current one included
 file_size_mib = 10                    # 1..=1024; size limit of one log file
+
+[compliance]                          # install-time only; applies at restart
+enabled = true                        # endpoint compliance probes (#210)
+interval_hours = 12                   # 1..=168; also run at agent start
 ```
 
 For server-requested diagnostics, provision a `[support_bundle]` table in the installed `agent.toml`. Set `tenant` to the enrolled tenant UUID and `public_key` to its X25519 support public key (`pal-support-pub1:<base64>`). Restart the agent after provisioning or rotation. A `CollectDiagnostics` request must carry that same key and the agent must be enrolled in that tenant. A missing or mismatched recipient produces a refusal before collection. Only the public key belongs on the endpoint.
@@ -74,6 +78,7 @@ Advanced settings (`agent.advanced.*`, delivered with policy) are checked agains
 - `profile`: the platform profile (#68): product type (client, server, domain controller), Server Core, session host role and multi-session client edition, read from the registry, and the device class (`Workstation`, `Server`, `MultiSession`) the budgets of #65 key on. Server Core turns off the interactive helpers (notifier, session helper). An unreadable fact never switches a feature off. Logged at service start.
 - `image`: golden images and clones (#68). `--seal-image` removes the per-device identity and event queue and keeps the policy cache and inventory; `identity_state` compares the machine GUID with the seal and with the machine the identity was made on, and never lets an identity from another machine be used (`SealedTemplate`, `FirstBootClone`, `CopiedIdentity`, `Unknown`). See [docs/packaging.md](../../docs/packaging.md#golden-images-vdi-and-clones).
 - `boot`: safe-mode detection, from `HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Option`. In a safe-mode boot the agent reports `SafeMode` instead of `Running` or `Degraded`, and enforcement applies `safe_mode_behaviour`. A registry read that fails counts as a normal boot, since safe mode can only relax enforcement.
+- `dev_posture`: developer-feature posture (#169): OS developer mode, and the running boot's test signing, kernel and boot debugging and disabled integrity checks (from `SystemStartOptions`), hypervisor-enforced code integrity and the vulnerable-driver blocklist, read from the registry. An unreadable setting is unknown, never off, so the E17 posture assessment flags it on non-developer devices.
 - `facts`: the bridge from a file's `palisade_fileid` identity to the facts policy evaluates (#318, #328). `from_identity` maps hashes, every signature (embedded and catalog) with its chain's names, thumbprints, TBS and key hashes, EKUs, keys and digests, the version resource, PE and installer facts, and the final path with its volume and ACL facts, and reports which fact classes the record covered so the engine asks for the rest. It fails closed: a fact fileid did not compute is absent, a partial signature list is unknown rather than short, only a signer fileid counts usable is trusted (never one resting on SHA-1, revoked, or expired without a trusted timestamp), and a path is trusted only on a fixed local volume with proven ACLs. It lives here, not in `palisade-policy`, because fileid's graph reaches `windows-sys`, which policy may not depend on. The execution path that calls it comes with #58, #59 and #113.
 - `inventory`: the file inventory model (#60). `InvEntry` records a file by volume serial and file ID, with its path and last 10 paths, an identity summary, first-seen, last-modified and last-executed times, how it was found, and its state. `InventoryStore` is the storage trait ADR 0007 asks for until its store spike, with a SQLite write-ahead log on installed Windows agents and `MemoryStore` in simulations. The database at `data/inventory/inventory.sqlite3` commits scan checkpoints and applied journal positions with their file entries. The agent keeps two daily compact snapshots. Recovery from a damaged database checks each snapshot, then reconciles every volume against the filesystem. `track` gathers changes per file for 2 s and until the file is closed (at most 60 s), applies them (new files, content changes, renames with history, deletes kept for the retention period, security changes) and says what each needs next. A change marks the entry stale, or its location unassessed, as soon as it is seen, so an old identity is never used while a file is rewritten. A location not assessed counts as user-writable. `changes_from_journal` maps change-journal records to changes. `engine` runs one volume: the initial scan in batches, keeping candidates (phase 1 drops content that cannot run code), saving a checkpoint every 10,000 files or 30 s so a restart resumes, and asking a `Throttle` before each batch (the #65 budgets plug in there); then journal polling from the saved cursor. A replaced or wrapped journal, or a lost cursor, reconciles the volume: a full rescan that marks files no longer listed as deleted and identifies known files again. The `inventory` subsystem (non-critical, after `config`) runs it on a blocking thread over every fixed NTFS or ReFS volume on Windows, reading each file by its ID and keeping an identity only if it describes that ID (T-agent-13). Its health is `Degraded("Baseline: scanning …")` until every volume's first scan is complete. Volumes without a journal are rescanned daily. Off Windows it has no volumes.
 - `control`: OS notifications as `HostEvent`s (session, power, parameter and time changes, and `UnlockRequested`), which every subsystem can follow through `SubsystemContext::host_events`, and the `TamperGuard` trait that decides whether `STOP` is offered.
@@ -341,6 +346,18 @@ outcome = "allowed"                     # allowed | blocked | audited
 signer = "Example OS Publisher"         # optional: the image's signature publisher
 ```
 
+## Credential protection and lures (#181)
+
+`credential` wires `palisade_policy::credential::CredentialGuard` findings to canonical events and runs the lure lifecycle.
+
+- `credential::events` turns a finding into `credential.access.denied`, `credential.access.detected`, `credential.lsass_access` or `boot.tamper.denied`, with the group and rule as labels, and a lure use into `credential.lure.used` (severity 9, with the source IP, workstation and logon type).
+- `credential::lures::LureManager::reconcile` creates, rotates (every `rotation_days`, 30 by default) and removes decoy local administrator accounts and a decoy browser credential through the `LureBackend` trait. Each lure account is in Administrators and denied every logon right, so a harvested password cannot log on. Passwords are 40 random characters from the OS random source, held in a `LockedSecret` and dropped. Only a salted SHA-256 verifier goes to the server, and the persisted records hold names and dates only. Lure accounts are left out of privileged-account reports (`without_lures`). Monitor-only hosts, such as domain controllers, deploy no lures and remove any they had.
+- Decoy browser credentials are planted as a decoy file, not written into a browser's own store: browsers encrypt their stores with per-user keys and have no import path that is safe to automate, and writing to a user's real store risks the user's data. The decoy names a portal on an unused `corp.internal` hostname; a DNS query or connection to it (#176) is the tripwire.
+- `credential::lures::LureDetector` recognises lure use in Security events 4624, 4625, 4648, 4768, 4769 and 4776, and in lookups of the decoy hostnames. `response_for` gives the optional `kill_process` and isolate (#177) responses.
+- `credential::capability_report` says, per group, whether this agent can enforce it: groups that need the driver's file, registry and handle callbacks are unavailable on ARM64 and whenever the driver is not connected, and command-line groups are detect-only without the driver.
+
+The driver callbacks (#8, #174) and the Windows account and user-rights APIs are wired in by their own issues. `InMemoryLureBackend` is the test double.
+
 ## Allowed dependencies
 
 `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`. Must never depend on `palisade-server` or any HTTP server or database stack. The rules are enforced by `cargo xtask check-deps`.
@@ -364,6 +381,40 @@ The service host is platform-independent and builds and tests on Linux, other de
 - `test-util`: the fake agent (`--simulate`) and the `simulate` module, built on `palisade-core`'s platform mocks. For development builds only, never a release build ([docs/workspace.md](../../docs/workspace.md#feature-flags)). Without it, `--simulate` exits with a message saying how to build it.
 - `fault-inject`: deterministic fault-injection hooks (`enforcement::fault_inject`) for supervisor panic and restart resilience tests (#56). For development and test builds only, never enabled in release builds.
 - `ppl`: optional protected process light ([ADR 0021](../../docs/adr/0021-protected-process-light.md), #221). Off by default and never in a published release. Only for organisations that sign their own early-launch antimalware driver; protection also needs the install property `PALISADE_ENABLE_PPL=1`. See the `ppl` module and [the spike notes](../../docs/spikes/ppl/README.md).
+
+## Compliance probes (#210)
+
+`probes` holds read-only checks of controls Palisade verifies but does not enforce:
+UAC, PowerShell logging, Constrained Language Mode and legacy engines, process-creation
+command-line auditing, virtualisation-based security, memory integrity, LSA protection,
+credential isolation, remote credential protection, Secure Boot, the OS
+attack-surface-reduction rules, per-user office suite macro and OLE packager settings,
+local Administrators membership, and the security audit subcategories assessors check.
+Each probe reports `pass`, `fail`, `not_applicable` or `error`, the observed and expected
+values, the ISM controls it evidences, and the exact source it read (registry value,
+`NetLocalGroupGetMembers`, `AuditQuerySystemPolicy`). Per-user probes read every loaded
+user hive and report one result per user SID.
+
+Most probes are data (`probes::registry::catalogue`): a registry path, a value name and
+the expected value, so a new check needs no new code. The probes read the device only
+through `Registry`, `IdentityProvider` and `AuditSubcategoryReader`, so the whole
+catalogue is tested on mocks on every OS. On Windows the `compliance` subsystem runs them
+at agent start and every `compliance.interval_hours`, and offers one
+`compliance.probe.result` event per result to the event pipeline. On-demand runs are
+not available in this release: no operator command triggers one yet.
+
+`[compliance]` is install-time configuration, set only in `agent.toml`. Policy-delivered
+agent settings cannot carry it, and a local `overrides.toml` that sets it is rejected as
+invalid (none of its settings apply). A changed `agent.toml` takes effect when the agent
+restarts; a configuration reload logs a warning and keeps the running schedule.
+
+Results that read only a configuration request, not the running state, say so: the
+legacy `__PSLockdownPolicy` setting (not the effective PowerShell language mode),
+virtualisation-based security and memory integrity are reported as configuration
+evidence. The attack-surface-reduction probes read the Group Policy rule states and
+require the policy's rules switch to be on; rules set through device management or local
+preferences are not read. Office suite application probes apply only where that
+application is installed; shared settings apply wherever the suite is.
 
 ## Stability
 

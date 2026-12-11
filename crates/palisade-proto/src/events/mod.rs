@@ -83,6 +83,11 @@
 //!
 //! Version 1.10.0 adds dated, bundle-bound trigger evidence to learning items.
 //!
+//! Version 1.11.0 adds the `privilege.*` event types of local administrator
+//! removal and privileged-group protection, appends
+//! `identity.members_before` and `identity.members_after` (#161), and adds
+//! the web control and browser governance event types (#184).
+//!
 //! Readers are strict. They reject unknown fields and unknown enum values,
 //! because events are hash-chained (`seq`, `prev_hash`) and a reader that
 //! silently dropped a field it did not know would hide data from the chain's
@@ -132,9 +137,10 @@ pub use fieldsets::{
     Account, Admin, AdminChannel, Approval, ApprovalChannel, ApprovalDecision, ApprovalKind,
     ApprovalScope, AuditCategory, AuditPolicy, AuditPolicyChange, Change, ChangeOp, Device,
     DeviceClass, DeviceInterface, Direction, Elevation, ElevationMethod, EncryptionState, Fim,
-    FimChange, GroupScope, Identity, Learning, LearningStatus, LearningTriggerEvidence, ModeChange,
-    ModeChangeCause, Network, Principal, PrincipalKind, Probe, ProbeStatus, Registry, RegistryData,
-    RegistryOperation, RegistryValueType, Remark, ResolutionMethod, Restriction,
+    FimChange, GroupScope, Identity, Learning, LearningStatus, LearningTriggerEvidence,
+    MAX_GROUP_MEMBERS, ModeChange, ModeChangeCause, Network, Principal, PrincipalKind, Probe,
+    ProbeStatus, Registry, RegistryData, RegistryOperation, RegistryValueType, Remark,
+    ResolutionMethod, Restriction,
 };
 pub use palisade_core::{Mode, ObjectType, PolicyId, RuleId, SchemaVersion, ScriptKind, Uuid7};
 pub use registry_gen::EventType;
@@ -146,7 +152,7 @@ pub use value::{
 };
 
 /// The event schema version this crate writes, and the newest it reads.
-pub const CURRENT: SchemaVersion = V1_10;
+pub const CURRENT: SchemaVersion = V1_11;
 
 /// The first version of the current major: every part of the schema that
 /// has no later `since` version is in it.
@@ -189,6 +195,13 @@ pub const V1_9: SchemaVersion = SchemaVersion::new(1, 9, 0);
 
 /// Schema version 1.10 adds the first witnessed Learning trigger.
 pub const V1_10: SchemaVersion = SchemaVersion::new(1, 10, 0);
+
+/// Schema version 1.11 adds the `privilege.*` event types, the
+/// `identity.members_before` and `identity.members_after` membership lists
+/// (#161), and the web control and browser governance event types
+/// (`web.denied`, `web.redirected`, `web.allowed`, `web.request.created`
+/// and `browser.extension.*`, #184).
+pub const V1_11: SchemaVersion = SchemaVersion::new(1, 11, 0);
 
 /// Most signatures recorded for one file or process image.
 pub const MAX_SIGNERS: usize = 64;
@@ -509,6 +522,8 @@ pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/learning/written_by_window_process", V1_9),
     ("/learning/denied_location_exception", V1_9),
     ("/learning/trigger", V1_10),
+    ("/identity/members_before", V1_11),
+    ("/identity/members_after", V1_11),
 ];
 
 /// The schema version that added the field at `pointer`: the newest entry
@@ -2846,6 +2861,13 @@ impl Event {
             .is_some_and(|i| i.privileges.is_some())
         {
             need(V1_9);
+        }
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|i| i.members_before.is_some() || i.members_after.is_some())
+        {
+            need(V1_11);
         }
         if let Some(l) = &self.learning {
             if l.written_by_window_process || l.denied_location_exception.is_some() {

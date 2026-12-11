@@ -4,9 +4,11 @@ The `pal` command-line tool for policy-as-code and administration.
 
 **Status:** early. `pal fileid` (alias `pal file`) inspects file identities
 ([#55](https://github.com/jusso-dev/palisade/issues/55)), and `pal update` signs and checks update
-manifests ([#226](https://github.com/jusso-dev/palisade/issues/226)). The policy-as-code
-and administration commands are tracked in
-[#15](https://github.com/jusso-dev/palisade/issues/15).
+manifests ([#226](https://github.com/jusso-dev/palisade/issues/226)). The first
+management API commands, connection profiles and stable exit codes are in
+([#189](https://github.com/jusso-dev/palisade/issues/189)); see
+[Management API](#management-api). The remaining policy-as-code and administration
+commands are tracked in [#15](https://github.com/jusso-dev/palisade/issues/15).
 
 ## Live agent diagnostics
 
@@ -39,6 +41,7 @@ pal inbox --token-file <file> show <item-uuid>
 pal inbox --token-file <file> act --bulk-file <actions.json>
 pal verify <release.msi> --key <update-signing.pem>... [--threshold N]
                          --bundle <attestations.jsonl> --trusted-root <trusted-root.jsonl> [--json]
+pal evidence verify <pack.zip> [--key <evidence-signing.pem>]... [--require-signature] [--json]
 pal update keygen  --private <file> --public <file.pem>
 pal update sign    <dir> --version <v> --manifest-version <n> [--expires-days 7]
                          [--channel stable|lts|preview] [--min-from-version <v>]
@@ -56,6 +59,11 @@ pal pki emergency-rotate --scope issuing,policy,unlock --root-key <file.plsk> --
                          --root-passphrase-file <file|-> --out-dir <dir> [--previous-trust-set <bin>]
                          [--compromised-issuing-cert <cert>]
 ```
+
+`pal evidence verify` checks an assessor evidence pack offline (#216): every file's SHA-256 and
+size against `manifest.json`, that no file was added or removed, and the detached `manifest.sig`.
+With `--key`, the signer must be one of the given keys, which you should obtain independently of
+the pack. Any altered file fails verification.
 
 `pal verify` checks a release MSI, signed update manifest, provenance and CycloneDX SBOM
 offline. For required files and trust anchors see [Verifying a download](../../docs/releasing.md#offline-verification-of-a-release-msi).
@@ -145,11 +153,101 @@ crafted name cannot rewrite the terminal.
 Exit codes: `0` success, `1` a file could not be read or a requested value
 is not available, `2` a bad argument.
 
+## Management API
+
+These commands talk to the management server's REST API (#189). They share
+global flags: `--profile`, `--server`, `--tenant`, `-o/--output
+table|json|yaml|ndjson|csv|id`, `--fields`, `--filter`, `--sort`, `--limit`,
+`-q/--quiet`, `-v/--verbose`, `-y/--yes`, `--dry-run`, `--timeout`,
+`--ca-cert`, `--proxy` and `--no-input`.
+
+```text
+pal login --token-stdin --server <https-origin> [--tenant T] [-o json] [--insecure-file-store] [--set-current]
+pal logout | pal whoami | pal auth token | pal version | pal completion <bash|zsh|fish|powershell|elvish>
+pal profile list | show [name] | set <name> | use <name> | delete <name>
+pal device (alias computer) list | health <id> | effective-policy <id> | quarantine <id> | unquarantine <id> | revoke <id> | cleanup-stale
+pal policy list | get <id> | versions <id> | diff server:<id>@<a> server:<id>@<b> | rollback <id> --to-revision N --reason R | delete <id>
+pal approval (alias request) list | get <id> | approve <id> | deny <id> | escalate <id> --comment C | expire <id>
+pal deployment list | get | pause | resume | advance | abort <id>
+pal job list | get <id> | wait <id> | cancel <id>
+pal tenant list | get <id>
+pal events search <pql> | tail [--follow] [--filter F=V] [--limit N]
+pal audit list [--after SEQ] [--pql Q] | pull --checkpoint-file <path> | verify
+pal compliance audit-chain | readiness --group <uuid> | report <id>
+pal api <GET|POST|PUT|PATCH|DELETE> <path> [--data JSON|@file|@-] [--query K=V]...
+```
+
+**Configuration.** Profiles live in `$XDG_CONFIG_HOME/palisade/config.toml`
+(`~/.config/palisade/config.toml` without it; `%APPDATA%\Palisade\config.toml`
+on Windows; `PAL_CONFIG` overrides the path). A profile holds the server,
+tenant, auth method, default output and CA certificate, never a secret.
+`PAL_SERVER`, `PAL_TENANT`, `PAL_PROFILE` and `PAL_CA_CERT` override the
+file, and flags override both. The token comes from `PAL_TOKEN`; `pal login
+--insecure-file-store` instead keeps it in `credentials.toml` next to the
+config, created owner-only (`0600`) and refused if anyone else can read it.
+OS keychain storage and the OIDC device-code and client-credentials logins
+are not implemented yet.
+
+**Transport.** TLS is rustls with the OS trust store plus `--ca-cert`; there
+is no option to turn verification off. Plain `http://` is accepted only for a
+loopback server. `HTTPS_PROXY`/`NO_PROXY` are honoured and `--proxy`
+overrides them. Redirects are not followed. Requests carry a
+`Palisade-Request-Id`, the tenant as `Palisade-Tenant`, and mutations an
+`Idempotency-Key`. 429 and 503 are retried three times with backoff,
+honouring `Retry-After`; reads are also retried after 502, 504 and connection
+failures. A mutation is never resent after an ambiguous failure: `pal` tells
+you to re-read the resource first. A response that contains the token is not
+printed.
+
+**Output.** `-o json` and `-o yaml` print the raw API response, so scripts
+see the documented shape; `--filter FIELD=VALUE|FIELD!=VALUE|FIELD~TEXT`,
+`--sort [-]FIELD` and `--limit N` narrow only the list inside it. Tables show
+the command's default columns (or `--fields`). CSV quotes fields and
+prefixes text cells starting with `=`, `+`, `-` or `@` with `'`. Errors show
+the problem title and detail, the request ID and any missing permission.
+
+**Non-interactive use.** Destructive commands (`revoke`, `quarantine`,
+`delete`, `abort`, `cancel`, `expire`, `cleanup-stale`, `api DELETE`) ask for
+confirmation on a terminal. Without a terminal, or with `--no-input`, they
+need `--yes` and otherwise exit 2 before sending anything. `--dry-run` prints
+the HTTP request instead of sending it, with the token redacted.
+
+`pal policy lint --format text|json|sarif --fail-on error|warning` writes
+SARIF 2.1.0 for code-scanning tools. `--strict` is the same as `--fail-on
+warning`.
+
+### Exit codes
+
+The management and policy commands use these codes. They are stable.
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | generic error |
+| 2 | usage error |
+| 3 | auth error |
+| 4 | forbidden |
+| 5 | not found |
+| 6 | conflict/precondition |
+| 7 | rate-limited (after retries) |
+| 8 | validation failed |
+| 10 | lint errors |
+| 11 | lint warnings with `--fail-on warning` |
+| 12 | tests failed |
+| 13 | plan has changes (with `--detailed-exitcode`) |
+| 14 | simulation impact over threshold |
+| 20 | server error |
+
+`pal policy validate` exits 8 on an invalid policy. Codes 12 to 14 are
+reserved for `pal policy test`, `plan` and `simulate`.
+
 ## Allowed dependencies
 
 `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`. The rules are enforced by `cargo xtask check-deps`.
-Third-party: `clap` (command line), `serde_json` (JSON output) and, on
-Unix, `libc` (for `O_NONBLOCK`), all already in the workspace. YAML is written by a small emitter here, so every
+Third-party: `clap` (command line), `clap_complete` (shell completions),
+`serde_json` (JSON output), `toml` (profiles), `ureq` with `rustls`, `ring`
+and `rustls-native-certs` (the management API client) and, on Unix, `libc`
+(for `O_NONBLOCK`). YAML is written by a small emitter here, so every
 string is a double-quoted, escaped scalar; `yaml-rust2` is a dev-dependency
 that parses it back in the tests.
 

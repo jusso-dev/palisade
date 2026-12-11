@@ -15,6 +15,8 @@
 # Process, token, session and local-group queries for the agent's
 # identity and process backends (#29).
 crates/palisade-agent/src/ffi.rs
+# Local group membership, local users and sessions for admin removal (#161).
+crates/palisade-agent/src/ffi/accounts.rs
 # Connected diagnostic pipe peer identity (#220).
 crates/palisade-agent/src/ffi/pipe.rs
 # The process monitor's ETW session (#59).
@@ -37,6 +39,9 @@ crates/palisade-agent/src/ffi/passphrase.rs
 crates/palisade-tray/src/ffi.rs
 # Security descriptors and the OS access check (#54).
 crates/palisade-fileid/src/win/security.rs
+# Kernel notification callback bindings: process, image, thread, object
+# handle and registry callbacks (#111).
+crates/palisade-driver/src/kernel.rs
 # File and volume calls for the Windows backend (#46, #54).
 crates/palisade-fileid/src/win/sys.rs
 # Handle-bound local pipe server identity and overlapped client transport (#220).

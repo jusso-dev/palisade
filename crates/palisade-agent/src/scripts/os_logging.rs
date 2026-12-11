@@ -166,7 +166,11 @@ pub fn preg_contains_setting(bytes: &[u8], subkey: &str, value_name: &str) -> bo
     preg_check_setting(bytes, subkey, value_name).unwrap_or(false)
 }
 
-fn preg_check_setting(bytes: &[u8], subkey: &str, value_name: &str) -> Result<bool, &'static str> {
+pub(crate) fn preg_check_setting(
+    bytes: &[u8],
+    subkey: &str,
+    value_name: &str,
+) -> Result<bool, &'static str> {
     const PREG_HEADER: &[u8; 8] = b"PReg\x01\x00\x00\x00";
     if bytes.len() < PREG_HEADER.len() || &bytes[..8] != PREG_HEADER {
         return Err("invalid or truncated PReg Registry.pol header");

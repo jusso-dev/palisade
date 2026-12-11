@@ -239,7 +239,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -260,7 +260,7 @@ jobs:
           fallback: cargo-install
       # `I/N`: this job's shard, out of the matrix's length.
       - env:
-          SHARD: ${{ matrix.shard }}/8
+          SHARD: ${{ matrix.shard }}/9
         run: cargo xtask fuzz --shard "$SHARD"
 
   # The criterion benchmarks build, and each runs once in test mode. Timings
@@ -341,6 +341,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo xtask e2e
+      # The fleet lab's hosted-runner smoke test (#240): a dev server, five
+      # fake agents and mock VMs through up, status, exec, console-check
+      # and down. Real VMs need a local hypervisor (docs/fleet-lab.md).
+      - run: cargo xtask fleet smoke --count 5
 
   msrv:
     needs: fuzz-locks
@@ -497,6 +501,9 @@ jobs:
           --config deny.toml check
       - run: >-
           cargo deny --locked --manifest-path crates/palisade-policy/fuzz/Cargo.toml
+          --config deny.toml check
+      - run: >-
+          cargo deny --locked --manifest-path crates/palisade-osquery-ext/fuzz/Cargo.toml
           --config deny.toml check
       # The same advisory database, read by a second tool on every PR, with
       # the same ignores as deny.toml; the daily audit.yml catches advisories

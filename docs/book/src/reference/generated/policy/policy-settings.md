@@ -11,6 +11,8 @@ Appears at: `/policy/settings`.
 
 | Field | Type | Required | Default | Constraints | Since | Description |
 |---|---|---|---|---|---|---|
+| `admin_hygiene` | [`AdminHygieneSettings`](admin-hygiene-settings.md) | no |  |  | 1.0.0 | Optional privileged-account hygiene evidence (#161, ISM-1647, ISM-1648, ISM-1685). |
+| `admin_removal` | [`AdminRemovalSettings`](admin-removal-settings.md) | no |  |  | 1.0.0 | Optional removal of standing local administrator rights (#161). |
 | `admin_sids` | array of string | no |  | at most 64 items | 1.0.0 | Additional Windows SIDs treated as administrators by path-ACL checks on top of the built-in OS administrator set (SYSTEM, Administrators, TrustedInstaller, etc.) (#328). Additive only: the built-in set always applies. At most 64 SIDs; malformed SIDs fail validation. |
 | `advanced` | map of [`AdvancedValue`](types.md#advancedvalue) | no |  | at most 256 entries; keys: matches `^[a-z][a-z0-9_.-]{0,127}$` | 1.0.0 | Engineering settings, including bounded subsystem diagnostics. Unknown keys require `allow_unknown_advanced`. These settings never relax a decision. |
 | `allow_unknown_advanced` | boolean | no | `false` |  | 1.0.0 | Accept keys in `advanced` that the registry does not know. |
@@ -33,11 +35,14 @@ Appears at: `/policy/settings`.
 | `max_criteria_per_rule` | integer | no |  | 1 to 32; format `uint8` | 1.0.0 | Most criteria in one rule's match tree (#33): 1 to 32, the fixed maximum and the default. A policy can tighten the limit, never raise it. |
 | `max_tree_depth` | integer | no |  | 1 to 8; format `uint8` | 1.0.0 | Deepest match tree (#33), where a single criterion has depth 1: 1 to 8, the fixed maximum and the default. |
 | `max_values_per_criterion` | integer | no |  | 1 to 25; format `uint8` | 1.0.0 | Most values in one criterion (#33): 1 to 25, the fixed maximum and the default. |
+| `memory_protection` | [`MemoryProtectionSettings`](memory-protection-settings.md) | no |  |  | 1.0.0 | Optional memory protection and exploit-mitigation settings (#108). |
 | `override_durations` | array of integer | no |  | at most 5 items | 1.0.0 | Durations, in minutes, offered for override sessions (#9). At most 5 slots, each at most 10080. `0` marks a disabled slot. |
 | `poll_interval_secs` | integer | no | `900` | 60 to 604800; format `uint32` | 1.0.0 | Agent check-in interval, in seconds. |
+| `privileged_groups` | [`PrivilegedGroupProtection`](privileged-group-protection.md) | no |  |  | 1.0.0 | Optional detect-and-revert protection of privileged local groups (#161). |
 | `script_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for scripts of a kind not listed in `script_control_by_kind`. |
 | `script_control_by_kind` | map of [`ControlLevel`](types.md#controllevel) | no |  | keys: one of `powershell`, `batch`, `cmd`, `vbscript`, `jscript`, `wsf`, `wsc`, `python`, `java`, `reg`, `other` | 1.0.0 | Control level per script kind, overriding `script_control`. |
 | `scripts` | [`ScriptSettings`](script-settings.md) | no |  |  | 1.0.0 | Optional typed script-control, PowerShell, AMSI, and LOLBin settings (#92-#100). |
+| `subsystem_processes` | [`SubsystemProcessMode`](types.md#subsystemprocessmode) | no |  |  | 1.0.0 | Linux-subsystem and pico processes, which native policy formats cannot control (#111): `allow`, `audit` (record every start) or `deny`. Pair `deny` with blocklist entries for the subsystem launchers. Needs the Palisade driver. |
 | `tamper` | [`TamperSettings`](tamper-settings.md) | no |  |  | 1.0.0 | Optional tamper protection settings delivered in the signed policy (#220). |
 | `time_zone_basis` | [`TimeZoneBasis`](types.md#timezonebasis) | no | `"device_local"` |  | 1.0.0 | Which clock schedules use, unless a schedule sets its own (#38). |
 | `ui` | [`UiSettings`](ui-settings.md) | no |  |  | 1.0.0 | Optional endpoint UI presentation settings (#222 `ui.hide_uninstall`). |

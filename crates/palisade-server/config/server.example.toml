@@ -98,3 +98,22 @@ password_file = "secrets/db-owner.password"
 ntp_servers = ["pool.ntp.org"]
 max_offset_ms = 1000
 check_interval_secs = 64
+
+# Outbound syslog (#198): forwards agent events and the admin audit to a
+# SIEM over TLS (RFC 5425), TCP or UDP, as JSON, CEF, LEEF or key=value.
+# Each destination has a durable queue under `queue_dir`. Leave the section
+# out to forward nothing. See docs/integrations/syslog-output.md.
+# [syslog_output]
+# queue_dir = "/var/lib/palisade/syslog-queue"
+#
+# [[syslog_output.destinations]]
+# name = "siem"
+# host = "siem.example.org"
+# port = 6514
+# transport = "tls"
+# framing = "rfc5424"
+# encoding = "cef"
+# [syslog_output.destinations.tls]
+# ca_file = "siem-ca.pem"
+# [syslog_output.destinations.filter]
+# min_severity = 4

@@ -1,0 +1,39 @@
+# VMware Tanzu Contour HTTPProxy definitions for Palisade.
+#
+# Both Admin (:8443) and Agent (:8444) use `tls.passthrough: true` so Envoy
+# forwards the raw TLS stream by SNI directly to palisade-server. This keeps
+# palisade-server's strict rustls cipher suite allowlist (default / asd-strict)
+# and mandatory Agent X.509 mTLS client-certificate verification intact end to end.
+apiVersion: projectcontour.io/v1
+kind: HTTPProxy
+metadata:
+  name: palisade-admin-proxy
+  namespace: palisade
+  labels:
+    app.kubernetes.io/part-of: palisade
+spec:
+  virtualhost:
+    fqdn: palisade-admin.corp.example
+    tls:
+      passthrough: true
+  tcpproxy:
+    services:
+      - name: palisade-admin
+        port: 8443
+---
+apiVersion: projectcontour.io/v1
+kind: HTTPProxy
+metadata:
+  name: palisade-agent-mtls-proxy
+  namespace: palisade
+  labels:
+    app.kubernetes.io/part-of: palisade
+spec:
+  virtualhost:
+    fqdn: palisade-agent.corp.example
+    tls:
+      passthrough: true
+  tcpproxy:
+    services:
+      - name: palisade-agent
+        port: 8444

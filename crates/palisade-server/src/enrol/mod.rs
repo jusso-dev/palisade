@@ -46,6 +46,7 @@ macro_rules! store_result {
 pub mod admin;
 pub mod authority;
 pub mod commands;
+pub mod connectivity;
 pub mod dev;
 pub mod events;
 mod file_metrics;
@@ -152,6 +153,9 @@ pub struct EnrolSettings {
     pub stale_after_days: u16,
     /// Days of inactivity before a stale device is deleted (#223).
     pub delete_stale_after_days: u16,
+    /// Enrolment requests allowed per source address per minute (#223);
+    /// [`SOURCE_LIMIT_PER_MINUTE`] unless a development lab raises it (#240).
+    pub enrol_per_source_per_minute: u32,
 }
 
 impl Default for EnrolSettings {
@@ -166,6 +170,7 @@ impl Default for EnrolSettings {
             auto_quarantine_duplicates: false,
             stale_after_days: DEFAULT_STALE_AFTER_DAYS,
             delete_stale_after_days: DEFAULT_DELETE_STALE_AFTER_DAYS,
+            enrol_per_source_per_minute: SOURCE_LIMIT_PER_MINUTE,
         }
     }
 }
@@ -203,6 +208,8 @@ pub struct EnrolService {
     inventory: std::sync::OnceLock<Arc<dyn DeviceInventoryStore>>,
     unlock: std::sync::OnceLock<Arc<crate::unlock::UnlockService>>,
     updates: std::sync::OnceLock<Arc<crate::update::MemoryUpdateStore>>,
+    push_streams: Arc<connectivity::PushRegistry>,
+    syslog_output: std::sync::OnceLock<Arc<crate::forward::Forwarder>>,
 }
 
 impl std::fmt::Debug for EnrolService {
@@ -263,6 +270,7 @@ impl EnrolService {
         clock: Arc<dyn Clock + Send + Sync>,
         settings: EnrolSettings,
     ) -> Arc<Self> {
+        let per_source = settings.enrol_per_source_per_minute.max(1);
         Arc::new(Self {
             store,
             repo,
@@ -272,7 +280,7 @@ impl EnrolService {
             settings,
             signed_commands: commands::CommandStore::default(),
             command_nudges: tokio::sync::broadcast::channel(256).0,
-            by_source: Limiter::new(SOURCE_LIMIT_PER_MINUTE, Duration::from_secs(60)),
+            by_source: Limiter::new(per_source, Duration::from_secs(60)),
             by_code: Limiter::new(CODE_LIMIT_PER_HOUR, Duration::from_secs(3600)),
             escrow_sessions: Mutex::default(),
             quarantine_policies: Mutex::default(),
@@ -284,6 +292,8 @@ impl EnrolService {
             inventory: std::sync::OnceLock::new(),
             unlock: std::sync::OnceLock::new(),
             updates: std::sync::OnceLock::new(),
+            push_streams: Arc::default(),
+            syslog_output: std::sync::OnceLock::new(),
         })
     }
 
@@ -372,6 +382,12 @@ impl EnrolService {
     /// nothing, if ingest was already on.
     pub fn set_events(&self, events: Arc<dyn EventStore>) -> bool {
         matches!(&self.store, DeviceStore::Local(_)) && self.events.set(events).is_ok()
+    }
+
+    /// Forwards every newly stored agent event to syslog (#198). Returns
+    /// `false`, changing nothing, if a forwarder was attached already.
+    pub fn set_syslog_output(&self, forwarder: Arc<crate::forward::Forwarder>) -> bool {
+        self.syslog_output.set(forwarder).is_ok()
     }
 
     /// Enables local hit ingestion. PostgreSQL-backed devices always use durable history.
@@ -726,6 +742,19 @@ impl EnrolService {
             .enqueue(record.tenant, device, command_id, envelope);
         let _ = self.command_nudges.send((record.tenant, device));
         Ok(true)
+    }
+
+    /// Where signed command `command_id` for `(tenant, device)` stands, or
+    /// `None` when it is unknown (#240's remote console confirms a
+    /// requested check-in by it).
+    #[must_use]
+    pub fn signed_command_state(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        command_id: Uuid7,
+    ) -> Option<commands::CommandState> {
+        self.signed_commands.state(tenant, device, command_id)
     }
 
     /// Returns recorded signed-command acknowledgements for `(tenant, device)`.
@@ -2118,13 +2147,24 @@ async fn ingest_events(
     };
     let tenant = device.tenant;
     let id = device.device;
+    let forwarder = svc.syslog_output.get();
     let ack = match &svc.store {
         DeviceStore::Postgres(pg) => match events::Batch::read(tenant, id, &body) {
             Ok(batch) => match pg
                 .ingest_events(&device, &batch, &svc.authority, svc.clock.now())
                 .await
             {
-                Ok(Some(ack)) => Ok(ack),
+                Ok(Some((ack, new))) => {
+                    if let Some(fwd) = forwarder {
+                        let fresh: Vec<_> = batch
+                            .events()
+                            .filter(|e| new.contains(&e.seq))
+                            .cloned()
+                            .collect();
+                        fwd.offer_many(&fresh);
+                    }
+                    Ok(ack)
+                }
                 Ok(None) => return Refusal::Rejected.into_response(),
                 Err(e) => return store_failure(e).into_response(),
             },
@@ -2134,7 +2174,18 @@ async fn ingest_events(
             let Some(store) = svc.events.get() else {
                 return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
             };
-            events::ingest(store.as_ref(), tenant, id, &body)
+            match forwarder {
+                Some(fwd) => events::ingest(
+                    &crate::forward::ForwardingStore {
+                        inner: store.as_ref(),
+                        forwarder: fwd,
+                    },
+                    tenant,
+                    id,
+                    &body,
+                ),
+                None => events::ingest(store.as_ref(), tenant, id, &body),
+            }
         }
     };
     match ack {

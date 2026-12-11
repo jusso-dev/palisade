@@ -874,29 +874,278 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Delete a message template",
         access: perm("message.manage"),
     },
-    // Osquery companion admin routes (#370)
+    // osquery companion admin routes (#370)
     RouteSpec {
         method: "GET",
         path: "/api/v1/osquery/nodes",
-        summary: "List enrolled osquery companion nodes",
-        access: perm("integration.view"),
+        summary: "List enrolled osquery companion nodes and their mapped computers",
+        access: perm("osquery.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/osquery/nodes/{id}/revoke",
+        summary: "Revoke an osquery node key",
+        access: perm("osquery.manage"),
     },
     RouteSpec {
         method: "POST",
         path: "/api/v1/osquery/enroll-secrets",
         summary: "Register a tenant osquery enrolment secret",
-        access: perm("integration.manage"),
+        access: perm("osquery.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/osquery/saved-queries",
+        summary: "List built-in and saved osquery queries",
+        access: perm("osquery.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/osquery/saved-queries",
+        summary: "Save a read-only osquery query",
+        access: perm("osquery.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/osquery/saved-queries/{id}",
+        summary: "Delete a saved osquery query",
+        access: perm("osquery.manage"),
     },
     RouteSpec {
         method: "GET",
         path: "/api/v1/osquery/queries",
-        summary: "List osquery distributed live queries and results",
-        access: perm("integration.view"),
+        summary: "List live osquery queries",
+        access: perm("osquery.view"),
     },
     RouteSpec {
         method: "POST",
         path: "/api/v1/osquery/queries",
-        summary: "Queue a live osquery SQL distributed query",
+        summary: "Queue a read-only live osquery query against nodes, computers or groups",
+        access: perm("osquery.query"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/osquery/queries/{id}",
+        summary: "Get one live osquery query with its results",
+        access: perm("osquery.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/osquery/queries/{id}/cancel",
+        summary: "Cancel a live osquery query",
+        access: perm("osquery.query"),
+    },
+    // Ruleset governance (#211)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/settings",
+        summary: "Get tenant ruleset governance settings",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/governance/settings",
+        summary: "Update tenant ruleset governance settings",
+        access: perm("governance.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/signals",
+        summary: "Merge rule-hit, certificate and reputation risk signals",
+        access: perm("governance.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/campaigns",
+        summary: "List ruleset review campaigns",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/campaigns",
+        summary: "Start an on-demand ruleset review campaign",
+        access: perm("governance.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/campaigns/{id}",
+        summary: "Get a review campaign with its items and risk signals",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/campaigns/{id}/decisions",
+        summary: "Record an attest, renew, modify or retire decision",
+        access: perm("governance.review"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/campaigns/{id}/complete",
+        summary: "Complete a campaign and sign its attestation record",
+        access: perm("governance.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/campaigns/{id}/notifications",
+        summary: "Campaign notification schedule and sent notifications",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/prompts",
+        summary: "Review prompts and overdue banner for the caller",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/controls",
+        summary: "ISM-1582, ISM-1676 and ISM-1647 control status",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/stale",
+        summary: "Stale-rule report",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/queue",
+        summary: "Add stale items to the next campaign or propose retirement",
+        access: perm("governance.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/rules",
+        summary: "Per-rule ownership and review metadata",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/register",
+        summary: "Exception register view and CSV/PDF export",
+        access: perm("exception.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/attestations/{id}",
+        summary: "Get or export a signed attestation record",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/governance/attestations/{id}/verify",
+        summary: "Verify an attestation's signature and audit chaining",
+        access: perm("governance.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/governance/publish-check/{id}",
+        summary: "Check a policy draft against the governance publish gates",
+        access: perm("policy.publish"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/exceptions/{id}/accept-risk",
+        summary: "Accept residual risk on a pending high-risk exception",
+        access: perm("risk.accept"),
+    },
+    // Directory and identity integration (#204)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/connections",
+        summary: "List OIDC, SAML, LDAP and SCIM identity connections (secrets redacted)",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/identity/connections",
+        summary: "Create an identity connection",
+        access: perm_step_up("idp.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/connections/{id}",
+        summary: "Get one identity connection (secrets redacted)",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/identity/connections/{id}",
+        summary: "Replace an identity connection's settings",
+        access: perm_step_up("idp.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/identity/connections/{id}",
+        summary: "Delete an identity connection",
+        access: perm_step_up("idp.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/identity/connections/{id}/scim-token",
+        summary: "Issue or rotate a SCIM bearer token (shown once)",
+        access: perm_step_up("scim.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/connections/{id}/directory-sync",
+        summary: "Directory sync status and synced groups",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/identity/connections/{id}/directory-sync",
+        summary: "Ingest an LDAP / Active Directory sync batch (full or delta)",
+        access: perm_step_up("directory_connector.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/connections/{id}/privileged-accounts",
+        summary: "Privileged directory account findings (ISM-1647/1648 evidence)",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/role-mappings",
+        summary: "List ordered group-to-role mapping rules",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/identity/role-mappings",
+        summary: "Replace ordered group-to-role mapping rules",
+        access: perm_step_up("role_binding.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/identity/role-mappings/preview",
+        summary: "Preview which roles a user or claim set would receive",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/identity/sso-policy",
+        summary: "Get the tenant console SSO policy",
+        access: perm("idp.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/identity/sso-policy",
+        summary: "Update the tenant console SSO policy",
+        access: perm_step_up("idp.manage"),
+    },
+    // Outbound syslog destinations (#198)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/syslog",
+        summary: "List syslog output destinations with queue and delivery status",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/syslog/{id}/test",
+        summary: "Send a synthetic event to a syslog destination and report the transport result",
         access: perm("integration.manage"),
     },
     // Live SSE event stream (#136)
@@ -905,6 +1154,36 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         path: "/api/v1/stream",
         summary: "Tenant-scoped Server-Sent Events live update stream",
         access: perm("tenant.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/compliance/evidence-packs",
+        summary: "Generate a signed assessor evidence pack (background job, #216)",
+        access: perm("compliance.export_evidence"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/compliance/evidence-packs",
+        summary: "List stored assessor evidence packs with their hashes",
+        access: perm("compliance.export_evidence"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/compliance/evidence-packs/{id}/download",
+        summary: "Download an assessor evidence pack ZIP",
+        access: perm("compliance.export_evidence"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/compliance/attestations",
+        summary: "Record a manual attestation for a process control",
+        access: perm("compliance.export_evidence"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/compliance/attestations",
+        summary: "List manual attestations for process controls",
+        access: perm("compliance.export_evidence"),
     },
 ];
 
@@ -1050,6 +1329,10 @@ pub fn router(state: MgmtState) -> Router {
         .merge(super::approvals::routes())
         .merge(super::m2_controls::routes())
         .merge(super::osquery::routes())
+        .merge(crate::governance::routes::routes())
+        .merge(super::identity::routes::routes())
+        .merge(super::syslog_output::routes())
+        .merge(crate::compliance::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             resolve_client_ip_middleware,
@@ -2102,7 +2385,7 @@ async fn about() -> Response {
 
 fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
     match (spec.method, spec.path) {
-        ("POST", "/api/v1/jobs") => ("202", "Accepted"),
+        ("POST", "/api/v1/jobs" | "/api/v1/compliance/evidence-packs") => ("202", "Accepted"),
         ("POST", "/api/v1/groups/batch") => ("207", "Multi-Status"),
         (
             "POST",
@@ -2120,7 +2403,10 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/deployments"
             | "/api/v1/emergency-lockdown"
             | "/api/v1/saved-searches"
-            | "/api/v1/privacy/legal-holds",
+            | "/api/v1/privacy/legal-holds"
+            | "/api/v1/identity/connections"
+            | "/api/v1/identity/connections/{id}/scim-token"
+            | "/api/v1/compliance/attestations",
         ) => ("201", "Created"),
         (
             "DELETE",
@@ -2129,7 +2415,8 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/groups/{group}"
             | "/api/v1/policies/{id}/lock"
             | "/api/v1/rule-groups/{id}"
-            | "/api/v1/saved-searches/{id}",
+            | "/api/v1/saved-searches/{id}"
+            | "/api/v1/identity/connections/{id}",
         ) => ("204", "No Content"),
         _ => ("200", "Success"),
     }
@@ -2150,6 +2437,28 @@ fn openapi_path_parameters(path: &str) -> Vec<Value> {
         }
     }
     params
+}
+
+/// Permissions a handler checks on top of the route's
+/// `x-palisade-permission` (always required) or depending on the request
+/// body (described in prose), so clients provisioned from the spec are not
+/// surprised by a 403.
+fn openapi_additional_permissions(
+    method: &str,
+    path: &str,
+) -> Option<(&'static [&'static str], &'static str)> {
+    const CONN_KIND: &str = "Also requires scim.manage for SCIM connections and directory_connector.manage for LDAP connections.";
+    match (method, path) {
+        ("PUT", "/api/v1/identity/role-mappings") => Some((
+            &["idp.manage"],
+            "Also requires idp.manage. Mapped roles must not exceed the caller's permissions or scope.",
+        )),
+        (
+            "POST" | "PUT" | "DELETE",
+            "/api/v1/identity/connections" | "/api/v1/identity/connections/{id}",
+        ) => Some((&[], CONN_KIND)),
+        _ => None,
+    }
 }
 
 /// Generates the OpenAPI 3.1.0 JSON document covering every route in
@@ -2186,6 +2495,12 @@ pub fn generate_openapi_spec() -> Value {
                     op.insert("x-palisade-permission".to_owned(), json!(perm));
                     if step_up {
                         op.insert("x-palisade-step-up".to_owned(), json!(true));
+                    }
+                    if let Some((extra, note)) =
+                        openapi_additional_permissions(spec.method, spec.path)
+                    {
+                        op.insert("x-palisade-additional-permissions".to_owned(), json!(extra));
+                        op.insert("description".to_owned(), json!(note));
                     }
                 }
             }
@@ -5392,6 +5707,9 @@ struct PublishPolicyRequest {
     ticket_ref: Option<String>,
     #[serde(default = "default_source")]
     source: String,
+    /// Linked harness run or simulation for "testing after change" (#211).
+    #[serde(default)]
+    test_evidence: Option<crate::governance::TestEvidenceLink>,
 }
 
 fn default_source() -> String {
@@ -5425,6 +5743,7 @@ async fn policies_publish(
             reason: String::new(),
             ticket_ref: None,
             source: default_source(),
+            test_evidence: None,
         }
     } else {
         match decode_json_body(&body) {
@@ -5432,6 +5751,15 @@ async fn policies_publish(
             Err(r) => return *r,
         }
     };
+    // Ruleset governance gates (#211): metadata and testing after change.
+    if let Err(r) = crate::governance::routes::check_publish(
+        &state,
+        &principal.acting_tenant,
+        &id,
+        req.test_evidence.as_ref(),
+    ) {
+        return *r;
+    }
     let rev_id = match next_id_or_500(&state) {
         Ok(id) => id,
         Err(r) => return *r,
@@ -5447,6 +5775,21 @@ async fn policies_publish(
         state.now_secs(),
     ) {
         Ok(rev) => {
+            state
+                .governance
+                .record_published_rules(&principal.acting_tenant, &rev);
+            if let Some(link) = req.test_evidence.clone() {
+                state.governance.record_test_evidence(
+                    &principal.acting_tenant,
+                    crate::governance::TestEvidenceRecord {
+                        policy_id: rev.policy_id.clone(),
+                        revision_no: rev.revision_no,
+                        link,
+                        recorded_by: principal.id.clone(),
+                        recorded_at_secs: rev.published_at_secs,
+                    },
+                );
+            }
             // Queue into tenant pending deploy queue (#135).
             state.deploy.enqueue_pending(
                 &principal.acting_tenant,

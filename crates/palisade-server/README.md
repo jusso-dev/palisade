@@ -23,6 +23,7 @@ palisade-server migrate verify  --config <PATH> # checksums and row-level securi
 palisade-server inventory-top --config <PATH> --tenant <ID> [--group <ID>] [--limit 20]
 palisade-server version
 palisade-server dev-server <DIR> [--admin-port 8443] [--agent-port 8444]   # development only
+                [--bind ADDR] [--server-name NAME]... [--enrol-rate N] [--checkin-interval SECS]
 palisade-server dev-unlock <DIR> --device <ID> --op stop[,uninstall]      # development only
 ```
 
@@ -430,6 +431,14 @@ IPv6 unique-local `fc00::/7`, and the documentation, benchmarking and reserved r
 The certificate must name every `public_url` host (the overlay DNS name or overlay IP) as a SAN;
 `check-config` fails otherwise. The overlay is transport only: TLS and client certificates stay
 mandatory over it.
+
+Registration code `allowed_sources` and tenant console `ip_allowlist` / `ip_blocklist` entries
+accept the presets `overlay-cgnat` (`100.64.0.0/10`) and `overlay-ula` (`fc00::/7`). Every overlay
+node shares those ranges, so they only keep out machines that are not on the overlay. Duplicate
+detection does not treat a move between an overlay and a direct address as a clone. The device
+list reports `via`, `source_address` and `connectivity` (see
+[Connectivity on the device list](#connectivity-on-the-device-list)). The deployment guide is
+[docs/deploy/overlay-network.md](../../docs/deploy/overlay-network.md).
 
 ## Logs
 
@@ -1085,6 +1094,27 @@ receipt. GET `/api/v1/groups/{group}/analytics/hygiene/retire/{change_id}` with
 `policy:group_read:UUID` or `policy:tenant_read` to review it later. Publication
 requires a separate manual decision.
 
+### Fleet lab routes (#240)
+
+`dev-server` writes a private `fleet-admin.token` with `enrol:read`, `enrol:write`,
+`devices:read`, `devices:write`, `health:tenant_read`, `policy:read` and `policy:write`, for
+`cargo xtask fleet` ([fleet-lab.md](../../docs/fleet-lab.md)). `--bind` and `--server-name` put
+the listeners on a lab network under a name in the certificate. The unauthenticated `/dev/v1/*`
+routes still answer loopback callers only. `POST /api/v1/dev/policy` takes the same body as
+`POST /dev/v1/policy` with a `policy:write` bearer token, so a remote console can publish.
+`--enrol-rate` raises the per-source enrolment limit (default 10 a minute) for guests behind
+one NAT address, and `--checkin-interval` shortens the check-in interval.
+
+`POST /api/v1/devices/{id}/check-in` requires `devices:write`. It queues a signed
+`ForceCheckIn` command for the device, valid for 10 minutes, and nudges the device over its
+push stream. It replies `202` with the `command_id`, or `404` for an unknown or revoked device.
+`GET /api/v1/devices/{id}/commands/{command_id}` requires `devices:read` and reports where that
+command stands: `pending`, or `acknowledged` with the agent's `status` and `acked_at`, the server
+time the acknowledgement arrived. An agent fetches and acknowledges commands inside a check-in,
+so a check-in after `acked_at` came after the command ran.
+Device rows in `GET /api/v1/devices` include `last_ip`, the source address of the latest
+check-in.
+
 ### Mode on the device list
 
 `GET /api/v1/devices` requires `devices:read` and lists the caller's tenant.
@@ -1127,6 +1157,19 @@ from older agents and built-in policies. A newer receipt supersedes older class
 evidence even when it contains aggregate mode alone. Migration 0029 stores
 class defaults alongside the aggregate, tied to the same receipt. Apply it
 before starting the updated server.
+
+### Connectivity on the device list
+
+Each row of `GET /api/v1/devices` also carries:
+
+- **`via`**: `overlay` when the last authenticated connection (enrolment or check-in) came from an
+  overlay address (`100.64.0.0/10` or `fc00::/7`), otherwise `direct`. A relayed connection
+  arrives from the relay's address. Null before any connection is recorded.
+- **`source_address`**: that connection's source address.
+- **`connectivity`**: `online` while the device holds a gRPC push stream, `polling` while its
+  check-ins arrive within three check-in intervals, `offline` after that (or before the first
+  check-in), and `stale` once the cleanup policy has marked it. Revoked devices are never
+  `online`.
 
 ### Device health
 
@@ -1376,6 +1419,40 @@ Reported device names do not establish group membership, count as enrolled hosts
 authorize file retrieval. Imported-only recommendations enter manual review. Legacy and
 development uploads have no group. Re-upload them through the scoped route to include them.
 
+## Coverage and enforcement posture
+
+`palisade_server::compliance::coverage` ([#209](https://github.com/jusso-dev/palisade/issues/209))
+computes where application control is actually in force. `coverage::evaluate` is a pure function of
+the host inventory (directory sync, asset feeds and agent check-ins), the compiled effective policy
+assigned to each host, the blocklist content packs, the thresholds and a caller-supplied time, so
+the report is deterministic and every list in it is sorted.
+
+- **Asset class** per host: `workstation`, `internet_facing_server`,
+  `non_internet_facing_server` or `unknown`, from the OS product type, raised to internet-facing
+  by the `internet-facing` tag, an internet-facing host group, a public interface address, an
+  externally reachable listener or an attestation. Unknown hosts are listed for an administrator.
+- **Status**: hosts with no agent, or no check-in for 7 days, are `unregulated` and reported by OU
+  and class. Hosts quiet for more than 24 hours are `stale` and never count as enforced.
+- **File types** (`exe`, `com`, `dll`, `ocx`, `ps1`, `bat`, `cmd`, `vbs`, `js`, `wsf`, `msi`,
+  `msp`, `mst`, `chm`, `hta`, `cpl`, `sys`, `msix`) map to an enforcement domain and are
+  `enforced`, `audit` or `not_covered`. `.cpl` needs both the control panel applet and module
+  loads governed.
+- **Locations**: a path-only allow that reaches user profiles, temporary folders, removable
+  media, network shares, alternate data streams or a directory the writable-path scan flagged
+  makes the location `not_covered`, with the rule cited.
+- **Blocklists**: the recommended block list and the vulnerable driver blocklist per host, with
+  the content-pack version and date, whether it is enforced, and whether it wins over allows.
+  Memory integrity plus the OS-native blocklist activation event also counts for drivers.
+- **Degradation flags**: stale agent, policy behind or mismatched, agent-reported mode weaker
+  than the compiled policy, local override, long maintenance, learning, OTP or tamper-off
+  windows, more than 21 days in audit, permit-all policies and path-only allows on user-writable
+  paths.
+- **Rule methods**: allows relying only on easily changed attributes, publisher allows without a
+  product name, and the share of file-name-only allows.
+- **Control outcomes** for ISM-0843, 1490, 1656, 1870, 1871, 1657, 1544, 1658, 1659, 0846, 0955
+  and 1471 (`effective`, `ineffective` or `not_applicable`, with evidence), and a posture score:
+  effective controls among applicable ones, in basis points.
+
 ## Baselines and drift reports
 
 The `baseline` module ([#77](https://github.com/jusso-dev/palisade/issues/77)) keeps named,
@@ -1572,6 +1649,41 @@ Devices enrol and check in through the routes in `src/enrol` ([#223](https://git
 `dev-server` is the development path for the fake agent ([#334](https://github.com/jusso-dev/palisade/issues/334)). It generates a throwaway CA, writes the TLS files and a `server.toml` into `<DIR>`, and serves enrolment, check-in and event upload on loopback. It prints a registration code and the CA pin (`sha256/<hex>` of the root key) to give the agent. The root certificate is written to `<DIR>/root.crt`. Uploaded events are kept in memory and appended to `<DIR>/events.jsonl`, one canonical event per line. `cargo xtask e2e` runs it with the fake agent ([docs/dev/unix.md](../../docs/dev/unix.md#the-fake-agent-and-a-development-server)). Its admin listener also has unauthenticated, loopback-only development routes for the file repository: `POST /dev/v1/devices/{device}/commands` queues a command (for example `{"type":"upload_file","id":"<uuidv7>","sha256":"<hex>","reason":"triage","max_size":1048576,"requested_by":"me"}`), and `GET /dev/v1/repo/identities/{sha256}` and `GET /dev/v1/repo/files/{sha256}` return what arrived. The real admin API, with access control and audit, is #229.
 
 The development trust set also lists an `unlock-token` key, written to `<DIR>/unlock-token.key` (mode 0600 on Unix). `dev-unlock <DIR> --device <ID> --op stop,uninstall` prints a single-use break-glass unlock token ([#222](https://github.com/jusso-dev/palisade/issues/222)) for that enrolled device, valid for an hour, which the agent accepts as `UNLOCK_TOKEN=` or `--unlock-stop=`. `cargo xtask vm hosted` uses it to stop and remove an enrolled agent. Production servers have no unlock key and no such command; issuance through the admin API is later work.
+
+## Assessor evidence packs
+
+`compliance::evidence` ([#216](https://github.com/jusso-dev/palisade/issues/216)) exports one
+self-contained, tamper-evident ZIP per maturity level and scope, organised by ISM control.
+Every route needs `compliance.export_evidence`, and generation is audited as
+`admin.evidence_pack.generated`.
+
+- `POST /api/v1/compliance/evidence-packs` with `{ target_level: ML1|ML2|ML3, strategies,
+  scope: { group_ids, asset_classes }, as_of, sample_window_days (30), sample_size (50),
+  include_raw_events, redaction_profile: hash_identities|include_identities }` starts a
+  background job (`202`, `Location: /api/v1/jobs/{id}`). The job result names the pack.
+- `GET /api/v1/compliance/evidence-packs` lists stored packs with their SHA-256 and content
+  digest; `GET .../{id}/download` returns the ZIP. Packs are kept for
+  `[evidence].retention_days` (default 395, 13 months).
+- `POST /api/v1/compliance/attestations` records a manual attestation for a process control
+  (ISM-0109, 0123, 0140, 1228, 1819, 1906, 1907), with base64 documents that later packs include
+  and hash.
+
+The pack holds `index.html` (offline, no external assets), `summary.pdf`, `summary.json`,
+`controls/<ISM-ID>/evaluation.json` plus `evidence.json`, and `policy/`, `coverage/`, `events/`,
+`logging/` and `governance/` sections. `harness/`, `acl/` and `probes/` say explicitly that the
+server does not yet record that evidence (#210, #212, #213). Outcomes use the assessment guide
+vocabulary; hosts in audit mode never pass an enforcement control, and controls Palisade cannot
+see are `No visibility` until attested. `manifest.json` lists every file with its SHA-256 and
+size. When `[evidence].signing_key_file` names a `content-signing` key (PEM PKCS#8 P-384, a
+secret file), `manifest.sig` signs the exact manifest bytes under the
+`palisade-evidence-pack-v1` domain and the pack includes the public key and verification
+instructions. Check a pack offline with `pal evidence verify pack.zip --key evidence.pem`.
+
+Every evidence file depends only on the data at `as_of` and the parameters, so regenerating for
+the same `as_of` gives the same evaluation content and content digest; only the manifest's
+`generated_at` changes. By default usernames in event samples (including inside profile paths
+and command lines) and admin identities in audit excerpts become tenant-salted pseudonyms, and
+secrets are always redacted.
 
 ## Lookback and enforcement readiness
 

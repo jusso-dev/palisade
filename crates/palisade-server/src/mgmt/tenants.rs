@@ -229,8 +229,39 @@ pub fn validate_slug(slug: &str) -> Result<(), TenantError> {
     Ok(())
 }
 
+/// Whether `entry` is a usable allowlist or blocklist entry: an IP address,
+/// a CIDR network, or an overlay preset (`overlay-cgnat`, `overlay-ula`).
+#[must_use]
+pub fn valid_ip_rule(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if palisade_proto::comms::overlay::preset(trimmed).is_some()
+        || trimmed.parse::<IpAddr>().is_ok()
+    {
+        return true;
+    }
+    let Some((net, prefix)) = trimmed.split_once('/') else {
+        return false;
+    };
+    match (net.parse::<IpAddr>(), prefix.parse::<u8>()) {
+        (Ok(IpAddr::V4(_)), Ok(p)) => p <= 32,
+        (Ok(IpAddr::V6(_)), Ok(p)) => p <= 128,
+        _ => false,
+    }
+}
+
 /// Validates session timeout bounds and related settings before persisting.
 pub fn validate_tenant_settings(settings: &TenantSettings) -> Result<(), TenantError> {
+    for (list, entries) in [
+        ("ip_allowlist", &settings.ip_allowlist),
+        ("ip_blocklist", &settings.ip_blocklist),
+    ] {
+        if let Some(bad) = entries.iter().find(|e| !valid_ip_rule(e)) {
+            return Err(TenantError::Validation(format!(
+                "{list}: `{bad}` is not an IP address, CIDR network, or overlay preset \
+                 (`overlay-cgnat`, `overlay-ula`)"
+            )));
+        }
+    }
     if !(5..=480).contains(&settings.idle_timeout_mins) {
         return Err(TenantError::Validation(
             "idle_timeout_mins must be between 5 and 480 minutes".to_owned(),
@@ -270,9 +301,19 @@ pub fn check_ip_access(settings: &TenantSettings, client_ip: &str) -> bool {
         .any(|cidr| ip_in_cidr(ip, cidr))
 }
 
-/// Parses an IPv4 or IPv6 CIDR (or bare IP) and tests membership.
+/// Parses an IPv4 or IPv6 CIDR (or bare IP) and tests membership. The
+/// overlay presets `overlay-cgnat` (`100.64.0.0/10`) and `overlay-ula`
+/// (`fc00::/7`) stand for their ranges (#239). An IPv4-mapped IPv6 client
+/// address is compared as IPv4.
 #[must_use]
 pub fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    };
+    if let Some(nets) = palisade_proto::comms::overlay::preset(cidr) {
+        return nets.iter().any(|net| ip_in_cidr(ip, net));
+    }
     let trimmed = cidr.trim();
     if let Ok(exact) = trimmed.parse::<IpAddr>() {
         return ip == exact;
@@ -724,5 +765,40 @@ mod tests {
         assert!(check_ip_access(&s, "100.64.1.10"));
         assert!(!check_ip_access(&s, "100.64.1.99"));
         assert!(!check_ip_access(&s, "203.0.113.5"));
+    }
+
+    #[test]
+    fn overlay_presets_in_console_allowlists() {
+        let s = TenantSettings {
+            ip_allowlist: vec!["overlay-cgnat".to_owned(), "Overlay-ULA".to_owned()],
+            ip_blocklist: vec!["100.64.9.9".to_owned()],
+            ..TenantSettings::default()
+        };
+        validate_tenant_settings(&s).unwrap();
+        assert!(check_ip_access(&s, "100.64.0.7"));
+        assert!(check_ip_access(&s, "100.127.255.254"));
+        assert!(check_ip_access(&s, "fd7a:115c:a1e0::7"));
+        assert!(check_ip_access(&s, "::ffff:100.64.0.7"));
+        assert!(!check_ip_access(&s, "100.64.9.9"));
+        assert!(!check_ip_access(&s, "100.128.0.1"));
+        assert!(!check_ip_access(&s, "192.168.1.10"));
+        assert!(!check_ip_access(&s, "2600::1"));
+
+        for bad in ["overlay", "100.64.0.0/33", "fd00::/129", "not-an-ip", ""] {
+            let s = TenantSettings {
+                ip_allowlist: vec![bad.to_owned()],
+                ..TenantSettings::default()
+            };
+            assert!(
+                matches!(
+                    validate_tenant_settings(&s),
+                    Err(TenantError::Validation(_))
+                ),
+                "{bad:?} should be rejected"
+            );
+        }
+        for good in ["10.0.0.0/8", "fd00::/8", "100.64.0.7", "::1"] {
+            assert!(valid_ip_rule(good), "{good}");
+        }
     }
 }

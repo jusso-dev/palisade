@@ -581,7 +581,7 @@ fn read_string(registry: &dyn Registry, path: &str, name: &str) -> Option<String
     }
 }
 
-fn read_machine_sid(registry: &dyn Registry) -> Option<String> {
+pub(crate) fn read_machine_sid(registry: &dyn Registry) -> Option<String> {
     match registry.value(Hive::LocalMachine, os_keys::ACCOUNT_DOMAIN_SID, "") {
         Ok(Some(RegistryValue::String(s))) if !s.trim().is_empty() => Some(s.trim().to_owned()),
         Ok(Some(RegistryValue::Binary(bytes))) => parse_pol_account_dom_sid(&bytes),

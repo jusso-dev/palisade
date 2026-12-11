@@ -70,6 +70,15 @@ struct RawConfig {
     discovery: RawDiscovery,
     enrol: Option<RawEnrol>,
     syslog: Option<RawSyslog>,
+    syslog_output: Option<crate::forward::config::RawForward>,
+    evidence: RawEvidence,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawEvidence {
+    signing_key_file: Option<PathBuf>,
+    retention_days: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -515,6 +524,29 @@ pub struct Config {
     pub enrol: Option<EnrolConfig>,
     /// Optional inbound UDP/TCP/TLS syslog listener configuration (#207).
     pub syslog: Option<SyslogSettings>,
+    /// Optional outbound syslog destinations (#198).
+    pub syslog_output: Option<crate::forward::ForwardSettings>,
+    /// Assessor evidence packs (#216).
+    pub evidence: EvidenceSettings,
+}
+
+/// Assessor evidence pack settings (#216).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceSettings {
+    /// Optional `content-signing` key (PEM PKCS#8 P-384, secret file). Packs
+    /// are unsigned without one.
+    pub signing_key_file: Option<PathBuf>,
+    /// How long generated packs are kept, in days (default 395, 13 months).
+    pub retention_days: u32,
+}
+
+impl Default for EvidenceSettings {
+    fn default() -> Self {
+        Self {
+            signing_key_file: None,
+            retention_days: crate::compliance::evidence::DEFAULT_RETENTION_DAYS,
+        }
+    }
 }
 
 /// Validated `[syslog]` inbound listener settings (#207).
@@ -915,6 +947,10 @@ fn apply_env(
             set_env_int(&mut raw.shutdown.grace_secs, name, value, errors);
         }
         ["LOG", "LEVEL"] => raw.log.level = text(),
+        ["EVIDENCE", "SIGNING_KEY_FILE"] => raw.evidence.signing_key_file = path(),
+        ["EVIDENCE", "RETENTION_DAYS"] => {
+            set_env_int(&mut raw.evidence.retention_days, name, value, errors);
+        }
         ["CLOCK", "NTP_SERVERS"] => {
             // A comma-separated list; an empty value clears it.
             raw.clock.ntp_servers = Some(
@@ -1129,6 +1165,7 @@ fn validate(
     };
 
     let clock = validate_clock(raw.clock, errors);
+    let evidence = validate_evidence(raw.evidence, base, errors);
     let discovery = validate_discovery(raw.discovery, errors);
 
     let start = errors.len();
@@ -1158,6 +1195,12 @@ fn validate(
     let syslog = raw.syslog.and_then(|s| validate_syslog(s, base, errors));
     let syslog_ok = errors.len() == syslog_start;
 
+    let output_start = errors.len();
+    let syslog_output = raw
+        .syslog_output
+        .and_then(|s| crate::forward::config::validate(s, base, errors, warnings));
+    let output_ok = errors.len() == output_start;
+
     let config = Config {
         profile: profile?,
         tls: tls?,
@@ -1169,8 +1212,10 @@ fn validate(
         discovery: discovery?,
         enrol,
         syslog,
+        syslog_output,
+        evidence: evidence?,
     };
-    (database_ok && enrol_ok && syslog_ok).then_some(config)
+    (database_ok && enrol_ok && syslog_ok && output_ok).then_some(config)
 }
 
 fn validate_syslog(
@@ -1321,6 +1366,32 @@ fn validate_discovery(raw: RawDiscovery, errors: &mut Vec<String>) -> Option<Dis
         max_import_bytes: usize::try_from(max_bytes_u64).ok()?,
         max_import_items: usize::try_from(max_items_u64).ok()?,
         max_rejected_listed: usize::try_from(max_rejected_u64).ok()?,
+    })
+}
+
+fn validate_evidence(
+    raw: RawEvidence,
+    base: &Path,
+    errors: &mut Vec<String>,
+) -> Option<EvidenceSettings> {
+    let start = errors.len();
+    let signing_key_file = optional_path(
+        raw.signing_key_file,
+        "evidence.signing_key_file",
+        base,
+        errors,
+    );
+    let retention_days = raw
+        .retention_days
+        .unwrap_or(crate::compliance::evidence::DEFAULT_RETENTION_DAYS);
+    if !(1..=3_650).contains(&retention_days) {
+        errors.push(format!(
+            "evidence.retention_days: must be 1 to 3650, got {retention_days}"
+        ));
+    }
+    (errors.len() == start).then_some(EvidenceSettings {
+        signing_key_file,
+        retention_days,
     })
 }
 
@@ -1815,6 +1886,7 @@ fn validate_enrol(
             auto_quarantine_duplicates,
             stale_after_days,
             delete_stale_after_days,
+            enrol_per_source_per_minute: crate::enrol::SOURCE_LIMIT_PER_MINUTE,
         },
     })
 }
@@ -2100,6 +2172,14 @@ impl Config {
             },
             "enrol": self.enrol.as_ref().map(EnrolConfig::effective_json),
             "syslog": self.syslog.as_ref().map(SyslogSettings::effective_json),
+            "syslog_output": self
+                .syslog_output
+                .as_ref()
+                .map(crate::forward::ForwardSettings::effective_json),
+            "evidence": {
+                "signing_key_file": self.evidence.signing_key_file.as_ref().map(|p| format!("{} (secret file; contents never shown)", p.display())),
+                "retention_days": self.evidence.retention_days,
+            },
         })
     }
 }

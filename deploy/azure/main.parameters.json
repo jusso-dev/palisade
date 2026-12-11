@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "location": { "value": "australiaeast" },
+    "environmentName": { "value": "prod" },
+    "image": { "value": "<acr>.azurecr.io/palisade-server@sha256:<64-hex-digest>" },
+    "adminPublicHostname": { "value": "palisade-admin.corp.example" },
+    "agentPublicHostname": { "value": "palisade-agent.corp.example" },
+    "tlsProfile": { "value": "asd-strict" },
+    "tlsMinVersion": { "value": "1.2" },
+    "postgresAdminUser": { "value": "pgbootstrapadmin" },
+    "postgresAdminPassword": { "value": "<replace-via-key-vault-or-env>" },
+    "postgresRuntimePassword": { "value": "<replace-via-key-vault-or-env>" },
+    "postgresOwnerPassword": { "value": "" },
+    "autoMigrate": { "value": false },
+    "tlsServerCertPem": { "value": "<pem-chain>" },
+    "tlsServerKeyPem": { "value": "<pem-private-key>" },
+    "agentClientCaCertPem": { "value": "<agent-ca-pem>" },
+    "acrName": { "value": "" },
+    "keyVaultName": { "value": "" },
+    "internalIngressOnly": { "value": true },
+    "zoneRedundantContainerApps": { "value": true },
+    "enablePrivateEndpoints": { "value": true },
+    "postgresSkuName": { "value": "Standard_D2ds_v4" },
+    "postgresSkuTier": { "value": "GeneralPurpose" },
+    "postgresStorageSizeGB": { "value": 128 },
+    "postgresBackupRetentionDays": { "value": 35 },
+    "postgresGeoRedundantBackup": { "value": "Enabled" },
+    "postgresHighAvailabilityMode": { "value": "ZoneRedundant" },
+    "logRetentionInDays": { "value": 365 }
+  }
+}

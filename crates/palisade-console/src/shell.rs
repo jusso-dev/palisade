@@ -74,6 +74,9 @@ impl RolePreset {
     pub fn permissions(self) -> BTreeSet<String> {
         let list: &[&str] = match self {
             Self::SuperAdmin => &[
+                "osquery.view",
+                "osquery.query",
+                "osquery.manage",
                 "tenant.view",
                 "tenant.create",
                 "tenant.update",
@@ -624,6 +627,13 @@ pub fn visible_nav_groups(ctx: &ConsoleContext) -> Vec<NavGroup> {
             badge: None,
         });
     }
+    if ctx.can("osquery.view") {
+        file_items.push(NavItem {
+            href: "/osquery",
+            label: ctx.t("nav-osquery"),
+            badge: None,
+        });
+    }
     if !file_items.is_empty() {
         groups.push(NavGroup {
             title: ctx.t("nav-files-group"),
@@ -697,6 +707,23 @@ pub fn visible_nav_groups(ctx: &ConsoleContext) -> Vec<NavGroup> {
         groups.push(NavGroup {
             title: ctx.t("nav-approvals-group"),
             items: appr_items,
+        });
+    }
+
+    // Reports (#214)
+    let report_items: Vec<NavItem> = crate::pages::reports::ReportTab::ALL
+        .into_iter()
+        .filter(|tab| ctx.can(tab.required_permission()))
+        .map(|tab| NavItem {
+            href: tab.path(),
+            label: ctx.t(tab.title_key()),
+            badge: None,
+        })
+        .collect();
+    if !report_items.is_empty() {
+        groups.push(NavGroup {
+            title: ctx.t("nav-reports"),
+            items: report_items,
         });
     }
 

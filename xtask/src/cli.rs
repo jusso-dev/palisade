@@ -159,6 +159,10 @@ pub enum Command {
     /// The Windows integration test harness (#26, docs/testing.md#windows-integration-harness)
     #[command(subcommand)]
     Vm(VmCommand),
+    /// The fleet lab: N enrolled Windows VMs managed from a remote console (#240,
+    /// docs/testing.md#fleet-lab)
+    #[command(subcommand)]
+    Fleet(FleetCommand),
     /// Check palisade-fileid against the OS's own tooling and osquery over 500+ OS files, and
     /// write the summary (#331); Windows only
     GenFileidFixtures(GenFileidFixturesArgs),
@@ -322,6 +326,156 @@ pub enum VmCommand {
         #[arg(long)]
         keep: bool,
     },
+}
+
+/// `fleet` sub-commands (#240).
+#[derive(Debug, Subcommand)]
+pub enum FleetCommand {
+    /// Clone N VMs from the harness `clean` image, enrol them silently and wait until every device
+    /// is online
+    Up(Box<FleetUpArgs>),
+    /// Print every lab device: hostname, device id, agent version, policy revision, mode,
+    /// connected-via, last check-in
+    Status(FleetLabArgs),
+    /// Run a scenario on every lab VM in parallel and write a Markdown report with per-VM evidence
+    Exec {
+        /// Scenario name (from tests/vm/scenarios/) or path to a YAML file
+        scenario: String,
+        #[command(flatten)]
+        lab: FleetLabArgs,
+        /// Optional path to the Palisade MSI package expanded into {{artefact.msi}}
+        #[arg(long, value_name = "path")]
+        msi: Option<PathBuf>,
+    },
+    /// Deregister every lab device, destroy the clones and delete the lab registration code
+    Down {
+        #[command(flatten)]
+        lab: FleetLabArgs,
+        /// Keep the clone disks after destroying the VMs
+        #[arg(long)]
+        keep: bool,
+    },
+    /// From any host: list devices, set the group mode, publish a policy and request check-ins
+    /// through the server API, and assert each lands within its target time
+    ConsoleCheck(FleetConsoleArgs),
+    /// The hosted-runner smoke test: a local dev server, mock VMs and N fake agents through up,
+    /// status, exec, console-check and down; needs no hypervisor
+    Smoke {
+        /// Number of fake agents (1 to 50)
+        #[arg(long, value_name = "n", default_value_t = 5)]
+        count: u32,
+        /// Where to write the lab state, evidence and report: empty, new, or an earlier smoke
+        /// run's output (replaced)
+        #[arg(long, value_name = "dir", default_value = "target/fleet-smoke")]
+        out: PathBuf,
+    },
+}
+
+/// Where a fleet lab keeps its state.
+#[derive(Debug, Args)]
+pub struct FleetLabArgs {
+    /// The lab directory: state, secrets (mode 0600), evidence and reports
+    #[arg(long, value_name = "dir", default_value = "target/fleet-lab")]
+    pub lab: PathBuf,
+}
+
+/// `fleet up` options.
+#[derive(Debug, Args)]
+pub struct FleetUpArgs {
+    /// Number of VMs (1 to 64)
+    #[arg(long, value_name = "n")]
+    pub count: u32,
+    /// Guest OS images, comma-separated, assigned round-robin (win11-24h2, server2025, ...)
+    #[arg(
+        long,
+        value_name = "os[,os]",
+        value_delimiter = ',',
+        default_value = "win11-24h2"
+    )]
+    pub os: Vec<String>,
+    /// Target CPU architecture (x64 or arm64)
+    #[arg(long, value_name = "arch", default_value = "x64")]
+    pub arch: String,
+    /// `local` starts a development server on this host; a URL targets an existing server
+    #[arg(long, value_name = "local|url", default_value = "local")]
+    pub server: String,
+    /// How guests reach the server: nat (forwarded to this host only), bridged or overlay
+    #[arg(long, value_name = "profile", default_value = "nat")]
+    pub network: String,
+    /// The host bridge guests join for bridged and overlay networks
+    #[arg(long, value_name = "name")]
+    pub bridge: Option<String>,
+    /// Address the local server binds for bridged and overlay networks (default: loopback)
+    #[arg(long, value_name = "addr")]
+    pub bind: Option<String>,
+    /// DNS name guests and consoles use for the local server (default: localhost)
+    #[arg(long, value_name = "name")]
+    pub server_name: Option<String>,
+    /// File holding the operator API token for a remote server (`*_file`; never pass it inline)
+    #[arg(long, value_name = "path")]
+    pub token_file: Option<PathBuf>,
+    /// File holding a group-scoped registration code for a remote server (`*_file`)
+    #[arg(long, value_name = "path")]
+    pub code_file: Option<PathBuf>,
+    /// File holding the remote server's CA pin (sha256/...)
+    #[arg(long, value_name = "path")]
+    pub ca_pin_file: Option<PathBuf>,
+    /// The remote server's root CA certificate (PEM), when it is not in the system's roots
+    #[arg(long, value_name = "path")]
+    pub ca_file: Option<PathBuf>,
+    /// A network guests may also reach under bridged or overlay, such as the overlay's range
+    /// (repeatable; everything else is blocked)
+    #[arg(long, value_name = "cidr")]
+    pub allow_egress: Vec<String>,
+    /// The remote server's group the lab code enrols into (needs an enrol:write token)
+    #[arg(long, value_name = "uuid")]
+    pub group: Option<String>,
+    /// The Palisade MSI package installed on every guest
+    #[arg(long, value_name = "path")]
+    pub msi: Option<PathBuf>,
+    /// Hypervisor backend (qemu-kvm, hyper-v, virtualization, or mock; default: host native)
+    #[arg(long, value_name = "backend")]
+    pub backend: Option<String>,
+    /// Directory storing built base images and manifests
+    #[arg(long, value_name = "dir", default_value = "target/vm-images")]
+    pub store: PathBuf,
+    /// Guest bootstrap hook run on every guest before the agent installs (overlay networks); it
+    /// must join the guest to the operator's overlay and never print credentials
+    #[arg(long, value_name = "path")]
+    pub guest_bootstrap: Option<PathBuf>,
+    /// Seconds every device has to show online
+    #[arg(long, value_name = "secs", default_value_t = 900)]
+    pub timeout: u64,
+    /// Memory per VM in MiB
+    #[arg(long, value_name = "mib", default_value_t = 4096)]
+    pub memory_mib: u32,
+    #[command(flatten)]
+    pub lab: FleetLabArgs,
+}
+
+/// `fleet console-check` options.
+#[derive(Debug, Args)]
+pub struct FleetConsoleArgs {
+    /// The server's admin URL; default: the lab's
+    #[arg(long, value_name = "url")]
+    pub server: Option<String>,
+    /// File holding the operator API token (default: the lab's)
+    #[arg(long, value_name = "path")]
+    pub token_file: Option<PathBuf>,
+    /// File holding the server's root CA certificate (PEM) for TLS (default: the lab's)
+    #[arg(long, value_name = "path")]
+    pub ca_file: Option<PathBuf>,
+    /// The group to set the mode of and publish to (default: the lab's)
+    #[arg(long, value_name = "uuid")]
+    pub group: Option<String>,
+    /// Number of devices expected online (default: the lab's)
+    #[arg(long, value_name = "n")]
+    pub expect: Option<u32>,
+    /// Seconds a published revision has to reach every device
+    #[arg(long, value_name = "secs", default_value_t = 60)]
+    pub sla: u64,
+    #[command(flatten)]
+    pub lab: FleetLabArgs,
 }
 
 /// `vm image` sub-commands.

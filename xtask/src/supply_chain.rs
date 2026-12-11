@@ -43,6 +43,7 @@ pub const SAFE_TO_DEPLOY: &[&str] = &[
     "palisade-server",
     "palisade-console",
     "palisade-cli",
+    "palisade-osquery-ext",
     "palisade-driver",
     "palisade-harness",
 ];

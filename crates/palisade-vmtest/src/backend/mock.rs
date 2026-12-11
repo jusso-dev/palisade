@@ -191,6 +191,43 @@ impl MockVmBackend {
         path.replace('/', "\\").to_ascii_lowercase()
     }
 
+    /// The simulated events as the agent's runtime sink holds them.
+    fn runtime_event_lines(state: &MockVmState) -> ExecOutput {
+        let stdout = state
+            .events
+            .iter()
+            .map(|ev| {
+                let outcome = match ev.outcome.as_str() {
+                    "deny" => "blocked",
+                    "allow" => "allowed",
+                    "audit" => "audited",
+                    other => other,
+                };
+                let mut line = serde_json::json!({
+                    "event_type": ev.event_type,
+                    "outcome": outcome,
+                    "file": { "path": ev.target_path },
+                    "channel": ev.channel,
+                    "message": ev.message,
+                });
+                if let Ok(id) = ev.event_type.parse::<u32>()
+                    && let Some(map) = line.as_object_mut()
+                {
+                    map.insert(
+                        "source".to_owned(),
+                        serde_json::json!({ "channel": ev.channel, "event_id": id }),
+                    );
+                }
+                line.to_string() + "\n"
+            })
+            .collect();
+        ExecOutput {
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+        }
+    }
+
     fn execute_in_state(state: &mut MockVmState, request: &ExecRequest) -> ExecOutput {
         let cmd_lower = request.command.to_ascii_lowercase();
         let joined_args = request.args.join(" ");
@@ -297,6 +334,12 @@ impl MockVmBackend {
 
         // 8. Simulated `cmd.exe` / PowerShell file checks or arbitrary script runs.
         if cmd_lower.contains("powershell") || cmd_lower.contains("pwsh") {
+            // The agent's runtime event sink, read as the runner reads it:
+            // one canonical event per line, with the agent's own outcome
+            // spellings (`blocked`, `allowed`, `audited`).
+            if joined_args.contains(crate::runner::RUNTIME_EVENTS_FILE) {
+                return Self::runtime_event_lines(state);
+            }
             // File existence probe from `expect_file`
             if joined_args.contains("Test-Path")
                 && let Some(target) = extract_quoted_arg(&joined_args)
@@ -392,12 +435,47 @@ impl MockVmBackend {
                     stderr: String::new(),
                 }
             }
-            "events" => {
-                let json =
-                    serde_json::to_string_pretty(&state.events).unwrap_or_else(|_| "[]".to_owned());
+            // The packaged CLI has no top-level `events`: fail as it would,
+            // so a scenario using it cannot pass on the mock alone.
+            "events" => ExecOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "error: unrecognized subcommand 'events'\n".to_owned(),
+            },
+            // `pal agent events tail --json`, as the packaged CLI takes it
+            // and in its reply shape: `{"events": [..]}` with each decision's
+            // `path`, and the lowercased policy outcome a stored trace
+            // carries (`blocked`, `allowedaudit`).
+            "agent"
+                if request.args.get(1).map(String::as_str) == Some("events")
+                    && request.args.get(2).map(String::as_str) == Some("tail") =>
+            {
+                let events: Vec<serde_json::Value> = state
+                    .events
+                    .iter()
+                    .map(|ev| {
+                        let mut v = serde_json::to_value(ev).unwrap_or_default();
+                        if let Some(map) = v.as_object_mut() {
+                            map.insert("path".to_owned(), ev.target_path.clone().into());
+                            let outcome = match ev.outcome.as_str() {
+                                "deny" => "blocked",
+                                "allow" => "allowed",
+                                "audit" => "allowedaudit",
+                                other => other,
+                            };
+                            map.insert("outcome".to_owned(), outcome.into());
+                        }
+                        v
+                    })
+                    .collect();
+                let json = serde_json::json!({
+                    "filter": "",
+                    "count": events.len(),
+                    "events": events,
+                });
                 ExecOutput {
                     exit_code: 0,
-                    stdout: json,
+                    stdout: json.to_string(),
                     stderr: String::new(),
                 }
             }
