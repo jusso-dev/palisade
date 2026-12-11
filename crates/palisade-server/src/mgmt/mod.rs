@@ -137,6 +137,9 @@ pub struct MgmtState {
     pub syslog_output: Arc<OnceLock<Arc<crate::forward::Forwarder>>>,
     /// Assessor evidence packs and manual attestations (#216).
     pub evidence: Arc<crate::compliance::evidence::EvidenceStore>,
+    /// SIEM checkpoint pull streams, bulk export jobs and push destination
+    /// metrics (#199).
+    pub siem_export: Arc<crate::siem_export::SiemExportStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -215,7 +218,17 @@ impl MgmtState {
             clock,
             syslog_output: Arc::new(OnceLock::new()),
             evidence: Arc::new(crate::compliance::evidence::EvidenceStore::default()),
+            siem_export: Arc::new(new_siem_export_store()),
         }
+    }
+
+    /// Stores an execution event for search (#202) and appends it to the
+    /// tenant's SIEM pull stream (#199).
+    pub fn ingest_event(&self, tenant_id: &str, event: serde_json::Map<String, serde_json::Value>) {
+        let now_ms = i64::try_from(clock_millis(self.clock.as_ref())).unwrap_or(i64::MAX);
+        self.siem_export
+            .ingest_event(tenant_id, now_ms, event.clone());
+        self.events.ingest(tenant_id, event);
     }
 
     /// Attaches the outbound syslog forwarder (#198). Returns `false` if one
@@ -343,6 +356,8 @@ impl MgmtState {
     }
 
     fn forward_audit(&self, entry: &audit::AuditEntry) {
+        let now_ms = i64::try_from(clock_millis(self.clock.as_ref())).unwrap_or(i64::MAX);
+        self.siem_export.ingest_audit(entry, now_ms);
         if let Some(fwd) = self.syslog_output.get() {
             fwd.offer_audit(entry);
         }
@@ -626,6 +641,15 @@ struct HydratedBindingRow {
     valid_until_secs: Option<i64>,
     source: String,
     granted_by: Option<Uuid>,
+}
+
+/// A SIEM export store keyed from fresh random bytes. Checkpoints stay
+/// valid for the life of the process.
+#[allow(clippy::expect_used)]
+fn new_siem_export_store() -> crate::siem_export::SiemExportStore {
+    let key = auth::random_bytes::<32>().unwrap_or([0x5a; 32]);
+    crate::siem_export::SiemExportStore::with_key(&key)
+        .expect("AES-256-GCM accepts every 32-byte key")
 }
 
 fn clock_millis(clock: &dyn Clock) -> u64 {

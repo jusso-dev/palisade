@@ -1148,6 +1148,67 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Send a synthetic event to a syslog destination and report the transport result",
         access: perm("integration.manage"),
     },
+    // SIEM export: checkpoint pull, bulk export jobs and destinations (#199)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/pull/events",
+        summary: "Pull execution events after an opaque checkpoint (limit <= 10000)",
+        access: perm("event.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/pull/admin-audit",
+        summary: "Pull admin audit records after an opaque checkpoint",
+        access: perm("audit.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/pull/policy-changes",
+        summary: "Pull policy and rule changes with typed diffs after an opaque checkpoint",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/destinations",
+        summary: "List SIEM push destinations with sent, failed, latency and backlog metrics",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/exports",
+        summary: "List bulk export jobs",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/siem/exports",
+        summary: "Queue a bulk CSV, NDJSON or XML export job",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/exports/{id}",
+        summary: "Get a bulk export job with its progress",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/siem/exports/{id}/cancel",
+        summary: "Cancel a queued or running bulk export job",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/siem/exports/{id}/download-url",
+        summary: "Issue a time-limited signed download link for a finished export",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/siem/exports/{id}/download",
+        summary: "Download a finished export with its signed token",
+        access: perm("event.export"),
+    },
     // Live SSE event stream (#136)
     RouteSpec {
         method: "GET",
@@ -1332,6 +1393,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::governance::routes::routes())
         .merge(super::identity::routes::routes())
         .merge(super::syslog_output::routes())
+        .merge(crate::siem_export::routes::routes())
         .merge(crate::compliance::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2385,7 +2447,9 @@ async fn about() -> Response {
 
 fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
     match (spec.method, spec.path) {
-        ("POST", "/api/v1/jobs" | "/api/v1/compliance/evidence-packs") => ("202", "Accepted"),
+        ("POST", "/api/v1/jobs" | "/api/v1/compliance/evidence-packs" | "/api/v1/siem/exports") => {
+            ("202", "Accepted")
+        }
         ("POST", "/api/v1/groups/batch") => ("207", "Multi-Status"),
         (
             "POST",
@@ -7239,6 +7303,13 @@ async fn privacy_delete(
                 &req.subject_kind,
                 &req.subject_id,
             );
+            state
+                .siem_export
+                .delete_where(&principal.acting_tenant, |r| {
+                    r.body.as_object().is_some_and(|m| {
+                        super::api::match_subject(m, &req.subject_kind, &req.subject_id)
+                    })
+                });
             Ok(removed)
         }
     };

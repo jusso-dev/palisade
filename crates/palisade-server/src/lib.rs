@@ -32,6 +32,7 @@ pub mod reports;
 pub mod reputation;
 pub mod secret;
 pub mod server;
+pub mod siem_export;
 pub mod telemetry;
 pub mod tls;
 pub mod token;

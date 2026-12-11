@@ -129,6 +129,7 @@ impl WebhookSender {
         }
         self.transport
             .send(HttpRequest {
+                method: hyper::Method::POST,
                 url,
                 target,
                 headers,

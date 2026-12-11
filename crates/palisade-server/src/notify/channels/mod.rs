@@ -147,9 +147,11 @@ pub async fn tls_connect(
     Ok(Box::new(stream))
 }
 
-/// An outbound HTTP POST.
+/// An outbound HTTP request (POST unless `method` says otherwise).
 #[derive(Clone, Debug)]
 pub struct HttpRequest {
+    /// The method; notifications use `POST`, object storage uploads `PUT`.
+    pub method: hyper::Method,
     /// The parsed URL.
     pub url: ParsedUrl,
     /// Where to connect.
@@ -245,7 +247,7 @@ impl HyperTransport {
             .await
             .map_err(|e| NotifyError::retryable(format!("HTTP handshake failed: {e}")))?;
         let mut builder = hyper::Request::builder()
-            .method(hyper::Method::POST)
+            .method(req.method.clone())
             .uri(req.url.path_and_query.as_str())
             .header(hyper::header::HOST, req.url.authority())
             .header(hyper::header::USER_AGENT, USER_AGENT)
