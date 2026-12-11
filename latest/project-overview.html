@@ -36,10 +36,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-efb20cb2.js";
+            window.path_to_searchindex_js = "searchindex-fbca2fc6.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-9e8b9810.js"></script>
+        <script src="toc-d9322cbf.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -216,37 +216,59 @@
 <li><strong>Audit logging and SIEM</strong> export (syslog/CEF, HTTP event collectors, OTLP)</li>
 <li><strong>Australian Essential Eight</strong> (ML1 to ML3) application control concepts and evidence reporting</li>
 </ul>
-<h2 id="architecture-planned"><a class="header" href="#architecture-planned">Architecture (planned)</a></h2>
-<pre><code>          ┌───────────────── pal CLI / GitOps / CI ─────────────────┐
-          │                                                         ▼
-┌──────────────────┐    REST/gRPC (mTLS)     ┌────────────────────────────────┐
-│ palisade-console │ ◀────────────────────▶  │ palisade-server (axum+Postgres) │──▶ SIEM / ITSM / IdP
-└──────────────────┘                         └────────────────────────────────┘
-                                                        ▲  policy, approvals, OTP
-                                                        │  events, inventory
-                                         ┌──────────────┴──────────────┐
-                                         │ palisade-agent (Windows svc)│
-                                         │  ├─ ETW / CodeIntegrity     │
-                                         │  ├─ native policy compiler  │
-                                         │  ├─ palisade-driver (opt.)  │
-                                         │  └─ palisade-tray (UX)      │
-                                         └─────────────────────────────┘
-</code></pre>
+<h2 id="architecture"><a class="header" href="#architecture">Architecture</a></h2>
+<p>Palisade enforces baseline allowlists through Windows' own Code Integrity / rule-collection engines (<a href="docs/adr/0002-enforcement-strategy.html">ADR 0002</a>), augments them with an optional minifilter driver (<code>palisade-driver</code>) and script/containment controls, and separates its central server into two independent TLS surfaces (<code>Admin HTTPS :8443</code> and <code>Agent mTLS :8444</code>) backed by PostgreSQL 16 with two-role <code>FORCE ROW LEVEL SECURITY</code> tenant isolation.</p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/01-system-architecture.svg" alt="Palisade End-to-End System Architecture"></p>
+<p>See the full 6-diagram suite in <a href="docs/architecture/index.html">docs/architecture/README.md</a> (editable draw.io source in <a href="docs/architecture/diagrams/index.html">docs/architecture/diagrams/</a>):</p>
+<ul>
+<li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/01-system-architecture.svg">01 — End-to-End System Architecture</a></li>
+<li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/02-enforcement-and-containment.svg">02 — Pre-Execution Enforcement, Script Control &amp; Containment Pipeline</a></li>
+<li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/03-elevation-and-developer-trust.svg">03 — Privilege Elevation Broker &amp; Trusted Developer Workstations</a></li>
+<li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/04-policy-as-code-and-gitops.svg">04 — Policy-as-Code, Static Lint (52 Rules), Simulation &amp; GitOps Rollout</a></li>
+<li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/05-stride-threat-model.svg">05 — STRIDE Threat Model &amp; Trust Boundaries</a></li>
+<li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/06-bypass-attack-trees.svg">06 — Application Control Bypass Attack Trees &amp; Mitigations</a></li>
+</ul>
+<h2 id="security-architecture--stride-threat-model"><a class="header" href="#security-architecture--stride-threat-model">Security architecture &amp; STRIDE threat model</a></h2>
+<p>Every trust boundary (<code>TB-01</code> to <code>TB-14</code>), STRIDE threat ID (<code>T-*</code>), and application control bypass attack tree (<code>AT-01</code> to <code>AT-19</code>) is tracked in <a href="docs/security/threat-model.html">docs/security/threat-model.md</a> and linked directly from code mitigations and tests.</p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/05-stride-threat-model.svg" alt="Palisade STRIDE Threat Model and Trust Boundaries"></p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/06-bypass-attack-trees.svg" alt="Application Control Bypass Attack Trees and Palisade Mitigations"></p>
+<h2 id="console--end-to-end-user-journeys"><a class="header" href="#console--end-to-end-user-journeys">Console &amp; end-to-end user journeys</a></h2>
+<p>Every console screen, browser CSRF login/logout flow, PQL search, hash-chained audit check, and REST workflow is exercised end to end by <a href="https://github.com/jusso-dev/palisade/blob/main/tools/e2e/user_journeys.mjs"><code>tools/e2e/user_journeys.mjs</code></a> (<code>./tools/e2e/run-local.sh</code>). See the complete 15-screen walkthrough in <a href="docs/user-journeys.html">docs/user-journeys.md</a>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Fleet Overview Dashboard</th><th>Execution Events &amp; PQL Search</th></tr>
+</thead>
+<tbody>
+<tr><td><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/02-dashboard.png" alt="Fleet Overview Dashboard"></td><td><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/07-events.png" alt="Execution Events and PQL Search"></td></tr>
+</tbody>
+</table>
+</div>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Approvals &amp; Challenge/Response Workbench</th><th>Essential Eight Posture &amp; ISM Controls</th></tr>
+</thead>
+<tbody>
+<tr><td><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/08-approvals.png" alt="Approvals Workbench"></td><td><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/10-reports-e8.png" alt="Essential Eight Posture"></td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="status-by-milestone"><a class="header" href="#status-by-milestone">Status by milestone</a></h2>
-<p>The project is pre-alpha. Each milestone links to its issues and acceptance criteria.</p>
+<p>All planned milestones (M0–M6) have core Rust implementations and automated test suites on <code>main</code> (educational / personal-development project — not production-certified):</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Milestone</th><th>Scope</th><th>Status</th></tr>
 </thead>
 <tbody>
-<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/1">M0 Foundations</a></td><td>Workspace, CI, core policy model, threat model</td><td>Closed</td></tr>
-<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/2">M1 Audit &amp; Inventory</a></td><td>Agent in audit mode, file inventory, event collection, learning mode</td><td>In progress</td></tr>
-<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/3">M2 Enforcement</a></td><td>Native Windows policy compilation and deployment, script and DLL control, offline override</td><td>Not started</td></tr>
-<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/4">M3 Central Management</a></td><td>Server, API, console, groups, approvals workflow, RBAC</td><td>Not started</td></tr>
-<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/5">M4 Elevation &amp; Self-Service</a></td><td>Just-in-time elevation, user requests, trusted developer workflows</td><td>Not started</td></tr>
-<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/6">M5 Integrations &amp; Policy-as-Code</a></td><td>SIEM, ITSM, identity, CLI, GitOps, CI/CD</td><td>Not started</td></tr>
-<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/7">M6 Compliance &amp; Advanced</a></td><td>Essential Eight reporting, application containment, driver, change control</td><td>Not started</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/1">M0 Foundations</a></td><td>Workspace, CI, core policy model, threat model</td><td>Implemented</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/2">M1 Audit &amp; Inventory</a></td><td>Agent in audit mode, file inventory, event collection, learning mode</td><td>Implemented</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/3">M2 Enforcement</a></td><td>Native Windows policy compilation and deployment, script and DLL control, offline override</td><td>Implemented</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/4">M3 Central Management</a></td><td>Server, API, console, groups, approvals workflow, RBAC</td><td>Implemented</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/5">M4 Elevation &amp; Self-Service</a></td><td>Just-in-time elevation, user requests, trusted developer workflows</td><td>Implemented</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/6">M5 Integrations &amp; Policy-as-Code</a></td><td>SIEM, ITSM, identity, CLI, GitOps, CI/CD, PowerShell module</td><td>Implemented</td></tr>
+<tr><td><a href="https://github.com/jusso-dev/palisade/milestone/7">M6 Compliance &amp; Advanced</a></td><td>Essential Eight reporting, application containment, minifilter driver, change control</td><td>Implemented</td></tr>
 </tbody>
 </table>
 </div>
@@ -322,7 +344,7 @@ cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="docs/book/src/reference/generated/crates.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="docs/architecture/index.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -336,7 +358,7 @@ cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="docs/book/src/reference/generated/crates.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="docs/architecture/index.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

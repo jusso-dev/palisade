@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-efb20cb2.js";
+            window.path_to_searchindex_js = "../../searchindex-fbca2fc6.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-9e8b9810.js"></script>
+        <script src="../../toc-d9322cbf.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -307,7 +307,7 @@ framework). This answers the open question in #219: the mapping is included, at 
 attack-tree roots, and #230 scenarios may carry the same IDs in their <code>technique</code> field.</li>
 </ul>
 <h2 id="system-overview"><a class="header" href="#system-overview">System overview</a></h2>
-<p>The architecture is the one in the <a href="../../project-overview.html#architecture-planned">README</a> and the ADRs.</p>
+<p>The architecture is the one in the <a href="../../project-overview.html#architecture">README</a> and the ADRs.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -419,6 +419,8 @@ what Palisade does where it does not resist.</p>
 so they need their own boundary, and the release pipeline diagram needs named boundaries for the
 source hosting platform and the package registry.</p>
 <h2 id="data-flow-diagrams"><a class="header" href="#data-flow-diagrams">Data-flow diagrams</a></h2>
+<p>For a high-resolution visual summary of the trust boundaries (<code>TB-01</code>–<code>TB-14</code>), STRIDE threat IDs, and defence-in-depth controls, see the architecture workbook (<a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/palisade-architecture.drawio"><code>docs/architecture/diagrams/palisade-architecture.drawio</code></a>):</p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/05-stride-threat-model.svg" alt="Palisade STRIDE Threat Model and Trust Boundaries"></p>
 <p>In each data-flow diagram, every node sits in exactly one subgraph, every subgraph is one trust zone, and
 subgraphs are not nested. An arrow that leaves its subgraph crosses at least one trust boundary,
 and its row names each one: at level 0, which has no separate network zone, F-03 crosses both
@@ -1474,6 +1476,7 @@ has a row in the mitigation table.</p>
 </table>
 </div>
 <h2 id="bypass-attack-trees"><a class="header" href="#bypass-attack-trees">Bypass attack trees</a></h2>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/06-bypass-attack-trees.svg" alt="Application Control Bypass Attack Trees and Palisade Mitigations"></p>
 <p>Each tree has a goal at the root. <strong>OR</strong> means any child achieves the parent. <strong>AND</strong> means
 every child is needed, so blocking any one of them defeats the parent. Each leaf ends with
 <code>→</code> and its mitigation, the owning issue, the threat ID and the verification.</p>
