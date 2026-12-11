@@ -1,0 +1,1701 @@
+//! HTTP route handlers closing the remaining REST resource coverage gaps (#186).
+//!
+//! Mounted inside [`crate::mgmt::routes::router`] before `credential_middleware`,
+//! with every route declared in [`crate::mgmt::routes::ROUTE_SPECS`].
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::confirm::{SensitiveEndpointKind, emit_sensitive_audit, require_destructive_confirm};
+use super::inventory::{build_coverage_report, render_coverage_markdown};
+use super::{
+    CatalogueError, CategoryRecord, DEFAULT_INVENTORY_LIMIT, HashListEntry, HashListKind,
+    ImportFidelityReport, ImportFormat, ImportMode, ImportRecord, ImportStatus,
+    MAX_INVENTORY_LIMIT, SETTINGS_SECTIONS, ScheduledTaskKind, ScheduledTaskStatus, TrustState,
+    normalize_sha256, sha256_hex_bytes,
+};
+use crate::mgmt::MgmtState;
+use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
+use crate::mgmt::auth::{AccountStatus, Principal};
+use crate::mgmt::identity::scim;
+use crate::mgmt::routes::{
+    RouteAccess, audit_action_required, authorize_request, decode_json_body, next_id_or_500,
+    parse_query_map, problem_resp,
+};
+
+const fn perm(p: &'static str) -> RouteAccess {
+    RouteAccess::Permission {
+        perm: p,
+        step_up: false,
+    }
+}
+
+/// Builds the `/api/v1/...` resource-coverage router merged into
+/// [`crate::mgmt::routes::router`].
+pub fn routes() -> Router<MgmtState> {
+    Router::new()
+        .route("/api/v1/catalogue/coverage", get(get_catalogue_coverage))
+        .route("/api/v1/hashes/query", post(post_hashes_query))
+        .route("/api/v1/hashes/batch", post(post_hashes_batch))
+        .route("/api/v1/inventory/search", get(get_inventory_search))
+        .route("/api/v1/certificates", get(get_certificates))
+        .route("/api/v1/certificates/{id}", patch(patch_certificate))
+        .route("/api/v1/publishers", get(get_publishers))
+        .route("/api/v1/publishers/{id}", patch(patch_publisher))
+        .route(
+            "/api/v1/categories",
+            get(get_categories).post(post_categories),
+        )
+        .route(
+            "/api/v1/categories/{id}",
+            patch(patch_category).delete(delete_category),
+        )
+        .route(
+            "/api/v1/scheduled-tasks",
+            get(get_scheduled_tasks).post(post_scheduled_tasks),
+        )
+        .route(
+            "/api/v1/scheduled-tasks/{id}/actions/abort",
+            post(post_scheduled_task_abort),
+        )
+        .route(
+            "/api/v1/scheduled-tasks/{id}/actions/run-now",
+            post(post_scheduled_task_run_now),
+        )
+        .route(
+            "/api/v1/settings/{section}",
+            get(get_settings_section).put(put_settings_section),
+        )
+        .route("/api/v1/imports", post(post_imports))
+        .route("/api/v1/imports/{id}", get(get_import))
+        .route("/api/v1/exports/bundles", post(post_exports_bundles))
+        .route("/api/v1/scim/v2/Users", get(get_scim_users))
+        .route("/api/v1/scim/v2/Groups", get(get_scim_groups))
+}
+
+async fn auth(
+    state: &MgmtState,
+    headers: &HeaderMap,
+    method: &Method,
+    permission: &'static str,
+) -> Result<Principal, Box<Response>> {
+    authorize_request(state, headers, method, perm(permission), None).await
+}
+
+fn ok(v: Value) -> Response {
+    (StatusCode::OK, axum::Json(v)).into_response()
+}
+
+fn created(v: Value) -> Response {
+    (StatusCode::CREATED, axum::Json(v)).into_response()
+}
+
+fn to_json<T: serde::Serialize>(v: &T) -> Value {
+    serde_json::to_value(v).unwrap_or(Value::Null)
+}
+
+fn map_error(err: CatalogueError) -> Response {
+    match err {
+        CatalogueError::NotFound(msg) => {
+            problem_resp(StatusCode::NOT_FOUND, "not-found", "Not found", msg)
+        }
+        CatalogueError::Validation(msg) => problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            msg,
+        ),
+        CatalogueError::Conflict(msg) => {
+            problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", msg)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn audit(
+    state: &MgmtState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    category: AuditCategory,
+    severity: AuditSeverity,
+    action: &str,
+    target_type: &str,
+    target_id: &str,
+    before: Option<Value>,
+    after: Option<Value>,
+) -> Result<(), Box<Response>> {
+    audit_action_required(
+        state,
+        principal,
+        headers,
+        action,
+        category,
+        AuditOutcome::Success,
+        severity,
+        target_type,
+        target_id,
+        target_id,
+        before,
+        after,
+        None,
+        None,
+    )
+    .await
+}
+
+// ============================================================================
+// GET /api/v1/catalogue/coverage
+// ============================================================================
+
+async fn get_catalogue_coverage(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    if let Err(resp) = auth(&state, &headers, &Method::GET, "api.use").await {
+        return *resp;
+    }
+    let q = parse_query_map(raw.as_deref());
+    let format = q
+        .get("format")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let wants_markdown = format == "markdown"
+        || format == "md"
+        || (format.is_empty()
+            && headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|a| a.to_ascii_lowercase().contains("text/markdown")));
+
+    if wants_markdown {
+        let md = render_coverage_markdown();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+            md,
+        )
+            .into_response();
+    }
+
+    ok(to_json(&build_coverage_report()))
+}
+
+// ============================================================================
+// POST /api/v1/hashes/query & POST /api/v1/hashes/batch
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HashQueryRequest {
+    hashes: Vec<String>,
+}
+
+async fn post_hashes_query(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::POST, "file.view").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: HashQueryRequest = match decode_json_body(&body) {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let results = match state
+        .api_catalogue
+        .query_hashes(&principal.acting_tenant, &req.hashes)
+    {
+        Ok(r) => r,
+        Err(e) => return map_error(e),
+    };
+    let allowed = results.iter().filter(|r| r.status == "allow").count();
+    let blocked = results.iter().filter(|r| r.status == "block").count();
+    let unknown = results.iter().filter(|r| r.status == "unknown").count();
+    ok(json!({
+        "results": to_json(&results),
+        "summary": {
+            "queried": results.len(),
+            "allowed": allowed,
+            "blocked": blocked,
+            "unknown": unknown,
+        }
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HashBatchAction {
+    Add,
+    Remove,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum HashBatchItem {
+    Plain(String),
+    Detailed {
+        sha256: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HashBatchRequest {
+    action: HashBatchAction,
+    list: HashListKind,
+    hashes: Vec<HashBatchItem>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn post_hashes_batch(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+    body: Bytes,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::POST, "rule.manage_hash").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: HashBatchRequest = match decode_json_body(&body) {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let is_remove = matches!(req.action, HashBatchAction::Remove);
+    let confirmed_via = if is_remove {
+        match require_destructive_confirm(&headers, raw.as_deref(), "bulk hash removal") {
+            Ok(src) => Some(src),
+            Err(r) => return *r,
+        }
+    } else {
+        None
+    };
+
+    let entries: Vec<(String, Option<String>)> = req
+        .hashes
+        .into_iter()
+        .map(|item| match item {
+            HashBatchItem::Plain(h) => (h, None),
+            HashBatchItem::Detailed { sha256, note } => (sha256, note),
+        })
+        .collect();
+
+    let now = state.now_rfc3339();
+    let (applied, unchanged, total_in_list) = match state.api_catalogue.batch_mutate_hashes(
+        &principal.acting_tenant,
+        req.list,
+        is_remove,
+        &entries,
+        &principal.id,
+        &now,
+    ) {
+        Ok(res) => res,
+        Err(e) => return map_error(e),
+    };
+
+    let action_name = if is_remove {
+        "hashes.batch_remove"
+    } else {
+        "hashes.batch_add"
+    };
+    if let Err(r) = emit_sensitive_audit(
+        &state,
+        &principal,
+        &headers,
+        SensitiveEndpointKind::BulkHashMutation,
+        action_name,
+        "hash_list",
+        req.list.as_str(),
+        req.list.as_str(),
+        None,
+        Some(json!({
+            "list": req.list.as_str(),
+            "applied": applied,
+            "unchanged": unchanged,
+            "total_in_list": total_in_list,
+        })),
+        confirmed_via,
+        req.reason,
+    )
+    .await
+    {
+        return *r;
+    }
+
+    ok(json!({
+        "action": if is_remove { "remove" } else { "add" },
+        "list": req.list.as_str(),
+        "applied": applied,
+        "unchanged": unchanged,
+        "total_in_list": total_in_list,
+    }))
+}
+
+// ============================================================================
+// GET /api/v1/inventory/search
+// ============================================================================
+
+async fn get_inventory_search(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::GET, "file.view").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let q = parse_query_map(raw.as_deref());
+    let trust_state = match q.get("trust_state") {
+        None => None,
+        Some(raw_ts) => match TrustState::parse(raw_ts) {
+            Some(ts) => Some(ts),
+            None => {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!("unknown trust_state `{raw_ts}`"),
+                );
+            }
+        },
+    };
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(DEFAULT_INVENTORY_LIMIT, |n| n.clamp(1, MAX_INVENTORY_LIMIT));
+    let offset = q
+        .get("offset")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let hash_param = q
+        .get("hash")
+        .or_else(|| q.get("sha256"))
+        .map(String::as_str);
+
+    let (items, total) = state.api_catalogue.search_inventory(
+        &principal.acting_tenant,
+        q.get("q").map(String::as_str),
+        q.get("name").map(String::as_str),
+        hash_param,
+        q.get("path").map(String::as_str),
+        q.get("publisher").map(String::as_str),
+        trust_state,
+        offset,
+        limit,
+    );
+
+    ok(json!({
+        "items": to_json(&items),
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }))
+}
+
+// ============================================================================
+// GET/PATCH /api/v1/certificates & GET/PATCH /api/v1/publishers
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustPatchRequest {
+    trust_state: TrustState,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn get_certificates(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::GET, "certificate.view").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let q = parse_query_map(raw.as_deref());
+    let trust_state = match q.get("trust_state") {
+        None => None,
+        Some(raw_ts) => match TrustState::parse(raw_ts) {
+            Some(ts) => Some(ts),
+            None => {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!("unknown trust_state `{raw_ts}`"),
+                );
+            }
+        },
+    };
+    let items = state.api_catalogue.list_certificates(
+        &principal.acting_tenant,
+        trust_state,
+        q.get("q").map(String::as_str),
+    );
+    ok(json!({ "items": to_json(&items), "total": items.len() }))
+}
+
+async fn patch_certificate(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::PATCH, "certificate.manage").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: TrustPatchRequest = match decode_json_body(&body) {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let now = state.now_rfc3339();
+    let (before, after) = match state.api_catalogue.patch_certificate(
+        &principal.acting_tenant,
+        &id,
+        req.trust_state,
+        req.reason,
+        &principal.id,
+        &now,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return map_error(e),
+    };
+    let severity = if after.trust_state == TrustState::Blocked {
+        AuditSeverity::Warning
+    } else {
+        AuditSeverity::Notice
+    };
+    if let Err(r) = audit(
+        &state,
+        &principal,
+        &headers,
+        AuditCategory::Rule,
+        severity,
+        "certificate.trust_state_updated",
+        "certificate",
+        &id,
+        Some(to_json(&before)),
+        Some(to_json(&after)),
+    )
+    .await
+    {
+        return *r;
+    }
+    ok(to_json(&after))
+}
+
+async fn get_publishers(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::GET, "rule.view").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let q = parse_query_map(raw.as_deref());
+    let trust_state = match q.get("trust_state") {
+        None => None,
+        Some(raw_ts) => match TrustState::parse(raw_ts) {
+            Some(ts) => Some(ts),
+            None => {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!("unknown trust_state `{raw_ts}`"),
+                );
+            }
+        },
+    };
+    let items = state.api_catalogue.list_publishers(
+        &principal.acting_tenant,
+        trust_state,
+        q.get("q").map(String::as_str),
+    );
+    ok(json!({ "items": to_json(&items), "total": items.len() }))
+}
+
+async fn patch_publisher(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::PATCH, "rule.manage_publisher").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: TrustPatchRequest = match decode_json_body(&body) {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let now = state.now_rfc3339();
+    let (before, after) = match state.api_catalogue.patch_publisher(
+        &principal.acting_tenant,
+        &id,
+        req.trust_state,
+        req.reason,
+        &principal.id,
+        &now,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return map_error(e),
+    };
+    let severity = if after.trust_state == TrustState::Blocked {
+        AuditSeverity::Warning
+    } else {
+        AuditSeverity::Notice
+    };
+    if let Err(r) = audit(
+        &state,
+        &principal,
+        &headers,
+        AuditCategory::Rule,
+        severity,
+        "publisher.trust_state_updated",
+        "publisher",
+        &id,
+        Some(to_json(&before)),
+        Some(to_json(&after)),
+    )
+    .await
+    {
+        return *r;
+    }
+    ok(to_json(&after))
+}
+
+// ============================================================================
+// GET/POST /api/v1/categories & PATCH/DELETE /api/v1/categories/{id}
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateCategoryRequest {
+    name: String,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    colour: Option<String>,
+    #[serde(default)]
+    parent_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchCategoryRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    colour: Option<Option<String>>,
+    #[serde(default)]
+    parent_id: Option<Option<String>>,
+}
+
+async fn get_categories(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::GET, "policy.view").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let q = parse_query_map(raw.as_deref());
+    let items = state.api_catalogue.list_categories(
+        &principal.acting_tenant,
+        q.get("q").map(String::as_str),
+        q.get("parent_id").map(String::as_str),
+    );
+    ok(json!({ "items": to_json(&items), "total": items.len() }))
+}
+
+async fn post_categories(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::POST, "policy.edit_draft").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: CreateCategoryRequest = match decode_json_body(&body) {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let id = match next_id_or_500(&state) {
+        Ok(u) => u.to_string(),
+        Err(r) => return *r,
+    };
+    let now = state.now_rfc3339();
+    let rec = match state.api_catalogue.create_category(
+        id,
+        &principal.acting_tenant,
+        req.name,
+        req.slug,
+        req.description,
+        req.colour,
+        req.parent_id,
+        &principal.id,
+        &now,
+    ) {
+        Ok(c) => c,
+        Err(e) => return map_error(e),
+    };
+    if let Err(r) = audit(
+        &state,
+        &principal,
+        &headers,
+        AuditCategory::Policy,
+        AuditSeverity::Notice,
+        "category.created",
+        "category",
+        &rec.id,
+        None,
+        Some(to_json(&rec)),
+    )
+    .await
+    {
+        return *r;
+    }
+    created(to_json(&rec))
+}
+
+async fn patch_category(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::PATCH, "policy.edit_draft").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: PatchCategoryRequest = match decode_json_body(&body) {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let now = state.now_rfc3339();
+    let (before, after) = match state.api_catalogue.patch_category(
+        &principal.acting_tenant,
+        &id,
+        req.name,
+        req.description,
+        req.colour,
+        req.parent_id,
+        &now,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return map_error(e),
+    };
+    if let Err(r) = audit(
+        &state,
+        &principal,
+        &headers,
+        AuditCategory::Policy,
+        AuditSeverity::Notice,
+        "category.updated",
+        "category",
+        &id,
+        Some(to_json(&before)),
+        Some(to_json(&after)),
+    )
+    .await
+    {
+        return *r;
+    }
+    ok(to_json(&after))
+}
+
+async fn delete_category(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::DELETE, "policy.edit_draft").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let confirmed_via =
+        match require_destructive_confirm(&headers, raw.as_deref(), "delete category") {
+            Ok(src) => src,
+            Err(r) => return *r,
+        };
+    let removed = match state
+        .api_catalogue
+        .delete_category(&principal.acting_tenant, &id)
+    {
+        Ok(c) => c,
+        Err(e) => return map_error(e),
+    };
+    if let Err(r) = emit_sensitive_audit(
+        &state,
+        &principal,
+        &headers,
+        SensitiveEndpointKind::DestructiveDelete,
+        "category.deleted",
+        "category",
+        &id,
+        &removed.name,
+        Some(to_json(&removed)),
+        None,
+        Some(confirmed_via),
+        None,
+    )
+    .await
+    {
+        return *r;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+// ============================================================================
+// Scheduled Tasks (/api/v1/scheduled-tasks)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateScheduledTaskRequest {
+    name: String,
+    task_type: ScheduledTaskKind,
+    schedule_cron: String,
+    #[serde(default)]
+    target_group_ids: Vec<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AbortTaskRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn get_scheduled_tasks(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::GET, "deploy.view").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let q = parse_query_map(raw.as_deref());
+    let status = match q.get("status") {
+        None => None,
+        Some(raw_st) => match raw_st.trim().to_ascii_lowercase().as_str() {
+            "idle" => Some(ScheduledTaskStatus::Idle),
+            "running" => Some(ScheduledTaskStatus::Running),
+            "aborted" => Some(ScheduledTaskStatus::Aborted),
+            "completed" => Some(ScheduledTaskStatus::Completed),
+            _ => {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!("unknown scheduled task status `{raw_st}`"),
+                );
+            }
+        },
+    };
+    let enabled = match q.get("enabled") {
+        None => None,
+        Some(raw_en) => match raw_en.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!("invalid boolean `enabled={raw_en}`"),
+                );
+            }
+        },
+    };
+    let items = state
+        .api_catalogue
+        .list_scheduled_tasks(&principal.acting_tenant, status, enabled);
+    ok(json!({ "items": to_json(&items), "total": items.len() }))
+}
+
+async fn post_scheduled_tasks(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::POST, "deploy.execute").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: CreateScheduledTaskRequest = match decode_json_body(&body) {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let id = match next_id_or_500(&state) {
+        Ok(u) => u.to_string(),
+        Err(r) => return *r,
+    };
+    let now = state.now_rfc3339();
+    let task = match state.api_catalogue.create_scheduled_task(
+        id,
+        &principal.acting_tenant,
+        req.name,
+        req.task_type,
+        req.schedule_cron,
+        req.target_group_ids,
+        req.enabled,
+        &principal.id,
+        &now,
+    ) {
+        Ok(t) => t,
+        Err(e) => return map_error(e),
+    };
+    if let Err(r) = audit(
+        &state,
+        &principal,
+        &headers,
+        AuditCategory::Deploy,
+        AuditSeverity::Notice,
+        "scheduled_task.created",
+        "scheduled_task",
+        &task.id,
+        None,
+        Some(to_json(&task)),
+    )
+    .await
+    {
+        return *r;
+    }
+    created(to_json(&task))
+}
+
+async fn post_scheduled_task_run_now(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::POST, "deploy.execute").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let run_id = match next_id_or_500(&state) {
+        Ok(u) => u.to_string(),
+        Err(r) => return *r,
+    };
+    let now = state.now_rfc3339();
+    let task = match state.api_catalogue.run_scheduled_task_now(
+        &principal.acting_tenant,
+        &id,
+        run_id.clone(),
+        &now,
+    ) {
+        Ok(t) => t,
+        Err(e) => return map_error(e),
+    };
+    if let Err(r) = audit(
+        &state,
+        &principal,
+        &headers,
+        AuditCategory::Deploy,
+        AuditSeverity::Notice,
+        "scheduled_task.run_now",
+        "scheduled_task",
+        &id,
+        None,
+        Some(json!({ "run_id": run_id, "status": "running" })),
+    )
+    .await
+    {
+        return *r;
+    }
+    ok(json!({ "task": to_json(&task), "run_id": run_id }))
+}
+
+async fn post_scheduled_task_abort(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::POST, "deploy.pause_resume").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: AbortTaskRequest = if body.is_empty() {
+        AbortTaskRequest::default()
+    } else {
+        match decode_json_body(&body) {
+            Ok(r) => r,
+            Err(r) => return *r,
+        }
+    };
+    let now = state.now_rfc3339();
+    let task = match state.api_catalogue.abort_scheduled_task(
+        &principal.acting_tenant,
+        &id,
+        req.reason,
+        &now,
+    ) {
+        Ok(t) => t,
+        Err(e) => return map_error(e),
+    };
+    if let Err(r) = audit(
+        &state,
+        &principal,
+        &headers,
+        AuditCategory::Deploy,
+        AuditSeverity::Warning,
+        "scheduled_task.aborted",
+        "scheduled_task",
+        &id,
+        None,
+        Some(to_json(&task)),
+    )
+    .await
+    {
+        return *r;
+    }
+    ok(json!({ "task": to_json(&task) }))
+}
+
+// ============================================================================
+// GET/PUT /api/v1/settings/{section}
+// ============================================================================
+
+async fn get_settings_section(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(section): Path<String>,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::GET, "instance.settings_view").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let bundle = state
+        .api_catalogue
+        .get_settings_bundle(&principal.acting_tenant);
+    let settings = match section.as_str() {
+        "smtp" => to_json(&bundle.smtp),
+        "auth" => to_json(&bundle.auth),
+        "password_policy" => to_json(&bundle.password_policy),
+        "retention" => to_json(&bundle.retention),
+        "proxy" => to_json(&bundle.proxy),
+        _ => {
+            return problem_resp(
+                StatusCode::NOT_FOUND,
+                "unknown-settings-section",
+                "Unknown settings section",
+                format!(
+                    "unknown settings section `{section}`; supported sections: {}",
+                    SETTINGS_SECTIONS.join(", ")
+                ),
+            );
+        }
+    };
+    let revision = bundle.revisions.get(&section).copied().unwrap_or(1);
+    let updated_at = bundle.updated_at.get(&section).cloned();
+    ok(json!({
+        "section": section,
+        "tenant_id": principal.acting_tenant,
+        "revision": revision,
+        "updated_at": updated_at,
+        "settings": settings,
+    }))
+}
+
+async fn put_settings_section(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(section): Path<String>,
+    body: Bytes,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::PUT, "instance.settings_manage").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    if !SETTINGS_SECTIONS.contains(&section.as_str()) {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "unknown-settings-section",
+            "Unknown settings section",
+            format!(
+                "unknown settings section `{section}`; supported sections: {}",
+                SETTINGS_SECTIONS.join(", ")
+            ),
+        );
+    }
+    let payload: Value = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let now = state.now_rfc3339();
+    let (before, after, revision) = match state.api_catalogue.update_settings_section(
+        &principal.acting_tenant,
+        &section,
+        payload,
+        &now,
+    ) {
+        Ok(res) => res,
+        Err(e) => return map_error(e),
+    };
+    if let Err(r) = emit_sensitive_audit(
+        &state,
+        &principal,
+        &headers,
+        SensitiveEndpointKind::SettingsMutation,
+        "settings.updated",
+        "settings_section",
+        &section,
+        &section,
+        Some(before),
+        Some(after.clone()),
+        None,
+        None,
+    )
+    .await
+    {
+        return *r;
+    }
+    ok(json!({
+        "section": section,
+        "tenant_id": principal.acting_tenant,
+        "revision": revision,
+        "updated_at": now,
+        "settings": after,
+    }))
+}
+
+// ============================================================================
+// POST /api/v1/imports & GET /api/v1/imports/{id}
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportHashInput {
+    sha256: String,
+    #[serde(default = "default_allow")]
+    list: HashListKind,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+const fn default_allow() -> HashListKind {
+    HashListKind::Allow
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportCategoryInput {
+    name: String,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateImportRequest {
+    format: ImportFormat,
+    mode: ImportMode,
+    source_name: String,
+    #[serde(default)]
+    payload: Option<Value>,
+    #[serde(default)]
+    hashes: Vec<ImportHashInput>,
+    #[serde(default)]
+    categories: Vec<ImportCategoryInput>,
+}
+
+async fn post_imports(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
+    let principal = match auth(&state, &headers, &Method::POST, "policy.import").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: CreateImportRequest = match decode_json_body(&body) {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    if req.source_name.trim().is_empty() {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            "source_name must not be empty",
+        );
+    }
+
+    let id = match next_id_or_500(&state) {
+        Ok(u) => u.to_string(),
+        Err(r) => return *r,
+    };
+    let now = state.now_rfc3339();
+    let source_digest = sha256_hex_bytes(&body);
+
+    let mut warnings = Vec::new();
+    let mut unmapped_constructs = Vec::new();
+    let mut valid_hashes: Vec<HashListEntry> = Vec::new();
+    let mut skipped = 0usize;
+    let mut lossy = 0usize;
+
+    for h in &req.hashes {
+        match normalize_sha256(&h.sha256) {
+            Ok(norm) => valid_hashes.push(HashListEntry {
+                sha256: norm,
+                tenant_id: principal.acting_tenant.clone(),
+                list: h.list,
+                note: h.note.clone(),
+                updated_by: principal.id.clone(),
+                updated_at: now.clone(),
+            }),
+            Err(_) => {
+                skipped += 1;
+                warnings.push(format!("skipped invalid SHA-256 entry `{}`", h.sha256));
+            }
+        }
+    }
+
+    let mut valid_categories = Vec::new();
+    for c in &req.categories {
+        if c.name.trim().is_empty() {
+            skipped += 1;
+            warnings.push("skipped category with empty name".to_owned());
+        } else {
+            valid_categories.push(c);
+        }
+    }
+
+    // Format-specific payload inspection for fidelity reporting.
+    let mut payload_items = 0usize;
+    if let Some(ref payload) = req.payload {
+        if let Some(arr) = payload.as_array() {
+            payload_items = arr.len();
+        } else if let Some(raw_str) = payload.as_str() {
+            payload_items = raw_str.lines().filter(|l| !l.trim().is_empty()).count();
+            if matches!(
+                req.format,
+                ImportFormat::OsNativeXml | ImportFormat::OsLegacyXml
+            ) {
+                if raw_str.contains("FilePathCondition") || raw_str.contains("PathRule") {
+                    lossy += 1;
+                    unmapped_constructs.push("os_wildcard_path_condition".to_owned());
+                    warnings.push(
+                        "OS wildcard path rule narrowed to canonical Palisade path matcher"
+                            .to_owned(),
+                    );
+                }
+                if raw_str.contains("EKU") {
+                    lossy += 1;
+                    unmapped_constructs.push("extended_key_usage_filter".to_owned());
+                    warnings.push(
+                        "extended key usage filter requires manual review after import".to_owned(),
+                    );
+                }
+            }
+        } else if payload.is_object() {
+            payload_items = 1;
+        }
+    }
+
+    let total_items = req.hashes.len() + req.categories.len() + payload_items;
+    let imported_items =
+        valid_hashes.len() + valid_categories.len() + payload_items.saturating_sub(lossy);
+
+    let fidelity_score_pct = if total_items == 0 {
+        100.0
+    } else {
+        let clean = imported_items.saturating_sub(lossy);
+        let clean_u32 = u32::try_from(clean).unwrap_or(u32::MAX);
+        let lossy_u32 = u32::try_from(lossy).unwrap_or(0);
+        let total_u32 = u32::try_from(total_items).unwrap_or(1);
+        let weighted = f64::from(clean_u32) + (f64::from(lossy_u32) * 0.5);
+        ((weighted / f64::from(total_u32)) * 100.0).clamp(0.0, 100.0)
+    };
+
+    let status = match req.mode {
+        ImportMode::DryRun => ImportStatus::DryRunComplete,
+        ImportMode::Merge => {
+            for entry in &valid_hashes {
+                let _ = state.api_catalogue.batch_mutate_hashes(
+                    &principal.acting_tenant,
+                    entry.list,
+                    false,
+                    &[(entry.sha256.clone(), entry.note.clone())],
+                    &principal.id,
+                    &now,
+                );
+            }
+            for cat in &valid_categories {
+                if let Ok(cat_id) = next_id_or_500(&state) {
+                    let _ = state.api_catalogue.create_category(
+                        cat_id.to_string(),
+                        &principal.acting_tenant,
+                        cat.name.clone(),
+                        cat.slug.clone(),
+                        cat.description.clone(),
+                        None,
+                        None,
+                        &principal.id,
+                        &now,
+                    );
+                }
+            }
+            ImportStatus::Completed
+        }
+        ImportMode::Replace => {
+            if !req.hashes.is_empty() {
+                state
+                    .api_catalogue
+                    .replace_hashes(&principal.acting_tenant, valid_hashes);
+            }
+            if !req.categories.is_empty() {
+                let mut replaced_cats = Vec::new();
+                for cat in &valid_categories {
+                    if let Ok(cat_id) = next_id_or_500(&state) {
+                        let slug = cat
+                            .slug
+                            .as_deref()
+                            .unwrap_or(&cat.name)
+                            .trim()
+                            .to_ascii_lowercase()
+                            .replace(' ', "-");
+                        replaced_cats.push(CategoryRecord {
+                            id: cat_id.to_string(),
+                            tenant_id: principal.acting_tenant.clone(),
+                            name: cat.name.trim().to_owned(),
+                            slug,
+                            description: cat.description.clone(),
+                            colour: None,
+                            parent_id: None,
+                            created_by: principal.id.clone(),
+                            created_at: now.clone(),
+                            updated_at: now.clone(),
+                            revision: 1,
+                        });
+                    }
+                }
+                state
+                    .api_catalogue
+                    .replace_categories(&principal.acting_tenant, replaced_cats);
+            }
+            ImportStatus::Completed
+        }
+    };
+
+    let record = ImportRecord {
+        id: id.clone(),
+        tenant_id: principal.acting_tenant.clone(),
+        format: req.format,
+        mode: req.mode,
+        status,
+        source_name: req.source_name.trim().to_owned(),
+        source_digest,
+        fidelity: ImportFidelityReport {
+            total_items,
+            imported_items,
+            skipped_items: skipped,
+            lossy_items: lossy,
+            fidelity_score_pct,
+            warnings,
+            unmapped_constructs,
+        },
+        created_by: principal.id.clone(),
+        created_at: now,
+    };
+
+    state.api_catalogue.record_import(record.clone());
+
+    let severity = match req.mode {
+        ImportMode::Replace => AuditSeverity::Warning,
+        ImportMode::Merge | ImportMode::DryRun => AuditSeverity::Notice,
+    };
+    if let Err(r) = audit(
+        &state,
+        &principal,
+        &headers,
+        AuditCategory::Policy,
+        severity,
+        "policy.import_executed",
+        "import",
+        &id,
+        None,
+        Some(json!({
+            "format": req.format.as_str(),
+            "mode": req.mode.as_str(),
+            "total_items": total_items,
+            "fidelity_score_pct": fidelity_score_pct,
+        })),
+    )
+    .await
+    {
+        return *r;
+    }
+
+    created(to_json(&record))
+}
+
+async fn get_import(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::GET, "policy.view").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let Some(rec) = state
+        .api_catalogue
+        .get_import(&principal.acting_tenant, &id)
+    else {
+        return problem_resp(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            format!("import `{id}` not found"),
+        );
+    };
+    ok(to_json(&rec))
+}
+
+// ============================================================================
+// POST /api/v1/exports/bundles
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportBundleRequest {
+    #[serde(default = "default_true")]
+    include_policies: bool,
+    #[serde(default = "default_true")]
+    include_categories: bool,
+    #[serde(default = "default_true")]
+    include_hashes: bool,
+    #[serde(default = "default_true")]
+    include_settings: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl Default for ExportBundleRequest {
+    fn default() -> Self {
+        Self {
+            include_policies: true,
+            include_categories: true,
+            include_hashes: true,
+            include_settings: true,
+            reason: None,
+        }
+    }
+}
+
+async fn post_exports_bundles(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::POST, "policy.export").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let req: ExportBundleRequest = if body.is_empty() {
+        ExportBundleRequest::default()
+    } else {
+        match decode_json_body(&body) {
+            Ok(r) => r,
+            Err(r) => return *r,
+        }
+    };
+    let bundle_id = match next_id_or_500(&state) {
+        Ok(u) => u.to_string(),
+        Err(r) => return *r,
+    };
+    let now = state.now_rfc3339();
+    let tenant = &principal.acting_tenant;
+
+    let policies = if req.include_policies {
+        state.policies.list_policies(tenant, false)
+    } else {
+        Vec::new()
+    };
+    let categories = if req.include_categories {
+        state.api_catalogue.list_categories(tenant, None, None)
+    } else {
+        Vec::new()
+    };
+    let hashes = if req.include_hashes {
+        state.api_catalogue.list_hashes(tenant)
+    } else {
+        Vec::new()
+    };
+    let settings = if req.include_settings {
+        let mut s = state.api_catalogue.get_settings_bundle(tenant);
+        // Never leak credential references in exported bundles.
+        s.smtp.secret_ref = None;
+        Some(s)
+    } else {
+        None
+    };
+
+    let payload = json!({
+        "tenant_id": tenant,
+        "schema_version": 1,
+        "policies": to_json(&policies),
+        "categories": to_json(&categories),
+        "hashes": to_json(&hashes),
+        "settings": to_json(&settings),
+    });
+    let canonical_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let content_digest = sha256_hex_bytes(&canonical_bytes);
+    let signature = state.api_catalogue.sign_bundle_digest(&content_digest);
+
+    if let Err(r) = emit_sensitive_audit(
+        &state,
+        &principal,
+        &headers,
+        SensitiveEndpointKind::BundleExport,
+        "export.bundle_created",
+        "bundle_export",
+        &bundle_id,
+        &bundle_id,
+        None,
+        Some(json!({
+            "content_digest": content_digest,
+            "key_id": signature.key_id,
+            "policies": policies.len(),
+            "categories": categories.len(),
+            "hashes": hashes.len(),
+        })),
+        None,
+        req.reason,
+    )
+    .await
+    {
+        return *r;
+    }
+
+    ok(json!({
+        "bundle_id": bundle_id,
+        "tenant_id": tenant,
+        "schema_version": 1,
+        "exported_at": now,
+        "exported_by": principal.id,
+        "content_digest": content_digest,
+        "signature": to_json(&signature),
+        "counts": {
+            "policies": policies.len(),
+            "categories": categories.len(),
+            "hashes": hashes.len(),
+            "settings_sections": if settings.is_some() { SETTINGS_SECTIONS.len() } else { 0 },
+        },
+        "bundle": payload,
+    }))
+}
+
+// ============================================================================
+// GET /api/v1/scim/v2/Users & GET /api/v1/scim/v2/Groups
+// ============================================================================
+
+fn scim_pagination(q: &BTreeMap<String, String>) -> (usize, usize) {
+    let start_index = q
+        .get("startIndex")
+        .or_else(|| q.get("startindex"))
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(1, |n| n.max(1));
+    let count = q
+        .get("count")
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(100, |n| n.min(scim::MAX_PAGE));
+    (start_index, count)
+}
+
+fn scim_response(status: StatusCode, body: Value) -> Response {
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = (
+        status,
+        [(header::CONTENT_TYPE, "application/scim+json; charset=utf-8")],
+        bytes,
+    )
+        .into_response();
+    if status.is_client_error() || status.is_server_error() {
+        resp.extensions_mut().insert(crate::http::ProtocolErrorBody);
+    }
+    resp
+}
+
+async fn get_scim_users(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::GET, "user.view").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let q = parse_query_map(raw.as_deref());
+    let filter = match q.get("filter") {
+        None => None,
+        Some(f) => match scim::parse_filter(f) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST);
+                return scim_response(status, err.body());
+            }
+        },
+    };
+    let (start_index, count) = scim_pagination(&q);
+    let base = "/api/v1/scim/v2";
+
+    let mut users = state.auth.list_users(&principal.acting_tenant);
+    users.sort_by(|a, b| a.username.cmp(&b.username).then_with(|| a.id.cmp(&b.id)));
+
+    let filtered: Vec<Value> = users
+        .into_iter()
+        .filter(|u| {
+            let Some(ref flt) = filter else {
+                return true;
+            };
+            scim::eval_filter(flt, &|attr| match attr {
+                "username" => vec![u.username.clone()],
+                "displayname" => vec![u.display_name.clone()],
+                "emails.value" | "emails" => vec![u.email.clone()],
+                "active" => vec![(u.status == AccountStatus::Active).to_string()],
+                "id" => vec![u.id.clone()],
+                _ => Vec::new(),
+            })
+        })
+        .map(|u| {
+            let fields = scim::UserFields {
+                user_name: u.username,
+                display_name: u.display_name,
+                email: u.email,
+                active: u.status == AccountStatus::Active,
+                external_id: None,
+                given_name: None,
+                family_name: None,
+            };
+            scim::user_resource(&u.id, &fields, 0, 0, u.revision, base)
+        })
+        .collect();
+
+    let total = filtered.len();
+    let skip = start_index.saturating_sub(1);
+    let page: Vec<Value> = filtered.into_iter().skip(skip).take(count).collect();
+    scim_response(
+        StatusCode::OK,
+        scim::list_response(total, start_index, page),
+    )
+}
+
+async fn get_scim_groups(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let principal = match auth(&state, &headers, &Method::GET, "user.view").await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let q = parse_query_map(raw.as_deref());
+    let filter = match q.get("filter") {
+        None => None,
+        Some(f) => match scim::parse_filter(f) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST);
+                return scim_response(status, err.body());
+            }
+        },
+    };
+    let (start_index, count) = scim_pagination(&q);
+    let base = "/api/v1/scim/v2";
+
+    let bindings = state.rbac.list_bindings(&principal.acting_tenant);
+    let users_by_id: BTreeMap<String, String> = state
+        .auth
+        .list_users(&principal.acting_tenant)
+        .into_iter()
+        .map(|u| (u.id, u.display_name))
+        .collect();
+
+    let mut roles = state.rbac.list_roles(&principal.acting_tenant);
+    roles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+
+    let filtered: Vec<Value> = roles
+        .into_iter()
+        .filter(|r| {
+            let Some(ref flt) = filter else {
+                return true;
+            };
+            scim::eval_filter(flt, &|attr| match attr {
+                "displayname" => vec![r.name.clone()],
+                "id" => vec![r.id.clone()],
+                _ => Vec::new(),
+            })
+        })
+        .map(|r| {
+            let members: Vec<Value> = bindings
+                .iter()
+                .filter(|b| b.role_id == r.id || b.role_id == r.name)
+                .map(|b| {
+                    let mut entry = json!({
+                        "value": b.principal_id,
+                        "$ref": format!("{base}/Users/{}", b.principal_id),
+                    });
+                    if let Some(display) = users_by_id.get(&b.principal_id) {
+                        entry["display"] = json!(display);
+                    }
+                    entry
+                })
+                .collect();
+            json!({
+                "schemas": [scim::GROUP_SCHEMA],
+                "id": r.id,
+                "displayName": r.name,
+                "members": members,
+                "meta": {
+                    "resourceType": "Group",
+                    "location": format!("{base}/Groups/{}", r.id),
+                    "version": format!("W/\"{}\"", r.revision),
+                }
+            })
+        })
+        .collect();
+
+    let total = filtered.len();
+    let skip = start_index.saturating_sub(1);
+    let page: Vec<Value> = filtered.into_iter().skip(skip).take(count).collect();
+    scim_response(
+        StatusCode::OK,
+        scim::list_response(total, start_index, page),
+    )
+}
