@@ -1507,6 +1507,151 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Rotate the signing secret, keeping the old one valid for an overlap window",
         access: perm("webhook.manage"),
     },
+    // JIT per-process elevation grants, auto-approval, and opt-in compatibility modes (#158)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/grants",
+        summary: "List per-process JIT elevation grants",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/grants",
+        summary: "Create a per-process JIT elevation grant (request, proactive, bulk, or self-elevation)",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/grants/auto-approval",
+        summary: "Get tenant threshold auto-approval policy and distinct approver evidence",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/elevation/grants/auto-approval",
+        summary: "Update tenant threshold auto-approval policy",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/grants/device-risk",
+        summary: "Report device risk escalation to revoke active grants on high risk",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/grants/{id}",
+        summary: "Get one per-process JIT elevation grant",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/grants/{id}/approve",
+        summary: "Approve a pending per-process JIT elevation grant",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/grants/{id}/reject",
+        summary: "Reject a pending per-process JIT elevation grant",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/grants/{id}/arm",
+        summary: "Arm a per-process JIT grant for hash-pinned arm-and-trigger mode",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/grants/{id}/trigger",
+        summary: "Trigger an armed grant when the hash-pinned target launches",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/grants/{id}/start-now",
+        summary: "Start a delayed-start approved grant immediately",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/grants/{id}/revoke",
+        summary: "Revoke a per-process JIT elevation grant",
+        access: perm("elevation.approve"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/session-admin",
+        summary: "List opt-in session-wide temporary admin grants (e8_compliant=false)",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/session-admin",
+        summary: "Request or activate an opt-in session-wide temporary admin grant",
+        access: perm("jit_admin.approve"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/session-admin/policy",
+        summary: "Get tenant opt-in session-admin and ephemeral-admin compatibility policies",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/elevation/session-admin/policy",
+        summary: "Update tenant opt-in session-admin and ephemeral-admin compatibility policies",
+        access: perm("elevation.manage_policy"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/session-admin/ephemeral",
+        summary: "List opt-in one-time ephemeral local admin account grants (e8_compliant=false)",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/session-admin/ephemeral",
+        summary: "Provision an opt-in one-time ephemeral local admin account for a per-file target",
+        access: perm("jit_admin.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/session-admin/ephemeral/{id}/revoke",
+        summary: "Revoke an active one-time ephemeral local admin account grant",
+        access: perm("jit_admin.approve"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/session-admin/{id}",
+        summary: "Get one session-wide temporary admin grant",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/session-admin/{id}/approve",
+        summary: "Approve a pending session-wide temporary admin grant",
+        access: perm("jit_admin.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/session-admin/{id}/extend",
+        summary: "Extend an active session-wide temporary admin grant within limits",
+        access: perm("jit_admin.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/session-admin/{id}/end",
+        summary: "End an active session-wide temporary admin grant early",
+        access: perm("jit_admin.approve"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/session-admin/{id}/revoke",
+        summary: "Force-revoke a session-wide temporary admin grant",
+        access: perm("jit_admin.approve"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -1659,6 +1804,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::api_auth::routes::routes())
         .merge(crate::webhooks::routes::routes())
         .merge(crate::alerting::routes::routes())
+        .merge(crate::elevation_jit::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
@@ -2752,7 +2898,10 @@ fn openapi_success_status(spec: &RouteSpec) -> (&'static str, &'static str) {
             | "/api/v1/compliance/attestations"
             | "/api/v1/api-clients"
             | "/api/v1/tokens"
-            | "/api/v1/webhooks",
+            | "/api/v1/webhooks"
+            | "/api/v1/elevation/grants"
+            | "/api/v1/elevation/session-admin"
+            | "/api/v1/elevation/session-admin/ephemeral",
         ) => ("201", "Created"),
         (
             "DELETE",
