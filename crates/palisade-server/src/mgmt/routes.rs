@@ -2743,6 +2743,142 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "List tenant RBAC groups as a SCIM 2.0 ListResponse",
         access: perm("user.view"),
     },
+    // Policy static linting, summaries & audited overrides (#191)
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/lint",
+        summary: "Run static analysis and Essential Eight compliance linting on a policy bundle or stored policy",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/policies/{id}/lint-summary",
+        summary: "Get the latest stored static lint summary and revision history for a policy",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/policies/{id}/lint-override",
+        summary: "Record an audited override acknowledging lint errors on a policy",
+        access: perm("policy.approve_change"),
+    },
+    // Policy tests & simulation against an event corpus (#192)
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/simulations",
+        summary: "Run a policy simulation against an event corpus with optional impact thresholds",
+        access: perm("policy.edit_draft"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/simulations/{id}",
+        summary: "Get policy simulation progress, result, and rollout-gate verification (7-day retention)",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/policies/{id}/actions/test",
+        summary: "Synchronously test a single event against a policy and return decision + full rule trace",
+        access: perm("policy.view"),
+    },
+    // GitOps pull-mode sources, sync, drift, break-glass & push webhooks (#193)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/gitops-sources",
+        summary: "List GitOps pull-mode repository sources",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/gitops-sources",
+        summary: "Create a GitOps pull-mode repository source",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/gitops-sources/{id}",
+        summary: "Get one GitOps pull-mode repository source",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/api/v1/gitops-sources/{id}",
+        summary: "Update a GitOps pull-mode repository source",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/gitops-sources/{id}",
+        summary: "Delete a GitOps pull-mode repository source",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/gitops-sources/{id}/sync",
+        summary: "Run an immediate pull-mode GitOps reconciliation sync",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/gitops-sources/{id}/drift",
+        summary: "Detect drift against Git HEAD and export a canonical YAML patch",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/gitops-sources/{id}/break-glass",
+        summary: "Perform an audited break-glass edit on a Git-managed object",
+        access: perm("policy.approve_change"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/gitops-sources/{id}/suggested-patches",
+        summary: "List and export queued console-approved rules as YAML patches",
+        access: perm("policy.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/gitops-sources/{id}/hooks",
+        summary: "Inbound HMAC-verified Git push webhook triggering pull-mode sync",
+        access: RouteAccess::Public,
+    },
+    // OTLP / OpenTelemetry export integration (#200)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/otlp/config",
+        summary: "Read the tenant OTLP/OpenTelemetry exporter configuration (secret references only)",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/integrations/otlp/config",
+        summary: "Update and validate the tenant OTLP/OpenTelemetry exporter configuration",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/otlp/test",
+        summary: "Send a synthetic OTLP log probe to the configured collector",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/integrations/otlp/flush",
+        summary: "Flush queued OTLP logs, metrics snapshots, and trace spans for the tenant",
+        access: perm("integration.manage"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/otlp/metrics",
+        summary: "Inspect the current tenant server OTLP metrics snapshot",
+        access: perm("integration.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/integrations/otlp/status",
+        summary: "Inspect tenant OTLP exporter queue depth, counters, and last error",
+        access: perm("integration.view"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -2907,6 +3043,10 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::ci_signing::routes::routes())
         .merge(crate::dev_exceptions::routes::routes())
         .merge(crate::api_catalogue::routes::routes())
+        .merge(crate::policy_lint::routes::routes())
+        .merge(crate::policy_sim::routes::routes())
+        .merge(crate::gitops::routes::routes())
+        .merge(crate::otlp_export::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,
@@ -7404,6 +7544,11 @@ async fn policies_publish(
             state
                 .governance
                 .record_published_rules(&principal.acting_tenant, &rev);
+            if let Some(pol) = state.policies.get_policy(&principal.acting_tenant, &id) {
+                state
+                    .policy_lint
+                    .record_published_revision(&pol, &rev, rev.published_at_secs);
+            }
             if let Some(link) = req.test_evidence.clone() {
                 state.governance.record_test_evidence(
                     &principal.acting_tenant,
@@ -9315,6 +9460,9 @@ mod tests {
                                 // Authenticated by the connector's HMAC
                                 // signature, not a Palisade credential.
                                 | "/api/v1/integrations/itsm/connectors/{id}/inbound"
+                                // Authenticated by the GitOps source's HMAC
+                                // webhook secret, not a Palisade credential.
+                                | "/api/v1/gitops-sources/{id}/hooks"
                         ),
                         "unexpected public route {}",
                         route.path
