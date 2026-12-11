@@ -184,6 +184,8 @@ pub struct MgmtState {
     pub policy_sim: Arc<crate::policy_sim::SimulationStore>,
     /// Server-side GitOps pull-mode sync, console locking, drift and webhooks (#193).
     pub gitops: Arc<crate::gitops::GitOpsService>,
+    /// Tenant-isolated OTLP/OpenTelemetry exporter service (#200).
+    pub otlp_export: Arc<crate::otlp_export::OtlpExportService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -290,13 +292,20 @@ impl MgmtState {
             policy_lint: Arc::new(crate::policy_lint::PolicyLintStore::default()),
             policy_sim: Arc::new(crate::policy_sim::SimulationStore::default()),
             gitops: Arc::new(crate::gitops::GitOpsService::default()),
+            otlp_export: Arc::new(crate::otlp_export::OtlpExportService::default()),
         }
     }
 
-    /// Stores an execution event for search (#202) and appends it to the
-    /// tenant's SIEM pull stream (#199).
+    /// Stores an execution event for search (#202), appends it to the
+    /// tenant's SIEM pull stream (#199), and queues it for server-mode OTLP
+    /// export (#200) when configured.
     pub fn ingest_event(&self, tenant_id: &str, event: serde_json::Map<String, serde_json::Value>) {
         let now_ms = i64::try_from(clock_millis(self.clock.as_ref())).unwrap_or(i64::MAX);
+        if let Ok(canonical) = serde_json::from_value::<palisade_proto::events::Event>(
+            serde_json::Value::Object(event.clone()),
+        ) {
+            let _ = self.otlp_export.enqueue_event(tenant_id, canonical);
+        }
         self.siem_export
             .ingest_event(tenant_id, now_ms, event.clone());
         self.events.ingest(tenant_id, event);

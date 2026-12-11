@@ -50,6 +50,7 @@ pub mod native;
 pub mod netctl;
 pub mod office;
 pub mod origin;
+pub mod os_eventlog;
 pub mod override_session;
 #[path = "ffi/passphrase.rs"]
 mod passphrase;
