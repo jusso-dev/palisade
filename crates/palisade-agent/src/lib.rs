@@ -21,6 +21,7 @@ pub mod dev_posture;
 pub mod elevation_broker;
 pub mod elevation_prompts;
 pub mod elevation_targets;
+pub mod elevation_risk;
 pub mod enforce;
 pub mod enforcement;
 pub mod eventlog;
