@@ -1101,7 +1101,7 @@ fn render_topbar(ctx: &ConsoleContext) -> Html {
         .elem(
             el("form")
                 .attr("method", "post")
-                .attr("action", "/api/v1/auth/logout")
+                .attr("action", "/logout")
                 .elem(
                     el("input")
                         .attr("type", "hidden")
