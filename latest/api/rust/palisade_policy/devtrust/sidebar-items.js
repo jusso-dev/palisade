@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["catalogue","evaluate","model","package_policy","propose"]};

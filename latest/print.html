@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-319fe305.js";
+            window.path_to_searchindex_js = "searchindex-deb34c5b.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-9b803587.js"></script>
+        <script src="toc-600263c0.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -1689,6 +1689,567 @@ Registration rows retain unresolved installers, updates and components. File row
 native evidence and the CLI's observed identity for later independent labelling.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/catalogue/README.md"><code>docs/examples/catalogue/README.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="developer-policy-template-authoring-guide"><a class="header" href="#developer-policy-template-authoring-guide">Developer Policy Template Authoring Guide</a></h1>
+<p>Palisade ships a curated, versioned <strong>developer template pack</strong> under <code>templates/developer/v1/</code> (<code>palisade_policy::dev_templates</code>). Templates assemble workspace folder trust, toolchain allowlisting, containment, and AI-agent shell controls into ready-to-adopt policies for common developer personas.</p>
+<p>All interactive developer templates ship in <strong>audit mode</strong> (<code>audit</code>) by default so teams can verify telemetry and review auto-created draft exceptions before enforcing. The <code>build-agent</code> persona ships in <strong>enforce mode</strong> (<code>enforce</code>) for self-hosted CI runners.</p>
+<h2 id="curated-personas-v1"><a class="header" href="#curated-personas-v1">Curated Personas (<code>v1</code>)</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Template ID</th><th>Default Mode</th><th>Interactive Dev Mode</th><th>AI Assistants</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>dev-dotnet-cpp</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>IDE, platform build engine, C/C++ compilers, and scoped debugger profiles</td></tr>
+<tr><td><code>dev-web</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>JS runtime, package managers (<code>install_scripts: contain</code>), browser dev tools, loopback URL ACL task</td></tr>
+<tr><td><code>dev-rust-go</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td><code>rustup</code>, <code>cargo</code>, <code>rustc</code>, and Go toolchain with contained build scripts</td></tr>
+<tr><td><code>dev-python-data</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>Python, <code>pip</code>/<code>venv</code>/<code>uv</code>, notebooks, and dev-folder interpreter restrictions</td></tr>
+<tr><td><code>dev-jvm</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>Signed JDK binaries and dev-folder Gradle/Maven build wrappers</td></tr>
+<tr><td><code>dev-driver</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>Driver kit toolchain and time-boxed test-signing governance on isolated test VMs</td></tr>
+<tr><td><code>dev-containers</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>Approved container runtime CLI, OCI builders, and governed Linux subsystem allowances</td></tr>
+<tr><td><code>build-agent</code></td><td><code>enforce</code></td><td>Prohibited</td><td>Excluded</td><td>Self-hosted CI build machine with pinned toolchain trust and CI signing service only</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="template-structure"><a class="header" href="#template-structure">Template Structure</a></h2>
+<p>Every template module (<code>templates/developer/v1/&lt;id&gt;.yaml</code>) must provide:</p>
+<ol>
+<li><strong>Identity and version metadata</strong>: stable <code>id</code>, matching persona, <code>pack_path</code>, and <code>major.minor.patch</code> semantic version.</li>
+<li><strong>Persona description</strong>: concise statement of the workstation or runner role.</li>
+<li><strong>Included rule sets</strong>: named rule groups where every rule declares:
+<ul>
+<li>a unique rule ID,</li>
+<li>an action (<code>allow</code>, <code>allow_contained</code>, <code>audit</code>, or <code>deny</code>),</li>
+<li>explicit privilege hardening flags (<code>never_elevated</code>, <code>children_reevaluate</code>, <code>shell_guard</code>),</li>
+<li>a non-zero <code>review_interval_days</code> so template-derived rules carry review dates (<strong>ISM-1582</strong>), and</li>
+<li>Essential Eight / ISM control references.</li>
+</ul>
+</li>
+<li><strong>Default mode</strong>: <code>audit</code> for interactive developer personas; <code>enforce</code> for <code>build-agent</code>.</li>
+<li><strong>Required exceptions</strong>: automatically created in <code>draft</code> status awaiting administrator review and approval. Exceptions for AI coding tools must use category <code>ai_tooling</code> with <code>requires_separate_review: true</code> so they remain isolated from the main ruleset.</li>
+<li><strong>Compensating controls</strong>: documented controls offsetting each workflow allowance.</li>
+<li><strong>Plain-language summary</strong>: a concise "what this allows" explanation for security reviewers.</li>
+<li><strong>Test checklist and embedded <code>pal policy test</code> fixtures</strong>: deterministic sample events and expected decisions validated in CI.</li>
+</ol>
+<h2 id="authoring-the-ai-assistants-section"><a class="header" href="#authoring-the-ai-assistants-section">Authoring the <code>ai-assistants</code> Section</a></h2>
+<p>Interactive developer templates bundle the <code>ai-assistants</code> section to govern CLI agents, IDE extension agent hosts, desktop assistants, local model runtimes, and local stdio Model Context Protocol (MCP) servers.</p>
+<h3 id="1-discovery-rules-ai_tooldetected"><a class="header" href="#1-discovery-rules-ai_tooldetected">1. Discovery Rules (<code>ai_tool.detected</code>)</a></h3>
+<p>Prefer cryptographic identity whenever a tool is signed or published in the curated hash catalogue:</p>
+<ul>
+<li><strong>Strong (<code>strong_publisher_product</code>)</strong>: Authenticode publisher CN + PE product name.</li>
+<li><strong>Strong (<code>strong_hash_set</code>)</strong>: SHA-256 hash set maintained in the curated catalogue.</li>
+<li><strong>Weak fallback (<code>weak_user_profile_runtime_fallback</code>)</strong>: for unsigned script-hosted tools installed via JS or Python package managers into user-profile folders, match on <code>runtime parent + user-profile script path + created_by package manager</code>.</li>
+</ul>
+<blockquote>
+<p><strong>Important:</strong> Unsigned runtime + user-profile path matchers are strictly weaker than publisher+product or hash rules because any script placed in the matched user-profile path under the same interpreter can satisfy the path heuristic. Every weak fallback rule must document a <code>weakness_note</code> explaining this limitation, and admins should promote tools to signed publisher+product or hash-set rules whenever upstream signing becomes available.</p>
+</blockquote>
+<p>Each discovery match emits an <code>ai_tool.detected</code> event containing <code>tool_family</code>, <code>match_strength</code>, <code>version</code>, <code>install_path</code>, <code>user</code>, and <code>device_id</code>.</p>
+<h3 id="2-non-elevation-and-child-process-controls"><a class="header" href="#2-non-elevation-and-child-process-controls">2. Non-Elevation and Child-Process Controls</a></h3>
+<p>AI coding assistants must satisfy all of the following invariants:</p>
+<ul>
+<li><strong>Never elevated (<code>ISM-1508</code>)</strong>: apply <code>enforce_default</code> even when the interactive user is a local administrator.</li>
+<li><strong>Child re-evaluation</strong>: set <code>children: reevaluate</code> and enable the shell / living-off-the-land binary guard on every AI assistant rule.</li>
+<li><strong>Allowed direct children</strong>: VCS clients (<code>git</code>), approved package managers with <code>install_scripts: contain</code>, and approved language runtimes.</li>
+<li><strong>Shell argument restrictions (<code>ISM-1491</code>)</strong>: shells spawned by an AI assistant are inspected under the E07 command policy, denying:
+<ul>
+<li>encoded commands (<code>-enc</code>, <code>-encodedcommand</code>, <code>-ec</code>),</li>
+<li>download cradles (<code>curl ... | sh</code>, <code>Invoke-Expression</code>, <code>DownloadString</code>, downloader utilities),</li>
+<li>credential dumping (<code>lsass</code>, SAM/SYSTEM hive saves, vault dumpers), and</li>
+<li>persistence creation (<code>schtasks /create</code>, <code>sc create</code>, Run-key writes).</li>
+</ul>
+</li>
+</ul>
+<h3 id="3-the-ai_assistant-containment-profile"><a class="header" href="#3-the-ai_assistant-containment-profile">3. The <code>ai_assistant</code> Containment Profile</a></h3>
+<p>Attach the E14 <code>ai_assistant</code> containment profile (with <code>inherit: descendants</code>) to AI assistants and their stdio MCP server children:</p>
+<ul>
+<li><strong>File writes</strong>: permitted only inside declared dev folders (for example <code>C:\dev\**</code>) and the tool's own profile config directory.</li>
+<li><strong>Denied file reads</strong>: <code>%USERPROFILE%\.ssh</code>, OS credential stores, DPAPI master keys, browser credential and cookie stores, cloud CLI credential files, <code>.git-credentials</code>, <code>.npmrc</code>, and <code>.pypirc</code>. Narrow, ticketed exceptions may be added explicitly when required.</li>
+<li><strong>Network</strong>: deny-by-default except an explicit allowlist of AI API provider domains, code hosting, and internal package registries.</li>
+<li><strong>Process and persistence isolation</strong>: block cross-process memory writes and autostart/service registry writes.</li>
+</ul>
+<h3 id="4-local-stdio-mcp-servers"><a class="header" href="#4-local-stdio-mcp-servers">4. Local Stdio MCP Servers</a></h3>
+<p>Local stdio MCP servers launched by an AI assistant are governed as a separate child group:</p>
+<ul>
+<li>Allow only entries matched by <strong>publisher+product</strong>, <strong>SHA-256 hash</strong>, or <strong>approved runtime + argument patterns</strong> (for example <code>node.exe</code> with <code>*mcp-server-filesystem*</code> and <code>*--root*</code>).</li>
+<li>Every allowed MCP server inherits the <code>ai_assistant</code> containment profile across its process tree.</li>
+<li>Unknown MCP servers are <strong>blocked in enforce mode</strong> and <strong>logged in audit mode</strong>.</li>
+</ul>
+<h3 id="5-project-local-shims"><a class="header" href="#5-project-local-shims">5. Project-Local Shims</a></h3>
+<p>Project-local executable shims such as <code>node_modules\.bin\*</code> and <code>.venv\Scripts\*</code> must never be allowed globally. Scope every shim rule to:</p>
+<ul>
+<li>inside declared dev folders (<code>require_dev_folder: true</code>), <strong>and</strong></li>
+<li><code>created_by</code> matching an approved package manager (<code>npm.cmd</code>, <code>pnpm.exe</code>, <code>yarn.cmd</code>, <code>pip.exe</code>, <code>uv.exe</code>, <code>python.exe</code>).</li>
+</ul>
+<h2 id="lifecycle-dry-run-and-upgrades"><a class="header" href="#lifecycle-dry-run-and-upgrades">Lifecycle, Dry-Run, and Upgrades</a></h2>
+<ol>
+<li><strong>Preview before applying</strong>: run <code>pal template apply &lt;id&gt; --dry-run</code> (<code>apply_dry_run</code>) to inspect added rules, auto-created draft exceptions, and expected impact without modifying active policy.</li>
+<li><strong>Audit first</strong>: apply interactive developer templates in <code>audit</code> mode, confirm zero unexpected blocks and full allow logging, and review the AI control dashboard summary (devices, users, coverage counts, files touched outside dev folders, network destinations, and blocked child commands).</li>
+<li><strong>Explicit upgrades only</strong>: when a new Palisade release ships an updated template version, inspect the version diff (<code>diff_template_versions</code>). Palisade <strong>never auto-applies</strong> template upgrades (<code>auto_apply: false</code>); an administrator must review and explicitly approve every change.</li>
+<li><strong>Automated tests</strong>: run <code>pal policy test</code> (<code>run_template_tests</code>) on every template edit. A template change is ready only when <code>validate_template</code>, <code>validate_ai_assistant_policy</code>, and all embedded test fixtures pass.</li>
+</ol>
+<h2 id="vendor-neutral-naming"><a class="header" href="#vendor-neutral-naming">Vendor-Neutral Naming</a></h2>
+<p>Follow <a href="#naming-and-terminology"><code>docs/NAMING.md</code></a>: do not name commercial vendors, commercial products, or trademarked feature names in template IDs, comments, matchers, or documentation. Use neutral placeholders (such as <code>Example AI Tooling Corp</code>, <code>api.ai-provider.example</code>, <code>git.example.internal</code>, <code>registry.example.internal</code>) that administrators replace in their tenant catalogue.</p>
+<h2 id="essential-eight--ism-mapping"><a class="header" href="#essential-eight--ism-mapping">Essential Eight / ISM Mapping</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Control</th><th>How Developer Templates Satisfy It</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>ISM-1870 / ISM-1871</strong></td><td>User-profile AI tools, MCP servers, and package-manager shims stay discovered, allowlisted, and contained</td></tr>
+<tr><td><strong>ISM-1491</strong></td><td>Shells spawned by AI coding assistants are argument-restricted against encoded commands, download cradles, credential dumping, and persistence</td></tr>
+<tr><td><strong>ISM-1508</strong></td><td>AI tools run under <code>enforce_default</code> (never elevated, even for local admins); <code>build-agent</code> enforces pinned toolchains and CI signing only</td></tr>
+<tr><td><strong>ISM-1582</strong></td><td>Every template-derived rule and draft exception carries an explicit review interval</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/templates/developer.md"><code>docs/templates/developer.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="developer-workstation-risk-trade-offs"><a class="header" href="#developer-workstation-risk-trade-offs">Developer Workstation Risk Trade-offs</a></h1>
+<p>Every developer allowance is a governed deviation from strict Essential Eight
+application control. Under the Essential Eight Assessment Process Guide (E8-APG)
+and the Information Security Manual (ISM-0846, ISM-1544, ISM-1582), developer
+allowances are recorded as time-boxed, approved exceptions with explicit
+compensating controls, before/after risk ratings, residual-risk acceptance, and
+an annual review date (<code>&lt;= 365 days</code>).</p>
+<p>This document mirrors the machine-readable risk trade-off table in
+<code>palisade_policy::devrisk::table::RISK_TABLE</code> (<code>GET /api/v1/dev-exceptions/risk-table</code>),
+which also pre-fills draft exceptions whenever a developer mechanism is enabled.</p>
+<h2 id="summary-matrix"><a class="header" href="#summary-matrix">Summary Matrix</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Category (<code>snake_case</code>)</th><th>Mechanism</th><th>Default Expiry Action</th><th>Affected E8 / ISM Controls</th><th>Default Risk (Before -&gt; After)</th></tr>
+</thead>
+<tbody>
+<tr><td><code>dev_folder</code></td><td>Dev folders</td><td><code>audit</code></td><td>ISM-1870, ISM-1392, ISM-0846</td><td>4x4 (Critical) -&gt; 2x3 (Medium)</td></tr>
+<tr><td><code>toolchain</code></td><td>Toolchain chained trust</td><td><code>audit</code></td><td>ISM-1657, ISM-0846</td><td>4x4 (Critical) -&gt; 2x3 (Medium)</td></tr>
+<tr><td><code>ephemeral_trust</code></td><td>Ephemeral build trust</td><td><code>audit</code></td><td>ISM-0955</td><td>3x3 (Medium) -&gt; 2x2 (Low)</td></tr>
+<tr><td><code>dev_mode_standing</code></td><td>Developer mode standing</td><td><code>audit</code></td><td>ISM-0846</td><td>4x4 (Critical) -&gt; 3x3 (Medium)</td></tr>
+<tr><td><code>blocklist_conflict</code></td><td>Recommended-blocklist conflicts</td><td><code>disable</code></td><td>ISM-1544</td><td>5x4 (Critical) -&gt; 3x3 (Medium)</td></tr>
+<tr><td><code>subsystem</code></td><td>Subsystems and VMs</td><td><code>audit</code></td><td>ISM-1871</td><td>4x4 (Critical) -&gt; 2x3 (Medium)</td></tr>
+<tr><td><code>debug_privilege</code></td><td>Debug privilege</td><td><code>audit</code></td><td>ISM-1508, ISM-1861</td><td>4x5 (Critical) -&gt; 2x3 (Medium)</td></tr>
+<tr><td><code>test_signing</code></td><td>Test signing and kernel debug</td><td><code>disable</code></td><td>ISM-1658, ISM-1659, ISM-1896</td><td>4x5 (Critical) -&gt; 2x4 (Medium)</td></tr>
+<tr><td><code>ai_tooling</code></td><td>AI tooling</td><td><code>audit</code></td><td>ISM-1491, ISM-1870</td><td>4x4 (Critical) -&gt; 2x3 (Medium)</td></tr>
+<tr><td><code>perf_exclusion</code></td><td>Perf exclusions</td><td><code>audit</code></td><td>ISM-0585</td><td>2x2 (Low) -&gt; 1x2 (Low)</td></tr>
+<tr><td><code>internal_ca_broad_trust</code></td><td>Broad internal-CA trust</td><td><code>audit</code></td><td>ISM-1471</td><td>3x5 (High) -&gt; 2x3 (Medium)</td></tr>
+<tr><td><code>other</code></td><td>Other developer exception</td><td><code>audit</code></td><td>ISM-0846, ISM-1582</td><td>4x4 (Critical) -&gt; 2x3 (Medium)</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="mechanism-trade-offs"><a class="header" href="#mechanism-trade-offs">Mechanism Trade-offs</a></h2>
+<h3 id="1-dev-folders-dev_folder"><a class="header" href="#1-dev-folders-dev_folder">1. Dev folders (<code>dev_folder</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Execution of unsigned build outputs inside designated developer project directories.</li>
+<li><strong>Threat opened:</strong> A user-dropped or malware-dropped binary executes if it masquerades as toolchain output.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>User-writable directory exposure to browser downloads or untrusted archives.</li>
+<li>Missing provenance check linking file creation to an approved compiler process.</li>
+<li>Overbroad folder path encompassing non-build directories.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Require <code>created_by</code> approved toolchain provenance.</li>
+<li>Enforce strict NTFS ACL validation restricting write access to the assigned developer.</li>
+<li>Gate execution behind active developer-mode sessions.</li>
+<li>Enable full allow-event logging with file hash and parent lineage.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-1870, ISM-1392, ISM-0846 (plus ISM-1746 for folder ACL evidence).</li>
+<li><strong>Recommended alternative:</strong> Ephemeral build trust or automated code signing in the build pipeline.</li>
+<li><strong>Default expiry action:</strong> <code>audit</code>.</li>
+</ul>
+<h3 id="2-toolchain-chained-trust-toolchain"><a class="header" href="#2-toolchain-chained-trust-toolchain">2. Toolchain chained trust (<code>toolchain</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Build tools and package managers with <code>trust_mode</code> beyond <code>run_only</code> to pass trust to spawned tools or generated outputs.</li>
+<li><strong>Threat opened:</strong> Supply-chain code such as package install scripts or prebuilt native binaries inherits execution trust.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>Use of public package registries without hash pinning or internal mirroring.</li>
+<li>Post-install lifecycle scripts executing arbitrary shell commands.</li>
+<li>Unbounded process inheritance depth from the trusted toolchain.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Set <code>install_scripts</code> to <code>contain</code> to restrict lifecycle script actions.</li>
+<li>Set <code>trust_fetched_binaries</code> to <code>signed_only</code>.</li>
+<li>Pin package fetches to an internal vetted registry mirror.</li>
+<li>Enforce a strict child-process inheritance depth limit.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-1657, ISM-0846.</li>
+<li><strong>Recommended alternative:</strong> Run toolchains in <code>run_only</code> mode with pre-signed internal packages or isolated build runners.</li>
+<li><strong>Default expiry action:</strong> <code>audit</code>.</li>
+</ul>
+<h3 id="3-ephemeral-build-trust-ephemeral_trust"><a class="header" href="#3-ephemeral-build-trust-ephemeral_trust">3. Ephemeral build trust (<code>ephemeral_trust</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Short-lived hash-based execution trust for freshly compiled local binaries on a single workstation.</li>
+<li><strong>Threat opened:</strong> A compromised build script produces a trusted binary that can execute for up to 12 hours on that device.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>Long trust TTL extending beyond active edit-compile-test cycles.</li>
+<li>Build tasks permitted to fetch remote executables during compilation.</li>
+<li>Shared workstation usage without per-user scoping.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Scope ephemeral hashes strictly to the initiating user and single device.</li>
+<li>Enforce a short TTL (maximum 12 hours) with automatic revocation.</li>
+<li>Enable network-fetch guard blocking downloaded executables from gaining build trust.</li>
+<li>Emit full allow and creation telemetry for every ephemeral hash.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-0955 (remains hash-based).</li>
+<li><strong>Recommended alternative:</strong> CI-backed Authenticode signing for shared or long-lived test artefacts.</li>
+<li><strong>Default expiry action:</strong> <code>audit</code>.</li>
+</ul>
+<h3 id="4-developer-mode-standing-dev_mode_standing"><a class="header" href="#4-developer-mode-standing-dev_mode_standing">4. Developer mode standing (<code>dev_mode_standing</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Continuous developer-profile policy relaxation (<code>dev_mode.entry = always</code>) without per-session activation.</li>
+<li><strong>Threat opened:</strong> Permanent looser application control posture persists during non-development browsing and email activity.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>Same workstation used for general internet browsing and corporate email.</li>
+<li>Absence of time-boxed session boundaries or periodic re-authentication.</li>
+<li>Broad group assignment extending beyond active engineering staff.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Restrict standing mode to explicit device and user pairs.</li>
+<li>Log all developer-profile allow decisions for continuous SIEM monitoring.</li>
+<li>Require quarterly or annual review attestation with usage validation.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-0846.</li>
+<li><strong>Recommended alternative:</strong> Time-boxed on-demand developer mode sessions with automatic expiry.</li>
+<li><strong>Default expiry action:</strong> <code>audit</code>.</li>
+</ul>
+<h3 id="5-recommended-blocklist-conflicts-blocklist_conflict"><a class="header" href="#5-recommended-blocklist-conflicts-blocklist_conflict">5. Recommended-blocklist conflicts (<code>blocklist_conflict</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Execution of developer tools listed on the recommended application blocklist (build engines, interactive compilers and REPLs, managed runtime hosts, subsystem launchers, debuggers).</li>
+<li><strong>Threat opened:</strong> Well-known living-off-the-land binary (LOLBin) abuse to bypass application control or execute arbitrary payloads.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>Unrestricted command-line arguments allowing arbitrary script or project execution.</li>
+<li>Execution permitted outside developer profiles or by non-developer users.</li>
+<li>Lack of process containment restricting network and credential-store access.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Restrict allowance strictly to developer workstation profiles.</li>
+<li>Apply application containment restricting sensitive file, registry, and network access.</li>
+<li>Enforce strict command-line argument and parent-process allow rules.</li>
+<li>Record explicit ISM-1544 alternate-control attestation and allow logging.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-1544 (direct deviation; assessor evidence packs label affected devices as <code>Alternate control</code> at best).</li>
+<li><strong>Recommended alternative:</strong> Remove the conflicting tool from workstations and execute builds in hardened remote CI runners.</li>
+<li><strong>Default expiry action:</strong> <code>disable</code>.</li>
+</ul>
+<h3 id="6-subsystems-and-vms-subsystem"><a class="header" href="#6-subsystems-and-vms-subsystem">6. Subsystems and VMs (<code>subsystem</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Execution inside a local guest operating system subsystem, container runtime, or workstation virtual machine.</li>
+<li><strong>Threat opened:</strong> An unmanaged execution environment operates outside host-level application control enforcement.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>Bidirectional host-guest filesystem mounts exposing host user profiles and credentials.</li>
+<li>Host interoperability allowing guest processes to launch host binaries.</li>
+<li>Unpatched or unmonitored guest images with unrestricted outbound internet access.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Apply guest-side application control or immutable container image verification.</li>
+<li>Disable or restrict host-guest binary interop bridges.</li>
+<li>Enforce credential-path protection preventing guest access to host tokens and keys.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-1871.</li>
+<li><strong>Recommended alternative:</strong> Managed remote development environments with centralised policy enforcement.</li>
+<li><strong>Default expiry action:</strong> <code>audit</code>.</li>
+</ul>
+<h3 id="7-debug-privilege-debug_privilege"><a class="header" href="#7-debug-privilege-debug_privilege">7. Debug privilege (<code>debug_privilege</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Granting process debugging rights (<code>SeDebugPrivilege</code>) or elevated debugger attachment on developer workstations.</li>
+<li><strong>Threat opened:</strong> Arbitrary memory read or injection into other processes, leading to credential exposure or control bypass.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>Unrestricted debugger binary allowlist permitting arbitrary process inspection.</li>
+<li>High-integrity debugger sessions able to inspect system or credential processes.</li>
+<li>Absence of LSA protection or credential isolation on the host.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Permit only named, publisher-verified debugger binaries.</li>
+<li>Restrict debugging to medium-integrity developer-owned target processes.</li>
+<li>Verify LSA protection (<code>RunAsPPL</code>) and credential guard are enabled.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-1508, ISM-1861.</li>
+<li><strong>Recommended alternative:</strong> User-mode debugging of child processes owned by the developer without <code>SeDebugPrivilege</code>.</li>
+<li><strong>Default expiry action:</strong> <code>audit</code>.</li>
+</ul>
+<h3 id="8-test-signing-and-kernel-debug-test_signing"><a class="header" href="#8-test-signing-and-kernel-debug-test_signing">8. Test signing and kernel debug (<code>test_signing</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Enabling OS test-signing boot mode or kernel debugging to load locally signed kernel drivers.</li>
+<li><strong>Threat opened:</strong> Arbitrary unsigned or self-signed kernel driver loading and weakened hypervisor-enforced code integrity protections.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>Persistent test-signing boot configuration left enabled after driver testing.</li>
+<li>Non-isolated workstation connected to corporate production networks.</li>
+<li>Weak protection of the test-signing private key.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Restrict eligibility strictly to the dedicated <code>driver_dev</code> device group.</li>
+<li>Require MFA and explicit two-person approval prior to activation.</li>
+<li>Enforce automatic boot-configuration revert after the approved test window.</li>
+<li>Raise device risk score and isolate network access while test signing is active.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-1658, ISM-1659, ISM-1896.</li>
+<li><strong>Recommended alternative:</strong> Isolated hardware test lab or virtualised kernel-debugging VM excluded from corporate network trust.</li>
+<li><strong>Default expiry action:</strong> <code>disable</code>.</li>
+</ul>
+<h3 id="9-ai-tooling-ai_tooling"><a class="header" href="#9-ai-tooling-ai_tooling">9. AI tooling (<code>ai_tooling</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Execution of autonomous or interactive AI coding agents and model-driven tool runners on developer workstations.</li>
+<li><strong>Threat opened:</strong> Prompt-injected or unintended autonomous command execution, credential access, and source or secret exfiltration.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>Unattended command execution against untrusted repositories or external inputs.</li>
+<li>Broad filesystem read access including local credential stores and SSH keys.</li>
+<li>Unrestricted outbound network egress to arbitrary endpoints.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Run AI tooling inside strict application containment profiles.</li>
+<li>Enforce never-elevate policy blocking administrative privilege acquisition.</li>
+<li>Apply command-policy allowlists and destructive-command blocks.</li>
+<li>Restrict network egress to approved model API endpoints via allowlist.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-1491, ISM-1870.</li>
+<li><strong>Recommended alternative:</strong> Sandboxed remote workspace or read-only suggestion mode without autonomous local shell execution.</li>
+<li><strong>Default expiry action:</strong> <code>audit</code>.</li>
+</ul>
+<h3 id="10-perf-exclusions-perf_exclusion"><a class="header" href="#10-perf-exclusions-perf_exclusion">10. Perf exclusions (<code>perf_exclusion</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Skipping high-volume telemetry or container I/O tracking (such as <code>ignore_container_io</code>) to reduce build latency.</li>
+<li><strong>Threat opened:</strong> Reduced forensic visibility and telemetry granularity for excluded build I/O paths, without relaxing execution enforcement.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>Exclusions scoped too broadly beyond ephemeral build cache directories.</li>
+<li>Lack of aggregated health or summary counters for excluded paths.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Keep application control execution enforcement unchanged on excluded paths.</li>
+<li>Retain aggregated execution and volume statistics for anomaly detection.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-0585 (minimal Essential Eight enforcement impact).</li>
+<li><strong>Recommended alternative:</strong> Tune file-identity cache sizes and path-specific telemetry budgets instead of excluding telemetry.</li>
+<li><strong>Default expiry action:</strong> <code>audit</code>.</li>
+</ul>
+<h3 id="11-broad-internal-ca-trust-internal_ca_broad_trust"><a class="header" href="#11-broad-internal-ca-trust-internal_ca_broad_trust">11. Broad internal-CA trust (<code>internal_ca_broad_trust</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Trusting executables signed by an internal corporate certificate authority without product-level or EKU scoping.</li>
+<li><strong>Threat opened:</strong> Any binary signed by the corporate CA executes fleet-wide; a compromised signing key or pipeline grants universal trust.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>Developer workstations holding direct access to code-signing private keys.</li>
+<li>Signing service lacking automated build-provenance and review gates.</li>
+<li>Absence of product-name, leaf-certificate, or EKU constraints in publisher rules.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Narrow trust rules to product-scoped publisher criteria where supported.</li>
+<li>Store CA and code-signing keys exclusively in hardware security modules (HSM).</li>
+<li>Enforce signing-service policy checks and CI build-provenance verification.</li>
+<li>Maintain signed-artefact transparency logs and revocation monitoring.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-1471.</li>
+<li><strong>Recommended alternative:</strong> Product-scoped publisher rules backed by dedicated per-pipeline signing certificates.</li>
+<li><strong>Default expiry action:</strong> <code>audit</code>.</li>
+</ul>
+<h3 id="12-other-developer-exception-other"><a class="header" href="#12-other-developer-exception-other">12. Other developer exception (<code>other</code>)</a></h3>
+<ul>
+<li><strong>What it allows:</strong> Custom developer workstation deviation not covered by a specialised built-in mechanism.</li>
+<li><strong>Threat opened:</strong> Unclassified relaxation of application control increases the risk of unauthorised code execution.</li>
+<li><strong>Likelihood factors:</strong>
+<ul>
+<li>Bespoke rule scope lacking standard automated guardrails.</li>
+<li>Potential overlap with user-writable paths or unverified binaries.</li>
+</ul>
+</li>
+<li><strong>Default compensating controls:</strong>
+<ul>
+<li>Restrict scope to named devices and users with explicit justification.</li>
+<li>Enable full allow-event telemetry and SIEM review.</li>
+<li>Require security-authority residual risk sign-off and annual review.</li>
+</ul>
+</li>
+<li><strong>Affected E8/ISM controls:</strong> ISM-0846, ISM-1582.</li>
+<li><strong>Recommended alternative:</strong> Adopt a publisher-signed or hash-pinned standard policy rule without custom deviation.</li>
+<li><strong>Default expiry action:</strong> <code>audit</code>.</li>
+</ul>
+<h2 id="activation-gating-expiry-and-evidence-outcomes"><a class="header" href="#activation-gating-expiry-and-evidence-outcomes">Activation Gating, Expiry, and Evidence Outcomes</a></h2>
+<ul>
+<li><strong>Activation gating:</strong> Policy compilation downgrades any developer allowance linked to a <code>draft</code>, <code>pending_approval</code>, <code>retired</code>, missing, or unresolved exception from <code>enforce</code> to <code>audit</code> with a structured compiler diagnostic. Only <code>active</code> exceptions with <code>now &lt; review_by</code> compile in <code>enforce</code> mode.</li>
+<li><strong>Pre-expiry alerts and expiry actions:</strong> The server alerts exception owners at 30, 7, and 1 days prior to <code>review_by</code>. Once <code>review_by</code> passes, linked allowances automatically fall back to <code>audit</code> or <code>disable</code> (<code>disable</code> by default for <code>blocklist_conflict</code> and <code>test_signing</code>, <code>audit</code> for all other categories), emitting both an event and an alert.</li>
+<li><strong>Annual validation (ISM-1582):</strong> Review campaigns snapshot active and expired developer exceptions with 90-day hit counts, distinct users, distinct devices, and 60-day unused-exception retirement flags, recording <code>attest</code>, <code>renew</code>, or <code>retire</code> decisions.</li>
+<li><strong>E8 assessment outcome labelling:</strong>
+<ul>
+<li>Enforcing devices with no developer exceptions: <code>Effective</code>.</li>
+<li>Enforcing devices whose only deviation is active governed developer exceptions: <code>Effective with documented exceptions</code>.</li>
+<li>Enforcing devices carrying an active <code>blocklist_conflict</code> exception (ISM-1544): <code>Alternate control</code>.</li>
+<li>Devices with any expired developer exception or non-enforcing base policy: <code>Ineffective</code>.</li>
+</ul>
+</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/developer-risk-tradeoffs.md"><code>docs/developer-risk-tradeoffs.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="coverage-boundaries-subsystems-containers-and-virtual-machines"><a class="header" href="#coverage-boundaries-subsystems-containers-and-virtual-machines">Coverage Boundaries: Subsystems, Containers, and Virtual Machines</a></h1>
+<p>Developer workstations frequently run Linux subsystems, container runtimes, and desktop virtual
+machines. Code executed inside non-Win32 subsystems or virtualised guests is largely <strong>outside the
+visibility of Windows host application control</strong>.</p>
+<p>This document defines Palisade's exact enforcement and observation boundaries, the default posture
+on non-developer devices, the governed allow-with-containment patterns for developer workstations,
+and the compensating controls assessors should verify under the Essential Eight and Information
+Security Manual (ISM).</p>
+<h2 id="summary-coverage-matrix"><a class="header" href="#summary-coverage-matrix">Summary Coverage Matrix</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Execution Environment</th><th>Host App Control Enforcement</th><th>Host Observation &amp; Evidence</th><th>Boundary &amp; Limits</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Windows host OS (Win32 / native / scripts / DLLs)</strong></td><td>Full enforcement (allow/deny/containment)</td><td>Process, image-load, origin, and decision telemetry</td><td>Full Palisade scope</td></tr>
+<tr><td><strong>Windows binaries launched via Linux-subsystem interop</strong></td><td><strong>Full enforcement</strong> — interop spawns ordinary Win32 processes whose parent is the subsystem host (<code>wslhost.exe</code> / <code>wslrelay.exe</code>)</td><td>Process creation + parent lineage + containment inheritance</td><td>Controlled by standard Windows policy; never exempted by <code>allow_linux_subsystem</code></td></tr>
+<tr><td><strong>Linux-subsystem launchers, hosts, and manager DLLs</strong></td><td><strong>Denied by default</strong> on non-developer devices (<code>wsl.exe</code>, <code>bash.exe</code>, <code>wslconfig.exe</code>, <code>wslg.exe</code>, <code>wslhost.exe</code>, <code>wslservice.exe</code>, <code>wslrelay.exe</code>, <code>lxssmanager.dll</code>, <code>wslapi.dll</code>); governed <code>allow_contained</code> on developer devices</td><td><code>devenv.subsystem_launched</code> events, optional-feature state, per-user installed distributions, <code>/etc/wsl.conf</code> audit</td><td>Host-side entry point is governed</td></tr>
+<tr><td><strong>Linux userland inside a Linux subsystem (ELF binaries, Linux scripts, package managers)</strong></td><td><strong>Not enforced by Windows host policy</strong></td><td>Distribution inventory and best-effort running count only</td><td>Out of host kernel visibility; requires Linux-side compensating controls</td></tr>
+<tr><td><strong>Container runtime engine, service, and CLI on Windows</strong></td><td><strong>Denied by default</strong> on non-developer devices; publisher + product allow with CLI containment on developer devices</td><td><code>devenv.container_runtime_started</code> events, runtime inventory by signer + product, best-effort container counts</td><td>Host runtime binaries are governed; container image pulls are outside app control</td></tr>
+<tr><td><strong>Process-isolated Windows containers (server silos)</strong></td><td><strong>Evaluated on host kernel</strong> using separate container rule set (<code>container_silo_policy</code>)</td><td>Container silo detection (<code>container_id</code> on events and evaluation context)</td><td>Host kernel sees process creation; layer storage I/O skips origin/hash tracking by default while host executions from layers remain evaluated</td></tr>
+<tr><td><strong>Hypervisor-isolated containers and Linux containers</strong></td><td><strong>Not enforced by Windows host policy</strong></td><td>Runtime inventory, optional features, best-effort container counts</td><td>Guest kernel isolates workloads from the Windows host</td></tr>
+<tr><td><strong>Desktop hypervisor managers and VM consoles</strong></td><td><strong>Denied by default</strong> on non-developer devices; publisher + product allow with containment on developer devices</td><td><code>devenv.vm_started</code> events (where observable), hypervisor inventory by signer + product, best-effort VM counts</td><td>Host manager/console binaries are governed</td></tr>
+<tr><td><strong>Guest operating systems inside local VMs</strong></td><td><strong>Out of scope</strong> for host application control</td><td>Best-effort running VM count only</td><td>Guest OS must run its own application control and EDR</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="default-posture-on-non-developer-devices"><a class="header" href="#default-posture-on-non-developer-devices">Default Posture on Non-Developer Devices</a></h2>
+<p>On standard (non-developer) workstations, Palisade enforces a deny-by-default baseline aligned with
+<strong>ISM-1544</strong>, <strong>ISM-1871</strong>, and <strong>ISM-0846</strong>:</p>
+<ol>
+<li><strong>Linux subsystem components are blocked</strong>: launcher and configuration binaries (<code>wsl.exe</code>,
+<code>bash.exe</code>, <code>wslconfig.exe</code>, <code>wslg.exe</code>), subsystem hosts (<code>wslhost.exe</code>, <code>wslservice.exe</code>,
+<code>wslrelay.exe</code>), and subsystem manager DLLs (<code>lxssmanager.dll</code>, <code>wslapi.dll</code>) via image-load
+control.</li>
+<li><strong>Container CLIs and desktop hypervisor managers are blocked</strong> unless explicitly permitted by
+policy.</li>
+<li><strong>Optional feature drift is detected</strong>: enabling the Linux subsystem, hypervisor platform,
+virtual machine platform, disposable sandbox, or container features on a non-developer device is
+reported as high-risk drift in the E17 <strong>Unmanaged execution environments</strong> view and flagged for
+an admin-approved brokered revert task.</li>
+</ol>
+<h2 id="governed-developer-profile-patterns"><a class="header" href="#governed-developer-profile-patterns">Governed Developer Profile Patterns</a></h2>
+<p>Developer workstations may opt into bounded allow patterns. Every allow pattern requires an active,
+non-expired exception record in the unified exception register (annual review cap, ISM-1582) and
+defaults to <code>require_dev_mode = true</code>.</p>
+<h3 id="linux-subsystem-allow_linux_subsystem"><a class="header" href="#linux-subsystem-allow_linux_subsystem">Linux Subsystem (<code>allow_linux_subsystem</code>)</a></h3>
+<ul>
+<li><strong>ISM-1544 blocklist conflict</strong>: requires a <code>blocklist_exemption</code> exception record (critical risk,
+two-person approval).</li>
+<li><strong>Containment profile</strong>: restricts Windows-side child processes spawned by the launcher, blocks
+access to Windows credential stores and <code>%USERPROFILE%\.ssh</code> (unless explicitly exempted), and
+supports optional egress network restriction.</li>
+<li><strong>Interop hardening (<code>block_interop_exec</code>)</strong>: recommends pushing <code>[interop] enabled = false</code> in
+<code>/etc/wsl.conf</code> via a brokered configuration task.</li>
+<li><strong><code>drvfs</code> mount hardening (<code>drvfs_mount_policy</code>)</strong>: checks <code>/etc/wsl.conf</code> <code>[automount]</code> for
+<code>options = "metadata,noexec"</code> so Windows-hosted files cannot be executed directly as Linux
+binaries.</li>
+<li><strong>Windows interop enforcement invariant</strong>: even when <code>allow_linux_subsystem</code> is active and
+Linux-to-Windows interop is not disabled in <code>/etc/wsl.conf</code>, <strong>Windows binaries launched through
+interop are still evaluated by Windows application control</strong>. Because interop spawns standard
+Win32 processes under <code>wslhost.exe</code> or <code>wslrelay.exe</code>, an unknown or untrusted Windows
+executable invoked from inside Linux is still blocked by host policy.</li>
+</ul>
+<h3 id="container-runtimes-allow_container_runtime"><a class="header" href="#container-runtimes-allow_container_runtime">Container Runtimes (<code>allow_container_runtime</code>)</a></h3>
+<ul>
+<li><strong>Identity</strong>: allowed strictly by trusted Authenticode <strong>publisher + PE product</strong> (never by path
+alone) for the engine daemon, background service, and CLI binaries.</li>
+<li><strong>Containment</strong>: attaches a containment profile to the container CLI process tree.</li>
+<li><strong>Process-isolated Windows container silos</strong>: processes running inside Windows server silos share
+the host kernel. The agent detects silo membership (job/silo APIs and ETW container IDs) and
+tags evaluation requests and events with <code>container_id</code>, routing them to the separate
+<code>ContainerSiloPolicy</code> rule set (<code>deny_by_default</code>, <code>audit_only</code>, or <code>allow_signed</code>).</li>
+<li><strong>Performance exclusions for container layer storage</strong>: container layer folders (such as
+<code>windowsfilter</code> and snapshot/layer directories) are excluded from origin tracking and background
+hashing by default to avoid I/O overhead during image unpacking. <strong>Host executions originating
+from container layers are always evaluated.</strong></li>
+<li><strong>Troubleshooting coexistence switch (<code>ignore_container_io</code>)</strong>: disabled (<code>false</code>) by default.
+Turning it on skips non-execution file-I/O hooks on container layer folders for troubleshooting
+only, always emits a policy lint warning, requires an active exception record, and <strong>never</strong>
+bypasses host execution evaluation.</li>
+<li><strong>Image supply chain</strong>: container image pulls are outside host application control. Organisations
+should enforce an internal container registry, cryptographic image signing, and admission policy.</li>
+</ul>
+<h3 id="desktop-hypervisors-allow_desktop_hypervisor"><a class="header" href="#desktop-hypervisors-allow_desktop_hypervisor">Desktop Hypervisors (<code>allow_desktop_hypervisor</code>)</a></h3>
+<ul>
+<li><strong>Identity</strong>: allowed strictly by trusted Authenticode <strong>publisher + PE product</strong> for hypervisor
+management tools and VM consoles.</li>
+<li><strong>Guest boundary</strong>: execution inside guest VMs is completely out of scope for host application
+control.</li>
+<li><strong>Network bridging risk</strong>: VM network bridging (<code>allow_network_bridging</code>) is disabled by default
+and emits a policy lint warning if enabled, because bridged guests sit directly on corporate LAN
+segments without host network containment. Prefer isolated NAT or a dedicated developer VLAN.</li>
+</ul>
+<h2 id="required-compensating-controls"><a class="header" href="#required-compensating-controls">Required Compensating Controls</a></h2>
+<p>Every developer allow pattern embeds compensating-control guidance surfaced in policy templates and
+the E17 <strong>Unmanaged execution environments</strong> console view:</p>
+<ol>
+<li><strong>Linux-side application allowlisting</strong>: deploy <code>fapolicyd</code>-style allowlisting inside Linux
+distributions or Linux VMs when Essential Eight-equivalent execution control is required inside
+the guest environment.</li>
+<li><strong>Guest EDR</strong>: run endpoint detection and response tooling inside guest VMs and supported Linux
+or container environments.</li>
+<li><strong>Credential hygiene</strong>: store <strong>no corporate credentials</strong>, production tokens, or domain admin
+secrets inside Linux distributions, container images, mounted volumes, or local VMs.</li>
+<li><strong>Network segmentation</strong>: place developer workstations and local VM/container networks on an
+isolated developer network segment separated from corporate and production networks.</li>
+<li><strong>Container registry governance</strong>: pull images from an internal, scanned, signed registry with
+admission controls.</li>
+</ol>
+<h2 id="essential-eight-and-ism-mapping"><a class="header" href="#essential-eight-and-ism-mapping">Essential Eight and ISM Mapping</a></h2>
+<ul>
+<li><strong>ISM-1544</strong>: Recommended-blocklist entries for Linux-subsystem launchers, hosts, and manager
+DLLs are enforced by default; developer allowances require governed blocklist exemptions.</li>
+<li><strong>ISM-1871</strong>: Application control covers all host locations; non-Win32 subsystems and virtualised
+guests are explicitly surfaced as unmanaged execution environments with documented exceptions and
+compensating controls rather than hidden blind spots.</li>
+<li><strong>ISM-0846</strong>: Prevents silent application-control bypass through subsystems or local hypervisors
+on non-developer workstations.</li>
+</ul>
+<h2 id="future-parity-direction"><a class="header" href="#future-parity-direction">Future Parity Direction</a></h2>
+<p>There is no general mechanism for Windows host application control to inspect Linux-side userland
+execution directly. A future optional companion capability may generate <code>fapolicyd</code> policy rules
+from Palisade policy definitions for organisations requiring managed Linux-side parity.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/coverage-boundaries.md"><code>docs/coverage-boundaries.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="getting-started"><a class="header" href="#getting-started">Getting started</a></h1>
 <p>Start with a local audit run. A simulated endpoint enrols, checks in, and uploads events to a

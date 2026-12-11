@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_CAMPAIGN_DUE_DAYS","DEFAULT_USAGE_WINDOW_DAYS"],"enum":["CampaignStatus","ReviewDecisionAction"],"struct":["CampaignDecisionInput","CampaignDecisionRecord","CampaignItem","CampaignStore","ReviewCampaign"]};

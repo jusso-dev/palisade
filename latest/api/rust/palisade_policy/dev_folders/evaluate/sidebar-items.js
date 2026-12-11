@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AclSafetyStatus","DevFolderDecision","DevFolderDenyReason","OriginVerificationStatus"],"struct":["AllowAuditRecord","DevFolderEvaluator","ExecutionRequest","PerfTrackingDecision"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ChildEffect","OutputEffect","OutputOrigin","ReasonCode"],"fn":["evaluate_interpreter_restrictions","evaluate_toolchain_child","evaluate_toolchain_output","matches_process_matcher"],"struct":["ChildDecision","ChildSpawnFacts","EvalContext","OutputDecision","OutputFacts","ProcessFacts"]};

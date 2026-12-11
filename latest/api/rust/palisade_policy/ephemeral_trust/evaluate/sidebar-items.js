@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ALLOW_REASON_EPHEMERAL_BUILD_TRUST"],"enum":["EphemeralTrustDecision","EphemeralTrustDenyReason","ExecutionKind"],"fn":["evaluate_ephemeral_trust","is_path_in_output_locations","normalize_path"],"struct":["EphemeralTrustRequest"]};

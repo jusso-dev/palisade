@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["TrustCheckOutcome"],"fn":["compute_all_ring_floors","compute_ring_floor","emit_supplemental_xml","generate_emergency_revocation_rule","generate_ring_policy","generate_source_policies","is_artefact_trusted_on_ring"],"struct":["GeneratedRingPolicy","RingFloorComputation"]};

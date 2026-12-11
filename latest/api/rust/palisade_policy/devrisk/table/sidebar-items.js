@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["RISK_TABLE"],"enum":["DevExceptionCategory","DeveloperMechanism","ExpiryAction"],"fn":["lookup_risk","render_markdown_table","risk_table"],"struct":["RiskEntry"]};

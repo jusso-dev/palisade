@@ -1,0 +1,361 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Developer policy templates - Palisade</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="Palisade: an educational Windows application allowlisting project">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../../css/general-2459343d.css">
+        <link rel="stylesheet" href="../../css/chrome-ae938929.css">
+        <link rel="stylesheet" href="../../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../../theme/palisade-14fcfeb9.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../../searchindex-deb34c5b.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../../toc-600263c0.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div class="palisade-disclaimer" role="note" aria-label="Disclaimer">
+                    <strong>Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.</strong>
+                </div>
+                <nav class="palisade-versions" aria-label="Documentation version">
+                    <label for="palisade-version-select">Version</label>
+                    <select id="palisade-version-select" hidden></select>
+                </nav>
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Palisade</h1>
+
+                    <div class="right-buttons">
+                        <a href="../../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/jusso-dev/palisade" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="developer-policy-template-authoring-guide"><a class="header" href="#developer-policy-template-authoring-guide">Developer Policy Template Authoring Guide</a></h1>
+<p>Palisade ships a curated, versioned <strong>developer template pack</strong> under <code>templates/developer/v1/</code> (<code>palisade_policy::dev_templates</code>). Templates assemble workspace folder trust, toolchain allowlisting, containment, and AI-agent shell controls into ready-to-adopt policies for common developer personas.</p>
+<p>All interactive developer templates ship in <strong>audit mode</strong> (<code>audit</code>) by default so teams can verify telemetry and review auto-created draft exceptions before enforcing. The <code>build-agent</code> persona ships in <strong>enforce mode</strong> (<code>enforce</code>) for self-hosted CI runners.</p>
+<h2 id="curated-personas-v1"><a class="header" href="#curated-personas-v1">Curated Personas (<code>v1</code>)</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Template ID</th><th>Default Mode</th><th>Interactive Dev Mode</th><th>AI Assistants</th><th>Summary</th></tr>
+</thead>
+<tbody>
+<tr><td><code>dev-dotnet-cpp</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>IDE, platform build engine, C/C++ compilers, and scoped debugger profiles</td></tr>
+<tr><td><code>dev-web</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>JS runtime, package managers (<code>install_scripts: contain</code>), browser dev tools, loopback URL ACL task</td></tr>
+<tr><td><code>dev-rust-go</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td><code>rustup</code>, <code>cargo</code>, <code>rustc</code>, and Go toolchain with contained build scripts</td></tr>
+<tr><td><code>dev-python-data</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>Python, <code>pip</code>/<code>venv</code>/<code>uv</code>, notebooks, and dev-folder interpreter restrictions</td></tr>
+<tr><td><code>dev-jvm</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>Signed JDK binaries and dev-folder Gradle/Maven build wrappers</td></tr>
+<tr><td><code>dev-driver</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>Driver kit toolchain and time-boxed test-signing governance on isolated test VMs</td></tr>
+<tr><td><code>dev-containers</code></td><td><code>audit</code></td><td>Allowed</td><td>Included</td><td>Approved container runtime CLI, OCI builders, and governed Linux subsystem allowances</td></tr>
+<tr><td><code>build-agent</code></td><td><code>enforce</code></td><td>Prohibited</td><td>Excluded</td><td>Self-hosted CI build machine with pinned toolchain trust and CI signing service only</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="template-structure"><a class="header" href="#template-structure">Template Structure</a></h2>
+<p>Every template module (<code>templates/developer/v1/&lt;id&gt;.yaml</code>) must provide:</p>
+<ol>
+<li><strong>Identity and version metadata</strong>: stable <code>id</code>, matching persona, <code>pack_path</code>, and <code>major.minor.patch</code> semantic version.</li>
+<li><strong>Persona description</strong>: concise statement of the workstation or runner role.</li>
+<li><strong>Included rule sets</strong>: named rule groups where every rule declares:
+<ul>
+<li>a unique rule ID,</li>
+<li>an action (<code>allow</code>, <code>allow_contained</code>, <code>audit</code>, or <code>deny</code>),</li>
+<li>explicit privilege hardening flags (<code>never_elevated</code>, <code>children_reevaluate</code>, <code>shell_guard</code>),</li>
+<li>a non-zero <code>review_interval_days</code> so template-derived rules carry review dates (<strong>ISM-1582</strong>), and</li>
+<li>Essential Eight / ISM control references.</li>
+</ul>
+</li>
+<li><strong>Default mode</strong>: <code>audit</code> for interactive developer personas; <code>enforce</code> for <code>build-agent</code>.</li>
+<li><strong>Required exceptions</strong>: automatically created in <code>draft</code> status awaiting administrator review and approval. Exceptions for AI coding tools must use category <code>ai_tooling</code> with <code>requires_separate_review: true</code> so they remain isolated from the main ruleset.</li>
+<li><strong>Compensating controls</strong>: documented controls offsetting each workflow allowance.</li>
+<li><strong>Plain-language summary</strong>: a concise "what this allows" explanation for security reviewers.</li>
+<li><strong>Test checklist and embedded <code>pal policy test</code> fixtures</strong>: deterministic sample events and expected decisions validated in CI.</li>
+</ol>
+<h2 id="authoring-the-ai-assistants-section"><a class="header" href="#authoring-the-ai-assistants-section">Authoring the <code>ai-assistants</code> Section</a></h2>
+<p>Interactive developer templates bundle the <code>ai-assistants</code> section to govern CLI agents, IDE extension agent hosts, desktop assistants, local model runtimes, and local stdio Model Context Protocol (MCP) servers.</p>
+<h3 id="1-discovery-rules-ai_tooldetected"><a class="header" href="#1-discovery-rules-ai_tooldetected">1. Discovery Rules (<code>ai_tool.detected</code>)</a></h3>
+<p>Prefer cryptographic identity whenever a tool is signed or published in the curated hash catalogue:</p>
+<ul>
+<li><strong>Strong (<code>strong_publisher_product</code>)</strong>: Authenticode publisher CN + PE product name.</li>
+<li><strong>Strong (<code>strong_hash_set</code>)</strong>: SHA-256 hash set maintained in the curated catalogue.</li>
+<li><strong>Weak fallback (<code>weak_user_profile_runtime_fallback</code>)</strong>: for unsigned script-hosted tools installed via JS or Python package managers into user-profile folders, match on <code>runtime parent + user-profile script path + created_by package manager</code>.</li>
+</ul>
+<blockquote>
+<p><strong>Important:</strong> Unsigned runtime + user-profile path matchers are strictly weaker than publisher+product or hash rules because any script placed in the matched user-profile path under the same interpreter can satisfy the path heuristic. Every weak fallback rule must document a <code>weakness_note</code> explaining this limitation, and admins should promote tools to signed publisher+product or hash-set rules whenever upstream signing becomes available.</p>
+</blockquote>
+<p>Each discovery match emits an <code>ai_tool.detected</code> event containing <code>tool_family</code>, <code>match_strength</code>, <code>version</code>, <code>install_path</code>, <code>user</code>, and <code>device_id</code>.</p>
+<h3 id="2-non-elevation-and-child-process-controls"><a class="header" href="#2-non-elevation-and-child-process-controls">2. Non-Elevation and Child-Process Controls</a></h3>
+<p>AI coding assistants must satisfy all of the following invariants:</p>
+<ul>
+<li><strong>Never elevated (<code>ISM-1508</code>)</strong>: apply <code>enforce_default</code> even when the interactive user is a local administrator.</li>
+<li><strong>Child re-evaluation</strong>: set <code>children: reevaluate</code> and enable the shell / living-off-the-land binary guard on every AI assistant rule.</li>
+<li><strong>Allowed direct children</strong>: VCS clients (<code>git</code>), approved package managers with <code>install_scripts: contain</code>, and approved language runtimes.</li>
+<li><strong>Shell argument restrictions (<code>ISM-1491</code>)</strong>: shells spawned by an AI assistant are inspected under the E07 command policy, denying:
+<ul>
+<li>encoded commands (<code>-enc</code>, <code>-encodedcommand</code>, <code>-ec</code>),</li>
+<li>download cradles (<code>curl ... | sh</code>, <code>Invoke-Expression</code>, <code>DownloadString</code>, downloader utilities),</li>
+<li>credential dumping (<code>lsass</code>, SAM/SYSTEM hive saves, vault dumpers), and</li>
+<li>persistence creation (<code>schtasks /create</code>, <code>sc create</code>, Run-key writes).</li>
+</ul>
+</li>
+</ul>
+<h3 id="3-the-ai_assistant-containment-profile"><a class="header" href="#3-the-ai_assistant-containment-profile">3. The <code>ai_assistant</code> Containment Profile</a></h3>
+<p>Attach the E14 <code>ai_assistant</code> containment profile (with <code>inherit: descendants</code>) to AI assistants and their stdio MCP server children:</p>
+<ul>
+<li><strong>File writes</strong>: permitted only inside declared dev folders (for example <code>C:\dev\**</code>) and the tool's own profile config directory.</li>
+<li><strong>Denied file reads</strong>: <code>%USERPROFILE%\.ssh</code>, OS credential stores, DPAPI master keys, browser credential and cookie stores, cloud CLI credential files, <code>.git-credentials</code>, <code>.npmrc</code>, and <code>.pypirc</code>. Narrow, ticketed exceptions may be added explicitly when required.</li>
+<li><strong>Network</strong>: deny-by-default except an explicit allowlist of AI API provider domains, code hosting, and internal package registries.</li>
+<li><strong>Process and persistence isolation</strong>: block cross-process memory writes and autostart/service registry writes.</li>
+</ul>
+<h3 id="4-local-stdio-mcp-servers"><a class="header" href="#4-local-stdio-mcp-servers">4. Local Stdio MCP Servers</a></h3>
+<p>Local stdio MCP servers launched by an AI assistant are governed as a separate child group:</p>
+<ul>
+<li>Allow only entries matched by <strong>publisher+product</strong>, <strong>SHA-256 hash</strong>, or <strong>approved runtime + argument patterns</strong> (for example <code>node.exe</code> with <code>*mcp-server-filesystem*</code> and <code>*--root*</code>).</li>
+<li>Every allowed MCP server inherits the <code>ai_assistant</code> containment profile across its process tree.</li>
+<li>Unknown MCP servers are <strong>blocked in enforce mode</strong> and <strong>logged in audit mode</strong>.</li>
+</ul>
+<h3 id="5-project-local-shims"><a class="header" href="#5-project-local-shims">5. Project-Local Shims</a></h3>
+<p>Project-local executable shims such as <code>node_modules\.bin\*</code> and <code>.venv\Scripts\*</code> must never be allowed globally. Scope every shim rule to:</p>
+<ul>
+<li>inside declared dev folders (<code>require_dev_folder: true</code>), <strong>and</strong></li>
+<li><code>created_by</code> matching an approved package manager (<code>npm.cmd</code>, <code>pnpm.exe</code>, <code>yarn.cmd</code>, <code>pip.exe</code>, <code>uv.exe</code>, <code>python.exe</code>).</li>
+</ul>
+<h2 id="lifecycle-dry-run-and-upgrades"><a class="header" href="#lifecycle-dry-run-and-upgrades">Lifecycle, Dry-Run, and Upgrades</a></h2>
+<ol>
+<li><strong>Preview before applying</strong>: run <code>pal template apply &lt;id&gt; --dry-run</code> (<code>apply_dry_run</code>) to inspect added rules, auto-created draft exceptions, and expected impact without modifying active policy.</li>
+<li><strong>Audit first</strong>: apply interactive developer templates in <code>audit</code> mode, confirm zero unexpected blocks and full allow logging, and review the AI control dashboard summary (devices, users, coverage counts, files touched outside dev folders, network destinations, and blocked child commands).</li>
+<li><strong>Explicit upgrades only</strong>: when a new Palisade release ships an updated template version, inspect the version diff (<code>diff_template_versions</code>). Palisade <strong>never auto-applies</strong> template upgrades (<code>auto_apply: false</code>); an administrator must review and explicitly approve every change.</li>
+<li><strong>Automated tests</strong>: run <code>pal policy test</code> (<code>run_template_tests</code>) on every template edit. A template change is ready only when <code>validate_template</code>, <code>validate_ai_assistant_policy</code>, and all embedded test fixtures pass.</li>
+</ol>
+<h2 id="vendor-neutral-naming"><a class="header" href="#vendor-neutral-naming">Vendor-Neutral Naming</a></h2>
+<p>Follow <a href="../NAMING.html"><code>docs/NAMING.md</code></a>: do not name commercial vendors, commercial products, or trademarked feature names in template IDs, comments, matchers, or documentation. Use neutral placeholders (such as <code>Example AI Tooling Corp</code>, <code>api.ai-provider.example</code>, <code>git.example.internal</code>, <code>registry.example.internal</code>) that administrators replace in their tenant catalogue.</p>
+<h2 id="essential-eight--ism-mapping"><a class="header" href="#essential-eight--ism-mapping">Essential Eight / ISM Mapping</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Control</th><th>How Developer Templates Satisfy It</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>ISM-1870 / ISM-1871</strong></td><td>User-profile AI tools, MCP servers, and package-manager shims stay discovered, allowlisted, and contained</td></tr>
+<tr><td><strong>ISM-1491</strong></td><td>Shells spawned by AI coding assistants are argument-restricted against encoded commands, download cradles, credential dumping, and persistence</td></tr>
+<tr><td><strong>ISM-1508</strong></td><td>AI tools run under <code>enforce_default</code> (never elevated, even for local admins); <code>build-agent</code> enforces pinned toolchains and CI signing only</td></tr>
+<tr><td><strong>ISM-1582</strong></td><td>Every template-derived rule and draft exception carries an explicit review interval</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/templates/developer.md"><code>docs/templates/developer.md</code></a> on GitHub.</small></p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../../docs/examples/catalogue/index.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../../docs/developer-risk-tradeoffs.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../../docs/examples/catalogue/index.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../../docs/developer-risk-tradeoffs.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../../mark-09e88c2c.min.js"></script>
+        <script src="../../searcher-c2a407aa.js"></script>
+
+        <script src="../../clipboard-1626706a.min.js"></script>
+        <script src="../../highlight-abc7f01d.js"></script>
+        <script src="../../book-a0b12cfe.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../../theme/palisade-c327a96e.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

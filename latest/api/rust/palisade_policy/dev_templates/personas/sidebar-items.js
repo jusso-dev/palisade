@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["all_dev_templates","dev_template_by_id","dev_template_for_persona"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_UPLOAD_QUEUE","TRAY_END_NOW_ACTION"],"enum":["DevModeAgentEvent","DevModeOverlayError"],"fn":["format_expiry_hh_mm"],"struct":["DevModeAllowEvent","DevModeOverlayManager","OfflineActivationRecord","OverlayEvaluation","SessionKey","TrayBadgeSnapshot"]};

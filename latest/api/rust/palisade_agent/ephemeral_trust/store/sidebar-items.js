@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["EPHEMERAL_TRUST_STORE_PURPOSE"],"enum":["EphemeralTrustStoreError","UpsertOutcome"],"fn":["hash_bytes_post_close","hash_file_post_close"],"struct":["EphemeralTrustHmacKey","EphemeralTrustStore","FileSealedStoreBackend","MemorySealedStoreBackend","PostCloseDigest","StoredEntry"],"trait":["SealedStoreBackend"]};

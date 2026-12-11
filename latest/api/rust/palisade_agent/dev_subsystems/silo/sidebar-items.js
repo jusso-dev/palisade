@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_CONTAINER_LAYER_SEGMENTS"],"enum":["ContainerIsolationMode","ContainerPerfDecision","LayerIoOperation","SiloSource"],"fn":["evaluate_layer_io","is_container_layer_path","tag_request_with_silo"],"struct":["ContainerLayerExclusionConfig","RawSiloInfo","SiloContext","SiloDetector","SiloProbeError","StubSiloProbe"],"trait":["SiloProbe"]};

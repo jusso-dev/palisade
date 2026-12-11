@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["WARN_BARE_INTERNAL_CA_RULE","WARN_OS_ROOT_DISTRIBUTION_OPT_IN"],"enum":["OsNativeRuleKind","TrustRuleError"],"fn":["generate_trust_rule"],"struct":["OsNativeRule","PalisadeSignerRule","TrustRuleProposal","TrustRuleRequest"]};

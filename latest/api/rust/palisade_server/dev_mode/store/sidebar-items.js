@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DevModeStoreError"],"struct":["DevAllowTelemetryInput","DevModeHistoryFilter","DevModeRequestInput","DevModeSessionRecord","DevModeStatusFilter","DevModeStore","ProfileUpsertOutcome","SessionHistoryEntry","TopBinarySummary"]};

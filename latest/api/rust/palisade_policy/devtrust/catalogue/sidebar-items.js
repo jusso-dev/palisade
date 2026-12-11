@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CATALOGUE_VERSION"],"enum":["EnableError","ToolchainFamily"],"fn":["builtin_catalogue","enable_catalogue_entry"],"struct":["CatalogueEntry","EnableOutcome","ToolchainCatalogue"]};

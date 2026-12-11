@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DecisionReason","DecisionVerdict"],"fn":["assess_optional_features","check_wsl_conf","classify_component","evaluate_subsystem","validate_policy"],"struct":["SubsystemDecision","SubsystemRequest"]};

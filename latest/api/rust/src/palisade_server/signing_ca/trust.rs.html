@@ -1,0 +1,385 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/palisade-server/src/signing_ca/trust.rs`."><title>trust.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="palisade_server" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">palisade_server/signing_ca/</div>trust.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Publisher+product trust rule generator for internal code-signing
+<a href=#2 id=2 data-nosnippet>2</a>//! certificates (#166).
+<a href=#3 id=3 data-nosnippet>3</a>//!
+<a href=#4 id=4 data-nosnippet>4</a>//! Generates:
+<a href=#5 id=5 data-nosnippet>5</a>//! 1. A Palisade `signer` rule pinned to the internal CA chain, leaf CN, EKU,
+<a href=#6 id=6 data-nosnippet>6</a>//!    optional product name, original filename, minimum version, and device
+<a href=#7 id=7 data-nosnippet>7</a>//!    group scopes (e.g. `ring:dev`, `ring:prod`).
+<a href=#8 id=8 data-nosnippet>8</a>//! 2. An OS-native RSA-only rule at file-publisher level (`OriginalFilename` +
+<a href=#9 id=9 data-nosnippet>9</a>//!    leaf CN + PCA + min version) or catalog-signer level.
+<a href=#10 id=10 data-nosnippet>10</a>//!
+<a href=#11 id=11 data-nosnippet>11</a>//! Strictly refuses bare "any file signed by the internal CA" rules unless the
+<a href=#12 id=12 data-nosnippet>12</a>//! tenant explicitly opts in with both `allow_bare_ca_rule: true` and an
+<a href=#13 id=13 data-nosnippet>13</a>//! `exception_id`, emitting a high-severity lint warning and exception marker.
+<a href=#14 id=14 data-nosnippet>14</a>
+<a href=#15 id=15 data-nosnippet>15</a></span><span class="attr">#![forbid(unsafe_code)]
+<a href=#16 id=16 data-nosnippet>16</a>
+<a href=#17 id=17 data-nosnippet>17</a></span><span class="kw">use </span>std::fmt;
+<a href=#18 id=18 data-nosnippet>18</a>
+<a href=#19 id=19 data-nosnippet>19</a><span class="kw">use </span>schemars::JsonSchema;
+<a href=#20 id=20 data-nosnippet>20</a><span class="kw">use </span>serde::{Deserialize, Serialize};
+<a href=#21 id=21 data-nosnippet>21</a>
+<a href=#22 id=22 data-nosnippet>22</a><span class="kw">use </span><span class="kw">super</span>::ca::{CertificateProfile, CertificateRecord, OID_EKU_CATALOG_SIGNING, TenantCaState};
+<a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span><span class="kw">super</span>::kms::{KmsWarning, WARN_ECDSA_OS_CI_INCOMPATIBLE, WarningSeverity};
+<a href=#24 id=24 data-nosnippet>24</a>
+<a href=#25 id=25 data-nosnippet>25</a><span class="doccomment">/// Lint warning code when an explicit bare internal-CA trust rule is requested.
+<a href=#26 id=26 data-nosnippet>26</a></span><span class="kw">pub const </span>WARN_BARE_INTERNAL_CA_RULE: <span class="kw-2">&amp;</span>str = <span class="string">"trust.bare_internal_ca_rule"</span>;
+<a href=#27 id=27 data-nosnippet>27</a>
+<a href=#28 id=28 data-nosnippet>28</a><span class="doccomment">/// Lint warning code when OS root-store distribution is enabled.
+<a href=#29 id=29 data-nosnippet>29</a></span><span class="kw">pub const </span>WARN_OS_ROOT_DISTRIBUTION_OPT_IN: <span class="kw-2">&amp;</span>str = <span class="string">"trust.os_root_store_distribution_enabled"</span>;
+<a href=#30 id=30 data-nosnippet>30</a>
+<a href=#31 id=31 data-nosnippet>31</a><span class="doccomment">/// Request to generate a publisher+product trust rule proposal from a signing cert.
+<a href=#32 id=32 data-nosnippet>32</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+<a href=#33 id=33 data-nosnippet>33</a>#[serde(default)]
+<a href=#34 id=34 data-nosnippet>34</a></span><span class="kw">pub struct </span>TrustRuleRequest {
+<a href=#35 id=35 data-nosnippet>35</a>    <span class="doccomment">/// Signing certificate ID to generate trust rules for.
+<a href=#36 id=36 data-nosnippet>36</a>    </span><span class="kw">pub </span>cert_id: String,
+<a href=#37 id=37 data-nosnippet>37</a>    <span class="doccomment">/// Product name matcher (required unless `original_filename` is set, the
+<a href=#38 id=38 data-nosnippet>38</a>    /// cert is `catalog_signing`, or `allow_bare_ca_rule` + `exception_id` are provided).
+<a href=#39 id=39 data-nosnippet>39</a>    </span><span class="kw">pub </span>product_name: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#40 id=40 data-nosnippet>40</a>    <span class="doccomment">/// Original filename matcher (for file-publisher level OS-native rules).
+<a href=#41 id=41 data-nosnippet>41</a>    </span><span class="kw">pub </span>original_filename: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#42 id=42 data-nosnippet>42</a>    <span class="doccomment">/// Optional minimum file version (e.g. `"1.2.0.0"`).
+<a href=#43 id=43 data-nosnippet>43</a>    </span><span class="kw">pub </span>min_version: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#44 id=44 data-nosnippet>44</a>    <span class="doccomment">/// Optional device group scopes (e.g. `["ring:dev"]`, `["ring:prod"]`).
+<a href=#45 id=45 data-nosnippet>45</a>    </span><span class="kw">pub </span>scope_groups: Vec&lt;String&gt;,
+<a href=#46 id=46 data-nosnippet>46</a>    <span class="doccomment">/// Whether to opt in to distributing the internal root/issuing CA into
+<a href=#47 id=47 data-nosnippet>47</a>    /// endpoint OS trust stores (default `false`: Palisade uses pinned anchors).
+<a href=#48 id=48 data-nosnippet>48</a>    </span><span class="kw">pub </span>distribute_root_to_os_store: bool,
+<a href=#49 id=49 data-nosnippet>49</a>    <span class="doccomment">/// Optional timestamp lower-bound restriction on OS-native signer rules.
+<a href=#50 id=50 data-nosnippet>50</a>    </span><span class="kw">pub </span>timestamp_not_before_secs: <span class="prelude-ty">Option</span>&lt;i64&gt;,
+<a href=#51 id=51 data-nosnippet>51</a>    <span class="doccomment">/// Explicit opt-in required to emit a bare "any file signed by internal CA"
+<a href=#52 id=52 data-nosnippet>52</a>    /// rule. Refused when `false`.
+<a href=#53 id=53 data-nosnippet>53</a>    </span><span class="kw">pub </span>allow_bare_ca_rule: bool,
+<a href=#54 id=54 data-nosnippet>54</a>    <span class="doccomment">/// Required exception tracking reference (#172) whenever `allow_bare_ca_rule` is `true`.
+<a href=#55 id=55 data-nosnippet>55</a>    </span><span class="kw">pub </span>exception_id: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#56 id=56 data-nosnippet>56</a>}
+<a href=#57 id=57 data-nosnippet>57</a>
+<a href=#58 id=58 data-nosnippet>58</a><span class="doccomment">/// Palisade-native publisher+product signer trust rule.
+<a href=#59 id=59 data-nosnippet>59</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+<a href=#60 id=60 data-nosnippet>60</a></span><span class="kw">pub struct </span>PalisadeSignerRule {
+<a href=#61 id=61 data-nosnippet>61</a>    <span class="doccomment">/// Proposed rule identifier.
+<a href=#62 id=62 data-nosnippet>62</a>    </span><span class="kw">pub </span>rule_id: String,
+<a href=#63 id=63 data-nosnippet>63</a>    <span class="doccomment">/// Issuer CA certificate ID.
+<a href=#64 id=64 data-nosnippet>64</a>    </span><span class="kw">pub </span>issuer_ca_id: String,
+<a href=#65 id=65 data-nosnippet>65</a>    <span class="doccomment">/// Issuer CA subject common name.
+<a href=#66 id=66 data-nosnippet>66</a>    </span><span class="kw">pub </span>issuer_cn: String,
+<a href=#67 id=67 data-nosnippet>67</a>    <span class="doccomment">/// Issuer CA SPKI SHA-256 fingerprint (pinned anchor).
+<a href=#68 id=68 data-nosnippet>68</a>    </span><span class="kw">pub </span>issuer_spki_sha256: String,
+<a href=#69 id=69 data-nosnippet>69</a>    <span class="doccomment">/// Root CA SPKI SHA-256 fingerprint, if present.
+<a href=#70 id=70 data-nosnippet>70</a>    </span><span class="kw">pub </span>root_spki_sha256: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#71 id=71 data-nosnippet>71</a>    <span class="doccomment">/// Stable leaf subject common name (`CN=&lt;Org&gt; &lt;Product or Team&gt;`).
+<a href=#72 id=72 data-nosnippet>72</a>    </span><span class="kw">pub </span>subject_cn: String,
+<a href=#73 id=73 data-nosnippet>73</a>    <span class="doccomment">/// Leaf subject organisation (`O=&lt;Org&gt;`).
+<a href=#74 id=74 data-nosnippet>74</a>    </span><span class="kw">pub </span>subject_org: String,
+<a href=#75 id=75 data-nosnippet>75</a>    <span class="doccomment">/// Required EKU OIDs.
+<a href=#76 id=76 data-nosnippet>76</a>    </span><span class="kw">pub </span>eku_oids: Vec&lt;String&gt;,
+<a href=#77 id=77 data-nosnippet>77</a>    <span class="doccomment">/// Optional product name constraint (ISM-0955 / ISM-1471).
+<a href=#78 id=78 data-nosnippet>78</a>    </span><span class="kw">pub </span>product_name: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#79 id=79 data-nosnippet>79</a>    <span class="doccomment">/// Optional original filename constraint.
+<a href=#80 id=80 data-nosnippet>80</a>    </span><span class="kw">pub </span>original_filename: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#81 id=81 data-nosnippet>81</a>    <span class="doccomment">/// Optional minimum version constraint.
+<a href=#82 id=82 data-nosnippet>82</a>    </span><span class="kw">pub </span>min_version: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#83 id=83 data-nosnippet>83</a>    <span class="doccomment">/// Target device groups / rollout rings.
+<a href=#84 id=84 data-nosnippet>84</a>    </span><span class="kw">pub </span>scope_groups: Vec&lt;String&gt;,
+<a href=#85 id=85 data-nosnippet>85</a>    <span class="doccomment">/// Whether the internal CA root/issuing cert should also be pushed to OS trust stores.
+<a href=#86 id=86 data-nosnippet>86</a>    </span><span class="kw">pub </span>distribute_root_to_os_store: bool,
+<a href=#87 id=87 data-nosnippet>87</a>    <span class="doccomment">/// Responsible owner (ISM-1582).
+<a href=#88 id=88 data-nosnippet>88</a>    </span><span class="kw">pub </span>owner: String,
+<a href=#89 id=89 data-nosnippet>89</a>    <span class="doccomment">/// Scheduled review date (ISM-1582).
+<a href=#90 id=90 data-nosnippet>90</a>    </span><span class="kw">pub </span>review_date: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#91 id=91 data-nosnippet>91</a>    <span class="doccomment">/// True only when created under an explicit bare-CA exception.
+<a href=#92 id=92 data-nosnippet>92</a>    </span><span class="kw">pub </span>is_exception: bool,
+<a href=#93 id=93 data-nosnippet>93</a>    <span class="doccomment">/// Exception tracking ID when `is_exception` is true.
+<a href=#94 id=94 data-nosnippet>94</a>    </span><span class="kw">pub </span>exception_id: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#95 id=95 data-nosnippet>95</a>}
+<a href=#96 id=96 data-nosnippet>96</a>
+<a href=#97 id=97 data-nosnippet>97</a><span class="doccomment">/// Kind of OS-native code integrity signer rule emitted.
+<a href=#98 id=98 data-nosnippet>98</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+<a href=#99 id=99 data-nosnippet>99</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#100 id=100 data-nosnippet>100</a></span><span class="kw">pub enum </span>OsNativeRuleKind {
+<a href=#101 id=101 data-nosnippet>101</a>    <span class="doccomment">/// Narrowest recommended rule: `OriginalFilename` + leaf CN + PCA + min version.
+<a href=#102 id=102 data-nosnippet>102</a>    </span>FilePublisher,
+<a href=#103 id=103 data-nosnippet>103</a>    <span class="doccomment">/// Publisher-level rule: leaf CN + PCA + product scope.
+<a href=#104 id=104 data-nosnippet>104</a>    </span>Publisher,
+<a href=#105 id=105 data-nosnippet>105</a>    <span class="doccomment">/// Signed catalog (`.cat`) signer rule: leaf CN + PCA + catalog EKU.
+<a href=#106 id=106 data-nosnippet>106</a>    </span>CatalogSigner,
+<a href=#107 id=107 data-nosnippet>107</a>}
+<a href=#108 id=108 data-nosnippet>108</a>
+<a href=#109 id=109 data-nosnippet>109</a><span class="doccomment">/// OS-native code integrity signer rule (strictly RSA 2048-4096 only).
+<a href=#110 id=110 data-nosnippet>110</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+<a href=#111 id=111 data-nosnippet>111</a></span><span class="kw">pub struct </span>OsNativeRule {
+<a href=#112 id=112 data-nosnippet>112</a>    <span class="doccomment">/// Rule granularity (`file_publisher`, `publisher`, or `catalog_signer`).
+<a href=#113 id=113 data-nosnippet>113</a>    </span><span class="kw">pub </span>kind: OsNativeRuleKind,
+<a href=#114 id=114 data-nosnippet>114</a>    <span class="doccomment">/// Highest CA in the embedded chain (PCA / issuing CA subject CN).
+<a href=#115 id=115 data-nosnippet>115</a>    </span><span class="kw">pub </span>pca_subject: String,
+<a href=#116 id=116 data-nosnippet>116</a>    <span class="doccomment">/// PCA SPKI SHA-256 fingerprint.
+<a href=#117 id=117 data-nosnippet>117</a>    </span><span class="kw">pub </span>pca_spki_sha256: String,
+<a href=#118 id=118 data-nosnippet>118</a>    <span class="doccomment">/// Leaf certificate common name.
+<a href=#119 id=119 data-nosnippet>119</a>    </span><span class="kw">pub </span>leaf_cn: String,
+<a href=#120 id=120 data-nosnippet>120</a>    <span class="doccomment">/// Original filename attribute (populated for `file_publisher`).
+<a href=#121 id=121 data-nosnippet>121</a>    </span><span class="kw">pub </span>original_filename: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#122 id=122 data-nosnippet>122</a>    <span class="doccomment">/// Product name attribute.
+<a href=#123 id=123 data-nosnippet>123</a>    </span><span class="kw">pub </span>product_name: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#124 id=124 data-nosnippet>124</a>    <span class="doccomment">/// Minimum version constraint (e.g. `"1.0.0.0"`).
+<a href=#125 id=125 data-nosnippet>125</a>    </span><span class="kw">pub </span>min_version: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#126 id=126 data-nosnippet>126</a>    <span class="doccomment">/// Required EKU OID (for `catalog_signer`).
+<a href=#127 id=127 data-nosnippet>127</a>    </span><span class="kw">pub </span>eku_oid: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#128 id=128 data-nosnippet>128</a>    <span class="doccomment">/// Optional restriction to signatures timestamped at or after this Unix time.
+<a href=#129 id=129 data-nosnippet>129</a>    </span><span class="kw">pub </span>timestamp_not_before_secs: <span class="prelude-ty">Option</span>&lt;i64&gt;,
+<a href=#130 id=130 data-nosnippet>130</a>    <span class="doccomment">/// RSA key length in bits (guaranteed `2048..=4096`).
+<a href=#131 id=131 data-nosnippet>131</a>    </span><span class="kw">pub </span>rsa_bits: usize,
+<a href=#132 id=132 data-nosnippet>132</a>}
+<a href=#133 id=133 data-nosnippet>133</a>
+<a href=#134 id=134 data-nosnippet>134</a><span class="doccomment">/// Complete trust rule proposal generated for a code-signing certificate.
+<a href=#135 id=135 data-nosnippet>135</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+<a href=#136 id=136 data-nosnippet>136</a></span><span class="kw">pub struct </span>TrustRuleProposal {
+<a href=#137 id=137 data-nosnippet>137</a>    <span class="doccomment">/// Source signing certificate ID.
+<a href=#138 id=138 data-nosnippet>138</a>    </span><span class="kw">pub </span>cert_id: String,
+<a href=#139 id=139 data-nosnippet>139</a>    <span class="doccomment">/// Palisade signer rule (uses pinned anchors unless OS-store distribution is opted in).
+<a href=#140 id=140 data-nosnippet>140</a>    </span><span class="kw">pub </span>palisade_rule: PalisadeSignerRule,
+<a href=#141 id=141 data-nosnippet>141</a>    <span class="doccomment">/// OS-native RSA-only code integrity rule (`None` when the cert uses ECDSA
+<a href=#142 id=142 data-nosnippet>142</a>    /// or is a non-executable profile).
+<a href=#143 id=143 data-nosnippet>143</a>    </span><span class="kw">pub </span>os_native_rule: <span class="prelude-ty">Option</span>&lt;OsNativeRule&gt;,
+<a href=#144 id=144 data-nosnippet>144</a>    <span class="doccomment">/// True if this proposal is a bare internal-CA exception.
+<a href=#145 id=145 data-nosnippet>145</a>    </span><span class="kw">pub </span>is_exception: bool,
+<a href=#146 id=146 data-nosnippet>146</a>    <span class="doccomment">/// Exception identifier if `is_exception` is true.
+<a href=#147 id=147 data-nosnippet>147</a>    </span><span class="kw">pub </span>exception_id: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#148 id=148 data-nosnippet>148</a>    <span class="doccomment">/// Lint warnings (e.g., ECDSA OS-CI incompatibility or bare-CA exception).
+<a href=#149 id=149 data-nosnippet>149</a>    </span><span class="kw">pub </span>warnings: Vec&lt;KmsWarning&gt;,
+<a href=#150 id=150 data-nosnippet>150</a>}
+<a href=#151 id=151 data-nosnippet>151</a>
+<a href=#152 id=152 data-nosnippet>152</a><span class="doccomment">/// Errors returned during trust rule generation.
+<a href=#153 id=153 data-nosnippet>153</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq)]
+<a href=#154 id=154 data-nosnippet>154</a></span><span class="kw">pub enum </span>TrustRuleError {
+<a href=#155 id=155 data-nosnippet>155</a>    <span class="doccomment">/// Certificate was not found.
+<a href=#156 id=156 data-nosnippet>156</a>    </span>CertificateNotFound(String),
+<a href=#157 id=157 data-nosnippet>157</a>    <span class="doccomment">/// Issuing CA is not configured.
+<a href=#158 id=158 data-nosnippet>158</a>    </span>CaNotConfigured,
+<a href=#159 id=159 data-nosnippet>159</a>    <span class="doccomment">/// Certificate profile does not support trust rule generation (e.g. TSA).
+<a href=#160 id=160 data-nosnippet>160</a>    </span>UnsupportedProfile(String),
+<a href=#161 id=161 data-nosnippet>161</a>    <span class="doccomment">/// Refused bare "any file signed by internal CA" rule without explicit opt-in + exception ID.
+<a href=#162 id=162 data-nosnippet>162</a>    </span>BareInternalCaRuleRefused,
+<a href=#163 id=163 data-nosnippet>163</a>    <span class="doccomment">/// Explicit bare-CA opt-in was requested without an `exception_id`.
+<a href=#164 id=164 data-nosnippet>164</a>    </span>MissingExceptionId,
+<a href=#165 id=165 data-nosnippet>165</a>    <span class="doccomment">/// Product name is not permitted by the certificate's `allowed_products`.
+<a href=#166 id=166 data-nosnippet>166</a>    </span>ProductNotAllowed {
+<a href=#167 id=167 data-nosnippet>167</a>        <span class="doccomment">/// Requested product name.
+<a href=#168 id=168 data-nosnippet>168</a>        </span>product: String,
+<a href=#169 id=169 data-nosnippet>169</a>    },
+<a href=#170 id=170 data-nosnippet>170</a>}
+<a href=#171 id=171 data-nosnippet>171</a>
+<a href=#172 id=172 data-nosnippet>172</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>TrustRuleError {
+<a href=#173 id=173 data-nosnippet>173</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
+<a href=#174 id=174 data-nosnippet>174</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#175 id=175 data-nosnippet>175</a>            <span class="self">Self</span>::CertificateNotFound(id) =&gt; <span class="macro">write!</span>(f, <span class="string">"certificate not found: {id}"</span>),
+<a href=#176 id=176 data-nosnippet>176</a>            <span class="self">Self</span>::CaNotConfigured =&gt; f.write_str(<span class="string">"issuing CA is not configured"</span>),
+<a href=#177 id=177 data-nosnippet>177</a>            <span class="self">Self</span>::UnsupportedProfile(msg) =&gt; <span class="macro">write!</span>(f, <span class="string">"unsupported certificate profile: {msg}"</span>),
+<a href=#178 id=178 data-nosnippet>178</a>            <span class="self">Self</span>::BareInternalCaRuleRefused =&gt; f.write_str(
+<a href=#179 id=179 data-nosnippet>179</a>                <span class="string">"refusing bare 'any file signed by internal CA' trust rule: specify product_name or original_filename, or explicitly set allow_bare_ca_rule=true with an exception_id"</span>,
+<a href=#180 id=180 data-nosnippet>180</a>            ),
+<a href=#181 id=181 data-nosnippet>181</a>            <span class="self">Self</span>::MissingExceptionId =&gt; f.write_str(
+<a href=#182 id=182 data-nosnippet>182</a>                <span class="string">"allow_bare_ca_rule=true requires a non-empty exception_id reference"</span>,
+<a href=#183 id=183 data-nosnippet>183</a>            ),
+<a href=#184 id=184 data-nosnippet>184</a>            <span class="self">Self</span>::ProductNotAllowed { product } =&gt; <span class="macro">write!</span>(
+<a href=#185 id=185 data-nosnippet>185</a>                f,
+<a href=#186 id=186 data-nosnippet>186</a>                <span class="string">"product '{product}' is not in the certificate's allowed_products list"
+<a href=#187 id=187 data-nosnippet>187</a>            </span>),
+<a href=#188 id=188 data-nosnippet>188</a>        }
+<a href=#189 id=189 data-nosnippet>189</a>    }
+<a href=#190 id=190 data-nosnippet>190</a>}
+<a href=#191 id=191 data-nosnippet>191</a>
+<a href=#192 id=192 data-nosnippet>192</a><span class="kw">impl </span>std::error::Error <span class="kw">for </span>TrustRuleError {}
+<a href=#193 id=193 data-nosnippet>193</a>
+<a href=#194 id=194 data-nosnippet>194</a><span class="doccomment">/// Generates a publisher+product [`TrustRuleProposal`] for `req`.
+<a href=#195 id=195 data-nosnippet>195</a></span><span class="kw">pub fn </span>generate_trust_rule(
+<a href=#196 id=196 data-nosnippet>196</a>    ca: <span class="kw-2">&amp;</span>TenantCaState,
+<a href=#197 id=197 data-nosnippet>197</a>    req: <span class="kw-2">&amp;</span>TrustRuleRequest,
+<a href=#198 id=198 data-nosnippet>198</a>) -&gt; <span class="prelude-ty">Result</span>&lt;TrustRuleProposal, TrustRuleError&gt; {
+<a href=#199 id=199 data-nosnippet>199</a>    <span class="kw">let </span>issuing = ca
+<a href=#200 id=200 data-nosnippet>200</a>        .issuing_cert
+<a href=#201 id=201 data-nosnippet>201</a>        .as_ref()
+<a href=#202 id=202 data-nosnippet>202</a>        .ok_or(TrustRuleError::CaNotConfigured)<span class="question-mark">?</span>;
+<a href=#203 id=203 data-nosnippet>203</a>    <span class="kw">let </span>cert = ca
+<a href=#204 id=204 data-nosnippet>204</a>        .certs
+<a href=#205 id=205 data-nosnippet>205</a>        .get(<span class="kw-2">&amp;</span>req.cert_id)
+<a href=#206 id=206 data-nosnippet>206</a>        .ok_or_else(|| TrustRuleError::CertificateNotFound(req.cert_id.clone()))<span class="question-mark">?</span>;
+<a href=#207 id=207 data-nosnippet>207</a>
+<a href=#208 id=208 data-nosnippet>208</a>    <span class="kw">let </span>profile = cert.profile.ok_or_else(|| {
+<a href=#209 id=209 data-nosnippet>209</a>        TrustRuleError::UnsupportedProfile(
+<a href=#210 id=210 data-nosnippet>210</a>            <span class="string">"CA certificates cannot directly generate leaf rules"</span>.to_owned(),
+<a href=#211 id=211 data-nosnippet>211</a>        )
+<a href=#212 id=212 data-nosnippet>212</a>    })<span class="question-mark">?</span>;
+<a href=#213 id=213 data-nosnippet>213</a>    <span class="kw">if </span>profile == CertificateProfile::TimeStamping {
+<a href=#214 id=214 data-nosnippet>214</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(TrustRuleError::UnsupportedProfile(
+<a href=#215 id=215 data-nosnippet>215</a>            <span class="string">"TSA certificates do not generate executable publisher trust rules"</span>.to_owned(),
+<a href=#216 id=216 data-nosnippet>216</a>        ));
+<a href=#217 id=217 data-nosnippet>217</a>    }
+<a href=#218 id=218 data-nosnippet>218</a>
+<a href=#219 id=219 data-nosnippet>219</a>    <span class="kw">let </span>product_name = req
+<a href=#220 id=220 data-nosnippet>220</a>        .product_name
+<a href=#221 id=221 data-nosnippet>221</a>        .as_deref()
+<a href=#222 id=222 data-nosnippet>222</a>        .map(str::trim)
+<a href=#223 id=223 data-nosnippet>223</a>        .filter(|s| !s.is_empty())
+<a href=#224 id=224 data-nosnippet>224</a>        .map(str::to_owned);
+<a href=#225 id=225 data-nosnippet>225</a>    <span class="kw">let </span>original_filename = req
+<a href=#226 id=226 data-nosnippet>226</a>        .original_filename
+<a href=#227 id=227 data-nosnippet>227</a>        .as_deref()
+<a href=#228 id=228 data-nosnippet>228</a>        .map(str::trim)
+<a href=#229 id=229 data-nosnippet>229</a>        .filter(|s| !s.is_empty())
+<a href=#230 id=230 data-nosnippet>230</a>        .map(str::to_owned);
+<a href=#231 id=231 data-nosnippet>231</a>    <span class="kw">let </span>min_version = req
+<a href=#232 id=232 data-nosnippet>232</a>        .min_version
+<a href=#233 id=233 data-nosnippet>233</a>        .as_deref()
+<a href=#234 id=234 data-nosnippet>234</a>        .map(str::trim)
+<a href=#235 id=235 data-nosnippet>235</a>        .filter(|s| !s.is_empty())
+<a href=#236 id=236 data-nosnippet>236</a>        .map(str::to_owned);
+<a href=#237 id=237 data-nosnippet>237</a>
+<a href=#238 id=238 data-nosnippet>238</a>    <span class="comment">// If the certificate specifies allowed_products and a product_name is
+<a href=#239 id=239 data-nosnippet>239</a>    // provided, ensure it matches the cert's constraints.
+<a href=#240 id=240 data-nosnippet>240</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(<span class="kw-2">ref </span>prod) = product_name
+<a href=#241 id=241 data-nosnippet>241</a>        &amp;&amp; !cert.signing_policy.allowed_products.is_empty()
+<a href=#242 id=242 data-nosnippet>242</a>        &amp;&amp; !cert
+<a href=#243 id=243 data-nosnippet>243</a>            .signing_policy
+<a href=#244 id=244 data-nosnippet>244</a>            .allowed_products
+<a href=#245 id=245 data-nosnippet>245</a>            .iter()
+<a href=#246 id=246 data-nosnippet>246</a>            .any(|allowed| allowed.eq_ignore_ascii_case(prod))
+<a href=#247 id=247 data-nosnippet>247</a>    {
+<a href=#248 id=248 data-nosnippet>248</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(TrustRuleError::ProductNotAllowed {
+<a href=#249 id=249 data-nosnippet>249</a>            product: prod.clone(),
+<a href=#250 id=250 data-nosnippet>250</a>        });
+<a href=#251 id=251 data-nosnippet>251</a>    }
+<a href=#252 id=252 data-nosnippet>252</a>
+<a href=#253 id=253 data-nosnippet>253</a>    <span class="kw">let </span>is_catalog = profile == CertificateProfile::CatalogSigning;
+<a href=#254 id=254 data-nosnippet>254</a>    <span class="kw">let </span>is_bare_ca_rule = !is_catalog &amp;&amp; product_name.is_none() &amp;&amp; original_filename.is_none();
+<a href=#255 id=255 data-nosnippet>255</a>
+<a href=#256 id=256 data-nosnippet>256</a>    <span class="kw">let </span><span class="kw-2">mut </span>warnings = Vec::new();
+<a href=#257 id=257 data-nosnippet>257</a>    <span class="kw">let </span><span class="kw-2">mut </span>is_exception = <span class="bool-val">false</span>;
+<a href=#258 id=258 data-nosnippet>258</a>    <span class="kw">let </span><span class="kw-2">mut </span>exception_id = <span class="prelude-val">None</span>;
+<a href=#259 id=259 data-nosnippet>259</a>
+<a href=#260 id=260 data-nosnippet>260</a>    <span class="kw">if </span>is_bare_ca_rule {
+<a href=#261 id=261 data-nosnippet>261</a>        <span class="kw">if </span>!req.allow_bare_ca_rule {
+<a href=#262 id=262 data-nosnippet>262</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(TrustRuleError::BareInternalCaRuleRefused);
+<a href=#263 id=263 data-nosnippet>263</a>        }
+<a href=#264 id=264 data-nosnippet>264</a>        <span class="kw">let </span>exc = req
+<a href=#265 id=265 data-nosnippet>265</a>            .exception_id
+<a href=#266 id=266 data-nosnippet>266</a>            .as_deref()
+<a href=#267 id=267 data-nosnippet>267</a>            .map(str::trim)
+<a href=#268 id=268 data-nosnippet>268</a>            .filter(|s| !s.is_empty())
+<a href=#269 id=269 data-nosnippet>269</a>            .ok_or(TrustRuleError::MissingExceptionId)<span class="question-mark">?
+<a href=#270 id=270 data-nosnippet>270</a>            </span>.to_owned();
+<a href=#271 id=271 data-nosnippet>271</a>        is_exception = <span class="bool-val">true</span>;
+<a href=#272 id=272 data-nosnippet>272</a>        exception_id = <span class="prelude-val">Some</span>(exc.clone());
+<a href=#273 id=273 data-nosnippet>273</a>        warnings.push(KmsWarning {
+<a href=#274 id=274 data-nosnippet>274</a>            code: WARN_BARE_INTERNAL_CA_RULE.to_owned(),
+<a href=#275 id=275 data-nosnippet>275</a>            severity: WarningSeverity::Critical,
+<a href=#276 id=276 data-nosnippet>276</a>            message: <span class="macro">format!</span>(
+<a href=#277 id=277 data-nosnippet>277</a>                <span class="string">"Bare internal-CA trust rule enabled under explicit exception '{exc}'. Prefer scoping rules by product_name and original_filename (ISM-0955/1471)."
+<a href=#278 id=278 data-nosnippet>278</a>            </span>),
+<a href=#279 id=279 data-nosnippet>279</a>        });
+<a href=#280 id=280 data-nosnippet>280</a>    }
+<a href=#281 id=281 data-nosnippet>281</a>
+<a href=#282 id=282 data-nosnippet>282</a>    <span class="kw">if </span>req.distribute_root_to_os_store {
+<a href=#283 id=283 data-nosnippet>283</a>        warnings.push(KmsWarning {
+<a href=#284 id=284 data-nosnippet>284</a>            code: WARN_OS_ROOT_DISTRIBUTION_OPT_IN.to_owned(),
+<a href=#285 id=285 data-nosnippet>285</a>            severity: WarningSeverity::Info,
+<a href=#286 id=286 data-nosnippet>286</a>            message: <span class="string">"Internal CA root/issuing certificate opted in for endpoint OS trusted root store distribution."</span>.to_owned(),
+<a href=#287 id=287 data-nosnippet>287</a>        });
+<a href=#288 id=288 data-nosnippet>288</a>    }
+<a href=#289 id=289 data-nosnippet>289</a>
+<a href=#290 id=290 data-nosnippet>290</a>    <span class="kw">let </span>os_native_rule = build_os_native_rule(
+<a href=#291 id=291 data-nosnippet>291</a>        cert,
+<a href=#292 id=292 data-nosnippet>292</a>        issuing,
+<a href=#293 id=293 data-nosnippet>293</a>        profile,
+<a href=#294 id=294 data-nosnippet>294</a>        original_filename.as_deref(),
+<a href=#295 id=295 data-nosnippet>295</a>        product_name.as_deref(),
+<a href=#296 id=296 data-nosnippet>296</a>        min_version.as_deref(),
+<a href=#297 id=297 data-nosnippet>297</a>        req.timestamp_not_before_secs,
+<a href=#298 id=298 data-nosnippet>298</a>        <span class="kw-2">&amp;mut </span>warnings,
+<a href=#299 id=299 data-nosnippet>299</a>    );
+<a href=#300 id=300 data-nosnippet>300</a>
+<a href=#301 id=301 data-nosnippet>301</a>    <span class="kw">let </span>rule_id = <span class="macro">format!</span>(<span class="string">"trust-{}-{}"</span>, cert.id, <span class="kw-2">&amp;</span>cert.spki_sha256[..<span class="number">8</span>]);
+<a href=#302 id=302 data-nosnippet>302</a>    <span class="kw">let </span>palisade_rule = PalisadeSignerRule {
+<a href=#303 id=303 data-nosnippet>303</a>        rule_id,
+<a href=#304 id=304 data-nosnippet>304</a>        issuer_ca_id: issuing.id.clone(),
+<a href=#305 id=305 data-nosnippet>305</a>        issuer_cn: issuing.subject_cn.clone(),
+<a href=#306 id=306 data-nosnippet>306</a>        issuer_spki_sha256: issuing.spki_sha256.clone(),
+<a href=#307 id=307 data-nosnippet>307</a>        root_spki_sha256: ca.root_cert.as_ref().map(|r| r.spki_sha256.clone()),
+<a href=#308 id=308 data-nosnippet>308</a>        subject_cn: cert.subject_cn.clone(),
+<a href=#309 id=309 data-nosnippet>309</a>        subject_org: cert.subject_org.clone(),
+<a href=#310 id=310 data-nosnippet>310</a>        eku_oids: cert.eku_oids.clone(),
+<a href=#311 id=311 data-nosnippet>311</a>        product_name,
+<a href=#312 id=312 data-nosnippet>312</a>        original_filename,
+<a href=#313 id=313 data-nosnippet>313</a>        min_version,
+<a href=#314 id=314 data-nosnippet>314</a>        scope_groups: req.scope_groups.clone(),
+<a href=#315 id=315 data-nosnippet>315</a>        distribute_root_to_os_store: req.distribute_root_to_os_store,
+<a href=#316 id=316 data-nosnippet>316</a>        owner: cert.owner.clone(),
+<a href=#317 id=317 data-nosnippet>317</a>        review_date: cert.review_date.clone(),
+<a href=#318 id=318 data-nosnippet>318</a>        is_exception,
+<a href=#319 id=319 data-nosnippet>319</a>        exception_id: exception_id.clone(),
+<a href=#320 id=320 data-nosnippet>320</a>    };
+<a href=#321 id=321 data-nosnippet>321</a>
+<a href=#322 id=322 data-nosnippet>322</a>    <span class="prelude-val">Ok</span>(TrustRuleProposal {
+<a href=#323 id=323 data-nosnippet>323</a>        cert_id: cert.id.clone(),
+<a href=#324 id=324 data-nosnippet>324</a>        palisade_rule,
+<a href=#325 id=325 data-nosnippet>325</a>        os_native_rule,
+<a href=#326 id=326 data-nosnippet>326</a>        is_exception,
+<a href=#327 id=327 data-nosnippet>327</a>        exception_id,
+<a href=#328 id=328 data-nosnippet>328</a>        warnings,
+<a href=#329 id=329 data-nosnippet>329</a>    })
+<a href=#330 id=330 data-nosnippet>330</a>}
+<a href=#331 id=331 data-nosnippet>331</a>
+<a href=#332 id=332 data-nosnippet>332</a><span class="attr">#[allow(clippy::too_many_arguments)]
+<a href=#333 id=333 data-nosnippet>333</a></span><span class="kw">fn </span>build_os_native_rule(
+<a href=#334 id=334 data-nosnippet>334</a>    cert: <span class="kw-2">&amp;</span>CertificateRecord,
+<a href=#335 id=335 data-nosnippet>335</a>    issuing: <span class="kw-2">&amp;</span>CertificateRecord,
+<a href=#336 id=336 data-nosnippet>336</a>    profile: CertificateProfile,
+<a href=#337 id=337 data-nosnippet>337</a>    original_filename: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#338 id=338 data-nosnippet>338</a>    product_name: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#339 id=339 data-nosnippet>339</a>    min_version: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#340 id=340 data-nosnippet>340</a>    timestamp_not_before_secs: <span class="prelude-ty">Option</span>&lt;i64&gt;,
+<a href=#341 id=341 data-nosnippet>341</a>    warnings: <span class="kw-2">&amp;mut </span>Vec&lt;KmsWarning&gt;,
+<a href=#342 id=342 data-nosnippet>342</a>) -&gt; <span class="prelude-ty">Option</span>&lt;OsNativeRule&gt; {
+<a href=#343 id=343 data-nosnippet>343</a>    <span class="kw">if </span>!cert.algorithm.is_rsa() || !issuing.algorithm.is_rsa() {
+<a href=#344 id=344 data-nosnippet>344</a>        warnings.push(KmsWarning {
+<a href=#345 id=345 data-nosnippet>345</a>            code: WARN_ECDSA_OS_CI_INCOMPATIBLE.to_owned(),
+<a href=#346 id=346 data-nosnippet>346</a>            severity: WarningSeverity::Warning,
+<a href=#347 id=347 data-nosnippet>347</a>            message: <span class="string">"OS-native code integrity signer rules require RSA (2048-4096 bit) keys across leaf and issuing CA; emitting Palisade-only trust rule."</span>.to_owned(),
+<a href=#348 id=348 data-nosnippet>348</a>        });
+<a href=#349 id=349 data-nosnippet>349</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#350 id=350 data-nosnippet>350</a>    }
+<a href=#351 id=351 data-nosnippet>351</a>
+<a href=#352 id=352 data-nosnippet>352</a>    <span class="kw">let </span>rsa_bits = cert.algorithm.rsa_bits()<span class="question-mark">?</span>;
+<a href=#353 id=353 data-nosnippet>353</a>    <span class="kw">if </span>rsa_bits &gt; <span class="number">4096 </span>{
+<a href=#354 id=354 data-nosnippet>354</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#355 id=355 data-nosnippet>355</a>    }
+<a href=#356 id=356 data-nosnippet>356</a>
+<a href=#357 id=357 data-nosnippet>357</a>    <span class="kw">let </span>(kind, eku_oid) = <span class="kw">match </span>profile {
+<a href=#358 id=358 data-nosnippet>358</a>        CertificateProfile::CatalogSigning =&gt; (
+<a href=#359 id=359 data-nosnippet>359</a>            OsNativeRuleKind::CatalogSigner,
+<a href=#360 id=360 data-nosnippet>360</a>            <span class="prelude-val">Some</span>(OID_EKU_CATALOG_SIGNING.to_owned()),
+<a href=#361 id=361 data-nosnippet>361</a>        ),
+<a href=#362 id=362 data-nosnippet>362</a>        CertificateProfile::CodeSigning | CertificateProfile::PolicySigning =&gt; {
+<a href=#363 id=363 data-nosnippet>363</a>            <span class="kw">if </span>original_filename.is_some() {
+<a href=#364 id=364 data-nosnippet>364</a>                (OsNativeRuleKind::FilePublisher, <span class="prelude-val">None</span>)
+<a href=#365 id=365 data-nosnippet>365</a>            } <span class="kw">else </span>{
+<a href=#366 id=366 data-nosnippet>366</a>                (OsNativeRuleKind::Publisher, <span class="prelude-val">None</span>)
+<a href=#367 id=367 data-nosnippet>367</a>            }
+<a href=#368 id=368 data-nosnippet>368</a>        }
+<a href=#369 id=369 data-nosnippet>369</a>        CertificateProfile::TimeStamping =&gt; <span class="kw">return </span><span class="prelude-val">None</span>,
+<a href=#370 id=370 data-nosnippet>370</a>    };
+<a href=#371 id=371 data-nosnippet>371</a>
+<a href=#372 id=372 data-nosnippet>372</a>    <span class="prelude-val">Some</span>(OsNativeRule {
+<a href=#373 id=373 data-nosnippet>373</a>        kind,
+<a href=#374 id=374 data-nosnippet>374</a>        pca_subject: issuing.subject_cn.clone(),
+<a href=#375 id=375 data-nosnippet>375</a>        pca_spki_sha256: issuing.spki_sha256.clone(),
+<a href=#376 id=376 data-nosnippet>376</a>        leaf_cn: cert.subject_cn.clone(),
+<a href=#377 id=377 data-nosnippet>377</a>        original_filename: original_filename.map(str::to_owned),
+<a href=#378 id=378 data-nosnippet>378</a>        product_name: product_name.map(str::to_owned),
+<a href=#379 id=379 data-nosnippet>379</a>        min_version: min_version.map(str::to_owned),
+<a href=#380 id=380 data-nosnippet>380</a>        eku_oid,
+<a href=#381 id=381 data-nosnippet>381</a>        timestamp_not_before_secs,
+<a href=#382 id=382 data-nosnippet>382</a>        rsa_bits,
+<a href=#383 id=383 data-nosnippet>383</a>    })
+<a href=#384 id=384 data-nosnippet>384</a>}
+</code></pre></div></section></main></body></html>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["IN_TOTO_STATEMENT_TYPE","SLSA_PREDICATE_TYPE"],"enum":["ProvenanceError"],"fn":["validate_version_resources","verify_artefact"],"struct":["ArtefactVersionResource","ProvenanceInput","ProvenanceSigner","ProvenanceStatement","ProvenanceSubject","SignedProvenance","TransparencyLogHook","VerifyArtefactReport","VerifyArtefactRequest"]};

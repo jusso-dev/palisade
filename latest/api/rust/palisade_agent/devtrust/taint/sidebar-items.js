@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_CAPACITY","DEFAULT_EXITED_TTL_MICROS"],"enum":["FileOriginTag"],"struct":["BuilderTaint","BuilderTaintTracker","SpawnEvent","SpawnOutcome","TaintMetrics","WrittenFileOrigin"]};

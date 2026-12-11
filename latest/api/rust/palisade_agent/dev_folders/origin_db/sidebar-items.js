@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ADS_ORIGIN_TAG_VERSION","MIN_ORIGIN_KEY_LEN"],"enum":["OriginDbError","OriginTrackingMode"],"struct":["AdsOriginTag","DevOriginDb","DevOriginKey","FileOriginInput","OriginForgeryAlert","OriginVerifyResult","VerifiedOriginRecord"]};
