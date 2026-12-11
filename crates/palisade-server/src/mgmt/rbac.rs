@@ -1531,6 +1531,21 @@ define_catalogue!(
         false,
         true
     ),
+    // Self-service catalogue (2, #145). Appended so existing ordinals never move.
+    (
+        "catalogue.install",
+        "catalogue",
+        "Browse and install self-service catalogue items for a device and user",
+        false,
+        true
+    ),
+    (
+        "catalogue.licence.view_key",
+        "catalogue",
+        "View self-service catalogue licence keys",
+        true,
+        false
+    ),
 );
 
 /// Looks up a permission definition by its dotted identifier.

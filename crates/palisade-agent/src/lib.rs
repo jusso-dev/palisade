@@ -59,6 +59,7 @@ pub mod probes;
 pub mod profile;
 pub mod ransomware;
 pub mod scripts;
+pub mod self_service;
 #[cfg(windows)]
 pub mod service;
 pub mod session;

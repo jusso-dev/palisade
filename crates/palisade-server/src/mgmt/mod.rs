@@ -160,6 +160,8 @@ pub struct MgmtState {
     /// Multi-channel approvals: email links, mobile web app, team-chat
     /// cards and the inbound approval webhook (#144).
     pub approval_channels: Arc<crate::approval_channels::ApprovalChannelService>,
+    /// Self-service application catalogue, seats and logs (#145).
+    pub self_service: Arc<crate::self_service::SelfServiceStore>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -250,6 +252,7 @@ impl MgmtState {
             ),
             elevation_audit: Arc::new(crate::elevation_audit::ElevationAuditService::default()),
             approval_channels: Arc::new(crate::approval_channels::ApprovalChannelService::default()),
+            self_service: Arc::new(crate::self_service::SelfServiceStore::default()),
         }
     }
 
