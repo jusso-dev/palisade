@@ -1,0 +1,79 @@
+# Example ITSM connector: an issue-tracker REST API (#203).
+#
+# Issues are created under /rest/api/2/issue and carry their workflow
+# status in fields.status.name. Copy this file, point base_url at your
+# instance and create the secrets it names.
+id: issue-tracker
+name: Issue tracker
+description: Service requests as issues in an issue-tracker project.
+base_url: https://tracker.example.com
+auth:
+  type: bearer
+  token_ref: itsm.tracker.token
+create:
+  method: POST
+  path: /rest/api/2/issue
+  body: |
+    {
+      "fields": {
+        "project": {"key": "SEC"},
+        "issuetype": {"name": "Service Request"},
+        "summary": "Palisade {{data.action_type}}: {{data.file.name | truncate(120)}} on {{data.computer.hostname}}",
+        "description": "{{data.justification | truncate(4000)}}\n\nRequested by {{data.requestor.email}}\nSHA-256 {{data.file.sha256}}\n{{data.console_url}}",
+        "labels": ["palisade", "palisade-{{data.correlation_id}}"]
+      }
+    }
+update:
+  method: PUT
+  path: /rest/api/2/issue/{{data.ticket.id | urlencode}}
+  body: |
+    {
+      "update": {
+        "comment": [{"add": {"body": "Palisade decision: {{data.decision.outcome}} by {{data.decision.approver}}, expires {{data.decision.expires_at}}"}}]
+      }
+    }
+get:
+  method: GET
+  path: /rest/api/2/issue/{{data.ticket.id | urlencode}}?fields=status,created,customfield_approver,customfield_duration,customfield_scope,comment
+search:
+  method: GET
+  path: /rest/api/2/search?maxResults=1&label=palisade-{{data.correlation_id | urlencode}}
+comment:
+  method: POST
+  path: /rest/api/2/issue/{{data.ticket.id | urlencode}}/comment
+  body: '{"body": "{{data.comment | truncate(4000)}}"}'
+response:
+  id: $.key
+  number: $.key
+  url: $.self
+  state: $.fields.status.name
+  search_id: $.issues[0].key
+state_map:
+  open: pending
+  in review: pending
+  approved: approved
+  done: approved
+  declined: denied
+  cancelled: cancelled
+field_map:
+  approver: $.fields.customfield_approver.emailAddress
+  duration: $.fields.customfield_duration
+  scope: $.fields.customfield_scope.value
+  created_at: $.fields.created
+  comments: $.fields.comment.comments
+  comment_id: $.id
+  comment_text: $.body
+poll_interval_secs: 120
+triggers:
+  - approval_created
+  - approval_decided
+  - incident_created
+ticket_driven_approvals: true
+comment_sync: true
+representative_service_user: palisade-bot
+webhook_inbound:
+  secret_ref: itsm.tracker.inbound
+  scheme: hex_body
+  signature_header: X-Hub-Signature
+  ticket_id: $.issue.key
+  state: $.issue.fields.status.name

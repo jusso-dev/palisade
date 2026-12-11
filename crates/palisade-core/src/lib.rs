@@ -8,6 +8,7 @@ pub mod bytes;
 pub mod codeintegrity;
 pub mod crc32;
 pub mod driver_abi;
+pub mod elevation_cr;
 pub mod guid;
 mod id;
 mod mode;

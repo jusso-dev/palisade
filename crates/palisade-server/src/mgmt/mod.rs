@@ -147,6 +147,24 @@ pub struct MgmtState {
     pub siem_export: Arc<crate::siem_export::SiemExportStore>,
     /// Alert and response rules engine, alerts and incidents (#201).
     pub alerting: Arc<crate::alerting::AlertingService>,
+    /// JIT per-process elevation grants, auto-approval, and opt-in
+    /// compatibility modes (#158).
+    pub elevation_jit: Arc<crate::elevation_jit::ElevationJitStore>,
+    /// Offline challenge/response elevation generator, keys, and reconciliation (#159).
+    pub elevation_cr: Arc<crate::elevation_cr::ElevationCrStore>,
+    /// Admin-rights discovery, privilege monitoring, local-admin inventory,
+    /// and elevation rule recommendations (#160).
+    pub privilege_discovery: Arc<crate::privilege_discovery::PrivilegeDiscoveryStore>,
+    /// Hash-chained elevation event log, analytics and reports (#162).
+    pub elevation_audit: Arc<crate::elevation_audit::ElevationAuditService>,
+    /// Multi-channel approvals: email links, mobile web app, team-chat
+    /// cards and the inbound approval webhook (#144).
+    pub approval_channels: Arc<crate::approval_channels::ApprovalChannelService>,
+    /// Self-service application catalogue, seats and logs (#145).
+    pub self_service: Arc<crate::self_service::SelfServiceStore>,
+    /// ITSM ticketing connectors, ticket links and ticket-driven
+    /// approvals (#203).
+    pub itsm: Arc<crate::itsm::ItsmService>,
 }
 
 impl std::fmt::Debug for MgmtState {
@@ -230,6 +248,15 @@ impl MgmtState {
             webhooks,
             siem_export: Arc::new(new_siem_export_store()),
             alerting: Arc::new(crate::alerting::AlertingService::default()),
+            elevation_jit: Arc::new(crate::elevation_jit::ElevationJitStore::default()),
+            elevation_cr: Arc::new(crate::elevation_cr::ElevationCrStore::default()),
+            privilege_discovery: Arc::new(
+                crate::privilege_discovery::PrivilegeDiscoveryStore::default(),
+            ),
+            elevation_audit: Arc::new(crate::elevation_audit::ElevationAuditService::default()),
+            approval_channels: Arc::new(crate::approval_channels::ApprovalChannelService::default()),
+            self_service: Arc::new(crate::self_service::SelfServiceStore::default()),
+            itsm: Arc::new(crate::itsm::ItsmService::new()),
         }
     }
 

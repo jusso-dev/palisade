@@ -1,0 +1,67 @@
+# Example ITSM connector: a generic professional services automation
+# (PSA) ticketing API (#203).
+#
+# Tickets live under /v1/service/tickets with a numeric id and a status
+# object. The tool honours an idempotency key on create. Copy this file,
+# point base_url at your instance and create the secrets it names.
+id: psa-generic
+name: Generic PSA
+description: Service tickets in a PSA tool, used for alerts, change windows and ticket references.
+base_url: https://psa.example.com/api
+auth:
+  type: oauth2_cc
+  token_url: https://psa.example.com/oauth/token
+  client_id: palisade
+  client_secret_ref: itsm.psa.client_secret
+  scope: tickets
+create:
+  method: POST
+  path: /v1/service/tickets
+  headers:
+    X-Source: palisade
+  body: |
+    {
+      "summary": "Palisade {{type}}: {{data.computer.hostname}}",
+      "initialDescription": "{{data.justification | truncate(4000)}}",
+      "board": {"name": "Security"},
+      "contactEmail": "{{data.requestor.email}}",
+      "externalReference": "{{data.correlation_id}}",
+      "details": {{data | json}}
+    }
+update:
+  method: PATCH
+  path: /v1/service/tickets/{{data.ticket.id | urlencode}}
+  body: '[{"op": "replace", "path": "/customFields/palisadeDecision", "value": "{{data.decision.outcome}}"}]'
+get:
+  method: GET
+  path: /v1/service/tickets/{{data.ticket.id | urlencode}}
+response:
+  id: $.id
+  number: $.id
+  url: $._info.ticketHref
+  state: $.status.name
+state_map:
+  new: pending
+  in progress: pending
+  waiting approval: pending
+  approved: approved
+  completed: approved
+  rejected: denied
+  closed - cancelled: cancelled
+field_map:
+  approver: $.approvedBy.identifier
+  duration: $.customFields.approvedDuration
+  scope: $.customFields.approvedScope
+  created_at: $._info.dateEntered
+poll_interval_secs: 300
+idempotency_header: Idempotency-Key
+triggers:
+  - alert_created
+  - incident_created
+  - maintenance_window_opened
+  - otp_window_opened
+  - exception_expiring
+allowed_reference_states:
+  - approved
+  - in progress
+  - completed

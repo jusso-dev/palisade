@@ -1410,6 +1410,13 @@ define_catalogue!(
         true
     ),
     (
+        "elevation.challenge.generate",
+        "elevation",
+        "Generate offline challenge/response elevation codes",
+        true,
+        true
+    ),
+    (
         "elevation.manage_policy",
         "elevation",
         "Manage elevation policies",
@@ -1523,6 +1530,21 @@ define_catalogue!(
         "Create and update incidents, add notes and group alerts",
         false,
         true
+    ),
+    // Self-service catalogue (2, #145). Appended so existing ordinals never move.
+    (
+        "catalogue.install",
+        "catalogue",
+        "Browse and install self-service catalogue items for a device and user",
+        false,
+        true
+    ),
+    (
+        "catalogue.licence.view_key",
+        "catalogue",
+        "View self-service catalogue licence keys",
+        true,
+        false
     ),
 );
 
@@ -1928,6 +1950,7 @@ pub fn builtin_roles() -> Vec<Role> {
     let mut helpdesk = view_all_without_sensitive();
     for p in [
         "override.generate",
+        "elevation.challenge.generate",
         "maintenance.start_le_1h",
         "approval.approve_computer",
         "approval.approve_computer_app_only",
