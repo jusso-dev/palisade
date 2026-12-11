@@ -1507,6 +1507,91 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         summary: "Rotate the signing secret, keeping the old one valid for an overlap window",
         access: perm("webhook.manage"),
     },
+    // Elevation audit trail, analytics and reports (#162)
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/events",
+        summary: "List hash-chained elevation and privilege events",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/events/export",
+        summary: "Export elevation events as CSV",
+        access: perm("event.export"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/verify",
+        summary: "Verify the tenant's elevation event hash chain",
+        access: perm("audit.verify_chain"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/analytics",
+        summary: "Elevation console analytics with child-inheritance filter",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/audit/draft-rules",
+        summary: "Pre-fill draft elevation rules from selected events",
+        access: perm("rule.manage_elevation"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/reports/privileged-access-summary",
+        summary: "Weekly privileged access summary report",
+        access: perm("report.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/reports/local-admin-inventory",
+        summary: "Local admin inventory report",
+        access: perm("report.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/reports/non-compliant-usage",
+        summary: "Non-compliant (session admin) elevation usage report",
+        access: perm("report.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/audit/reports/unused-rules",
+        summary: "Unused elevation rules report (ISM-1582)",
+        access: perm("report.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/evidence/e17",
+        summary: "Restrict administrative privileges evidence dataset",
+        access: perm("compliance.view"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/elevation/audit/retention",
+        summary: "Get elevation event retention, partitions and drop log",
+        access: perm("elevation.view"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/elevation/audit/retention",
+        summary: "Set elevation event retention (minimum 365 days)",
+        access: perm_step_up("event.retention_manage"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/elevation/audit/retention/run",
+        summary: "Run the audited elevation event retention job",
+        access: perm_step_up("event.retention_manage"),
+    },
+    RouteSpec {
+        method: "PUT",
+        path: "/api/v1/elevation/audit/preserve-list",
+        summary: "Replace the local admin preserve list",
+        access: perm("elevation.manage_policy"),
+    },
 ];
 
 /// Builds the complete M3 management plane [`Router`].
@@ -1659,6 +1744,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(crate::api_auth::routes::routes())
         .merge(crate::webhooks::routes::routes())
         .merge(crate::alerting::routes::routes())
+        .merge(crate::elevation_audit::routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api_auth::routes::credential_middleware,

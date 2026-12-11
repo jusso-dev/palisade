@@ -15,6 +15,7 @@ pub mod config;
 pub mod console;
 pub mod db;
 pub mod discovery;
+pub mod elevation_audit;
 pub mod enrol;
 pub mod forward;
 pub mod governance;
