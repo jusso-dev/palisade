@@ -387,6 +387,9 @@ fn osquery_pass(
             );
             let mut child = Command::new(exe)
                 .arg("--json")
+                // Match select::MAX_SIZE (64 MiB); osquery's default --read_max
+                // is 50 MiB, which leaves hash columns empty for 50-64 MiB files.
+                .arg(format!("--read_max={}", select::MAX_SIZE))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())

@@ -365,7 +365,7 @@ pub struct Encoded {
 /// serialised.
 pub fn encode(event: &Event, opts: &EncodeOptions) -> Result<Encoded, EncodeError> {
     opts.validate()?;
-    let full = render(event, opts, false)?;
+    let full = render(event, opts, false, None)?;
     if full.len() <= opts.max_bytes {
         return Ok(Encoded {
             message: full,
@@ -374,7 +374,7 @@ pub fn encode(event: &Event, opts: &EncodeOptions) -> Result<Encoded, EncodeErro
     }
     let mut last = full;
     for limit in TRUNCATION_STEPS {
-        last = render(&shorten(event, limit), opts, true)?;
+        last = render(&shorten(event, limit), opts, true, Some(opts.max_bytes))?;
         if last.len() <= opts.max_bytes {
             return Ok(Encoded {
                 message: last,
@@ -388,10 +388,22 @@ pub fn encode(event: &Event, opts: &EncodeOptions) -> Result<Encoded, EncodeErro
     })
 }
 
-fn render(event: &Event, opts: &EncodeOptions, truncated: bool) -> Result<String, EncodeError> {
+fn render(
+    event: &Event,
+    opts: &EncodeOptions,
+    truncated: bool,
+    max_message_bytes: Option<usize>,
+) -> Result<String, EncodeError> {
+    let prefix = match opts.framing {
+        Framing::Rfc5424 => rfc5424::prefix(event, opts, truncated),
+        Framing::Rfc3164 => rfc3164::prefix(event, opts),
+    };
+    let body_budget = max_message_bytes.map(|limit| limit.saturating_sub(prefix.len()));
     let body = match opts.encoding {
         Encoding::Json => json_body(event)?,
-        Encoding::Cef => cef::body(event, &opts.product_version, truncated),
+        Encoding::Cef => {
+            cef::body_with_budget(event, &opts.product_version, truncated, body_budget)
+        }
         Encoding::Leef => leef::body(
             event,
             opts.leef_version,
@@ -401,10 +413,7 @@ fn render(event: &Event, opts: &EncodeOptions, truncated: bool) -> Result<String
         ),
         Encoding::Kv => kv_body(event, truncated),
     };
-    Ok(match opts.framing {
-        Framing::Rfc5424 => rfc5424::frame(event, opts, truncated, &body),
-        Framing::Rfc3164 => rfc3164::frame(event, opts, &body),
-    })
+    Ok(format!("{prefix}{body}"))
 }
 
 /// The canonical JSON, with the characters some receivers treat as line

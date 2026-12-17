@@ -268,8 +268,18 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
         }
         $o.signtool = $null
         if ($signtool) {
-            & $signtool verify /pa /a /all /q $p *> $null
-            $o.signtool = $LASTEXITCODE
+            # Windows PowerShell 5.1 turns redirected native stderr (`*>`) into
+            # a terminating error when $ErrorActionPreference is 'Stop'. Lower
+            # it around signtool so a failed signature check records the exit
+            # code instead of aborting the file's OS reference record.
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = 'SilentlyContinue'
+            try {
+                & $signtool verify /pa /a /all /q $p *> $null
+                $o.signtool = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevPref
+            }
         }
         $o.msi = $null
         if ($p -match '\.msi$') {

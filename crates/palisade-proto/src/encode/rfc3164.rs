@@ -31,15 +31,20 @@ pub fn timestamp(ts: Timestamp) -> String {
     )
 }
 
-/// Wraps `body` in an RFC 3164 header.
+/// The RFC 3164 header and trailing separator that precede the message body.
 #[must_use]
-pub fn frame(e: &Event, opts: &EncodeOptions, body: &str) -> String {
+pub(crate) fn prefix(e: &Event, opts: &EncodeOptions) -> String {
     format!(
-        "<{}>{} {} {}: {}",
+        "<{}>{} {} {}: ",
         priority(opts.facility, e.severity),
         timestamp(e.ts),
         escape::rfc3164_host(&host_of(e)),
         escape::rfc3164_tag(&opts.app_name),
-        body
     )
+}
+
+/// Wraps `body` in an RFC 3164 header.
+#[must_use]
+pub fn frame(e: &Event, opts: &EncodeOptions, body: &str) -> String {
+    format!("{}{body}", prefix(e, opts))
 }

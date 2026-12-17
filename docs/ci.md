@@ -399,9 +399,9 @@ Other hardening:
 - Rust caches are written only from `main` (`save-if`, checked above), so PR
   builds, including forks, cannot poison them.
 - Superseded PR runs are cancelled; pushes to `main` always finish.
-- Every job has a `timeout-minutes` (30, or 60 for the test and coverage
-  matrices and the weekly fuzz jobs, or 90 for `package`, which also runs
-  the integration harness).
+- Every job has a `timeout-minutes` (30 for fast checks, 60 for coverage
+  and fuzz jobs, 120 for the test matrix, and 150 for `package`, which
+  also runs the integration harness).
 - CI sets `CARGO_TERM_COLOR=always`, `CARGO_INCREMENTAL=0` and
   `RUST_BACKTRACE=1`.
 - Every Cargo command uses `--locked`, so CI builds exactly `Cargo.lock`.

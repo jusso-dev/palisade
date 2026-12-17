@@ -654,6 +654,42 @@ fn hard_cut_when_nothing_long_can_be_dropped() {
     assert!(m.message.len() <= MIN_MESSAGE_BYTES);
     assert!(!m.message.ends_with('\\'));
     assert!(m.message.contains("truncated=\"true\""));
+    let parsed = parse_syslog(m.message.as_bytes(), received()).unwrap();
+    assert!(matches!(parsed.payload, SyslogPayload::Cef(_)));
+}
+
+#[test]
+fn cef_hard_cut_preserves_all_seven_header_fields_with_escaped_host_and_name() {
+    // Regression test for #653: a long backslash-heavy host name and
+    // description expanded during RFC 5424 SD and CEF header escaping,
+    // causing hard_cut at MIN_MESSAGE_BYTES to slice through the CEF name
+    // before the 6th and 7th `|` header delimiters.
+    for filler in ["\\", "|", "😀"] {
+        let mut e = blocked_exec();
+        let long = filler.repeat(200);
+        e.description = crate::events::Description::new(long.clone()).unwrap();
+        e.host.name = Some(crate::events::Name::new(long).unwrap());
+        let o = EncodeOptions {
+            max_bytes: MIN_MESSAGE_BYTES,
+            ..opts(Framing::Rfc5424, Encoding::Cef)
+        };
+        let m = encode(&e, &o).unwrap();
+        assert!(m.truncated);
+        assert!(m.message.len() <= MIN_MESSAGE_BYTES);
+        assert_single_record(&m.message);
+        let parsed = parse_syslog(m.message.as_bytes(), received())
+            .unwrap_or_else(|err| panic!("filler={filler:?}: {err}: {}", m.message));
+        assert_eq!(parsed.facility, o.facility.code());
+        assert_eq!(parsed.app_name.as_deref(), Some("palisade"));
+        assert_eq!(parsed.msg_id.as_deref(), Some("exec.decision"));
+        let SyslogPayload::Cef(cef) = parsed.payload else {
+            panic!("not CEF: {}", m.message)
+        };
+        assert_eq!(cef.version, 0);
+        assert_eq!(cef.vendor, "Palisade");
+        assert_eq!(cef.product, "Palisade");
+        assert_eq!(cef.severity, "6");
+    }
 }
 
 #[test]

@@ -59,17 +59,22 @@ pub fn structured_data(e: &Event, opts: &EncodeOptions, truncated: bool) -> Stri
     out
 }
 
-/// Wraps `body` in an RFC 5424 header.
+/// The RFC 5424 header and trailing space that precede the message body.
 #[must_use]
-pub fn frame(e: &Event, opts: &EncodeOptions, truncated: bool, body: &str) -> String {
+pub(crate) fn prefix(e: &Event, opts: &EncodeOptions, truncated: bool) -> String {
     format!(
-        "<{}>1 {} {} {} - {} {} {}",
+        "<{}>1 {} {} {} - {} {} ",
         priority(opts.facility, e.severity),
         e.ts,
         escape::header_token(&host_of(e), 255),
         escape::header_token(&opts.app_name, 48),
         escape::header_token(e.event_type.as_str(), 32),
         structured_data(e, opts, truncated),
-        body
     )
+}
+
+/// Wraps `body` in an RFC 5424 header.
+#[must_use]
+pub fn frame(e: &Event, opts: &EncodeOptions, truncated: bool, body: &str) -> String {
+    format!("{}{body}", prefix(e, opts, truncated))
 }
