@@ -1360,9 +1360,9 @@ criteria = "safe-to-deploy"
 notes = "Added by #251 (palisade-policy identity matching: NFC normalisation of compared strings) before cargo-vet landed. Audit, or import an audit, before bumping."
 
 [[exemptions.tokio]]
-version = "1.54.1"
+version = "1.54.2"
 criteria = "safe-to-deploy"
-notes = "Added by #252 (palisade-agent service host: async runtime, logging and the Windows service control manager) before cargo-vet landed. Audit, or import an audit, before bumping."
+notes = "Added by #252 (palisade-agent service host: async runtime, logging and the Windows service control manager) before cargo-vet landed. Moved to 1.54.2 (consolidating Dependabot #662/#663/#664: patch bump in 1.54 series). Audit, or import an audit, before bumping."
 
 [[exemptions.tokio-macros]]
 version = "2.7.2"
