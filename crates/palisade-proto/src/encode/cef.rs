@@ -46,22 +46,32 @@ const MAX_NAME_CHARS: usize = 512;
 /// The CEF body for `e`.
 #[must_use]
 pub fn body(e: &Event, product_version: &str, truncated: bool) -> String {
+    body_with_budget(e, product_version, truncated, None)
+}
+
+/// The CEF body for `e`, bounding the escaped `name` header field when
+/// `max_body_bytes` is set so all seven CEF header fields still fit before
+/// a hard cut.
+#[must_use]
+pub(crate) fn body_with_budget(
+    e: &Event,
+    product_version: &str,
+    truncated: bool,
+    max_body_bytes: Option<usize>,
+) -> String {
     let f = facts(e);
-    let name: String = e
-        .description
-        .as_str()
-        .chars()
-        .take(MAX_NAME_CHARS)
-        .collect();
-    let mut out = format!(
-        "CEF:0|{}|{}|{}|{}|{}|{}|",
+    let prefix = format!(
+        "CEF:0|{}|{}|{}|{}|",
         escape::cef_header(super::VENDOR),
         escape::cef_header(super::PRODUCT),
         escape::cef_header(product_version),
         e.event_type.signature_id(),
-        escape::cef_header(&name),
-        cef_severity(e.severity),
     );
+    let suffix = format!("|{}|", cef_severity(e.severity));
+    let name_budget = max_body_bytes.map(|limit| limit.saturating_sub(prefix.len() + suffix.len()));
+    let escaped_name =
+        escape::cef_header_bounded(e.description.as_str(), MAX_NAME_CHARS, name_budget);
+    let mut out = format!("{prefix}{escaped_name}{suffix}");
     let mut first = true;
     let mut put = |k: &str, v: Option<String>| {
         if let Some(v) = v {

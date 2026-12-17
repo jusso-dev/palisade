@@ -91,8 +91,25 @@ pub fn sd_param_value(s: &str) -> String {
 /// are not allowed in the header, so breaking characters become spaces.
 #[must_use]
 pub fn cef_header(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    cef_header_bounded(s, usize::MAX, None)
+}
+
+/// Like [`cef_header`], taking at most `max_chars` input characters and
+/// stopping before the escaped output would exceed `max_bytes` (when set),
+/// so truncation never splits a multi-byte character or a `\` escape.
+#[must_use]
+pub fn cef_header_bounded(s: &str, max_chars: usize, max_bytes: Option<usize>) -> String {
+    let cap = max_bytes.map_or(s.len(), |limit| s.len().min(limit));
+    let mut out = String::with_capacity(cap);
+    for c in s.chars().take(max_chars) {
+        let needed = match c {
+            '\\' | '|' => 2,
+            c if is_breaking(c) => 1,
+            c => c.len_utf8(),
+        };
+        if max_bytes.is_some_and(|limit| out.len() + needed > limit) {
+            break;
+        }
         match c {
             '\\' | '|' => {
                 out.push('\\');
@@ -237,6 +254,15 @@ mod tests {
         assert_eq!(cef_header(r"a|b\c"), r"a\|b\\c");
         assert_eq!(cef_header("line\nbreak"), "line break");
         assert_eq!(cef_header("k=v"), "k=v");
+    }
+
+    #[test]
+    fn cef_header_bounded_never_splits_escapes_or_utf8() {
+        assert_eq!(cef_header_bounded(r"\\\", 10, Some(3)), r"\\");
+        assert_eq!(cef_header_bounded(r"||", 10, Some(3)), r"\|");
+        assert_eq!(cef_header_bounded("héllo", 10, Some(2)), "h");
+        assert_eq!(cef_header_bounded("héllo", 10, Some(3)), "hé");
+        assert_eq!(cef_header_bounded(r"\\", 10, Some(0)), "");
     }
 
     #[test]
