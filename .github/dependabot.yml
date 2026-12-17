@@ -21,6 +21,11 @@ updates:
         versions: [">=0.100"]
       - dependency-name: "windows-*"
         versions: [">=0.100"]
+      # `rusqlite` 0.44 requires `libsqlite3-sys ^0.41`, which conflicts on
+      # `links = "sqlite3"` with `sqlx 0.9.1`'s optional `sqlx-sqlite =0.9.1`
+      # (`libsqlite3-sys <0.41`). Revisit once `sqlx` allows `libsqlite3-sys 0.41`.
+      - dependency-name: "rusqlite"
+        versions: [">=0.44.0"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
@@ -38,11 +43,15 @@ updates:
     # The `windows` 0.100 family needs Rust 1.95, above the 1.94 MSRV
     # (ADR 0011). Held back until the MSRV and every `windows*` crate move
     # together (owner decision 2026-11-29; see #403 and #404).
+    # `rusqlite` 0.44 requires `libsqlite3-sys ^0.41`, which conflicts on
+    # `links = "sqlite3"` with `sqlx 0.9.1` in the root workspace.
     ignore:
       - dependency-name: "windows"
         versions: [">=0.100"]
       - dependency-name: "windows-*"
         versions: [">=0.100"]
+      - dependency-name: "rusqlite"
+        versions: [">=0.44.0"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
