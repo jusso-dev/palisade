@@ -59,18 +59,23 @@
 <a href=#59 id=59 data-nosnippet>59</a>    out
 <a href=#60 id=60 data-nosnippet>60</a>}
 <a href=#61 id=61 data-nosnippet>61</a>
-<a href=#62 id=62 data-nosnippet>62</a><span class="doccomment">/// Wraps `body` in an RFC 5424 header.
+<a href=#62 id=62 data-nosnippet>62</a><span class="doccomment">/// The RFC 5424 header and trailing space that precede the message body.
 <a href=#63 id=63 data-nosnippet>63</a></span><span class="attr">#[must_use]
-<a href=#64 id=64 data-nosnippet>64</a></span><span class="kw">pub fn </span>frame(e: <span class="kw-2">&amp;</span>Event, opts: <span class="kw-2">&amp;</span>EncodeOptions, truncated: bool, body: <span class="kw-2">&amp;</span>str) -&gt; String {
+<a href=#64 id=64 data-nosnippet>64</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>prefix(e: <span class="kw-2">&amp;</span>Event, opts: <span class="kw-2">&amp;</span>EncodeOptions, truncated: bool) -&gt; String {
 <a href=#65 id=65 data-nosnippet>65</a>    <span class="macro">format!</span>(
-<a href=#66 id=66 data-nosnippet>66</a>        <span class="string">"&lt;{}&gt;1 {} {} {} - {} {} {}"</span>,
+<a href=#66 id=66 data-nosnippet>66</a>        <span class="string">"&lt;{}&gt;1 {} {} {} - {} {} "</span>,
 <a href=#67 id=67 data-nosnippet>67</a>        priority(opts.facility, e.severity),
 <a href=#68 id=68 data-nosnippet>68</a>        e.ts,
 <a href=#69 id=69 data-nosnippet>69</a>        escape::header_token(<span class="kw-2">&amp;</span>host_of(e), <span class="number">255</span>),
 <a href=#70 id=70 data-nosnippet>70</a>        escape::header_token(<span class="kw-2">&amp;</span>opts.app_name, <span class="number">48</span>),
 <a href=#71 id=71 data-nosnippet>71</a>        escape::header_token(e.event_type.as_str(), <span class="number">32</span>),
 <a href=#72 id=72 data-nosnippet>72</a>        structured_data(e, opts, truncated),
-<a href=#73 id=73 data-nosnippet>73</a>        body
-<a href=#74 id=74 data-nosnippet>74</a>    )
-<a href=#75 id=75 data-nosnippet>75</a>}
+<a href=#73 id=73 data-nosnippet>73</a>    )
+<a href=#74 id=74 data-nosnippet>74</a>}
+<a href=#75 id=75 data-nosnippet>75</a>
+<a href=#76 id=76 data-nosnippet>76</a><span class="doccomment">/// Wraps `body` in an RFC 5424 header.
+<a href=#77 id=77 data-nosnippet>77</a></span><span class="attr">#[must_use]
+<a href=#78 id=78 data-nosnippet>78</a></span><span class="kw">pub fn </span>frame(e: <span class="kw-2">&amp;</span>Event, opts: <span class="kw-2">&amp;</span>EncodeOptions, truncated: bool, body: <span class="kw-2">&amp;</span>str) -&gt; String {
+<a href=#79 id=79 data-nosnippet>79</a>    <span class="macro">format!</span>(<span class="string">"{}{body}"</span>, prefix(e, opts, truncated))
+<a href=#80 id=80 data-nosnippet>80</a>}
 </code></pre></div></section></main></body></html>

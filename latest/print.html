@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fbca2fc6.js";
+            window.path_to_searchindex_js = "searchindex-904e330c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-d9322cbf.js"></script>
@@ -33451,9 +33451,9 @@ or an action is a reviewed change to <code>xtask/src/workflows.rs</code>.</p>
 <li>Rust caches are written only from <code>main</code> (<code>save-if</code>, checked above), so PR
 builds, including forks, cannot poison them.</li>
 <li>Superseded PR runs are cancelled; pushes to <code>main</code> always finish.</li>
-<li>Every job has a <code>timeout-minutes</code> (30, or 60 for the test and coverage
-matrices and the weekly fuzz jobs, or 90 for <code>package</code>, which also runs
-the integration harness).</li>
+<li>Every job has a <code>timeout-minutes</code> (30 for fast checks, 60 for coverage
+and fuzz jobs, 120 for the test matrix, and 150 for <code>package</code>, which
+also runs the integration harness).</li>
 <li>CI sets <code>CARGO_TERM_COLOR=always</code>, <code>CARGO_INCREMENTAL=0</code> and
 <code>RUST_BACKTRACE=1</code>.</li>
 <li>Every Cargo command uses <code>--locked</code>, so CI builds exactly <code>Cargo.lock</code>.
