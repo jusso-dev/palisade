@@ -89,7 +89,7 @@ md-5 = { version = "0.11.0", default-features = false }
 # default features but `with-alloc` (a heap-allocated inflate state).
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 # Portable PDF bytes for baseline drift exports.
-pdf-writer = { version = "0.15.0", default-features = false }
+pdf-writer = { version = "0.16.0", default-features = false }
 proc-macro2 = { version = "1.0.107", default-features = false }
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 quick-xml = { version = "0.42.0", default-features = false }
