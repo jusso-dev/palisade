@@ -481,7 +481,7 @@
 <a href=#481 id=481 data-nosnippet>481</a>
 <a href=#482 id=482 data-nosnippet>482</a><span class="doccomment">/// Server-side in-memory store for compatibility-mode policies, grants, and
 <a href=#483 id=483 data-nosnippet>483</a>/// non-compliant audit events.
-<a href=#484 id=484 data-nosnippet>484</a></span><span class="attr">#[derive(Clone, Debug, Default)]
+<a href=#484 id=484 data-nosnippet>484</a></span><span class="attr">#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 <a href=#485 id=485 data-nosnippet>485</a></span><span class="kw">pub struct </span>SessionAdminStore {
 <a href=#486 id=486 data-nosnippet>486</a>    policies: BTreeMap&lt;String, CompatPolicies&gt;,
 <a href=#487 id=487 data-nosnippet>487</a>    sessions: BTreeMap&lt;String, SessionAdminGrant&gt;,

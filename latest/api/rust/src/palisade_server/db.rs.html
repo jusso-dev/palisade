@@ -383,7 +383,7 @@
 <a href=#383 id=383 data-nosnippet>383</a>    <span class="doccomment">/// The value of [`TENANT_SETTING`]: a Postgres `uuid[]` literal. UUIDs
 <a href=#384 id=384 data-nosnippet>384</a>    /// format as hex digits and hyphens only, so the literal needs no
 <a href=#385 id=385 data-nosnippet>385</a>    /// escaping; it is passed as a bound parameter anyway.
-<a href=#386 id=386 data-nosnippet>386</a>    </span><span class="kw">fn </span>setting_value(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; String {
+<a href=#386 id=386 data-nosnippet>386</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>setting_value(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; String {
 <a href=#387 id=387 data-nosnippet>387</a>        <span class="kw">let </span>inner: Vec&lt;String&gt; = <span class="self">self</span>.<span class="number">0</span>.iter().map(Uuid::to_string).collect();
 <a href=#388 id=388 data-nosnippet>388</a>        <span class="macro">format!</span>(<span class="string">"{{{}}}"</span>, inner.join(<span class="string">","</span>))
 <a href=#389 id=389 data-nosnippet>389</a>    }

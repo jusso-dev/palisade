@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-01b8199f.js";
+            window.path_to_searchindex_js = "searchindex-03d456ea.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-d9322cbf.js"></script>
+        <script src="toc-05430a2a.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -17867,6 +17867,8 @@ as warnings and ignored, so variables meant for other Palisade components do not
 <tr><td><code>database.auto_migrate</code></td><td>on if <code>[database.migration]</code> is set</td><td>Apply pending migrations at start</td></tr>
 <tr><td><code>database.migration.user</code></td><td>none</td><td>The <strong>migration</strong> role, which owns the schema</td></tr>
 <tr><td><code>database.migration.password_file</code></td><td>none</td><td>A secret file holding its password</td></tr>
+<tr><td><code>management.kek_file</code></td><td>required by <code>serve</code> with <code>[database]</code></td><td>The 32-byte key that encrypts secrets in stored management state, as hex or base64 text. A secret file. Back it up: without it the server does not start</td></tr>
+<tr><td><code>management.previous_kek_file</code></td><td>none</td><td>The key before a rotation. Remove it after one start</td></tr>
 <tr><td><code>clock.ntp_servers</code></td><td>none</td><td>NTP servers for the clock health check, as <code>host</code>, <code>host:port</code>, <code>IPv4[:port]</code> or <code>[IPv6][:port]</code>, at most 8. In an environment variable, comma-separated. Empty: the clock is not checked and <code>serve</code> warns</td></tr>
 <tr><td><code>clock.max_offset_ms</code></td><td><code>1000</code></td><td>Largest offset from NTP before health reports <code>clock_offset</code>, 1 to 3600000</td></tr>
 <tr><td><code>clock.check_interval_secs</code></td><td><code>64</code></td><td>16 to 86400</td></tr>
@@ -18129,13 +18131,14 @@ finish their in-flight requests and close (HTTP/1.1 after the current response, 
 GOAWAY). If any remain after <code>shutdown.grace_secs</code>, they are dropped. The process exits <code>0</code>
 either way. A second signal during the drain exits <code>1</code> immediately.</p>
 <h2 id="not-here-yet"><a class="header" href="#not-here-yet">Not here yet</a></h2>
-<p><strong>Management state is not saved.</strong> Changes made through the console or the management API live in
-memory until the process stops: users, passwords and MFA enrolments, roles and bindings, tenants,
-groups, policies and drafts, deployments, lockdowns, approvals, exceptions, override codes, branding
-and message templates. Only the admin audit log is written to Postgres. At startup the server reads
-tenants, users, roles and bindings from the database, so a restart also undoes security changes: a
-disabled account or a removed role comes back, and MFA enrolled through the console is forgotten.
-<code>serve</code> logs <code>server.management_state_not_persisted</code> as a reminder.</p>
+<p><strong>Some management state is not saved.</strong> What administrators change is stored in Postgres
+(<a href="#management-state-storage">design</a>), except alert rules and incidents, ticketing
+connectors, chat account links, OTLP export settings, SIEM export jobs, the webhook delivery queue,
+the code-signing CA, OAuth signing keys, evidence packs and the elevation event log. Those are lost
+when the process stops, and each replica has its own. <code>serve</code> lists them as <code>not_stored</code> at startup.
+Without a <code>[database]</code> section nothing is saved.</p>
+<p><strong>The console does not show the enrolled fleet.</strong> Its list of computers and its execution events stay
+empty in production, and starting a deployment records it without sending a policy to agents.</p>
 <p>Tracked in <a href="https://github.com/jusso-dev/palisade/issues/126">#126</a> unless noted:
 <code>create-admin</code>, <code>backup</code> and <code>restore</code> subcommands (also
 <a href="https://github.com/jusso-dev/palisade/issues/138">#138</a>); <code>/version</code> with git SHA and schema
@@ -20486,6 +20489,111 @@ detach stress and simulated agent crash/restart loops.</li>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/minifilter-driver.md"><code>docs/architecture/minifilter-driver.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="management-state-storage"><a class="header" href="#management-state-storage">Management state storage</a></h1>
+<p>How the server keeps what administrators change, for
+<a href="#0023-management-state-storage">ADR 0023</a>. The code is in
+<code>crates/palisade-server/src/mgmt/persist.rs</code> and <code>tracked.rs</code>.</p>
+<h2 id="the-parts"><a class="header" href="#the-parts">The parts</a></h2>
+<ul>
+<li>The <strong>stores</strong> in <code>MgmtState</code> hold users, roles, policies and the rest in maps in memory, as
+before. Handlers read and change them.</li>
+<li><code>Tracked&lt;T&gt;</code> replaces their <code>Mutex&lt;T&gt;</code>. It counts how often its content was borrowed for writing.</li>
+<li>Each store lists its maps in <code>parts()</code>: the name of the kind, which tenant owns an entry, and
+whether its documents may be stored readable.</li>
+<li><code>persist::layer</code> is the middleware that connects the stores to the database.</li>
+</ul>
+<h2 id="making-a-change"><a class="header" href="#making-a-change">Making a change</a></h2>
+<p>For every request that is not a <code>GET</code>, <code>HEAD</code> or <code>OPTIONS</code>:</p>
+<ol>
+<li>Read the whole body, so that a slow client holds up nobody.</li>
+<li>Begin a transaction and lock the one row of <code>palisade.mgmt_head</code>. This orders changes across every
+server.</li>
+<li>If the version in that row is newer than this server's copy, load the objects changed since.</li>
+<li>Run the handler. It authenticates, authorises and changes the stores as usual. Its audit records
+are appended in this transaction.</li>
+<li>For each store that was borrowed for writing, compare its objects with the last saved hashes, and
+write the ones that differ under a new version.</li>
+<li>Commit. Then send live events and forward the audit records, and answer the client.</li>
+</ol>
+<p>The handler runs in its own task, so a client that disconnects does not stop it half way. If it
+answers 500 or 503, or panics, or the commit fails, nothing is kept: the transaction rolls back and
+the copy in memory is loaded again before it is next used. If the connection is lost during the
+commit, the reload finds out whether it happened.</p>
+<p>A few handlers hash a password or wait for another system: signing in, connection tests and
+synchronisation. They run without the lock and save when they finish. If another server changed the
+same object meanwhile, the client gets 409 and tries again.</p>
+<p>Changes made outside requests, such as last-activity times and job progress, are saved every five
+seconds and at shutdown.</p>
+<h2 id="staying-in-step"><a class="header" href="#staying-in-step">Staying in step</a></h2>
+<p>A read compares the version in <code>mgmt_head</code> with its copy, which is one small query, and catches up if
+they differ. A session revoked on one server is refused by the next request on any other.</p>
+<p>A notification channel could avoid some of these queries, but a missed message would leave a disabled
+account working, so the check stays.</p>
+<h2 id="tables"><a class="header" href="#tables">Tables</a></h2>
+<p>Migration <code>0050</code> adds three:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Table</th><th>Holds</th><th>Row-level security</th></tr>
+</thead>
+<tbody>
+<tr><td><code>mgmt_object</code></td><td>One row per object: tenant, kind, key, version, and the document as <code>doc</code> (readable) or <code>sealed</code> (encrypted). A deleted object stays as a marker without a document, so that other servers see the deletion.</td><td>Yes</td></tr>
+<tr><td><code>mgmt_head</code></td><td>The version of the last change</td><td>No, it holds one number</td></tr>
+<tr><td><code>tenant_index</code></td><td>The IDs of all tenants, kept by a trigger on <code>tenant</code></td><td>No, it holds IDs only</td></tr>
+</tbody>
+</table>
+</div>
+<p>The other management tables of migration <code>0046</code> stay unused, except that <code>create-admin</code> writes the
+first account, role and binding there. The server takes those over the next time it starts.</p>
+<p>A document has a <code>format</code>. A server that meets a newer one than it knows does not start.</p>
+<h2 id="secrets-1"><a class="header" href="#secrets-1">Secrets</a></h2>
+<p>Documents are encrypted with <code>EncryptedField</code> (AES-256-GCM, one key per row), under the key in
+<code>management.kek_file</code>. A kind is stored readable only if its store says so, so a kind someone forgets
+to classify is encrypted. Fields that hold a secret refuse to serialise except for storage, so they
+cannot reach an API response.</p>
+<p>To rotate the key, set <code>management.kek_file</code> to the new key and <code>management.previous_kek_file</code> to the
+old one, and restart. The server encrypts everything again at startup. Then remove the old setting.
+With several replicas, stop the others first: they cannot read objects under the new key.</p>
+<h2 id="what-is-not-stored-yet"><a class="header" href="#what-is-not-stored-yet">What is not stored yet</a></h2>
+<p><code>serve</code> logs this list as <code>not_stored</code>, and it is lost at a restart:</p>
+<ul>
+<li>Alert rules and incidents, SIEM export jobs, OTLP export settings, the webhook delivery queue</li>
+<li>Ticketing connectors, chat account links</li>
+<li>The code-signing CA, OAuth signing keys, evidence packs, the elevation event log</li>
+</ul>
+<p>Until these are stored, two replicas also hold different copies of them.</p>
+<h2 id="limits-1"><a class="header" href="#limits-1">Limits</a></h2>
+<ul>
+<li><strong>Measured small only.</strong> Between two VMs with a nearly empty installation, a read took 1.4 ms and a
+change 4.8 ms at the median. Large tenants are not measured.</li>
+<li><strong>Large tenants.</strong> Finding what changed serialises every object of a touched kind. The cost of one
+change grows with the number of those objects, not with the size of the installation. Closed
+approvals and old sessions are not pruned yet.</li>
+<li><strong>One change at a time.</strong> Changes across the whole installation run in order.</li>
+</ul>
+<h2 id="the-console-is-not-connected-to-the-fleet"><a class="header" href="#the-console-is-not-connected-to-the-fleet">The console is not connected to the fleet</a></h2>
+<p>A separate piece of work: in a production server nothing fills the console's list of computers or its
+execution events, and starting a deployment in the console only records it. Enrolled devices, their
+events and the policy bundles they receive are handled by the enrolment service, which the management
+code does not call.</p>
+<p>When that is connected, computers and events should be read from the enrolment service's tables and
+not copied into management state. A deployment ring should publish its bundle in the transaction of
+the change that advances it.</p>
+<h2 id="tests-2"><a class="header" href="#tests-2">Tests</a></h2>
+<p><code>crates/palisade-server/tests/postgres/mgmt_state.rs</code>, against a real database:</p>
+<ul>
+<li>After a kill, a new server has every object the old one had, and the session still works.</li>
+<li>A sign-out on one server ends the session on the other. Twenty changes made on two servers at once
+all succeed, and both end with the same state.</li>
+<li>When the audit insert or the state insert fails, the client gets 503 and neither is kept.</li>
+<li>Without the database, reads and changes are refused.</li>
+<li>Damaged documents and a wrong key stop startup. A rotated key works.</li>
+<li>A TOTP secret does not appear in the stored rows.</li>
+</ul>
+<p><code>every_field_is_classified</code> in <code>mgmt/mod.rs</code> fails when a new store is neither stored nor listed.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/management-state-storage.md"><code>docs/architecture/management-state-storage.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="architecture-decision-records"><a class="header" href="#architecture-decision-records">Architecture decision records</a></h1>
 <p>This directory holds Palisade's architecture decision records (ADRs). Each ADR records one
 significant design decision: its context, the options considered, the choice and its
@@ -20524,6 +20632,7 @@ consequences, including its security impact.</p>
 <tr><td><a href="#0020-tuf-style-update-metadata-and-release-signing">0020</a></td><td>TUF-style update metadata and release signing</td><td>accepted</td></tr>
 <tr><td><a href="#0021-protected-process-light-and-early-launch-antimalware">0021</a></td><td>Protected process light and early-launch antimalware</td><td>proposed</td></tr>
 <tr><td><a href="#0022-osquery-as-a-server-side-companion-never-in-the-agent">0022</a></td><td>osquery as a server-side companion, never in the agent</td><td>proposed</td></tr>
+<tr><td><a href="#0023-management-state-storage">0023</a></td><td>Management state storage</td><td>proposed</td></tr>
 </tbody>
 </table>
 </div>
@@ -23678,6 +23787,113 @@ outbound requests, and every query is audited. The agent's attack surface is unc
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/adr/0022-osquery-companion-boundary.md"><code>docs/adr/0022-osquery-companion-boundary.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="0023-management-state-storage"><a class="header" href="#0023-management-state-storage">0023. Management state storage</a></h1>
+<ul>
+<li>Status: proposed</li>
+<li>Date: 2026-12-22</li>
+<li>Deciders: Palisade maintainer</li>
+</ul>
+<h2 id="context-22"><a class="header" href="#context-22">Context</a></h2>
+<p>Everything an administrator changed through the console or the management API lived in the memory of
+one server process. Only the admin audit log was written to Postgres. The tables for the rest
+existed (migration <code>0046</code>), and startup read four of them, but nothing wrote them.</p>
+<ul>
+<li><strong>A restart undid security changes.</strong> A disabled account worked again, a removed role came back,
+and MFA enrolled through the console was forgotten, so a password alone signed in.</li>
+<li><strong>Two servers disagreed.</strong> The Kubernetes manifest runs two replicas and the cloud template scales
+to five. Each had its own users, sessions and policies.</li>
+<li><strong>The audit log could be wrong.</strong> The change was made first and the record written afterwards, in a
+separate transaction that most handlers did not check.</li>
+<li><strong>One-time codes could repeat.</strong> Override counters and the keys behind response codes started again
+after a restart.</li>
+</ul>
+<p><a href="#0016-server-database-tenant-isolation-and-tenant-scope-binding">ADR 0016</a> already chose Postgres with row-level security.
+This ADR decides how the management stores use it. The detail is in the
+<a href="#management-state-storage">design document</a>.</p>
+<h2 id="decision-drivers-22"><a class="header" href="#decision-drivers-22">Decision drivers</a></h2>
+<ol>
+<li>A change that was acknowledged survives a crash, and one that failed leaves no trace.</li>
+<li>Every server applies a security change from the next request.</li>
+<li>A change and its audit record are stored together or not at all.</li>
+<li>It is hard to add state that is silently not saved. That is how this gap arose.</li>
+<li>The tested rules in about 35 stores, called from about 250 write routes, are not rewritten.</li>
+</ol>
+<h2 id="considered-options-22"><a class="header" href="#considered-options-22">Considered options</a></h2>
+<ol>
+<li><strong>Each store queries Postgres directly.</strong> The usual design, with no copy in memory to go stale.
+It rewrites every store as async SQL (drivers 4 and 5): each new field needs a column, a read and
+a write, and forgetting one fails silently.</li>
+<li><strong>Memory as a checked copy, saved around each request.</strong> Middleware opens one transaction for a
+request that can change state, runs the existing handler, and writes whatever objects it changed.
+A version number tells every server when its copy is old. It meets all five drivers. It costs a
+small query per request, memory for the state, and changes that run one at a time.</li>
+<li><strong>Save the whole state periodically.</strong> Little work, but a crash loses recent changes and two
+servers overwrite each other (drivers 1 and 2).</li>
+<li><strong>Rebuild state from the audit log.</strong> No new tables, but the log is redacted by design, so
+passwords, secrets and full documents are not in it.</li>
+</ol>
+<h2 id="decision-22"><a class="header" href="#decision-22">Decision</a></h2>
+<p>Option 2.</p>
+<ul>
+<li><strong>One transaction per change.</strong> Middleware around every management and console route takes a lock in
+Postgres, catches up with other servers, runs the handler, and commits what it changed together
+with its audit records. The client gets the answer after the commit. If anything fails, the client
+gets 503 and the copy in memory is loaded again.</li>
+<li><strong>Stores report changes by themselves.</strong> Their lock notices when its content is borrowed for
+writing, so no store or handler has to remember to save.</li>
+<li><strong>Every request checks the version</strong> and catches up first if its copy is behind. If the database
+cannot be reached, management requests are refused.</li>
+<li><strong>One table of documents</strong>, <code>palisade.mgmt_object</code>, holds every kind of object. Tenants are also
+rows of <code>palisade.tenant</code>, which other tables reference.</li>
+<li><strong>Documents are encrypted unless their kind is marked readable</strong>, with the row envelope of #227
+under <code>management.kek_file</code>. <code>serve</code> does not start with a database and without that file.</li>
+<li><strong>Every field of <code>MgmtState</code> is classified</strong> as stored, not state, or not stored yet. A test fails
+for one that is not.</li>
+</ul>
+<p>This stays <code>proposed</code> until the maintainer has two more results, gathered from a trial installation: the
+time of a change in a tenant with 10,000 users and 50,000 approvals, and two replicas serving the same
+console. If a change there takes longer than 250 ms at the 99th percentile, the largest stores move to
+option 1.</p>
+<h2 id="consequences-22"><a class="header" href="#consequences-22">Consequences</a></h2>
+<h3 id="positive-22"><a class="header" href="#positive-22">Positive</a></h3>
+<ul>
+<li>Restarts, upgrades and extra replicas stop changing who can do what.</li>
+<li>Handlers and store rules stay as they are, and a new field in a stored object is saved without more
+code.</li>
+<li>The audit log and the state cannot disagree.</li>
+</ul>
+<h3 id="negative-22"><a class="header" href="#negative-22">Negative</a></h3>
+<ul>
+<li>Management depends on the database being up. Agents keep enforcing their cached policy.</li>
+<li>Changes run one at a time across the installation. Reads do not wait for them.</li>
+<li>A change writes only the objects that differ, but finds them by serialising every object of the
+kinds it touched, so its cost grows with the number of those objects.</li>
+<li>The database does not check the documents, and reports over readable ones need JSON queries.</li>
+<li>Operators must create, back up and rotate one more key. Without it the server does not start.</li>
+<li>Some stores are not covered yet. <code>serve</code> logs which; the design document lists them.</li>
+</ul>
+<h2 id="security-impact-22"><a class="header" href="#security-impact-22">Security impact</a></h2>
+<p>This closes the failures above, which let a restart bypass account disabling, role removal and MFA.
+Authorisation runs after catching up, so a right removed on one server cannot be used on another.
+Failure is closed: without the database nobody signs in or changes anything, including the
+break-glass account, whose recovery path is restoring the database. Stored state that does not parse
+or decrypt stops startup, where it used to become the defaults.</p>
+<p>The database becomes a more valuable target (TB-06). It now holds accounts, sessions and integration
+secrets. A stolen backup does not reveal them without the key file, and session tokens are only
+stored as hashes. Each encrypted value is bound to its tenant, kind and key, so moving one to another
+row makes it unreadable. As ADR 0016 says, a compromised server can still reach every tenant.</p>
+<p><code>palisade.tenant_index</code> lists tenant IDs without row-level security, because the server must find its
+tenants before it can set a scope. It holds nothing else.</p>
+<h2 id="links-22"><a class="header" href="#links-22">Links</a></h2>
+<ul>
+<li>Design: <a href="#management-state-storage">management state storage</a></li>
+<li>Builds on <a href="#0016-server-database-tenant-isolation-and-tenant-scope-binding">ADR 0016</a> and
+<a href="#0017-cryptographic-algorithms-libraries-and-aead-nonces">ADR 0017</a></li>
+<li>Issues #126, #127, #128, #132, #227</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/adr/0023-management-state-storage.md"><code>docs/adr/0023-management-state-storage.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="security"><a class="header" href="#security">Security</a></h1>
 <ul>
 <li><a href="#palisade-threat-model-and-security-architecture">Threat model</a>: the STRIDE threat model, data-flow diagrams,
@@ -26377,6 +26593,7 @@ set) secrets also fail closed.</li>
 <tr><td>Database runtime &amp; migration passwords</td><td><code>database.password_file</code> / <code>PALISADE_DATABASE__PASSWORD_FILE</code></td><td>Two database roles during switchover</td><td>90 days, or on operator departure</td></tr>
 <tr><td>Server TLS private key</td><td><code>tls.key_file</code> / <code>PALISADE_TLS__KEY_FILE</code> (mode <code>0600</code>)</td><td>New leaf certificate signed by active issuing CA; reload listeners</td><td>Yearly (or per CA policy)</td></tr>
 <tr><td>Encrypted <code>FileSigner</code> key passphrase</td><td>Passphrase file (<code>0600</code>)</td><td>Re-seal the <code>PLSK</code> file with a fresh salt and passphrase</td><td>Yearly, or on operator departure</td></tr>
+<tr><td>Management state key</td><td><code>management.kek_file</code> / <code>PALISADE_MANAGEMENT__KEK_FILE</code> (mode <code>0600</code>)</td><td><code>management.previous_kek_file</code>; the server encrypts everything again at startup</td><td>Yearly, or on suspected leak</td></tr>
 <tr><td>Row-encryption KEK <em>(planned integration)</em></td><td><code>KekProvider</code> (HSM / KMS / sealed key)</td><td>Multi-version <code>KekProvider</code> + background <code>EncryptedField::rewrap</code></td><td>Yearly, or before 2^32 wraps (ADR 0017)</td></tr>
 <tr><td>Admin API tokens (<code>pal_&lt;env&gt;_&lt;id&gt;_...</code>) <em>(planned integration)</em></td><td>Stored as SHA-256 hash only</td><td>Issue replacement token, update caller, revoke old token</td><td>90 days (set <code>expires_at</code>)</td></tr>
 <tr><td>Registration-code pepper <em>(planned integration)</em></td><td>Secret file (<code>0600</code>)</td><td>Issue fresh registration codes after rotation; revoke old codes</td><td>On suspected leak</td></tr>
@@ -28345,6 +28562,7 @@ addressed. Wording is summarised; the ISM itself is authoritative.</p>
 <tr><td><a href="#palisade-on-microsoft-azure--operations-runbook">Operations Runbook</a></td><td>Day-2 operations: Log Analytics KQL queries, TLS / Issuing CA / DB password rotation, private PostgreSQL maintenance via Azure Bastion, <code>migrate verify</code> &amp; <code>audit verify</code> hash-chain checks, scaling, restore drills, and teardown</td></tr>
 <tr><td><a href="#microsoft-entra-id-authentication-and-break-glass-governance">Microsoft Entra ID Authentication</a></td><td>Enterprise SSO (OIDC / SAML 2.0) integration blueprint, Conditional Access, phishing-resistant MFA, break-glass local Super Admin (<code>create-admin</code>), and group-to-RBAC role mapping</td></tr>
 <tr><td><a href="#first-run-admin-bootstrap-azure">First-Run Admin Bootstrap</a></td><td>PostgreSQL <code>bootstrap.sql</code> two-role creation, <code>migrate up</code>, <code>create-admin</code> break-glass setup, initial tenant/group seeding, Windows agent enrolment hygiene, and lock-down verification</td></tr>
+<tr><td><a href="#palisade-on-windows-virtual-machines-in-azure">Windows VM walkthrough</a></td><td><code>palisade-server</code> on a Windows Server 2025 VM, used from a second one, with screenshots of a run: set-up, a policy, a killed server, and what survives</td></tr>
 <tr><td><a href="#palisade-on-microsoft-azure--architecture-diagrams">Architecture Diagrams</a></td><td>Editable 7-page <code>.drawio</code> source (<code>palisade-azure.drawio</code>), deterministic Python generator (<code>build_drawio.py</code>), and exported SVG / 2x PNG figures</td></tr>
 </tbody>
 </table>
@@ -29065,6 +29283,8 @@ palisade-server migrate verify --config /etc/palisade/jump-owner.toml
 </code></pre>
 <p><code>migrate verify</code> checks every migration SHA-384 checksum, verifies <code>FORCE ROW LEVEL SECURITY</code> and <code>tenant_id</code> foreign keys on every tenant-owned table, and confirms <code>palisade_app</code> cannot bypass RLS.</p>
 <h2 id="step-3-create-the-initial-break-glass-super-admin"><a class="header" href="#step-3-create-the-initial-break-glass-super-admin">Step 3: Create the initial break-glass Super Admin</a></h2>
+<p>On a new installation, <code>--tenant</code> is an ID you choose (a UUIDv7). <code>create-admin</code> creates the root
+tenant with it. Later, use the ID of an existing tenant.</p>
 <p>Write a 24+ character password to a <code>0600</code> temporary file (never pass passwords on command-line arguments) and run <code>create-admin</code>:</p>
 <pre><code class="language-bash">umask 077
 openssl rand -base64 24 &gt; /tmp/breakglass-admin.pw
@@ -29090,6 +29310,129 @@ shred -u /tmp/breakglass-admin.pw 2&gt;/dev/null || rm -f /tmp/breakglass-admin.
 </ol>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/azure/first-run-admin-bootstrap.md"><code>docs/azure/first-run-admin-bootstrap.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="palisade-on-windows-virtual-machines-in-azure"><a class="header" href="#palisade-on-windows-virtual-machines-in-azure">Palisade on Windows virtual machines in Azure</a></h1>
+<p>How to run <code>palisade-server</code> on a Windows Server VM and use it from another one, with screenshots of
+a run on 22 December 2026. Use it for a trial or a small installation. For production, prefer the
+<a href="#palisade-on-microsoft-azure--deployment-guide">container deployment</a>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th>Server</th><th>Client</th></tr>
+</thead>
+<tbody>
+<tr><td>Name and address</td><td><code>pal-server</code>, 10.20.0.10</td><td><code>pal-client</code>, 10.20.0.20</td></tr>
+<tr><td>System</td><td>Windows Server 2025 Datacenter: Azure Edition</td><td>The same</td></tr>
+<tr><td>Runs</td><td><code>palisade-server</code>, PostgreSQL 17</td><td>Microsoft Edge</td></tr>
+</tbody>
+</table>
+</div>
+<p>Both VMs are <code>Standard_D4as_v5</code> in one virtual network. The network security group lets the network
+reach ports 8443 (console) and 8444 (agents) on the server, and denies all other inbound traffic. A
+private DNS zone gives the server the names <code>console.palisade.internal</code> and
+<code>agents.palisade.internal</code>.</p>
+<h2 id="set-up-the-server"><a class="header" href="#set-up-the-server">Set up the server</a></h2>
+<ol>
+<li>
+<p><strong>Install PostgreSQL 16 or later</strong> as a Windows service. The PostgreSQL binaries need the Visual
+C++ runtime.</p>
+</li>
+<li>
+<p><strong>Create the certificates and secrets</strong> on a machine with Bash and OpenSSL, and copy the files
+that <code>server.toml</code> names to <code>C:\Palisade</code>:</p>
+<pre><code class="language-bash">./deploy/scripts/bootstrap-pki.sh --out-dir ./palisade-secrets \
+  --admin-host console.palisade.internal --agent-host agents.palisade.internal
+</code></pre>
+<p>Back up <code>secrets/management-kek.key</code>. The server cannot read its stored state without it.</p>
+</li>
+<li>
+<p><strong>Restrict the secret files</strong> to SYSTEM and Administrators
+(<a href="#secret-files">rules</a>):</p>
+<pre><code class="language-powershell">icacls C:\Palisade\secrets /setowner "*S-1-5-32-544" /T
+icacls C:\Palisade\secrets /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+</code></pre>
+</li>
+<li>
+<p><strong>Create the database roles</strong> with
+<a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/sql/bootstrap.sql"><code>bootstrap.sql</code></a>, and set their passwords.</p>
+</li>
+<li>
+<p><strong>Write <code>server.toml</code>.</strong> Start from
+<a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/config/server.example.toml"><code>server.example.toml</code></a> and use Windows
+paths in single quotes, such as <code>kek_file = 'C:\Palisade\secrets\management-kek.key'</code>.</p>
+</li>
+<li>
+<p><strong>Create the schema and the first administrator.</strong> On a new installation, <code>--tenant</code> is an ID you
+choose (a UUIDv7), and it becomes the root tenant:</p>
+<pre><code class="language-powershell">.\palisade-server.exe migrate up -c server.toml
+.\palisade-server.exe create-admin -c server.toml --tenant 01950000-0000-7000-8000-000000000001 `
+  --username breakglass-admin --email secops@corp.example --password-file secrets\breakglass.password
+</code></pre>
+<p>Delete the password file afterwards.</p>
+</li>
+<li>
+<p><strong>Start it with Windows.</strong> <code>palisade-server</code> does not register itself as a Windows service. This
+run used a scheduled task that starts at boot as SYSTEM and runs
+<code>palisade-server.exe serve -c C:\Palisade\server.toml</code>. Allow ports 8443 and 8444 in the Windows
+firewall.</p>
+</li>
+</ol>
+<p>The client only needs to trust the root certificate, <code>tls/root-ca.crt</code>, in the machine's Trusted Root
+store.</p>
+<h2 id="what-the-run-showed"><a class="header" href="#what-the-run-showed">What the run showed</a></h2>
+<h3 id="the-server-serves-the-other-machine"><a class="header" href="#the-server-serves-the-other-machine">The server serves the other machine</a></h3>
+<p>PostgreSQL and <code>palisade-server</code> run on <code>pal-server</code>, and the console connection comes from
+<code>pal-client</code>.</p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/azure-windows/server-before.png" alt="PowerShell on the server VM: the PostgreSQL service, the palisade-server process, its ports, and a connection from 10.20.0.20"></p>
+<h3 id="an-administrator-signs-in-and-publishes-a-policy"><a class="header" href="#an-administrator-signs-in-and-publishes-a-policy">An administrator signs in and publishes a policy</a></h3>
+<p>From Edge on <code>pal-client</code>, over a trusted TLS connection:</p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/azure-windows/client-01-sign-in.png" alt="The sign-in page in Edge on the client VM"></p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/azure-windows/client-02-dashboard.png" alt="The dashboard after signing in"></p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/azure-windows/client-03-policy-published.png" alt="A policy with one publisher rule, published as revision 1"></p>
+<p>The administrator also turned on MFA for the account.</p>
+<h3 id="the-server-is-killed-and-started-again"><a class="header" href="#the-server-is-killed-and-started-again">The server is killed and started again</a></h3>
+<p><code>Stop-Process -Force</code> ends the process without a clean shutdown. The new process has a new ID. The
+audit log is complete and its hash chain is valid.</p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/azure-windows/server-crash.png" alt="PowerShell on the server VM: the process is killed, started again, and the audit chain verifies"></p>
+<h3 id="nothing-was-lost"><a class="header" href="#nothing-was-lost">Nothing was lost</a></h3>
+<p>The browser was not signed out, and the policy is there:</p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/azure-windows/client-04-policy-after-server-killed.png" alt="The same policy after the restart, in the same browser session"></p>
+<p>So is the record of who did what:</p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/azure-windows/client-05-audit-log.png" alt="The admin audit log with the sign-in, the policy changes and the MFA enrolment"></p>
+<p>After signing out, the password alone is not enough, because the server still knows about MFA:</p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/azure-windows/client-06-password-alone-refused.png" alt="The sign-in page refuses a password without an authenticator code"></p>
+<p>With the code, the administrator is back:</p>
+<p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/screenshots/azure-windows/client-07-signed-in-with-mfa.png" alt="The policy list after signing in with the password and the code"></p>
+<h3 id="the-browser-test-suite-passes"><a class="header" href="#the-browser-test-suite-passes">The browser test suite passes</a></h3>
+<p>The <a href="#end-to-end-user-journeys--console-walkthrough">user-journey suite</a> ran in Edge on <code>pal-client</code> against this server, as a
+second administrator made with <code>create-admin</code>. All 14 journeys passed, in two runs. Journey 14, which
+needs sample approvals, was left out. In an earlier run, the first journey timed out waiting for the
+first page in a new Edge profile.</p>
+<p>Requests from <code>pal-client</code>, one after another over one connection, in milliseconds:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Request</th><th>Count</th><th>Median</th><th>99th percentile</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET /healthz</code>, which reads no state</td><td>200</td><td>1.1</td><td>5.2</td></tr>
+<tr><td><code>GET /api/v1/groups</code></td><td>200</td><td>1.4</td><td>5.2</td></tr>
+<tr><td><code>POST /api/v1/groups</code>, saved with its audit record</td><td>50</td><td>4.8</td><td>9.3</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="what-this-run-does-not-show"><a class="header" href="#what-this-run-does-not-show">What this run does not show</a></h2>
+<ul>
+<li><strong>Agents.</strong> No agent was enrolled. The console does not show enrolled devices or their events yet,
+so its fleet figures are zero
+(<a href="#not-here-yet">known limits</a>).</li>
+<li><strong>A release build.</strong> The server was built for this run from the source of this change with the GNU
+Windows toolchain. Releases do not include a Windows server yet.</li>
+<li><strong>Production database security.</strong> PostgreSQL ran on the same machine without TLS. Across machines,
+keep <code>tls = "verify-full"</code>.</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/azure/windows-vm-walkthrough.md"><code>docs/azure/windows-vm-walkthrough.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="palisade-on-microsoft-azure--architecture-diagrams"><a class="header" href="#palisade-on-microsoft-azure--architecture-diagrams">Palisade on Microsoft Azure — Architecture Diagrams</a></h1>
 <p>Editable multi-page draw.io workbook (<code>palisade-azure.drawio</code>), deterministic Python generator (<code>build_drawio.py</code>), and exported SVG / 2x PNG figures styled in the Kelpie documentation palette (<code>#0f172a</code> navy, <code>#1d4ed8</code> action blue, <code>#b45309</code> warm amber) using official Microsoft Azure 2 icons (<code>img/lib/azure2/...</code>).</p>
@@ -29384,6 +29727,9 @@ kubectl -n palisade create secret docker-registry harbor-registry-pull \
 # PostgreSQL runtime &amp; bootstrap passwords (read from 0600 files)
 kubectl -n palisade create secret generic palisade-db-runtime \
   --from-file=password=./palisade-secrets/secrets/db-runtime.password
+# Encrypts the secrets in stored management state. Back this key up.
+kubectl -n palisade create secret generic palisade-management-kek \
+  --from-file=key=./palisade-secrets/secrets/management-kek.key
 kubectl -n palisade create secret generic palisade-db-admin \
   --from-file=admin-password=./palisade-secrets/secrets/pg-bootstrap-admin.password
 

@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-01b8199f.js";
+            window.path_to_searchindex_js = "../../searchindex-03d456ea.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-d9322cbf.js"></script>
+        <script src="../../toc-05430a2a.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -345,6 +345,8 @@ as warnings and ignored, so variables meant for other Palisade components do not
 <tr><td><code>database.auto_migrate</code></td><td>on if <code>[database.migration]</code> is set</td><td>Apply pending migrations at start</td></tr>
 <tr><td><code>database.migration.user</code></td><td>none</td><td>The <strong>migration</strong> role, which owns the schema</td></tr>
 <tr><td><code>database.migration.password_file</code></td><td>none</td><td>A secret file holding its password</td></tr>
+<tr><td><code>management.kek_file</code></td><td>required by <code>serve</code> with <code>[database]</code></td><td>The 32-byte key that encrypts secrets in stored management state, as hex or base64 text. A secret file. Back it up: without it the server does not start</td></tr>
+<tr><td><code>management.previous_kek_file</code></td><td>none</td><td>The key before a rotation. Remove it after one start</td></tr>
 <tr><td><code>clock.ntp_servers</code></td><td>none</td><td>NTP servers for the clock health check, as <code>host</code>, <code>host:port</code>, <code>IPv4[:port]</code> or <code>[IPv6][:port]</code>, at most 8. In an environment variable, comma-separated. Empty: the clock is not checked and <code>serve</code> warns</td></tr>
 <tr><td><code>clock.max_offset_ms</code></td><td><code>1000</code></td><td>Largest offset from NTP before health reports <code>clock_offset</code>, 1 to 3600000</td></tr>
 <tr><td><code>clock.check_interval_secs</code></td><td><code>64</code></td><td>16 to 86400</td></tr>
@@ -607,13 +609,14 @@ finish their in-flight requests and close (HTTP/1.1 after the current response, 
 GOAWAY). If any remain after <code>shutdown.grace_secs</code>, they are dropped. The process exits <code>0</code>
 either way. A second signal during the drain exits <code>1</code> immediately.</p>
 <h2 id="not-here-yet"><a class="header" href="#not-here-yet">Not here yet</a></h2>
-<p><strong>Management state is not saved.</strong> Changes made through the console or the management API live in
-memory until the process stops: users, passwords and MFA enrolments, roles and bindings, tenants,
-groups, policies and drafts, deployments, lockdowns, approvals, exceptions, override codes, branding
-and message templates. Only the admin audit log is written to Postgres. At startup the server reads
-tenants, users, roles and bindings from the database, so a restart also undoes security changes: a
-disabled account or a removed role comes back, and MFA enrolled through the console is forgotten.
-<code>serve</code> logs <code>server.management_state_not_persisted</code> as a reminder.</p>
+<p><strong>Some management state is not saved.</strong> What administrators change is stored in Postgres
+(<a href="../../docs/architecture/management-state-storage.html">design</a>), except alert rules and incidents, ticketing
+connectors, chat account links, OTLP export settings, SIEM export jobs, the webhook delivery queue,
+the code-signing CA, OAuth signing keys, evidence packs and the elevation event log. Those are lost
+when the process stops, and each replica has its own. <code>serve</code> lists them as <code>not_stored</code> at startup.
+Without a <code>[database]</code> section nothing is saved.</p>
+<p><strong>The console does not show the enrolled fleet.</strong> Its list of computers and its execution events stay
+empty in production, and starting a deployment records it without sending a policy to agents.</p>
 <p>Tracked in <a href="https://github.com/jusso-dev/palisade/issues/126">#126</a> unless noted:
 <code>create-admin</code>, <code>backup</code> and <code>restore</code> subcommands (also
 <a href="https://github.com/jusso-dev/palisade/issues/138">#138</a>); <code>/version</code> with git SHA and schema

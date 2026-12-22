@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-01b8199f.js";
+            window.path_to_searchindex_js = "../../searchindex-03d456ea.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-d9322cbf.js"></script>
+        <script src="../../toc-05430a2a.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -212,6 +212,8 @@ palisade-server migrate verify --config /etc/palisade/jump-owner.toml
 </code></pre>
 <p><code>migrate verify</code> checks every migration SHA-384 checksum, verifies <code>FORCE ROW LEVEL SECURITY</code> and <code>tenant_id</code> foreign keys on every tenant-owned table, and confirms <code>palisade_app</code> cannot bypass RLS.</p>
 <h2 id="step-3-create-the-initial-break-glass-super-admin"><a class="header" href="#step-3-create-the-initial-break-glass-super-admin">Step 3: Create the initial break-glass Super Admin</a></h2>
+<p>On a new installation, <code>--tenant</code> is an ID you choose (a UUIDv7). <code>create-admin</code> creates the root
+tenant with it. Later, use the ID of an existing tenant.</p>
 <p>Write a 24+ character password to a <code>0600</code> temporary file (never pass passwords on command-line arguments) and run <code>create-admin</code>:</p>
 <pre><code class="language-bash">umask 077
 openssl rand -base64 24 &gt; /tmp/breakglass-admin.pw
@@ -246,7 +248,7 @@ shred -u /tmp/breakglass-admin.pw 2&gt;/dev/null || rm -f /tmp/breakglass-admin.
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../../docs/azure/diagrams/index.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../../docs/azure/windows-vm-walkthrough.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -260,7 +262,7 @@ shred -u /tmp/breakglass-admin.pw 2&gt;/dev/null || rm -f /tmp/breakglass-admin.
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../../docs/azure/diagrams/index.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../../docs/azure/windows-vm-walkthrough.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

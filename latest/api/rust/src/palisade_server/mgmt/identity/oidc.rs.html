@@ -641,7 +641,7 @@
 <a href=#641 id=641 data-nosnippet>641</a>
 <a href=#642 id=642 data-nosnippet>642</a><span class="doccomment">/// Pending authorization state stored server-side between the redirect and
 <a href=#643 id=643 data-nosnippet>643</a>/// the callback (never in the browser).
-<a href=#644 id=644 data-nosnippet>644</a></span><span class="attr">#[derive(Debug, Clone)]
+<a href=#644 id=644 data-nosnippet>644</a></span><span class="attr">#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 <a href=#645 id=645 data-nosnippet>645</a></span><span class="kw">pub struct </span>PendingAuth {
 <a href=#646 id=646 data-nosnippet>646</a>    <span class="doccomment">/// Connection ID.
 <a href=#647 id=647 data-nosnippet>647</a>    </span><span class="kw">pub </span>connection_id: String,

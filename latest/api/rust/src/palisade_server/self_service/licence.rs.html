@@ -94,7 +94,7 @@
 <a href=#94 id=94 data-nosnippet>94</a>    </span><span class="kw">pub </span>assignees: Vec&lt;Seat&gt;,
 <a href=#95 id=95 data-nosnippet>95</a>}
 <a href=#96 id=96 data-nosnippet>96</a>
-<a href=#97 id=97 data-nosnippet>97</a><span class="attr">#[derive(Debug, Default)]
+<a href=#97 id=97 data-nosnippet>97</a><span class="attr">#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 <a href=#98 id=98 data-nosnippet>98</a></span><span class="kw">struct </span>Pool {
 <a href=#99 id=99 data-nosnippet>99</a>    <span class="doccomment">/// `None` for unlimited.
 <a href=#100 id=100 data-nosnippet>100</a>    </span>total: <span class="prelude-ty">Option</span>&lt;u32&gt;,
@@ -103,7 +103,7 @@
 <a href=#103 id=103 data-nosnippet>103</a>
 <a href=#104 id=104 data-nosnippet>104</a><span class="doccomment">/// Seat assignments for every item in one tenant. Every operation holds
 <a href=#105 id=105 data-nosnippet>105</a>/// the ledger lock for its whole check-and-update.
-<a href=#106 id=106 data-nosnippet>106</a></span><span class="attr">#[derive(Debug, Default)]
+<a href=#106 id=106 data-nosnippet>106</a></span><span class="attr">#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 <a href=#107 id=107 data-nosnippet>107</a></span><span class="kw">pub struct </span>SeatLedger {
 <a href=#108 id=108 data-nosnippet>108</a>    pools: Mutex&lt;BTreeMap&lt;String, Pool&gt;&gt;,
 <a href=#109 id=109 data-nosnippet>109</a>}
