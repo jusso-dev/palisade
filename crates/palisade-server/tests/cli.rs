@@ -527,19 +527,10 @@ fn serve_logs_json_and_exits_zero_on_sigterm() {
     assert!(all.contains("shutdown complete"), "{all}");
 }
 
-fn write_secret_file(path: &std::path::Path, content: &str) {
-    std::fs::write(path, content).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-}
-
 #[test]
 fn check_config_rejects_database_without_management_kek_file() {
     let pki = pki("cli-no-kek", &["localhost"]);
-    write_secret_file(&pki.dir.join("runtime.password"), "pw\n");
+    write_secret(&pki.dir.join("runtime.password"), "pw\n");
     let path = write_config(
         &pki,
         &config_body(
@@ -557,20 +548,20 @@ fn check_config_rejects_database_without_management_kek_file() {
 #[test]
 fn check_config_validates_management_kek_files() {
     let pki = pki("cli-kek-files", &["localhost"]);
-    write_secret_file(&pki.dir.join("runtime.password"), "pw\n");
-    write_secret_file(
+    write_secret(&pki.dir.join("runtime.password"), "pw\n");
+    write_secret(
         &pki.dir.join("kek-1.key"),
         &format!("{}\n", "11".repeat(32)),
     );
-    write_secret_file(
+    write_secret(
         &pki.dir.join("kek-2.key"),
         &format!("{}\n", "22".repeat(32)),
     );
-    write_secret_file(
+    write_secret(
         &pki.dir.join("kek-1-copy.key"),
         &format!("{}\n", "11".repeat(32)),
     );
-    write_secret_file(&pki.dir.join("kek-short.key"), "not-32-bytes\n");
+    write_secret(&pki.dir.join("kek-short.key"), "not-32-bytes\n");
 
     let check = |management: &str| {
         let extra = format!(
@@ -637,7 +628,7 @@ fn check_config_validates_management_kek_files() {
 #[test]
 fn serve_rejects_database_without_management_kek_file_in_preflight() {
     let pki = pki("cli-serve-no-kek", &["localhost"]);
-    write_secret_file(&pki.dir.join("runtime.password"), "pw\n");
+    write_secret(&pki.dir.join("runtime.password"), "pw\n");
     let [admin, agent] = free_ports();
     // Point at a port with no Postgres running: preflight must fail with exit 2
     // before attempting any database connection.
