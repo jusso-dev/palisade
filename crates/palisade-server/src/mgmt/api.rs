@@ -712,7 +712,15 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
 #[derive(Debug)]
 pub struct RateLimiter {
     window_secs: i64,
-    buckets: Mutex<BTreeMap<(String, String), VecDeque<i64>>>,
+    buckets: Mutex<RateBuckets>,
+}
+
+#[derive(Debug, Default)]
+struct RateBuckets {
+    by_client: BTreeMap<(String, String), VecDeque<i64>>,
+    /// Second of the last full sweep, so many clients at once do not make
+    /// every request scan every bucket.
+    swept_at: i64,
 }
 
 impl Default for RateLimiter {
@@ -727,7 +735,7 @@ impl RateLimiter {
     pub fn new(window_secs: i64) -> Self {
         Self {
             window_secs: window_secs.max(1),
-            buckets: Mutex::new(BTreeMap::new()),
+            buckets: Mutex::new(RateBuckets::default()),
         }
     }
 
@@ -745,9 +753,14 @@ impl RateLimiter {
         const CLEANUP_THRESHOLD: usize = 256;
         const MAX_BUCKETS: usize = 10_000;
 
-        let mut guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
         let cutoff = now_secs - self.window_secs;
-        if guard.len() >= CLEANUP_THRESHOLD {
+        let sweep = state.swept_at != now_secs;
+        if sweep {
+            state.swept_at = now_secs;
+        }
+        let guard = &mut state.by_client;
+        if sweep && guard.len() >= CLEANUP_THRESHOLD {
             guard.retain(|_, q| {
                 while q.front().is_some_and(|&ts| ts <= cutoff) {
                     q.pop_front();
@@ -1655,6 +1668,23 @@ mod tests {
         assert!(
             validate_outbound_url("https://10.20.30.40/hook", &["10.20.30.40".to_owned()]).is_ok()
         );
+    }
+
+    #[test]
+    fn rate_limiter_stays_fast_with_many_clients() {
+        let rl = RateLimiter::new(60);
+        let started = std::time::Instant::now();
+        for i in 0..20_000_u32 {
+            assert!(
+                rl.check_and_record(&i.to_string(), "mgmt_api", 1, 1_000)
+                    .is_ok()
+            );
+        }
+        // One sweep per request took minutes here; one per second takes none.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(rl.check_and_record("7", "mgmt_api", 1, 1_001).is_err());
+        assert!(rl.check_and_record("7", "mgmt_api", 1, 1_061).is_ok());
+        assert_eq!(rl.buckets.lock().unwrap().by_client.len(), 1);
     }
 
     #[test]

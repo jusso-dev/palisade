@@ -765,9 +765,25 @@ async fn list_approvals(
         Err(r) => return *r,
     };
     let q = parse_query_map(raw_q.as_deref());
-    let status_filter = q
-        .get("status")
-        .and_then(|s| serde_json::from_value::<RequestStatus>(Value::String(s.clone())).ok());
+    // By name (`pending`) or stable numeric code. An unknown value is refused:
+    // ignoring it would answer with every request.
+    let status_filter = match q.get("status").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => {
+            let found = RequestStatus::ALL
+                .iter()
+                .find(|s| s.as_str() == raw || s.code().to_string() == raw);
+            if found.is_none() {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!("unknown approval status '{raw}'"),
+                );
+            }
+            found.copied()
+        }
+    };
     let now_secs = state.now_secs();
     let items: Vec<Value> = state
         .approvals
