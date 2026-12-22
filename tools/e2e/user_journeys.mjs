@@ -18,7 +18,7 @@
  *  10. Settings, Messages, Branding + SIEM, OTLP, Webhooks, Alerting, ITSM, Dev Mode, Signing CA, Dev Exceptions
  *  11. Every link reachable from the console opens (no dead links)
  *  12. Filter bar, grouping, bad-query message and global search in the browser
- *  13. Phone-sized viewport has no sideways page scroll
+ *  13. No sideways page scroll on a phone or small laptop; short table values stay on one line
  *  14. (--write-journeys) Approve a request; create, edit, publish and deploy a policy; revoke an exception
  *  15. Browser Logout & Session Revocation Verification
  *
@@ -901,7 +901,15 @@ async function run() {
       assert(found === "/search Search", `Global search landed on ${found}`);
     });
 
-    await journey("13 Phone-sized viewport", async () => {
+    await journey("13 Phone and laptop viewports", async () => {
+      const checkPageWidth = async (path) => {
+        await navigateAndCheck(cdp, telemetry, `${opts.baseUrl}${path}`, opts);
+        const over = await evalJs(
+          cdp,
+          "document.documentElement.scrollWidth - document.documentElement.clientWidth",
+        );
+        assert(over <= 1, `${path} scrolls sideways by ${over}px`);
+      };
       await cdp.send("Emulation.setDeviceMetricsOverride", {
         width: 390,
         height: 844,
@@ -910,12 +918,38 @@ async function run() {
       });
       try {
         for (const path of ["/dashboard", "/approvals", "/events", "/settings"]) {
-          await navigateAndCheck(cdp, telemetry, `${opts.baseUrl}${path}`, opts);
-          const over = await evalJs(
+          await checkPageWidth(path);
+        }
+        // The same on a small laptop, where tables are wider than their card.
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: 1100,
+          height: 800,
+          deviceScaleFactor: 2,
+          mobile: false,
+        });
+        for (const path of [
+          "/computers",
+          "/computers/groups",
+          "/policies",
+          "/files",
+          "/files/publishers",
+          "/osquery",
+          "/events",
+          "/events/audit",
+          "/approvals",
+          "/approvals/exceptions",
+          "/reports/e8",
+          "/settings",
+        ]) {
+          await checkPageWidth(path);
+          // IP addresses, versions and short hashes stay on one line.
+          const split = await evalJs(
             cdp,
-            "document.documentElement.scrollWidth - document.documentElement.clientWidth",
+            `[...document.querySelectorAll(".data-table code.mono")]
+              .filter((c) => c.innerText.length <= 15 && c.offsetHeight > 30)
+              .map((c) => c.innerText).join(", ")`,
           );
-          assert(over <= 1, `${path} scrolls sideways by ${over}px`);
+          assert(split === "", `${path} splits short values over several lines: ${split}`);
         }
       } finally {
         await cdp.send("Emulation.setDeviceMetricsOverride", {

@@ -906,6 +906,6 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
     assert!(
         ar_files_html
             .as_str()
-            .contains("<code class=\"mono bidi-ltr\" dir=\"ltr\">")
+            .contains("<code class=\"mono bidi-ltr nowrap\" dir=\"ltr\">")
     );
 }

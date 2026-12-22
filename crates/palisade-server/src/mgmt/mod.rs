@@ -1039,7 +1039,8 @@ mod tests {
             "siem_export",
             "signing_ca",
         ];
-        let source = include_str!("mod.rs");
+        // A Windows checkout can have CRLF line ends.
+        let source = include_str!("mod.rs").replace("\r\n", "\n");
         let body = |start: &str| {
             let from = source.split_once(start).unwrap().1;
             from.split_once("\n}\n").unwrap().0.to_owned()

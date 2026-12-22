@@ -643,6 +643,25 @@ code.mono {
   white-space: nowrap;
 }
 
+/* `break-all` would let a column shrink to one character. Here a value keeps
+   its own width up to a limit, and only a longer one wraps. */
+.data-table code.mono {
+  display: inline-block;
+  max-width: 32ch;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+/* Names and times that must not split at their hyphens. */
+.data-table .nowrap {
+  white-space: nowrap;
+}
+
+/* A table wider than its card scrolls inside it, never the page. */
+:where(div, section):has(> .data-table) {
+  overflow-x: auto;
+}
+
 .data-table tr.inherited-row {
   opacity: 0.72;
   background: var(--bg-surface-muted);
