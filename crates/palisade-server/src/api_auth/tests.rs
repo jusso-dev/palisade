@@ -1757,7 +1757,10 @@ async fn console_approval_needs_the_request_types_permission() {
     let boss = h.login("boss").await;
     let helpdesk = h.login("helpdesk").await;
     for (kind, needed) in [
-        (RequestType::Elevate, Some("approval.approve_with_elevation")),
+        (
+            RequestType::Elevate,
+            Some("approval.approve_with_elevation"),
+        ),
         (RequestType::Install, Some("approval.approve_new_install")),
         (RequestType::Execute, None),
     ] {

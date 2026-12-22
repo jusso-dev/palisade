@@ -1420,7 +1420,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_policy_without_event_settings_ends_the_previous_policys_filter() {
+    async fn a_policy_without_event_settings_ends_the_previous_filter() {
         use crate::pipeline::testing::{at, event};
         use crate::policy_cache::tests::{activate_edited, live_cache};
         use crate::supervisor::{RestartPolicy, Supervisor};
