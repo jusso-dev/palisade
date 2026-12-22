@@ -1866,3 +1866,123 @@ async fn rollback_replaces_the_queued_revision() {
     assert_eq!(queue["pending_count"], 1);
     assert_eq!(queue["items"][0]["revision_no"], 3, "{queue}");
 }
+
+#[tokio::test]
+async fn admin_changes_are_audited() {
+    let h = Harness::new();
+    h.user("admin", "Super Admin");
+    let role = h.role("Viewer", &[]);
+    let sess = h.login("admin").await;
+    let id_of = |v: &Value| v["id"].as_str().unwrap().to_owned();
+    let post = |path: &str, body: Value| {
+        let (h, sess, path) = (&h, &sess, path.to_owned());
+        async move { h.call("POST", &path, sess, None, body).await.1 }
+    };
+    let group = id_of(&post("/api/v1/groups", json!({ "name": "Kiosks" })).await);
+    let policy = id_of(&post("/api/v1/policies", json!({ "name": "Kiosks" })).await);
+    let policy_path = format!("/api/v1/policies/{policy}");
+    let doc = json!({ "document": {} });
+    h.call("PUT", &format!("{policy_path}/draft"), &sess, None, doc)
+        .await;
+    post(&format!("{policy_path}/publish"), json!({})).await;
+    let mut deployments = Vec::new();
+    for _ in 0..2 {
+        let body = json!({
+            "items": [{ "policy_id": policy, "revision_no": 1, "previous_revision_no": 1 }],
+            "strategy": { "type": "immediate" },
+        });
+        deployments.push(id_of(&post("/api/v1/deployments", body).await));
+    }
+    h.call("DELETE", &policy_path, &sess, None, Value::Null)
+        .await;
+    let rule_group = id_of(&post("/api/v1/rule-groups", json!({ "name": "Tools" })).await);
+    let rule_group = format!("/api/v1/rule-groups/{rule_group}");
+    let group = format!("/api/v1/groups/{group}");
+    let deploy = |n: usize, op: &str| format!("/api/v1/deployments/{}/{op}", deployments[n]);
+    let none = Value::Null;
+    for (method, path, body, action) in [
+        (
+            "PUT",
+            format!("/api/v1/rbac/roles/{role}"),
+            json!({ "permissions": ["policy.view"] }),
+            "role.update",
+        ),
+        (
+            "PATCH",
+            group.clone(),
+            json!({ "mode": "pass_through" }),
+            "group.update",
+        ),
+        ("DELETE", group, none.clone(), "group.delete"),
+        (
+            "POST",
+            "/api/v1/groups/batch".to_owned(),
+            json!({ "items": [{ "name": "B1" }] }),
+            "group.create",
+        ),
+        (
+            "POST",
+            "/api/v1/groups/batch".to_owned(),
+            json!({ "atomic": true, "items": [{ "name": "B2" }] }),
+            "group.create",
+        ),
+        (
+            "PUT",
+            "/api/v1/assignment-rules".to_owned(),
+            json!({ "rules": [] }),
+            "assignment_rules.replace",
+        ),
+        (
+            "POST",
+            format!("{policy_path}/restore"),
+            none.clone(),
+            "policy.restore",
+        ),
+        (
+            "PUT",
+            rule_group.clone(),
+            json!({ "entries": [] }),
+            "rule_group.update",
+        ),
+        ("DELETE", rule_group, none.clone(), "rule_group.delete"),
+        ("POST", deploy(0, "pause"), none.clone(), "deploy.pause"),
+        ("POST", deploy(0, "resume"), none.clone(), "deploy.resume"),
+        ("POST", deploy(0, "advance"), none.clone(), "deploy.advance"),
+        ("POST", deploy(1, "abort"), none.clone(), "deploy.abort"),
+    ] {
+        let before = h.audit_actions().len();
+        let (st, res) = h.call(method, &path, &sess, None, body).await;
+        assert!(st.is_success(), "{method} {path}: {st} {res}");
+        let new = h.audit_actions().split_off(before);
+        assert_eq!(new, [action], "{method} {path}");
+    }
+    assert!(h.audit_actions().contains(&"rule_group.create".to_owned()));
+}
+
+#[tokio::test]
+async fn failed_logins_are_audited_until_the_lockout() {
+    let h = Harness::new();
+    h.user("admin", "Super Admin");
+    let failures = || {
+        h.audit_actions()
+            .iter()
+            .filter(|a| *a == "admin.login.failure")
+            .count()
+    };
+    for _ in 0..3 * crate::mgmt::auth::MAX_USER_FAILURES {
+        h.send(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "username": "admin", "password": "wrong" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    }
+    // Attempts refused by the lockout are not recorded, so guessing cannot
+    // flood the audit log.
+    assert_eq!(failures(), crate::mgmt::auth::MAX_USER_FAILURES - 1);
+    let log = serde_json::to_string(&h.state.audit.all_for_tenant(&h.root)).unwrap();
+    assert!(!log.contains("wrong"));
+}

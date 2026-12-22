@@ -4524,12 +4524,45 @@ async fn auth_login(State(state): State<MgmtState>, headers: HeaderMap, body: By
             "SSO required",
             "local login is disabled for this tenant",
         ),
-        Err(_) => problem_resp(
-            StatusCode::UNAUTHORIZED,
-            "unauthenticated",
-            "Authentication failed",
-            "invalid credentials",
-        ),
+        Err(e) => {
+            // The lockout bounds how often this is reached.
+            if e == AuthError::InvalidCredentials {
+                let username: String = req.username.chars().take(256).collect();
+                let _ = state
+                    .record_audit(NewAuditRecord {
+                        tenant_id: tenant.id.parse::<Uuid7>().unwrap_or(state.root_tenant_id),
+                        on_behalf_of_tenant: None,
+                        actor_id: "unknown".to_owned(),
+                        actor_kind: ActorKind::User,
+                        actor_display: username.clone(),
+                        auth_method: AuthMethod::Password,
+                        session_id: None,
+                        source_ip: client_ip,
+                        user_agent,
+                        channel: AuditChannel::Console,
+                        action: "admin.login.failure".to_owned(),
+                        category: AuditCategory::Auth,
+                        outcome: AuditOutcome::Failed,
+                        severity: AuditSeverity::Warning,
+                        target_type: "session".to_owned(),
+                        target_id: String::new(),
+                        target_display: username,
+                        before: None,
+                        after: None,
+                        reason: None,
+                        ticket_ref: None,
+                        request_id: request_id_from_headers(&headers),
+                        correlation_id: None,
+                    })
+                    .await;
+            }
+            problem_resp(
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+                "Authentication failed",
+                "invalid credentials",
+            )
+        }
     }
 }
 
@@ -5105,6 +5138,10 @@ async fn rbac_update_role(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let before = state
+        .rbac
+        .get_role(&id)
+        .and_then(|r| serde_json::to_value(r).ok());
     match state.rbac.update_role_for_tenant(
         &principal.acting_tenant,
         &id,
@@ -5112,7 +5149,26 @@ async fn rbac_update_role(
         req.description,
         Some(&principal.permissions),
     ) {
-        Ok(role) => axum::Json(role).into_response(),
+        Ok(role) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "role.update",
+                AuditCategory::Role,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "role",
+                &role.id,
+                &role.name,
+                before,
+                serde_json::to_value(&role).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(role).into_response()
+        }
         Err(e) => rbac_err_response(e),
     }
 }
@@ -6551,6 +6607,25 @@ async fn groups_batch_create(
             .create_groups_batch_atomic(&principal.acting_tenant, specs)
         {
             Ok(created) => {
+                for g in &created {
+                    audit_action(
+                        &state,
+                        &principal,
+                        &headers,
+                        "group.create",
+                        AuditCategory::Group,
+                        AuditOutcome::Success,
+                        AuditSeverity::Info,
+                        "computer_group",
+                        &g.id,
+                        &g.name,
+                        None,
+                        serde_json::to_value(g).ok(),
+                        None,
+                        None,
+                    )
+                    .await;
+                }
                 let results = created
                     .into_iter()
                     .enumerate()
@@ -6616,12 +6691,31 @@ async fn groups_batch_create(
             item.mode,
             item.membership_query,
         ) {
-            Ok(g) => results.push(BatchItemResult {
-                index: idx,
-                status: 201,
-                id: Some(g.id),
-                problem: None,
-            }),
+            Ok(g) => {
+                audit_action(
+                    &state,
+                    &principal,
+                    &headers,
+                    "group.create",
+                    AuditCategory::Group,
+                    AuditOutcome::Success,
+                    AuditSeverity::Info,
+                    "computer_group",
+                    &g.id,
+                    &g.name,
+                    None,
+                    serde_json::to_value(&g).ok(),
+                    None,
+                    None,
+                )
+                .await;
+                results.push(BatchItemResult {
+                    index: idx,
+                    status: 201,
+                    id: Some(g.id),
+                    problem: None,
+                });
+            }
             Err(GroupError::Conflict(m)) => results.push(BatchItemResult {
                 index: idx,
                 status: 409,
@@ -6780,6 +6874,10 @@ async fn groups_patch(
             return problem_resp(StatusCode::BAD_REQUEST, "validation", "Invalid If-Match", e);
         }
     };
+    let before = state
+        .groups
+        .get_group(&principal.acting_tenant, &group_id)
+        .and_then(|g| serde_json::to_value(g).ok());
     match state.groups.update_group(
         &principal.acting_tenant,
         &group_id,
@@ -6792,6 +6890,23 @@ async fn groups_patch(
         if_match,
     ) {
         Ok(g) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "group.update",
+                AuditCategory::Group,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "computer_group",
+                &g.id,
+                &g.name,
+                before,
+                serde_json::to_value(&g).ok(),
+                None,
+                None,
+            )
+            .await;
             let mut res = axum::Json(g.clone()).into_response();
             if let Ok(etag) = HeaderValue::from_str(&format_etag(g.revision)) {
                 res.headers_mut().insert(header::ETAG, etag);
@@ -6826,11 +6941,34 @@ async fn groups_delete(
     };
     let q = parse_query_map(raw.as_deref());
     let force = q.get("force").is_some_and(|v| v == "true" || v == "1");
+    let before = state
+        .groups
+        .get_group(&principal.acting_tenant, &group_id)
+        .and_then(|g| serde_json::to_value(g).ok());
     match state
         .groups
         .delete_group(&principal.acting_tenant, &group_id, force)
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "group.delete",
+                AuditCategory::Group,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "computer_group",
+                &group_id,
+                &group_id,
+                before,
+                None,
+                None,
+                None,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => group_err_response(e),
     }
 }
@@ -6908,11 +7046,32 @@ async fn assignment_rules_replace(
             is_catchall: false,
         })
         .collect();
+    let before =
+        serde_json::to_value(state.groups.list_assignment_rules(&principal.acting_tenant)).ok();
     match state
         .groups
         .replace_assignment_rules(&principal.acting_tenant, rules)
     {
-        Ok(saved) => axum::Json(json!({ "items": saved })).into_response(),
+        Ok(saved) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "assignment_rules.replace",
+                AuditCategory::Group,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "assignment_rules",
+                &principal.acting_tenant,
+                &principal.acting_tenant,
+                before,
+                serde_json::to_value(&saved).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(json!({ "items": saved })).into_response()
+        }
         Err(e) => group_err_response(e),
     }
 }
@@ -7242,7 +7401,26 @@ async fn policies_restore(
         Err(r) => return *r,
     };
     match state.policies.restore_policy(&principal.acting_tenant, &id) {
-        Ok(p) => axum::Json(p).into_response(),
+        Ok(p) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "policy.restore",
+                AuditCategory::Policy,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "policy",
+                &p.id,
+                &p.name,
+                None,
+                serde_json::to_value(&p).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(p).into_response()
+        }
         Err(e) => policy_err_response(e),
     }
 }
@@ -7930,7 +8108,26 @@ async fn rule_groups_create(
         req.entries,
         req.child_group_ids,
     ) {
-        Ok(rg) => (StatusCode::CREATED, axum::Json(rg)).into_response(),
+        Ok(rg) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "rule_group.create",
+                AuditCategory::Rule,
+                AuditOutcome::Success,
+                AuditSeverity::Info,
+                "rule_group",
+                &rg.id,
+                &rg.name,
+                None,
+                serde_json::to_value(&rg).ok(),
+                None,
+                None,
+            )
+            .await;
+            (StatusCode::CREATED, axum::Json(rg)).into_response()
+        }
         Err(e) => policy_err_response(e),
     }
 }
@@ -7980,6 +8177,12 @@ async fn rule_groups_update(
         },
         state.now_secs(),
     );
+    let before = state
+        .policies
+        .list_rule_groups(&principal.acting_tenant)
+        .into_iter()
+        .find(|rg| rg.id == id)
+        .and_then(|rg| serde_json::to_value(rg).ok());
     match state.policies.update_rule_group(
         &principal.acting_tenant,
         &id,
@@ -7988,7 +8191,26 @@ async fn rule_groups_update(
         req.entries,
         req.child_group_ids,
     ) {
-        Ok(rg) => axum::Json(rg).into_response(),
+        Ok(rg) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "rule_group.update",
+                AuditCategory::Rule,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "rule_group",
+                &rg.id,
+                &rg.name,
+                before,
+                serde_json::to_value(&rg).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(rg).into_response()
+        }
         Err(e) => policy_err_response(e),
     }
 }
@@ -8029,7 +8251,26 @@ async fn rule_groups_delete(
         .policies
         .delete_rule_group(&principal.acting_tenant, &id, &principal.id, can_any)
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "rule_group.delete",
+                AuditCategory::Rule,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "rule_group",
+                &id,
+                &id,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => policy_err_response(e),
     }
 }
@@ -8330,7 +8571,26 @@ async fn deploy_pause(
         Err(r) => return *r,
     };
     match state.deploy.pause(&principal.acting_tenant, &id) {
-        Ok(dep) => axum::Json(dep).into_response(),
+        Ok(dep) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "deploy.pause",
+                AuditCategory::Deploy,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "deployment",
+                &dep.id,
+                &dep.id,
+                None,
+                Some(json!({ "state": dep.state, "current_ring": dep.current_ring })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(dep).into_response()
+        }
         Err(e) => deploy_err_response(e),
     }
 }
@@ -8353,7 +8613,26 @@ async fn deploy_resume(
         Err(r) => return *r,
     };
     match state.deploy.resume(&principal.acting_tenant, &id) {
-        Ok(dep) => axum::Json(dep).into_response(),
+        Ok(dep) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "deploy.resume",
+                AuditCategory::Deploy,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "deployment",
+                &dep.id,
+                &dep.id,
+                None,
+                Some(json!({ "state": dep.state, "current_ring": dep.current_ring })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(dep).into_response()
+        }
         Err(e) => deploy_err_response(e),
     }
 }
@@ -8379,7 +8658,26 @@ async fn deploy_abort(
         .deploy
         .abort(&principal.acting_tenant, &id, state.now_secs())
     {
-        Ok(dep) => axum::Json(dep).into_response(),
+        Ok(dep) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "deploy.abort",
+                AuditCategory::Deploy,
+                AuditOutcome::Success,
+                AuditSeverity::Warning,
+                "deployment",
+                &dep.id,
+                &dep.id,
+                None,
+                Some(json!({ "state": dep.state, "current_ring": dep.current_ring })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(dep).into_response()
+        }
         Err(e) => deploy_err_response(e),
     }
 }
@@ -8405,7 +8703,26 @@ async fn deploy_advance(
         .deploy
         .advance_now(&principal.acting_tenant, &id, state.now_secs())
     {
-        Ok(dep) => axum::Json(dep).into_response(),
+        Ok(dep) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "deploy.advance",
+                AuditCategory::Deploy,
+                AuditOutcome::Success,
+                AuditSeverity::Warning,
+                "deployment",
+                &dep.id,
+                &dep.id,
+                None,
+                Some(json!({ "state": dep.state, "current_ring": dep.current_ring })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(dep).into_response()
+        }
         Err(e) => deploy_err_response(e),
     }
 }
