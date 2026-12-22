@@ -1523,3 +1523,80 @@ async fn group_scoped_permissions_cannot_be_granted_tenant_wide() {
         .await;
     assert_eq!(st, StatusCode::CREATED, "{body}");
 }
+
+#[tokio::test]
+async fn api_clients_stay_within_the_callers_permissions_and_tenants() {
+    let h = Harness::new();
+    let child = h.child("acme");
+    let (publisher, old_secret) = h.client(&["policy:full"], &[]);
+    let manager = h.bare_user("manager");
+    let role = h.role(
+        "Client manager",
+        &[
+            "api_client.manage_own",
+            "api_client.manage_any",
+            "policy.view",
+        ],
+    );
+    h.bind(&manager, &role, &[]);
+    let sess = h.login("manager").await;
+    // Rotating someone else's stronger client would hand its secret over.
+    let rotate = format!("/api/v1/api-clients/{}/actions/rotate", publisher.id);
+    let (st, body) = h.call("POST", &rotate, &sess, None, Value::Null).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.get("client_secret").is_none());
+    assert_eq!(
+        h.get("/api/v1/policies", &old_secret).await.0,
+        StatusCode::OK
+    );
+    // The caller has no access to the child tenant, so neither has a client
+    // they create.
+    let (st, _) = h
+        .call("GET", "/api/v1/policies", &sess, Some(&child), Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let new_client = |binding: Value| {
+        json!({
+            "name": "reader",
+            "aup_accepted": true,
+            "expires_in_days": 30,
+            "bindings": [binding],
+        })
+    };
+    for binding in [
+        json!({ "tenant_id": child, "scopes": ["policy.view"] }),
+        json!({
+            "tenant_id": h.root,
+            "scope_kind": "tenant_and_descendants",
+            "scopes": ["policy.view"],
+        }),
+    ] {
+        let (st, body) = h
+            .call(
+                "POST",
+                "/api/v1/api-clients",
+                &sess,
+                None,
+                new_client(binding),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    }
+    // Their own tenant and permissions still work, and so does rotation.
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/api-clients",
+            &sess,
+            None,
+            new_client(json!({ "tenant_id": h.root, "scopes": ["policy.view"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let own = format!(
+        "/api/v1/api-clients/{}/actions/rotate",
+        body["id"].as_str().unwrap()
+    );
+    let (st, body) = h.call("POST", &own, &sess, None, Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
