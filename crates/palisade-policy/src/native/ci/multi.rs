@@ -624,41 +624,39 @@ impl MultiPolicyPlanner {
             return self.plan_hierarchy(doc, &[], store);
         }
 
-        let mut base_rule_sets: Vec<RuleSet> = Vec::new();
-        let mut scoped_buckets: BTreeMap<String, Vec<Rule>> = BTreeMap::new();
+        // Every rule stays in its own rule set: the set's scope and mode apply
+        // to it, and a set the policy does not reference stays unused.
+        let bucket = |name: Option<&str>| -> Vec<RuleSet> {
+            doc.rule_sets
+                .iter()
+                .map(|rs| {
+                    let mut rs = rs.clone();
+                    rs.rules
+                        .retain(|r| supplemental_bucket_tag(r).as_deref() == name);
+                    rs
+                })
+                .collect()
+        };
+        let bucket_names: BTreeSet<String> = doc
+            .rule_sets
+            .iter()
+            .filter(|rs| doc.policy.rule_sets.contains(&rs.id))
+            .flat_map(|rs| &rs.rules)
+            .filter_map(supplemental_bucket_tag)
+            .collect();
 
-        for rs in &doc.rule_sets {
-            let mut remaining = Vec::new();
-            for rule in &rs.rules {
-                if let Some(scope) = supplemental_bucket_tag(rule) {
-                    scoped_buckets.entry(scope).or_default().push(rule.clone());
-                } else {
-                    remaining.push(rule.clone());
-                }
-            }
-            let mut cloned_rs = rs.clone();
-            cloned_rs.rules = remaining;
-            base_rule_sets.push(cloned_rs);
-        }
-
-        if scoped_buckets.is_empty() {
+        if bucket_names.is_empty() {
             return self.plan_hierarchy(doc, &[], store);
         }
 
         let mut base_doc = doc.clone();
-        base_doc.rule_sets = base_rule_sets;
+        base_doc.rule_sets = bucket(None);
 
-        let template_rs = doc.rule_sets.first().cloned();
-        let mut layers = Vec::with_capacity(scoped_buckets.len());
-        for (bucket_name, rules) in scoped_buckets {
+        let mut layers = Vec::with_capacity(bucket_names.len());
+        for bucket_name in bucket_names {
             let mut layer_doc = doc.clone();
             layer_doc.policy.name = format!("{} ({bucket_name})", doc.policy.name);
-            if let Some(mut rs) = template_rs.clone() {
-                rs.name = bucket_name.clone();
-                rs.rules = rules;
-                layer_doc.policy.rule_sets = vec![rs.id];
-                layer_doc.rule_sets = vec![rs];
-            }
+            layer_doc.rule_sets = bucket(Some(&bucket_name));
             layers.push(PolicyLayerInput::from_document(
                 bucket_name,
                 layer_doc,
@@ -694,6 +692,7 @@ impl MultiPolicyPlanner {
             self.config.mode,
             version,
             store,
+            &mut diagnostics,
         )?;
         base_policy.friendly_name = base_doc.policy.name.clone();
         base_policy.set_policy_info(
@@ -729,6 +728,7 @@ impl MultiPolicyPlanner {
                     layer.mode,
                     version,
                     store,
+                    &mut diagnostics,
                 )?;
                 ensure_allow_all_for_blocklist_base(&mut block_ci);
                 block_ci.version = version;
@@ -769,6 +769,7 @@ impl MultiPolicyPlanner {
                         self.config.mode,
                         version,
                         store,
+                        &mut diagnostics,
                     )?;
                     supp_ci.policy_type = PolicyType::Supplemental;
                     supp_ci.policy_id = supp_guid;
@@ -863,6 +864,7 @@ impl MultiPolicyPlanner {
                         layer.mode,
                         version,
                         store,
+                        &mut diagnostics,
                     )?;
                     layer_ci.policy_type = PolicyType::Base;
                     layer_ci.policy_id = layer_guid;
@@ -987,6 +989,7 @@ impl MultiPolicyPlanner {
                 self.config.mode,
                 version,
                 store,
+                &mut diagnostics,
             )?;
             if layer.is_blocklist_base {
                 // Strip allow-all rules before folding a blocklist into an allowlist base (#83, #87)
@@ -1128,6 +1131,7 @@ impl MultiPolicyPlanner {
         mode: Mode,
         version: VersionEx,
         store: &dyn FileIdentityStore,
+        diagnostics: &mut Vec<PlanDiagnostic>,
     ) -> Result<CiPolicy, PlanError> {
         if let Some(ci) = &layer.ci_policy {
             let mut pol = ci.clone();
@@ -1146,6 +1150,7 @@ impl MultiPolicyPlanner {
                 mode,
                 version,
                 store,
+                diagnostics,
             );
         }
         Err(PlanError::EmptyLayerInput(layer.name.clone()))
@@ -1161,6 +1166,7 @@ impl MultiPolicyPlanner {
         mode: Mode,
         version: VersionEx,
         store: &dyn FileIdentityStore,
+        diagnostics: &mut Vec<PlanDiagnostic>,
     ) -> Result<CiPolicy, PlanError> {
         let opts = TranslateOptions {
             mode,
@@ -1174,8 +1180,19 @@ impl MultiPolicyPlanner {
             update_no_reboot: self.config.update_no_reboot,
             ..TranslateOptions::default()
         };
-        let (mut ci, _report) = translate_policy(doc, store, &opts)
+        let (mut ci, report) = translate_policy(doc, store, &opts)
             .map_err(|e| PlanError::CompileFailed(e.to_string()))?;
+        // A rule the native policy leaves out must show in the plan (ADR 0002).
+        diagnostics.extend(report.untranslatable.iter().map(|r| {
+            PlanDiagnostic::warning(
+                "rule_not_enforced_natively",
+                Some(doc.policy.name.clone()),
+                format!(
+                    "rule {} is not in the native policy: {}; {}",
+                    r.palisade_rule_id, r.reason, r.suggestion
+                ),
+            )
+        }));
         ci.version = version;
         Ok(ci)
     }
@@ -1311,7 +1328,13 @@ pub fn is_allow_all_rule(rule: &FileRule) -> bool {
         && rule.file_path.is_none()
         && rule.package_family_name.is_none()
         && rule.internal_name.is_none()
+        && rule.file_description.is_none()
         && rule.product_name.is_none()
+        && rule.app_ids.is_none()
+        && rule.maximum_file_version.is_none()
+        && rule
+            .minimum_file_version
+            .is_none_or(|v| v == VersionEx::ZERO)
 }
 
 /// Strips allow-all (`FileName="*"`) rules from `policy` and removes dangling
@@ -1356,13 +1379,18 @@ pub fn ensure_allow_all_for_blocklist_base(policy: &mut CiPolicy) {
         if already {
             return;
         }
-        let mut allow_all = FileRule::new(rule_id, FileRuleKind::Allow);
+        // An imported policy may already use the ID for another rule.
+        let mut rule_id = rule_id.to_owned();
+        while pol.file_rules.iter().any(|r| r.id == rule_id) {
+            rule_id.push_str("_0");
+        }
+        let mut allow_all = FileRule::new(rule_id.clone(), FileRuleKind::Allow);
         allow_all.friendly_name = Some("Allow all (blocklist base)".to_owned());
         allow_all.file_name = Some("*".to_owned());
         allow_all.origin = Origin::ImportedBlocklist;
         pol.file_rules.push(allow_all);
         if let Some(sc) = pol.scenarios.iter_mut().find(|s| s.value == scenario_val) {
-            sc.product_signers.file_rules_ref.push(rule_id.to_owned());
+            sc.product_signers.file_rules_ref.push(rule_id);
         }
     };
 
@@ -1479,8 +1507,13 @@ fn extract_denies_from_supplemental(supp: &mut CiPolicy) -> (Option<CiPolicy>, u
     );
     deny_pol.options.clear();
 
-    // Collect FileAttribRefs and EKUs referenced by denied signers
-    let mut needed_attribs: BTreeSet<String> = BTreeSet::new();
+    // Collect FileAttribRefs, exceptions and EKUs referenced by denied signers
+    let mut needed_attribs: BTreeSet<String> = supp
+        .scenarios
+        .iter()
+        .flat_map(|sc| &sc.product_signers.denied_signers)
+        .flat_map(|d| d.except_allow_rules.iter().cloned())
+        .collect();
     let mut needed_ekus: BTreeSet<String> = BTreeSet::new();
     for signer in &supp.signers {
         if denied_signer_ids.contains(&signer.id) {
@@ -1502,6 +1535,10 @@ fn extract_denies_from_supplemental(supp: &mut CiPolicy) -> (Option<CiPolicy>, u
         if deny_rule_ids.contains(&rule.id) || needed_attribs.contains(&rule.id) {
             deny_pol.file_rules.push(rule.clone());
         }
+    }
+    // The base may define a macro of the same name otherwise.
+    if deny_pol.file_rules.iter().any(|r| r.app_ids.is_some()) {
+        deny_pol.macros.clone_from(&supp.macros);
     }
 
     // Move scenario references
@@ -1699,6 +1736,99 @@ mod tests {
                 rules,
                 metadata: Default::default(),
             }],
+        }
+    }
+
+    #[test]
+    fn a_bucketed_rule_keeps_its_own_rule_set() {
+        let mut doc = doc_with(1, "Org", vec![hash_rule(1, false, &"AA".repeat(32), &[])]);
+        let mut unused = doc.rule_sets[0].clone();
+        unused.id = RuleSetId(test_uuid(50));
+        unused.rules = vec![hash_rule(2, false, &"BB".repeat(32), &["supplemental:lab"])];
+        let mut scoped = unused.clone();
+        scoped.id = RuleSetId(test_uuid(51));
+        scoped.rules = vec![hash_rule(3, false, &"CC".repeat(32), &["supplemental:lab"])];
+        doc.policy.rule_sets.push(scoped.id);
+        doc.policy.rule_set_scopes = vec![crate::scope::RuleSetScope {
+            rule_set: scoped.id,
+            scopes: vec![Default::default()],
+        }];
+        doc.rule_sets.extend([unused, scoped]);
+        let plan = MultiPolicyPlanner::new(PlannerConfig::default())
+            .plan_document(&doc, &EmptyFileIdentityStore)
+            .unwrap();
+        let hashes: Vec<_> = plan
+            .units
+            .iter()
+            .flat_map(|u| &u.policy.file_rules)
+            .filter_map(|r| r.hash.clone())
+            .collect();
+        assert_eq!(hashes, ["AA".repeat(32)]);
+        // The scoped rule is left out, and the plan says so.
+        assert!(plan.diagnostics.iter().any(|d| {
+            d.code == "rule_not_enforced_natively"
+                && d.message.contains(&RuleId(test_uuid(3)).to_string())
+        }));
+    }
+
+    #[test]
+    fn hoisted_denies_keep_their_macros_and_exceptions() {
+        let mut supp =
+            CiPolicy::new_supplemental(deterministic_guid("s"), deterministic_guid("b"), "S");
+        supp.macros.push(crate::native::ci::ir::Macro {
+            id: "AppId1".into(),
+            value: "host.exe".into(),
+        });
+        let mut deny = FileRule::new("ID_DENY_D_1", FileRuleKind::Deny);
+        deny.hash = Some("AA".repeat(32));
+        deny.app_ids = Some("$(AppId1)".into());
+        let mut except = FileRule::new("ID_ALLOW_A_1", FileRuleKind::Allow);
+        except.hash = Some("BB".repeat(32));
+        supp.file_rules.extend([deny, except]);
+        let user = supp
+            .scenarios
+            .iter_mut()
+            .find(|s| s.value == SCENARIO_USER)
+            .unwrap();
+        user.product_signers
+            .file_rules_ref
+            .push("ID_DENY_D_1".into());
+        user.product_signers
+            .denied_signers
+            .push(crate::native::ci::ir::DeniedSigner {
+                signer_id: "ID_SIGNER_S_1".into(),
+                except_allow_rules: vec!["ID_ALLOW_A_1".into()],
+            });
+        let (denies, _) = extract_denies_from_supplemental(&mut supp);
+        let denies = denies.unwrap();
+        assert_eq!(denies.macros, supp.macros);
+        assert!(denies.file_rules.iter().any(|r| r.id == "ID_ALLOW_A_1"));
+    }
+
+    #[test]
+    fn a_blocklist_base_allows_the_rest_whatever_its_rule_ids_are() {
+        let mut p = CiPolicy::new_base(deterministic_guid("imported"), "Imported");
+        let mut old = FileRule::new("ID_ALLOW_A_1", FileRuleKind::Allow);
+        old.hash = Some("AA".repeat(32));
+        p.file_rules.push(old);
+        for sc in &mut p.scenarios {
+            sc.product_signers
+                .file_rules_ref
+                .push("ID_ALLOW_A_1".into());
+        }
+        let mut newer_only = FileRule::new("ID_ALLOW_A_9", FileRuleKind::Allow);
+        newer_only.file_name = Some("*".into());
+        newer_only.minimum_file_version = Some(VersionEx::new(2, 0, 0, 0));
+        assert!(!is_allow_all_rule(&newer_only));
+        ensure_allow_all_for_blocklist_base(&mut p);
+        let ids: BTreeSet<&str> = p.file_rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), p.file_rules.len(), "{ids:?}");
+        for sc in &p.scenarios {
+            assert!(sc.product_signers.file_rules_ref.iter().any(|id| {
+                p.file_rules
+                    .iter()
+                    .any(|r| r.id == *id && is_allow_all_rule(r))
+            }));
         }
     }
 
