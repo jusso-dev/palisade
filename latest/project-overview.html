@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-03d456ea.js";
+            window.path_to_searchindex_js = "searchindex-69874b90.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-05430a2a.js"></script>
@@ -194,7 +194,7 @@
 <p><strong>About this project:</strong> Palisade is a personal learning project that I've worked on for my own professional development, to understand how application control works end to end. It is <strong>not</strong> a replacement for enterprise products or enterprise support, and it should not be relied on to protect production environments. Use it to learn, experiment and explore.</p>
 </blockquote>
 <blockquote>
-<p>Status: <strong>pre-alpha / design phase</strong>. The roadmap lives in <a href="https://github.com/jusso-dev/palisade/issues">GitHub Issues</a> and <a href="https://github.com/jusso-dev/palisade/milestones">Milestones</a>.</p>
+<p><strong>Status: pre-alpha.</strong> Every planned milestone has working code and tests on <code>main</code>, with some <a href="#known-gaps">known gaps</a>. Anything may still change. Open work is in <a href="https://github.com/jusso-dev/palisade/issues">GitHub Issues</a>.</p>
 </blockquote>
 <blockquote>
 <p><strong>Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.</strong></p>
@@ -217,7 +217,7 @@
 <li><strong>Australian Essential Eight</strong> (ML1 to ML3) application control concepts and evidence reporting</li>
 </ul>
 <h2 id="architecture"><a class="header" href="#architecture">Architecture</a></h2>
-<p>Palisade enforces baseline allowlists through Windows' own Code Integrity / rule-collection engines (<a href="docs/adr/0002-enforcement-strategy.html">ADR 0002</a>), augments them with an optional minifilter driver (<code>palisade-driver</code>) and script/containment controls, and separates its central server into two independent TLS surfaces (<code>Admin HTTPS :8443</code> and <code>Agent mTLS :8444</code>) backed by PostgreSQL 16 with two-role <code>FORCE ROW LEVEL SECURITY</code> tenant isolation.</p>
+<p>Palisade enforces baseline allowlists through Windows' own Code Integrity / rule-collection engines (<a href="docs/adr/0002-enforcement-strategy.html">ADR 0002</a>), augments them with an optional minifilter driver (<code>palisade-driver</code>) and script/containment controls, and separates its central server into two independent TLS surfaces (<code>Admin HTTPS :8443</code> and <code>Agent mTLS :8444</code>) backed by PostgreSQL 16 or later with two-role <code>FORCE ROW LEVEL SECURITY</code> tenant isolation. What administrators change is saved in PostgreSQL together with its audit record, so it survives a restart and applies on every replica (<a href="docs/adr/0023-management-state-storage.html">ADR 0023</a>).</p>
 <p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/01-system-architecture.svg" alt="Palisade End-to-End System Architecture"></p>
 <p>See the full 6-diagram suite in <a href="docs/architecture/index.html">docs/architecture/README.md</a> (editable draw.io source in <a href="docs/architecture/diagrams/index.html">docs/architecture/diagrams/</a>):</p>
 <ul>
@@ -233,7 +233,7 @@
 <p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/05-stride-threat-model.svg" alt="Palisade STRIDE Threat Model and Trust Boundaries"></p>
 <p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/diagrams/export/06-bypass-attack-trees.svg" alt="Application Control Bypass Attack Trees and Palisade Mitigations"></p>
 <h2 id="console--end-to-end-user-journeys"><a class="header" href="#console--end-to-end-user-journeys">Console &amp; end-to-end user journeys</a></h2>
-<p>Every console screen, browser CSRF login/logout flow, PQL search, hash-chained audit check, and REST workflow is exercised end to end by <a href="https://github.com/jusso-dev/palisade/blob/main/tools/e2e/user_journeys.mjs"><code>tools/e2e/user_journeys.mjs</code></a> (<code>./tools/e2e/run-local.sh</code>). See the complete 15-screen walkthrough in <a href="docs/user-journeys.html">docs/user-journeys.md</a>.</p>
+<p>Every console screen, browser CSRF login/logout flow, PQL search, hash-chained audit check, and REST workflow is exercised end to end by <a href="https://github.com/jusso-dev/palisade/blob/main/tools/e2e/user_journeys.mjs"><code>tools/e2e/user_journeys.mjs</code></a> (<code>./tools/e2e/run-local.sh</code>). See the complete 15-screen walkthrough in <a href="docs/user-journeys.html">docs/user-journeys.md</a>. The cloud hosting guide under <a href="https://github.com/jusso-dev/palisade/tree/main/docs">docs/</a> shows a run on two Windows Server VMs, with desktop screenshots.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -255,7 +255,7 @@
 </table>
 </div>
 <h2 id="status-by-milestone"><a class="header" href="#status-by-milestone">Status by milestone</a></h2>
-<p>All planned milestones (M0–M6) have core Rust implementations and automated test suites on <code>main</code> (educational / personal-development project — not production-certified):</p>
+<p>All planned milestones (M0 to M6) have core Rust implementations and automated tests on <code>main</code>. None of it is certified for production.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -272,6 +272,12 @@
 </tbody>
 </table>
 </div>
+<h3 id="known-gaps"><a class="header" href="#known-gaps">Known gaps</a></h3>
+<ul>
+<li><strong>The console is not connected to enrolled agents.</strong> On a real server its list of computers and its execution events stay empty, and a deployment started there does not reach any agent. Enrolment, check-in and policy delivery work through the server's agent API.</li>
+<li><strong>Some server state is lost at a restart:</strong> alert rules and incidents, ticketing connectors, the code-signing CA and a few others. The <a href="crates/palisade-server/index.html#not-here-yet">server README</a> has the full list.</li>
+<li><strong>There is no signed release.</strong> <code>main-snapshot</code> is an unsigned pre-release with the Windows agent packages. The server is built from source or as a container image.</li>
+</ul>
 <h2 id="try-an-audit-run"><a class="header" href="#try-an-audit-run">Try an audit run</a></h2>
 <p>On Linux or macOS, run these commands from the checkout with the pinned Rust toolchain.
 The first command enrols a simulated endpoint with a temporary local server and saves the
@@ -281,6 +287,28 @@ cargo run --locked -p palisade-cli -- policy test --policy docs/examples/policie
 </code></pre>
 <p>Choose a fresh output filename for each run. See the <a href="docs/book/src/getting-started/lab-install.html">lab guide</a>
 to compare a candidate policy or import your own CSV.</p>
+<h2 id="try-the-console"><a class="header" href="#try-the-console">Try the console</a></h2>
+<p>This starts the console on your own machine with sample computers, events and policies. Choose any password of 14 characters or more:</p>
+<pre><code class="language-sh">PALISADE_DEMO_USER=admin PALISADE_DEMO_PASSWORD='&lt;your password&gt;' \
+  cargo run --locked -p palisade-server --example demo_console
+</code></pre>
+<p>It prints the address to open in Chrome, Edge or Firefox, and forgets everything when you stop it.</p>
+<h2 id="run-the-server"><a class="header" href="#run-the-server">Run the server</a></h2>
+<p>A real server needs PostgreSQL 16 or later, TLS certificates and a few secret files. <code>deploy/scripts/bootstrap-pki.sh</code> creates the certificates and secrets, <code>palisade-server migrate up</code> creates the schema, and <code>palisade-server create-admin</code> creates the first administrator.</p>
+<p>Back up <code>management-kek.key</code>. It encrypts the secrets in the database, and the server does not start without it.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Where</th><th>Guide</th></tr>
+</thead>
+<tbody>
+<tr><td>A public cloud, with containers or on a Windows Server VM</td><td>The cloud hosting guide under <a href="https://github.com/jusso-dev/palisade/tree/main/docs">docs/</a></td></tr>
+<tr><td>Your own Linux hosts, Kubernetes, or an air-gapped site</td><td><a href="docs/on-prem/index.html">docs/on-prem</a></td></tr>
+<tr><td>Every setting and command</td><td><a href="crates/palisade-server/index.html">Server README</a></td></tr>
+<tr><td>Agents on Windows</td><td><a href="docs/packaging.html">docs/packaging.md</a></td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="building"><a class="header" href="#building">Building</a></h2>
 <p>The Cargo workspace holds one crate per component under <code>crates/</code>, plus <code>xtask</code> for repository checks. Each crate's README gives its purpose, allowed dependencies and platform support. Windows-only crates build as stubs on other platforms, so the whole workspace builds and tests anywhere.</p>
 <p>You need <a href="https://rustup.rs">rustup</a> and Git. The toolchain is pinned in <code>rust-toolchain.toml</code>, and rustup installs it on the first <code>cargo</code> command.</p>
@@ -288,7 +316,7 @@ to compare a candidate policy or import your own CSV.</p>
 <pre><code class="language-sh">cargo build --workspace --exclude palisade-driver
 cargo test --workspace --exclude palisade-driver
 </code></pre>
-<p>The kernel driver needs the Windows Driver Kit and is built separately (<a href="https://github.com/jusso-dev/palisade/issues/22">#22</a>). For now it is a placeholder that builds anywhere, so <code>--workspace</code> without the exclusion also works.</p>
+<p>The kernel driver itself needs the Windows Driver Kit and is built separately. Its decision logic is portable and has no kernel code, so <code>--workspace</code> without the exclusion also builds and tests anywhere (<a href="crates/palisade-driver/index.html">driver README</a>).</p>
 <p><strong>Linux and other desktop OS</strong>:</p>
 <pre><code class="language-sh">cargo build            # the default members: every crate except the driver
 cargo test --workspace
@@ -306,6 +334,7 @@ cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
 <li><a href="SECURITY.html">SECURITY.md</a>: how to report a vulnerability privately</li>
 <li><a href="PRIVACY.html">PRIVACY.md</a>: what data Palisade handles and where it can go</li>
 <li><a href="docs/code-signing-policy.html">docs/code-signing-policy.md</a>: how releases are signed, and by whom</li>
+<li><a href="docs/architecture/index.html">docs/architecture/README.md</a>: diagrams, and design notes such as <a href="docs/architecture/management-state-storage.html">management state storage</a></li>
 <li><a href="docs/security/threat-model.html">docs/security/threat-model.md</a>: STRIDE threat model, attack trees and residual risks</li>
 <li><a href="SUPPORT.html">SUPPORT.md</a>: where to ask questions, and what support to expect</li>
 <li><a href="CODE_OF_CONDUCT.html">CODE_OF_CONDUCT.md</a>: Contributor Covenant 2.1</li>
