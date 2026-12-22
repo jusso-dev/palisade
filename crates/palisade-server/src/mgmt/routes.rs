@@ -7794,6 +7794,24 @@ async fn policies_rollback(
         state.now_secs(),
     ) {
         Ok(rev) => {
+            state
+                .governance
+                .record_published_rules(&principal.acting_tenant, &rev);
+            // Replaces the queued revision being rolled back, which would
+            // otherwise stay the one offered for deployment.
+            state.deploy.enqueue_pending(
+                &principal.acting_tenant,
+                PendingQueueItem {
+                    policy_id: rev.policy_id.clone(),
+                    revision_no: rev.revision_no,
+                    published_by: principal.id.clone(),
+                    published_at_secs: rev.published_at_secs,
+                    diff_summary: format!(
+                        "revision {} (rollback to {})",
+                        rev.revision_no, req.target_revision
+                    ),
+                },
+            );
             audit_action(
                 &state,
                 &principal,

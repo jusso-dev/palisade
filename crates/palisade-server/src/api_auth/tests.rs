@@ -1825,3 +1825,44 @@ async fn deleted_tenants_are_read_only() {
     let (st, body) = h.call("POST", &resume, &sess, None, Value::Null).await;
     assert_eq!(st, StatusCode::OK, "{body}");
 }
+
+#[tokio::test]
+async fn rollback_replaces_the_queued_revision() {
+    let h = Harness::new();
+    h.user("admin", "Super Admin");
+    let sess = h.login("admin").await;
+    let (_, policy) = h
+        .call(
+            "POST",
+            "/api/v1/policies",
+            &sess,
+            None,
+            json!({ "name": "Servers" }),
+        )
+        .await;
+    let base = format!("/api/v1/policies/{}", policy["id"].as_str().unwrap());
+    for _ in 0..2 {
+        let doc = json!({ "document": {} });
+        h.call("PUT", &format!("{base}/draft"), &sess, None, doc)
+            .await;
+        let (st, body) = h
+            .call("POST", &format!("{base}/publish"), &sess, None, Value::Null)
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+    let (st, body) = h
+        .call(
+            "POST",
+            &format!("{base}/rollback"),
+            &sess,
+            None,
+            json!({ "target_revision": 1, "reason": "revision 2 blocks payroll" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let (_, queue) = h
+        .call("GET", "/api/v1/deployments/queue", &sess, None, Value::Null)
+        .await;
+    assert_eq!(queue["pending_count"], 1);
+    assert_eq!(queue["items"][0]["revision_no"], 3, "{queue}");
+}
