@@ -809,3 +809,41 @@ fn ed25519_commit_signature_and_test_failure_gating() {
     assert_eq!(outcome.status, SyncStatus::Failed);
     assert!(outcome.error.unwrap().contains("policy tests failed"));
 }
+
+#[tokio::test]
+async fn unsigned_webhooks_cannot_flood_the_audit_log() {
+    let state = MgmtState::for_tests();
+    let app = router(state.clone());
+    let bearer = issue_admin_bearer(&state, vec![]);
+    let (st, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/gitops-sources",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "id": "main-repo",
+            "name": "Main",
+            "repo_url": "https://forge.example.internal/org/policy.git",
+            "ref": "main",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let mut last = StatusCode::OK;
+    for _ in 0..200 {
+        let uri = "/api/v1/gitops-sources/main-repo/hooks";
+        last = send_req(&app, Method::POST, uri, None, &[], Some(json!({})))
+            .await
+            .0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    let refused = state
+        .audit
+        .all_for_tenant(&state.root_tenant_id.to_string())
+        .iter()
+        .filter(|e| e.action == "gitops.webhook.rejected")
+        .count();
+    // A run that crosses a minute boundary may see two windows.
+    assert!((60..=120).contains(&refused), "{refused}");
+}
