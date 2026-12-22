@@ -86,9 +86,7 @@ Until these are stored, two replicas also hold different copies of them.
 ## Limits
 
 - **Measured small only.** Between two VMs with a nearly empty installation, a read took 1.4 ms and a
-  change 4.8 ms at the median
-  ([run](../azure/windows-vm-walkthrough.md#the-browser-test-suite-passes)). Large tenants are not
-  measured.
+  change 4.8 ms at the median. Large tenants are not measured.
 - **Large tenants.** Finding what changed serialises every object of a touched kind. The cost of one
   change grows with the number of those objects, not with the size of the installation. Closed
   approvals and old sessions are not pruned yet.
