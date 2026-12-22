@@ -1746,3 +1746,46 @@ async fn a_deleted_mapped_role_does_not_keep_old_directory_grants() {
     assert!(sign_in("staff").unwrap().1.is_empty());
     assert!(h.state.rbac.bindings_for_principal(&user).is_empty());
 }
+
+#[tokio::test]
+async fn console_approval_needs_the_request_types_permission() {
+    let h = Harness::new();
+    h.user("boss", "Super Admin");
+    h.user("helpdesk", "Helpdesk");
+    let boss = h.login("boss").await;
+    let helpdesk = h.login("helpdesk").await;
+    for (kind, needed) in [
+        ("elevate", Some("approval.approve_with_elevation")),
+        ("install", Some("approval.approve_new_install")),
+        ("execute", None),
+    ] {
+        let (_, req) = h
+            .call(
+                "POST",
+                "/api/v1/approvals",
+                &boss,
+                None,
+                json!({
+                    "request_type": kind,
+                    "computer_id": "pc-1",
+                    "hostname": "PC-1",
+                    "requester_sid": "S-1-5-21-1",
+                    "file_name": "tool.exe",
+                    "file_path": "C:/tool.exe",
+                    "reason": "needed",
+                }),
+            )
+            .await;
+        let path = format!("/api/v1/approvals/{}/approve", req["id"].as_str().unwrap());
+        let (st, body) = h.call("POST", &path, &helpdesk, None, json!({})).await;
+        match needed {
+            Some(perm) => {
+                assert_eq!(st, StatusCode::FORBIDDEN, "{kind}: {body}");
+                assert_eq!(body["missing_permission"], perm);
+                let (st, body) = h.call("POST", &path, &boss, None, json!({})).await;
+                assert_eq!(st, StatusCode::OK, "{kind}: {body}");
+            }
+            None => assert_eq!(st, StatusCode::OK, "{kind}: {body}"),
+        }
+    }
+}

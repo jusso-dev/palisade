@@ -38,8 +38,8 @@ use super::MgmtState;
 use super::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use super::auth::Principal;
 use super::routes::{
-    RouteAccess, audit_action_required, authorize_request, decode_json_body, next_id_or_500,
-    parse_query_map, problem_resp,
+    RouteAccess, audit_action_required, authorize_request, decode_json_body,
+    forbidden_missing_perm, next_id_or_500, parse_query_map, problem_resp,
 };
 
 /// Maximum length of a Challenge/Response or Armed Install reason (#121, #123).
@@ -928,6 +928,13 @@ async fn approve_request(
             Err(r) => return *r,
         }
     };
+    if let Some((req, _)) = state.approvals.get_request(&principal.acting_tenant, &id)
+        && let Some(needed) =
+            crate::approval_channels::gateway::request_type_permission(req.request_type)
+        && !principal.permissions.contains(needed)
+    {
+        return forbidden_missing_perm(needed);
+    }
     let ev_id = match next_id_or_500(&state) {
         Ok(v) => v.to_string(),
         Err(r) => return *r,

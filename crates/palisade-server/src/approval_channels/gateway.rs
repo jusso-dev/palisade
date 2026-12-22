@@ -409,6 +409,17 @@ const fn actor_type(channel: ChannelKind) -> ActorType {
     }
 }
 
+/// The extra permission approving this kind of request needs, on every
+/// channel including the console.
+pub(crate) const fn request_type_permission(kind: RequestType) -> Option<&'static str> {
+    match kind {
+        RequestType::Install => Some("approval.approve_new_install"),
+        RequestType::Elevate => Some("approval.approve_with_elevation"),
+        RequestType::ContainmentException => Some("approval.approve_with_containment"),
+        _ => None,
+    }
+}
+
 /// Permissions the approver needs on the request's group for `outcome`.
 fn required_permissions(
     req: &ApprovalRequest,
@@ -423,14 +434,7 @@ fn required_permissions(
                 ApprovalScope::ComputerGroup => "approval.approve_group",
                 ApprovalScope::Tenant | ApprovalScope::Global => "approval.approve_tenant",
             });
-            match req.request_type {
-                RequestType::Install => perms.push("approval.approve_new_install"),
-                RequestType::Elevate => perms.push("approval.approve_with_elevation"),
-                RequestType::ContainmentException => {
-                    perms.push("approval.approve_with_containment")
-                }
-                _ => {}
-            }
+            perms.extend(request_type_permission(req.request_type));
         }
         ChannelOutcome::Reject => perms.push("approval.reject"),
     }
