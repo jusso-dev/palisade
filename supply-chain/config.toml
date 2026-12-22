@@ -870,7 +870,7 @@ criteria = "safe-to-deploy"
 notes = "Added by #227 (optional feature-unified dependency of argon2 in Cargo.lock; disabled in palisade-proto via default-features = false). Audit, or import an audit, before bumping."
 
 [[exemptions.pdf-writer]]
-version = "0.15.0"
+version = "0.16.0"
 criteria = "safe-to-deploy"
 notes = "Writes baseline drift PDFs (#481) from resolved report data; no document parsing or runtime resources."
 
