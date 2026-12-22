@@ -857,6 +857,26 @@ fn a_clock_set_back_does_not_jam_the_hourly_quota() {
     assert_eq!(p.stats().lost, 1, "the hour has passed");
 }
 
+/// The native journal makes a prepared record durable before it is spooled.
+/// The records it is chained to must be durable by then: a power loss that
+/// took them would leave a record no spool can ever continue with.
+#[test]
+fn a_prepared_native_record_still_follows_the_spool_after_a_power_loss() {
+    let storage = MemoryStorage::default();
+    let mut p = pipeline(&storage);
+    p.submit(event(EventType::ProcessCreated, Outcome::Info, 0), 1);
+    let prepared = p
+        .prepare_native(exec(Outcome::Blocked, 1, r"C:\Apps\a.exe"), 2)
+        .unwrap()
+        .unwrap();
+    storage.crash(|_| 0);
+    let mut p = pipeline(&storage);
+    assert!(p.commit_native(prepared).unwrap());
+    let events = spooled(&mut p);
+    assert_eq!(events.len(), 2);
+    assert!(chain::verify(None, &events));
+}
+
 #[test]
 fn aggregate_flush_preserves_each_original_owner_across_enrolment() {
     let mut pipeline = pipeline(&MemoryStorage::default());

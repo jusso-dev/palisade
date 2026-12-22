@@ -387,6 +387,8 @@ pub struct Pipeline {
     identity: Identity,
     ids: EventIds,
     clock: ClockState,
+    /// The wall clock jumped, and no check-in has measured it since.
+    clock_jumped: bool,
     redaction: RedactionProfile,
     filter: EventFilter,
     rule_hits: RuleHitCounts,
@@ -432,6 +434,7 @@ impl Pipeline {
                 synced: true,
                 skew_ms: None,
             },
+            clock_jumped: false,
             redaction: RedactionProfile::default(),
             filter: EventFilter::default(),
             rule_hits: RuleHitCounts::default(),
@@ -472,6 +475,19 @@ impl Pipeline {
     /// Sets the clock state stamped on later events.
     pub fn set_clock(&mut self, clock: ClockState) {
         self.clock = clock;
+        self.clock_jumped = false;
+    }
+
+    /// Notes that the wall clock moved by `moved_ms` more than the time that
+    /// passed. A known offset to the server moves with it. Without one, the
+    /// move does not say which of the two times was right, so later events
+    /// keep the local time and are only marked unsynchronised.
+    pub fn apply_clock_jump(&mut self, moved_ms: i64) {
+        self.clock = ClockState {
+            synced: false,
+            skew_ms: self.clock.skew_ms.map(|skew| skew.saturating_add(moved_ms)),
+        };
+        self.clock_jumped = true;
     }
 
     /// Updates clock state from an authenticated server check-in timestamp
@@ -486,7 +502,7 @@ impl Pipeline {
     ) -> ClockState {
         let was_synced = self.clock.synced;
         let next = ClockState::from_server_time(local_now, server_time);
-        self.clock = next;
+        self.set_clock(next);
         if was_synced && !next.synced {
             let skew_ms = next.skew_ms.unwrap_or(0);
             let desc = format!(
@@ -615,10 +631,11 @@ impl Pipeline {
                     self.keep(e, now);
                 }
             }
-        } else if self
-            .clock
-            .skew_ms
-            .is_none_or(|s| s.abs() <= MAX_CLOCK_SKEW_MS)
+        } else if !self.clock_jumped
+            && self
+                .clock
+                .skew_ms
+                .is_none_or(|s| s.abs() <= MAX_CLOCK_SKEW_MS)
         {
             self.clock.synced = true;
         }
@@ -893,6 +910,10 @@ impl Pipeline {
                 return Ok(Err("native records suppressed by policy"));
             }
         };
+        // The journal makes this record durable now, before the spool holds it.
+        // The records it is chained to must be durable first, or a power loss
+        // could leave it with nothing to follow.
+        self.spool.sync().map_err(std::io::Error::other)?;
         let mut chainer = self.chainer;
         let stamped = chainer.stamp(event).map_err(std::io::Error::other)?;
         Ok(Ok(StoredRecord {

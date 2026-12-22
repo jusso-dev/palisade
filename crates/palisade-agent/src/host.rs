@@ -679,6 +679,8 @@ fn with_events(
     );
     selftest_probe.spool_dir = spool_dir;
     #[cfg(windows)]
+    let mut on_cache_flush = None;
+    #[cfg(windows)]
     let monitor = monitor_os.then(|| {
         let (monitor, evaluator) = crate::telemetry::evaluating_monitor(
             events.intake(),
@@ -689,6 +691,10 @@ fn with_events(
             resources.exclusions(),
         );
         let monitor = Arc::new(monitor);
+        on_cache_flush = Some(crate::ipc::cache_flush_hook(
+            Arc::clone(&evaluator),
+            Arc::clone(&cache),
+        ));
         resources.attach_cache_shrinker(Arc::new(move || {
             evaluator.shrink_caches();
         }));
@@ -928,6 +934,8 @@ fn with_events(
         });
         #[cfg(not(windows))]
         let on_groups_refresh = None;
+        #[cfg(not(windows))]
+        let on_cache_flush = None;
         let admin_runtime = crate::ipc::AdminRuntime {
             data_dir,
             policy_cache: Some(Arc::clone(&cache)),
@@ -948,7 +956,7 @@ fn with_events(
             group_cache: None,
             intake: Some(admin_intake),
             config: Some(loaded.clone()),
-            on_cache_flush: None,
+            on_cache_flush,
             on_service_restart: None,
         };
         subsystems.extend(extra(&cache, extra_config_rx, admin_runtime));
