@@ -729,11 +729,12 @@ fn expand_native_path_macros(pattern: &str) -> String {
         .replace("%OSDRIVE%", "C:")
 }
 
-/// Case-insensitive glob matcher supporting `*` and `?`.
+/// Case-insensitive glob matcher supporting `*` and `?`. Characters are
+/// folded as NTFS folds names, so `Ü` and `ü` are one letter.
 #[must_use]
 pub fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
-    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let p: Vec<char> = palisade_core::upcase::fold(pattern).chars().collect();
+    let t: Vec<char> = palisade_core::upcase::fold(text).chars().collect();
     let (mut pi, mut ti) = (0_usize, 0_usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0_usize;
@@ -854,6 +855,14 @@ mod tests {
                 metadata: Default::default(),
             }],
         }
+    }
+
+    #[test]
+    fn wildcards_fold_every_letter_as_file_names_are() {
+        assert!(wildcard_match_ci("C:\\ÜBUNG\\*", "c:\\übung\\a.exe"));
+        assert!(wildcard_match_ci("*\\Привет?.exe", "C:\\ПРИВЕТ1.EXE"));
+        // Two names on disk stay two names.
+        assert!(!wildcard_match_ci("SETUP.EXE", "\u{17f}etup.exe"));
     }
 
     #[test]
