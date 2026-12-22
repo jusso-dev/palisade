@@ -743,17 +743,23 @@ impl Pipeline {
         self.stats.lost = self.stats.lost.saturating_add(count);
     }
 
+    /// The local time `at` on the server's clock, when the measured skew is
+    /// large enough that events are dated by it.
+    fn corrected(&self, at: Timestamp) -> Option<Timestamp> {
+        let skew_ms = self
+            .clock
+            .skew_ms
+            .filter(|skew| skew.abs() > SERVER_CORRECTED_SKEW_MS)?;
+        Timestamp::from_unix_micros(
+            at.unix_micros()
+                .saturating_sub(skew_ms.saturating_mul(1000)),
+        )
+    }
+
     /// Stamps what the agent owns on `event`.
     fn envelope(&mut self, mut event: Event, monotonic: u64) -> Event {
         if event.time_source.is_none()
-            && let Some(skew_ms) = self.clock.skew_ms
-            && skew_ms.abs() > SERVER_CORRECTED_SKEW_MS
-            && let Some(corrected) = Timestamp::from_unix_micros(
-                event
-                    .ts
-                    .unix_micros()
-                    .saturating_sub(skew_ms.saturating_mul(1000)),
-            )
+            && let Some(corrected) = self.corrected(event.ts)
         {
             event.local_ts = Some(event.ts);
             event.ts = corrected;
@@ -850,8 +856,10 @@ impl Pipeline {
         let allowed_override = self.filter.allowed_mode_override(&event);
         let tenant = event.tenant_id;
         self.redaction.apply(&mut event, tenant);
-        let ts = event.ts;
-        if self.throttle.admit(class, ts.unix_micros()) == Admit::Drop {
+        // The quota is about the arrival rate, which a wall clock that is set
+        // back would stop from ever falling.
+        let arrived = i64::try_from(monotonic).unwrap_or(i64::MAX);
+        if self.throttle.admit(class, arrived) == Admit::Drop {
             self.losses.add(class, LossReason::Throttled, 1, None);
             self.stats.lost = self.stats.lost.saturating_add(1);
             return Err("rate-limited pipeline events");
@@ -1036,11 +1044,15 @@ impl Pipeline {
     /// emits due aggregates, reports throttle changes and losses, expires
     /// old events and syncs the spool.
     pub fn tick(&mut self, now: Timestamp, monotonic: u64) {
-        for e in self.aggregator.tick(now.unix_micros()) {
+        // Windows and record ages are measured from the times on the events.
+        let event_now = self.corrected(now).unwrap_or(now);
+        for e in self.aggregator.tick(event_now.unix_micros()) {
             let e = self.envelope(e, monotonic);
             self.keep(e, now);
         }
-        match self.spool.expire(now.unix_micros()) {
+        // Records kept before the skew was known have the local time, so the
+        // earlier of the two never expires one early.
+        match self.spool.expire(now.min(event_now).unix_micros()) {
             Ok(dropped) => {
                 for d in &dropped {
                     self.spool_dropped(d);
