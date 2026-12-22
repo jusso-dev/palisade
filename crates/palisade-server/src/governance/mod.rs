@@ -26,8 +26,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_policy::exceptions::register::RiskLevel;
 use palisade_proto::pki::{
@@ -1288,7 +1289,7 @@ pub struct ReviewState {
     pub review_by_secs: Option<i64>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct TenantGovernance {
     settings: GovernanceSettings,
     signals: GovernanceSignals,
@@ -1305,21 +1306,26 @@ struct TenantGovernance {
 /// In-memory, tenant-scoped governance store (#211).
 #[derive(Debug)]
 pub struct GovernanceStore {
-    inner: Mutex<BTreeMap<String, TenantGovernance>>,
+    inner: Tracked<BTreeMap<String, TenantGovernance>>,
     signer: Result<AttestationSigner, String>,
 }
 
 impl Default for GovernanceStore {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(BTreeMap::new()),
+            inner: Tracked::new(BTreeMap::new()),
             signer: AttestationSigner::generate(),
         }
     }
 }
 
 impl GovernanceStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, TenantGovernance>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(self.inner, "governance", self, |k, _| Some(k.clone())).readable()]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, TenantGovernance>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

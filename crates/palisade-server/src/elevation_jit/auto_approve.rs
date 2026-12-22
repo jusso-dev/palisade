@@ -262,7 +262,7 @@ pub struct ApprovalEvidenceRecord {
 }
 
 /// Per-tenant tracker of distinct administrator approvals and rejections.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct AutoApprovalTracker {
     policies: BTreeMap<String, AutoApprovalPolicy>,
     evidence: BTreeMap<(String, AutoApprovalKey), ApprovalEvidenceRecord>,

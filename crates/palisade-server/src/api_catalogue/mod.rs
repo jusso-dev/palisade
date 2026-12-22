@@ -16,8 +16,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -659,7 +660,7 @@ pub struct BundleSignature {
     pub signature_b64: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct TenantCatalogueBucket {
     hashes: BTreeMap<String, HashListEntry>,
     inventory: BTreeMap<String, InventoryFileRecord>,
@@ -741,21 +742,26 @@ pub fn verify_bundle_signature(content_digest: &str, signature: &BundleSignature
 /// Tenant-isolated in-memory store backing the #186 REST catalogue endpoints.
 #[derive(Debug)]
 pub struct ApiCatalogueStore {
-    tenants: Mutex<BTreeMap<String, TenantCatalogueBucket>>,
+    tenants: Tracked<BTreeMap<String, TenantCatalogueBucket>>,
     signer: BundleSigner,
 }
 
 impl Default for ApiCatalogueStore {
     fn default() -> Self {
         Self {
-            tenants: Mutex::new(BTreeMap::new()),
+            tenants: Tracked::new(BTreeMap::new()),
             signer: BundleSigner::generate(),
         }
     }
 }
 
 impl ApiCatalogueStore {
-    fn lock_tenants(&self) -> MutexGuard<'_, BTreeMap<String, TenantCatalogueBucket>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(self.tenants, "catalogue", self, |k, _| Some(k.clone())).readable()]
+    }
+
+    fn lock_tenants(&self) -> TrackedGuard<'_, BTreeMap<String, TenantCatalogueBucket>> {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

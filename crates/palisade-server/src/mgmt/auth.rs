@@ -4,9 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
@@ -596,7 +597,7 @@ pub enum AccountStatus {
 }
 
 /// Stored local user account (password hash is never serialized to API DTOs).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserAccount {
     /// User UUIDv7.
     pub id: String,
@@ -659,7 +660,7 @@ pub struct UserSummary {
 }
 
 /// Stored TOTP MFA factor.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MfaFactor {
     /// Factor UUIDv7.
     pub id: String,
@@ -699,7 +700,7 @@ pub struct MfaEnrolResponse {
 }
 
 /// Server-side session record (only SHA-256 hashes of tokens are stored).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     /// Session UUIDv7.
     pub id: String,
@@ -902,7 +903,7 @@ fn prune_lockout_map(map: &mut BTreeMap<String, LockoutBucket>, now_secs: i64) {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct LockoutBucket {
     failures: VecDeque<i64>,
     lockout_count: u32,
@@ -1027,10 +1028,28 @@ fn verify_any_factor(
 pub struct AuthStore {
     params: Argon2Params,
     dummy_hash: String,
-    inner: Mutex<AuthInner>,
+    inner: Tracked<AuthInner>,
 }
 
 impl AuthStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.inner, "user", users, |_, v| Some(v.tenant_id.clone())),
+            part!(self.inner, "mfa_factor", mfa_factors, |_, v| Some(
+                v.tenant_id.clone()
+            )),
+            part!(self.inner, "session", sessions, |_, v| Some(
+                v.tenant_id.clone()
+            )),
+            part!(self.inner, "session_by_token", sessions_by_hash, |_, _| {
+                None
+            }),
+            part!(self.inner, "user_lockout", user_lockouts, |_, _| None),
+            part!(self.inner, "ip_lockout", ip_lockouts, |_, _| None),
+        ]
+    }
+
     /// Creates an [`AuthStore`] with explicit Argon2id parameters and a
     /// precomputed dummy hash for timing-equalised unknown-user verification.
     #[must_use]
@@ -1046,7 +1065,7 @@ impl AuthStore {
         Self {
             params,
             dummy_hash,
-            inner: Mutex::new(AuthInner {
+            inner: Tracked::new(AuthInner {
                 users: BTreeMap::new(),
                 mfa_factors: BTreeMap::new(),
                 sessions: BTreeMap::new(),
@@ -1057,7 +1076,7 @@ impl AuthStore {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, AuthInner> {
+    fn lock(&self) -> TrackedGuard<'_, AuthInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

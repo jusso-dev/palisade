@@ -4,8 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_proto::events::Uuid7;
 use schemars::JsonSchema;
@@ -437,11 +438,29 @@ struct DeployInner {
 /// emergency lockdowns.
 #[derive(Debug, Default)]
 pub struct DeployStore {
-    inner: Mutex<DeployInner>,
+    inner: Tracked<DeployInner>,
 }
 
 impl DeployStore {
-    fn lock(&self) -> MutexGuard<'_, DeployInner> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.inner, "deploy_queue", pending_queue, |k, _| Some(
+                k.clone()
+            ))
+            .readable(),
+            part!(self.inner, "deployment", deployments, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.inner, "lockdown", lockdowns, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, DeployInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

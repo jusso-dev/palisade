@@ -60,7 +60,8 @@ $RequiredFiles = @(
     "tls/server.key",
     "tls/agent-ca.crt",
     "secrets/db-runtime.password",
-    "secrets/db-owner.password"
+    "secrets/db-owner.password",
+    "secrets/management-kek.key"
 )
 foreach ($rel in $RequiredFiles) {
     $full = Join-Path $SecretsDir $rel
@@ -133,6 +134,7 @@ $secretParams = [ordered]@{
     parameters     = [ordered]@{
         postgresAdminPassword   = @{ value = Get-Secret $pgAdminFile }
         postgresRuntimePassword = @{ value = Get-Secret (Join-Path $SecretsDir "secrets/db-runtime.password") }
+        managementKek           = @{ value = Get-Secret (Join-Path $SecretsDir "secrets/management-kek.key") }
         postgresOwnerPassword   = @{ value = Get-Secret (Join-Path $SecretsDir "secrets/db-owner.password") }
         tlsServerCertPem        = @{ value = Get-Secret (Join-Path $SecretsDir "tls/server.crt") }
         tlsServerKeyPem         = @{ value = Get-Secret (Join-Path $SecretsDir "tls/server.key") }

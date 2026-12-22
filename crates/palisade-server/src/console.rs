@@ -148,6 +148,11 @@ pub fn router(state: MgmtState) -> Router {
             state.clone(),
             resolve_client_ip_middleware,
         ))
+        // Outside everything that reads state, credentials included.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::mgmt::persist::layer,
+        ))
         .layer(middleware::from_fn(console_security_headers_middleware))
         .with_state(state)
 }
@@ -195,6 +200,9 @@ async fn console_security_headers_middleware(req: AxumRequest, next: Next) -> Re
 fn html_response(status: StatusCode, doc: Html) -> Response {
     (
         status,
+        // An error page is meant for the reader, so the server must not
+        // replace it with a problem document.
+        axum::Extension(crate::http::ProtocolErrorBody),
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),

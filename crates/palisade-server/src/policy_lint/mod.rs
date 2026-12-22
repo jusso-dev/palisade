@@ -7,8 +7,9 @@ pub mod routes;
 #[cfg(test)]
 mod tests;
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_core::{Mode, ObjectType, PolicyId, RuleId, RuleSetId, SchemaVersion, Uuid7};
 use palisade_policy::model::{
@@ -103,7 +104,7 @@ pub struct StoredLintSummary {
 /// Thread-safe in-memory store for policy lint summaries and audited overrides (#191).
 #[derive(Debug, Default)]
 pub struct PolicyLintStore {
-    inner: Mutex<StoreInner>,
+    inner: Tracked<StoreInner>,
 }
 
 #[derive(Debug, Default)]
@@ -117,7 +118,31 @@ struct StoreInner {
 }
 
 impl PolicyLintStore {
-    fn lock(&self) -> MutexGuard<'_, StoreInner> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(
+                self.inner,
+                "lint_summary",
+                by_revision,
+                |(tenant, _, _), _| Some(tenant.clone())
+            )
+            .readable(),
+            part!(
+                self.inner,
+                "lint_latest",
+                latest_rev,
+                |(tenant, _), _| Some(tenant.clone())
+            )
+            .readable(),
+            part!(self.inner, "lint_override", overrides, |(tenant, _), _| {
+                Some(tenant.clone())
+            })
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, StoreInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

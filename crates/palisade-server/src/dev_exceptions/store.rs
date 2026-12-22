@@ -4,9 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_policy::devrisk::{
     CompensatingControl, DevExceptionCategory, DevExceptionError, DevExceptionStatus,
@@ -270,7 +271,7 @@ pub struct InternalProductTrustRecord {
     pub trust_method: InternalProductTrustMethod,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct TenantRegister {
     exceptions: BTreeMap<String, DeveloperException>,
     alert_days: Vec<u32>,
@@ -307,11 +308,21 @@ impl Default for TenantRegister {
 /// telemetry (#172).
 #[derive(Debug, Default)]
 pub struct DevExceptionStore {
-    tenants: Mutex<BTreeMap<String, TenantRegister>>,
+    tenants: Tracked<BTreeMap<String, TenantRegister>>,
 }
 
 impl DevExceptionStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, TenantRegister>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.tenants, "developer_exceptions", self, |k, _| Some(
+                k.clone()
+            ))
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, TenantRegister>> {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

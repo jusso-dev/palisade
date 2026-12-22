@@ -65,6 +65,11 @@ level = "info"
 
 # Postgres (#127). Optional: without this section the server runs without a
 # database. See the README for the two roles and sql/bootstrap.sql.
+# Encrypts the secrets in stored management state. Needed with [database].
+# 32 bytes, as hex or base64 text: `openssl rand -hex 32`. Back it up.
+[management]
+kek_file = "secrets/management-kek.key"
+
 [database]
 host = "127.0.0.1"
 port = 5432

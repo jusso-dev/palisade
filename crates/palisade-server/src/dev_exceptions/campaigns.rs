@@ -7,8 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_policy::devrisk::{DevExceptionCategory, DevExceptionStatus, SECS_PER_DAY};
 use schemars::JsonSchema;
@@ -142,11 +143,21 @@ pub struct ReviewCampaign {
 /// Thread-safe store of ISM-1582 developer-exception review campaigns.
 #[derive(Debug, Default)]
 pub struct CampaignStore {
-    by_tenant: Mutex<BTreeMap<String, BTreeMap<String, ReviewCampaign>>>,
+    by_tenant: Tracked<BTreeMap<String, BTreeMap<String, ReviewCampaign>>>,
 }
 
 impl CampaignStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, BTreeMap<String, ReviewCampaign>>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.by_tenant, "developer_campaign", self, |k, _| Some(
+                k.clone()
+            ))
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, BTreeMap<String, ReviewCampaign>>> {
         self.by_tenant
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

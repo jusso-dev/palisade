@@ -94,7 +94,7 @@ pub struct SeatReport {
     pub assignees: Vec<Seat>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Pool {
     /// `None` for unlimited.
     total: Option<u32>,
@@ -103,7 +103,7 @@ struct Pool {
 
 /// Seat assignments for every item in one tenant. Every operation holds
 /// the ledger lock for its whole check-and-update.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SeatLedger {
     pools: Mutex<BTreeMap<String, Pool>>,
 }

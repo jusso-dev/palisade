@@ -463,7 +463,7 @@ async fn failed_answers_expiry_and_revocation() {
     )
     .await;
     let qid = q["id"].as_str().unwrap().to_owned();
-    lock(&state.osquery.queries)
+    lock_tracked(&state.osquery.queries)
         .get_mut(&qid)
         .unwrap()
         .expires_at_unix_secs = 0;

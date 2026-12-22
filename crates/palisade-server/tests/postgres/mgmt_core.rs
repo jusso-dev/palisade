@@ -204,7 +204,15 @@ async fn audit_verify_job_reads_the_stored_chain() {
         Some(database),
         None,
     );
-    state.hydrate_from_postgres(&[tenant]).await.unwrap();
+    state
+        .attach_persistence(std::sync::Arc::new(
+            palisade_proto::secrets::envelope::SoftwareKekProvider::generate(
+                palisade_proto::secrets::envelope::KekId::new("test-1").unwrap(),
+            )
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
     let token = state
         .api_tokens
         .issue(

@@ -3,8 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_proto::events::Uuid7;
 use schemars::JsonSchema;
@@ -344,11 +345,29 @@ struct GroupInner {
 /// managed computers.
 #[derive(Debug, Default)]
 pub struct GroupStore {
-    inner: Mutex<GroupInner>,
+    inner: Tracked<GroupInner>,
 }
 
 impl GroupStore {
-    fn lock(&self) -> MutexGuard<'_, GroupInner> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.inner, "group", groups, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.inner, "assignment_rules", assignment_rules, |k, _| {
+                Some(k.clone())
+            })
+            .readable(),
+            part!(self.inner, "computer", computers, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, GroupInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

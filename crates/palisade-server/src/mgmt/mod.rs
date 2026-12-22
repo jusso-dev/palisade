@@ -49,12 +49,14 @@ pub mod groups;
 pub mod identity;
 pub mod m2_controls;
 pub mod osquery;
+pub mod persist;
 pub mod policy_lifecycle;
 pub mod pql;
 pub mod rbac;
 pub mod routes;
 pub mod syslog_output;
 pub mod tenants;
+pub mod tracked;
 
 /// Bounded tenant-scoped live update event broadcast over `/api/v1/stream` (#136).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -115,12 +117,15 @@ pub struct MgmtState {
     /// Existing admin API bearer token store (for unified principal auth).
     pub api_tokens: Arc<dyn TokenStore>,
     /// Muted server health indicators (`indicator_id -> reason`).
-    pub muted_health: Arc<Mutex<BTreeMap<String, String>>>,
+    pub muted_health: Arc<tracked::Tracked<BTreeMap<String, String>>>,
     /// Process health handle for `/api/v1/health/server` (attachable once
     /// `Server::start()` returns `running.health()`).
     pub process_health: Arc<OnceLock<Arc<Health>>>,
     /// Optional Postgres runtime database pool for persistent writes.
     pub database: Option<Database>,
+    /// Keeps every store in the database (ADR 0023), once
+    /// [`MgmtState::attach_persistence`] ran.
+    pub(crate) persistence: Option<Arc<persist::Persistence>>,
     /// Serializes emergency lockdown activation/restore across `deploy` + `groups`.
     pub lockdown_lock: Arc<Mutex<()>>,
     /// Serializes legal-hold creation and privacy deletion checks atomically.
@@ -187,6 +192,20 @@ pub struct MgmtState {
     /// Tenant-isolated OTLP/OpenTelemetry exporter service (#200).
     pub otlp_export: Arc<crate::otlp_export::OtlpExportService>,
 }
+
+/// Stores that are still in memory only. The server logs them at start-up.
+pub const NOT_STORED_YET: &[&str] = &[
+    "alert rules and incidents",
+    "chat account links",
+    "code-signing CA",
+    "elevation event log",
+    "evidence packs",
+    "OAuth signing keys",
+    "OTLP export settings",
+    "SIEM export jobs",
+    "ticketing connectors",
+    "webhook delivery queue",
+];
 
 impl std::fmt::Debug for MgmtState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -261,9 +280,10 @@ impl MgmtState {
             cursor_signer: api::CursorSigner::random(),
             rate_limiter: Arc::new(api::RateLimiter::default()),
             api_tokens,
-            muted_health: Arc::new(Mutex::new(BTreeMap::new())),
+            muted_health: Arc::new(tracked::Tracked::new(BTreeMap::new())),
             process_health: health_cell,
             database,
+            persistence: None,
             lockdown_lock: Arc::new(Mutex::new(())),
             privacy_lock: Arc::new(Mutex::new(())),
             trusted_proxies: Arc::new(Vec::new()),
@@ -408,7 +428,9 @@ impl MgmtState {
             payload,
             timestamp: self.now_rfc3339(),
         };
-        let _ = self.events_tx.send(ev);
+        if let Some(ev) = persist::defer_event(ev) {
+            let _ = self.events_tx.send(ev);
+        }
     }
 
     /// Subscribes to live update events broadcast by this server instance.
@@ -427,19 +449,33 @@ impl MgmtState {
     ) -> Result<audit::AuditEntry, DbError> {
         let id = self.try_next_id().map_err(|e| DbError(e.to_owned()))?;
         let occurred_at = self.now_rfc3339();
-        if let Some(db) = &self.database {
+        if let Some(persistence) = &self.persistence {
+            // Inside a change, the record is only known to be kept when the
+            // change commits; `persist::layer` forwards it then.
+            let deferred = persist::in_change();
+            let committed =
+                persist::record_audit(self, persistence, record, id, occurred_at).await?;
+            if !deferred {
+                self.audit_committed(&committed);
+            }
+            Ok(committed)
+        } else if let Some(db) = &self.database {
             let tenant_uuid = Uuid::from_bytes(*record.tenant_id.as_bytes());
             let mut tx = db.tenant_tx(&TenantScope::one(tenant_uuid)).await?;
             let committed = audit::pg_append_audit(&mut tx, record, id, occurred_at).await?;
             tx.commit().await?;
-            self.audit.mirror_committed(committed.clone());
-            self.forward_audit(&committed);
+            self.audit_committed(&committed);
             Ok(committed)
         } else {
             let entry = self.audit.append(record, id, occurred_at);
             self.forward_audit(&entry);
             Ok(entry)
         }
+    }
+
+    fn audit_committed(&self, entry: &audit::AuditEntry) {
+        self.audit.mirror_committed(entry.clone());
+        self.forward_audit(entry);
     }
 
     fn forward_audit(&self, entry: &audit::AuditEntry) {
@@ -450,25 +486,92 @@ impl MgmtState {
         }
     }
 
-    /// Hydrates persisted tenants, user accounts (including CLI-bootstrapped
-    /// break-glass admins), RBAC roles, and role bindings for `tenant_ids`
-    /// from PostgreSQL using tenant-scoped RLS transactions.
-    pub async fn hydrate_from_postgres(
-        &mut self,
-        tenant_ids: &[Uuid7],
-    ) -> Result<HydrationSummary, DbError> {
-        let Some(db) = self.database.clone() else {
-            return Ok(HydrationSummary::default());
-        };
-        let mut summary = HydrationSummary::default();
-        let mut seen = BTreeSet::new();
-        for &tid in tenant_ids {
-            if !seen.insert(tid) {
-                continue;
-            }
-            let tenant_uuid = Uuid::from_bytes(*tid.as_bytes());
-            let mut tx = db.tenant_snapshot(&TenantScope::one(tenant_uuid)).await?;
+    /// Every kind of stored state (ADR 0023). `every_field_is_classified`
+    /// fails for a field of [`MgmtState`] that is neither here nor listed as
+    /// not stored.
+    pub(crate) fn parts(&self) -> Vec<tracked::Part<'_>> {
+        let mut parts = Vec::new();
+        parts.extend(self.tenants.parts());
+        parts.extend(self.auth.parts());
+        parts.extend(self.rbac.parts());
+        parts.extend(self.groups.parts());
+        parts.extend(self.policies.parts());
+        parts.extend(self.deploy.parts());
+        parts.extend(self.approvals.parts());
+        parts.extend(self.m2_controls.parts());
+        parts.extend(self.jobs.parts());
+        parts.extend(self.idempotency.parts());
+        parts.extend(self.legal_holds.parts());
+        parts.extend(self.events.parts());
+        parts.extend(self.identity.parts());
+        parts.extend(self.api_auth.parts());
+        parts.extend(self.osquery.parts());
+        parts.extend(self.governance.parts());
+        parts.extend(self.evidence.parts());
+        parts.extend(self.elevation_jit.parts());
+        parts.extend(self.elevation_cr.parts());
+        parts.extend(self.privilege_discovery.parts());
+        parts.extend(self.approval_channels.parts());
+        parts.extend(self.dev_mode.parts());
+        parts.extend(self.ci_signing.parts());
+        parts.extend(self.api_catalogue.parts());
+        parts.extend(self.policy_lint.parts());
+        parts.extend(self.policy_sim.parts());
+        parts.extend(self.gitops.parts());
+        parts.extend(self.webhooks.store.parts());
+        parts.extend(self.dev_exceptions.store.parts());
+        parts.extend(self.dev_exceptions.campaigns.parts());
+        parts.extend(self.self_service.parts());
+        parts.push(tracked::part!(self.muted_health, "muted_health", self, |_, _| None).readable());
+        parts
+    }
 
+    /// Every stored object as this server would write it, for tests that
+    /// compare two servers.
+    #[doc(hidden)]
+    pub fn stored_objects(&self) -> Result<BTreeMap<(String, String), Vec<u8>>, String> {
+        let mut out = BTreeMap::new();
+        for part in self.parts() {
+            for row in part.objects.export()?.1 {
+                out.insert((part.kind.to_owned(), row.key), row.body);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Creates the built-in groups and message templates of a tenant that
+    /// has none.
+    fn seed_tenant_defaults(&self, tenant_id: &str) {
+        if !self.groups.list_groups(tenant_id).is_empty() {
+            return;
+        }
+        let now_ms = clock_millis(self.clock.as_ref());
+        self.groups.seed_builtins_for_tenant(
+            tenant_id,
+            [
+                api::new_uuid7(now_ms + 1),
+                api::new_uuid7(now_ms + 2),
+                api::new_uuid7(now_ms + 3),
+                api::new_uuid7(now_ms + 4),
+                api::new_uuid7(now_ms + 5),
+            ],
+        );
+        self.m2_controls
+            .seed_defaults_for_tenant(tenant_id, (now_ms / 1000).cast_signed());
+    }
+
+    /// Takes over the tenant, accounts, roles and bindings that
+    /// `palisade-server create-admin` or an earlier release wrote to their
+    /// own tables, except those in `known`: objects already stored as
+    /// management state, deleted ones included.
+    async fn take_over_rows(
+        &self,
+        tx: &mut crate::db::TenantTx,
+        tenant_uuid: Uuid,
+        known: &BTreeSet<(String, String)>,
+    ) -> Result<(), DbError> {
+        let is_new = |kind: &str, id: Uuid| !known.contains(&(kind.to_owned(), id.to_string()));
+        {
             let tenant_row: Option<HydratedTenantRow> = sqlx::query_as(
                 "SELECT id, parent_id, kind::text AS kind, slug, display_name,
                         status::text AS status, settings::text AS settings, revision
@@ -479,7 +582,7 @@ impl MgmtState {
             .fetch_optional(tx.conn())
             .await?;
 
-            if let Some(row) = tenant_row {
+            if let Some(row) = tenant_row.filter(|r| is_new(persist::TENANT_KIND, r.id)) {
                 let kind = match row.kind.as_str() {
                     "root" => tenants::TenantKind::Root,
                     "template" => tenants::TenantKind::Template,
@@ -490,8 +593,7 @@ impl MgmtState {
                     "deleting" => tenants::TenantStatus::Deleting,
                     _ => tenants::TenantStatus::Active,
                 };
-                let settings = serde_json::from_str::<tenants::TenantSettings>(&row.settings)
-                    .unwrap_or_default();
+                let settings = stored_settings(&row.settings)?;
                 let tenant_id_str = row.id.to_string();
                 let tenant = tenants::Tenant {
                     id: tenant_id_str.clone(),
@@ -505,23 +607,6 @@ impl MgmtState {
                     revision: row.revision,
                 };
                 self.tenants.upsert_hydrated(tenant);
-                if kind == tenants::TenantKind::Root {
-                    self.root_tenant_id = tid;
-                }
-                let now_ms = clock_millis(self.clock.as_ref());
-                self.groups.seed_builtins_for_tenant(
-                    &tenant_id_str,
-                    [
-                        api::new_uuid7(now_ms + 1),
-                        api::new_uuid7(now_ms + 2),
-                        api::new_uuid7(now_ms + 3),
-                        api::new_uuid7(now_ms + 4),
-                        api::new_uuid7(now_ms + 5),
-                    ],
-                );
-                self.m2_controls
-                    .seed_defaults_for_tenant(&tenant_id_str, (now_ms / 1000).cast_signed());
-                summary.tenants += 1;
             }
 
             let user_rows: Vec<HydratedUserRow> = sqlx::query_as(
@@ -538,14 +623,13 @@ impl MgmtState {
             .fetch_all(tx.conn())
             .await?;
 
-            for row in user_rows {
+            for row in user_rows.into_iter().filter(|r| is_new("user", r.id)) {
                 let status = match row.status.as_str() {
                     "disabled" => auth::AccountStatus::Disabled,
                     "locked" => auth::AccountStatus::Locked,
                     _ => auth::AccountStatus::Active,
                 };
-                let password_history =
-                    serde_json::from_str::<Vec<String>>(&row.password_history).unwrap_or_default();
+                let password_history = stored_list(&row.password_history, "password_history")?;
                 self.auth.upsert_hydrated_user(auth::UserAccount {
                     id: row.id.to_string(),
                     tenant_id: row.tenant_id.to_string(),
@@ -563,7 +647,6 @@ impl MgmtState {
                     expires_at_secs: row.expires_at_secs,
                     revision: row.revision,
                 });
-                summary.users += 1;
             }
 
             let role_rows: Vec<HydratedRoleRow> = sqlx::query_as(
@@ -577,14 +660,17 @@ impl MgmtState {
             .fetch_all(tx.conn())
             .await?;
 
-            for row in role_rows {
+            // Built-in roles are not stored as state, so theirs load every time.
+            for row in role_rows
+                .into_iter()
+                .filter(|r| r.kind == "builtin" || is_new("role", r.id))
+            {
                 let kind = match row.kind.as_str() {
                     "builtin" => rbac::RoleKind::Builtin,
                     "shared" => rbac::RoleKind::Shared,
                     _ => rbac::RoleKind::Custom,
                 };
-                let permissions =
-                    serde_json::from_str::<Vec<String>>(&row.permissions).unwrap_or_default();
+                let permissions = stored_list(&row.permissions, "permissions")?;
                 self.rbac.upsert_hydrated_role(rbac::Role {
                     id: row.id.to_string(),
                     tenant_id: row.tenant_id.to_string(),
@@ -597,7 +683,6 @@ impl MgmtState {
                     lock_policy_assignment: row.lock_policy_assignment,
                     revision: row.revision,
                 });
-                summary.roles += 1;
             }
 
             let binding_rows: Vec<HydratedBindingRow> = sqlx::query_as(
@@ -614,7 +699,10 @@ impl MgmtState {
             .fetch_all(tx.conn())
             .await?;
 
-            for row in binding_rows {
+            for row in binding_rows
+                .into_iter()
+                .filter(|r| is_new("role_binding", r.id))
+            {
                 let scope_kind = match row.scope_kind.as_str() {
                     "tenant_and_descendants" => rbac::ScopeKind::TenantAndDescendants,
                     "descendants_only" => rbac::ScopeKind::DescendantsOnly,
@@ -625,12 +713,9 @@ impl MgmtState {
                     "scim" => rbac::BindingSource::Scim,
                     _ => rbac::BindingSource::Manual,
                 };
-                let group_ids =
-                    serde_json::from_str::<Vec<String>>(&row.group_ids).unwrap_or_default();
-                let policy_ids =
-                    serde_json::from_str::<Vec<String>>(&row.policy_ids).unwrap_or_default();
-                let rule_group_ids =
-                    serde_json::from_str::<Vec<String>>(&row.rule_group_ids).unwrap_or_default();
+                let group_ids = stored_list(&row.group_ids, "group_ids")?;
+                let policy_ids = stored_list(&row.policy_ids, "policy_ids")?;
+                let rule_group_ids = stored_list(&row.rule_group_ids, "rule_group_ids")?;
                 self.rbac.upsert_hydrated_binding(rbac::RoleBinding {
                     id: row.id.to_string(),
                     principal_id: row.principal_id.to_string(),
@@ -647,26 +732,26 @@ impl MgmtState {
                     source,
                     granted_by: row.granted_by.map(|g| g.to_string()),
                 });
-                summary.bindings += 1;
             }
-
-            tx.commit().await?;
         }
-        Ok(summary)
+        Ok(())
     }
 }
 
-/// Counts of management records hydrated from PostgreSQL at server startup.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct HydrationSummary {
-    /// Hydrated tenants.
-    pub tenants: usize,
-    /// Hydrated local user accounts.
-    pub users: usize,
-    /// Hydrated RBAC roles.
-    pub roles: usize,
-    /// Hydrated RBAC role bindings.
-    pub bindings: usize,
+/// Reads a stored settings document. One that does not parse is an error:
+/// the defaults would drop the tenant's network allowlist.
+fn stored_settings(text: &str) -> Result<tenants::TenantSettings, DbError> {
+    if text == "{}" {
+        return Ok(tenants::TenantSettings::default());
+    }
+    serde_json::from_str(text)
+        .map_err(|e| DbError(format!("stored tenant settings do not parse: {e}")))
+}
+
+/// Reads a stored list. One that does not parse is an error: an empty scope
+/// list means "everything".
+fn stored_list(text: &str, what: &str) -> Result<Vec<String>, DbError> {
+    serde_json::from_str(text).map_err(|e| DbError(format!("stored {what} does not parse: {e}")))
 }
 
 #[derive(sqlx::FromRow)]
@@ -778,6 +863,27 @@ pub async fn pg_create_break_glass_admin(
     let username_norm = username.trim().to_ascii_lowercase();
 
     let mut tx = db.tenant_tx(&TenantScope::one(tenant_uuid)).await?;
+    // On a new installation this administrator's tenant is the root tenant,
+    // and nothing else has made it.
+    sqlx::query(
+        "INSERT INTO palisade.tenant (id, kind, slug, display_name)
+         SELECT $1, 'root', 'root', 'Palisade Root'
+         WHERE NOT EXISTS (SELECT 1 FROM palisade.tenant_index)",
+    )
+    .bind(tenant_uuid)
+    .execute(tx.conn())
+    .await?;
+    let known: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM palisade.tenant_index WHERE id = $1")
+            .bind(tenant_uuid)
+            .fetch_optional(tx.conn())
+            .await?;
+    if known.is_none() {
+        return Err(DbError(format!(
+            "tenant {tenant_id} does not exist, and this installation already has tenants; \
+             use the ID of one of them"
+        )));
+    }
     sqlx::query(
         "INSERT INTO palisade.user_account
             (id, tenant_id, username, username_norm, email, display_name, password_hash, is_break_glass)
@@ -903,6 +1009,80 @@ pub async fn pg_create_break_glass_admin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new store must be made durable, or be listed here with a reason.
+    #[test]
+    fn every_field_is_classified() {
+        // Read from elsewhere, or right to lose at a restart.
+        const NOT_STATE: &[&str] = &[
+            "api_tokens", // from the token file
+            "audit",      // palisade.admin_audit
+            "clock",
+            "cursor_signer", // a page cursor lasts minutes
+            "database",
+            "events_tx", // live updates
+            "lockdown_lock",
+            "persistence",
+            "privacy_lock",
+            "process_health",
+            "rate_limiter",
+            "root_tenant_id", // the root among the stored tenants
+            "syslog_output",
+            "trusted_proxies",
+        ];
+        // Named in `NOT_STORED_YET`.
+        const NOT_YET: &[&str] = &[
+            "alerting",
+            "elevation_audit",
+            "itsm",
+            "otlp_export",
+            "siem_export",
+            "signing_ca",
+        ];
+        let source = include_str!("mod.rs");
+        let body = |start: &str| {
+            let from = source.split_once(start).unwrap().1;
+            from.split_once("\n}\n").unwrap().0.to_owned()
+        };
+        let stored = body("fn parts(&self)");
+        let stored = stored.split_once("\n    }\n").unwrap().0;
+        let mut unclassified = Vec::new();
+        for line in body("pub struct MgmtState {").lines() {
+            let Some((name, _)) = line
+                .trim()
+                .strip_prefix("pub ")
+                .or_else(|| line.trim().strip_prefix("pub(crate) "))
+                .and_then(|l| l.split_once(':'))
+            else {
+                continue;
+            };
+            if !NOT_STATE.contains(&name)
+                && !NOT_YET.contains(&name)
+                && !stored.contains(&format!("self.{name}"))
+            {
+                unclassified.push(name.to_owned());
+            }
+        }
+        assert!(unclassified.is_empty(), "not stored: {unclassified:?}");
+    }
+
+    #[test]
+    fn kinds_are_unique_and_every_object_reads_back() {
+        let state = MgmtState::for_tests();
+        let kinds: Vec<&str> = state.parts().iter().map(|p| p.kind).collect();
+        let distinct: BTreeSet<&str> = kinds.iter().copied().collect();
+        assert_eq!(kinds.len(), distinct.len());
+        let before = state.stored_objects().unwrap();
+        assert!(!before.is_empty());
+        let copy = MgmtState::for_tests();
+        for part in state.parts() {
+            let rows = part.objects.export().unwrap().1;
+            let rows = rows.into_iter().map(|r| (r.key, Some(r.body))).collect();
+            let into = copy.parts().into_iter().find(|p| p.kind == part.kind);
+            into.unwrap().objects.replace(rows).unwrap();
+        }
+        assert_eq!(copy.stored_objects().unwrap(), before);
+    }
 
     #[test]
     fn hydrated_root_tenant_user_and_rbac_can_authenticate_and_authorize() {

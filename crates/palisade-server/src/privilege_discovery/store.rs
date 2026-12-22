@@ -10,9 +10,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -123,7 +124,7 @@ pub struct AppUserBreakdown {
 }
 
 /// Internal rollup record for one discovered application (admin or standard).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ApplicationRecord {
     /// URL-safe deterministic identifier (`app_<16 hex>`).
     pub app_id: String,
@@ -596,7 +597,7 @@ pub struct BackupBundleReport {
     pub backups: Vec<PreRemovalBackupReport>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct TenantDiscoveryState {
     config: DiscoveryPolicyConfig,
     apps: BTreeMap<String, ApplicationRecord>,
@@ -615,7 +616,7 @@ struct TenantDiscoveryState {
 /// Thread-safe, tenant-isolated store backing `/api/v1/privilege-discovery/...`.
 #[derive(Default)]
 pub struct PrivilegeDiscoveryStore {
-    tenants: Mutex<BTreeMap<String, TenantDiscoveryState>>,
+    tenants: Tracked<BTreeMap<String, TenantDiscoveryState>>,
 }
 
 impl fmt::Debug for PrivilegeDiscoveryStore {
@@ -625,7 +626,17 @@ impl fmt::Debug for PrivilegeDiscoveryStore {
 }
 
 impl PrivilegeDiscoveryStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, TenantDiscoveryState>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.tenants, "privilege_discovery", self, |k, _| Some(
+                k.clone()
+            ))
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, TenantDiscoveryState>> {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

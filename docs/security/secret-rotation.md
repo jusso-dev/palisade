@@ -33,6 +33,7 @@ policy-signing, unlock-token, server TLS or device keys), see the
 | Database runtime & migration passwords | `database.password_file` / `PALISADE_DATABASE__PASSWORD_FILE` | Two database roles during switchover | 90 days, or on operator departure |
 | Server TLS private key | `tls.key_file` / `PALISADE_TLS__KEY_FILE` (mode `0600`) | New leaf certificate signed by active issuing CA; reload listeners | Yearly (or per CA policy) |
 | Encrypted `FileSigner` key passphrase | Passphrase file (`0600`) | Re-seal the `PLSK` file with a fresh salt and passphrase | Yearly, or on operator departure |
+| Management state key | `management.kek_file` / `PALISADE_MANAGEMENT__KEK_FILE` (mode `0600`) | `management.previous_kek_file`; the server encrypts everything again at startup | Yearly, or on suspected leak |
 | Row-encryption KEK *(planned integration)* | `KekProvider` (HSM / KMS / sealed key) | Multi-version `KekProvider` + background `EncryptedField::rewrap` | Yearly, or before 2^32 wraps (ADR 0017) |
 | Admin API tokens (`pal_<env>_<id>_...`) *(planned integration)* | Stored as SHA-256 hash only | Issue replacement token, update caller, revoke old token | 90 days (set `expires_at`) |
 | Registration-code pepper *(planned integration)* | Secret file (`0600`) | Issue fresh registration codes after rotation; revoke old codes | On suspected leak |

@@ -30,6 +30,7 @@ Volume=%h/palisade/tls/db-ca.crt:/etc/palisade/tls/db-ca.crt:ro,Z
 Secret=palisade_tls_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/server.key
 Secret=palisade_db_runtime_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-runtime.password
 Secret=palisade_db_owner_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-owner.password
+Secret=palisade_management_kek,mode=0400,uid=65532,gid=65532,target=/run/secrets/management-kek.key
 
 # Hardened container posture
 User=65532:65532

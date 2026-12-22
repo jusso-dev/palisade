@@ -114,6 +114,34 @@ async fn probes_answer_over_tls_with_request_ids() {
     assert_eq!(running.shutdown().await, ShutdownOutcome::Drained);
 }
 
+/// The server replaces error bodies with problem documents, but a console
+/// page is what the person in the browser must see.
+#[tokio::test]
+async fn console_error_pages_stay_pages() {
+    let pki = pki("console", &["localhost"]);
+    let (cfg, ports) = base_config(&pki, "");
+    let state = palisade_server::mgmt::MgmtState::for_tests();
+    let routes = palisade_server::console::full_admin_router(state);
+    let running = start(cfg, Some(routes));
+    wait_ready(&running).await;
+
+    let form = "csrf_token=abc&username=nobody&password=wrong";
+    let request = format!(
+        "POST /login HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Cookie: palisade_login_csrf=abc\r\nContent-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: {}\r\n\r\n{form}",
+        form.len()
+    );
+    let tls = client_config(&pki, &[&TLS13], None, &[b"http/1.1"]);
+    let mut s = connect(tls, addr(ports.admin), "localhost").await.unwrap();
+    let r = http1(&mut s, request.as_bytes()).await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert!(r.header("content-type").unwrap().starts_with("text/html"));
+    assert!(r.body.contains("Invalid username, password"), "{}", r.body);
+
+    running.shutdown().await;
+}
+
 #[tokio::test]
 async fn tls12_aead_is_accepted_and_tls13_preferred() {
     let pki = pki("tls12", &["localhost"]);

@@ -65,6 +65,7 @@ put_secret() {
 put_secret palisade_tls_key "$SECRETS_DIR/tls/server.key"
 put_secret palisade_db_runtime_pw "$SECRETS_DIR/secrets/db-runtime.password"
 put_secret palisade_db_owner_pw "$SECRETS_DIR/secrets/db-owner.password"
+put_secret palisade_management_kek "$SECRETS_DIR/secrets/management-kek.key"
 
 PG_ADMIN_FILE="$SECRETS_DIR/secrets/pg-bootstrap-admin.password"
 if [[ ! -f "$PG_ADMIN_FILE" ]]; then

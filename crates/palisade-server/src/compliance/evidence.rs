@@ -17,6 +17,7 @@
 //! excerpts are replaced by tenant-salted pseudonyms, including where they
 //! appear inside paths and command lines; secrets are always redacted.
 
+use crate::mgmt::tracked::{Part, Tracked, lock_tracked, part};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
@@ -2280,7 +2281,7 @@ pub fn load_signer(path: &std::path::Path) -> Result<EvidenceSigner, String> {
 #[derive(Debug)]
 pub struct EvidenceStore {
     packs: Mutex<BTreeMap<String, StoredPack>>,
-    attestations: Mutex<BTreeMap<String, Attestation>>,
+    attestations: Tracked<BTreeMap<String, Attestation>>,
     retention_days: u32,
     signer: OnceLock<EvidenceSigner>,
 }
@@ -2304,12 +2305,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl EvidenceStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(self.attestations, "attestation", self, |_, _| None).readable()]
+    }
+
     /// A store keeping packs for `days` (at least 1).
     #[must_use]
     pub fn with_retention_days(days: u32) -> Self {
         Self {
             packs: Mutex::new(BTreeMap::new()),
-            attestations: Mutex::new(BTreeMap::new()),
+            attestations: Tracked::new(BTreeMap::new()),
             retention_days: days.max(1),
             signer: OnceLock::new(),
         }
@@ -2405,13 +2411,13 @@ impl EvidenceStore {
 
     /// Records a manual attestation.
     pub fn add_attestation(&self, attestation: Attestation) {
-        lock(&self.attestations).insert(attestation.id.clone(), attestation);
+        lock_tracked(&self.attestations).insert(attestation.id.clone(), attestation);
     }
 
     /// Every attestation of `tenant_id`, by ID.
     #[must_use]
     pub fn attestations(&self, tenant_id: &str) -> Vec<Attestation> {
-        lock(&self.attestations)
+        lock_tracked(&self.attestations)
             .values()
             .filter(|a| a.tenant_id == tenant_id)
             .cloned()

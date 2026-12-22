@@ -181,6 +181,8 @@ as warnings and ignored, so variables meant for other Palisade components do not
 | `database.auto_migrate` | on if `[database.migration]` is set | Apply pending migrations at start |
 | `database.migration.user` | none | The **migration** role, which owns the schema |
 | `database.migration.password_file` | none | A secret file holding its password |
+| `management.kek_file` | required by `serve` with `[database]` | The 32-byte key that encrypts secrets in stored management state, as hex or base64 text. A secret file. Back it up: without it the server does not start |
+| `management.previous_kek_file` | none | The key before a rotation. Remove it after one start |
 | `clock.ntp_servers` | none | NTP servers for the clock health check, as `host`, `host:port`, `IPv4[:port]` or `[IPv6][:port]`, at most 8. In an environment variable, comma-separated. Empty: the clock is not checked and `serve` warns |
 | `clock.max_offset_ms` | `1000` | Largest offset from NTP before health reports `clock_offset`, 1 to 3600000 |
 | `clock.check_interval_secs` | `64` | 16 to 86400 |
@@ -467,13 +469,15 @@ either way. A second signal during the drain exits `1` immediately.
 
 ## Not here yet
 
-**Management state is not saved.** Changes made through the console or the management API live in
-memory until the process stops: users, passwords and MFA enrolments, roles and bindings, tenants,
-groups, policies and drafts, deployments, lockdowns, approvals, exceptions, override codes, branding
-and message templates. Only the admin audit log is written to Postgres. At startup the server reads
-tenants, users, roles and bindings from the database, so a restart also undoes security changes: a
-disabled account or a removed role comes back, and MFA enrolled through the console is forgotten.
-`serve` logs `server.management_state_not_persisted` as a reminder.
+**Some management state is not saved.** What administrators change is stored in Postgres
+([design](../../docs/architecture/management-state-storage.md)), except alert rules and incidents, ticketing
+connectors, chat account links, OTLP export settings, SIEM export jobs, the webhook delivery queue,
+the code-signing CA, OAuth signing keys, evidence packs and the elevation event log. Those are lost
+when the process stops, and each replica has its own. `serve` lists them as `not_stored` at startup.
+Without a `[database]` section nothing is saved.
+
+**The console does not show the enrolled fleet.** Its list of computers and its execution events stay
+empty in production, and starting a deployment records it without sending a policy to agents.
 
 Tracked in [#126](https://github.com/jusso-dev/palisade/issues/126) unless noted:
 `create-admin`, `backup` and `restore` subcommands (also
