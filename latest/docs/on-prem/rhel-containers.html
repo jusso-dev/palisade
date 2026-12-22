@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-69874b90.js";
+            window.path_to_searchindex_js = "../../searchindex-7608ab26.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-05430a2a.js"></script>
@@ -263,6 +263,7 @@ echo "Pin in palisade-server.container: Image=${DIGEST}"
 <pre><code class="language-ini">Secret=palisade_tls_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/server.key
 Secret=palisade_db_runtime_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-runtime.password
 Secret=palisade_db_owner_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-owner.password
+Secret=palisade_management_kek,mode=0400,uid=65532,gid=65532,target=/run/secrets/management-kek.key
 </code></pre>
 <p>Podman mounts each secret into memory inside the container with owner <code>65532:65532</code> and mode <code>0400</code>. <code>palisade-server</code> validates <code>mode &amp; 0o077 == 0</code> at startup, loads the bytes into a zeroising <code>Secret&lt;Vec&lt;u8&gt;&gt;</code> buffer, and never logs or echoes them. Once initial provisioning finishes, delete plaintext copies from <code>~/palisade-secrets/secrets/</code> and store master backups in your offline vault.</p>
 <hr>
@@ -284,6 +285,7 @@ podman run --rm --network palisade-net --user 65532:65532 \
   --secret palisade_tls_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/server.key \
   --secret palisade_db_runtime_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-runtime.password \
   --secret palisade_db_owner_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-owner.password \
+  --secret palisade_management_kek,mode=0400,uid=65532,gid=65532,target=/run/secrets/management-kek.key \
   "${DIGEST}" check-config --config /etc/palisade/server.toml
 
 podman run --rm --network palisade-net --user 65532:65532 \

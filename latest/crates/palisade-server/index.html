@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-69874b90.js";
+            window.path_to_searchindex_js = "../../searchindex-7608ab26.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-05430a2a.js"></script>
@@ -212,7 +212,8 @@ palisade-server dev-unlock &lt;DIR&gt; --device &lt;ID&gt; --op stop[,uninstall]
 completed shutdown), <code>1</code> runtime failure, <code>2</code> invalid configuration or command line. <code>migrate status</code> exits <code>3</code> when migrations are pending.</p>
 <p><code>check-config</code> runs every check <code>serve</code> runs before it binds a socket: the TOML and environment
 overrides, value ranges, the certificate chain and private key, the agent CA bundle, the TLS
-policy, the database password files and CA file, the refused <code>PG*</code> variables (see
+policy, the database password files and CA file, <code>management.kek_file</code> (required whenever
+<code>[database]</code> is configured) and <code>management.previous_kek_file</code>, the refused <code>PG*</code> variables (see
 <a href="#database">Database</a>), and that each <code>public_url</code> host is a subject alternative name (DNS or IP) of the server
 certificate. It reports every problem at once, prints placement warnings (see
 <a href="#overlay-deployments">Overlay deployments</a>), and prints the effective configuration as JSON
@@ -360,8 +361,10 @@ variable. Two listeners may not share a port on the same address (or on a wildca
 address family); serving every surface on one port with path routing is not supported yet.</p>
 <h3 id="secret-files"><a class="header" href="#secret-files">Secret files</a></h3>
 <p>Secrets are only ever given as file paths, never as values, so the configuration file, the
-environment, <code>check-config</code> output and the logs never contain them. The secrets are <code>tls.key_file</code>
-and the database password files. It must be a regular file of at most 64 KiB, and on Unix it must not grant any
+environment, <code>check-config</code> output and the logs never contain them. The secrets are <code>tls.key_file</code>,
+the database password files, and <code>management.kek_file</code> (plus <code>management.previous_kek_file</code> during
+rotation). Each must be a regular file: <code>tls.key_file</code> is at most 64 KiB, and each management KEK
+file is at most 4 KiB. On Unix it must not grant any
 access to the group or others (<code>chmod 600</code> or stricter); otherwise the server refuses to start.
 The database password files (<code>database.password_file</code>, <code>database.migration.password_file</code>) follow
 the same rules, with a limit of 4 KiB; a trailing newline is not part of the password.

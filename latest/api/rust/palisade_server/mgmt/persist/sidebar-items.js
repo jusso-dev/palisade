@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["layer","load_keys"],"struct":["Persistence"]};
+window.SIDEBAR_ITEMS = {"fn":["layer","load_keys","preflight"],"struct":["Persistence"]};
