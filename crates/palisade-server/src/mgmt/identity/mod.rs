@@ -2217,7 +2217,7 @@ pub fn apply_mapping(
         })
         .collect();
     let outcome = evaluate_rules(&rules, input);
-    let bindings = grants_to_bindings(
+    let mut bindings = grants_to_bindings(
         &outcome,
         target.user_id,
         target.tenant_id,
@@ -2225,6 +2225,18 @@ pub fn apply_mapping(
         next_id,
         target.now,
     );
+    // A rule may name a role that was deleted or disabled since. Drop only
+    // that grant: failing here would leave the previous bindings in place,
+    // so a user removed from a group would keep its roles.
+    bindings.retain(|b| {
+        let known = rbac
+            .resolve_enabled_role(&b.role_id, &b.scope.tenant_id, target.tenant_ancestors)
+            .is_some();
+        if !known {
+            tracing::warn!(role = %b.role_id, "role mapping names an unknown or disabled role");
+        }
+        known
+    });
     let stored = rbac
         .replace_managed_bindings(
             target.user_id,

@@ -1698,3 +1698,51 @@ async fn step_up_guesses_lock_the_account() {
     let (st, body) = h.call("POST", path, &sess, None, step_up(PASSWORD)).await;
     assert_eq!(st, StatusCode::OK, "{body}");
 }
+
+#[tokio::test]
+async fn a_deleted_mapped_role_does_not_keep_old_directory_grants() {
+    use crate::mgmt::identity::{MappingInput, MappingRule, MappingTarget, apply_mapping};
+    let h = Harness::new();
+    let user = h.bare_user("sso");
+    let staff_role = h.role("Staff", &["policy.view"]);
+    let rule = |id: &str, group: &str, role: &str| -> MappingRule {
+        serde_json::from_value(json!({
+            "id": id,
+            "source": "oidc_claim",
+            "match": { "claim": "groups", "value": group },
+            "roles": [role],
+        }))
+        .unwrap()
+    };
+    h.state.identity.replace_rules(
+        &h.root,
+        vec![
+            rule("r1", "admins", "Super Admin"),
+            rule("r2", "staff", &staff_role),
+        ],
+    );
+    let sign_in = |group: &str| {
+        let mut input = MappingInput::default();
+        input
+            .oidc_claims
+            .insert("groups".to_owned(), vec![group.to_owned()]);
+        apply_mapping(
+            &h.state.identity,
+            &h.state.rbac,
+            MappingTarget {
+                tenant_id: &h.root,
+                tenant_ancestors: &BTreeSet::new(),
+                user_id: &user,
+                source: BindingSource::Idp,
+                now: h.now(),
+            },
+            &input,
+            || h.state.next_id().to_string(),
+        )
+    };
+    assert_eq!(sign_in("admins").unwrap().1.len(), 1);
+    h.state.rbac.delete_role(&staff_role).unwrap();
+    // The identity provider moved the user out of `admins`.
+    assert!(sign_in("staff").unwrap().1.is_empty());
+    assert!(h.state.rbac.bindings_for_principal(&user).is_empty());
+}
