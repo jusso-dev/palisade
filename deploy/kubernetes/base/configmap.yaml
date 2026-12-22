@@ -41,6 +41,10 @@ data:
     [log]
     level = "info"
 
+    # Encrypts the secrets in stored management state. Back this key up.
+    [management]
+    kek_file = "/run/palisade/secrets/management-kek.key"
+
     [database]
     host = "palisade-postgres.palisade.svc.cluster.local"
     port = 5432

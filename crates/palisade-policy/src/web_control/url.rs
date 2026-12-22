@@ -218,6 +218,12 @@ impl ParsedUrl {
         self.port
     }
 
+    /// The port the address reaches: its own, or the scheme's default.
+    #[must_use]
+    pub fn effective_port(&self) -> Option<u16> {
+        self.port.or_else(|| default_port(&self.scheme))
+    }
+
     /// The normalised path. Always starts with `/`.
     #[must_use]
     pub fn path(&self) -> &str {
@@ -267,6 +273,14 @@ fn default_port(scheme: &str) -> Option<u16> {
         "https" | "wss" => Some(443),
         _ => None,
     }
+}
+
+/// Whether the authority of `rest`, an address without its scheme, names a
+/// port, even the scheme's default.
+pub(super) fn names_port(rest: &str) -> bool {
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    matches!(split_port(host_port), Ok((_, Some(port))) if !port.is_empty())
 }
 
 fn split_port(host_port: &str) -> Result<(&str, Option<&str>), UrlError> {

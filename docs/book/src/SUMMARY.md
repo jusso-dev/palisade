@@ -195,6 +195,7 @@
     - [xtask](../../../xtask/README.md)
 - [Workspace rules](../../workspace.md)
 - [Minifilter driver architecture](../../architecture/minifilter-driver.md)
+- [Management state storage](../../architecture/management-state-storage.md)
 - [Architecture decision records](../../adr/README.md)
     - [ADR process](../../adr/PROCESS.md)
 <!-- adr:start -->
@@ -220,6 +221,7 @@
     - [0020. TUF-style update metadata and release signing](../../adr/0020-tuf-update-metadata-and-release-signing.md)
     - [0021. Protected process light and early-launch antimalware](../../adr/0021-protected-process-light.md)
     - [0022. osquery as a server-side companion, never in the agent](../../adr/0022-osquery-companion-boundary.md)
+    - [0023. Management state storage](../../adr/0023-management-state-storage.md)
 <!-- adr:end -->
 
 # Security
@@ -257,6 +259,7 @@
     - [Azure operations runbook](../../azure/operations-runbook.md)
     - [Microsoft Entra ID authentication](../../azure/entra-authentication.md)
     - [First-run admin bootstrap](../../azure/first-run-admin-bootstrap.md)
+    - [Windows VM walkthrough](../../azure/windows-vm-walkthrough.md)
     - [Azure architecture diagrams](../../azure/diagrams/README.md)
 - [On-premises hosting](../../on-prem/README.md)
     - [RHEL 9 containers (Podman Quadlet)](../../on-prem/rhel-containers.md)

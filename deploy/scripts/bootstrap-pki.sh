@@ -111,6 +111,9 @@ gen_secret "$OUT_DIR/secrets/db-owner.password" 32
 gen_secret "$OUT_DIR/secrets/db-runtime.password" 32
 gen_secret "$OUT_DIR/secrets/enrol-pepper.key" 32
 gen_secret "$OUT_DIR/secrets/escrow-kek.key" 32
+# Encrypts the secrets in stored management state. Back it up: without it the
+# server cannot read them and does not start.
+gen_secret "$OUT_DIR/secrets/management-kek.key" 32
 gen_ec_pkcs8 "$OUT_DIR/secrets/policy-signing.key"
 gen_ec_pkcs8 "$OUT_DIR/secrets/unlock-signing.key"
 

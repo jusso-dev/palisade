@@ -811,7 +811,11 @@ impl UpdateManager {
             Some((cached_ptr, bytes)) if *cached_ptr == pointer => bytes.clone(),
             _ => match transport.fetch_root().await {
                 Ok(bytes) => {
-                    self.cached_root = Some((pointer, bytes.clone()));
+                    // Kept only if it is the root the trust set names, so a
+                    // wrong answer is asked for again at the next offer.
+                    if UpdateRoot::open(&bytes, Some(pointer)).is_ok() {
+                        self.cached_root = Some((pointer, bytes.clone()));
+                    }
                     bytes
                 }
                 Err(e) => {

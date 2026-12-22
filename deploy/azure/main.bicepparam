@@ -10,6 +10,7 @@ param tlsMinVersion = readEnvironmentVariable('PALISADE_TLS_MIN_VERSION', '1.2')
 param postgresAdminUser = readEnvironmentVariable('PALISADE_PG_ADMIN_USER', 'pgbootstrapadmin')
 param postgresAdminPassword = readEnvironmentVariable('PALISADE_PG_ADMIN_PASSWORD')
 param postgresRuntimePassword = readEnvironmentVariable('PALISADE_PG_RUNTIME_PASSWORD')
+param managementKek = readEnvironmentVariable('PALISADE_MANAGEMENT_KEK')
 param postgresOwnerPassword = readEnvironmentVariable('PALISADE_PG_OWNER_PASSWORD', '')
 param autoMigrate = readEnvironmentVariable('PALISADE_AUTO_MIGRATE', 'false') == 'true'
 param tlsServerCertPem = readEnvironmentVariable('PALISADE_TLS_CERT_PEM')

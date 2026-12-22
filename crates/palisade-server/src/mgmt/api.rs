@@ -6,9 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::net::IpAddr;
+use std::sync::{Mutex, PoisonError};
 
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -249,7 +250,7 @@ pub fn parse_if_match(headers: &HeaderMap) -> Result<Option<i64>, &'static str> 
 // Idempotency-Key Store (#185)
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredIdempotency {
     request_hash: String,
     status: u16,
@@ -275,7 +276,7 @@ pub enum IdempotencyCheck {
     InFlight,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum StoredIdempotencyState {
     InFlight {
         request_hash: String,
@@ -287,11 +288,21 @@ enum StoredIdempotencyState {
 /// Thread-safe 24-hour `Idempotency-Key` store scoped by `(tenant, principal, key)`.
 #[derive(Debug, Default)]
 pub struct IdempotencyStore {
-    entries: Mutex<BTreeMap<(String, String, String), StoredIdempotencyState>>,
+    entries: Tracked<BTreeMap<(String, String, String), StoredIdempotencyState>>,
 }
 
 impl IdempotencyStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<(String, String, String), StoredIdempotencyState>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(
+            self.entries,
+            "idempotency",
+            self,
+            |(tenant, _, _), _| Some(tenant.clone())
+        )]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<(String, String, String), StoredIdempotencyState>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -548,11 +559,18 @@ pub struct BackgroundJob {
 /// Thread-safe background job queue.
 #[derive(Debug, Default)]
 pub struct JobStore {
-    jobs: Mutex<BTreeMap<String, BackgroundJob>>,
+    jobs: Tracked<BTreeMap<String, BackgroundJob>>,
 }
 
 impl JobStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, BackgroundJob>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(self.jobs, "job", self, |_, v| Some(
+            v.tenant_id.clone()
+        ))]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, BackgroundJob>> {
         self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -712,7 +730,15 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
 #[derive(Debug)]
 pub struct RateLimiter {
     window_secs: i64,
-    buckets: Mutex<BTreeMap<(String, String), VecDeque<i64>>>,
+    buckets: Mutex<RateBuckets>,
+}
+
+#[derive(Debug, Default)]
+struct RateBuckets {
+    by_client: BTreeMap<(String, String), VecDeque<i64>>,
+    /// Second of the last full sweep, so many clients at once do not make
+    /// every request scan every bucket.
+    swept_at: i64,
 }
 
 impl Default for RateLimiter {
@@ -727,7 +753,7 @@ impl RateLimiter {
     pub fn new(window_secs: i64) -> Self {
         Self {
             window_secs: window_secs.max(1),
-            buckets: Mutex::new(BTreeMap::new()),
+            buckets: Mutex::new(RateBuckets::default()),
         }
     }
 
@@ -745,9 +771,14 @@ impl RateLimiter {
         const CLEANUP_THRESHOLD: usize = 256;
         const MAX_BUCKETS: usize = 10_000;
 
-        let mut guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
         let cutoff = now_secs - self.window_secs;
-        if guard.len() >= CLEANUP_THRESHOLD {
+        let sweep = state.swept_at != now_secs;
+        if sweep {
+            state.swept_at = now_secs;
+        }
+        let guard = &mut state.by_client;
+        if sweep && guard.len() >= CLEANUP_THRESHOLD {
             guard.retain(|_, q| {
                 while q.front().is_some_and(|&ts| ts <= cutoff) {
                     q.pop_front();
@@ -798,46 +829,13 @@ impl std::fmt::Display for SsrfError {
     }
 }
 
-/// Returns `true` if `ip` is loopback, private (RFC 1918), link-local / cloud
-/// metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`), IPv6 ULA
-/// (`fc00::/7`), unspecified, broadcast, or multicast (#229).
+/// Returns `true` if `ip` is not publicly routable (loopback, private,
+/// link-local / cloud metadata, CGNAT, IPv6 ULA, reserved and so on), or is an
+/// IPv6 form that reaches such an IPv4 address: mapped, compatible, NAT64 or
+/// 6to4 (#229). One rule for every outbound client.
 #[must_use]
 pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_blocked_v4(mapped);
-            }
-            is_blocked_v6(v6)
-        }
-    }
-}
-
-fn is_blocked_v4(ip: Ipv4Addr) -> bool {
-    let oct = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        // Shared / CGNAT 100.64.0.0/10
-        || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
-        // Reserved 240.0.0.0/4
-        || oct[0] >= 240
-}
-
-fn is_blocked_v6(ip: Ipv6Addr) -> bool {
-    let segs = ip.segments();
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // Unique local address fc00::/7
-        || (segs[0] & 0xfe00) == 0xfc00
-        // Link-local fe80::/10
-        || (segs[0] & 0xffc0) == 0xfe80
+    crate::webhooks::ssrf::is_blocked_ip(ip)
 }
 
 /// Validates an outbound webhook or integration URL against SSRF rules (#229).
@@ -964,11 +962,21 @@ pub struct DeletionCertificate {
 /// Thread-safe store for legal holds.
 #[derive(Debug, Default)]
 pub struct LegalHoldStore {
-    holds: Mutex<BTreeMap<String, LegalHold>>,
+    holds: Tracked<BTreeMap<String, LegalHold>>,
 }
 
 impl LegalHoldStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, LegalHold>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.holds, "legal_hold", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, LegalHold>> {
         self.holds.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1125,10 +1133,20 @@ pub struct EventSearchResponse {
 #[derive(Debug, Default)]
 pub struct EventSearchStore {
     events: Mutex<BTreeMap<String, Vec<Map<String, Value>>>>,
-    saved_searches: Mutex<BTreeMap<String, SavedSearch>>,
+    saved_searches: Tracked<BTreeMap<String, SavedSearch>>,
 }
 
 impl EventSearchStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.saved_searches, "saved_search", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+        ]
+    }
+
     /// Appends an execution event record for `tenant_id`.
     pub fn ingest(&self, tenant_id: &str, event: Map<String, Value>) {
         self.events
@@ -1149,6 +1167,26 @@ impl EventSearchStore {
             .get(tenant_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// One stored event by its `id`, redacted for `caller_perms`.
+    #[must_use]
+    pub fn get(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        caller_perms: &PermSet,
+    ) -> Option<Map<String, Value>> {
+        let mut row = self
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(tenant_id)?
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
+            .cloned()?;
+        redact_record_fields(&mut row, caller_perms);
+        Some(row)
     }
 
     /// Executes a PQL event search with mandatory time bound, permission checks,
@@ -1668,6 +1706,23 @@ mod tests {
         assert!(
             validate_outbound_url("https://10.20.30.40/hook", &["10.20.30.40".to_owned()]).is_ok()
         );
+    }
+
+    #[test]
+    fn rate_limiter_stays_fast_with_many_clients() {
+        let rl = RateLimiter::new(60);
+        let started = std::time::Instant::now();
+        for i in 0..20_000_u32 {
+            assert!(
+                rl.check_and_record(&i.to_string(), "mgmt_api", 1, 1_000)
+                    .is_ok()
+            );
+        }
+        // One sweep per request took minutes here; one per second takes none.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(rl.check_and_record("7", "mgmt_api", 1, 1_001).is_err());
+        assert!(rl.check_and_record("7", "mgmt_api", 1, 1_061).is_ok());
+        assert_eq!(rl.buckets.lock().unwrap().by_client.len(), 1);
     }
 
     #[test]

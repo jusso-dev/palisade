@@ -67,7 +67,7 @@ done
 az account show >/dev/null || { echo "Not logged in to Azure CLI. Run 'az login'." >&2; exit 1; }
 
 # 1. Verify required secret files exist with restricted permissions
-for f in tls/server.crt tls/server.key tls/agent-ca.crt secrets/db-runtime.password secrets/db-owner.password; do
+for f in tls/server.crt tls/server.key tls/agent-ca.crt secrets/db-runtime.password secrets/db-owner.password secrets/management-kek.key; do
   [[ -f "$SECRETS_DIR/$f" ]] || { echo "Missing required file: $SECRETS_DIR/$f (run deploy/scripts/bootstrap-pki.sh)" >&2; exit 1; }
 done
 
@@ -157,6 +157,33 @@ if [[ "$PROTECTED" == "true" ]]; then
   )
 fi
 
+# Secrets go to az in a private file. On the command line, every local user
+# could read them in the process list.
+SECRET_PARAMS="$(umask 077; mktemp "${TMPDIR:-/tmp}/palisade-params.XXXXXX")"
+trap 'rm -f "$SECRET_PARAMS"' EXIT
+jq -n \
+  --rawfile pgAdmin "$PG_ADMIN_PW_FILE" \
+  --rawfile pgRuntime "$SECRETS_DIR/secrets/db-runtime.password" \
+  --rawfile managementKek "$SECRETS_DIR/secrets/management-kek.key" \
+  --rawfile pgOwner "$SECRETS_DIR/secrets/db-owner.password" \
+  --rawfile tlsCert "$SECRETS_DIR/tls/server.crt" \
+  --rawfile tlsKey "$SECRETS_DIR/tls/server.key" \
+  --rawfile agentCa "$SECRETS_DIR/tls/agent-ca.crt" \
+  'def line: gsub("[\\r\\n]"; ""); def pem: sub("\\n+$"; "");
+  {
+    "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+    contentVersion: "1.0.0.0",
+    parameters: ({
+      postgresAdminPassword: ($pgAdmin | line),
+      postgresRuntimePassword: ($pgRuntime | line),
+      managementKek: ($managementKek | line),
+      postgresOwnerPassword: ($pgOwner | line),
+      tlsServerCertPem: ($tlsCert | pem),
+      tlsServerKeyPem: ($tlsKey | pem),
+      agentClientCaCertPem: ($agentCa | pem)
+    } | map_values({value: .}))
+  }' > "$SECRET_PARAMS"
+
 CMD=(az deployment group)
 if [[ "$WHAT_IF" == "true" ]]; then
   CMD+=(what-if)
@@ -168,6 +195,7 @@ fi
   --resource-group "$RG" \
   --name "palisade-${ENV_NAME}-stack" \
   --template-file "$HERE/main.bicep" \
+  --parameters "@$SECRET_PARAMS" \
   --parameters \
     location="$LOCATION" \
     environmentName="$ENV_NAME" \
@@ -177,12 +205,6 @@ fi
     tlsProfile="$TLS_PROFILE" \
     acrName="$ACR_NAME" \
     keyVaultName="$KV_NAME" \
-    postgresAdminPassword="$(tr -d '\r\n' < "$PG_ADMIN_PW_FILE")" \
-    postgresRuntimePassword="$(tr -d '\r\n' < "$SECRETS_DIR/secrets/db-runtime.password")" \
-    postgresOwnerPassword="$(tr -d '\r\n' < "$SECRETS_DIR/secrets/db-owner.password")" \
-    tlsServerCertPem="$(cat "$SECRETS_DIR/tls/server.crt")" \
-    tlsServerKeyPem="$(cat "$SECRETS_DIR/tls/server.key")" \
-    agentClientCaCertPem="$(cat "$SECRETS_DIR/tls/agent-ca.crt")" \
     "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
 
 if [[ "$WHAT_IF" == "false" && "$SKIP_VERIFY" == "false" ]]; then

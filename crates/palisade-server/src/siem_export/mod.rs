@@ -162,10 +162,12 @@ impl SiemExportStore {
 
     /// Appends a record to `tenant`'s `stream`, returning its sequence.
     pub fn append(&self, tenant: &str, stream: SiemStream, record: ExportRecord) -> u64 {
-        self.logs()
-            .entry((tenant.to_owned(), stream))
-            .or_default()
-            .append(|_| record)
+        // Prune here too: without a client pulling, nothing else would.
+        let cutoff = record.time_ms.saturating_sub(self.retention_ms);
+        let mut logs = self.logs();
+        let log = logs.entry((tenant.to_owned(), stream)).or_default();
+        log.prune_before(cutoff);
+        log.append(|_| record)
     }
 
     /// Appends an execution event.

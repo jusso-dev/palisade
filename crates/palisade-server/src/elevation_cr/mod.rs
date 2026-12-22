@@ -23,9 +23,9 @@ pub mod routes;
 #[cfg(test)]
 mod tests;
 
+use crate::mgmt::tracked::{Part, StoredKey, Tracked, part, part_value, secret_bytes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Mutex;
 
 use palisade_core::elevation_cr::{
     AllowedProfilesPolicy, AuthorisationPeriod, ChildrenPolicy, DEFAULT_UNTIL_MAX_DAYS,
@@ -92,8 +92,9 @@ impl From<ElevationCrError> for ElevationCrServerError {
 }
 
 /// Static tenant X25519 key pair for decrypting Mode L request blobs.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ServerEncryptionKeyPair {
+    #[serde(with = "secret_bytes")]
     secret: Zeroizing<[u8; 32]>,
     key_id: [u8; 4],
     public_key: [u8; 32],
@@ -167,8 +168,9 @@ impl fmt::Debug for ServerEncryptionKeyPair {
 
 /// Static tenant Ed25519 signing key pair for Mode L / Mode P / Mode T
 /// authorisations.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ServerSigningKeyPair {
+    #[serde(with = "secret_bytes")]
     pkcs8_der: Zeroizing<Vec<u8>>,
     key_id: [u8; 8],
     public_key: [u8; 32],
@@ -232,10 +234,11 @@ impl fmt::Debug for ServerSigningKeyPair {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct TenantElevationState {
+    #[serde(with = "secret_bytes")]
     mode_s_active: Zeroizing<[u8; 32]>,
-    mode_s_previous: Option<Zeroizing<[u8; 32]>>,
+    mode_s_previous: Option<StoredKey>,
     enc_active: ServerEncryptionKeyPair,
     enc_previous: Option<ServerEncryptionKeyPair>,
     sign_active: ServerSigningKeyPair,
@@ -505,13 +508,23 @@ pub type PinnedSigningKeyMaterial = ([u8; 8], [u8; 32]);
 /// Tenant-scoped server store for offline challenge/response elevation (#159).
 #[derive(Debug, Default)]
 pub struct ElevationCrStore {
-    tenants: Mutex<BTreeMap<String, TenantElevationState>>,
-    issuances: Mutex<Vec<IssuedElevationCodeRecord>>,
-    reconciled: Mutex<Vec<ReconciledElevationGrant>>,
-    reconciled_ids: Mutex<BTreeSet<(String, String)>>,
+    tenants: Tracked<BTreeMap<String, TenantElevationState>>,
+    issuances: Tracked<Vec<IssuedElevationCodeRecord>>,
+    reconciled: Tracked<Vec<ReconciledElevationGrant>>,
+    reconciled_ids: Tracked<BTreeSet<(String, String)>>,
 }
 
 impl ElevationCrStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.tenants, "elevation_keys", self, |k, _| Some(k.clone())),
+            part_value!(self.issuances, "elevation_codes", self),
+            part_value!(self.reconciled, "elevation_reconciled", self),
+            part_value!(self.reconciled_ids, "elevation_reconciled_ids", self),
+        ]
+    }
+
     fn with_tenant_mut<T>(
         &self,
         tenant_id: &str,
@@ -572,7 +585,7 @@ impl ElevationCrStore {
         self.with_tenant_mut(tenant_id, |st| {
             let active = prim::hkdf_sha256(MODE_S_HKDF_INFO_PREFIX, &*st.mode_s_active, &info)?;
             let prev = match &st.mode_s_previous {
-                Some(p) => Some(prim::hkdf_sha256(MODE_S_HKDF_INFO_PREFIX, &**p, &info)?),
+                Some(p) => Some(prim::hkdf_sha256(MODE_S_HKDF_INFO_PREFIX, &*p.0, &info)?),
                 None => None,
             };
             Ok((active, prev))
@@ -590,7 +603,7 @@ impl ElevationCrStore {
         prim::fill_random(&mut *next)?;
         self.with_tenant_mut(tenant_id, |st| {
             let old = std::mem::replace(&mut st.mode_s_active, next);
-            st.mode_s_previous = Some(old);
+            st.mode_s_previous = Some(StoredKey(old));
             Ok(())
         })
     }

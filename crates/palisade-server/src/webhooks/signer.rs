@@ -22,6 +22,7 @@
 
 use base64::Engine as _;
 
+use crate::mgmt::tracked::Sealed;
 use crate::secret::Secret;
 
 /// The signature header.
@@ -150,9 +151,10 @@ pub fn generate_secret() -> Result<Secret<String>, &'static str> {
 
 /// A webhook's signing secrets: the current one and, during a rotation,
 /// the previous one until its overlap ends.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct SigningKeys {
-    current: Secret<String>,
-    previous: Option<(Secret<String>, i64)>,
+    current: Sealed<String>,
+    previous: Option<(Sealed<String>, i64)>,
 }
 
 impl std::fmt::Debug for SigningKeys {
@@ -168,7 +170,7 @@ impl SigningKeys {
     #[must_use]
     pub const fn new(current: Secret<String>) -> Self {
         Self {
-            current,
+            current: Sealed(current),
             previous: None,
         }
     }
@@ -176,7 +178,7 @@ impl SigningKeys {
     /// Makes `next` current and keeps the old secret valid until
     /// `now_secs + overlap_secs`. A zero overlap drops it at once.
     pub fn rotate(&mut self, next: Secret<String>, now_secs: i64, overlap_secs: i64) {
-        let old = std::mem::replace(&mut self.current, next);
+        let old = std::mem::replace(&mut self.current, Sealed(next));
         self.previous = (overlap_secs > 0).then(|| (old, now_secs + overlap_secs));
     }
 

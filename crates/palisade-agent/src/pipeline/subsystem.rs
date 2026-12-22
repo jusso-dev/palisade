@@ -25,7 +25,7 @@ use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp};
 use palisade_proto::pki::leaf_key::DeviceSigner;
 use tokio::sync::{broadcast, oneshot, watch};
 
-use super::core::{ClockState, Identity, Pipeline, PipelineSettings, PipelineStats};
+use super::core::{Identity, Pipeline, PipelineSettings, PipelineStats};
 use super::crypto::SpoolCipher;
 use super::file_sink::LocalEventSink;
 use super::intake::{self, Intake, Outlet, WallClock};
@@ -638,7 +638,9 @@ struct Worker<C> {
     time_sync: Option<Arc<dyn TimeSync + Send + Sync>>,
     last_time_sync: Option<u64>,
     policy_cache: Arc<OnceLock<Arc<PolicyCache>>>,
-    last_policy_applied: Option<(u64, Option<Sha256Hex>)>,
+    last_policy_applied: Option<(u64, Option<Sha256Hex>, Option<TenantId>)>,
+    /// Whether the running event settings came from a policy.
+    policy_events_applied: bool,
     device_signer: Arc<Mutex<Option<DeviceSigningIdentity>>>,
     pending_chain_reset: Option<(&'static str, Option<u64>)>,
     #[cfg(windows)]
@@ -975,10 +977,7 @@ impl<C: Clock> Worker<C> {
         {
             // Until a check-in measures the offset again (#62).
             let skew_ms = jump.skew_micros / 1000;
-            self.pipeline.set_clock(ClockState {
-                synced: false,
-                skew_ms: Some(skew_ms),
-            });
+            self.pipeline.apply_clock_jump(skew_ms);
             self.status
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1050,7 +1049,10 @@ impl<C: Clock> Worker<C> {
             return;
         };
         let active = cache.current();
-        let key = (active.policy_version(), active.bundle_sha256());
+        // The pseudonyms are salted with the tenant, which is not known until
+        // the enrolled client attaches: usually after the policy loaded.
+        let tenant = self.uploader.event_owner().map(|o| o.tenant);
+        let key = (active.policy_version(), active.bundle_sha256(), tenant);
         if self.last_policy_applied == Some(key) {
             return;
         }
@@ -1058,12 +1060,10 @@ impl<C: Clock> Worker<C> {
         let snap = active.policy();
         let doc = snap.policy().document();
         // Only override startup settings when the policy explicitly carries an
-        // `events` settings block, or on subsequent updates.
-        if doc.policy.settings.events.is_some() {
-            let salt = self
-                .uploader
-                .event_owner()
-                .map_or_else(String::new, |o| o.tenant.0.to_string());
+        // `events` settings block, or to end the settings an earlier one set.
+        if doc.policy.settings.events.is_some() || self.policy_events_applied {
+            self.policy_events_applied = doc.policy.settings.events.is_some();
+            let salt = tenant.map_or_else(String::new, |t| t.0.to_string());
             self.pipeline.apply_policy(doc, salt, now, mono);
         }
     }
@@ -1315,6 +1315,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 last_time_sync: None,
                 policy_cache: Arc::clone(&self.policy_cache),
                 last_policy_applied: None,
+                policy_events_applied: false,
                 device_signer: Arc::clone(&self.device_signer),
                 pending_chain_reset,
                 #[cfg(windows)]
@@ -1416,6 +1417,225 @@ mod tests {
         fn monotonic(&self) -> MonotonicTime {
             MonotonicTime(self.mono.fetch_add(300_000, Ordering::Relaxed))
         }
+    }
+
+    #[tokio::test]
+    async fn a_policy_without_event_settings_ends_the_previous_filter() {
+        use crate::pipeline::testing::{at, event};
+        use crate::policy_cache::tests::{activate_edited, live_cache};
+        use crate::supervisor::{RestartPolicy, Supervisor};
+        use palisade_proto::events::{EventType, Outcome};
+
+        let (_dir, cache) = live_cache("event-settings");
+        activate_edited(&cache, 1, |doc| {
+            doc.policy.settings.events = Some(palisade_policy::model::EventSettings {
+                disabled_types: vec!["process.created".into()],
+                ..Default::default()
+            });
+        });
+        let clock = FixedTestClock {
+            utc: at(1).unix_micros(),
+            mono: Arc::new(std::sync::atomic::AtomicU64::new(40_000_000)),
+        };
+        let pipeline = Arc::new(
+            EventPipeline::new(clock, None, Arc::new(OfflineUploader))
+                .with_policy_cache(Arc::clone(&cache)),
+        );
+        let running = Supervisor::new(
+            vec![
+                Arc::new(crate::host::ConfigSubsystem::new(Default::default())),
+                pipeline.clone(),
+            ],
+            RestartPolicy::default(),
+        )
+        .unwrap()
+        .start();
+        let started = event(EventType::ProcessCreated, Outcome::Info, 1);
+        let class = crate::pipeline::aggregate::classify(&started);
+        let offer_until = async |done: &dyn Fn(&PipelineStats, &SpoolStats) -> bool| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let (stats, spool) = pipeline.stats();
+                    if done(&stats, &spool) {
+                        break;
+                    }
+                    let _ = pipeline.intake().offer(started.clone());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+        };
+        offer_until(&|stats, _| stats.filtered > 0)
+            .await
+            .expect("the first policy filters process starts");
+        let kept = |spool: &SpoolStats| spool.pending.get(&class).copied().unwrap_or(0);
+        let before = kept(&pipeline.stats().1);
+        activate_edited(&cache, 2, |_| {});
+        offer_until(&|_, spool| kept(spool) > before)
+            .await
+            .expect("a policy that no longer filters process starts keeps them");
+        running.shutdown(crate::host::STOP_BUDGET).await;
+    }
+
+    /// An uploader that takes everything, for an owner that can attach late.
+    #[derive(Debug, Default)]
+    struct OwnedUploader {
+        owner: Mutex<Option<crate::pipeline::core::EventOwner>>,
+        sent: crate::pipeline::upload::RecordingUploader,
+    }
+
+    impl Uploader for OwnedUploader {
+        fn event_owner(&self) -> Option<crate::pipeline::core::EventOwner> {
+            *self.owner.lock().unwrap()
+        }
+        fn upload(&self, batch: &Batch) -> Result<Ack, UploadError> {
+            self.sent.upload(batch)
+        }
+    }
+
+    impl OwnedUploader {
+        /// Offers `event` until an upload satisfies `wanted`, and returns it.
+        async fn sent_event(
+            &self,
+            pipeline: &EventPipeline<FixedTestClock>,
+            event: &palisade_proto::events::Event,
+            wanted: impl Fn(&palisade_proto::events::Event) -> bool,
+        ) -> palisade_proto::events::Event {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let found = self
+                        .sent
+                        .batches()
+                        .iter()
+                        .flat_map(|b| &b.events)
+                        .map(|r| std::str::from_utf8(&r.payload).unwrap())
+                        .map(|text| palisade_proto::events::Event::from_json(text).unwrap())
+                        .find(|e| e.event_type == event.event_type && wanted(e));
+                    if let Some(found) = found {
+                        return found;
+                    }
+                    let _ = pipeline.intake().offer(event.clone());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the event is uploaded")
+        }
+    }
+
+    fn supervised(
+        pipeline: &Arc<EventPipeline<FixedTestClock>>,
+    ) -> crate::supervisor::SupervisorHandle {
+        crate::supervisor::Supervisor::new(
+            vec![
+                Arc::new(crate::host::ConfigSubsystem::new(Default::default())),
+                pipeline.clone(),
+            ],
+            crate::supervisor::RestartPolicy::default(),
+        )
+        .unwrap()
+        .start()
+    }
+
+    fn test_clock() -> FixedTestClock {
+        FixedTestClock {
+            utc: crate::pipeline::testing::at(0).unix_micros(),
+            mono: Arc::new(std::sync::atomic::AtomicU64::new(40_000_000)),
+        }
+    }
+
+    /// A jump says how far the clock moved, not how far it is from the
+    /// server: a clock that was just put right must not have its events
+    /// dated by the size of the correction.
+    #[tokio::test]
+    async fn a_clock_jump_alone_does_not_redate_events() {
+        use crate::pipeline::testing::{at, event};
+        use palisade_proto::events::{EventType, Outcome};
+
+        let (jumped, jumps) = watch::channel(None);
+        jumped
+            .send(Some(ClockJump {
+                before: UtcTime(at(-86_400).unix_micros()),
+                after: UtcTime(at(0).unix_micros()),
+                skew_micros: 86_400_000_000,
+            }))
+            .unwrap();
+        let uploader = Arc::new(OwnedUploader::default());
+        let pipeline = Arc::new(
+            EventPipeline::new(test_clock(), None, uploader.clone()).with_clock_jumps(jumps),
+        );
+        let running = supervised(&pipeline);
+        let tamper = event(EventType::AgentTamper, Outcome::Info, 5);
+        let sent = uploader
+            .sent_event(&pipeline, &tamper, |e| !e.clock_synced)
+            .await;
+        running.shutdown(crate::host::STOP_BUDGET).await;
+        assert_eq!(sent.ts, at(5));
+        assert_eq!(sent.time_source, None);
+    }
+
+    /// The policy is usually loaded before the enrolled client attaches. A
+    /// user's pseudonym must not depend on which came first.
+    #[tokio::test]
+    async fn username_pseudonyms_do_not_depend_on_when_the_client_attaches() {
+        use crate::pipeline::testing::event;
+        use crate::policy_cache::tests::{activate_edited, live_cache};
+        use palisade_proto::events::{EventType, Name, Outcome, User};
+
+        let mut tamper = event(EventType::AgentTamper, Outcome::Info, 5);
+        let owner = crate::pipeline::core::EventOwner::of(&tamper);
+        let mut names = Vec::new();
+        for attached_first in [true, false] {
+            let (_dir, cache) = live_cache("pseudonyms");
+            activate_edited(&cache, 1, |doc| {
+                doc.policy.settings.events = Some(palisade_policy::model::EventSettings {
+                    hash_usernames: true,
+                    ..Default::default()
+                });
+            });
+            let uploader = Arc::new(OwnedUploader::default());
+            if attached_first {
+                *uploader.owner.lock().unwrap() = Some(owner);
+            }
+            let pipeline = Arc::new(
+                EventPipeline::new(test_clock(), None, uploader.clone()).with_policy_cache(cache),
+            );
+            let running = supervised(&pipeline);
+            let hashed = |e: &palisade_proto::events::Event| {
+                e.user
+                    .as_ref()
+                    .and_then(|u| u.name.as_ref())
+                    .is_some_and(|n| !n.as_str().starts_with("user-"))
+            };
+            tamper.user = Some(User {
+                name: Name::new("user-before").ok(),
+                ..User::default()
+            });
+            uploader.sent_event(&pipeline, &tamper, hashed).await;
+            let before = uploader.sent.batches().len();
+            *uploader.owner.lock().unwrap() = Some(owner);
+            // Two more ticks have run once two more batches are out.
+            tamper.user = Some(User {
+                name: Name::new("user-after").ok(),
+                ..User::default()
+            });
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while uploader.sent.batches().len() < before + 3 {
+                    let _ = pipeline.intake().offer(tamper.clone());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let last = uploader.sent.batches().pop().unwrap().events.pop().unwrap();
+            let last = palisade_proto::events::Event::from_json(
+                std::str::from_utf8(&last.payload).unwrap(),
+            )
+            .unwrap();
+            running.shutdown(crate::host::STOP_BUDGET).await;
+            names.push(last.user.unwrap().name.unwrap());
+        }
+        assert_eq!(names[0], names[1]);
     }
 
     #[test]

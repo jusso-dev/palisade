@@ -138,3 +138,8 @@ spec:
                   items:
                     - key: password
                       path: db-runtime.password
+              - secret:
+                  name: palisade-management-kek
+                  items:
+                    - key: key
+                      path: management-kek.key

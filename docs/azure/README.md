@@ -12,6 +12,7 @@ Complete reference architecture, Bicep and Terraform Infrastructure as Code, ACR
 | [Operations Runbook](operations-runbook.md) | Day-2 operations: Log Analytics KQL queries, TLS / Issuing CA / DB password rotation, private PostgreSQL maintenance via Azure Bastion, `migrate verify` & `audit verify` hash-chain checks, scaling, restore drills, and teardown |
 | [Microsoft Entra ID Authentication](entra-authentication.md) | Enterprise SSO (OIDC / SAML 2.0) integration blueprint, Conditional Access, phishing-resistant MFA, break-glass local Super Admin (`create-admin`), and group-to-RBAC role mapping |
 | [First-Run Admin Bootstrap](first-run-admin-bootstrap.md) | PostgreSQL `bootstrap.sql` two-role creation, `migrate up`, `create-admin` break-glass setup, initial tenant/group seeding, Windows agent enrolment hygiene, and lock-down verification |
+| [Windows VM walkthrough](windows-vm-walkthrough.md) | `palisade-server` on a Windows Server 2025 VM, used from a second one, with screenshots of a run: set-up, a policy, a killed server, and what survives |
 | [Architecture Diagrams](diagrams/README.md) | Editable 7-page `.drawio` source (`palisade-azure.drawio`), deterministic Python generator (`build_drawio.py`), and exported SVG / 2x PNG figures |
 
 Branded PDF and editable Word editions (styled in the Kelpie documentation design system) can be regenerated at any time with:

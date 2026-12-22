@@ -4474,6 +4474,9 @@ mod authored_match;
 #[path = "postgres/unlock_store.rs"]
 mod unlock_store;
 
+#[path = "postgres/mgmt_state.rs"]
+mod mgmt_state;
+
 #[path = "postgres/prod_admin_routes.rs"]
 mod prod_admin_routes;
 

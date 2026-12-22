@@ -111,6 +111,12 @@ impl TenantCrKey {
         Self(Zeroizing::new(bytes))
     }
 
+    /// Exposes the raw 32-byte key material, for sealed storage.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// Generates a fresh 256-bit tenant C/R key from the OS CSPRNG.
     pub fn generate() -> Result<Self, CrError> {
         let mut bytes = Zeroizing::new([0u8; 32]);

@@ -24,6 +24,7 @@
 pub mod builtin;
 pub mod sql;
 
+use crate::mgmt::tracked::{Part, Tracked, hidden, lock_tracked, part};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -92,7 +93,7 @@ pub struct OsqueryNodeRecord {
     /// Owning tenant ID.
     pub tenant_id: String,
     /// SHA-256 hex of the per-node key (the key itself is never stored or returned).
-    #[serde(skip_serializing, default)]
+    #[serde(default, skip_serializing_if = "hidden")]
     pub node_key_hash: String,
     /// SMBIOS system UUID reported at enrolment.
     pub hardware_uuid: String,
@@ -260,13 +261,13 @@ pub struct OsqueryLogRecord {
 #[derive(Debug)]
 pub struct OsqueryStore {
     /// `sha256_hex(enroll_secret) -> tenant_id`.
-    enroll_secrets: Mutex<BTreeMap<String, String>>,
+    enroll_secrets: Tracked<BTreeMap<String, String>>,
     /// `node_key_hash -> node`.
-    nodes: Mutex<BTreeMap<String, OsqueryNodeRecord>>,
+    nodes: Tracked<BTreeMap<String, OsqueryNodeRecord>>,
     /// `query_id -> query`.
-    queries: Mutex<BTreeMap<String, OsqueryDistributedQuery>>,
+    queries: Tracked<BTreeMap<String, OsqueryDistributedQuery>>,
     /// `saved_query_id -> saved query` (tenant-written ones only).
-    saved: Mutex<BTreeMap<String, SavedQuery>>,
+    saved: Tracked<BTreeMap<String, SavedQuery>>,
     /// Bounded logger history.
     logs: Mutex<Vec<OsqueryLogRecord>>,
     /// Where osquery evidence goes: the discovery import store (#73).
@@ -276,10 +277,10 @@ pub struct OsqueryStore {
 impl Default for OsqueryStore {
     fn default() -> Self {
         Self {
-            enroll_secrets: Mutex::default(),
-            nodes: Mutex::default(),
-            queries: Mutex::default(),
-            saved: Mutex::default(),
+            enroll_secrets: Tracked::default(),
+            nodes: Tracked::default(),
+            queries: Tracked::default(),
+            saved: Tracked::default(),
             logs: Mutex::default(),
             imports: RwLock::new(Arc::new(MemoryImports::default())),
         }
@@ -291,6 +292,22 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl OsqueryStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.enroll_secrets, "osquery_secret", self, |_, _| None),
+            part!(self.nodes, "osquery_node", self, |_, v| Some(
+                v.tenant_id.clone()
+            )),
+            part!(self.queries, "osquery_query", self, |_, v| Some(
+                v.tenant_id.clone()
+            )),
+            part!(self.saved, "osquery_saved", self, |_, v| Some(
+                v.tenant_id.clone()
+            )),
+        ]
+    }
+
     /// Sends osquery evidence to `imports` (the server's discovery store)
     /// instead of the in-memory default.
     pub fn attach_import_store(&self, imports: Arc<dyn ImportStore>) {
@@ -305,13 +322,14 @@ impl OsqueryStore {
 
     /// Registers an enrolment secret for `tenant_id` (storing only its SHA-256).
     pub fn register_enroll_secret(&self, tenant_id: &str, secret: &str) {
-        lock(&self.enroll_secrets).insert(sha256_hex(secret.as_bytes()), tenant_id.to_owned());
+        lock_tracked(&self.enroll_secrets)
+            .insert(sha256_hex(secret.as_bytes()), tenant_id.to_owned());
     }
 
     /// Enrolled nodes of `tenant_id`, revoked ones included, by host name.
     #[must_use]
     pub fn list_nodes(&self, tenant_id: &str) -> Vec<OsqueryNodeRecord> {
-        let mut out: Vec<_> = lock(&self.nodes)
+        let mut out: Vec<_> = lock_tracked(&self.nodes)
             .values()
             .filter(|n| n.tenant_id == tenant_id)
             .cloned()
@@ -323,7 +341,7 @@ impl OsqueryStore {
     /// Live queries of `tenant_id`, newest first.
     #[must_use]
     pub fn list_queries(&self, tenant_id: &str) -> Vec<OsqueryDistributedQuery> {
-        let mut out: Vec<_> = lock(&self.queries)
+        let mut out: Vec<_> = lock_tracked(&self.queries)
             .values()
             .filter(|q| q.tenant_id == tenant_id)
             .cloned()
@@ -335,7 +353,7 @@ impl OsqueryStore {
     /// One live query of `tenant_id`.
     #[must_use]
     pub fn get_query(&self, tenant_id: &str, id: &str) -> Option<OsqueryDistributedQuery> {
-        lock(&self.queries)
+        lock_tracked(&self.queries)
             .get(id)
             .filter(|q| q.tenant_id == tenant_id)
             .cloned()
@@ -344,7 +362,7 @@ impl OsqueryStore {
     /// Built-in queries, then `tenant_id`'s saved ones by name.
     #[must_use]
     pub fn list_saved(&self, tenant_id: &str) -> Vec<SavedQuery> {
-        let mut own: Vec<_> = lock(&self.saved)
+        let mut own: Vec<_> = lock_tracked(&self.saved)
             .values()
             .filter(|q| q.tenant_id == tenant_id)
             .cloned()
@@ -361,7 +379,7 @@ impl OsqueryStore {
         if let Some(b) = builtin_queries().into_iter().find(|q| q.id == id) {
             return Some(b);
         }
-        lock(&self.saved)
+        lock_tracked(&self.saved)
             .get(id)
             .filter(|q| q.tenant_id == tenant_id)
             .cloned()
@@ -379,7 +397,7 @@ impl OsqueryStore {
 
     /// Re-maps `tenant_id`'s nodes to `computers` by hardware identity.
     pub fn refresh_mappings(&self, tenant_id: &str, computers: &[ManagedComputer]) {
-        for n in lock(&self.nodes)
+        for n in lock_tracked(&self.nodes)
             .values_mut()
             .filter(|n| n.tenant_id == tenant_id)
         {
@@ -389,7 +407,7 @@ impl OsqueryStore {
     }
 
     fn authenticate_node(&self, node_key: &str, now_secs: i64) -> Option<OsqueryNodeRecord> {
-        let mut guard = lock(&self.nodes);
+        let mut guard = lock_tracked(&self.nodes);
         let node = guard.get_mut(&sha256_hex(node_key.as_bytes()))?;
         if node.revoked {
             return None;
@@ -400,7 +418,7 @@ impl OsqueryStore {
 
     /// Revokes the key of `node_id` in `tenant_id`; `false` when unknown.
     pub fn revoke_node(&self, tenant_id: &str, node_id: &str) -> bool {
-        let mut guard = lock(&self.nodes);
+        let mut guard = lock_tracked(&self.nodes);
         match guard
             .values_mut()
             .find(|n| n.tenant_id == tenant_id && n.id == node_id)
@@ -649,7 +667,7 @@ async fn osquery_enroll(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let tenant_id = lock(&state.osquery.enroll_secrets)
+    let tenant_id = lock_tracked(&state.osquery.enroll_secrets)
         .get(&sha256_hex(req.enroll_secret.as_bytes()))
         .cloned();
     let Some(tenant_id) = tenant_id else {
@@ -696,7 +714,7 @@ async fn osquery_enroll(
     );
 
     let node_id = {
-        let mut nodes = lock(&state.osquery.nodes);
+        let mut nodes = lock_tracked(&state.osquery.nodes);
         // Re-enrolment of the same hardware keeps its node ID and retires the old key.
         let previous = nodes
             .iter()
@@ -841,7 +859,7 @@ async fn osquery_distributed_read(State(state): State<MgmtState>, body: Bytes) -
     };
     let now = state.now_secs();
     let mut queries_out = BTreeMap::new();
-    for q in lock(&state.osquery.queries).values_mut() {
+    for q in lock_tracked(&state.osquery.queries).values_mut() {
         if q.tenant_id != node.tenant_id
             || q.status.is_final()
             || now > q.expires_at_unix_secs
@@ -874,7 +892,7 @@ async fn osquery_distributed_write(State(state): State<MgmtState>, body: Bytes) 
     let mut to_ingest: Vec<(String, Vec<Row>)> = Vec::new();
     let mut accepted = 0_u64;
     {
-        let mut guard = lock(&state.osquery.queries);
+        let mut guard = lock_tracked(&state.osquery.queries);
         for (qid, res) in write.results {
             // Only answers to queries this node was sent and has not answered.
             let Some(q) = guard.get_mut(&qid).filter(|q| {
@@ -921,7 +939,7 @@ async fn osquery_distributed_write(State(state): State<MgmtState>, body: Bytes) 
         };
         if let Some((import_id, items)) =
             ingest_evidence(&state, &node, &format!("osquery live query {qid}"), &data).await
-            && let Some(r) = lock(&state.osquery.queries)
+            && let Some(r) = lock_tracked(&state.osquery.queries)
                 .get_mut(&qid)
                 .and_then(|q| q.results.get_mut(&node.id))
         {
@@ -1179,7 +1197,7 @@ async fn create_saved_query(
         created_at_unix_secs: state.now_secs(),
     };
     {
-        let mut guard = lock(&state.osquery.saved);
+        let mut guard = lock_tracked(&state.osquery.saved);
         if guard.values().filter(|q| q.tenant_id == tid).count() >= MAX_SAVED_PER_TENANT {
             return problem_resp(
                 StatusCode::CONFLICT,
@@ -1231,7 +1249,7 @@ async fn delete_saved_query(
         Err(r) => return *r,
     };
     let removed = {
-        let mut guard = lock(&state.osquery.saved);
+        let mut guard = lock_tracked(&state.osquery.saved);
         match guard.get(&id) {
             Some(q) if q.tenant_id == principal.acting_tenant => guard.remove(&id),
             _ => None,
@@ -1452,7 +1470,7 @@ pub(crate) async fn queue_live_query(
         evidence_source: EVIDENCE_SOURCE.to_owned(),
     };
     {
-        let mut guard = lock(&state.osquery.queries);
+        let mut guard = lock_tracked(&state.osquery.queries);
         let mut own: Vec<(String, bool)> = guard
             .values()
             .filter(|x| x.tenant_id == tid)
@@ -1602,7 +1620,7 @@ async fn cancel_osquery_query(
         Err(r) => return *r,
     };
     let outcome = {
-        let mut guard = lock(&state.osquery.queries);
+        let mut guard = lock_tracked(&state.osquery.queries);
         match guard
             .get_mut(&id)
             .filter(|q| q.tenant_id == principal.acting_tenant)

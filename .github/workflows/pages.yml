@@ -51,7 +51,7 @@ jobs:
       - run: rustup toolchain install
       # No Rust cache: what is published is built from scratch, so a
       # poisoned cache cannot reach the site.
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: mdbook@0.5.2,mdbook-mermaid-ssr@0.3.0
       - name: Install lychee (checksum-verified release)

@@ -387,6 +387,8 @@ pub struct Pipeline {
     identity: Identity,
     ids: EventIds,
     clock: ClockState,
+    /// The wall clock jumped, and no check-in has measured it since.
+    clock_jumped: bool,
     redaction: RedactionProfile,
     filter: EventFilter,
     rule_hits: RuleHitCounts,
@@ -432,6 +434,7 @@ impl Pipeline {
                 synced: true,
                 skew_ms: None,
             },
+            clock_jumped: false,
             redaction: RedactionProfile::default(),
             filter: EventFilter::default(),
             rule_hits: RuleHitCounts::default(),
@@ -472,6 +475,19 @@ impl Pipeline {
     /// Sets the clock state stamped on later events.
     pub fn set_clock(&mut self, clock: ClockState) {
         self.clock = clock;
+        self.clock_jumped = false;
+    }
+
+    /// Notes that the wall clock moved by `moved_ms` more than the time that
+    /// passed. A known offset to the server moves with it. Without one, the
+    /// move does not say which of the two times was right, so later events
+    /// keep the local time and are only marked unsynchronised.
+    pub fn apply_clock_jump(&mut self, moved_ms: i64) {
+        self.clock = ClockState {
+            synced: false,
+            skew_ms: self.clock.skew_ms.map(|skew| skew.saturating_add(moved_ms)),
+        };
+        self.clock_jumped = true;
     }
 
     /// Updates clock state from an authenticated server check-in timestamp
@@ -486,7 +502,7 @@ impl Pipeline {
     ) -> ClockState {
         let was_synced = self.clock.synced;
         let next = ClockState::from_server_time(local_now, server_time);
-        self.clock = next;
+        self.set_clock(next);
         if was_synced && !next.synced {
             let skew_ms = next.skew_ms.unwrap_or(0);
             let desc = format!(
@@ -615,10 +631,11 @@ impl Pipeline {
                     self.keep(e, now);
                 }
             }
-        } else if self
-            .clock
-            .skew_ms
-            .is_none_or(|s| s.abs() <= MAX_CLOCK_SKEW_MS)
+        } else if !self.clock_jumped
+            && self
+                .clock
+                .skew_ms
+                .is_none_or(|s| s.abs() <= MAX_CLOCK_SKEW_MS)
         {
             self.clock.synced = true;
         }
@@ -743,17 +760,23 @@ impl Pipeline {
         self.stats.lost = self.stats.lost.saturating_add(count);
     }
 
+    /// The local time `at` on the server's clock, when the measured skew is
+    /// large enough that events are dated by it.
+    fn corrected(&self, at: Timestamp) -> Option<Timestamp> {
+        let skew_ms = self
+            .clock
+            .skew_ms
+            .filter(|skew| skew.abs() > SERVER_CORRECTED_SKEW_MS)?;
+        Timestamp::from_unix_micros(
+            at.unix_micros()
+                .saturating_sub(skew_ms.saturating_mul(1000)),
+        )
+    }
+
     /// Stamps what the agent owns on `event`.
     fn envelope(&mut self, mut event: Event, monotonic: u64) -> Event {
         if event.time_source.is_none()
-            && let Some(skew_ms) = self.clock.skew_ms
-            && skew_ms.abs() > SERVER_CORRECTED_SKEW_MS
-            && let Some(corrected) = Timestamp::from_unix_micros(
-                event
-                    .ts
-                    .unix_micros()
-                    .saturating_sub(skew_ms.saturating_mul(1000)),
-            )
+            && let Some(corrected) = self.corrected(event.ts)
         {
             event.local_ts = Some(event.ts);
             event.ts = corrected;
@@ -850,8 +873,10 @@ impl Pipeline {
         let allowed_override = self.filter.allowed_mode_override(&event);
         let tenant = event.tenant_id;
         self.redaction.apply(&mut event, tenant);
-        let ts = event.ts;
-        if self.throttle.admit(class, ts.unix_micros()) == Admit::Drop {
+        // The quota is about the arrival rate, which a wall clock that is set
+        // back would stop from ever falling.
+        let arrived = i64::try_from(monotonic).unwrap_or(i64::MAX);
+        if self.throttle.admit(class, arrived) == Admit::Drop {
             self.losses.add(class, LossReason::Throttled, 1, None);
             self.stats.lost = self.stats.lost.saturating_add(1);
             return Err("rate-limited pipeline events");
@@ -885,6 +910,10 @@ impl Pipeline {
                 return Ok(Err("native records suppressed by policy"));
             }
         };
+        // The journal makes this record durable now, before the spool holds it.
+        // The records it is chained to must be durable first, or a power loss
+        // could leave it with nothing to follow.
+        self.spool.sync().map_err(std::io::Error::other)?;
         let mut chainer = self.chainer;
         let stamped = chainer.stamp(event).map_err(std::io::Error::other)?;
         Ok(Ok(StoredRecord {
@@ -1036,11 +1065,15 @@ impl Pipeline {
     /// emits due aggregates, reports throttle changes and losses, expires
     /// old events and syncs the spool.
     pub fn tick(&mut self, now: Timestamp, monotonic: u64) {
-        for e in self.aggregator.tick(now.unix_micros()) {
+        // Windows and record ages are measured from the times on the events.
+        let event_now = self.corrected(now).unwrap_or(now);
+        for e in self.aggregator.tick(event_now.unix_micros()) {
             let e = self.envelope(e, monotonic);
             self.keep(e, now);
         }
-        match self.spool.expire(now.unix_micros()) {
+        // Records kept before the skew was known have the local time, so the
+        // earlier of the two never expires one early.
+        match self.spool.expire(now.min(event_now).unix_micros()) {
             Ok(dropped) => {
                 for d in &dropped {
                     self.spool_dropped(d);

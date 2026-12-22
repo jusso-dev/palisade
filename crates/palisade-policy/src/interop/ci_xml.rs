@@ -1210,7 +1210,8 @@ fn signer_tree(
         }
     }
     if !oids.is_empty() {
-        parts.push(crit(Field::SignerEku, Operator::MemberOf, oids));
+        // The certificate must have every EKU the signer lists.
+        parts.push(crit(Field::SignerEku, Operator::AllOf, oids));
     }
     if s.cert_oem_id.is_some() {
         notes.push("CertOemID has no Palisade fact and is dropped".to_owned());

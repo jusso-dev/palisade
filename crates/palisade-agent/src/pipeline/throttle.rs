@@ -125,8 +125,9 @@ impl Throttle {
         }
     }
 
-    /// Decides about one event of `class`, which happened at `now`
-    /// (microseconds since the epoch), and counts it if it is kept.
+    /// Decides about one event of `class`, which arrived at `now`
+    /// (microseconds, on a clock that is not set back), and counts it if it
+    /// is kept.
     pub fn admit(&mut self, class: Class, now: i64) -> Admit {
         if self.settings.per_hour == 0 {
             return Admit::Keep;

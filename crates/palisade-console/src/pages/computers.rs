@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::html::{Html, bidi_ltr_code, el};
 use crate::shell::{
-    ConsoleContext, render_app_shell, render_badge, render_can_button, render_pql_bar,
+    ConsoleContext, api_form, form_field, form_select, render_app_shell, render_badge,
+    render_empty_row, render_pql_bar, render_query_error,
 };
 
 /// Single computer row in the fleet table (#137, #239).
@@ -55,6 +56,8 @@ pub struct ComputersListView {
     pub total_estimate: u64,
     /// Next cursor token for cursor pagination.
     pub next_cursor: Option<String>,
+    /// Why the filter was not applied, if it was refused.
+    pub query_error: Option<String>,
     /// Rows on the current page (<= 1,000 per #136).
     pub rows: Vec<ComputerRow>,
 }
@@ -98,77 +101,6 @@ pub fn render_computers_list_page(ctx: &ConsoleContext, view: &ComputersListView
         None,
     ));
 
-    // Bulk actions bar (only shown if caller holds at least one bulk mutation permission)
-    let bulk_bar = ctx
-        .can_any(&[
-            "computer.set_mode",
-            "computer.move_group",
-            "computer.force_checkin",
-            "computer.rescan_baseline",
-            "computer.restart_agent",
-            "computer.archive",
-        ])
-        .then(|| {
-            el("div")
-                .class("bulk-bar")
-                .attr("role", "region")
-                .attr("aria-label", &ctx.t("computers-bulk-actions"))
-                .elem(el("strong").text(&ctx.t("computers-bulk-actions")))
-                .elem(
-                    el("div")
-                        .class("btn-group")
-                        .opt_child(render_can_button(
-                            ctx,
-                            "computer.set_mode",
-                            "Set Mode",
-                            "btn",
-                            None,
-                            false,
-                        ))
-                        .opt_child(render_can_button(
-                            ctx,
-                            "computer.move_group",
-                            "Move Group",
-                            "btn",
-                            None,
-                            false,
-                        ))
-                        .opt_child(render_can_button(
-                            ctx,
-                            "computer.force_checkin",
-                            "Check-in Now",
-                            "btn",
-                            None,
-                            false,
-                        ))
-                        .opt_child(render_can_button(
-                            ctx,
-                            "computer.rescan_baseline",
-                            "Rescan Baseline",
-                            "btn",
-                            None,
-                            false,
-                        ))
-                        .opt_child(render_can_button(
-                            ctx,
-                            "computer.restart_agent",
-                            "Restart Agent",
-                            "btn",
-                            None,
-                            false,
-                        ))
-                        .opt_child(render_can_button(
-                            ctx,
-                            "computer.archive",
-                            "Archive",
-                            "btn btn-danger",
-                            None,
-                            false,
-                        )),
-                )
-                .build()
-        });
-
     let mut tbody = el("tbody");
     for row in &view.rows {
         let mode_tone = match row.mode.as_str() {
@@ -204,6 +136,10 @@ pub fn render_computers_list_page(ctx: &ConsoleContext, view: &ComputersListView
         );
     }
 
+    if view.rows.is_empty() {
+        tbody = tbody.child(render_empty_row(13, "No computers match."));
+    }
+
     let table = el("div").class("card").elem(
         el("div").class("table-wrap").elem(
             el("table")
@@ -218,7 +154,7 @@ pub fn render_computers_list_page(ctx: &ConsoleContext, view: &ComputersListView
                             .elem(el("th").text("Type"))
                             .elem(el("th").text("OS"))
                             .elem(el("th").text("Agent"))
-                            .elem(el("th").text("Last Check-in"))
+                            .elem(el("th").text("Last Activity"))
                             .elem(el("th").text("Policy Sync"))
                             .elem(el("th").text("Health Flags"))
                             .elem(el("th").text("IP"))
@@ -245,10 +181,11 @@ pub fn render_computers_list_page(ctx: &ConsoleContext, view: &ComputersListView
             .build()
     });
 
-    let mut parts = vec![header.build(), toolbar.build()];
-    if let Some(b) = bulk_bar {
-        parts.push(b);
-    }
+    let mut parts = vec![
+        header.build(),
+        toolbar.build(),
+        render_query_error(view.query_error.as_deref()),
+    ];
     parts.push(table.build());
     if let Some(p) = pager {
         parts.push(p);
@@ -327,6 +264,9 @@ pub struct ComputerDetailView {
     pub checkin_history: Vec<String>,
     /// Recent remote commands and statuses.
     pub commands: Vec<(String, String, String)>,
+    /// Rows for the Events, Inventory, Requests and Audit tabs:
+    /// `(when, what, result, link)`; an empty link renders plain text.
+    pub records: Vec<(String, String, String, String)>,
 }
 
 /// Renders the Computer Detail page with all 8 tabs (#137).
@@ -346,44 +286,14 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
         tabs = tabs.elem(a);
     }
 
-    let header = el("div")
-        .class("page-header")
-        .elem(
-            el("div")
-                .elem(el("h1").class("page-title").text(&view.computer.name))
-                .elem(el("p").class("page-subtitle").text(&format!(
-                    "{} · {} · {}",
-                    view.computer.os_version, view.computer.group, view.computer.connectivity
-                ))),
-        )
-        .elem(
-            el("div")
-                .class("btn-group")
-                .opt_child(render_can_button(
-                    ctx,
-                    "computer.force_checkin",
-                    "Check-in Now",
-                    "btn btn-primary",
-                    None,
-                    false,
-                ))
-                .opt_child(render_can_button(
-                    ctx,
-                    "computer.retrieve_logs",
-                    "Retrieve Diagnostics",
-                    "btn",
-                    None,
-                    false,
-                ))
-                .opt_child(render_can_button(
-                    ctx,
-                    "computer.set_mode",
-                    "Change Mode",
-                    "btn",
-                    None,
-                    false,
-                )),
-        );
+    let header = el("div").class("page-header").elem(
+        el("div")
+            .elem(el("h1").class("page-title").text(&view.computer.name))
+            .elem(el("p").class("page-subtitle").text(&format!(
+                "{} · {} · {}",
+                view.computer.os_version, view.computer.group, view.computer.connectivity
+            ))),
+    );
 
     let tab_body = match view.active_tab {
         ComputerDetailTab::Overview => el("section")
@@ -398,7 +308,19 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
                     .elem(el("dt").text("Maintenance & Override"))
                     .elem(el("dd").text(&view.maintenance_state))
                     .elem(el("dt").text("Policy Sync"))
-                    .elem(el("dd").text(&view.computer.policy_sync)),
+                    .elem(el("dd").text(&view.computer.policy_sync))
+                    .elem(el("dt").text("Mode"))
+                    .elem(el("dd").text(&view.computer.mode))
+                    .elem(el("dt").text("Agent Version"))
+                    .elem(el("dd").child(bidi_ltr_code(&view.computer.agent_version)))
+                    .elem(el("dt").text("IP Address"))
+                    .elem(el("dd").child(bidi_ltr_code(&view.computer.ip_address)))
+                    .elem(el("dt").text("Domain / OU"))
+                    .elem(el("dd").text(&view.computer.domain_ou))
+                    .elem(el("dt").text("Last Activity"))
+                    .elem(el("dd").text(&view.computer.last_checkin))
+                    .elem(el("dt").text("Tags"))
+                    .elem(el("dd").text(&view.computer.tags.join(", "))),
             )
             .build(),
         ComputerDetailTab::EffectivePolicy => {
@@ -411,6 +333,9 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
                         .elem(el("td").child(render_badge(&r.action, "info")))
                         .elem(el("td").text(&r.source_policy)),
                 );
+            }
+            if view.effective_rules.is_empty() {
+                tbody = tbody.child(render_empty_row(4, "No policy applies to this computer."));
             }
             el("section")
                 .class("card")
@@ -436,6 +361,11 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
             for entry in &view.checkin_history {
                 ul = ul.elem(el("li").text(entry));
             }
+            if view.checkin_history.is_empty() {
+                ul = ul.elem(
+                    el("li").text("The server does not keep check-in history for this computer."),
+                );
+            }
             el("section")
                 .class("card")
                 .elem(el("h2").class("card-title").text("Check-in History"))
@@ -452,6 +382,9 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
                         .elem(el("td").child(bidi_ltr_code(output))),
                 );
             }
+            if view.commands.is_empty() {
+                tbody = tbody.child(render_empty_row(3, "No remote commands have been sent."));
+            }
             el("section")
                 .class("card")
                 .elem(
@@ -465,15 +398,48 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
         ComputerDetailTab::Events
         | ComputerDetailTab::Inventory
         | ComputerDetailTab::Requests
-        | ComputerDetailTab::Audit => el("section")
-            .class("card")
-            .elem(
-                el("h2")
-                    .class("card-title")
-                    .text(&format!("{:?} — {}", view.active_tab, view.computer.name)),
-            )
-            .elem(el("p").text("Scoped records filtered to this device ID."))
-            .build(),
+        | ComputerDetailTab::Audit => {
+            let title = ComputerDetailTab::ALL
+                .iter()
+                .find(|(tab, _, _)| *tab == view.active_tab)
+                .map_or("", |(_, _, label)| *label);
+            let mut tbody = el("tbody");
+            for (when, what, result, link) in &view.records {
+                let what_cell = if link.is_empty() {
+                    el("td").text(what)
+                } else {
+                    el("td").elem(el("a").attr("href", link).text(what))
+                };
+                tbody = tbody.elem(
+                    el("tr")
+                        .elem(el("td").text(when))
+                        .elem(what_cell)
+                        .elem(el("td").text(result)),
+                );
+            }
+            if view.records.is_empty() {
+                tbody = tbody.child(render_empty_row(3, "Nothing recorded for this computer."));
+            }
+            el("section")
+                .class("card")
+                .elem(el("h2").class("card-title").text(title))
+                .elem(
+                    el("div").class("table-wrap").elem(
+                        el("table")
+                            .class("data-table")
+                            .elem(
+                                el("thead").elem(
+                                    el("tr")
+                                        .elem(el("th").text("Time"))
+                                        .elem(el("th").text("Record"))
+                                        .elem(el("th").text("Result")),
+                                ),
+                            )
+                            .elem(tbody),
+                    ),
+                )
+                .build()
+        }
     };
 
     render_app_shell(
@@ -501,8 +467,8 @@ pub struct GroupTreeNode {
 /// Dynamic assignment rule row (#129, #137).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssignmentRuleRow {
-    /// Evaluation priority order.
-    pub priority: u32,
+    /// Evaluation priority order (`None` for the catch-all, which runs last).
+    pub priority: Option<u32>,
     /// Rule name.
     pub name: String,
     /// Condition expression (e.g. `ou contains "Finance" AND os_type = "workstation"`).
@@ -535,7 +501,12 @@ pub fn render_groups_and_assignment_page(
     for r in assignment_rules {
         r_rows = r_rows.elem(
             el("tr")
-                .elem(el("td").text(&r.priority.to_string()))
+                .elem(
+                    el("td").text(
+                        &r.priority
+                            .map_or_else(|| "Last".to_owned(), |p| p.to_string()),
+                    ),
+                )
                 .elem(el("td").text(&r.name))
                 .elem(el("td").child(bidi_ltr_code(&r.condition)))
                 .elem(el("td").text(&r.target_group))
@@ -546,27 +517,21 @@ pub fn render_groups_and_assignment_page(
         );
     }
 
+    if assignment_rules.is_empty() {
+        r_rows = r_rows.child(render_empty_row(5, "No assignment rules."));
+    }
+
     let content = el("div")
         .class("two-col")
         .elem(
             el("section")
                 .class("card")
                 .elem(
-                    el("div")
-                        .class("card-header")
-                        .elem(
-                            el("h1")
-                                .class("card-title")
-                                .text(&ctx.t("computers-groups-title")),
-                        )
-                        .opt_child(render_can_button(
-                            ctx,
-                            "group.create",
-                            "New Group",
-                            "btn btn-primary",
-                            None,
-                            false,
-                        )),
+                    el("div").class("card-header").elem(
+                        el("h1")
+                            .class("card-title")
+                            .text(&ctx.t("computers-groups-title")),
+                    ),
                 )
                 .elem(
                     el("table")
@@ -580,27 +545,40 @@ pub fn render_groups_and_assignment_page(
                             ),
                         )
                         .elem(g_rows),
-                ),
+                )
+                .opt_child(ctx.can("group.create").then(|| {
+                    api_form("POST", "/api/v1/groups", "Group created")
+                        .elem(el("h3").class("card-title").text("New group"))
+                        .child(form_field("Name", "name", "", true))
+                        .child(form_field("Description", "description", "", false))
+                        .child(form_select(
+                            "Mode",
+                            "mode",
+                            &[
+                                ("audit", "Audit"),
+                                ("enforce", "Enforce"),
+                                ("pass_through", "Pass-through"),
+                            ],
+                            "audit",
+                        ))
+                        .elem(
+                            el("button")
+                                .class("btn btn-primary")
+                                .attr("type", "submit")
+                                .text("Create group"),
+                        )
+                        .build()
+                })),
         )
         .elem(
             el("section")
                 .class("card")
                 .elem(
-                    el("div")
-                        .class("card-header")
-                        .elem(
-                            el("h2")
-                                .class("card-title")
-                                .text(&ctx.t("computers-assignment-title")),
-                        )
-                        .opt_child(render_can_button(
-                            ctx,
-                            "assignment_rule.manage",
-                            "Add Rule",
-                            "btn btn-primary",
-                            None,
-                            false,
-                        )),
+                    el("div").class("card-header").elem(
+                        el("h2")
+                            .class("card-title")
+                            .text(&ctx.t("computers-assignment-title")),
+                    ),
                 )
                 .elem(
                     el("table")
