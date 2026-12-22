@@ -615,8 +615,12 @@ fn perm_access(p: &'static str) -> RouteAccess {
 }
 
 fn build_approver_identity(state: &MgmtState, principal: &Principal) -> ApproverIdentity {
-    let user_email = state.auth.get_user(&principal.id).map(|u| u.email);
-    let user_name = state.auth.get_user(&principal.id).map(|u| u.username);
+    // A personal access token decides as its user, so the requester cannot
+    // approve their own request through one.
+    let person = state.api_auth.person_behind(&principal.id);
+    let user = state.auth.get_user(&person);
+    let user_email = user.as_ref().map(|u| u.email.clone());
+    let user_name = user.map(|u| u.username);
     let mut token_scopes = BTreeSet::new();
     if principal.token_id.is_some()
         && (principal.permissions.contains("approval.approve_computer")
@@ -625,7 +629,7 @@ fn build_approver_identity(state: &MgmtState, principal: &Principal) -> Approver
         token_scopes.insert("approvals:decide".to_owned());
     }
     ApproverIdentity {
-        actor_id: principal.id.clone(),
+        actor_id: person,
         actor_type: Some(if principal.token_id.is_some() {
             ActorType::ApiToken
         } else {

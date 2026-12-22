@@ -1600,3 +1600,80 @@ async fn api_clients_stay_within_the_callers_permissions_and_tenants() {
     let (st, body) = h.call("POST", &own, &sess, None, Value::Null).await;
     assert_eq!(st, StatusCode::OK, "{body}");
 }
+
+#[tokio::test]
+async fn personal_tokens_do_not_defeat_separation_of_duties() {
+    let h = Harness::new();
+    let author = h.user("author", "Super Admin");
+    let sess = h.login("author").await;
+    let pat = h.pat(&author, &["policy:full", "approval:full"]);
+
+    // Policy drafts: write in the console, review with a token, and the
+    // other way round.
+    let (_, policy) = h
+        .call(
+            "POST",
+            "/api/v1/policies",
+            &sess,
+            None,
+            json!({ "name": "Servers", "require_review": true }),
+        )
+        .await;
+    let base = format!("/api/v1/policies/{}", policy["id"].as_str().unwrap());
+    let draft = format!("{base}/draft");
+    let review = format!("{base}/draft/review");
+    let approve = json!({ "decision": "approved" });
+    let submit = format!("{base}/draft/submit");
+    let doc = json!({ "document": {} });
+    let (st, _) = h.call("PUT", &draft, &sess, None, doc.clone()).await;
+    assert_eq!(st, StatusCode::OK);
+    h.call("POST", &submit, &sess, None, Value::Null).await;
+    let (st, _, body) = h.post(&review, &pat, approve.clone()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    let (st, _, body) = h
+        .send(
+            Request::put(&draft)
+                .header(header::AUTHORIZATION, format!("Bearer {pat}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(doc.to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    h.call("POST", &submit, &sess, None, Value::Null).await;
+    let (st, body) = h.call("POST", &review, &sess, None, approve.clone()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+
+    // Approval requests.
+    let (_, request) = h
+        .call(
+            "POST",
+            "/api/v1/approvals",
+            &sess,
+            None,
+            json!({
+                "computer_id": "pc-1",
+                "hostname": "PC-1",
+                "requester_sid": "S-1-5-21-1",
+                "requester_email": "author@palisade.test",
+                "file_name": "tool.exe",
+                "file_path": "C:/tool.exe",
+                "reason": "needed",
+            }),
+        )
+        .await;
+    let decide = format!(
+        "/api/v1/approvals/{}/approve",
+        request["id"].as_str().unwrap()
+    );
+    let (st, _, body) = h.post(&decide, &pat, json!({})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+    // Someone else's token still counts as a second person.
+    let reviewer = h.user("reviewer", "Super Admin");
+    let other = h.pat(&reviewer, &["policy:full", "approval:full"]);
+    let (st, _, body) = h.post(&review, &other, approve).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, _, body) = h.post(&decide, &other, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}

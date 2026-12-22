@@ -7260,7 +7260,7 @@ async fn policies_lock(
     match state.policies.acquire_lock(
         &principal.acting_tenant,
         &id,
-        &principal.id,
+        &state.api_auth.person_behind(&principal.id),
         &principal.display_name,
         state.now_secs(),
         DEFAULT_LOCK_TTL_SECS,
@@ -7313,7 +7313,7 @@ async fn policies_unlock(
     match state.policies.release_lock(
         &principal.acting_tenant,
         &id,
-        &principal.id,
+        &state.api_auth.person_behind(&principal.id),
         force,
         now_secs,
     ) {
@@ -7385,7 +7385,7 @@ async fn policies_save_draft(
         draft_id,
         &principal.acting_tenant,
         &id,
-        &principal.id,
+        &state.api_auth.person_behind(&principal.id),
         req.document,
         req.keep_lock,
         state.now_secs(),
@@ -7475,7 +7475,7 @@ async fn policies_review_draft(
         &id,
         req.draft_id.as_deref(),
         req.content_sha256.as_deref(),
-        &principal.id,
+        &state.api_auth.person_behind(&principal.id),
         req.decision,
         req.comment,
         req.rule_comments,
