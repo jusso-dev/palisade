@@ -152,13 +152,13 @@ pub fn render_events_page(ctx: &ConsoleContext, view: &EventsSearchView) -> Html
         tbody = tbody.elem(
             el("tr")
                 .elem(
-                    el("td").elem(
+                    el("td").class("nowrap").elem(
                         el("a")
                             .attr("href", &format!("/events/{}", ev.id))
                             .text(&ev.timestamp),
                     ),
                 )
-                .elem(el("td").text(&ev.computer))
+                .elem(el("td").class("nowrap").text(&ev.computer))
                 .elem(el("td").text(&ev.user))
                 .elem(el("td").child(render_badge(badge_label, badge_tone)))
                 .elem(el("td").text(&ev.mode))

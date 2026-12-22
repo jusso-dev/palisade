@@ -115,7 +115,7 @@ pub fn render_computers_list_page(ctx: &ConsoleContext, view: &ComputersListView
         tbody = tbody.elem(
             el("tr")
                 .elem(
-                    el("td").elem(
+                    el("td").class("nowrap").elem(
                         el("a")
                             .attr("href", &format!("/computers/{}", row.id))
                             .text(&row.name),
@@ -127,7 +127,11 @@ pub fn render_computers_list_page(ctx: &ConsoleContext, view: &ComputersListView
                 .elem(el("td").text(&row.machine_type))
                 .elem(el("td").text(&row.os_version))
                 .elem(el("td").child(bidi_ltr_code(&row.agent_version)))
-                .elem(el("td").text(&format!("{} ({})", row.last_checkin, row.connectivity)))
+                .elem(
+                    el("td")
+                        .elem(el("span").class("nowrap").text(&row.last_checkin))
+                        .text(&format!(" ({})", row.connectivity)),
+                )
                 .elem(el("td").text(&row.policy_sync))
                 .elem(flags_cell)
                 .elem(el("td").child(bidi_ltr_code(&row.ip_address)))
