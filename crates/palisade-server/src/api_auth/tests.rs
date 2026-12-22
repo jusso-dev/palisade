@@ -1313,3 +1313,213 @@ async fn legacy_admin_tokens_still_work() {
     assert_eq!(st, StatusCode::OK);
     assert!(!hdrs.contains_key("ratelimit-limit"));
 }
+
+// ---------------------------------------------------------------------------
+// Console session authorisation: scoped bindings, impersonation, ceilings.
+// ---------------------------------------------------------------------------
+
+impl Harness {
+    /// One console request with session cookies and the CSRF header.
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        (cookie, csrf): &(String, String),
+        tenant: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::COOKIE, cookie)
+            .header(crate::mgmt::auth::CSRF_HEADER_NAME, csrf)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(t) = tenant {
+            req = req.header("palisade-tenant", t);
+        }
+        let body = if body.is_null() {
+            Body::empty()
+        } else {
+            Body::from(body.to_string())
+        };
+        let (st, _, v) = self.send(req.body(body).unwrap()).await;
+        (st, v)
+    }
+
+    /// A root-tenant user with no bindings yet.
+    fn bare_user(&self, name: &str) -> String {
+        self.state
+            .auth
+            .create_user(
+                self.state.next_id(),
+                self.root.clone(),
+                name.to_owned(),
+                format!("{name}@palisade.test"),
+                name.to_owned(),
+                PASSWORD,
+                false,
+                false,
+            )
+            .unwrap()
+            .id
+    }
+
+    /// Binds `role` in the root tenant only, limited to `groups` if any.
+    fn bind(&self, user_id: &str, role: &str, groups: &[&str]) {
+        self.state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: self.state.next_id().to_string(),
+                    principal_id: user_id.to_owned(),
+                    role_id: role.to_owned(),
+                    scope: RoleScope {
+                        tenant_id: self.root.clone(),
+                        scope_kind: ScopeKind::TenantOnly,
+                        group_ids: groups.iter().map(|s| (*s).to_owned()).collect(),
+                        policy_ids: vec![],
+                        rule_group_ids: vec![],
+                    },
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    source: BindingSource::Manual,
+                    granted_by: None,
+                },
+                None,
+            )
+            .unwrap();
+    }
+
+    /// A custom root-tenant role holding `perms`.
+    fn role(&self, name: &str, perms: &[&str]) -> String {
+        self.state
+            .rbac
+            .create_role(
+                self.state.next_id(),
+                self.root.clone(),
+                name.to_owned(),
+                String::new(),
+                perms.iter().map(|s| (*s).to_owned()).collect(),
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .id
+    }
+
+    /// A child organisation of the root tenant.
+    fn child(&self, slug: &str) -> String {
+        self.state
+            .tenants
+            .create_tenant(
+                self.state.next_id(),
+                Some(self.root.clone()),
+                crate::mgmt::tenants::TenantKind::Organisation,
+                slug.to_owned(),
+                slug.to_owned(),
+                crate::mgmt::tenants::TenantSettings::default(),
+                None,
+            )
+            .unwrap()
+            .id
+    }
+}
+
+#[tokio::test]
+async fn group_scoped_binding_cannot_impersonate_a_child_tenant() {
+    let h = Harness::new();
+    let child = h.child("acme");
+    let user = h.bare_user("scoped");
+    h.bind(&user, "Super Admin", &["group-1"]);
+    let sess = h.login("scoped").await;
+    let policy = json!({ "name": "Planted" });
+    let (st, _) = h
+        .call("POST", "/api/v1/policies", &sess, None, policy.clone())
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, body) = h
+        .call("POST", "/api/v1/policies", &sess, Some(&child), policy)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert!(h.state.policies.list_policies(&child, true).is_empty());
+    // Nor through the tenant routes, which name their target in the path.
+    let (st, body) = h
+        .call(
+            "PATCH",
+            &format!("/api/v1/tenants/{child}"),
+            &sess,
+            None,
+            json!({ "display_name": "Taken over" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+
+    // A tenant-wide holder still can.
+    let admin = h.bare_user("wide");
+    h.bind(&admin, "Super Admin", &[]);
+    let sess = h.login("wide").await;
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/policies",
+            &sess,
+            Some(&child),
+            json!({ "name": "Managed" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn group_scoped_permissions_cannot_be_granted_tenant_wide() {
+    let h = Harness::new();
+    let user = h.bare_user("binder");
+    h.bind(&user, "Super Admin", &["group-1"]);
+    let binder = h.role("Binder", &["role.manage", "role_binding.manage"]);
+    h.bind(&user, &binder, &[]);
+    let sess = h.login("binder").await;
+    // Each grant is within the caller's combined permissions, but nothing
+    // they hold tenant-wide includes publishing.
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/rbac/bindings",
+            &sess,
+            None,
+            json!({ "principal_id": user, "role_id": "Super Admin" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    let (st, body) = h
+        .call(
+            "PUT",
+            &format!("/api/v1/rbac/roles/{binder}"),
+            &sess,
+            None,
+            json!({ "permissions": ["role.manage", "role_binding.manage", "policy.publish"] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/rbac/roles",
+            &sess,
+            None,
+            json!({ "name": "Publisher", "permissions": ["policy.publish"] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    // What they do hold tenant-wide can still be granted.
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/rbac/bindings",
+            &sess,
+            None,
+            json!({ "principal_id": user, "role_id": binder }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+}

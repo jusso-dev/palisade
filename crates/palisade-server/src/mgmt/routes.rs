@@ -43,8 +43,8 @@ use super::policy_lifecycle::{
 };
 use super::pql::{self, PqlDomain, PqlError, PqlExecResult};
 use super::rbac::{
-    AuthzDecision, BindingSource, PERMISSION_CATALOGUE, RbacError, ResourceRef, RoleBinding,
-    RoleScope, ScopeKind,
+    AuthzDecision, BindingSource, PERMISSION_CATALOGUE, PermSet, RbacError, ResourceRef,
+    RoleBinding, RoleScope, ScopeKind,
 };
 use super::tenants::{
     SupportAccessLevel, SupportAccessVerdict, Tenant, TenantError, TenantKind, TenantSettings,
@@ -3215,6 +3215,9 @@ pub(crate) fn decode_json_body<T: serde::de::DeserializeOwned>(
 
 pub(crate) struct AuthContext {
     pub(crate) principal: Principal,
+    /// What the principal holds across the whole acting tenant (see
+    /// [`tenant_wide_permissions`]).
+    tenant_wide: PermSet,
     header_pinned: bool,
     pub(crate) client_ip: String,
     pub(crate) now_secs: i64,
@@ -3288,6 +3291,27 @@ fn enforce_tenant_policies(
         }
     }
     Ok(())
+}
+
+/// The permissions `principal` holds across the whole acting tenant, leaving
+/// out bindings restricted to specific groups, policies or rule groups.
+/// `principal.permissions` includes those, so it answers "may this principal
+/// do this anywhere", never "may they do it everywhere".
+pub(crate) fn tenant_wide_permissions(
+    state: &MgmtState,
+    principal: &Principal,
+    now_secs: i64,
+) -> PermSet {
+    if principal.on_behalf_of_tenant.is_some() || principal.token_id.is_some() {
+        // Already tenant-wide: these principals skip per-object checks.
+        return principal.permissions;
+    }
+    state.rbac.effective_tenant_permissions(
+        &principal.id,
+        &principal.acting_tenant,
+        &state.tenants.ancestors_of(&principal.acting_tenant),
+        now_secs,
+    )
 }
 
 pub(crate) fn authenticate_request_context(
@@ -3400,20 +3424,30 @@ pub(crate) fn authenticate_request_context(
         };
         if target.id != principal.home_tenant {
             let ancestors = state.tenants.ancestors_of(&target.id);
-            let direct_perms =
+            // Impersonation and token principals skip per-object checks, so
+            // bindings restricted to single objects never count for them.
+            let direct_wide = state.rbac.effective_tenant_permissions(
+                &principal.id,
+                &target.id,
+                &ancestors,
+                now_secs,
+            );
+            let direct_perms = if principal.token_id.is_some() {
+                direct_wide
+            } else {
                 state
                     .rbac
-                    .effective_permissions(&principal.id, &target.id, &ancestors, now_secs);
+                    .effective_permissions(&principal.id, &target.id, &ancestors, now_secs)
+            };
+            let home_wide = tenant_wide_permissions(state, &principal, now_secs);
             let can_impersonate = state
                 .tenants
                 .is_descendant(&principal.home_tenant, &target.id)
-                && principal.permissions.contains("tenant.impersonate");
+                && home_wide.contains("tenant.impersonate");
             if can_impersonate {
                 principal.on_behalf_of_tenant = Some(target.id.clone());
                 principal.acting_tenant = target.id.clone();
-                if !direct_perms.to_names().is_empty() {
-                    principal.permissions = principal.permissions.union(direct_perms);
-                }
+                principal.permissions = home_wide.union(direct_wide);
             } else if !direct_perms.to_names().is_empty() {
                 principal.acting_tenant = target.id.clone();
                 principal.permissions = direct_perms;
@@ -3424,6 +3458,7 @@ pub(crate) fn authenticate_request_context(
     }
 
     Ok(AuthContext {
+        tenant_wide: tenant_wide_permissions(state, &principal, now_secs),
         principal,
         header_pinned,
         client_ip,
@@ -3567,8 +3602,8 @@ fn authorize_target_tenant(
                 return Err(Box::new(forbidden_missing_perm(permission)));
             }
             AuthzDecision::DeniedOutOfScope => {
-                if is_descendant && ctx.principal.permissions.contains("tenant.impersonate") {
-                    if ctx.principal.permissions.contains(perm) {
+                if is_descendant && ctx.tenant_wide.contains("tenant.impersonate") {
+                    if ctx.tenant_wide.contains(perm) {
                         used_impersonation = true;
                     } else {
                         return Err(Box::new(forbidden_missing_perm(perm)));
@@ -3688,7 +3723,7 @@ async fn authorize_request_inner(
     allow_object_scoped_listing: bool,
 ) -> Result<Principal, Box<Response>> {
     let ctx = authenticate_request_context(state, headers, method)?;
-    let principal = ctx.principal;
+    let mut principal = ctx.principal;
 
     // 4. Tenant CIDR allowlist/blocklist & support-access dial (#128, #229).
     if let Some(tenant) = state.tenants.get(&principal.acting_tenant) {
@@ -3756,6 +3791,10 @@ async fn authorize_request_inner(
                             return Err(Box::new(forbidden_missing_perm(perm)));
                         }
                     }
+                    // The handler works on the whole tenant, so its further
+                    // checks (grant ceilings, secondary permissions) must not
+                    // count bindings restricted to single objects.
+                    principal.permissions = ctx.tenant_wide;
                 }
             }
             if step_up
@@ -3849,10 +3888,12 @@ pub(crate) fn resolve_principal(
             })?;
         let tenant_id = verified.tenant.0.to_string();
         let ancestors = state.tenants.ancestors_of(&tenant_id);
+        // Token principals skip per-object checks, so bindings restricted to
+        // single objects do not count (as for personal access tokens).
         let mut perms =
             state
                 .rbac
-                .effective_permissions(&verified.id, &tenant_id, &ancestors, now_secs);
+                .effective_tenant_permissions(&verified.id, &tenant_id, &ancestors, now_secs);
         for scope in &verified.scopes {
             if scope == "*" || scope == "admin:all" {
                 if let Some(sa) = state.rbac.get_role("Super Admin") {
