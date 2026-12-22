@@ -378,8 +378,15 @@ pub const fn el(tag: &'static str) -> Element {
 /// or file paths (#148).
 #[must_use]
 pub fn bidi_ltr_code(value: &str) -> Html {
+    // In a table, a value that fits the 32-character limit of its cell stays
+    // on one line, spaces included.
+    let class = if value.chars().count() <= 32 {
+        "mono bidi-ltr nowrap"
+    } else {
+        "mono bidi-ltr"
+    };
     el("code")
-        .class("mono bidi-ltr")
+        .class(class)
         .attr("dir", "ltr")
         .text(value)
         .build()
