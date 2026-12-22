@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-904e330c.js";
+            window.path_to_searchindex_js = "../searchindex-d3a90ac2.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-d9322cbf.js"></script>
@@ -1060,6 +1060,11 @@ which gives the confidence intervals.</li>
 <li><strong>Alternating rounds, best of two.</strong> Noise on a shared machine almost only ever slows a run
 down, and alternating means a slow patch hits both sides alike.</li>
 <li><strong>Two conditions.</strong> Over the threshold <em>and</em> outside the noise.</li>
+<li><strong>Aligned functions.</strong> Both sides are built with <code>-Cllvm-args=-align-all-functions=6</code>, so every
+function starts on a 64-byte boundary. Otherwise a change elsewhere in the binary, such as a
+dependency bump, moves unchanged hot code within a cache line. On x86_64 that alone made two
+unchanged benchmarks look 16 to 20% slower (#666). The flag replaces any <code>RUSTFLAGS</code> from the
+environment, so a local run builds exactly as CI does.</li>
 </ul>
 <p>Small changes still show up as noise, so treat a regression as a prompt to measure locally, where
 a quiet machine gives sharper numbers:</p>
