@@ -481,7 +481,7 @@ pub struct CreateEphemeralAdminInput {
 
 /// Server-side in-memory store for compatibility-mode policies, grants, and
 /// non-compliant audit events.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SessionAdminStore {
     policies: BTreeMap<String, CompatPolicies>,
     sessions: BTreeMap<String, SessionAdminGrant>,

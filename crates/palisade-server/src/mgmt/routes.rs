@@ -3055,6 +3055,11 @@ pub fn router(state: MgmtState) -> Router {
             state.clone(),
             resolve_client_ip_middleware,
         ))
+        // Outside everything that reads state, credentials included.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::mgmt::persist::layer,
+        ))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }

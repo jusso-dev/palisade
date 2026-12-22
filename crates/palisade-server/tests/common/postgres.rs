@@ -188,7 +188,9 @@ impl Fixture {
             opts.get_port(),
         );
         let config_path = dir.join("db.toml");
-        std::fs::write(&config_path, format!("{SERVER_PART}{toml}")).unwrap();
+        write_password(&dir.join("management.key"), &password().repeat(2)[..64]);
+        let management = "[management]\nkek_file = \"management.key\"\n";
+        std::fs::write(&config_path, format!("{SERVER_PART}{toml}{management}")).unwrap();
         let settings = db_settings(&toml, &dir);
         Some(Self {
             admin_url,

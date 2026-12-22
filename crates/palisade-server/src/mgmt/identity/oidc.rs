@@ -641,7 +641,7 @@ pub fn claim_strings(claims: &serde_json::Map<String, Value>, path: &str) -> Vec
 
 /// Pending authorization state stored server-side between the redirect and
 /// the callback (never in the browser).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PendingAuth {
     /// Connection ID.
     pub connection_id: String,

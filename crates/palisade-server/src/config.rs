@@ -72,6 +72,14 @@ struct RawConfig {
     syslog: Option<RawSyslog>,
     syslog_output: Option<crate::forward::config::RawForward>,
     evidence: RawEvidence,
+    management: RawManagement,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawManagement {
+    kek_file: Option<PathBuf>,
+    previous_kek_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -528,6 +536,22 @@ pub struct Config {
     pub syslog_output: Option<crate::forward::ForwardSettings>,
     /// Assessor evidence packs (#216).
     pub evidence: EvidenceSettings,
+    /// Stored management state (ADR 0023).
+    pub management: ManagementSettings,
+}
+
+/// Why `serve` does not start without `management.kek_file`.
+pub const MISSING_KEK: &str = "management.kek_file is not set: with a [database] section, `serve` \
+    needs it to encrypt the secrets in stored management state. Create one with \
+    `openssl rand -hex 32`, readable by the server only, and back it up";
+
+/// Settings for stored management state (ADR 0023).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagementSettings {
+    /// The 32-byte key that encrypts stored secrets. Required with a database.
+    pub kek_file: Option<PathBuf>,
+    /// The key before the last rotation, until one start with both.
+    pub previous_kek_file: Option<PathBuf>,
 }
 
 /// Assessor evidence pack settings (#216).
@@ -947,6 +971,8 @@ fn apply_env(
             set_env_int(&mut raw.shutdown.grace_secs, name, value, errors);
         }
         ["LOG", "LEVEL"] => raw.log.level = text(),
+        ["MANAGEMENT", "KEK_FILE"] => raw.management.kek_file = path(),
+        ["MANAGEMENT", "PREVIOUS_KEK_FILE"] => raw.management.previous_kek_file = path(),
         ["EVIDENCE", "SIGNING_KEY_FILE"] => raw.evidence.signing_key_file = path(),
         ["EVIDENCE", "RETENTION_DAYS"] => {
             set_env_int(&mut raw.evidence.retention_days, name, value, errors);
@@ -1166,6 +1192,19 @@ fn validate(
 
     let clock = validate_clock(raw.clock, errors);
     let evidence = validate_evidence(raw.evidence, base, errors);
+    let management = ManagementSettings {
+        kek_file: optional_path(raw.management.kek_file, "management.kek_file", base, errors),
+        previous_kek_file: optional_path(
+            raw.management.previous_kek_file,
+            "management.previous_kek_file",
+            base,
+            errors,
+        ),
+    };
+    if raw.database.is_some() && management.kek_file.is_none() {
+        // Not an error: `migrate` and `create-admin` do not need it.
+        warnings.push(MISSING_KEK.to_owned());
+    }
     let discovery = validate_discovery(raw.discovery, errors);
 
     let start = errors.len();
@@ -1214,6 +1253,7 @@ fn validate(
         syslog,
         syslog_output,
         evidence: evidence?,
+        management,
     };
     (database_ok && enrol_ok && syslog_ok && output_ok).then_some(config)
 }
@@ -2176,6 +2216,10 @@ impl Config {
                 .syslog_output
                 .as_ref()
                 .map(crate::forward::ForwardSettings::effective_json),
+            "management": {
+                "kek_file": self.management.kek_file.as_ref().map(|p| format!("{} (secret file; contents never shown)", p.display())),
+                "previous_kek_file": self.management.previous_kek_file.as_ref().map(|p| format!("{} (secret file; contents never shown)", p.display())),
+            },
             "evidence": {
                 "signing_key_file": self.evidence.signing_key_file.as_ref().map(|p| format!("{} (secret file; contents never shown)", p.display())),
                 "retention_days": self.evidence.retention_days,
@@ -2667,6 +2711,9 @@ mod tests {
         [database.migration]
         user = "palisade_owner"
         password_file = "secrets/db-owner.password"
+
+        [management]
+        kek_file = "secrets/management-kek.key"
     "#;
 
     #[test]
@@ -2708,6 +2755,13 @@ mod tests {
     }
 
     #[test]
+    fn a_database_without_the_management_key_warns() {
+        let toml = format!("{MINIMAL}{}", DB.split("[management]").next().unwrap());
+        let loaded = load_str(&toml, "t.toml", std::path::Path::new("/etc/palisade"), &[]).unwrap();
+        assert_eq!(loaded.warnings, [MISSING_KEK]);
+    }
+
+    #[test]
     fn database_is_optional() {
         assert!(load_ok(MINIMAL, &[]).config.database.is_none());
     }
@@ -2717,6 +2771,7 @@ mod tests {
         let c = load_ok(
             MINIMAL,
             &[
+                ("PALISADE_MANAGEMENT__KEK_FILE", "/run/secrets/kek"),
                 ("PALISADE_DATABASE__HOST", "127.0.0.1"),
                 ("PALISADE_DATABASE__PORT", "55432"),
                 ("PALISADE_DATABASE__NAME", "p"),

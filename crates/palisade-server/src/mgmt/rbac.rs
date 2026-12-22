@@ -4,8 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_proto::events::Uuid7;
 use schemars::JsonSchema;
@@ -2161,7 +2162,7 @@ struct RbacInner {
 /// Thread-safe in-memory RBAC store seeded with all 10 built-in roles.
 #[derive(Debug)]
 pub struct RbacStore {
-    inner: Mutex<RbacInner>,
+    inner: Tracked<RbacInner>,
 }
 
 impl Default for RbacStore {
@@ -2171,7 +2172,7 @@ impl Default for RbacStore {
             roles.insert(role.id.clone(), role);
         }
         Self {
-            inner: Mutex::new(RbacInner {
+            inner: Tracked::new(RbacInner {
                 roles,
                 bindings: BTreeMap::new(),
             }),
@@ -2180,7 +2181,25 @@ impl Default for RbacStore {
 }
 
 impl RbacStore {
-    fn lock(&self) -> MutexGuard<'_, RbacInner> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(
+                self.inner,
+                "role",
+                roles,
+                |_, v| Some(v.tenant_id.clone()),
+                keep = |r| r.kind != RoleKind::Builtin
+            )
+            .readable(),
+            part!(self.inner, "role_binding", bindings, |_, b| Some(
+                b.scope.tenant_id.clone()
+            ))
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, RbacInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

@@ -67,7 +67,7 @@ done
 az account show >/dev/null || { echo "Not logged in to Azure CLI. Run 'az login'." >&2; exit 1; }
 
 # 1. Verify required secret files exist with restricted permissions
-for f in tls/server.crt tls/server.key tls/agent-ca.crt secrets/db-runtime.password secrets/db-owner.password; do
+for f in tls/server.crt tls/server.key tls/agent-ca.crt secrets/db-runtime.password secrets/db-owner.password secrets/management-kek.key; do
   [[ -f "$SECRETS_DIR/$f" ]] || { echo "Missing required file: $SECRETS_DIR/$f (run deploy/scripts/bootstrap-pki.sh)" >&2; exit 1; }
 done
 
@@ -164,6 +164,7 @@ trap 'rm -f "$SECRET_PARAMS"' EXIT
 jq -n \
   --rawfile pgAdmin "$PG_ADMIN_PW_FILE" \
   --rawfile pgRuntime "$SECRETS_DIR/secrets/db-runtime.password" \
+  --rawfile managementKek "$SECRETS_DIR/secrets/management-kek.key" \
   --rawfile pgOwner "$SECRETS_DIR/secrets/db-owner.password" \
   --rawfile tlsCert "$SECRETS_DIR/tls/server.crt" \
   --rawfile tlsKey "$SECRETS_DIR/tls/server.key" \
@@ -175,6 +176,7 @@ jq -n \
     parameters: ({
       postgresAdminPassword: ($pgAdmin | line),
       postgresRuntimePassword: ($pgRuntime | line),
+      managementKek: ($managementKek | line),
       postgresOwnerPassword: ($pgOwner | line),
       tlsServerCertPem: ($tlsCert | pem),
       tlsServerKeyPem: ($tlsKey | pem),

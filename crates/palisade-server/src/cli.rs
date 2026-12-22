@@ -1029,26 +1029,8 @@ async fn serve_async(config: Config) -> ExitCode {
         },
         None => None,
     };
-    let seed_tenants: Vec<palisade_proto::events::Uuid7> = {
-        let mut set = std::collections::BTreeSet::new();
-        if let Some(stack) = &enrol_stack {
-            for tid in stack.tokens.tenant_ids() {
-                set.insert(tid);
-            }
-        }
-        if let Some(enrol_cfg) = &config.enrol {
-            for tid in enrol_cfg
-                .drift_scheduler_tenants
-                .iter()
-                .chain(&enrol_cfg.learning_scheduler_tenants)
-                .chain(&enrol_cfg.catalogue_refresh_tenants)
-            {
-                set.insert(tid.0);
-            }
-        }
-        set.into_iter().collect()
-    };
     let evidence_settings = config.evidence.clone();
+    let management_settings = config.management.clone();
     let mut server = Server::new(config, prepared);
     if database.is_some() {
         server = server.with_database();
@@ -1087,34 +1069,37 @@ async fn serve_async(config: Config) -> ExitCode {
             }
         }
     }
-    if !seed_tenants.is_empty() && database.is_some() {
-        match mgmt_state.hydrate_from_postgres(&seed_tenants).await {
-            Ok(summary) => {
-                tracing::info!(
-                    tenants = summary.tenants,
-                    users = summary.users,
-                    roles = summary.roles,
-                    bindings = summary.bindings,
-                    "hydrated management state from PostgreSQL"
-                );
+    if database.is_some() {
+        let attached = match &management_settings.kek_file {
+            Some(path) => match crate::mgmt::persist::load_keys(
+                path,
+                management_settings.previous_kek_file.as_deref(),
+            ) {
+                Ok(keys) => mgmt_state.attach_persistence(keys).await,
+                Err(e) => Err(DbError(format!("management.kek_file: {e}"))),
+            },
+            None => Err(DbError(crate::config::MISSING_KEK.to_owned())),
+        };
+        if let Err(e) = attached {
+            tracing::error!(error = %e, "management state could not be loaded; not starting");
+            if let Some(db) = &database {
+                db.close().await;
             }
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "failed to hydrate management state from PostgreSQL; not starting"
-                );
-                if let Some(db) = &database {
-                    db.close().await;
-                }
-                return ExitCode::FAILURE;
-            }
+            return ExitCode::FAILURE;
         }
+        tracing::info!(
+            event = "server.management_state_loaded",
+            tenants = mgmt_state.tenants.list_all().len(),
+            not_stored = crate::mgmt::NOT_STORED_YET.join(", "),
+            "management state is stored in the database, except what `not_stored` lists"
+        );
+    } else {
+        tracing::warn!(
+            event = "server.management_state_not_persisted",
+            "there is no [database] section: console and API changes are kept in memory only and \
+             are lost when this process stops"
+        );
     }
-    tracing::warn!(
-        event = "server.management_state_not_persisted",
-        "console and API changes to users, MFA, roles, groups, policies, deployments, approvals \
-         and exceptions are kept in memory only and are lost when this process stops"
-    );
     let syslog_output = match &syslog_output_settings {
         Some(settings) => match crate::forward::Forwarder::start(
             settings,
@@ -1209,6 +1194,8 @@ async fn serve_async(config: Config) -> ExitCode {
         )))
     };
 
+    let background_saves = tokio::spawn(mgmt_state.clone().run_background_saves());
+
     // Ruleset governance sweep (#211): exception expiry, scheduled review
     // campaigns and campaign notifications.
     let governance_sweeper = tokio::spawn(crate::governance::routes::run_sweeper(
@@ -1294,7 +1281,12 @@ async fn serve_async(config: Config) -> ExitCode {
     };
     tokio::select! {
         outcome = shutdown_all => {
-            // In-flight requests have drained, so the pool can close.
+            // In-flight requests have drained: save what they left for later,
+            // and the pool can close.
+            background_saves.abort();
+            if let Err(e) = mgmt_state.save_now().await {
+                tracing::warn!(error = %e, "the last changes made outside requests were not saved");
+            }
             if let Some(db) = &database {
                 db.close().await;
             }

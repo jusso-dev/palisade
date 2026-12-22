@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Sealed, Tracked, lock_tracked, part};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -366,10 +367,11 @@ pub struct GitOpsSourceView {
 }
 
 /// Internal source record holding zeroised secrets (never serialised).
+#[derive(serde::Serialize, serde::Deserialize)]
 struct GitOpsSourceRecord {
     view: GitOpsSourceView,
-    credential_secret: Option<Secret<Vec<u8>>>,
-    webhook_secret: Option<Secret<Vec<u8>>>,
+    credential_secret: Option<Sealed<Vec<u8>>>,
+    webhook_secret: Option<Sealed<Vec<u8>>>,
     last_desired_objects: Vec<ManagedObject>,
 }
 
@@ -691,7 +693,7 @@ struct GitOpsInner {
 
 /// Server-side GitOps service wired into [`crate::mgmt::MgmtState`].
 pub struct GitOpsService {
-    inner: Mutex<GitOpsInner>,
+    inner: Tracked<GitOpsInner>,
     fetcher: RwLock<Arc<dyn GitRepoFetcher>>,
     verifier: RwLock<Arc<dyn CommitSignatureVerifier>>,
 }
@@ -699,7 +701,7 @@ pub struct GitOpsService {
 impl Default for GitOpsService {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(GitOpsInner::default()),
+            inner: Tracked::new(GitOpsInner::default()),
             fetcher: RwLock::new(Arc::new(UnconfiguredGitFetcher)),
             verifier: RwLock::new(Arc::new(DefaultSignatureVerifier)),
         }
@@ -707,6 +709,29 @@ impl Default for GitOpsService {
 }
 
 impl GitOpsService {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.inner, "gitops_source", sources, |k, _| Some(k.clone())),
+            part!(
+                self.inner,
+                "gitops_source_tenant",
+                source_tenant_index,
+                |_, _| None
+            ),
+            part!(self.inner, "gitops_object", live_objects, |k, _| Some(
+                k.clone()
+            ))
+            .readable(),
+            part!(self.inner, "gitops_lock", locks, |k, _| Some(k.clone())).readable(),
+            part!(self.inner, "gitops_history", version_history, |k, _| Some(
+                k.clone()
+            ))
+            .readable(),
+            part!(self.inner, "gitops_patch", suggested_patches, |_, _| None).readable(),
+        ]
+    }
+
     /// Replaces the pluggable [`GitRepoFetcher`] implementation.
     pub fn set_fetcher(&self, fetcher: Arc<dyn GitRepoFetcher>) {
         if let Ok(mut guard) = self.fetcher.write() {
@@ -738,7 +763,7 @@ impl GitOpsService {
     /// Lists all GitOps sources belonging to `tenant_id`.
     #[must_use]
     pub fn list_sources(&self, tenant_id: &str) -> Vec<GitOpsSourceView> {
-        let guard = lock(&self.inner);
+        let guard = lock_tracked(&self.inner);
         guard
             .sources
             .get(tenant_id)
@@ -749,7 +774,7 @@ impl GitOpsService {
     /// Gets one GitOps source by `source_id` within `tenant_id`.
     #[must_use]
     pub fn get_source(&self, tenant_id: &str, source_id: &str) -> Option<GitOpsSourceView> {
-        let guard = lock(&self.inner);
+        let guard = lock_tracked(&self.inner);
         guard
             .sources
             .get(tenant_id)
@@ -831,7 +856,7 @@ impl GitOpsService {
             revision: 1,
         };
 
-        let mut guard = lock(&self.inner);
+        let mut guard = lock_tracked(&self.inner);
         let tenant_sources = guard.sources.entry(tenant_id.to_owned()).or_default();
         if tenant_sources.contains_key(&id) {
             return Err(GitOpsError::Conflict(format!(
@@ -851,8 +876,8 @@ impl GitOpsService {
             id.clone(),
             GitOpsSourceRecord {
                 view: view.clone(),
-                credential_secret,
-                webhook_secret,
+                credential_secret: credential_secret.map(Sealed),
+                webhook_secret: webhook_secret.map(Sealed),
                 last_desired_objects: Vec::new(),
             },
         );
@@ -872,7 +897,7 @@ impl GitOpsService {
         patch: PatchSourceInput,
         now_secs: i64,
     ) -> Result<GitOpsSourceView, GitOpsError> {
-        let mut guard = lock(&self.inner);
+        let mut guard = lock_tracked(&self.inner);
         let rec = guard
             .sources
             .get_mut(tenant_id)
@@ -928,7 +953,7 @@ impl GitOpsService {
                 rec.credential_secret = None;
                 rec.view.has_credentials = false;
             } else {
-                rec.credential_secret = Some(Secret::new(cred_secret.into_bytes()));
+                rec.credential_secret = Some(Sealed(Secret::new(cred_secret.into_bytes())));
                 rec.view.has_credentials = true;
             }
         }
@@ -937,7 +962,7 @@ impl GitOpsService {
                 rec.webhook_secret = None;
                 rec.view.webhook_secret_configured = false;
             } else {
-                rec.webhook_secret = Some(Secret::new(wh_secret.into_bytes()));
+                rec.webhook_secret = Some(Sealed(Secret::new(wh_secret.into_bytes())));
                 rec.view.webhook_secret_configured = true;
             }
         }
@@ -986,7 +1011,7 @@ impl GitOpsService {
         tenant_id: &str,
         source_id: &str,
     ) -> Result<GitOpsSourceView, GitOpsError> {
-        let mut guard = lock(&self.inner);
+        let mut guard = lock_tracked(&self.inner);
         let removed = guard
             .sources
             .get_mut(tenant_id)
@@ -1003,7 +1028,7 @@ impl GitOpsService {
     /// Resolves the tenant owning `source_id` for inbound HMAC webhooks.
     #[must_use]
     pub fn tenant_for_source(&self, source_id: &str) -> Option<String> {
-        let guard = lock(&self.inner);
+        let guard = lock_tracked(&self.inner);
         guard.source_tenant_index.get(source_id).cloned()
     }
 
@@ -1026,7 +1051,7 @@ impl GitOpsService {
         body: &[u8],
         now_secs: i64,
     ) -> Result<(), GitOpsError> {
-        let guard = lock(&self.inner);
+        let guard = lock_tracked(&self.inner);
         let rec = guard
             .sources
             .get(tenant_id)
@@ -1076,7 +1101,7 @@ impl GitOpsService {
     ) -> Result<SyncOutcome, GitOpsError> {
         // Snapshot source config and credential bytes outside fetcher call.
         let (source_view, cred_bytes, prev_desired) = {
-            let guard = lock(&self.inner);
+            let guard = lock_tracked(&self.inner);
             let rec = guard
                 .sources
                 .get(tenant_id)
@@ -1194,7 +1219,7 @@ impl GitOpsService {
 
         // 5. Drift detection + plan + dependency-ordered apply under lock.
         let created_at = format_rfc3339(now_secs);
-        let mut guard = lock(&self.inner);
+        let mut guard = lock_tracked(&self.inner);
         let live_vec: Vec<ManagedObject> = guard
             .live_objects
             .get(tenant_id)
@@ -1374,7 +1399,7 @@ impl GitOpsService {
         diagnostics: Vec<String>,
         now_secs: i64,
     ) -> SyncOutcome {
-        let mut guard = lock(&self.inner);
+        let mut guard = lock_tracked(&self.inner);
         if let Some(rec) = guard
             .sources
             .get_mut(tenant_id)
@@ -1414,7 +1439,7 @@ impl GitOpsService {
         tenant_id: &str,
         source_id: &str,
     ) -> Result<SourceDriftResponse, GitOpsError> {
-        let guard = lock(&self.inner);
+        let guard = lock_tracked(&self.inner);
         let rec = guard
             .sources
             .get(tenant_id)
@@ -1478,7 +1503,7 @@ impl GitOpsService {
             ));
         }
 
-        let mut guard = lock(&self.inner);
+        let mut guard = lock_tracked(&self.inner);
         let (env, sha, desired) = {
             let rec = guard
                 .sources
@@ -1557,7 +1582,7 @@ impl GitOpsService {
         kind: ResourceKind,
         id: &str,
     ) -> Option<ManagedObjectLock> {
-        let guard = lock(&self.inner);
+        let guard = lock_tracked(&self.inner);
         guard
             .locks
             .get(tenant_id)
@@ -1568,7 +1593,7 @@ impl GitOpsService {
     /// Returns all live objects currently tracked for `tenant_id`.
     #[must_use]
     pub fn list_live_objects(&self, tenant_id: &str) -> Vec<ManagedObject> {
-        let guard = lock(&self.inner);
+        let guard = lock_tracked(&self.inner);
         guard
             .live_objects
             .get(tenant_id)
@@ -1579,7 +1604,7 @@ impl GitOpsService {
     /// Returns recorded policy version provenance history for `tenant_id`.
     #[must_use]
     pub fn version_history(&self, tenant_id: &str) -> Vec<PolicyVersionRecord> {
-        let guard = lock(&self.inner);
+        let guard = lock_tracked(&self.inner);
         guard
             .version_history
             .get(tenant_id)
@@ -1607,7 +1632,7 @@ impl GitOpsService {
         reason: &str,
         now_secs: i64,
     ) -> Result<ConsoleApprovalOutcome, GitOpsError> {
-        let mut guard = lock(&self.inner);
+        let mut guard = lock_tracked(&self.inner);
         let mode = guard
             .sources
             .get(tenant_id)
@@ -1677,7 +1702,7 @@ impl GitOpsService {
         tenant_id: &str,
         source_id: &str,
     ) -> Result<SuggestedPatchesResponse, GitOpsError> {
-        let guard = lock(&self.inner);
+        let guard = lock_tracked(&self.inner);
         let exists = guard
             .sources
             .get(tenant_id)

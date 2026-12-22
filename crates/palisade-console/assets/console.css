@@ -1006,6 +1006,21 @@ dl + .form-grid {
   font-weight: 400;
 }
 
+.auth-card form,
+.auth-card form > div {
+  display: grid;
+  gap: 4px;
+}
+
+.auth-card form {
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.auth-card form > .btn {
+  justify-self: start;
+}
+
 .form-note {
   color: var(--fg-muted);
   font-size: 13px;

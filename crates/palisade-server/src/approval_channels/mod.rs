@@ -45,6 +45,7 @@ pub mod routes;
 #[cfg(test)]
 mod tests;
 
+use crate::mgmt::tracked::{Part, Tracked, lock_tracked, part, part_value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::{Mutex, PoisonError};
@@ -335,7 +336,7 @@ pub struct IntegrationInput {
 }
 
 /// A configured chat or inbound-webhook integration.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChannelIntegration {
     /// Integration id.
     pub id: String,
@@ -428,9 +429,9 @@ impl std::error::Error for ChannelError {}
 /// keys, and the channel decision ledger.
 #[derive(Debug, Default)]
 pub struct ApprovalChannelService {
-    configs: Mutex<BTreeMap<String, ChannelConfig>>,
-    integrations: Mutex<BTreeMap<String, ChannelIntegration>>,
-    ledger: Mutex<Vec<ChannelDecisionRecord>>,
+    configs: Tracked<BTreeMap<String, ChannelConfig>>,
+    integrations: Tracked<BTreeMap<String, ChannelIntegration>>,
+    ledger: Tracked<Vec<ChannelDecisionRecord>>,
     /// Signed email links.
     pub email: EmailLinkRegistry,
     /// Chat account links and callback replay cache.
@@ -446,10 +447,26 @@ pub struct ApprovalChannelService {
 }
 
 impl ApprovalChannelService {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.configs, "approval_channel", self, |k, _| Some(
+                k.clone()
+            )),
+            part!(
+                self.integrations,
+                "approval_integration",
+                self,
+                |_, v| Some(v.tenant_id.clone())
+            ),
+            part_value!(self.ledger, "approval_channel_log", self),
+        ]
+    }
+
     /// The tenant's configuration (defaults when none is stored).
     #[must_use]
     pub fn config(&self, tenant_id: &str) -> ChannelConfig {
-        lock(&self.configs)
+        lock_tracked(&self.configs)
             .get(tenant_id)
             .cloned()
             .unwrap_or_default()
@@ -462,7 +479,7 @@ impl ApprovalChannelService {
     /// [`ChannelError::Invalid`] when validation fails.
     pub fn set_config(&self, tenant_id: &str, cfg: ChannelConfig) -> Result<(), ChannelError> {
         cfg.validate().map_err(ChannelError::Invalid)?;
-        lock(&self.configs).insert(tenant_id.to_owned(), cfg);
+        lock_tracked(&self.configs).insert(tenant_id.to_owned(), cfg);
         Ok(())
     }
 
@@ -503,7 +520,7 @@ impl ApprovalChannelService {
         let mut raw = [0_u8; 32];
         crate::tls::fill_random(&mut raw).map_err(ChannelError::Internal)?;
         let secret = format!("palch_{}", hex(&raw));
-        let mut guard = lock(&self.integrations);
+        let mut guard = lock_tracked(&self.integrations);
         if guard.values().filter(|i| i.tenant_id == tenant_id).count()
             >= MAX_INTEGRATIONS_PER_TENANT
         {
@@ -524,7 +541,7 @@ impl ApprovalChannelService {
     /// Lists the tenant's integrations.
     #[must_use]
     pub fn list_integrations(&self, tenant_id: &str) -> Vec<ChannelIntegration> {
-        lock(&self.integrations)
+        lock_tracked(&self.integrations)
             .values()
             .filter(|i| i.tenant_id == tenant_id)
             .cloned()
@@ -535,7 +552,7 @@ impl ApprovalChannelService {
     /// callbacks, which carry no session).
     #[must_use]
     pub fn integration(&self, id: &str) -> Option<ChannelIntegration> {
-        lock(&self.integrations).get(id).cloned()
+        lock_tracked(&self.integrations).get(id).cloned()
     }
 
     /// Looks up an integration by id inside a tenant.
@@ -550,7 +567,7 @@ impl ApprovalChannelService {
     ///
     /// [`ChannelError::NotFound`] when it does not exist in this tenant.
     pub fn delete_integration(&self, tenant_id: &str, id: &str) -> Result<(), ChannelError> {
-        let mut guard = lock(&self.integrations);
+        let mut guard = lock_tracked(&self.integrations);
         if guard.get(id).is_none_or(|i| i.tenant_id != tenant_id) {
             return Err(ChannelError::NotFound);
         }
@@ -562,7 +579,7 @@ impl ApprovalChannelService {
 
     /// Appends a decision to the ledger.
     pub fn record_decision(&self, rec: ChannelDecisionRecord) {
-        let mut guard = lock(&self.ledger);
+        let mut guard = lock_tracked(&self.ledger);
         if guard.len() >= MAX_LEDGER {
             guard.remove(0);
         }
@@ -572,7 +589,7 @@ impl ApprovalChannelService {
     /// The tenant's channel decisions, oldest first.
     #[must_use]
     pub fn decisions(&self, tenant_id: &str) -> Vec<ChannelDecisionRecord> {
-        lock(&self.ledger)
+        lock_tracked(&self.ledger)
             .iter()
             .filter(|r| r.tenant_id == tenant_id)
             .cloned()

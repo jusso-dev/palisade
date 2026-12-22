@@ -5,8 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_proto::events::Uuid7;
 use schemars::JsonSchema;
@@ -931,11 +932,38 @@ struct PolicyInner {
 /// immutable revisions, and reusable rule groups.
 #[derive(Debug, Default)]
 pub struct PolicyStore {
-    inner: Mutex<PolicyInner>,
+    inner: Tracked<PolicyInner>,
 }
 
 impl PolicyStore {
-    fn lock(&self) -> MutexGuard<'_, PolicyInner> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.inner, "policy", policies, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.inner, "policy_draft", drafts, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.inner, "policy_lock", locks, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.inner, "policy_reviews", reviews, |_, _| None).readable(),
+            part!(self.inner, "policy_revisions", revisions, |_, v| v
+                .first()
+                .map(|x| x.tenant_id.clone()))
+            .readable(),
+            part!(self.inner, "rule_group", rule_groups, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, PolicyInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

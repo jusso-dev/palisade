@@ -6,9 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -249,7 +250,7 @@ pub fn parse_if_match(headers: &HeaderMap) -> Result<Option<i64>, &'static str> 
 // Idempotency-Key Store (#185)
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredIdempotency {
     request_hash: String,
     status: u16,
@@ -275,7 +276,7 @@ pub enum IdempotencyCheck {
     InFlight,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum StoredIdempotencyState {
     InFlight {
         request_hash: String,
@@ -287,11 +288,21 @@ enum StoredIdempotencyState {
 /// Thread-safe 24-hour `Idempotency-Key` store scoped by `(tenant, principal, key)`.
 #[derive(Debug, Default)]
 pub struct IdempotencyStore {
-    entries: Mutex<BTreeMap<(String, String, String), StoredIdempotencyState>>,
+    entries: Tracked<BTreeMap<(String, String, String), StoredIdempotencyState>>,
 }
 
 impl IdempotencyStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<(String, String, String), StoredIdempotencyState>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(
+            self.entries,
+            "idempotency",
+            self,
+            |(tenant, _, _), _| Some(tenant.clone())
+        )]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<(String, String, String), StoredIdempotencyState>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -548,11 +559,18 @@ pub struct BackgroundJob {
 /// Thread-safe background job queue.
 #[derive(Debug, Default)]
 pub struct JobStore {
-    jobs: Mutex<BTreeMap<String, BackgroundJob>>,
+    jobs: Tracked<BTreeMap<String, BackgroundJob>>,
 }
 
 impl JobStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, BackgroundJob>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(self.jobs, "job", self, |_, v| Some(
+            v.tenant_id.clone()
+        ))]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, BackgroundJob>> {
         self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -944,11 +962,21 @@ pub struct DeletionCertificate {
 /// Thread-safe store for legal holds.
 #[derive(Debug, Default)]
 pub struct LegalHoldStore {
-    holds: Mutex<BTreeMap<String, LegalHold>>,
+    holds: Tracked<BTreeMap<String, LegalHold>>,
 }
 
 impl LegalHoldStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, LegalHold>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.holds, "legal_hold", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, LegalHold>> {
         self.holds.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1105,10 +1133,20 @@ pub struct EventSearchResponse {
 #[derive(Debug, Default)]
 pub struct EventSearchStore {
     events: Mutex<BTreeMap<String, Vec<Map<String, Value>>>>,
-    saved_searches: Mutex<BTreeMap<String, SavedSearch>>,
+    saved_searches: Tracked<BTreeMap<String, SavedSearch>>,
 }
 
 impl EventSearchStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.saved_searches, "saved_search", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+        ]
+    }
+
     /// Appends an execution event record for `tenant_id`.
     pub fn ingest(&self, tenant_id: &str, event: Map<String, Value>) {
         self.events

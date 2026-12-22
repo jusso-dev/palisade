@@ -8,8 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, StoredKey, Tracked, part, part_value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -133,31 +133,54 @@ pub struct RuleDraftPreview {
 /// armed install sessions (#121, #123, #139-#142).
 #[derive(Debug, Default)]
 pub struct ApprovalStore {
-    requests: Mutex<BTreeMap<String, ApprovalRequest>>,
-    events: Mutex<BTreeMap<String, Vec<ApprovalRequestEvent>>>,
-    seq_by_tenant: Mutex<BTreeMap<String, u64>>,
-    cr_keys: Mutex<BTreeMap<String, TenantCrKey>>,
-    cr_log: Mutex<Vec<ChallengeResponseRecord>>,
-    armed_installs: Mutex<BTreeMap<String, ArmedInstallRecord>>,
+    requests: Tracked<BTreeMap<String, ApprovalRequest>>,
+    events: Tracked<BTreeMap<String, Vec<ApprovalRequestEvent>>>,
+    seq_by_tenant: Tracked<BTreeMap<String, u64>>,
+    cr_keys: Tracked<BTreeMap<String, StoredKey>>,
+    cr_log: Tracked<Vec<ChallengeResponseRecord>>,
+    armed_installs: Tracked<BTreeMap<String, ArmedInstallRecord>>,
 }
 
 impl ApprovalStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.requests, "approval", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.events, "approval_events", self, |_, _| None).readable(),
+            part!(self.seq_by_tenant, "approval_number", self, |k, _| Some(
+                k.clone()
+            ))
+            .readable(),
+            part!(self.cr_keys, "response_key", self, |k, _| Some(k.clone())),
+            part_value!(self.cr_log, "response_log", self),
+            part!(self.armed_installs, "armed_install", self, |_, v| Some(
+                v.tenant_id.clone()
+            )),
+        ]
+    }
+
     /// Returns (or deterministically initializes) the tenant's Challenge/Response
     /// master key `K_tenant_cr` (#121).
     pub fn tenant_cr_key(&self, tenant_id: &str) -> Result<TenantCrKey, &'static str> {
         let mut keys = self.cr_keys.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = keys.get(tenant_id) {
-            return Ok(existing.clone());
+            return Ok(TenantCrKey::from_bytes(*existing.0));
         }
         let generated = TenantCrKey::generate().map_err(|_| "failed to generate tenant C/R key")?;
-        keys.insert(tenant_id.to_owned(), generated.clone());
+        keys.insert(
+            tenant_id.to_owned(),
+            StoredKey((*generated.as_bytes()).into()),
+        );
         Ok(generated)
     }
 
     /// Installs a deterministic tenant C/R key (useful for tests & KMS bootstrap).
     pub fn set_tenant_cr_key(&self, tenant_id: &str, key: TenantCrKey) {
         let mut keys = self.cr_keys.lock().unwrap_or_else(|e| e.into_inner());
-        keys.insert(tenant_id.to_owned(), key);
+        keys.insert(tenant_id.to_owned(), StoredKey((*key.as_bytes()).into()));
     }
 
     /// Creates a new approval request in `Pending` status for `tenant_id`.

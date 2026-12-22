@@ -3,9 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_policy::dev_mode::{
     ActivationRequest, ClockSample, DevModeEndReason, DevModeError, DevModeSession, DevModeState,
@@ -286,7 +287,7 @@ pub struct TopBinarySummary {
     pub last_seen_utc: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct BinaryAggregate {
     binary_path: String,
     sha256: String,
@@ -299,7 +300,7 @@ struct BinaryAggregate {
     last_seen_utc: i64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct TenantDevModeState {
     profiles: BTreeMap<String, DeveloperProfile>,
     sessions: BTreeMap<String, DevModeSessionRecord>,
@@ -310,11 +311,16 @@ struct TenantDevModeState {
 /// Thread-safe, tenant-isolated store backing all `/api/v1/dev-mode/*` endpoints.
 #[derive(Debug, Default)]
 pub struct DevModeStore {
-    tenants: Mutex<BTreeMap<String, TenantDevModeState>>,
+    tenants: Tracked<BTreeMap<String, TenantDevModeState>>,
 }
 
 impl DevModeStore {
-    fn lock_tenants(&self) -> MutexGuard<'_, BTreeMap<String, TenantDevModeState>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(self.tenants, "developer_mode", self, |k, _| Some(k.clone())).readable()]
+    }
+
+    fn lock_tenants(&self) -> TrackedGuard<'_, BTreeMap<String, TenantDevModeState>> {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

@@ -356,7 +356,7 @@ fn load_pepper(path: &Path) -> Result<Pepper, String> {
     Ok(Pepper::new(&bytes))
 }
 
-fn load_32_byte_key(path: &Path, label: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+pub(crate) fn load_32_byte_key(path: &Path, label: &str) -> Result<Zeroizing<[u8; 32]>, String> {
     let raw = read_secret_file(path, MAX_KEK_FILE).map_err(|e| e.to_string())?;
     let bytes = decode_key_bytes(raw.expose(), label)?;
     let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
