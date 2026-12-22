@@ -4497,18 +4497,7 @@ async fn auth_login(State(state): State<MgmtState>, headers: HeaderMap, body: By
             }
             res
         }
-        Err(AuthError::LockedOut { retry_after_secs }) => {
-            let mut res = problem_resp(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate-limited",
-                "Account temporarily locked",
-                "too many failed login attempts",
-            );
-            if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-                res.headers_mut().insert(header::RETRY_AFTER, v);
-            }
-            res
-        }
+        Err(AuthError::LockedOut { retry_after_secs }) => locked_out_response(retry_after_secs),
         Err(AuthError::MfaRequired) => problem_resp(
             StatusCode::UNAUTHORIZED,
             "mfa-required",
@@ -4534,6 +4523,19 @@ async fn auth_login(State(state): State<MgmtState>, headers: HeaderMap, body: By
             "invalid credentials",
         ),
     }
+}
+
+fn locked_out_response(retry_after_secs: i64) -> Response {
+    let mut res = problem_resp(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate-limited",
+        "Account temporarily locked",
+        "too many failed login attempts",
+    );
+    if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        res.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    res
 }
 
 async fn auth_logout(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
@@ -4657,6 +4659,7 @@ async fn auth_step_up(State(state): State<MgmtState>, headers: HeaderMap, body: 
         Ok(()) => {
             axum::Json(json!({ "stepped_up": true, "auth_time": state.now_secs() })).into_response()
         }
+        Err(AuthError::LockedOut { retry_after_secs }) => locked_out_response(retry_after_secs),
         Err(e) => problem_resp(
             StatusCode::UNAUTHORIZED,
             "unauthenticated",

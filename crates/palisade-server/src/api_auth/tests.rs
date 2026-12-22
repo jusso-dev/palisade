@@ -1677,3 +1677,24 @@ async fn personal_tokens_do_not_defeat_separation_of_duties() {
     let (st, _, body) = h.post(&decide, &other, json!({})).await;
     assert_eq!(st, StatusCode::OK, "{body}");
 }
+
+#[tokio::test]
+async fn step_up_guesses_lock_the_account() {
+    let h = Harness::new();
+    h.user("admin", "Super Admin");
+    let sess = h.login("admin").await;
+    let step_up = |password: &str| json!({ "password": password });
+    let path = "/api/v1/auth/step-up";
+    for _ in 1..crate::mgmt::auth::MAX_USER_FAILURES {
+        let (st, _) = h.call("POST", path, &sess, None, step_up("wrong")).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    let (st, _) = h.call("POST", path, &sess, None, step_up("wrong")).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    // Even the right password waits for the lockout to pass.
+    let (st, _) = h.call("POST", path, &sess, None, step_up(PASSWORD)).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    h.advance(crate::mgmt::auth::BASE_LOCKOUT_SECS + 1);
+    let (st, body) = h.call("POST", path, &sess, None, step_up(PASSWORD)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
