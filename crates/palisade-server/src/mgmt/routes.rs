@@ -5564,6 +5564,22 @@ async fn audit_list(
     .into_response()
 }
 
+/// Verifies `tenant`'s audit chain where it is stored. With a database the
+/// in-memory log only holds what this process wrote, so it cannot be checked
+/// on its own.
+async fn verify_audit_chain(
+    state: &MgmtState,
+    tenant: &str,
+) -> Result<super::audit::ChainVerification, crate::db::DbError> {
+    match &state.database {
+        Some(db) => {
+            let tenant = tenant.parse::<Uuid7>().unwrap_or(state.root_tenant_id);
+            super::audit::pg_verify_tenant_chain(db, tenant).await
+        }
+        None => Ok(state.audit.verify(tenant)),
+    }
+}
+
 async fn audit_verify(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
     let principal = match authorize_request(
         &state,
@@ -5577,24 +5593,16 @@ async fn audit_verify(State(state): State<MgmtState>, headers: HeaderMap) -> Res
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let verdict = if let Some(db) = &state.database {
-        let tenant_uuid = principal
-            .acting_tenant
-            .parse::<Uuid7>()
-            .unwrap_or(state.root_tenant_id);
-        match super::audit::pg_verify_tenant_chain(db, tenant_uuid).await {
-            Ok(v) => v,
-            Err(e) => {
-                return problem_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal-error",
-                    "Audit verification failed",
-                    e.to_string(),
-                );
-            }
+    let verdict = match verify_audit_chain(&state, &principal.acting_tenant).await {
+        Ok(v) => v,
+        Err(e) => {
+            return problem_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal-error",
+                "Audit verification failed",
+                e.to_string(),
+            );
         }
-    } else {
-        state.audit.verify(&principal.acting_tenant)
     };
     axum::Json(verdict).into_response()
 }
@@ -9042,10 +9050,17 @@ async fn jobs_create(State(state): State<MgmtState>, headers: HeaderMap, body: B
             return;
         }
         let result = match bg_job_type.as_str() {
-            "audit_verify" => {
-                let verdict = bg_state.audit.verify(&bg_tenant);
-                serde_json::to_value(verdict).unwrap_or(Value::Null)
-            }
+            "audit_verify" => match verify_audit_chain(&bg_state, &bg_tenant).await {
+                Ok(verdict) => serde_json::to_value(verdict).unwrap_or(Value::Null),
+                Err(e) => {
+                    bg_state.jobs.fail(
+                        &bg_job_id,
+                        format!("audit verification failed: {e}"),
+                        bg_state.now_secs(),
+                    );
+                    return;
+                }
+            },
             "deployment_reconcile" => {
                 let active = bg_state.deploy.list_deployments(&bg_tenant).len();
                 let pending = bg_state.deploy.list_pending(&bg_tenant).len();
@@ -9595,24 +9610,16 @@ async fn server_health(State(state): State<MgmtState>, headers: HeaderMap) -> Re
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let chain = if let Some(db) = &state.database {
-        let tenant_uuid = principal
-            .acting_tenant
-            .parse::<Uuid7>()
-            .unwrap_or(state.root_tenant_id);
-        match super::audit::pg_verify_tenant_chain(db, tenant_uuid).await {
-            Ok(v) => v,
-            Err(e) => {
-                return problem_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal-error",
-                    "Health check failed",
-                    e.to_string(),
-                );
-            }
+    let chain = match verify_audit_chain(&state, &principal.acting_tenant).await {
+        Ok(v) => v,
+        Err(e) => {
+            return problem_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal-error",
+                "Health check failed",
+                e.to_string(),
+            );
         }
-    } else {
-        state.audit.verify(&principal.acting_tenant)
     };
     let muted = state
         .muted_health
