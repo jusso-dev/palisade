@@ -27,6 +27,7 @@ use crate::native::ci::ir::{
     CertRoot, CiPolicy, FileRule, FileRuleKind, SCENARIO_KERNEL, SCENARIO_USER, Signer, SignerSet,
 };
 use crate::native::ci::multi::{MultiPolicyPlan, PolicyUnit, PolicyUnitKind};
+use crate::native::ci::translate::{NativeVersionRange, native_version_matches};
 
 /// File / execution metadata evaluated by [`simulate_plan`] (#91).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,7 +441,7 @@ fn check_explicit_deny(policy: &CiPolicy, file: &SimulatedFile) -> Option<MatchH
     let mut exempted_deny_ids: BTreeSet<&str> = BTreeSet::new();
     for allowed in &set.allowed_signers {
         if let Some(signer) = signers_by_id.get(allowed.signer_id.as_str())
-            && signer_matches(policy, signer, &rules_by_id, file)
+            && signer_matches(policy, signer, &rules_by_id, file, false)
         {
             for ex in &allowed.except_deny_rules {
                 exempted_deny_ids.insert(ex.as_str());
@@ -469,7 +470,7 @@ fn check_explicit_deny(policy: &CiPolicy, file: &SimulatedFile) -> Option<MatchH
     // Check DeniedSigners (unless exempted by ExceptAllowRule)
     for denied in &set.denied_signers {
         if let Some(signer) = signers_by_id.get(denied.signer_id.as_str())
-            && signer_matches(policy, signer, &rules_by_id, file)
+            && signer_matches(policy, signer, &rules_by_id, file, true)
         {
             let exempted = denied.except_allow_rules.iter().any(|aid| {
                 rules_by_id
@@ -521,7 +522,7 @@ fn check_explicit_allow(policy: &CiPolicy, file: &SimulatedFile) -> Option<Match
     // AllowedSigners (unless an ExceptDenyRule matches)
     for allowed in &set.allowed_signers {
         if let Some(signer) = signers_by_id.get(allowed.signer_id.as_str())
-            && signer_matches(policy, signer, &rules_by_id, file)
+            && signer_matches(policy, signer, &rules_by_id, file, false)
         {
             let blocked_by_except = allowed.except_deny_rules.iter().any(|did| {
                 rules_by_id
@@ -547,6 +548,7 @@ fn signer_matches(
     signer: &Signer,
     rules_by_id: &BTreeMap<&str, &FileRule>,
     file: &SimulatedFile,
+    is_deny: bool,
 ) -> bool {
     let root_ok = match &signer.cert_root {
         CertRoot::Tbs(tbs) => file
@@ -596,7 +598,7 @@ fn signer_matches(
         let any_fa = signer.file_attrib_refs.iter().any(|fa_id| {
             rules_by_id
                 .get(fa_id.as_str())
-                .is_some_and(|fa| file_rule_matches(fa, file, true, false))
+                .is_some_and(|fa| file_rule_matches(fa, file, true, is_deny))
         });
         if !any_fa {
             return false;
@@ -698,16 +700,20 @@ fn file_rule_matches(
         }
     }
 
-    if let Some(min_v) = rule.minimum_file_version {
+    let range = NativeVersionRange {
+        min: rule.minimum_file_version,
+        max: rule.maximum_file_version,
+    };
+    if range.min.is_some() || range.max.is_some() {
         has_any_predicate = true;
-        if !file.file_version.is_some_and(|v| v >= min_v) {
-            return false;
-        }
-    }
-
-    if let Some(max_v) = rule.maximum_file_version {
-        has_any_predicate = true;
-        if !file.file_version.is_some_and(|v| v <= max_v) {
+        // A deny's lone minimum of the highest version means any version, so
+        // it also covers a file that has none.
+        let any_version = is_deny && range.min == Some(VersionEx::MAX) && range.max.is_none();
+        if !any_version
+            && !file
+                .file_version
+                .is_some_and(|v| native_version_matches(range, is_deny, v))
+        {
             return false;
         }
     }
@@ -847,6 +853,47 @@ mod tests {
                 rules,
                 metadata: Default::default(),
             }],
+        }
+    }
+
+    #[test]
+    fn a_lone_deny_version_is_an_upper_bound() {
+        let deny = |min, max| {
+            let mut p = CiPolicy::new_base(deterministic_guid("deny-version"), "D");
+            p.options.insert(RuleOption::EnabledUmci);
+            let mut fr = FileRule::new("ID_DENY_D_1", FileRuleKind::Deny);
+            fr.file_name = Some("bad.exe".into());
+            fr.minimum_file_version = min;
+            fr.maximum_file_version = max;
+            p.file_rules.push(fr);
+            let mut all = FileRule::new("ID_ALLOW_A_1", FileRuleKind::Allow);
+            all.file_name = Some("*".into());
+            p.file_rules.push(all);
+            for sc in &mut p.scenarios {
+                sc.product_signers.file_rules_ref =
+                    vec!["ID_DENY_D_1".into(), "ID_ALLOW_A_1".into()];
+            }
+            p
+        };
+        let file = |version| SimulatedFile {
+            path: "C:\\bad.exe".into(),
+            original_filename: Some("bad.exe".into()),
+            file_version: version,
+            ..Default::default()
+        };
+        let v = |major| VersionEx::new(major, 0, 0, 0);
+        for (min, max, version, blocked) in [
+            // Every version, and a file with none.
+            (Some(VersionEx::MAX), None, Some(v(1)), true),
+            (Some(VersionEx::MAX), None, None, true),
+            // Up to and including the version.
+            (Some(v(2)), None, Some(v(1)), true),
+            (Some(v(2)), None, Some(v(3)), false),
+            (Some(v(2)), Some(VersionEx::MAX), Some(v(3)), true),
+            (Some(v(2)), Some(VersionEx::MAX), Some(v(1)), false),
+        ] {
+            let result = simulate_single_policy(&deny(min, max), &file(version));
+            assert_eq!(!result.allowed, blocked, "{min:?} {max:?} {version:?}");
         }
     }
 
