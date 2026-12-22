@@ -962,6 +962,11 @@ machines:
 - **Alternating rounds, best of two.** Noise on a shared machine almost only ever slows a run
   down, and alternating means a slow patch hits both sides alike.
 - **Two conditions.** Over the threshold *and* outside the noise.
+- **Aligned functions.** Both sides are built with `-Cllvm-args=-align-all-functions=6`, so every
+  function starts on a 64-byte boundary. Otherwise a change elsewhere in the binary, such as a
+  dependency bump, moves unchanged hot code within a cache line. On x86_64 that alone made two
+  unchanged benchmarks look 16 to 20% slower (#666). The flag replaces any `RUSTFLAGS` from the
+  environment, so a local run builds exactly as CI does.
 
 Small changes still show up as noise, so treat a regression as a prompt to measure locally, where
 a quiet machine gives sharper numbers:

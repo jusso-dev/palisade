@@ -8,6 +8,10 @@
 //! is kept ([`best_of`]): noise on a shared machine almost only ever slows a
 //! run down, and alternating means a slow patch hits both sides alike.
 //!
+//! Both sides are built with every function aligned to 64 bytes
+//! ([`RUSTFLAGS`]), so code that did not change is not measured as slower
+//! only because a change elsewhere moved it within a cache line.
+//!
 //! A benchmark regresses when its median is more than [`THRESHOLD_PERCENT`]
 //! slower **and** the two 95% confidence intervals of the median do not
 //! overlap. Both conditions together keep run-to-run noise from failing the
@@ -290,6 +294,35 @@ pub fn bench_args(targets: &[String]) -> Vec<String> {
     args
 }
 
+/// The rustflags of every bench build, base and head alike: every function
+/// starts on a 64-byte boundary (#666).
+///
+/// Without this, a change elsewhere in the binary, such as a dependency bump
+/// that resizes unrelated code, moves unchanged hot functions to a different
+/// offset within a cache line or decoded-instruction window. On x86_64 that
+/// alone shifted two benchmarks by 16 to 20%, with identical instructions.
+/// With every function aligned, unchanged code sits at the same offsets
+/// within each 64-byte line in both builds, so only a change to the code
+/// itself is measured.
+pub const RUSTFLAGS: &[&str] = &["-Cllvm-args=-align-all-functions=6"];
+
+/// The `cargo bench` command for `targets` of the checkout in `dir`.
+/// Rustflags from the environment are replaced by [`RUSTFLAGS`], so the
+/// base and the head are built alike.
+pub fn bench_command(targets: &[String], dir: &Path, home: &Path, target_dir: &Path) -> Command {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
+    command
+        .args(bench_args(targets))
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_BUILD_RUSTFLAGS")
+        .env("CARGO_ENCODED_RUSTFLAGS", RUSTFLAGS.join("\x1f"))
+        .env("CRITERION_HOME", home)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .current_dir(dir);
+    command
+}
+
 /// Runs every bench of the checkout in `dir`, writing criterion's results
 /// to `home`, and reads them back. `target_dir` is the Cargo target
 /// directory. The base and head runs must use different ones: Cargo decides
@@ -309,12 +342,7 @@ pub fn run_benches(
         std::fs::remove_dir_all(home)
             .map_err(|e| format!("cannot remove {}: {e}", home.display()))?;
     }
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
-        .args(bench_args(&targets))
-        .env("CRITERION_HOME", home)
-        .env("CARGO_TARGET_DIR", target_dir)
-        .current_dir(dir)
+    let status = bench_command(&targets, dir, home, target_dir)
         .status()
         .map_err(|e| format!("cannot run cargo bench: {e}"))?;
     if !status.success() {
@@ -511,5 +539,28 @@ mod tests {
         for target in &targets {
             assert!(args.contains(&format!("--bench {target}")), "{args}");
         }
+    }
+
+    #[test]
+    fn both_sides_are_built_with_aligned_functions_only() {
+        let command = bench_command(
+            &["policy_eval".to_owned()],
+            Path::new("checkout"),
+            Path::new("home"),
+            Path::new("target"),
+        );
+        let envs: BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.map(|v| v.to_str().unwrap())))
+            .collect();
+        assert_eq!(
+            envs["CARGO_ENCODED_RUSTFLAGS"],
+            Some("-Cllvm-args=-align-all-functions=6")
+        );
+        assert_eq!(envs["RUSTFLAGS"], None);
+        assert_eq!(envs["CARGO_BUILD_RUSTFLAGS"], None);
+        assert_eq!(envs["CRITERION_HOME"], Some("home"));
+        assert_eq!(envs["CARGO_TARGET_DIR"], Some("target"));
+        assert_eq!(command.get_current_dir(), Some(Path::new("checkout")));
     }
 }
