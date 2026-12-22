@@ -19,7 +19,7 @@ use palisade_console::messages::{
     render_message, render_template,
 };
 use palisade_console::pages::approvals::{
-    ApprovalQueueTab, ApprovalRequestRow, ApprovalsView, ExceptionOverrideRow,
+    ApprovalQueueTab, ApprovalRequestRow, ApprovalsSection, ApprovalsView, ExceptionOverrideRow,
     render_approvals_page,
 };
 use palisade_console::pages::computers::{
@@ -40,10 +40,10 @@ use palisade_console::pages::login::{
     LoginView, TotpEnrolmentView, render_login_page, render_totp_enrolment_page,
 };
 use palisade_console::pages::policies::{
-    BlocklistFeedRow, DeploymentRow, MessageDesignerView, PolicyDiffItem, PolicyEditorView,
-    PolicyRevisionEntry, PolicyRuleRow, PolicySummaryRow, PolicyTesterResult, RuleGroupRow,
-    render_deployments_and_feeds_page, render_message_designer_page, render_policies_list_page,
-    render_policy_editor_page,
+    BlocklistFeedRow, DeploymentRow, FeedSection, MessageDesignerView, PendingDeployRow,
+    PolicyDiffItem, PolicyEditorView, PolicyRevisionEntry, PolicyRuleRow, PolicySummaryRow,
+    PolicyTesterResult, RuleGroupRow, render_deployments_and_feeds_page,
+    render_message_designer_page, render_policies_list_page, render_policy_editor_page,
 };
 use palisade_console::pages::settings::{
     HealthCheckRow, SessionTokenRow, SettingsView, UserRoleRow, render_settings_page,
@@ -503,6 +503,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                 pql_query: "mode = \"enforce\"".to_owned(),
                 total_estimate: 100,
                 next_cursor: Some("cur_2".to_owned()),
+                query_error: None,
                 rows: vec![sample_computer.clone()],
             },
         );
@@ -532,6 +533,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                     "completed".to_owned(),
                     "0 errors".to_owned(),
                 )],
+                records: Vec::new(),
             },
         );
         assert!(detail_html.as_str().contains("Effective Policy (RSoP)"));
@@ -547,7 +549,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                 assigned_policy: "Workstations — E8 L2".to_owned(),
             }],
             &[AssignmentRuleRow {
-                priority: 1,
+                priority: Some(1),
                 name: "Finance OU".to_owned(),
                 condition: "ou contains \"Finance\"".to_owned(),
                 target_group: "Workstations".to_owned(),
@@ -565,6 +567,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
             &PolicyEditorView {
                 policy: sample_policy.clone(),
                 active_tab: "publisher".to_owned(),
+                requires_review: false,
                 rules: vec![PolicyRuleRow {
                     id: "r1".to_owned(),
                     enabled: true,
@@ -608,34 +611,56 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         );
         assert!(pol_ed_html.as_str().contains("Side-by-Side Diff"));
 
-        let dep_html = render_deployments_and_feeds_page(
-            &ctx,
-            &[RuleGroupRow {
-                name: "Core OS".to_owned(),
-                rule_count: 12,
-                used_by: vec!["Workstations — E8 L2".to_owned()],
-                builtin: true,
-            }],
-            &[BlocklistFeedRow {
-                name: "Vulnerable Driver Blocklist".to_owned(),
-                current_version: "2026.12.01".to_owned(),
-                fleet_pct: 96,
-                update_mode: "auto".to_owned(),
-                latest_diff_summary: "+3 drivers".to_owned(),
-            }],
-            &[DeploymentRow {
-                id: "dep-1".to_owned(),
-                policy_revision: "Workstations r43".to_owned(),
-                ring: "Canary 5%".to_owned(),
-                gate_state: "passing".to_owned(),
-                progress_pct: 40,
-            }],
+        let feeds = |section| {
+            render_deployments_and_feeds_page(
+                &ctx,
+                section,
+                &[RuleGroupRow {
+                    name: "Core OS".to_owned(),
+                    rule_count: 12,
+                    used_by: vec!["Workstations — E8 L2".to_owned()],
+                    builtin: true,
+                }],
+                &[BlocklistFeedRow {
+                    name: "Vulnerable Driver Blocklist".to_owned(),
+                    current_version: "2026.12.01".to_owned(),
+                    fleet_pct: 96,
+                    update_mode: "auto".to_owned(),
+                    latest_diff_summary: "+3 drivers".to_owned(),
+                }],
+                &[PendingDeployRow {
+                    policy: "Workstations".to_owned(),
+                    policy_id: "pol-01".to_owned(),
+                    revision_no: 44,
+                    active_revision: Some(43),
+                    published_at: "2026-12-06 09:30".to_owned(),
+                }],
+                &[DeploymentRow {
+                    id: "dep-1".to_owned(),
+                    policy_revision: "Workstations r43".to_owned(),
+                    ring: "Canary 5%".to_owned(),
+                    gate_state: "passing".to_owned(),
+                    progress_pct: 40,
+                    state: "in_progress".to_owned(),
+                }],
+            )
+        };
+        assert!(
+            feeds(FeedSection::Blocklists)
+                .as_str()
+                .contains("Vulnerable Driver Blocklist")
         );
-        assert!(dep_html.as_str().contains("Vulnerable Driver Blocklist"));
+        assert!(feeds(FeedSection::RuleGroups).as_str().contains("Core OS"));
+        assert!(
+            feeds(FeedSection::Deployments)
+                .as_str()
+                .contains("Workstations r44")
+        );
 
         let msg_html = render_message_designer_page(
             &ctx,
             &MessageDesignerView {
+                stored: true,
                 template: MessageTemplate::builtin_default(MessageType::Block),
                 scenario: PreviewScenario::SignedExeBlock,
                 preview_theme: ConsoleTheme::Dark,
@@ -648,7 +673,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         assert!(msg_html.as_str().contains("data-scale=\"200\""));
 
         // 5. Files & Catalogue
-        let files_html = render_files_list_page(&ctx, "", std::slice::from_ref(&sample_file));
+        let files_html = render_files_list_page(&ctx, "", None, std::slice::from_ref(&sample_file));
         assert!(files_html.as_str().contains("setup.exe"));
 
         let file_detail_html = render_file_detail_page(
@@ -748,6 +773,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         let audit_html = render_admin_audit_page(
             &ctx,
             "",
+            None,
             true,
             "Head #420 verified",
             &[AdminAuditRow {
@@ -773,6 +799,9 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
 
         // 7. Approvals
         let req_row = ApprovalRequestRow {
+            id: "req-412".to_owned(),
+            revision: 1,
+            open: true,
             number: "REQ-2026-00412".to_owned(),
             file_name: "acme-cli.exe".to_owned(),
             sha256: "11223344".to_owned(),
@@ -789,10 +818,10 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         let appr_html = render_approvals_page(
             &ctx,
             &ApprovalsView {
+                section: ApprovalsSection::Queue,
                 active_tab: ApprovalQueueTab::Pending,
                 requests: vec![req_row.clone()],
                 selected_request: Some(req_row),
-                challenge_response_preview: Some("CR-9942-ABCD".to_owned()),
                 exceptions: vec![ExceptionOverrideRow {
                     id: "EXC-1".to_owned(),
                     kind: "temporary_exception".to_owned(),
@@ -800,6 +829,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                     issued_by: "jordan".to_owned(),
                     expires_at: "2026-12-07".to_owned(),
                     state: "active".to_owned(),
+                    revocable: true,
                 }],
             },
         );
@@ -810,6 +840,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         let settings_html = render_settings_page(
             &ctx,
             &SettingsView {
+                tenant_id: "tenant-root".to_owned(),
                 tenant_name: "Acme Australia".to_owned(),
                 data_label: "OFFICIAL".to_owned(),
                 sso_only: false,
@@ -825,6 +856,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                 }],
                 sessions_and_tokens: vec![SessionTokenRow {
                     id_prefix: "sess_9f2a".to_owned(),
+                    id: "sess_9f2a77".to_owned(),
                     kind: "session".to_owned(),
                     principal: "admin@example.com".to_owned(),
                     binding: "IP /24".to_owned(),
@@ -854,22 +886,21 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         if role == RolePreset::ReadOnly {
             assert!(!nav_hrefs.contains(&"/events/audit"));
             assert!(!nav_hrefs.contains(&"/settings"));
-            assert!(!pol_list_html.as_str().contains("New Policy"));
-            assert!(!comp_html.as_str().contains("Bulk actions"));
-            assert!(!appr_html.as_str().contains("Reject Request"));
+            assert!(!pol_list_html.as_str().contains("New policy"));
+            assert!(!appr_html.as_str().contains(">Reject<"));
         }
         if role == RolePreset::SuperAdmin {
             assert!(nav_hrefs.contains(&"/events/audit"));
             assert!(nav_hrefs.contains(&"/settings"));
-            assert!(pol_list_html.as_str().contains("New Policy"));
-            assert!(comp_html.as_str().contains("Bulk actions"));
+            assert!(pol_list_html.as_str().contains("New policy"));
+            assert!(appr_html.as_str().contains(">Reject<"));
         }
     }
 
     // Verify RTL rendering for Arabic locale while hashes stay LTR-isolated
     let mut ar_ctx = ConsoleContext::for_role(RolePreset::Auditor);
     ar_ctx.locale = "ar".to_owned();
-    let ar_files_html = render_files_list_page(&ar_ctx, "", &[sample_file]);
+    let ar_files_html = render_files_list_page(&ar_ctx, "", None, &[sample_file]);
     assert!(ar_files_html.as_str().contains("dir=\"rtl\""));
     assert!(ar_files_html.as_str().contains("lang=\"ar\""));
     assert!(

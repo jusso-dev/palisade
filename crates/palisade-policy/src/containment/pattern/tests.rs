@@ -359,3 +359,15 @@ proptest! {
         let _ = wild_match(&['?', '*', 'A'], &text);
     }
 }
+
+#[test]
+fn many_globstars_do_not_blow_up_on_a_deep_path() {
+    // Trying every split of the path between the `**`s would never finish.
+    let pattern = PathPattern::parse(&format!("{}ZZ", "**\\A\\".repeat(20)), false).unwrap();
+    let index = trie_of(&[(pattern, u32::MAX)]);
+    let mut comps = vec!["A".to_owned(); 300];
+    let lookup = |c: &[String]| index.lookup(c, Operation::Read, &PathVars::default());
+    assert_eq!(lookup(&comps), None);
+    comps.push("ZZ".to_owned());
+    assert_eq!(lookup(&comps), Some(0));
+}

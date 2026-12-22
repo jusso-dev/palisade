@@ -952,6 +952,62 @@ fn check_grant(
     Ok(())
 }
 
+/// "Can't grant what you don't have", per binding: a session user's
+/// permissions must cover the tenants a binding reaches, not only the acting
+/// tenant. Holders of `tenant.impersonate` may act in descendants, so they
+/// may bind there too.
+fn check_binding_reach(
+    state: &MgmtState,
+    p: &Principal,
+    bindings: &[super::CredentialBinding],
+) -> Result<(), Box<Response>> {
+    if p.on_behalf_of_tenant.is_some() || p.permissions.contains("tenant.impersonate") {
+        return Ok(());
+    }
+    for b in bindings {
+        let Some(t) = state.tenants.get(&b.tenant_id) else {
+            continue;
+        };
+        let ancestors = state.tenants.ancestors_of(&t.id);
+        let mut wanted = PermSet::empty();
+        if let Some(role) = b
+            .role
+            .as_deref()
+            .and_then(|r| state.rbac.resolve_enabled_role(r, &t.id, &ancestors))
+        {
+            wanted = wanted.union(role.perm_set());
+        }
+        wanted = super::mask_restricted(state, wanted.union(scope_sets(&b.scopes)?.0), &t.id);
+        let held = if p.token_id.is_some() {
+            // A token acts in its own tenant only.
+            if t.id == p.acting_tenant && b.scope_kind == crate::mgmt::rbac::ScopeKind::TenantOnly {
+                p.permissions
+            } else {
+                PermSet::empty()
+            }
+        } else {
+            let scope = crate::mgmt::rbac::RoleScope {
+                tenant_id: t.id.clone(),
+                scope_kind: b.scope_kind,
+                group_ids: Vec::new(),
+                policy_ids: Vec::new(),
+                rule_group_ids: Vec::new(),
+            };
+            state
+                .rbac
+                .delegable_permissions(&p.id, &scope, &ancestors, state.now_secs())
+                .unwrap_or_default()
+        };
+        let over = grant_ceiling_violations(wanted, held);
+        if !over.is_empty() {
+            return Err(Box::new(store_error(&ApiAuthError::Forbidden(
+                over.into_iter().map(str::to_owned).collect(),
+            ))));
+        }
+    }
+    Ok(())
+}
+
 async fn clients_list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
     let p = match authorize_request(
         &state,
@@ -1033,6 +1089,9 @@ async fn clients_create(
     if let Err(r) = check_grant(&state, &p, granted, explicit, &p.acting_tenant) {
         return *r;
     }
+    if let Err(r) = check_binding_reach(&state, &p, &req.bindings) {
+        return *r;
+    }
     let now = state.now_secs();
     let root = p.acting_tenant == state.root_tenant_id.to_string();
     let (client, secret, warnings) =
@@ -1094,8 +1153,23 @@ async fn clients_rotate(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    if let Err(r) = client_in_scope(&state, &p, &id, true) {
-        return *r;
+    let client = match client_in_scope(&state, &p, &id, true) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    // Rotation hands out a working secret, so someone else's client is held
+    // to the same ceiling as creating it.
+    if client.owner_user_id != p.id {
+        let held = super::client_permissions(&state, &client, &client.tenant_id);
+        let over = grant_ceiling_violations(held, p.permissions);
+        if !over.is_empty() {
+            return store_error(&ApiAuthError::Forbidden(
+                over.into_iter().map(str::to_owned).collect(),
+            ));
+        }
+        if let Err(r) = check_binding_reach(&state, &p, &client.bindings) {
+            return *r;
+        }
     }
     let req: RotateReq = if body.is_empty() {
         RotateReq::default()

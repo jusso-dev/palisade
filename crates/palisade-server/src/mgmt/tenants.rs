@@ -3,9 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, hidden, part};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_proto::events::Uuid7;
 use schemars::JsonSchema;
@@ -98,7 +99,7 @@ pub struct TenantSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub support_expires_secs: Option<i64>,
     /// SHA-256 hash of the current support PIN (never returned as plaintext).
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing_if = "hidden")]
     pub support_pin_hash: Option<String>,
     /// Classification banner label (e.g. `"OFFICIAL: Sensitive"`).
     pub data_label: String,
@@ -385,11 +386,18 @@ pub fn evaluate_support_access(
 /// Thread-safe in-memory multi-tenant tree store.
 #[derive(Debug, Default)]
 pub struct TenantStore {
-    tenants: Mutex<BTreeMap<String, Tenant>>,
+    tenants: Tracked<BTreeMap<String, Tenant>>,
 }
 
 impl TenantStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Tenant>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(self.tenants, "tenant", self, |_, v| Some(
+            v.id.clone()
+        ))]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, Tenant>> {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -423,6 +431,11 @@ impl TenantStore {
             guard.retain(|id, existing| existing.kind != TenantKind::Root || *id == tenant.id);
         }
         guard.insert(tenant.id.clone(), tenant);
+    }
+
+    /// Every tenant.
+    pub(crate) fn list_all(&self) -> Vec<Tenant> {
+        self.lock().values().cloned().collect()
     }
 
     /// Creates a child organisation or template tenant.

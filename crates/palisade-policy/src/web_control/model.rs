@@ -83,7 +83,8 @@ pub enum MatchKind {
     Domain,
     /// A host and path prefix, such as `example.com/docs/*` or
     /// `https://example.com/docs/`. A trailing `*` is optional. With no
-    /// scheme, `http` and `https` both match. The prefix ends at a path
+    /// scheme, `http` and `https` both match. With a port, only that port
+    /// matches. The prefix ends at a path
     /// segment: `/docs` matches `/docs` and `/docs/x`, not `/docsx`.
     UrlPrefix,
     /// A regular expression over the whole normalised address. Linear-time

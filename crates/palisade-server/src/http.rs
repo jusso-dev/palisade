@@ -178,8 +178,9 @@ async fn request_id_and_problems(mut req: Request, next: Next) -> Response {
 }
 
 /// Response extension marking an error body whose format is defined by an
-/// external wire protocol (SCIM 2.0 errors, RFC 7644 §3.12), so it is sent
-/// as-is instead of being replaced by a problem document (#204).
+/// external wire protocol (SCIM 2.0 errors, RFC 7644 §3.12) or that is a
+/// console page, so it is sent as-is instead of being replaced by a problem
+/// document (#204).
 #[derive(Clone, Copy, Debug)]
 pub struct ProtocolErrorBody;
 

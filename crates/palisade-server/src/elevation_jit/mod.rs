@@ -26,8 +26,9 @@ pub mod session_admin;
 #[cfg(test)]
 mod tests;
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part, part_value};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_proto::pki::PublicKey;
 use serde::{Deserialize, Serialize};
@@ -182,7 +183,7 @@ struct Inner {
 /// Thread-safe server store backing JIT elevation grants, threshold
 /// auto-approval, and opt-in compatibility modes (#158).
 pub struct ElevationJitStore {
-    inner: Mutex<Inner>,
+    inner: Tracked<Inner>,
     signer: GrantSigner,
 }
 
@@ -202,6 +203,22 @@ impl Default for ElevationJitStore {
 }
 
 impl ElevationJitStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.inner, "elevation_settings", settings, |k, _| Some(
+                k.clone()
+            ))
+            .readable(),
+            part!(self.inner, "elevation_grant", grants, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part_value!(self.inner, "elevation_auto_approval", auto_approve),
+            part_value!(self.inner, "elevation_compat", compat),
+        ]
+    }
+
     /// Creates a new store with a fresh Ed25519 `PolicySigning` keypair.
     ///
     /// # Errors
@@ -209,12 +226,12 @@ impl ElevationJitStore {
     /// Returns [`GrantError::SigningFailed`] if CSPRNG key generation fails.
     pub fn new() -> Result<Self, GrantError> {
         Ok(Self {
-            inner: Mutex::new(Inner::default()),
+            inner: Tracked::new(Inner::default()),
             signer: GrantSigner::generate()?,
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    fn lock(&self) -> TrackedGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

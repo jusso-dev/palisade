@@ -3,9 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
 
 use palisade_core::Guid;
 use palisade_policy::build_trust::{
@@ -394,7 +395,7 @@ pub struct BuildTrustSummary {
     pub alerts: Vec<CiSigningAlert>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct TenantCiState {
     oidc_providers: BTreeMap<String, OidcProviderConfig>,
     claim_mappings: BTreeMap<String, ClaimMappingRule>,
@@ -494,7 +495,7 @@ impl TenantCiState {
 /// Thread-safe, tenant-scoped store managing CI build signing, OIDC federation,
 /// provenance, release rings, revocations, and observability (#167).
 pub struct CiSigningStore {
-    tenants: Mutex<BTreeMap<String, TenantCiState>>,
+    tenants: Tracked<BTreeMap<String, TenantCiState>>,
     jwks_resolver: Arc<dyn JwksResolver>,
     provenance_signer: ProvenanceSigner,
 }
@@ -517,6 +518,13 @@ impl Default for CiSigningStore {
 }
 
 impl CiSigningStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(self.tenants, "ci_signing", self, |k, _| Some(
+            k.clone()
+        ))]
+    }
+
     /// Creates a store with custom [`JwksResolver`] and [`ProvenanceSigner`].
     #[must_use]
     pub fn with_dependencies(
@@ -524,13 +532,13 @@ impl CiSigningStore {
         provenance_signer: ProvenanceSigner,
     ) -> Self {
         Self {
-            tenants: Mutex::new(BTreeMap::new()),
+            tenants: Tracked::new(BTreeMap::new()),
             jwks_resolver,
             provenance_signer,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, TenantCiState>> {
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, TenantCiState>> {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

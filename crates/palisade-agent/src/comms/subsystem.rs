@@ -489,6 +489,19 @@ impl CommsSubsystem {
             mode.set_enrolled_identity(&identity);
         }
         ctx.role_detector = Arc::clone(&self.role_detector);
+        // Events name their owner when they are recorded, and unowned ones are
+        // never delivered. So the identity comes before the cache, whose
+        // findings (a suspected rollback, the emergency policy) are this
+        // device's. Uploads wait for the limits of the policy it loads.
+        if let Some(hook) = &self.on_device_identity {
+            let key = Arc::clone(&identity.key);
+            let signer: Arc<dyn palisade_proto::pki::leaf_key::DeviceSigner> = key;
+            hook(identity.tenant, identity.device, signer);
+        }
+        if let Some(uploader) = &self.event_uploader {
+            ctx.client.configure_uploads(0, true);
+            uploader.attach(ctx.client.clone(), tokio::runtime::Handle::current());
+        }
         if ctx.cache.is_none()
             && let Some(cache) = self.enrolling_cache.clone()
         {
@@ -576,14 +589,6 @@ impl CommsSubsystem {
             ctx.on_command = Some(Box::new(move |cmd| handler(cmd)));
         }
         ctx.configure_uploads();
-        if let Some(uploader) = &self.event_uploader {
-            uploader.attach(ctx.client.clone(), tokio::runtime::Handle::current());
-        }
-        if let Some(hook) = &self.on_device_identity {
-            let key = Arc::clone(&identity.key);
-            let signer: Arc<dyn palisade_proto::pki::leaf_key::DeviceSigner> = key;
-            hook(identity.tenant, identity.device, signer);
-        }
         if let Some(repo) = ctx.repo.as_mut() {
             if let Some(files) = self.files.clone() {
                 repo.set_files(Box::new(files));

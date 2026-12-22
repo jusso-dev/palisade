@@ -9,9 +9,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, hidden, part, part_value};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Mutex, PoisonError};
+use std::sync::PoisonError;
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -177,7 +178,7 @@ impl Settings {
 }
 
 /// One published version of an item.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct PublishedVersion {
     /// The item at this version (no plaintext key).
     pub item: CatalogueItem,
@@ -187,7 +188,7 @@ pub struct PublishedVersion {
     pub published_by: String,
     /// Whether it is retired (no longer installable).
     pub retired: bool,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "hidden")]
     sealed_key: Option<SealedKey>,
 }
 
@@ -437,7 +438,7 @@ pub struct Entitlement {
     pub expires_at: i64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Tenant {
     settings: Settings,
     items: BTreeMap<String, Vec<PublishedVersion>>,
@@ -641,9 +642,9 @@ pub enum InstallResult {
 /// Every tenant's self-service catalogue.
 #[derive(Debug)]
 pub struct SelfServiceStore {
-    tenants: Mutex<BTreeMap<String, Tenant>>,
+    tenants: Tracked<BTreeMap<String, Tenant>>,
     vault: Option<KeyVault>,
-    ids: Mutex<u64>,
+    ids: Tracked<u64>,
 }
 
 impl Default for SelfServiceStore {
@@ -653,14 +654,22 @@ impl Default for SelfServiceStore {
 }
 
 impl SelfServiceStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.tenants, "self_service", self, |k, _| Some(k.clone())),
+            part_value!(self.ids, "self_service_ids", self),
+        ]
+    }
+
     /// A store sealing licence keys with `vault` (`None` refuses items
     /// with keys).
     #[must_use]
     pub fn new(vault: Option<KeyVault>) -> Self {
         Self {
-            tenants: Mutex::new(BTreeMap::new()),
+            tenants: Tracked::new(BTreeMap::new()),
             vault,
-            ids: Mutex::new(0),
+            ids: Tracked::new(0),
         }
     }
 

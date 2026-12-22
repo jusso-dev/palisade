@@ -8,8 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, StoredKey, Tracked, part, part_value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -38,8 +38,8 @@ use super::MgmtState;
 use super::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use super::auth::Principal;
 use super::routes::{
-    RouteAccess, audit_action_required, authorize_request, decode_json_body, next_id_or_500,
-    parse_query_map, problem_resp,
+    RouteAccess, audit_action_required, authorize_request, decode_json_body,
+    forbidden_missing_perm, next_id_or_500, parse_query_map, problem_resp,
 };
 
 /// Maximum length of a Challenge/Response or Armed Install reason (#121, #123).
@@ -133,31 +133,54 @@ pub struct RuleDraftPreview {
 /// armed install sessions (#121, #123, #139-#142).
 #[derive(Debug, Default)]
 pub struct ApprovalStore {
-    requests: Mutex<BTreeMap<String, ApprovalRequest>>,
-    events: Mutex<BTreeMap<String, Vec<ApprovalRequestEvent>>>,
-    seq_by_tenant: Mutex<BTreeMap<String, u64>>,
-    cr_keys: Mutex<BTreeMap<String, TenantCrKey>>,
-    cr_log: Mutex<Vec<ChallengeResponseRecord>>,
-    armed_installs: Mutex<BTreeMap<String, ArmedInstallRecord>>,
+    requests: Tracked<BTreeMap<String, ApprovalRequest>>,
+    events: Tracked<BTreeMap<String, Vec<ApprovalRequestEvent>>>,
+    seq_by_tenant: Tracked<BTreeMap<String, u64>>,
+    cr_keys: Tracked<BTreeMap<String, StoredKey>>,
+    cr_log: Tracked<Vec<ChallengeResponseRecord>>,
+    armed_installs: Tracked<BTreeMap<String, ArmedInstallRecord>>,
 }
 
 impl ApprovalStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.requests, "approval", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.events, "approval_events", self, |_, _| None).readable(),
+            part!(self.seq_by_tenant, "approval_number", self, |k, _| Some(
+                k.clone()
+            ))
+            .readable(),
+            part!(self.cr_keys, "response_key", self, |k, _| Some(k.clone())),
+            part_value!(self.cr_log, "response_log", self),
+            part!(self.armed_installs, "armed_install", self, |_, v| Some(
+                v.tenant_id.clone()
+            )),
+        ]
+    }
+
     /// Returns (or deterministically initializes) the tenant's Challenge/Response
     /// master key `K_tenant_cr` (#121).
     pub fn tenant_cr_key(&self, tenant_id: &str) -> Result<TenantCrKey, &'static str> {
         let mut keys = self.cr_keys.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = keys.get(tenant_id) {
-            return Ok(existing.clone());
+            return Ok(TenantCrKey::from_bytes(*existing.0));
         }
         let generated = TenantCrKey::generate().map_err(|_| "failed to generate tenant C/R key")?;
-        keys.insert(tenant_id.to_owned(), generated.clone());
+        keys.insert(
+            tenant_id.to_owned(),
+            StoredKey((*generated.as_bytes()).into()),
+        );
         Ok(generated)
     }
 
     /// Installs a deterministic tenant C/R key (useful for tests & KMS bootstrap).
     pub fn set_tenant_cr_key(&self, tenant_id: &str, key: TenantCrKey) {
         let mut keys = self.cr_keys.lock().unwrap_or_else(|e| e.into_inner());
-        keys.insert(tenant_id.to_owned(), key);
+        keys.insert(tenant_id.to_owned(), StoredKey((*key.as_bytes()).into()));
     }
 
     /// Creates a new approval request in `Pending` status for `tenant_id`.
@@ -615,8 +638,12 @@ fn perm_access(p: &'static str) -> RouteAccess {
 }
 
 fn build_approver_identity(state: &MgmtState, principal: &Principal) -> ApproverIdentity {
-    let user_email = state.auth.get_user(&principal.id).map(|u| u.email);
-    let user_name = state.auth.get_user(&principal.id).map(|u| u.username);
+    // A personal access token decides as its user, so the requester cannot
+    // approve their own request through one.
+    let person = state.api_auth.person_behind(&principal.id);
+    let user = state.auth.get_user(&person);
+    let user_email = user.as_ref().map(|u| u.email.clone());
+    let user_name = user.map(|u| u.username);
     let mut token_scopes = BTreeSet::new();
     if principal.token_id.is_some()
         && (principal.permissions.contains("approval.approve_computer")
@@ -625,7 +652,7 @@ fn build_approver_identity(state: &MgmtState, principal: &Principal) -> Approver
         token_scopes.insert("approvals:decide".to_owned());
     }
     ApproverIdentity {
-        actor_id: principal.id.clone(),
+        actor_id: person,
         actor_type: Some(if principal.token_id.is_some() {
             ActorType::ApiToken
         } else {
@@ -730,7 +757,7 @@ fn map_op_error(err: ApprovalOpError) -> Response {
     }
 }
 
-fn sla_for_request(req: &ApprovalRequest, now_secs: i64) -> SlaState {
+pub(crate) fn sla_for_request(req: &ApprovalRequest, now_secs: i64) -> SlaState {
     let policy = SlaPolicy::default();
     let cal = BusinessCalendar::always_on_utc();
     compute_sla_state(
@@ -761,9 +788,25 @@ async fn list_approvals(
         Err(r) => return *r,
     };
     let q = parse_query_map(raw_q.as_deref());
-    let status_filter = q
-        .get("status")
-        .and_then(|s| serde_json::from_value::<RequestStatus>(Value::String(s.clone())).ok());
+    // By name (`pending`) or stable numeric code. An unknown value is refused:
+    // ignoring it would answer with every request.
+    let status_filter = match q.get("status").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => {
+            let found = RequestStatus::ALL
+                .iter()
+                .find(|s| s.as_str() == raw || s.code().to_string() == raw);
+            if found.is_none() {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!("unknown approval status '{raw}'"),
+                );
+            }
+            found.copied()
+        }
+    };
     let now_secs = state.now_secs();
     let items: Vec<Value> = state
         .approvals
@@ -924,6 +967,13 @@ async fn approve_request(
             Err(r) => return *r,
         }
     };
+    if let Some((req, _)) = state.approvals.get_request(&principal.acting_tenant, &id)
+        && let Some(needed) =
+            crate::approval_channels::gateway::request_type_permission(req.request_type)
+        && !principal.permissions.contains(needed)
+    {
+        return forbidden_missing_perm(needed);
+    }
     let ev_id = match next_id_or_500(&state) {
         Ok(v) => v.to_string(),
         Err(r) => return *r,

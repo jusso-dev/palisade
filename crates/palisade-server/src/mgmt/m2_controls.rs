@@ -8,8 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, StoredKey, Tracked, part};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -235,17 +235,54 @@ pub struct TenantMessageTemplate {
 /// In-memory tenant-scoped store backing M2 controls, branding, and messages.
 #[derive(Debug, Default)]
 pub struct M2ControlsStore {
-    override_keys: Mutex<BTreeMap<String, TenantOverrideKey>>,
-    override_counters: Mutex<BTreeMap<(String, String), u64>>,
-    override_grants: Mutex<BTreeMap<String, OverrideCodeGrantRecord>>,
-    windows: Mutex<BTreeMap<String, MaintenanceWindowRecord>>,
-    exceptions: Mutex<BTreeMap<String, PolicyExceptionRecord>>,
-    updaters: Mutex<BTreeMap<String, UpdaterEntryRecord>>,
-    branding: Mutex<BTreeMap<String, BrandingConfig>>,
-    messages: Mutex<BTreeMap<String, TenantMessageTemplate>>,
+    override_keys: Tracked<BTreeMap<String, StoredKey>>,
+    override_counters: Tracked<BTreeMap<(String, String), u64>>,
+    override_grants: Tracked<BTreeMap<String, OverrideCodeGrantRecord>>,
+    windows: Tracked<BTreeMap<String, MaintenanceWindowRecord>>,
+    exceptions: Tracked<BTreeMap<String, PolicyExceptionRecord>>,
+    updaters: Tracked<BTreeMap<String, UpdaterEntryRecord>>,
+    branding: Tracked<BTreeMap<String, BrandingConfig>>,
+    messages: Tracked<BTreeMap<String, TenantMessageTemplate>>,
 }
 
 impl M2ControlsStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.override_keys, "override_key", self, |k, _| Some(
+                k.clone()
+            )),
+            part!(
+                self.override_counters,
+                "override_counter",
+                self,
+                |(tenant, _), _| Some(tenant.clone())
+            )
+            .readable(),
+            part!(self.override_grants, "override_grant", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.windows, "maintenance_window", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.exceptions, "exception", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.updaters, "updater", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.branding, "branding", self, |k, _| Some(k.clone())).readable(),
+            part!(self.messages, "message_template", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+        ]
+    }
+
     /// Seeds built-in default updater catalogue entries and default block/prompt
     /// message templates for `tenant_id`.
     pub fn seed_defaults_for_tenant(&self, tenant_id: &str, now_secs: i64) {
@@ -336,12 +373,12 @@ impl M2ControlsStore {
     pub fn tenant_override_key(&self, tenant_id: &str) -> Result<TenantOverrideKey, &'static str> {
         let mut guard = self.override_keys.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get(tenant_id) {
-            return Ok(existing.clone());
+            return Ok(TenantOverrideKey::from_bytes(*existing.0));
         }
         let mut raw = [0u8; 32];
         crate::tls::fill_random(&mut raw).map_err(|_| "OS CSPRNG unavailable for OTP key")?;
         let key = TenantOverrideKey::from_bytes(raw);
-        guard.insert(tenant_id.to_owned(), key.clone());
+        guard.insert(tenant_id.to_owned(), StoredKey(raw.into()));
         Ok(key)
     }
 
@@ -350,7 +387,7 @@ impl M2ControlsStore {
         self.override_keys
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(tenant_id.to_owned(), key);
+            .insert(tenant_id.to_owned(), StoredKey((*key.as_bytes()).into()));
     }
 
     /// Allocates the next monotonic HOTP counter for `(tenant_id, endpoint_id)`.

@@ -34,6 +34,24 @@ $RepoRoot = Resolve-Path (Join-Path $Here "../..")
 
 if ($Protected) { $TlsProfile = "asd-strict" }
 
+# A native command that fails does not stop PowerShell by itself.
+function Invoke-Az {
+    & az @args
+    if ($LASTEXITCODE -ne 0) { throw "az $($args[0..2] -join ' ') failed with exit code $LASTEXITCODE." }
+}
+
+# Creates a file only its owner can read (on Windows, the folder's ACL applies).
+function Set-PrivateContent([string]$Path, [string]$Value) {
+    $options = [System.IO.FileStreamOptions]::new()
+    $options.Mode = [System.IO.FileMode]::Create
+    $options.Access = [System.IO.FileAccess]::Write
+    if (-not $IsWindows) {
+        $options.UnixCreateMode = [System.IO.UnixFileMode]"UserRead, UserWrite"
+    }
+    $writer = [System.IO.StreamWriter]::new($Path, $options)
+    try { $writer.Write($Value) } finally { $writer.Dispose() }
+}
+
 az account show *> $null
 if ($LASTEXITCODE -ne 0) { throw "Not signed in to Azure CLI. Run 'az login'." }
 
@@ -42,19 +60,30 @@ $RequiredFiles = @(
     "tls/server.key",
     "tls/agent-ca.crt",
     "secrets/db-runtime.password",
-    "secrets/db-owner.password"
+    "secrets/db-owner.password",
+    "secrets/management-kek.key"
 )
 foreach ($rel in $RequiredFiles) {
     $full = Join-Path $SecretsDir $rel
     if (-not (Test-Path $full)) { throw "Missing required file: $full" }
 }
 
-az group create --name $ResourceGroupName --location $Location --tags application=palisade environment=$EnvironmentName *> $null
+foreach ($ns in "Microsoft.App", "Microsoft.DBforPostgreSQL", "Microsoft.Storage", "Microsoft.Network",
+    "Microsoft.OperationalInsights", "Microsoft.Insights", "Microsoft.ContainerRegistry",
+    "Microsoft.KeyVault", "Microsoft.ManagedIdentity") {
+    $state = az provider show -n $ns --query registrationState -o tsv 2>$null
+    if ($state -ne "Registered") {
+        Write-Host "Registering provider $ns..."
+        Invoke-Az provider register --namespace $ns --wait | Out-Null
+    }
+}
+
+Invoke-Az group create --name $ResourceGroupName --location $Location --tags application=palisade environment=$EnvironmentName | Out-Null
 
 if ($BuildImage) {
     $acrSku = if ($Protected) { "Premium" } else { "Basic" }
     if (-not $AcrName) {
-        $AcrName = az deployment group create `
+        $AcrName = Invoke-Az deployment group create `
             --resource-group $ResourceGroupName `
             --name "palisade-$EnvironmentName-acr" `
             --template-file (Join-Path $Here "acr.bicep") `
@@ -66,14 +95,14 @@ if ($BuildImage) {
     $tag = "0.1.0-$sha"
     Push-Location $RepoRoot
     try {
-        az acr run --registry $AcrName --resource-group $ResourceGroupName `
+        Invoke-Az acr run --registry $AcrName --resource-group $ResourceGroupName `
             --file deploy/azure/acr-build.yaml --platform linux/amd64 `
             --set "TAG=$tag" --set "TARGET=distroless" .
     } finally {
         Pop-Location
     }
-    $acrServer = az acr show -g $ResourceGroupName -n $AcrName --query loginServer -o tsv
-    $digest = az acr repository show --name $AcrName --image "palisade-server:$tag" --query digest -o tsv
+    $acrServer = Invoke-Az acr show -g $ResourceGroupName -n $AcrName --query loginServer -o tsv
+    $digest = Invoke-Az acr repository show --name $AcrName --image "palisade-server:$tag" --query digest -o tsv
     $Image = "$acrServer/palisade-server@$digest"
 }
 
@@ -81,11 +110,36 @@ if (-not $Image -or $Image.EndsWith(":latest") -or ($Image -notmatch "@sha256:[0
     throw "Refusing unpinned image '$Image'. Production Azure deploys require an immutable @sha256:<64-hex> digest."
 }
 
+if ($Protected -and -not $KeyVaultName) {
+    Write-Host "Provisioning purge-protected Azure Key Vault Premium..."
+    $KeyVaultName = Invoke-Az deployment group create `
+        --resource-group $ResourceGroupName `
+        --name "palisade-$EnvironmentName-kv" `
+        --template-file (Join-Path $Here "key-vault.bicep") `
+        --parameters environmentName=$EnvironmentName location=$Location skuName=premium enablePurgeProtection=true `
+        --query properties.outputs.keyVaultName.value -o tsv
+}
+
 $pgAdminFile = Join-Path $SecretsDir "secrets/pg-bootstrap-admin.password"
 if (-not (Test-Path $pgAdminFile)) {
     $bytes = New-Object byte[] 32
     [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
-    [Convert]::ToBase64String($bytes) | Set-Content -NoNewline -Path $pgAdminFile
+    Set-PrivateContent $pgAdminFile ([Convert]::ToBase64String($bytes))
+}
+
+function Get-Secret([string]$Path) { (Get-Content -Raw $Path).Trim() }
+$secretParams = [ordered]@{
+    '$schema'      = "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#"
+    contentVersion = "1.0.0.0"
+    parameters     = [ordered]@{
+        postgresAdminPassword   = @{ value = Get-Secret $pgAdminFile }
+        postgresRuntimePassword = @{ value = Get-Secret (Join-Path $SecretsDir "secrets/db-runtime.password") }
+        managementKek           = @{ value = Get-Secret (Join-Path $SecretsDir "secrets/management-kek.key") }
+        postgresOwnerPassword   = @{ value = Get-Secret (Join-Path $SecretsDir "secrets/db-owner.password") }
+        tlsServerCertPem        = @{ value = Get-Secret (Join-Path $SecretsDir "tls/server.crt") }
+        tlsServerKeyPem         = @{ value = Get-Secret (Join-Path $SecretsDir "tls/server.key") }
+        agentClientCaCertPem    = @{ value = Get-Secret (Join-Path $SecretsDir "tls/agent-ca.crt") }
+    }
 }
 
 $params = @(
@@ -96,13 +150,7 @@ $params = @(
     "agentPublicHostname=$AgentHost",
     "tlsProfile=$TlsProfile",
     "acrName=$AcrName",
-    "keyVaultName=$KeyVaultName",
-    "postgresAdminPassword=$((Get-Content -Raw $pgAdminFile).Trim())",
-    "postgresRuntimePassword=$((Get-Content -Raw (Join-Path $SecretsDir 'secrets/db-runtime.password')).Trim())",
-    "postgresOwnerPassword=$((Get-Content -Raw (Join-Path $SecretsDir 'secrets/db-owner.password')).Trim())",
-    "tlsServerCertPem=$(Get-Content -Raw (Join-Path $SecretsDir 'tls/server.crt'))",
-    "tlsServerKeyPem=$(Get-Content -Raw (Join-Path $SecretsDir 'tls/server.key'))",
-    "agentClientCaCertPem=$(Get-Content -Raw (Join-Path $SecretsDir 'tls/agent-ca.crt'))"
+    "keyVaultName=$KeyVaultName"
 )
 
 if ($Protected) {
@@ -121,12 +169,22 @@ if ($Protected) {
 }
 
 $subCmd = if ($WhatIf) { "what-if" } else { "create" }
-az deployment group $subCmd `
-    --resource-group $ResourceGroupName `
-    --name "palisade-$EnvironmentName-stack" `
-    --template-file (Join-Path $Here "main.bicep") `
-    --parameters @params
+# Secrets go to az in a private file. On the command line, every local user
+# could read them in the process list.
+$secretFile = Join-Path ([System.IO.Path]::GetTempPath()) "palisade-params-$([guid]::NewGuid()).json"
+try {
+    Set-PrivateContent $secretFile ($secretParams | ConvertTo-Json -Depth 5)
+    Invoke-Az deployment group $subCmd `
+        --resource-group $ResourceGroupName `
+        --name "palisade-$EnvironmentName-stack" `
+        --template-file (Join-Path $Here "main.bicep") `
+        --parameters "@$secretFile" `
+        --parameters @params
+} finally {
+    Remove-Item -Force -ErrorAction SilentlyContinue $secretFile
+}
 
 if (-not $WhatIf -and -not $SkipVerify) {
     & (Join-Path $Here "Test-PalisadeAzure.ps1") -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }

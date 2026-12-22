@@ -18,9 +18,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, hidden, part, part_value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -211,7 +212,7 @@ fn validate_text(field: &str, value: &str, required: bool) -> Result<String, Str
 }
 
 /// Last-use record of a credential.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema, serde::Deserialize)]
 pub struct Usage {
     /// Last successful use (epoch seconds).
     pub last_used_at: Option<i64>,
@@ -254,7 +255,7 @@ fn binding_matches(b: &CredentialBinding, tenant: &str, ancestors: &BTreeSet<Str
 }
 
 /// One secret of an API client. The digest is never serialised.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, serde::Deserialize)]
 pub struct ClientSecret {
     /// Secret ID (recorded as `token_id` in the audit log).
     pub id: String,
@@ -266,7 +267,7 @@ pub struct ClientSecret {
     pub expires_at: Option<i64>,
     /// Revocation time.
     pub revoked_at: Option<i64>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "hidden")]
     #[schemars(skip)]
     hash: [u8; 32],
 }
@@ -281,7 +282,7 @@ impl ClientSecret {
 
 /// An API client (service account): a non-human principal owned by a
 /// tenant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, serde::Deserialize)]
 pub struct ApiClient {
     /// Client ID (the OAuth `client_id`).
     pub id: String,
@@ -326,7 +327,7 @@ pub struct ApiClient {
 }
 
 /// A personal access token: acts as its user, limited to its scopes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, serde::Deserialize)]
 pub struct PersonalToken {
     /// Token ID (recorded as `token_id` in the audit log).
     pub id: String,
@@ -354,7 +355,7 @@ pub struct PersonalToken {
     pub allowed_cidrs: Vec<String>,
     /// Last-use record.
     pub usage: Usage,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "hidden")]
     #[schemars(skip)]
     hash: [u8; 32],
 }
@@ -468,7 +469,7 @@ pub struct ExpiryNotice {
     pub days_before: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum HashRef {
     ClientSecret { client_id: String },
     Pat { id: String },
@@ -501,7 +502,7 @@ pub enum CredentialMatch {
 /// Credential store, signing keys and limiters.
 #[derive(Debug)]
 pub struct ApiAuthStore {
-    inner: Mutex<Inner>,
+    inner: Tracked<Inner>,
     hasher: TokenHasher,
     /// OAuth access token signer.
     pub signer: JwtSigner,
@@ -527,6 +528,24 @@ fn new_id() -> Result<String, ApiAuthError> {
 }
 
 impl ApiAuthStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.inner, "api_client", clients, |_, v| Some(
+                v.tenant_id.clone()
+            )),
+            part!(self.inner, "personal_token", pats, |_, v| Some(
+                v.tenant_id.clone()
+            )),
+            part!(self.inner, "api_secret", by_hash, |_, _| None),
+            part!(self.inner, "revoked_token", revoked_jtis, |_, _| None),
+            part!(self.inner, "api_settings", tenant_settings, |k, _| Some(
+                k.clone()
+            )),
+            part_value!(self.inner, "token_expiry_notice", notified),
+        ]
+    }
+
     /// A store with a random pepper and a fresh signing key.
     ///
     /// # Panics
@@ -547,7 +566,7 @@ impl ApiAuthStore {
     #[allow(clippy::expect_used)]
     pub fn with_pepper(pepper: &[u8]) -> Self {
         Self {
-            inner: Mutex::new(Inner::default()),
+            inner: Tracked::new(Inner::default()),
             hasher: TokenHasher::new(pepper),
             signer: JwtSigner::generate(oauth::DEFAULT_ISSUER).expect("Ed25519 key generation"),
             limiter: TokenBucketLimiter::default(),
@@ -555,7 +574,7 @@ impl ApiAuthStore {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    fn lock(&self) -> TrackedGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -880,6 +899,18 @@ impl ApiAuthStore {
             .filter(|p| p.user_id == user_id)
             .cloned()
             .collect()
+    }
+
+    /// The person behind a principal ID: a PAT's user, or the ID itself for
+    /// everything else. A PAT acts under its own ID, so checks that two
+    /// decisions come from two people compare this instead.
+    #[must_use]
+    pub fn person_behind(&self, principal_id: &str) -> String {
+        self.lock()
+            .pats
+            .get(principal_id)
+            .map_or(principal_id, |p| p.user_id.as_str())
+            .to_owned()
     }
 
     /// Revokes PAT `id` of `user_id`.

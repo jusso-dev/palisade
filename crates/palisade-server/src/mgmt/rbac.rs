@@ -4,8 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_proto::events::Uuid7;
 use schemars::JsonSchema;
@@ -2161,7 +2162,7 @@ struct RbacInner {
 /// Thread-safe in-memory RBAC store seeded with all 10 built-in roles.
 #[derive(Debug)]
 pub struct RbacStore {
-    inner: Mutex<RbacInner>,
+    inner: Tracked<RbacInner>,
 }
 
 impl Default for RbacStore {
@@ -2171,7 +2172,7 @@ impl Default for RbacStore {
             roles.insert(role.id.clone(), role);
         }
         Self {
-            inner: Mutex::new(RbacInner {
+            inner: Tracked::new(RbacInner {
                 roles,
                 bindings: BTreeMap::new(),
             }),
@@ -2180,7 +2181,25 @@ impl Default for RbacStore {
 }
 
 impl RbacStore {
-    fn lock(&self) -> MutexGuard<'_, RbacInner> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(
+                self.inner,
+                "role",
+                roles,
+                |_, v| Some(v.tenant_id.clone()),
+                keep = |r| r.kind != RoleKind::Builtin
+            )
+            .readable(),
+            part!(self.inner, "role_binding", bindings, |_, b| Some(
+                b.scope.tenant_id.clone()
+            ))
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, RbacInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -2410,7 +2429,10 @@ impl RbacStore {
     /// 2. Permission grant ceiling against `granter_perms`.
     /// 3. Scope grant ceiling against `granter_id`'s active delegable bindings
     ///    when `granter_id` is provided (so a `TenantOnly` or object-restricted
-    ///    caller cannot delegate wider tenant or object scopes).
+    ///    caller cannot delegate wider tenant or object scopes). Only the
+    ///    bindings that cover the requested scope count towards the
+    ///    permission ceiling: a permission held for one group cannot be
+    ///    granted tenant-wide on the strength of another, wider binding.
     pub fn grant_binding_in_scope(
         &self,
         binding: RoleBinding,
@@ -2458,6 +2480,24 @@ impl RbacStore {
         {
             return Err(RbacError::GrantCeilingViolated {
                 missing: vec!["scope_exceeds_granter_bindings".to_owned()],
+            });
+        }
+        if let Some(caller_id) = granter_id
+            && let Some(held) = delegable_perms(
+                &guard,
+                caller_id,
+                &binding.scope,
+                binding_tenant_ancestors,
+                now_secs,
+            )
+            && !target_perms.is_subset_of(held)
+        {
+            return Err(RbacError::GrantCeilingViolated {
+                missing: target_perms
+                    .difference_names(&held)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
             });
         }
 
@@ -2567,6 +2607,27 @@ impl RbacStore {
         now_secs: i64,
     ) -> bool {
         scope_within_granter(
+            &self.lock(),
+            principal_id,
+            scope,
+            tenant_ancestors,
+            now_secs,
+        )
+    }
+
+    /// The permissions `principal_id` may delegate at `scope`: the union over
+    /// their active bindings that cover it. `None` for a principal with no
+    /// bindings in the tenant (for example an API token), which is not
+    /// limited here.
+    #[must_use]
+    pub fn delegable_permissions(
+        &self,
+        principal_id: &str,
+        scope: &RoleScope,
+        tenant_ancestors: &BTreeSet<String>,
+        now_secs: i64,
+    ) -> Option<PermSet> {
+        delegable_perms(
             &self.lock(),
             principal_id,
             scope,
@@ -2896,6 +2957,24 @@ fn resolve_enabled_role<'a>(
     })
 }
 
+fn granter_bindings<'a>(
+    inner: &'a RbacInner,
+    granter_id: &str,
+    tenant_id: &str,
+    tenant_ancestors: &BTreeSet<String>,
+    now_secs: i64,
+) -> Vec<&'a RoleBinding> {
+    inner
+        .bindings
+        .values()
+        .filter(|b| {
+            b.principal_id == granter_id
+                && binding_is_active(b, now_secs)
+                && scope_matches_tenant(&b.scope, tenant_id, tenant_ancestors)
+        })
+        .collect()
+}
+
 fn scope_within_granter(
     inner: &RbacInner,
     granter_id: &str,
@@ -2905,48 +2984,76 @@ fn scope_within_granter(
 ) -> bool {
     // Check scope ceiling against the granter's active bindings in this
     // tenant (when the caller is a session user with RBAC bindings).
-    let caller_bindings: Vec<&RoleBinding> = inner
-        .bindings
-        .values()
-        .filter(|b| {
-            b.principal_id == granter_id
-                && binding_is_active(b, now_secs)
-                && scope_matches_tenant(&b.scope, &scope.tenant_id, tenant_ancestors)
-        })
-        .collect();
-    caller_bindings.is_empty() || scope_within_caller_bindings(scope, &caller_bindings)
+    let caller_bindings = granter_bindings(
+        inner,
+        granter_id,
+        &scope.tenant_id,
+        tenant_ancestors,
+        now_secs,
+    );
+    caller_bindings.is_empty()
+        || caller_bindings
+            .iter()
+            .any(|cb| binding_covers_scope(cb, scope))
+}
+
+fn delegable_perms(
+    inner: &RbacInner,
+    granter_id: &str,
+    scope: &RoleScope,
+    tenant_ancestors: &BTreeSet<String>,
+    now_secs: i64,
+) -> Option<PermSet> {
+    let caller_bindings = granter_bindings(
+        inner,
+        granter_id,
+        &scope.tenant_id,
+        tenant_ancestors,
+        now_secs,
+    );
+    if caller_bindings.is_empty() {
+        return None;
+    }
+    let mut held = PermSet::empty();
+    for cb in caller_bindings {
+        if binding_covers_scope(cb, scope)
+            && let Some(role) = inner.roles.get(&cb.role_id)
+            && role.enabled
+            && role_visible_to_tenant(role, &scope.tenant_id, tenant_ancestors)
+        {
+            let mut perms = role.perm_set();
+            if role.lock_policy_assignment {
+                perms.remove("group.assign_policy");
+            }
+            held = held.union(perms);
+        }
+    }
+    Some(held)
 }
 
 fn is_object_scoped(scope: &RoleScope) -> bool {
     !scope.group_ids.is_empty() || !scope.policy_ids.is_empty() || !scope.rule_group_ids.is_empty()
 }
 
-fn scope_within_caller_bindings(requested: &RoleScope, caller_bindings: &[&RoleBinding]) -> bool {
-    // At least one active caller binding must cover the requested ScopeKind
-    // and every requested object dimension (tenant-only caller cannot grant
-    // descendant scopes; object-restricted caller cannot grant unrestricted
-    // or out-of-scope object IDs).
-    caller_bindings.iter().any(|cb| {
-        let kind_ok = matches!(
-            (cb.scope.scope_kind, requested.scope_kind),
-            (ScopeKind::TenantAndDescendants, _)
-                | (ScopeKind::DescendantsOnly, ScopeKind::DescendantsOnly)
-                | (ScopeKind::TenantOnly, ScopeKind::TenantOnly)
-        );
-        if !kind_ok {
-            return false;
-        }
-        let dim_ok = |caller_ids: &[String], req_ids: &[String]| -> bool {
-            if caller_ids.is_empty() {
-                true
-            } else {
-                !req_ids.is_empty() && req_ids.iter().all(|id| caller_ids.contains(id))
-            }
-        };
-        dim_ok(&cb.scope.group_ids, &requested.group_ids)
-            && dim_ok(&cb.scope.policy_ids, &requested.policy_ids)
-            && dim_ok(&cb.scope.rule_group_ids, &requested.rule_group_ids)
-    })
+/// Whether `cb` covers the requested [`ScopeKind`] and every requested object
+/// dimension (a tenant-only caller cannot grant descendant scopes; an
+/// object-restricted caller cannot grant unrestricted or out-of-scope object
+/// IDs).
+fn binding_covers_scope(cb: &RoleBinding, requested: &RoleScope) -> bool {
+    let kind_ok = matches!(
+        (cb.scope.scope_kind, requested.scope_kind),
+        (ScopeKind::TenantAndDescendants, _)
+            | (ScopeKind::DescendantsOnly, ScopeKind::DescendantsOnly)
+            | (ScopeKind::TenantOnly, ScopeKind::TenantOnly)
+    );
+    let dim_ok = |caller_ids: &[String], req_ids: &[String]| -> bool {
+        caller_ids.is_empty()
+            || (!req_ids.is_empty() && req_ids.iter().all(|id| caller_ids.contains(id)))
+    };
+    kind_ok
+        && dim_ok(&cb.scope.group_ids, &requested.group_ids)
+        && dim_ok(&cb.scope.policy_ids, &requested.policy_ids)
+        && dim_ok(&cb.scope.rule_group_ids, &requested.rule_group_ids)
 }
 
 fn scope_matches_object(scope: &RoleScope, resource: &ResourceRef) -> bool {

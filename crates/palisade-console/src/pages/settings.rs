@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::branding::BrandingConfig;
 use crate::html::{Html, bidi_ltr_code, el};
 use crate::i18n::{LocaleCatalogue, TranslationLintReport};
-use crate::shell::{ConsoleContext, render_app_shell, render_badge, render_can_button};
+use crate::shell::{
+    ApiAction, ConsoleContext, api_form, form_field, render_api_button, render_app_shell,
+    render_badge,
+};
 
 /// User & RBAC binding row (#131, #137).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +32,8 @@ pub struct UserRoleRow {
 pub struct SessionTokenRow {
     /// Session or token ID prefix.
     pub id_prefix: String,
+    /// Session ID used to revoke it.
+    pub id: String,
     /// Kind (`session` or `api_token`).
     pub kind: String,
     /// Principal username or client name.
@@ -53,6 +58,8 @@ pub struct HealthCheckRow {
 /// View model for the Settings page (#137, #138, #148, #228).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsView {
+    /// Tenant ID used by the management API.
+    pub tenant_id: String,
     /// Tenant display name.
     pub tenant_name: String,
     /// Data classification label.
@@ -87,21 +94,11 @@ pub fn render_settings_page(ctx: &ConsoleContext, view: &SettingsView) -> Html {
     let tenant_card = el("section")
         .class("card")
         .elem(
-            el("div")
-                .class("card-header")
-                .elem(
-                    el("h2")
-                        .class("card-title")
-                        .text("Tenant Profile & Login Security"),
-                )
-                .opt_child(render_can_button(
-                    ctx,
-                    "tenant.update",
-                    "Save Tenant Settings",
-                    "btn btn-primary",
-                    None,
-                    false,
-                )),
+            el("div").class("card-header").elem(
+                el("h2")
+                    .class("card-title")
+                    .text("Tenant Profile & Login Security"),
+            ),
         )
         .elem(
             el("dl")
@@ -119,7 +116,45 @@ pub fn render_settings_page(ctx: &ConsoleContext, view: &SettingsView) -> Html {
                     },
                     view.session_idle_minutes
                 ))),
-        );
+        )
+        .opt_child(ctx.can("tenant.update").then(|| {
+            api_form(
+                "PATCH",
+                &format!("/api/v1/tenants/{}", view.tenant_id),
+                "Tenant settings saved",
+            )
+            .child(form_field(
+                "Display name",
+                "display_name",
+                &view.tenant_name,
+                true,
+            ))
+            .child(form_field(
+                "Data classification label",
+                "settings.data_label",
+                &view.data_label,
+                false,
+            ))
+            .elem(
+                el("label").text("Idle timeout (minutes, 5 to 480)").elem(
+                    el("input")
+                        .class("input")
+                        .attr("type", "number")
+                        .attr("name", "settings.idle_timeout_mins")
+                        .attr("data-type", "int")
+                        .attr("min", "5")
+                        .attr("max", "480")
+                        .attr("value", &view.session_idle_minutes.to_string()),
+                ),
+            )
+            .elem(
+                el("button")
+                    .class("btn btn-primary")
+                    .attr("type", "submit")
+                    .text("Save Tenant Settings"),
+            )
+            .build()
+        }));
 
     // Users & RBAC Matrix
     let mut u_rows = el("tbody");
@@ -129,28 +164,25 @@ pub fn render_settings_page(ctx: &ConsoleContext, view: &SettingsView) -> Html {
                 .elem(el("td").text(&u.username))
                 .elem(el("td").text(&u.roles.join(", ")))
                 .elem(el("td").text(&u.scope))
-                .elem(el("td").child(render_badge(&u.mfa_status, "ok")))
+                .elem(el("td").child(render_badge(
+                    &u.mfa_status,
+                    if u.mfa_status == "TOTP Enrolled" {
+                        "ok"
+                    } else {
+                        "warn"
+                    },
+                )))
                 .elem(el("td").child(render_badge(&u.state, "neutral"))),
         );
     }
     let rbac_card = el("section")
         .class("card")
         .elem(
-            el("div")
-                .class("card-header")
-                .elem(
-                    el("h2")
-                        .class("card-title")
-                        .text("Users, Roles & RBAC Bindings"),
-                )
-                .opt_child(render_can_button(
-                    ctx,
-                    "user.invite",
-                    "Invite User",
-                    "btn btn-primary",
-                    None,
-                    false,
-                )),
+            el("div").class("card-header").elem(
+                el("h2")
+                    .class("card-title")
+                    .text("Users, Roles & RBAC Bindings"),
+            ),
         )
         .elem(
             el("table")
@@ -166,7 +198,39 @@ pub fn render_settings_page(ctx: &ConsoleContext, view: &SettingsView) -> Html {
                     ),
                 )
                 .elem(u_rows),
-        );
+        )
+        .opt_child(ctx.can("user.invite").then(|| {
+            api_form("POST", "/api/v1/users", "User created")
+                .elem(el("h3").class("card-title").text("Add a user"))
+                .child(form_field("Username", "username", "", true))
+                .child(form_field("Display name", "display_name", "", true))
+                .child(form_field("Email", "email", "", true))
+                .elem(
+                    el("label")
+                        .text("Initial password (14 characters or more)")
+                        .elem(
+                            el("input")
+                                .class("input")
+                                .attr("type", "password")
+                                .attr("name", "password")
+                                .attr("autocomplete", "new-password")
+                                .attr("minlength", "14")
+                                .bool_attr("required", true),
+                        ),
+                )
+                .elem(
+                    el("p")
+                        .class("form-note")
+                        .text("A new user has no access until a role is granted."),
+                )
+                .elem(
+                    el("button")
+                        .class("btn btn-primary")
+                        .attr("type", "submit")
+                        .text("Add user"),
+                )
+                .build()
+        }));
 
     // Sessions & API Tokens
     let mut s_rows = el("tbody");
@@ -178,19 +242,24 @@ pub fn render_settings_page(ctx: &ConsoleContext, view: &SettingsView) -> Html {
                 .elem(el("td").text(&s.principal))
                 .elem(el("td").text(&s.binding))
                 .elem(el("td").text(&s.expires_at))
-                .elem(el("td").opt_child(render_can_button(
+                .elem(el("td").opt_child(render_api_button(
                     ctx,
-                    "session.revoke_any",
-                    "Revoke",
-                    "btn btn-danger",
-                    None,
-                    false,
+                    "tenant.view",
+                    &ApiAction {
+                        label: "Revoke",
+                        class: "btn btn-danger",
+                        method: "DELETE",
+                        path: &format!("/api/v1/auth/sessions/{}", s.id),
+                        body: "",
+                        reason_field: None,
+                        done: "Session revoked",
+                    },
                 ))),
         );
     }
     let sessions_card = el("section")
         .class("card")
-        .elem(el("h2").class("card-title").text("Sessions & API Tokens"))
+        .elem(el("h2").class("card-title").text("Your Sessions"))
         .elem(el("table").class("data-table").elem(s_rows));
 
     // Privacy & Retention (#228)
@@ -283,26 +352,32 @@ pub fn render_settings_page(ctx: &ConsoleContext, view: &SettingsView) -> Html {
                 )
                 .elem(loc_rows),
         )
-        .elem(
-            el("div")
-                .class("btn-group")
-                .opt_child(render_can_button(
-                    ctx,
-                    "branding.manage",
-                    "Save Branding",
-                    "btn btn-primary",
-                    None,
-                    false,
+        .opt_child(ctx.can("branding.manage").then(|| {
+            api_form("PUT", "/api/v1/branding", "Branding saved")
+                .attr(
+                    "data-api-body",
+                    &serde_json::to_string(&view.branding).unwrap_or_default(),
+                )
+                .child(form_field(
+                    "Product name",
+                    "product_name",
+                    &view.branding.product_name,
+                    true,
                 ))
-                .opt_child(render_can_button(
-                    ctx,
-                    "branding.manage",
-                    "Export XLIFF 2.0",
-                    "btn",
-                    None,
-                    false,
-                )),
-        );
+                .child(form_field(
+                    "Organisation name",
+                    "organisation_name",
+                    &view.branding.organisation_name,
+                    true,
+                ))
+                .elem(
+                    el("button")
+                        .class("btn btn-primary")
+                        .attr("type", "submit")
+                        .text("Save Branding"),
+                )
+                .build()
+        }));
 
     // Server Health (#138)
     let mut h_rows = el("tbody");

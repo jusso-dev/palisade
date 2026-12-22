@@ -12,6 +12,7 @@
     "postgresAdminUser": { "value": "pgbootstrapadmin" },
     "postgresAdminPassword": { "value": "<replace-via-key-vault-or-env>" },
     "postgresRuntimePassword": { "value": "<replace-via-key-vault-or-env>" },
+    "managementKek": { "value": "<replace-via-key-vault-or-env>" },
     "postgresOwnerPassword": { "value": "" },
     "autoMigrate": { "value": false },
     "tlsServerCertPem": { "value": "<pem-chain>" },

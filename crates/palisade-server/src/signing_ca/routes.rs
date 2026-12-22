@@ -742,6 +742,18 @@ async fn jobs_approve(
         Ok(p) => p,
         Err(r) => return *r,
     };
+    // A job requested through a personal access token was requested by its
+    // user, and the same goes for the approval.
+    let approver = state.api_auth.person_behind(&principal.id);
+    if state
+        .signing_ca
+        .get_signing_job(&principal.acting_tenant, &id)
+        .is_some_and(|j| state.api_auth.person_behind(j.requester.id()) == approver)
+    {
+        return signing_error_resp(super::service::SigningError::ApprovalError(
+            "separation of duties: requester cannot approve their own signing job".to_owned(),
+        ));
+    }
     let job = match state.signing_ca.approve_signing_job(
         &principal.acting_tenant,
         &id,

@@ -6,14 +6,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::branding::contrast_ratio;
-use crate::html::{Html, bidi_ltr_code, el};
+use crate::html::{Html, bidi_ltr_code, el, url_encode};
 use crate::messages::{
     BannerConfig, LintSeverity, MessageTemplate, PreviewScenario, VARIABLE_CATALOGUE,
     VariableContext, lint_template, render_message,
 };
 use crate::shell::{
-    ConsoleContext, ConsoleTheme, render_app_shell, render_badge, render_can_button,
-    render_confirm_modal,
+    ApiAction, ConsoleContext, ConsoleTheme, api_form, form_field, form_select, render_api_button,
+    render_app_shell, render_badge, render_can_button, render_confirm_modal, render_empty_row,
 };
 
 /// Row in the Policies list table (#137).
@@ -77,15 +77,7 @@ pub fn render_policies_list_page(ctx: &ConsoleContext, policies: &[PolicySummary
                         .class("btn")
                         .attr("href", "/policies/deployments")
                         .text(&ctx.t("nav-deployments")),
-                )
-                .opt_child(render_can_button(
-                    ctx,
-                    "policy.create",
-                    "New Policy",
-                    "btn btn-primary",
-                    None,
-                    false,
-                )),
+                ),
         );
 
     let mut tbody = el("tbody");
@@ -118,6 +110,50 @@ pub fn render_policies_list_page(ctx: &ConsoleContext, policies: &[PolicySummary
         );
     }
 
+    if policies.is_empty() {
+        tbody = tbody.child(render_empty_row(9, "No policies yet."));
+    }
+
+    let create_form = ctx.can("policy.create").then(|| {
+        el("section")
+            .class("card")
+            .elem(el("h2").class("card-title").text("New policy"))
+            .elem(
+                api_form("POST", "/api/v1/policies", "Policy created")
+                    .attr("data-api-next", "/policies/{id}")
+                    .child(form_field("Name", "name", "", true))
+                    .child(form_field("Description", "description", "", false))
+                    .child(form_select(
+                        "Scope",
+                        "scope_level",
+                        &[
+                            ("group", "Group"),
+                            ("tenant", "Whole tenant"),
+                            ("computer", "Single computer"),
+                            ("global", "Global (all child tenants)"),
+                        ],
+                        "group",
+                    ))
+                    .elem(
+                        el("label")
+                            .class("check")
+                            .elem(
+                                el("input")
+                                    .attr("type", "checkbox")
+                                    .attr("name", "require_review"),
+                            )
+                            .text("Require a second person to approve changes"),
+                    )
+                    .elem(
+                        el("button")
+                            .class("btn btn-primary")
+                            .attr("type", "submit")
+                            .text("Create policy"),
+                    ),
+            )
+            .build()
+    });
+
     let table = el("div").class("card").elem(
         el("div").class("table-wrap").elem(
             el("table")
@@ -143,7 +179,11 @@ pub fn render_policies_list_page(ctx: &ConsoleContext, policies: &[PolicySummary
     render_app_shell(
         ctx,
         &ctx.t("policies-title"),
-        Html::join(&[header.build(), table.build()]),
+        Html::join(&[
+            header.build(),
+            table.build(),
+            create_form.unwrap_or_default(),
+        ]),
     )
 }
 
@@ -224,6 +264,8 @@ pub struct PolicyEditorView {
     pub policy: PolicySummaryRow,
     /// Active rule collection tab (e.g. `"hash"`, `"publisher"`, `"path"`, `"script"`, `"driver"`, `"deny"`).
     pub active_tab: String,
+    /// Whether a second person must approve the draft before it is published.
+    pub requires_review: bool,
     /// Rules in the active tab (including inherited read-only rows).
     pub rules: Vec<PolicyRuleRow>,
     /// Inline lint warnings/errors for the current draft.
@@ -256,6 +298,10 @@ const RULE_TABS: &[(&str, &str)] = &[
 #[must_use]
 pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) -> Html {
     let base = format!("/policies/{}", view.policy.id);
+    let has_draft = !matches!(
+        view.policy.draft_state.as_str(),
+        "clean" | "published" | "none"
+    );
 
     // Draft & Lock Banner
     let draft_banner = el("section")
@@ -278,38 +324,64 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                 .elem(
                     el("div")
                         .class("btn-group")
-                        .opt_child(render_can_button(
-                            ctx,
-                            "policy.edit_draft",
-                            "Save Draft",
-                            "btn",
-                            None,
-                            false,
-                        ))
-                        .opt_child(render_can_button(
-                            ctx,
-                            "simulation.run",
-                            "Validate & Simulate",
-                            "btn",
-                            None,
-                            false,
-                        ))
-                        .opt_child(render_can_button(
-                            ctx,
-                            "policy.submit_for_review",
-                            "Submit for Review",
-                            "btn",
-                            None,
-                            false,
-                        ))
-                        .opt_child(render_can_button(
-                            ctx,
-                            "policy.publish",
-                            "Publish Revision",
-                            "btn btn-primary",
-                            Some("modal-publish-policy"),
-                            true,
-                        )),
+                        .opt_child(
+                            (view.policy.draft_state == "editing" && view.requires_review)
+                                .then(|| {
+                                    render_api_button(
+                                        ctx,
+                                        "policy.submit_for_review",
+                                        &ApiAction {
+                                            label: "Submit for review",
+                                            class: "btn",
+                                            method: "POST",
+                                            path: &format!(
+                                                "/api/v1/policies/{}/draft/submit",
+                                                view.policy.id
+                                            ),
+                                            body: "",
+                                            reason_field: None,
+                                            done: "Draft submitted for review",
+                                        },
+                                    )
+                                })
+                                .flatten(),
+                        )
+                        .opt_child(
+                            (view.policy.draft_state == "in_review")
+                                .then(|| {
+                                    render_api_button(
+                                        ctx,
+                                        "policy.approve_change",
+                                        &ApiAction {
+                                            label: "Approve draft",
+                                            class: "btn",
+                                            method: "POST",
+                                            path: &format!(
+                                                "/api/v1/policies/{}/draft/review",
+                                                view.policy.id
+                                            ),
+                                            body: "{\"decision\":\"approved\"}",
+                                            reason_field: Some("comment"),
+                                            done: "Draft approved",
+                                        },
+                                    )
+                                })
+                                .flatten(),
+                        )
+                        .opt_child(
+                            has_draft
+                                .then(|| {
+                                    render_can_button(
+                                        ctx,
+                                        "policy.publish",
+                                        "Publish Revision",
+                                        "btn btn-primary",
+                                        Some("modal-publish-policy"),
+                                        true,
+                                    )
+                                })
+                                .flatten(),
+                        ),
                 ),
         );
 
@@ -358,6 +430,10 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
         );
     }
 
+    if view.rules.is_empty() {
+        r_rows = r_rows.child(render_empty_row(7, "No rules of this type."));
+    }
+
     let rules_card = el("section").class("card").elem(
         el("div").class("table-wrap").elem(
             el("table")
@@ -398,35 +474,44 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
             .class("card")
             .elem(el("h2").class("card-title").text("Rule Creation Wizard"))
             .elem(el("p").class("page-subtitle").text(
-                "Create a governed rule from a catalogue file, blocked event, or approval request. Path rules warn when target directories are user-writable.",
+                "The rule is added to the draft. It takes effect after the draft is published and deployed. Prefer publisher or hash rules: a path rule trusts anything placed at that path.",
             ))
             .elem(
-                el("form")
-                    .attr("method", "post")
-                    .attr("action", &format!("/api/v1/policies/{}/rules", view.policy.id))
-                    .elem(
-                        el("input")
-                            .attr("type", "hidden")
-                            .attr("name", "csrf_token")
-                            .attr("value", &ctx.csrf_token),
-                    )
-                    .elem(
-                        el("select")
-                            .class("select")
-                            .attr("name", "rule_level")
-                            .attr("aria-label", "Rule level")
-                            .elem(el("option").attr("value", "publisher_product").text("Publisher + Product (Recommended)"))
-                            .elem(el("option").attr("value", "hash").text("Exact SHA-256 Hash"))
-                            .elem(el("option").attr("value", "path").text("Path (Requires ACL Safety Check)"))
-                            .elem(el("option").attr("value", "parent").text("Parent Process")),
-                    )
-                    .text(" ")
-                    .elem(
-                        el("button")
-                            .class("btn btn-primary")
-                            .attr("type", "submit")
-                            .text("Add Rule to Draft"),
-                    ),
+                api_form(
+                    "POST",
+                    &format!("/policies/{}/rules", view.policy.id),
+                    "Rule added to the draft",
+                )
+                .child(form_field("Rule name", "name", "", true))
+                .child(form_select(
+                    "Match on",
+                    "rule_type",
+                    &[
+                        ("publisher", "Publisher"),
+                        ("hash", "SHA-256 hash"),
+                        ("path", "Path"),
+                        ("process", "Parent process"),
+                        ("script", "Script"),
+                        ("dll", "DLL"),
+                        ("driver", "Driver"),
+                    ],
+                    "publisher",
+                ))
+                .child(form_select(
+                    "Action",
+                    "action",
+                    &[("allow", "Allow"), ("deny", "Deny")],
+                    "allow",
+                ))
+                .child(form_field("Value to match", "match_value", "", true))
+                .child(form_field("Owner", "owner", &ctx.username, true))
+                .child(form_field("Justification", "justification", "", true))
+                .elem(
+                    el("button")
+                        .class("btn btn-primary")
+                        .attr("type", "submit")
+                        .text("Add Rule to Draft"),
+                ),
             )
             .build()
     });
@@ -473,14 +558,30 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                 .elem(el("td").text(&rev.approvers.join(", ")))
                 .elem(el("td").text(&rev.reason))
                 .elem(el("td").text(rev.ticket.as_deref().unwrap_or("—")))
-                .elem(el("td").opt_child(render_can_button(
-                    ctx,
-                    "policy.rollback",
-                    &ctx.t("action-rollback"),
-                    "btn",
-                    None,
-                    false,
-                ))),
+                .elem(
+                    el("td").opt_child(
+                        (rev.revision != view.policy.active_revision)
+                            .then(|| {
+                                render_api_button(
+                                    ctx,
+                                    "policy.rollback",
+                                    &ApiAction {
+                                        label: &ctx.t("action-rollback"),
+                                        class: "btn",
+                                        method: "POST",
+                                        path: &format!(
+                                            "/api/v1/policies/{}/rollback",
+                                            view.policy.id
+                                        ),
+                                        body: &format!("{{\"target_revision\":{}}}", rev.revision),
+                                        reason_field: Some("reason"),
+                                        done: "Rolled back",
+                                    },
+                                )
+                            })
+                            .flatten(),
+                    ),
+                ),
         );
     }
 
@@ -553,11 +654,14 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
     let publish_modal = render_confirm_modal(
         "modal-publish-policy",
         "Publish Policy Revision",
-        "Publishing creates an immutable signed revision and queues it for staged rollout.",
-        Some("PUBLISH"),
+        "Publishing creates a revision that cannot be edited and adds it to the deploy queue.",
+        Some(("PUBLISH", None)),
+        &[
+            form_field("Reason", "reason", "", true),
+            form_field("Ticket reference", "ticket_ref", "", false),
+        ],
         &format!("/api/v1/policies/{}/publish", view.policy.id),
-        "Publish Revision",
-        &ctx.csrf_token,
+        ("Publish Revision", "Revision published"),
     );
 
     let mut parts = vec![
@@ -619,14 +723,45 @@ pub struct DeploymentRow {
     pub gate_state: String,
     /// Progress percentage (`0..=100`).
     pub progress_pct: u8,
+    /// Deployment state (`in_progress`, `paused`, `completed`, `aborted`, ...).
+    pub state: String,
+}
+
+/// Published revision waiting for deployment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDeployRow {
+    /// Policy name.
+    pub policy: String,
+    /// Policy ID.
+    pub policy_id: String,
+    /// Revision number.
+    pub revision_no: i64,
+    /// The policy's active revision, which the deployment API checks.
+    pub active_revision: Option<i64>,
+    /// When it was published.
+    pub published_at: String,
+}
+
+/// Which list the deployments and content page shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedSection {
+    /// Reusable rule groups.
+    RuleGroups,
+    /// Content blocklists.
+    Blocklists,
+    /// Staged deployments and emergency lockdown.
+    Deployments,
 }
 
 /// Renders Rule Groups, Blocklists, and Staged Deployments / Emergency Lockdown (#134, #135, #137).
 #[must_use]
 pub fn render_deployments_and_feeds_page(
     ctx: &ConsoleContext,
+    section: FeedSection,
     rule_groups: &[RuleGroupRow],
     blocklists: &[BlocklistFeedRow],
+    pending: &[PendingDeployRow],
     deployments: &[DeploymentRow],
 ) -> Html {
     let mut rg_rows = el("tbody");
@@ -667,35 +802,133 @@ pub fn render_deployments_and_feeds_page(
                     el("td").elem(
                         el("div")
                             .class("btn-group")
-                            .opt_child(render_can_button(
-                                ctx,
-                                "deploy.pause_resume",
-                                "Pause / Resume",
-                                "btn",
-                                None,
-                                false,
-                            ))
-                            .opt_child(render_can_button(
-                                ctx,
-                                "policy.rollback",
-                                "Abort & Rollback",
-                                "btn btn-danger",
-                                None,
-                                false,
-                            )),
+                            .opt_child(
+                                (d.state == "in_progress")
+                                    .then(|| {
+                                        render_api_button(
+                                            ctx,
+                                            "deploy.pause_resume",
+                                            &ApiAction {
+                                                label: "Pause",
+                                                class: "btn",
+                                                method: "POST",
+                                                path: &format!(
+                                                    "/api/v1/deployments/{}/pause",
+                                                    d.id
+                                                ),
+                                                body: "",
+                                                reason_field: None,
+                                                done: "Deployment paused",
+                                            },
+                                        )
+                                    })
+                                    .flatten(),
+                            )
+                            .opt_child(
+                                (d.state == "paused")
+                                    .then(|| {
+                                        render_api_button(
+                                            ctx,
+                                            "deploy.pause_resume",
+                                            &ApiAction {
+                                                label: "Resume",
+                                                class: "btn",
+                                                method: "POST",
+                                                path: &format!(
+                                                    "/api/v1/deployments/{}/resume",
+                                                    d.id
+                                                ),
+                                                body: "",
+                                                reason_field: None,
+                                                done: "Deployment resumed",
+                                            },
+                                        )
+                                    })
+                                    .flatten(),
+                            )
+                            .opt_child(
+                                (matches!(d.state.as_str(), "in_progress" | "paused"))
+                                    .then(|| {
+                                        render_api_button(
+                                            ctx,
+                                            "deploy.pause_resume",
+                                            &ApiAction {
+                                                label: "Abort",
+                                                class: "btn btn-danger",
+                                                method: "POST",
+                                                path: &format!(
+                                                    "/api/v1/deployments/{}/abort",
+                                                    d.id
+                                                ),
+                                                body: "",
+                                                reason_field: None,
+                                                done: "Deployment aborted",
+                                            },
+                                        )
+                                    })
+                                    .flatten(),
+                            ),
                     ),
                 ),
         );
+    }
+
+    if rule_groups.is_empty() {
+        rg_rows = rg_rows.child(render_empty_row(4, "No rule groups."));
+    }
+    if blocklists.is_empty() {
+        bl_rows = bl_rows.child(render_empty_row(
+            5,
+            "No blocklist content has been published.",
+        ));
+    }
+    if deployments.is_empty() {
+        dep_rows = dep_rows.child(render_empty_row(5, "No deployments yet."));
+    }
+
+    let mut pending_rows = el("tbody");
+    for item in pending {
+        pending_rows = pending_rows.elem(
+            el("tr")
+                .elem(el("td").text(&format!("{} r{}", item.policy, item.revision_no)))
+                .elem(el("td").text(&item.published_at))
+                .elem(el("td").opt_child(render_api_button(
+                    ctx,
+                    "deploy.execute",
+                    &ApiAction {
+                        label: "Deploy now",
+                        class: "btn btn-primary",
+                        method: "POST",
+                        path: "/api/v1/deployments",
+                        body: &format!(
+                            "{{\"items\":[{{\"policy_id\":\"{}\",\"revision_no\":{},\"previous_revision_no\":{}}}],\"strategy\":{{\"type\":\"immediate\"}}}}",
+                            item.policy_id,
+                            item.revision_no,
+                            item.active_revision
+                                .map_or_else(|| "null".to_owned(), |r| r.to_string())
+                        ),
+                        reason_field: Some("reason"),
+                        done: "Deployment started",
+                    },
+                ))),
+        );
+    }
+    if pending.is_empty() {
+        pending_rows =
+            pending_rows.child(render_empty_row(3, "Nothing is waiting to be deployed."));
     }
 
     let lockdown_modal = render_confirm_modal(
         "modal-emergency-lockdown",
         "Activate Emergency Lockdown",
         "Emergency lockdown immediately tightens enforcement across all targeted rings and suspends self-approval.",
-        Some("LOCKDOWN"),
-        "/api/v1/deployments/lockdown",
-        "Activate Emergency Lockdown",
-        &ctx.csrf_token,
+        Some(("LOCKDOWN", Some("confirm"))),
+        &[form_field("Reason", "reason", "", true)],
+        "/api/v1/emergency-lockdown",
+        (
+            "Activate Emergency Lockdown",
+            "Emergency lockdown activated",
+        ),
     );
 
     let content = Html::join(&[
@@ -721,14 +954,21 @@ pub fn render_deployments_and_feeds_page(
                                 Some("modal-emergency-lockdown"),
                                 true,
                             ))
-                            .opt_child(render_can_button(
-                                ctx,
-                                "deploy.restore_from_lockdown",
-                                "Restore from Lockdown",
-                                "btn",
-                                None,
-                                false,
-                            )),
+                            .opt_child(ctx.lockdown_banner.as_ref().and_then(|_| {
+                                render_api_button(
+                                    ctx,
+                                    "deploy.restore_from_lockdown",
+                                    &ApiAction {
+                                        label: "Restore from Lockdown",
+                                        class: "btn",
+                                        method: "POST",
+                                        path: "/api/v1/emergency-lockdown/restore",
+                                        body: "",
+                                        reason_field: None,
+                                        done: "Lockdown lifted",
+                                    },
+                                )
+                            })),
                     ),
             )
             .elem(
@@ -747,38 +987,68 @@ pub fn render_deployments_and_feeds_page(
                     .elem(dep_rows),
             )
             .build(),
-        el("div")
-            .class("two-col")
-            .elem(
-                el("section")
-                    .class("card")
-                    .elem(
-                        el("h2")
-                            .class("card-title")
-                            .text(&ctx.t("policies-rule-groups-title")),
-                    )
-                    .elem(el("table").class("data-table").elem(rg_rows)),
-            )
-            .elem(
-                el("section")
-                    .class("card")
-                    .elem(
-                        el("h2")
-                            .class("card-title")
-                            .text(&ctx.t("policies-blocklists-title")),
-                    )
-                    .elem(el("table").class("data-table").elem(bl_rows)),
-            )
+        el("section")
+            .class("card")
+            .elem(el("h2").class("card-title").text("Waiting to be deployed"))
+            .child(simple_table(
+                &["Policy Revision", "Published", "Action"],
+                pending_rows.build(),
+            ))
             .build(),
         lockdown_modal,
     ]);
+    let (title, content) = match section {
+        FeedSection::Deployments => (ctx.t("policies-deployments-title"), content),
+        FeedSection::RuleGroups => {
+            let title = ctx.t("policies-rule-groups-title");
+            let card = el("section")
+                .class("card")
+                .elem(el("h1").class("card-title").text(&title))
+                .child(simple_table(
+                    &["Name", "Rules", "Used by", "Kind"],
+                    rg_rows.build(),
+                ))
+                .build();
+            (title, card)
+        }
+        FeedSection::Blocklists => {
+            let title = ctx.t("policies-blocklists-title");
+            let card = el("section")
+                .class("card")
+                .elem(el("h1").class("card-title").text(&title))
+                .child(simple_table(
+                    &["Name", "Version", "Fleet", "Update mode", "Latest change"],
+                    bl_rows.build(),
+                ))
+                .build();
+            (title, card)
+        }
+    };
 
-    render_app_shell(ctx, &ctx.t("policies-deployments-title"), content)
+    render_app_shell(ctx, &title, content)
+}
+
+fn simple_table(headings: &[&str], rows: Html) -> Html {
+    let mut head = el("tr");
+    for h in headings {
+        head = head.elem(el("th").text(h));
+    }
+    el("div")
+        .class("table-wrap")
+        .elem(
+            el("table")
+                .class("data-table")
+                .elem(el("thead").elem(head))
+                .child(rows),
+        )
+        .build()
 }
 
 /// View model for the Message & Dialog Designer page (#147).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageDesignerView {
+    /// Whether the template is already stored, so saving updates it.
+    pub stored: bool,
     /// Template currently being edited/previewed.
     pub template: MessageTemplate,
     /// Preview scenario selected in the designer.
@@ -830,26 +1100,6 @@ pub fn render_message_designer_page(ctx: &ConsoleContext, view: &MessageDesigner
                     view.template.name,
                     view.template.message_type.label()
                 ))),
-        )
-        .elem(
-            el("div")
-                .class("btn-group")
-                .opt_child(render_can_button(
-                    ctx,
-                    "message.manage",
-                    "Save Template",
-                    "btn btn-primary",
-                    None,
-                    false,
-                ))
-                .opt_child(render_can_button(
-                    ctx,
-                    "message.manage",
-                    "Send Test to Device",
-                    "btn",
-                    None,
-                    false,
-                )),
         );
 
     // Editor form
@@ -866,70 +1116,106 @@ pub fn render_message_designer_page(ctx: &ConsoleContext, view: &MessageDesigner
         );
     }
 
-    let editor_card =
-        el("section")
-            .class("card")
-            .elem(
-                el("h2")
-                    .class("card-title")
-                    .text("Message Editor & Variable Picker"),
-            )
-            .elem(
-                el("div")
-                    .elem(
-                        el("label")
-                            .attr("for", "designer-title-input")
-                            .text("Dialog Title"),
-                    )
-                    .elem(
-                        el("input")
-                            .id("designer-title-input")
-                            .class("input")
-                            .attr("type", "text")
-                            .attr("name", "title")
-                            .attr("value", copy.map_or("", |c| c.title.as_str())),
-                    ),
-            )
-            .elem(
-                el("div")
-                    .elem(el("label").attr("for", "designer-body-input").text(
-                        "Restricted Markdown Body (max 4000 chars, https:/mailto: links only)",
-                    ))
-                    .elem(
-                        el("textarea")
-                            .id("designer-body-input")
-                            .class("textarea")
-                            .attr("name", "body_markdown")
-                            .text(copy.map_or("", |c| c.body_markdown.as_str())),
-                    ),
-            )
-            .elem(
-                el("div")
-                    .class("btn-group")
-                    .elem(
-                        el("input")
-                            .id("designer-banner-bg")
-                            .class("input")
-                            .attr("type", "text")
-                            .attr("value", bg_hex)
-                            .attr("aria-label", "Banner background hex"),
-                    )
-                    .elem(
-                        el("input")
-                            .id("designer-banner-fg")
-                            .class("input")
-                            .attr("type", "text")
-                            .attr("value", fg_hex)
-                            .attr("aria-label", "Banner text hex"),
-                    )
-                    .child(render_badge(&ratio_label, "info")),
-            )
-            .elem(
-                el("h3")
-                    .class("card-title")
-                    .text("Quick Variable & Conditional Snippets"),
-            )
-            .elem(var_picker);
+    // Saving sends the whole template back with these fields changed, in the
+    // language whose copy is shown.
+    let language = copy
+        .and_then(|shown| {
+            view.template
+                .languages
+                .iter()
+                .find(|(_, c)| std::ptr::eq(*c, shown))
+                .map(|(tag, _)| tag.clone())
+        })
+        .unwrap_or_else(|| view.template.default_language.clone());
+    let solid_banner = matches!(view.template.banner, BannerConfig::Solid { .. });
+    let (method, path) = if view.stored {
+        (
+            "PUT",
+            format!("/api/v1/messages/{}", url_encode(&view.template.id)),
+        )
+    } else {
+        ("POST", "/api/v1/messages".to_owned())
+    };
+    let editor_form = api_form(method, &path, "Template saved").attr(
+        "data-api-body",
+        &serde_json::to_string(&view.template).unwrap_or_default(),
+    );
+    let editor_card = el("section")
+        .class("card")
+        .elem(
+            el("h2")
+                .class("card-title")
+                .text("Message Editor & Variable Picker"),
+        )
+        .elem(
+            editor_form
+                .elem(
+                    el("div")
+                        .elem(
+                            el("label")
+                                .attr("for", "designer-title-input")
+                                .text("Dialog Title"),
+                        )
+                        .elem(
+                            el("input")
+                                .id("designer-title-input")
+                                .class("input")
+                                .attr("type", "text")
+                                .attr("name", &format!("languages.{language}.title"))
+                                .attr("value", copy.map_or("", |c| c.title.as_str())),
+                        ),
+                )
+                .elem(
+                    el("div")
+                        .elem(el("label").attr("for", "designer-body-input").text(
+                            "Restricted Markdown Body (max 4000 chars, https:/mailto: links only)",
+                        ))
+                        .elem(
+                            el("textarea")
+                                .id("designer-body-input")
+                                .class("textarea")
+                                .attr("name", &format!("languages.{language}.body_markdown"))
+                                .text(copy.map_or("", |c| c.body_markdown.as_str())),
+                        ),
+                )
+                .elem(
+                    el("div")
+                        .class("btn-group")
+                        .elem(
+                            el("input")
+                                .id("designer-banner-bg")
+                                .class("input")
+                                .attr("type", "text")
+                                .attr("name", "banner.background_hex")
+                                .bool_attr("disabled", !solid_banner)
+                                .attr("value", bg_hex)
+                                .attr("aria-label", "Banner background hex"),
+                        )
+                        .elem(
+                            el("input")
+                                .id("designer-banner-fg")
+                                .class("input")
+                                .attr("type", "text")
+                                .attr("name", "banner.text_hex")
+                                .attr("value", fg_hex)
+                                .attr("aria-label", "Banner text hex"),
+                        )
+                        .child(render_badge(&ratio_label, "info")),
+                )
+                .opt_child(ctx.can("message.manage").then(|| {
+                    el("button")
+                        .class("btn btn-primary")
+                        .attr("type", "submit")
+                        .text("Save Template")
+                        .build()
+                })),
+        )
+        .elem(
+            el("h3")
+                .class("card-title")
+                .text("Quick Variable & Conditional Snippets"),
+        )
+        .elem(var_picker);
 
     // Live Preview Card
     let mut preview_buttons = el("div").class("dialog-preview-actions");
@@ -944,10 +1230,8 @@ pub fn render_message_designer_page(ctx: &ConsoleContext, view: &MessageDesigner
                 preview_buttons.elem(el("a").class(cls).attr("href", href).text(&btn.label));
         } else {
             preview_buttons = preview_buttons.elem(
-                el("button")
-                    .class(cls)
-                    .attr("type", "button")
-                    .text(&btn.label),
+                // Part of the preview picture, not a control of this page.
+                el("span").class(cls).text(&btn.label),
             );
         }
     }

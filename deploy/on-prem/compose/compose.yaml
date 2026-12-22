@@ -85,6 +85,11 @@ services:
         uid: "65532"
         gid: "65532"
         mode: 0400
+      - source: management_kek
+        target: /run/secrets/management-kek.key
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
     networks:
       - palisade-internal
     command: ["serve", "--config", "/etc/palisade/server.toml"]
@@ -98,6 +103,8 @@ secrets:
     file: ./palisade-secrets/secrets/db-runtime.password
   db_owner_pw:
     file: ./palisade-secrets/secrets/db-owner.password
+  management_kek:
+    file: ./palisade-secrets/secrets/management-kek.key
 
 volumes:
   palisade-pgdata:

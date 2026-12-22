@@ -10,7 +10,7 @@
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use palisade_proto::events::Uuid7;
@@ -31,6 +31,9 @@ use super::store::{
     BreakGlassEditRequest, CreateSourceInput, GitOpsError, MAX_WEBHOOK_BODY_BYTES,
     PatchSourceInput, PushWebhookPayload, SyncOutcome, SyncStatus, refs_match,
 };
+
+/// Push webhooks accepted from one address per minute.
+const WEBHOOKS_PER_MIN: usize = 60;
 
 const fn perm(p: &'static str) -> RouteAccess {
     RouteAccess::Permission {
@@ -517,6 +520,24 @@ async fn inbound_webhook(
             "Payload too large",
             "webhook body exceeds maximum allowed size",
         );
+    }
+    // Refused hooks are audited, and anyone can send one.
+    if let Err(retry) = state.rate_limiter.check_and_record(
+        &client_ip_from_headers(&headers),
+        "gitops_webhook",
+        WEBHOOKS_PER_MIN,
+        state.now_secs(),
+    ) {
+        let mut res = problem_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate-limited",
+            "Too many requests",
+            format!("rate limit exceeded; retry after {retry}s"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&retry.to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return res;
     }
     let Some(tenant_id) = state.gitops.tenant_for_source(&id) else {
         return map_error(GitOpsError::NotFound(format!("gitops source `{id}`")));

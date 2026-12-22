@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mgmt::tracked::{Part, Sealed, Tracked, TrackedGuard, part};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -199,7 +199,7 @@ pub enum AuthInput {
 }
 
 /// Destination authentication, as stored.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WebhookAuth {
     /// No authentication.
     None,
@@ -296,13 +296,15 @@ impl WebhookAuth {
 ///
 /// The in-memory store keeps it in a zeroized buffer; a persistent store
 /// seals it with the server's envelope encryption before writing.
-pub struct StoredSecret(Secret<String>);
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct StoredSecret(Sealed<String>);
 
 impl StoredSecret {
     /// Wraps `value`.
     #[must_use]
     pub const fn new(value: String) -> Self {
-        Self(Secret::new(value))
+        Self(Sealed(Secret::new(value)))
     }
 
     /// The value. Keep the borrow short and never log it.
@@ -387,7 +389,7 @@ const fn default_true() -> bool {
 }
 
 /// Why a webhook was paused automatically.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct PauseInfo {
     /// When, in unix seconds.
     pub at: i64,
@@ -396,7 +398,7 @@ pub struct PauseInfo {
 }
 
 /// Delivery health counters, used by the circuit breaker.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct WebhookHealth {
     /// Failed deliveries since the last success.
     pub consecutive_failures: u32,
@@ -411,7 +413,7 @@ pub struct WebhookHealth {
 }
 
 /// A stored webhook subscription.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Webhook {
     /// The id.
     pub id: String,
@@ -430,12 +432,14 @@ pub struct Webhook {
     /// The filter source.
     pub filter: Option<String>,
     /// The parsed filter.
+    #[serde(skip)]
     pub filter_expr: Option<pql::Expr>,
     /// The payload format.
     pub format: WebhookFormat,
     /// The template source.
     pub template: Option<String>,
     /// The compiled template.
+    #[serde(skip)]
     pub compiled: Option<Template>,
     /// The `Content-Type`.
     pub content_type: String,
@@ -919,15 +923,46 @@ impl Webhook {
 }
 
 /// A webhook and its signing keys.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "StoredEntry")]
 struct Entry {
     hook: Webhook,
     keys: SigningKeys,
 }
 
+/// An [`Entry`] as read from storage, before its filter and template are
+/// compiled again.
+#[derive(serde::Deserialize)]
+struct StoredEntry {
+    hook: Webhook,
+    keys: SigningKeys,
+}
+
+impl TryFrom<StoredEntry> for Entry {
+    type Error = String;
+
+    /// Fails if the filter or template no longer compiles: without its
+    /// filter, a webhook would send events it must not.
+    fn try_from(StoredEntry { mut hook, keys }: StoredEntry) -> Result<Self, String> {
+        if let Some(filter) = &hook.filter {
+            let query = pql::parse(filter).map_err(|e| format!("webhook filter: {e}"))?;
+            hook.filter_expr = query.filter;
+        }
+        if let Some(template) = &hook.template {
+            let context = EscapeContext::for_content_type(&hook.content_type);
+            hook.compiled = Some(
+                Template::compile(template, context)
+                    .map_err(|e| format!("webhook template: {e}"))?,
+            );
+        }
+        Ok(Self { hook, keys })
+    }
+}
+
 /// The in-memory webhook store, keyed by tenant then id.
 #[derive(Default)]
 pub struct WebhookStore {
-    inner: Mutex<BTreeMap<String, BTreeMap<String, Entry>>>,
+    inner: Tracked<BTreeMap<String, BTreeMap<String, Entry>>>,
 }
 
 impl std::fmt::Debug for WebhookStore {
@@ -954,7 +989,12 @@ impl std::fmt::Debug for Issued {
 }
 
 impl WebhookStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, BTreeMap<String, Entry>>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(self.inner, "webhook", self, |k, _| Some(k.clone()))]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, BTreeMap<String, Entry>>> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

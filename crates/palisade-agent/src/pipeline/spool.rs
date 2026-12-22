@@ -797,6 +797,15 @@ impl<S: Storage> Spool for SegmentSpool<S> {
         // Eviction may have removed the open segment.
         let roll = roll || self.segments[i].is_empty();
         if roll {
+            // A first record that could not be written leaves its segment
+            // empty. It holds the file name a retry needs, and ahead of
+            // acknowledged segments it would keep them from being deleted.
+            if self.segments[i]
+                .back()
+                .is_some_and(|seg| seg.seqs.is_empty())
+            {
+                self.remove_segment(class, false)?;
+            }
             let id = SegmentId {
                 class,
                 first_seq: record.seq,

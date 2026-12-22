@@ -43,8 +43,8 @@ use super::policy_lifecycle::{
 };
 use super::pql::{self, PqlDomain, PqlError, PqlExecResult};
 use super::rbac::{
-    AuthzDecision, BindingSource, PERMISSION_CATALOGUE, RbacError, ResourceRef, RoleBinding,
-    RoleScope, ScopeKind,
+    AuthzDecision, BindingSource, PERMISSION_CATALOGUE, PermSet, RbacError, ResourceRef,
+    RoleBinding, RoleScope, ScopeKind,
 };
 use super::tenants::{
     SupportAccessLevel, SupportAccessVerdict, Tenant, TenantError, TenantKind, TenantSettings,
@@ -3055,6 +3055,11 @@ pub fn router(state: MgmtState) -> Router {
             state.clone(),
             resolve_client_ip_middleware,
         ))
+        // Outside everything that reads state, credentials included.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::mgmt::persist::layer,
+        ))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
@@ -3215,6 +3220,9 @@ pub(crate) fn decode_json_body<T: serde::de::DeserializeOwned>(
 
 pub(crate) struct AuthContext {
     pub(crate) principal: Principal,
+    /// What the principal holds across the whole acting tenant (see
+    /// [`tenant_wide_permissions`]).
+    tenant_wide: PermSet,
     header_pinned: bool,
     pub(crate) client_ip: String,
     pub(crate) now_secs: i64,
@@ -3246,6 +3254,14 @@ fn enforce_tenant_policies(
             "tenant-suspended",
             "Forbidden",
             "tenant is suspended and read-only",
+        )));
+    }
+    if tenant.status == TenantStatus::Deleting && is_write && !allow_suspended_write {
+        return Err(Box::new(problem_resp(
+            StatusCode::FORBIDDEN,
+            "tenant-deleted",
+            "Forbidden",
+            "tenant is being deleted and is read-only",
         )));
     }
     if is_instance_operator {
@@ -3288,6 +3304,27 @@ fn enforce_tenant_policies(
         }
     }
     Ok(())
+}
+
+/// The permissions `principal` holds across the whole acting tenant, leaving
+/// out bindings restricted to specific groups, policies or rule groups.
+/// `principal.permissions` includes those, so it answers "may this principal
+/// do this anywhere", never "may they do it everywhere".
+pub(crate) fn tenant_wide_permissions(
+    state: &MgmtState,
+    principal: &Principal,
+    now_secs: i64,
+) -> PermSet {
+    if principal.on_behalf_of_tenant.is_some() || principal.token_id.is_some() {
+        // Already tenant-wide: these principals skip per-object checks.
+        return principal.permissions;
+    }
+    state.rbac.effective_tenant_permissions(
+        &principal.id,
+        &principal.acting_tenant,
+        &state.tenants.ancestors_of(&principal.acting_tenant),
+        now_secs,
+    )
 }
 
 pub(crate) fn authenticate_request_context(
@@ -3400,20 +3437,30 @@ pub(crate) fn authenticate_request_context(
         };
         if target.id != principal.home_tenant {
             let ancestors = state.tenants.ancestors_of(&target.id);
-            let direct_perms =
+            // Impersonation and token principals skip per-object checks, so
+            // bindings restricted to single objects never count for them.
+            let direct_wide = state.rbac.effective_tenant_permissions(
+                &principal.id,
+                &target.id,
+                &ancestors,
+                now_secs,
+            );
+            let direct_perms = if principal.token_id.is_some() {
+                direct_wide
+            } else {
                 state
                     .rbac
-                    .effective_permissions(&principal.id, &target.id, &ancestors, now_secs);
+                    .effective_permissions(&principal.id, &target.id, &ancestors, now_secs)
+            };
+            let home_wide = tenant_wide_permissions(state, &principal, now_secs);
             let can_impersonate = state
                 .tenants
                 .is_descendant(&principal.home_tenant, &target.id)
-                && principal.permissions.contains("tenant.impersonate");
+                && home_wide.contains("tenant.impersonate");
             if can_impersonate {
                 principal.on_behalf_of_tenant = Some(target.id.clone());
                 principal.acting_tenant = target.id.clone();
-                if !direct_perms.to_names().is_empty() {
-                    principal.permissions = principal.permissions.union(direct_perms);
-                }
+                principal.permissions = home_wide.union(direct_wide);
             } else if !direct_perms.to_names().is_empty() {
                 principal.acting_tenant = target.id.clone();
                 principal.permissions = direct_perms;
@@ -3424,6 +3471,7 @@ pub(crate) fn authenticate_request_context(
     }
 
     Ok(AuthContext {
+        tenant_wide: tenant_wide_permissions(state, &principal, now_secs),
         principal,
         header_pinned,
         client_ip,
@@ -3567,8 +3615,8 @@ fn authorize_target_tenant(
                 return Err(Box::new(forbidden_missing_perm(permission)));
             }
             AuthzDecision::DeniedOutOfScope => {
-                if is_descendant && ctx.principal.permissions.contains("tenant.impersonate") {
-                    if ctx.principal.permissions.contains(perm) {
+                if is_descendant && ctx.tenant_wide.contains("tenant.impersonate") {
+                    if ctx.tenant_wide.contains(perm) {
                         used_impersonation = true;
                     } else {
                         return Err(Box::new(forbidden_missing_perm(perm)));
@@ -3688,7 +3736,7 @@ async fn authorize_request_inner(
     allow_object_scoped_listing: bool,
 ) -> Result<Principal, Box<Response>> {
     let ctx = authenticate_request_context(state, headers, method)?;
-    let principal = ctx.principal;
+    let mut principal = ctx.principal;
 
     // 4. Tenant CIDR allowlist/blocklist & support-access dial (#128, #229).
     if let Some(tenant) = state.tenants.get(&principal.acting_tenant) {
@@ -3756,6 +3804,10 @@ async fn authorize_request_inner(
                             return Err(Box::new(forbidden_missing_perm(perm)));
                         }
                     }
+                    // The handler works on the whole tenant, so its further
+                    // checks (grant ceilings, secondary permissions) must not
+                    // count bindings restricted to single objects.
+                    principal.permissions = ctx.tenant_wide;
                 }
             }
             if step_up
@@ -3799,7 +3851,7 @@ async fn authorize_list_request(
 
 /// Authorizes an object-scoped endpoint where the target object's ID is in the
 /// URL path (`group_id`, `policy_id`, or `rule_group_id`).
-async fn authorize_object_request(
+pub(crate) async fn authorize_object_request(
     state: &MgmtState,
     headers: &HeaderMap,
     method: &Method,
@@ -3849,10 +3901,12 @@ pub(crate) fn resolve_principal(
             })?;
         let tenant_id = verified.tenant.0.to_string();
         let ancestors = state.tenants.ancestors_of(&tenant_id);
+        // Token principals skip per-object checks, so bindings restricted to
+        // single objects do not count (as for personal access tokens).
         let mut perms =
             state
                 .rbac
-                .effective_permissions(&verified.id, &tenant_id, &ancestors, now_secs);
+                .effective_tenant_permissions(&verified.id, &tenant_id, &ancestors, now_secs);
         for scope in &verified.scopes {
             if scope == "*" || scope == "admin:all" {
                 if let Some(sa) = state.rbac.get_role("Super Admin") {
@@ -4023,7 +4077,7 @@ pub(crate) async fn audit_action_required(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn audit_action(
+pub(crate) async fn audit_action(
     state: &MgmtState,
     principal: &Principal,
     headers: &HeaderMap,
@@ -4456,18 +4510,7 @@ async fn auth_login(State(state): State<MgmtState>, headers: HeaderMap, body: By
             }
             res
         }
-        Err(AuthError::LockedOut { retry_after_secs }) => {
-            let mut res = problem_resp(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate-limited",
-                "Account temporarily locked",
-                "too many failed login attempts",
-            );
-            if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-                res.headers_mut().insert(header::RETRY_AFTER, v);
-            }
-            res
-        }
+        Err(AuthError::LockedOut { retry_after_secs }) => locked_out_response(retry_after_secs),
         Err(AuthError::MfaRequired) => problem_resp(
             StatusCode::UNAUTHORIZED,
             "mfa-required",
@@ -4486,13 +4529,59 @@ async fn auth_login(State(state): State<MgmtState>, headers: HeaderMap, body: By
             "SSO required",
             "local login is disabled for this tenant",
         ),
-        Err(_) => problem_resp(
-            StatusCode::UNAUTHORIZED,
-            "unauthenticated",
-            "Authentication failed",
-            "invalid credentials",
-        ),
+        Err(e) => {
+            // The lockout bounds how often this is reached.
+            if e == AuthError::InvalidCredentials {
+                let username: String = req.username.chars().take(256).collect();
+                let _ = state
+                    .record_audit(NewAuditRecord {
+                        tenant_id: tenant.id.parse::<Uuid7>().unwrap_or(state.root_tenant_id),
+                        on_behalf_of_tenant: None,
+                        actor_id: "unknown".to_owned(),
+                        actor_kind: ActorKind::User,
+                        actor_display: username.clone(),
+                        auth_method: AuthMethod::Password,
+                        session_id: None,
+                        source_ip: client_ip,
+                        user_agent,
+                        channel: AuditChannel::Console,
+                        action: "admin.login.failure".to_owned(),
+                        category: AuditCategory::Auth,
+                        outcome: AuditOutcome::Failed,
+                        severity: AuditSeverity::Warning,
+                        target_type: "session".to_owned(),
+                        target_id: String::new(),
+                        target_display: username,
+                        before: None,
+                        after: None,
+                        reason: None,
+                        ticket_ref: None,
+                        request_id: request_id_from_headers(&headers),
+                        correlation_id: None,
+                    })
+                    .await;
+            }
+            problem_resp(
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+                "Authentication failed",
+                "invalid credentials",
+            )
+        }
     }
+}
+
+fn locked_out_response(retry_after_secs: i64) -> Response {
+    let mut res = problem_resp(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate-limited",
+        "Account temporarily locked",
+        "too many failed login attempts",
+    );
+    if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        res.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    res
 }
 
 async fn auth_logout(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
@@ -4616,6 +4705,7 @@ async fn auth_step_up(State(state): State<MgmtState>, headers: HeaderMap, body: 
         Ok(()) => {
             axum::Json(json!({ "stepped_up": true, "auth_time": state.now_secs() })).into_response()
         }
+        Err(AuthError::LockedOut { retry_after_secs }) => locked_out_response(retry_after_secs),
         Err(e) => problem_resp(
             StatusCode::UNAUTHORIZED,
             "unauthenticated",
@@ -5053,6 +5143,10 @@ async fn rbac_update_role(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let before = state
+        .rbac
+        .get_role(&id)
+        .and_then(|r| serde_json::to_value(r).ok());
     match state.rbac.update_role_for_tenant(
         &principal.acting_tenant,
         &id,
@@ -5060,7 +5154,26 @@ async fn rbac_update_role(
         req.description,
         Some(&principal.permissions),
     ) {
-        Ok(role) => axum::Json(role).into_response(),
+        Ok(role) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "role.update",
+                AuditCategory::Role,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "role",
+                &role.id,
+                &role.name,
+                before,
+                serde_json::to_value(&role).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(role).into_response()
+        }
         Err(e) => rbac_err_response(e),
     }
 }
@@ -5456,6 +5569,22 @@ async fn audit_list(
     .into_response()
 }
 
+/// Verifies `tenant`'s audit chain where it is stored. With a database the
+/// in-memory log only holds what this process wrote, so it cannot be checked
+/// on its own.
+pub(crate) async fn verify_audit_chain(
+    state: &MgmtState,
+    tenant: &str,
+) -> Result<super::audit::ChainVerification, crate::db::DbError> {
+    match &state.database {
+        Some(db) => {
+            let tenant = tenant.parse::<Uuid7>().unwrap_or(state.root_tenant_id);
+            super::audit::pg_verify_tenant_chain(db, tenant).await
+        }
+        None => Ok(state.audit.verify(tenant)),
+    }
+}
+
 async fn audit_verify(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
     let principal = match authorize_request(
         &state,
@@ -5469,24 +5598,16 @@ async fn audit_verify(State(state): State<MgmtState>, headers: HeaderMap) -> Res
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let verdict = if let Some(db) = &state.database {
-        let tenant_uuid = principal
-            .acting_tenant
-            .parse::<Uuid7>()
-            .unwrap_or(state.root_tenant_id);
-        match super::audit::pg_verify_tenant_chain(db, tenant_uuid).await {
-            Ok(v) => v,
-            Err(e) => {
-                return problem_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal-error",
-                    "Audit verification failed",
-                    e.to_string(),
-                );
-            }
+    let verdict = match verify_audit_chain(&state, &principal.acting_tenant).await {
+        Ok(v) => v,
+        Err(e) => {
+            return problem_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal-error",
+                "Audit verification failed",
+                e.to_string(),
+            );
         }
-    } else {
-        state.audit.verify(&principal.acting_tenant)
     };
     axum::Json(verdict).into_response()
 }
@@ -6499,6 +6620,25 @@ async fn groups_batch_create(
             .create_groups_batch_atomic(&principal.acting_tenant, specs)
         {
             Ok(created) => {
+                for g in &created {
+                    audit_action(
+                        &state,
+                        &principal,
+                        &headers,
+                        "group.create",
+                        AuditCategory::Group,
+                        AuditOutcome::Success,
+                        AuditSeverity::Info,
+                        "computer_group",
+                        &g.id,
+                        &g.name,
+                        None,
+                        serde_json::to_value(g).ok(),
+                        None,
+                        None,
+                    )
+                    .await;
+                }
                 let results = created
                     .into_iter()
                     .enumerate()
@@ -6564,12 +6704,31 @@ async fn groups_batch_create(
             item.mode,
             item.membership_query,
         ) {
-            Ok(g) => results.push(BatchItemResult {
-                index: idx,
-                status: 201,
-                id: Some(g.id),
-                problem: None,
-            }),
+            Ok(g) => {
+                audit_action(
+                    &state,
+                    &principal,
+                    &headers,
+                    "group.create",
+                    AuditCategory::Group,
+                    AuditOutcome::Success,
+                    AuditSeverity::Info,
+                    "computer_group",
+                    &g.id,
+                    &g.name,
+                    None,
+                    serde_json::to_value(&g).ok(),
+                    None,
+                    None,
+                )
+                .await;
+                results.push(BatchItemResult {
+                    index: idx,
+                    status: 201,
+                    id: Some(g.id),
+                    problem: None,
+                });
+            }
             Err(GroupError::Conflict(m)) => results.push(BatchItemResult {
                 index: idx,
                 status: 409,
@@ -6728,6 +6887,10 @@ async fn groups_patch(
             return problem_resp(StatusCode::BAD_REQUEST, "validation", "Invalid If-Match", e);
         }
     };
+    let before = state
+        .groups
+        .get_group(&principal.acting_tenant, &group_id)
+        .and_then(|g| serde_json::to_value(g).ok());
     match state.groups.update_group(
         &principal.acting_tenant,
         &group_id,
@@ -6740,6 +6903,23 @@ async fn groups_patch(
         if_match,
     ) {
         Ok(g) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "group.update",
+                AuditCategory::Group,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "computer_group",
+                &g.id,
+                &g.name,
+                before,
+                serde_json::to_value(&g).ok(),
+                None,
+                None,
+            )
+            .await;
             let mut res = axum::Json(g.clone()).into_response();
             if let Ok(etag) = HeaderValue::from_str(&format_etag(g.revision)) {
                 res.headers_mut().insert(header::ETAG, etag);
@@ -6774,11 +6954,34 @@ async fn groups_delete(
     };
     let q = parse_query_map(raw.as_deref());
     let force = q.get("force").is_some_and(|v| v == "true" || v == "1");
+    let before = state
+        .groups
+        .get_group(&principal.acting_tenant, &group_id)
+        .and_then(|g| serde_json::to_value(g).ok());
     match state
         .groups
         .delete_group(&principal.acting_tenant, &group_id, force)
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "group.delete",
+                AuditCategory::Group,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "computer_group",
+                &group_id,
+                &group_id,
+                before,
+                None,
+                None,
+                None,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => group_err_response(e),
     }
 }
@@ -6856,11 +7059,32 @@ async fn assignment_rules_replace(
             is_catchall: false,
         })
         .collect();
+    let before =
+        serde_json::to_value(state.groups.list_assignment_rules(&principal.acting_tenant)).ok();
     match state
         .groups
         .replace_assignment_rules(&principal.acting_tenant, rules)
     {
-        Ok(saved) => axum::Json(json!({ "items": saved })).into_response(),
+        Ok(saved) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "assignment_rules.replace",
+                AuditCategory::Group,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "assignment_rules",
+                &principal.acting_tenant,
+                &principal.acting_tenant,
+                before,
+                serde_json::to_value(&saved).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(json!({ "items": saved })).into_response()
+        }
         Err(e) => group_err_response(e),
     }
 }
@@ -7190,7 +7414,26 @@ async fn policies_restore(
         Err(r) => return *r,
     };
     match state.policies.restore_policy(&principal.acting_tenant, &id) {
-        Ok(p) => axum::Json(p).into_response(),
+        Ok(p) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "policy.restore",
+                AuditCategory::Policy,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "policy",
+                &p.id,
+                &p.name,
+                None,
+                serde_json::to_value(&p).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(p).into_response()
+        }
         Err(e) => policy_err_response(e),
     }
 }
@@ -7219,7 +7462,7 @@ async fn policies_lock(
     match state.policies.acquire_lock(
         &principal.acting_tenant,
         &id,
-        &principal.id,
+        &state.api_auth.person_behind(&principal.id),
         &principal.display_name,
         state.now_secs(),
         DEFAULT_LOCK_TTL_SECS,
@@ -7272,7 +7515,7 @@ async fn policies_unlock(
     match state.policies.release_lock(
         &principal.acting_tenant,
         &id,
-        &principal.id,
+        &state.api_auth.person_behind(&principal.id),
         force,
         now_secs,
     ) {
@@ -7310,7 +7553,7 @@ struct SaveDraftRequest {
     keep_lock: bool,
 }
 
-async fn policies_save_draft(
+pub(crate) async fn policies_save_draft(
     State(state): State<MgmtState>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -7344,7 +7587,7 @@ async fn policies_save_draft(
         draft_id,
         &principal.acting_tenant,
         &id,
-        &principal.id,
+        &state.api_auth.person_behind(&principal.id),
         req.document,
         req.keep_lock,
         state.now_secs(),
@@ -7434,7 +7677,7 @@ async fn policies_review_draft(
         &id,
         req.draft_id.as_deref(),
         req.content_sha256.as_deref(),
-        &principal.id,
+        &state.api_auth.person_behind(&principal.id),
         req.decision,
         req.comment,
         req.rule_comments,
@@ -7742,6 +7985,24 @@ async fn policies_rollback(
         state.now_secs(),
     ) {
         Ok(rev) => {
+            state
+                .governance
+                .record_published_rules(&principal.acting_tenant, &rev);
+            // Replaces the queued revision being rolled back, which would
+            // otherwise stay the one offered for deployment.
+            state.deploy.enqueue_pending(
+                &principal.acting_tenant,
+                PendingQueueItem {
+                    policy_id: rev.policy_id.clone(),
+                    revision_no: rev.revision_no,
+                    published_by: principal.id.clone(),
+                    published_at_secs: rev.published_at_secs,
+                    diff_summary: format!(
+                        "revision {} (rollback to {})",
+                        rev.revision_no, req.target_revision
+                    ),
+                },
+            );
             audit_action(
                 &state,
                 &principal,
@@ -7860,7 +8121,26 @@ async fn rule_groups_create(
         req.entries,
         req.child_group_ids,
     ) {
-        Ok(rg) => (StatusCode::CREATED, axum::Json(rg)).into_response(),
+        Ok(rg) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "rule_group.create",
+                AuditCategory::Rule,
+                AuditOutcome::Success,
+                AuditSeverity::Info,
+                "rule_group",
+                &rg.id,
+                &rg.name,
+                None,
+                serde_json::to_value(&rg).ok(),
+                None,
+                None,
+            )
+            .await;
+            (StatusCode::CREATED, axum::Json(rg)).into_response()
+        }
         Err(e) => policy_err_response(e),
     }
 }
@@ -7910,6 +8190,12 @@ async fn rule_groups_update(
         },
         state.now_secs(),
     );
+    let before = state
+        .policies
+        .list_rule_groups(&principal.acting_tenant)
+        .into_iter()
+        .find(|rg| rg.id == id)
+        .and_then(|rg| serde_json::to_value(rg).ok());
     match state.policies.update_rule_group(
         &principal.acting_tenant,
         &id,
@@ -7918,7 +8204,26 @@ async fn rule_groups_update(
         req.entries,
         req.child_group_ids,
     ) {
-        Ok(rg) => axum::Json(rg).into_response(),
+        Ok(rg) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "rule_group.update",
+                AuditCategory::Rule,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "rule_group",
+                &rg.id,
+                &rg.name,
+                before,
+                serde_json::to_value(&rg).ok(),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(rg).into_response()
+        }
         Err(e) => policy_err_response(e),
     }
 }
@@ -7959,7 +8264,26 @@ async fn rule_groups_delete(
         .policies
         .delete_rule_group(&principal.acting_tenant, &id, &principal.id, can_any)
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "rule_group.delete",
+                AuditCategory::Rule,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "rule_group",
+                &id,
+                &id,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => policy_err_response(e),
     }
 }
@@ -8260,7 +8584,26 @@ async fn deploy_pause(
         Err(r) => return *r,
     };
     match state.deploy.pause(&principal.acting_tenant, &id) {
-        Ok(dep) => axum::Json(dep).into_response(),
+        Ok(dep) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "deploy.pause",
+                AuditCategory::Deploy,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "deployment",
+                &dep.id,
+                &dep.id,
+                None,
+                Some(json!({ "state": dep.state, "current_ring": dep.current_ring })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(dep).into_response()
+        }
         Err(e) => deploy_err_response(e),
     }
 }
@@ -8283,7 +8626,26 @@ async fn deploy_resume(
         Err(r) => return *r,
     };
     match state.deploy.resume(&principal.acting_tenant, &id) {
-        Ok(dep) => axum::Json(dep).into_response(),
+        Ok(dep) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "deploy.resume",
+                AuditCategory::Deploy,
+                AuditOutcome::Success,
+                AuditSeverity::Notice,
+                "deployment",
+                &dep.id,
+                &dep.id,
+                None,
+                Some(json!({ "state": dep.state, "current_ring": dep.current_ring })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(dep).into_response()
+        }
         Err(e) => deploy_err_response(e),
     }
 }
@@ -8309,7 +8671,26 @@ async fn deploy_abort(
         .deploy
         .abort(&principal.acting_tenant, &id, state.now_secs())
     {
-        Ok(dep) => axum::Json(dep).into_response(),
+        Ok(dep) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "deploy.abort",
+                AuditCategory::Deploy,
+                AuditOutcome::Success,
+                AuditSeverity::Warning,
+                "deployment",
+                &dep.id,
+                &dep.id,
+                None,
+                Some(json!({ "state": dep.state, "current_ring": dep.current_ring })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(dep).into_response()
+        }
         Err(e) => deploy_err_response(e),
     }
 }
@@ -8335,7 +8716,26 @@ async fn deploy_advance(
         .deploy
         .advance_now(&principal.acting_tenant, &id, state.now_secs())
     {
-        Ok(dep) => axum::Json(dep).into_response(),
+        Ok(dep) => {
+            audit_action(
+                &state,
+                &principal,
+                &headers,
+                "deploy.advance",
+                AuditCategory::Deploy,
+                AuditOutcome::Success,
+                AuditSeverity::Warning,
+                "deployment",
+                &dep.id,
+                &dep.id,
+                None,
+                Some(json!({ "state": dep.state, "current_ring": dep.current_ring })),
+                None,
+                None,
+            )
+            .await;
+            axum::Json(dep).into_response()
+        }
         Err(e) => deploy_err_response(e),
     }
 }
@@ -8655,10 +9055,17 @@ async fn jobs_create(State(state): State<MgmtState>, headers: HeaderMap, body: B
             return;
         }
         let result = match bg_job_type.as_str() {
-            "audit_verify" => {
-                let verdict = bg_state.audit.verify(&bg_tenant);
-                serde_json::to_value(verdict).unwrap_or(Value::Null)
-            }
+            "audit_verify" => match verify_audit_chain(&bg_state, &bg_tenant).await {
+                Ok(verdict) => serde_json::to_value(verdict).unwrap_or(Value::Null),
+                Err(e) => {
+                    bg_state.jobs.fail(
+                        &bg_job_id,
+                        format!("audit verification failed: {e}"),
+                        bg_state.now_secs(),
+                    );
+                    return;
+                }
+            },
             "deployment_reconcile" => {
                 let active = bg_state.deploy.list_deployments(&bg_tenant).len();
                 let pending = bg_state.deploy.list_pending(&bg_tenant).len();
@@ -9208,24 +9615,16 @@ async fn server_health(State(state): State<MgmtState>, headers: HeaderMap) -> Re
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let chain = if let Some(db) = &state.database {
-        let tenant_uuid = principal
-            .acting_tenant
-            .parse::<Uuid7>()
-            .unwrap_or(state.root_tenant_id);
-        match super::audit::pg_verify_tenant_chain(db, tenant_uuid).await {
-            Ok(v) => v,
-            Err(e) => {
-                return problem_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal-error",
-                    "Health check failed",
-                    e.to_string(),
-                );
-            }
+    let chain = match verify_audit_chain(&state, &principal.acting_tenant).await {
+        Ok(v) => v,
+        Err(e) => {
+            return problem_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal-error",
+                "Health check failed",
+                e.to_string(),
+            );
         }
-    } else {
-        state.audit.verify(&principal.acting_tenant)
     };
     let muted = state
         .muted_health

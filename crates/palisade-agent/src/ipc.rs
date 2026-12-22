@@ -332,6 +332,28 @@ impl AdminRuntime {
     }
 }
 
+/// Flushes the caches the agent decides from, for `cache flush`. File hashes
+/// and catalogue results share one identity cache, and the policy's decisions
+/// were made from it, so either flag empties both.
+#[cfg(any(windows, test))]
+pub(crate) fn cache_flush_hook(
+    evaluator: std::sync::Arc<crate::telemetry::eval::ExecutionEvaluator>,
+    policy: std::sync::Arc<crate::policy_cache::PolicyCache>,
+) -> CacheFlushHook {
+    std::sync::Arc::new(move |hash, catalog| {
+        let mut report = CacheFlushReport::default();
+        if hash || catalog {
+            report.hash_flushed = hash;
+            report.catalog_flushed = catalog;
+            let (_, _, identities) = evaluator.cache_stats();
+            report.cleared_items = u64::try_from(identities).unwrap_or(u64::MAX);
+            evaluator.invalidate_identity_cache();
+            policy.shrink_caches();
+        }
+        report
+    })
+}
+
 fn parse_consistency_level(level: u32) -> crate::inventory::consistency::ConsistencyLevel {
     use crate::inventory::consistency::ConsistencyLevel;
     match level {
@@ -497,12 +519,11 @@ pub(crate) fn handle_admin_action_with_runtime(
             } else {
                 Vec::new()
             };
-            Ok(serde_json::json!({
-                "query": query,
-                "count": matches.len(),
-                "matches": matches,
-            })
-            .to_string())
+            Ok(list_payload(
+                serde_json::json!({ "query": query }),
+                "matches",
+                &matches,
+            ))
         }
         Request::Identity { path } => {
             let clock = crate::platform::SystemClock;
@@ -529,19 +550,19 @@ pub(crate) fn handle_admin_action_with_runtime(
                 })
                 .map(|store| {
                     store
-                        .recent(max, now)
+                        .recent(usize::MAX, now)
                         .into_iter()
                         .filter(|t| event_type.is_empty() || t.outcome == *event_type)
+                        .take(max)
                         .cloned()
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            Ok(serde_json::json!({
-                "filter": event_type,
-                "count": rows.len(),
-                "events": rows,
-            })
-            .to_string())
+            Ok(list_payload(
+                serde_json::json!({ "filter": event_type }),
+                "events",
+                &rows,
+            ))
         }
         Request::Processes { tree } => {
             let Some(processes) = runtime.processes.as_ref().and_then(|hook| hook(*tree)) else {
@@ -591,12 +612,14 @@ pub(crate) fn handle_admin_action_with_runtime(
             let now = crate::policy_cache::clamp_now(&clock);
             if let Some(cache) = &runtime.policy_cache {
                 let report = cache.snapshot_current_hits(now);
-                return Ok(serde_json::json!({
-                    "policy_version": cache.current().policy_version(),
-                    "bundle_hash": report.bundle_hash,
-                    "counters": report.rules,
-                })
-                .to_string());
+                return Ok(list_payload(
+                    serde_json::json!({
+                        "policy_version": cache.current().policy_version(),
+                        "bundle_hash": report.bundle_hash,
+                    }),
+                    "counters",
+                    &report.rules,
+                ));
             }
             Ok(serde_json::json!({
                 "policy_version": 0,
@@ -856,41 +879,43 @@ fn encode_processes_payload(
     tree: bool,
     processes: &[crate::telemetry::tree::ProcessSnapshot],
 ) -> String {
-    // Keep snapshots strictly within the IPC payload JSON limit (#67).
-    let total = processes.len();
-    let full = serde_json::json!({
-        "tree": tree,
-        "count": total,
-        "processes": processes,
-    })
-    .to_string();
-    if full.len() <= palisade_proto::local::MAX_PAYLOAD_JSON_BYTES {
-        return full;
-    }
-    // Reserve headroom for the wrapper fields (`tree`, `count`, `total_count`, `truncated`).
-    let wrapper_overhead = 128;
-    let budget = palisade_proto::local::MAX_PAYLOAD_JSON_BYTES.saturating_sub(wrapper_overhead);
-    let mut kept: Vec<&crate::telemetry::tree::ProcessSnapshot> = Vec::new();
+    list_payload(serde_json::json!({ "tree": tree }), "processes", processes)
+}
+
+/// `head` with `rows` under `key` and their `count`, kept strictly within the
+/// IPC payload JSON limit (#67): a client refuses a longer reply, and the pipe
+/// closes without one. Rows that do not fit are left off the end, and
+/// `total_count` and `truncated` say so.
+#[cfg(any(windows, test))]
+fn list_payload<T: serde::Serialize>(mut head: serde_json::Value, key: &str, rows: &[T]) -> String {
+    use palisade_proto::local::MAX_PAYLOAD_JSON_BYTES;
+    // Headroom for the fields added below.
+    const ADDED: usize = 128;
+    let budget = MAX_PAYLOAD_JSON_BYTES.saturating_sub(head.to_string().len() + ADDED);
+    let mut kept = Vec::new();
     let mut used = 2usize; // `[]`
-    for proc in processes {
-        let Ok(encoded) = serde_json::to_string(proc) else {
+    for row in rows {
+        let Ok(value) = serde_json::to_value(row) else {
             continue;
         };
-        let extra = encoded.len() + usize::from(!kept.is_empty());
-        if used.saturating_add(extra) > budget {
+        let len = value.to_string().len();
+        if len > budget {
+            // It fits no reply at all: the ones after it still can.
+            continue;
+        }
+        used = used.saturating_add(len + usize::from(!kept.is_empty()));
+        if used > budget {
             break;
         }
-        used = used.saturating_add(extra);
-        kept.push(proc);
+        kept.push(value);
     }
-    serde_json::json!({
-        "tree": tree,
-        "count": kept.len(),
-        "total_count": total,
-        "truncated": true,
-        "processes": kept,
-    })
-    .to_string()
+    head["count"] = kept.len().into();
+    if kept.len() < rows.len() {
+        head["total_count"] = rows.len().into();
+        head["truncated"] = true.into();
+    }
+    head[key] = kept.into();
+    head.to_string()
 }
 
 #[cfg(any(windows, test))]
@@ -1675,5 +1700,148 @@ pub(crate) mod tests {
         assert_eq!(parsed["truncated"], true);
         assert_eq!(parsed["total_count"], 512);
         assert!(parsed["count"].as_u64().unwrap() < 512);
+    }
+
+    fn trace(n: u32, outcome: &str) -> crate::policy_cache::trace_store::StoredTrace {
+        let now = crate::policy_cache::clamp_now(&crate::platform::SystemClock);
+        crate::policy_cache::trace_store::StoredTrace {
+            event_id: Some(format!("event-{n}")),
+            recorded_at: now,
+            path: format!(r"C:\Tools\tool-{n}.exe"),
+            path_normalised: format!("c:/tools/tool-{n}.exe"),
+            sha256: None,
+            policy_version: 1,
+            policy_hash: None,
+            outcome: outcome.to_owned(),
+            rule_id: None,
+            rule_name: None,
+            trace: serde_json::json!({ "steps": "x".repeat(4096) }),
+        }
+    }
+
+    fn write_traces(tag: &str, outcomes: &[&str]) -> crate::pipeline::testing::TrialDir {
+        let dir = std::env::temp_dir().join(format!("palisade-ipc-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, outcome) in outcomes.iter().enumerate() {
+            crate::policy_cache::trace_store::DecisionTraceStore::append_to_file(
+                &dir,
+                &trace(u32::try_from(n).unwrap(), outcome),
+            )
+            .unwrap();
+        }
+        crate::pipeline::testing::TrialDir(dir)
+    }
+
+    fn tail(dir: &std::path::Path, event_type: &str, limit: u32) -> serde_json::Value {
+        let request = Request::EventsTail {
+            event_type: event_type.into(),
+            limit,
+        };
+        let payload = handle_admin_action(&request, Some(dir)).unwrap();
+        let wire = Reply::json_ok(payload)
+            .payload()
+            .expect("the reply fits a frame");
+        let reply = Reply::from_payload(&wire, &request).expect("the client accepts the reply");
+        serde_json::from_str(&reply.payload_json).unwrap()
+    }
+
+    #[test]
+    fn a_cache_flush_empties_the_identity_cache_the_agent_decides_from() {
+        use crate::telemetry::eval::{ExecutionEvaluator, FileIdentifier, FsFileIdentifier};
+        use palisade_core::platform::{ProcessKey, UtcTime};
+        use palisade_fileid::fsctx::AdminSids;
+        use palisade_fileid::hash::{FileKey, FileTime};
+        use palisade_fileid::identity::{FileIdentity, Tiers};
+
+        /// Gives files a version, as Windows does: only versioned ones are cached.
+        #[derive(Debug)]
+        struct Versioned(FsFileIdentifier);
+        impl FileIdentifier for Versioned {
+            fn identify(&self, path: &str, t: Tiers, sids: &AdminSids) -> Option<FileIdentity> {
+                self.0.identify(path, t, sids)
+            }
+            fn file_version(&self, _: &str) -> Option<FileKey> {
+                Some(FileKey::Strong {
+                    volume_serial: 0x0001_0002,
+                    file_id: [0x42; 16],
+                    usn_journal_id: 9,
+                    usn: 77,
+                    last_write: FileTime(135_000_000_000_000_000),
+                    size: 4096,
+                })
+            }
+            fn identify_version(
+                &self,
+                path: &str,
+                t: Tiers,
+                sids: &AdminSids,
+                _: Option<&FileKey>,
+            ) -> Option<FileIdentity> {
+                self.identify(path, t, sids)
+            }
+        }
+
+        let (dir, policy) = crate::policy_cache::tests::live_cache("cache-flush");
+        crate::policy_cache::tests::activate_edited(&policy, 1, |_| {});
+        let clock = Arc::new(crate::platform::SystemClock);
+        let evaluator = Arc::new(ExecutionEvaluator::new(
+            Arc::clone(&policy),
+            Arc::new(Versioned(FsFileIdentifier::new(clock.clone()))),
+            clock,
+            palisade_core::path::VolumeMap::new(),
+            palisade_policy::facts::PathVariables::new(),
+        ));
+        let tool = dir.path().join("tool.exe");
+        std::fs::write(&tool, b"a tool").unwrap();
+        let key = ProcessKey {
+            pid: 7,
+            created: UtcTime(1),
+        };
+        let started = crate::telemetry::output::TelemetryEvent::ProcessStart {
+            process: Box::new(crate::telemetry::tree::ProcInfo::new(
+                key,
+                4,
+                tool.to_str().unwrap().to_owned(),
+            )),
+            ancestry: Vec::new(),
+        };
+        let _ = evaluator.evaluate_event(&started);
+        assert_eq!(evaluator.cache_stats().2, 1);
+
+        let runtime = AdminRuntime {
+            on_cache_flush: Some(cache_flush_hook(Arc::clone(&evaluator), policy)),
+            ..AdminRuntime::default()
+        };
+        let request = Request::CacheFlush {
+            hash: true,
+            catalog: false,
+            auth_code: "ok".into(),
+        };
+        let reply: serde_json::Value =
+            serde_json::from_str(&handle_admin_action_with_runtime(&request, &runtime).unwrap())
+                .unwrap();
+        assert_eq!(reply["hash_flushed"], true);
+        assert_eq!(reply["cleared_items"], 1);
+        assert_eq!(evaluator.cache_stats().2, 0);
+    }
+
+    #[test]
+    fn a_long_event_tail_is_cut_to_a_reply_the_client_accepts() {
+        let dir = write_traces("tail-size", &["blocked"; 20]);
+        let reply = tail(&dir.0, "", 0);
+        assert_eq!(reply["truncated"], true);
+        assert_eq!(reply["total_count"], 20);
+        let events = reply["events"].as_array().unwrap();
+        assert_eq!(reply["count"], events.len());
+        assert!((1..20).contains(&events.len()));
+        assert_eq!(events[0]["event_id"], "event-19", "newest first");
+    }
+
+    #[test]
+    fn the_event_tail_limit_counts_matching_events_only() {
+        let dir = write_traces("tail-filter", &["blocked", "allowed", "allowed", "allowed"]);
+        let reply = tail(&dir.0, "blocked", 2);
+        assert_eq!(reply["count"], 1);
+        assert_eq!(reply["events"][0]["event_id"], "event-0");
     }
 }

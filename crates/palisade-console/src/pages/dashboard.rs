@@ -30,7 +30,7 @@ pub struct RankedCount {
 pub struct DashboardView {
     /// Total enrolled computers in scope.
     pub total_computers: u64,
-    /// Computers seen online in the last 24 hours.
+    /// Computers that sent at least one event in the last 24 hours.
     pub online_24h: u64,
     /// Computers in enforced mode.
     pub mode_enforced: u64,
@@ -84,7 +84,7 @@ pub struct DashboardView {
     pub active_rollouts: u64,
     /// Percentage of fleet on the latest blocklist content version (`0..=100`).
     pub latest_blocklist_fleet_pct: u8,
-    /// Latest blocklist content version label.
+    /// Latest blocklist content version label (empty when none is published).
     pub latest_blocklist_version: String,
     /// Server health status (`"healthy"`, `"degraded"`, `"unhealthy"`).
     pub server_health_status: String,
@@ -134,14 +134,7 @@ pub fn render_dashboard_page(ctx: &ConsoleContext, view: &DashboardView) -> Html
         .elem(
             el("div")
                 .class("btn-group")
-                .child(render_badge(&view.e8_maturity_summary, "info"))
-                .opt_child(ctx.can("dashboard.manage_shared").then(|| {
-                    el("a")
-                        .class("btn")
-                        .attr("href", "/dashboard/customize")
-                        .text("Customise Dashboard")
-                        .build()
-                })),
+                .child(render_badge(&view.e8_maturity_summary, "info")),
         );
 
     // Coverage KPIs
@@ -158,7 +151,7 @@ pub fn render_dashboard_page(ctx: &ConsoleContext, view: &DashboardView) -> Html
                         .text(&format_number(view.total_computers, loc)),
                 )
                 .elem(el("div").class("kpi-meta").text(&format!(
-                    "{} online (24h) · {} workstations · {} internet servers · {} other servers",
+                    "{} active (24h) · {} workstations · {} internet servers · {} other servers",
                     format_number(view.online_24h, loc),
                     view.workstations,
                     view.internet_facing_servers,
@@ -169,7 +162,11 @@ pub fn render_dashboard_page(ctx: &ConsoleContext, view: &DashboardView) -> Html
             el("div")
                 .class("kpi-card")
                 .elem(el("div").class("kpi-label").text("Enforced Coverage"))
-                .elem(el("div").class("kpi-value").text(&format!("{enforced_pct}%")))
+                .elem(
+                    el("div")
+                        .class("kpi-value")
+                        .text(&format!("{enforced_pct}%")),
+                )
                 .elem(
                     el("div")
                         .class("kpi-meta")
@@ -178,7 +175,10 @@ pub fn render_dashboard_page(ctx: &ConsoleContext, view: &DashboardView) -> Html
                             "ok",
                         ))
                         .text(" ")
-                        .child(render_badge(&format!("Audit (Gap): {}", view.mode_audit), "warn"))
+                        .child(render_badge(
+                            &format!("Audit (Gap): {}", view.mode_audit),
+                            "warn",
+                        ))
                         .text(" ")
                         .child(render_badge(
                             &format!("Disabled: {}", view.mode_disabled),
@@ -189,19 +189,21 @@ pub fn render_dashboard_page(ctx: &ConsoleContext, view: &DashboardView) -> Html
         .elem(
             el("div")
                 .class("kpi-card")
-                .elem(el("div").class("kpi-label").text(&ctx.t("dashboard-coverage-gaps")))
+                .elem(
+                    el("div")
+                        .class("kpi-label")
+                        .text(&ctx.t("dashboard-coverage-gaps")),
+                )
                 .elem(
                     el("div")
                         .class("kpi-value")
                         .text(&format_number(view.total_coverage_gap_flags(), loc)),
                 )
                 .elem(el("div").class("kpi-meta").text(&format!(
-                    "Default/Unmanaged: {} · Audit: {} · Stale: {} · Outdated Policy: {} · Outdated Agent: {} · Self-Approval: {}",
+                    "Default/Unmanaged: {} · Audit: {} · Outdated Policy: {} · Self-Approval: {}",
                     view.gap_default_or_unmanaged,
                     view.mode_audit,
-                    view.gap_stale,
                     view.gap_outdated_policy,
-                    view.gap_outdated_agent,
                     view.gap_self_approval_enabled
                 ))),
         )
@@ -283,15 +285,17 @@ pub fn render_dashboard_page(ctx: &ConsoleContext, view: &DashboardView) -> Html
                     "Pending deploys: {} · Active rollouts: {}",
                     view.pending_deploys, view.active_rollouts
                 )))
-                .elem(
+                .elem(if view.latest_blocklist_version.is_empty() {
+                    el("p").text("No blocklist content has been published.")
+                } else {
                     el("p")
                         .text("Latest blocklist ")
                         .child(bidi_ltr_code(&view.latest_blocklist_version))
                         .text(&format!(
                             ": {}% of fleet applied",
                             view.latest_blocklist_fleet_pct
-                        )),
-                ),
+                        ))
+                }),
         )
         .elem(
             el("div")
@@ -370,11 +374,23 @@ fn render_ranked_card(title: &str, items: &[RankedCount]) -> Html {
                             .text(&item.label),
                     )
                     .elem(
-                        el("div").class("bar-track").elem(
-                            el("div")
-                                .class("bar-fill")
-                                .attr("data-pct", &pct.to_string()),
-                        ),
+                        el("svg")
+                            .class("bar-svg")
+                            .attr("viewBox", "0 0 100 8")
+                            .attr("preserveAspectRatio", "none")
+                            .attr("aria-hidden", "true")
+                            .elem(
+                                el("rect")
+                                    .class("bar-svg-track")
+                                    .attr("width", "100")
+                                    .attr("height", "8"),
+                            )
+                            .elem(
+                                el("rect")
+                                    .class("bar-svg-fill")
+                                    .attr("width", &pct.to_string())
+                                    .attr("height", "8"),
+                            ),
                     )
                     .elem(el("span").text(&item.count.to_string())),
             );

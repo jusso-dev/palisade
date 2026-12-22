@@ -13,8 +13,9 @@ pub mod routes;
 #[cfg(test)]
 mod tests;
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
 
 use palisade_core::{PolicyId, RuleId, RuleSetId, ScriptKind, Uuid7};
 use palisade_policy::dsl;
@@ -129,11 +130,21 @@ pub enum PolicySimServerError {
 /// 7-day retention pruning (#192).
 #[derive(Debug, Default)]
 pub struct SimulationStore {
-    inner: Mutex<BTreeMap<String, SimulationRecord>>,
+    inner: Tracked<BTreeMap<String, SimulationRecord>>,
 }
 
 impl SimulationStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, SimulationRecord>> {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.inner, "simulation", self, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+        ]
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, SimulationRecord>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

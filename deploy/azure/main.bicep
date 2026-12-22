@@ -60,6 +60,11 @@ param postgresRuntimeUser string = 'palisade_app'
 @description('PostgreSQL runtime role password (written to 0600 secret file inside container emptyDir).')
 param postgresRuntimePassword string
 
+@secure()
+@minLength(43)
+@description('Key that encrypts the secrets in stored management state: 32 bytes as hex or base64 (secrets/management-kek.key). Back it up; the server cannot start without it.')
+param managementKek string
+
 @description('PostgreSQL migration/owner role name (owns schema, used only for migrate up).')
 param postgresOwnerUser string = 'palisade_owner'
 
@@ -248,6 +253,7 @@ install -m 0600 /mnt/secrets/server-key /run/palisade/tls/server.key
 install -m 0644 /mnt/secrets/server-cert /run/palisade/tls/server.crt
 install -m 0644 /mnt/secrets/agent-ca /run/palisade/tls/agent-ca.crt
 install -m 0600 /mnt/secrets/db-runtime-pw /run/palisade/secrets/db-runtime.password
+install -m 0600 /mnt/secrets/management-kek /run/palisade/secrets/management-kek.key
 if [ -s /mnt/secrets/db-owner-pw ]; then
   install -m 0600 /mnt/secrets/db-owner-pw /run/palisade/secrets/db-owner.password
 fi
@@ -287,6 +293,9 @@ grace_secs = 30
 
 [log]
 level = "${PALISADE_LOG_LEVEL}"
+
+[management]
+kek_file = "/run/palisade/secrets/management-kek.key"
 
 [database]
 host = "${PALISADE_DB_HOST}"
@@ -942,6 +951,10 @@ var sharedSecrets = [
   {
     name: 'db-runtime-pw'
     value: postgresRuntimePassword
+  }
+  {
+    name: 'management-kek'
+    value: managementKek
   }
   {
     name: 'db-owner-pw'

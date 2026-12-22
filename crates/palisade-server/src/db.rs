@@ -383,7 +383,7 @@ impl TenantScope {
     /// The value of [`TENANT_SETTING`]: a Postgres `uuid[]` literal. UUIDs
     /// format as hex digits and hyphens only, so the literal needs no
     /// escaping; it is passed as a bound parameter anyway.
-    fn setting_value(&self) -> String {
+    pub(crate) fn setting_value(&self) -> String {
         let inner: Vec<String> = self.0.iter().map(Uuid::to_string).collect();
         format!("{{{}}}", inner.join(","))
     }

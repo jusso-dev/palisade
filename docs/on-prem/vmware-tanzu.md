@@ -99,6 +99,9 @@ kubectl -n palisade create secret docker-registry harbor-registry-pull \
 # PostgreSQL runtime & bootstrap passwords (read from 0600 files)
 kubectl -n palisade create secret generic palisade-db-runtime \
   --from-file=password=./palisade-secrets/secrets/db-runtime.password
+# Encrypts the secrets in stored management state. Back this key up.
+kubectl -n palisade create secret generic palisade-management-kek \
+  --from-file=key=./palisade-secrets/secrets/management-kek.key
 kubectl -n palisade create secret generic palisade-db-admin \
   --from-file=admin-password=./palisade-secrets/secrets/pg-bootstrap-admin.password
 

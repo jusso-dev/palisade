@@ -30,8 +30,9 @@ pub mod saml;
 pub mod scim;
 pub mod xml;
 
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part, part_value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -436,7 +437,7 @@ const fn default_true() -> bool {
 }
 
 /// A stored connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Connection {
     /// Connection UUIDv7.
     pub id: String,
@@ -1190,7 +1191,7 @@ pub struct SyncStatus {
     pub computers: usize,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct DirectoryData {
     users: BTreeMap<String, DirectoryUser>,
     groups: BTreeMap<String, DirectoryGroup>,
@@ -1250,7 +1251,7 @@ pub struct ScimGroup {
 }
 
 /// SCIM extras for a console user (beyond [`super::auth::UserAccount`]).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ScimUserMeta {
     /// Connection ID that provisioned the user.
     pub connection_id: String,
@@ -1335,7 +1336,7 @@ pub struct SyncUndo {
 /// Thread-safe identity store.
 #[derive(Debug)]
 pub struct IdentityStore {
-    inner: Mutex<Inner>,
+    inner: Tracked<Inner>,
     /// SAML assertion replay cache.
     pub replay: saml::ReplayCache,
     /// Outbound HTTPS client.
@@ -1351,18 +1352,34 @@ impl Default for IdentityStore {
 }
 
 impl IdentityStore {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.inner, "sso_connection", connections, |_, v| Some(
+                v.tenant_id.clone()
+            )),
+            part!(self.inner, "sso_role_mapping", rules, |_, _| None),
+            part!(self.inner, "directory", directory, |_, _| None),
+            part!(self.inner, "scim_group", scim_groups, |_, _| None),
+            part!(self.inner, "scim_user", scim_users, |_, _| None),
+            part!(self.inner, "identity_link", links, |_, _| None),
+            part!(self.inner, "sign_in_attempt", pending, |_, _| None),
+            part_value!(self.inner, "directory_generation", directory_generation),
+        ]
+    }
+
     /// A store using `fetch` and `secrets`.
     #[must_use]
     pub fn new(fetch: Arc<dyn net::HttpsFetch>, secrets: Arc<dyn SecretResolver>) -> Self {
         Self {
-            inner: Mutex::new(Inner::default()),
+            inner: Tracked::new(Inner::default()),
             replay: saml::ReplayCache::default(),
             fetch,
             secrets,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    fn lock(&self) -> TrackedGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -2217,7 +2234,7 @@ pub fn apply_mapping(
         })
         .collect();
     let outcome = evaluate_rules(&rules, input);
-    let bindings = grants_to_bindings(
+    let mut bindings = grants_to_bindings(
         &outcome,
         target.user_id,
         target.tenant_id,
@@ -2225,6 +2242,18 @@ pub fn apply_mapping(
         next_id,
         target.now,
     );
+    // A rule may name a role that was deleted or disabled since. Drop only
+    // that grant: failing here would leave the previous bindings in place,
+    // so a user removed from a group would keep its roles.
+    bindings.retain(|b| {
+        let known = rbac
+            .resolve_enabled_role(&b.role_id, &b.scope.tenant_id, target.tenant_ancestors)
+            .is_some();
+        if !known {
+            tracing::warn!(role = %b.role_id, "role mapping names an unknown or disabled role");
+        }
+        known
+    });
     let stored = rbac
         .replace_managed_bindings(
             target.user_id,

@@ -780,6 +780,8 @@ pub fn verify_chain(tenant_id: &str, entries: &[AuditEntry]) -> ChainVerificatio
 #[derive(Debug, Default)]
 pub struct AuditLog {
     chains: Mutex<BTreeMap<String, Vec<AuditEntry>>>,
+    /// Latest verification per tenant with its time, for status displays.
+    recent: Mutex<BTreeMap<String, (i64, ChainVerification)>>,
 }
 
 impl AuditLog {
@@ -870,11 +872,43 @@ impl AuditLog {
         verify_chain(tenant_id, &entries)
     }
 
+    /// A verification of `tenant_id`'s chain made at most `max_age_secs` ago.
+    #[must_use]
+    pub fn recent_verification(
+        &self,
+        tenant_id: &str,
+        now_secs: i64,
+        max_age_secs: i64,
+    ) -> Option<ChainVerification> {
+        self.recent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(tenant_id)
+            .filter(|(at, _)| (0..=max_age_secs).contains(&now_secs.saturating_sub(*at)))
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Remembers `verification` for [`Self::recent_verification`].
+    pub fn remember_verification(&self, now_secs: i64, verification: &ChainVerification) {
+        self.recent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                verification.tenant_id.clone(),
+                (now_secs, verification.clone()),
+            );
+    }
+
     /// Mirrors an already-committed Postgres audit entry into the in-memory
     /// cache preserving its authoritative sequence number and hash.
     pub fn mirror_committed(&self, entry: AuditEntry) {
         let mut guard = self.lock();
         let chain = guard.entry(entry.tenant_id.clone()).or_default();
+        // Commits nearly always arrive in order; only a late one needs a search.
+        if chain.last().is_none_or(|last| last.seq < entry.seq) {
+            chain.push(entry);
+            return;
+        }
         if chain.iter().any(|e| e.seq == entry.seq) {
             return;
         }

@@ -9,4 +9,5 @@ pub mod login;
 pub mod osquery;
 pub mod policies;
 pub mod reports;
+pub mod search;
 pub mod settings;

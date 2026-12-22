@@ -55,7 +55,7 @@ mod inventory_priority;
 // ---------------------------------------------------------------------------
 
 /// A directory removed on drop.
-pub(super) struct TempDir(PathBuf);
+pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
     pub(super) fn new(tag: &str) -> Self {
@@ -70,7 +70,7 @@ impl TempDir {
         Self(dir)
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -246,6 +246,27 @@ fn started(dir: &Path) -> (PolicyCache, StartupReport) {
     let c = cache(dir);
     let report = c.load_startup(ts(T0));
     (c, report)
+}
+
+/// A started cache for other modules' tests, with the directory it needs.
+pub(crate) fn live_cache(tag: &str) -> (TempDir, Arc<PolicyCache>) {
+    let dir = TempDir::new(tag);
+    let (cache, _) = started(dir.path());
+    (dir, Arc::new(cache))
+}
+
+/// Activates `edit` applied to the fixture policy, as `version`.
+pub(crate) fn activate_edited(
+    cache: &PolicyCache,
+    version: u64,
+    edit: impl FnOnce(&mut PolicyDocument),
+) {
+    let mut policy = doc(u32::try_from(version).unwrap());
+    edit(&mut policy);
+    let bundle = bundle_for(TargetScope::Device(uuid(2)), version, policy);
+    cache
+        .activate(&sign(&bundle.to_bytes().unwrap()), ts(T0))
+        .unwrap();
 }
 
 fn store(dir: &Path) -> PolicyStore {
