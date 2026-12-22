@@ -882,6 +882,18 @@ impl ApiAuthStore {
             .collect()
     }
 
+    /// The person behind a principal ID: a PAT's user, or the ID itself for
+    /// everything else. A PAT acts under its own ID, so checks that two
+    /// decisions come from two people compare this instead.
+    #[must_use]
+    pub fn person_behind(&self, principal_id: &str) -> String {
+        self.lock()
+            .pats
+            .get(principal_id)
+            .map_or(principal_id, |p| p.user_id.as_str())
+            .to_owned()
+    }
+
     /// Revokes PAT `id` of `user_id`.
     ///
     /// # Errors

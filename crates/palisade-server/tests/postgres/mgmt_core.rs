@@ -160,3 +160,109 @@ async fn m3_management_core_rls_and_append_only_audit_chain() {
 
     database.close().await;
 }
+
+/// The `audit_verify` job checks the stored chain, not just what this process
+/// has appended since it started.
+#[tokio::test]
+async fn audit_verify_job_reads_the_stored_chain() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use palisade_proto::events::TenantId;
+    use palisade_server::mgmt::{MgmtState, routes};
+    use palisade_server::token::{CreateTokenRequest, MemoryTokenStore};
+    use tower::ServiceExt as _;
+
+    let Some(f) = Fixture::new("m3_audit_job").await else {
+        return;
+    };
+    f.migrate().await;
+    let tenant = uuid7_from(id(0xa));
+    seed(
+        &f,
+        id(1),
+        Uuid::from_bytes(*tenant.as_bytes()),
+        id(0xa1),
+        "mgmt-a",
+    )
+    .await;
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    // Written by the CLI, before the server starts.
+    pg_create_break_glass_admin(
+        &database,
+        tenant,
+        "breakglass",
+        "bg@example.test",
+        "Break Glass",
+        "strong-palisade-bootstrap-pass",
+        1_700_000_000,
+    )
+    .await
+    .unwrap();
+
+    let mut state = MgmtState::production(
+        std::sync::Arc::new(MemoryTokenStore::default()),
+        Some(database),
+        None,
+    );
+    state.hydrate_from_postgres(&[tenant]).await.unwrap();
+    let token = state
+        .api_tokens
+        .issue(
+            CreateTokenRequest {
+                tenant: TenantId(tenant),
+                env: "test".to_owned(),
+                scopes: vec!["*".to_owned()],
+                description: "test".to_owned(),
+                created_by: "tester".to_owned(),
+                expires_at: None,
+            },
+            state.clock.now(),
+        )
+        .unwrap();
+    let auth = format!("Bearer {}", token.token.expose());
+    let app = routes::router(state.clone());
+    let call = |method: &str, path: String, body: &'static str| {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, &auth)
+            .body(Body::from(body))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            (status, v)
+        }
+    };
+    let (st, body) = call(
+        "POST",
+        "/api/v1/groups".to_owned(),
+        r#"{"name":"After restart"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let (st, job) = call(
+        "POST",
+        "/api/v1/jobs".to_owned(),
+        r#"{"job_type":"audit_verify"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+    let path = format!("/api/v1/jobs/{}", job["id"].as_str().unwrap());
+    let mut done = serde_json::Value::Null;
+    for _ in 0..100 {
+        done = call("GET", path.clone(), "").await.1;
+        if done["status"] != "queued" && done["status"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["valid"], true, "{done}");
+    assert_eq!(done["result"]["checked_count"], 2, "{done}");
+}

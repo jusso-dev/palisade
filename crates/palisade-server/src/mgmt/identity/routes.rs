@@ -736,24 +736,6 @@ async fn put_rules(State(state): State<MgmtState>, headers: HeaderMap, body: Byt
         (p.on_behalf_of_tenant.is_none() && p.token_id.is_none()).then_some(p.id.as_str());
     let mut rules = req.rules;
     for rule in &mut rules {
-        for role in &mut rule.roles {
-            let Some(r) = state.rbac.resolve_enabled_role(role, &tenant, &ancestors) else {
-                return id_err(&IdentityError::Validation(format!("unknown role '{role}'")));
-            };
-            let missing = r.perm_set().difference_names(&p.permissions);
-            if !missing.is_empty() {
-                return problem_resp(
-                    StatusCode::FORBIDDEN,
-                    "grant-ceiling",
-                    "Forbidden",
-                    format!(
-                        "role '{role}' grants permissions you do not hold: {}",
-                        missing.join(", ")
-                    ),
-                );
-            }
-            *role = r.id;
-        }
         let scope = super::super::rbac::RoleScope {
             tenant_id: tenant.clone(),
             scope_kind: rule.scope.scope_kind,
@@ -772,6 +754,32 @@ async fn put_rules(State(state): State<MgmtState>, headers: HeaderMap, body: Byt
                 "Forbidden",
                 "a rule's scope is wider than your own role bindings",
             );
+        }
+        // Only bindings that cover the rule's scope count.
+        let held = scope_ceiling_caller
+            .and_then(|caller| {
+                state
+                    .rbac
+                    .delegable_permissions(caller, &scope, &ancestors, now)
+            })
+            .map_or(p.permissions, |held| held.intersection(p.permissions));
+        for role in &mut rule.roles {
+            let Some(r) = state.rbac.resolve_enabled_role(role, &tenant, &ancestors) else {
+                return id_err(&IdentityError::Validation(format!("unknown role '{role}'")));
+            };
+            let missing = r.perm_set().difference_names(&held);
+            if !missing.is_empty() {
+                return problem_resp(
+                    StatusCode::FORBIDDEN,
+                    "grant-ceiling",
+                    "Forbidden",
+                    format!(
+                        "role '{role}' grants permissions you do not hold: {}",
+                        missing.join(", ")
+                    ),
+                );
+            }
+            *role = r.id;
         }
     }
     for r in &mut rules {

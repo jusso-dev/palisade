@@ -373,4 +373,21 @@ mod tests {
             .unwrap_err();
         assert!(e.0.contains("SSRF"), "{e}");
     }
+
+    #[tokio::test]
+    async fn ipv6_forms_of_internal_ipv4_addresses_are_refused() {
+        for host in [
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::",
+            "::7f00:1",
+            "::ffff:10.0.0.1",
+            "0.0.0.1",
+            "192.0.0.8",
+            "198.18.0.1",
+        ] {
+            let e = resolve_checked(host, 443, &[]).await.unwrap_err();
+            assert!(e.0.contains("SSRF"), "{host}: {}", e.0);
+        }
+        assert!(resolve_checked("8.8.8.8", 443, &[]).await.is_ok());
+    }
 }

@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use axum::extract::Request;
@@ -798,46 +798,13 @@ impl std::fmt::Display for SsrfError {
     }
 }
 
-/// Returns `true` if `ip` is loopback, private (RFC 1918), link-local / cloud
-/// metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`), IPv6 ULA
-/// (`fc00::/7`), unspecified, broadcast, or multicast (#229).
+/// Returns `true` if `ip` is not publicly routable (loopback, private,
+/// link-local / cloud metadata, CGNAT, IPv6 ULA, reserved and so on), or is an
+/// IPv6 form that reaches such an IPv4 address: mapped, compatible, NAT64 or
+/// 6to4 (#229). One rule for every outbound client.
 #[must_use]
 pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_blocked_v4(mapped);
-            }
-            is_blocked_v6(v6)
-        }
-    }
-}
-
-fn is_blocked_v4(ip: Ipv4Addr) -> bool {
-    let oct = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        // Shared / CGNAT 100.64.0.0/10
-        || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
-        // Reserved 240.0.0.0/4
-        || oct[0] >= 240
-}
-
-fn is_blocked_v6(ip: Ipv6Addr) -> bool {
-    let segs = ip.segments();
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // Unique local address fc00::/7
-        || (segs[0] & 0xfe00) == 0xfc00
-        // Link-local fe80::/10
-        || (segs[0] & 0xffc0) == 0xfe80
+    crate::webhooks::ssrf::is_blocked_ip(ip)
 }
 
 /// Validates an outbound webhook or integration URL against SSRF rules (#229).

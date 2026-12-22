@@ -1313,3 +1313,676 @@ async fn legacy_admin_tokens_still_work() {
     assert_eq!(st, StatusCode::OK);
     assert!(!hdrs.contains_key("ratelimit-limit"));
 }
+
+// ---------------------------------------------------------------------------
+// Console session authorisation: scoped bindings, impersonation, ceilings.
+// ---------------------------------------------------------------------------
+
+impl Harness {
+    /// One console request with session cookies and the CSRF header.
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        (cookie, csrf): &(String, String),
+        tenant: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::COOKIE, cookie)
+            .header(crate::mgmt::auth::CSRF_HEADER_NAME, csrf)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(t) = tenant {
+            req = req.header("palisade-tenant", t);
+        }
+        let body = if body.is_null() {
+            Body::empty()
+        } else {
+            Body::from(body.to_string())
+        };
+        let (st, _, v) = self.send(req.body(body).unwrap()).await;
+        (st, v)
+    }
+
+    /// A root-tenant user with no bindings yet.
+    fn bare_user(&self, name: &str) -> String {
+        self.state
+            .auth
+            .create_user(
+                self.state.next_id(),
+                self.root.clone(),
+                name.to_owned(),
+                format!("{name}@palisade.test"),
+                name.to_owned(),
+                PASSWORD,
+                false,
+                false,
+            )
+            .unwrap()
+            .id
+    }
+
+    /// Binds `role` in the root tenant only, limited to `groups` if any.
+    fn bind(&self, user_id: &str, role: &str, groups: &[&str]) {
+        self.state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: self.state.next_id().to_string(),
+                    principal_id: user_id.to_owned(),
+                    role_id: role.to_owned(),
+                    scope: RoleScope {
+                        tenant_id: self.root.clone(),
+                        scope_kind: ScopeKind::TenantOnly,
+                        group_ids: groups.iter().map(|s| (*s).to_owned()).collect(),
+                        policy_ids: vec![],
+                        rule_group_ids: vec![],
+                    },
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    source: BindingSource::Manual,
+                    granted_by: None,
+                },
+                None,
+            )
+            .unwrap();
+    }
+
+    /// A custom root-tenant role holding `perms`.
+    fn role(&self, name: &str, perms: &[&str]) -> String {
+        self.state
+            .rbac
+            .create_role(
+                self.state.next_id(),
+                self.root.clone(),
+                name.to_owned(),
+                String::new(),
+                perms.iter().map(|s| (*s).to_owned()).collect(),
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .id
+    }
+
+    /// A child organisation of the root tenant.
+    fn child(&self, slug: &str) -> String {
+        self.state
+            .tenants
+            .create_tenant(
+                self.state.next_id(),
+                Some(self.root.clone()),
+                crate::mgmt::tenants::TenantKind::Organisation,
+                slug.to_owned(),
+                slug.to_owned(),
+                crate::mgmt::tenants::TenantSettings::default(),
+                None,
+            )
+            .unwrap()
+            .id
+    }
+}
+
+#[tokio::test]
+async fn group_scoped_binding_cannot_impersonate_a_child_tenant() {
+    let h = Harness::new();
+    let child = h.child("acme");
+    let user = h.bare_user("scoped");
+    h.bind(&user, "Super Admin", &["group-1"]);
+    let sess = h.login("scoped").await;
+    let policy = json!({ "name": "Planted" });
+    let (st, _) = h
+        .call("POST", "/api/v1/policies", &sess, None, policy.clone())
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, body) = h
+        .call("POST", "/api/v1/policies", &sess, Some(&child), policy)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert!(h.state.policies.list_policies(&child, true).is_empty());
+    // Nor through the tenant routes, which name their target in the path.
+    let (st, body) = h
+        .call(
+            "PATCH",
+            &format!("/api/v1/tenants/{child}"),
+            &sess,
+            None,
+            json!({ "display_name": "Taken over" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+
+    // A tenant-wide holder still can.
+    let admin = h.bare_user("wide");
+    h.bind(&admin, "Super Admin", &[]);
+    let sess = h.login("wide").await;
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/policies",
+            &sess,
+            Some(&child),
+            json!({ "name": "Managed" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn group_scoped_permissions_cannot_be_granted_tenant_wide() {
+    let h = Harness::new();
+    let user = h.bare_user("binder");
+    h.bind(&user, "Super Admin", &["group-1"]);
+    let binder = h.role("Binder", &["role.manage", "role_binding.manage"]);
+    h.bind(&user, &binder, &[]);
+    let sess = h.login("binder").await;
+    // Each grant is within the caller's combined permissions, but nothing
+    // they hold tenant-wide includes publishing.
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/rbac/bindings",
+            &sess,
+            None,
+            json!({ "principal_id": user, "role_id": "Super Admin" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    let (st, body) = h
+        .call(
+            "PUT",
+            &format!("/api/v1/rbac/roles/{binder}"),
+            &sess,
+            None,
+            json!({ "permissions": ["role.manage", "role_binding.manage", "policy.publish"] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/rbac/roles",
+            &sess,
+            None,
+            json!({ "name": "Publisher", "permissions": ["policy.publish"] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    // What they do hold tenant-wide can still be granted.
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/rbac/bindings",
+            &sess,
+            None,
+            json!({ "principal_id": user, "role_id": binder }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn api_clients_stay_within_the_callers_permissions_and_tenants() {
+    let h = Harness::new();
+    let child = h.child("acme");
+    let (publisher, old_secret) = h.client(&["policy:full"], &[]);
+    let manager = h.bare_user("manager");
+    let role = h.role(
+        "Client manager",
+        &[
+            "api_client.manage_own",
+            "api_client.manage_any",
+            "policy.view",
+        ],
+    );
+    h.bind(&manager, &role, &[]);
+    let sess = h.login("manager").await;
+    // Rotating someone else's stronger client would hand its secret over.
+    let rotate = format!("/api/v1/api-clients/{}/actions/rotate", publisher.id);
+    let (st, body) = h.call("POST", &rotate, &sess, None, Value::Null).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.get("client_secret").is_none());
+    assert_eq!(
+        h.get("/api/v1/policies", &old_secret).await.0,
+        StatusCode::OK
+    );
+    // The caller has no access to the child tenant, so neither has a client
+    // they create.
+    let (st, _) = h
+        .call("GET", "/api/v1/policies", &sess, Some(&child), Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let new_client = |binding: Value| {
+        json!({
+            "name": "reader",
+            "aup_accepted": true,
+            "expires_in_days": 30,
+            "bindings": [binding],
+        })
+    };
+    for binding in [
+        json!({ "tenant_id": child, "scopes": ["policy.view"] }),
+        json!({
+            "tenant_id": h.root,
+            "scope_kind": "tenant_and_descendants",
+            "scopes": ["policy.view"],
+        }),
+    ] {
+        let (st, body) = h
+            .call(
+                "POST",
+                "/api/v1/api-clients",
+                &sess,
+                None,
+                new_client(binding),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    }
+    // Their own tenant and permissions still work, and so does rotation.
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/api-clients",
+            &sess,
+            None,
+            new_client(json!({ "tenant_id": h.root, "scopes": ["policy.view"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let own = format!(
+        "/api/v1/api-clients/{}/actions/rotate",
+        body["id"].as_str().unwrap()
+    );
+    let (st, body) = h.call("POST", &own, &sess, None, Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn personal_tokens_do_not_defeat_separation_of_duties() {
+    let h = Harness::new();
+    let author = h.user("author", "Super Admin");
+    let sess = h.login("author").await;
+    let pat = h.pat(&author, &["policy:full", "approval:full"]);
+
+    // Policy drafts: write in the console, review with a token, and the
+    // other way round.
+    let (_, policy) = h
+        .call(
+            "POST",
+            "/api/v1/policies",
+            &sess,
+            None,
+            json!({ "name": "Servers", "require_review": true }),
+        )
+        .await;
+    let base = format!("/api/v1/policies/{}", policy["id"].as_str().unwrap());
+    let draft = format!("{base}/draft");
+    let review = format!("{base}/draft/review");
+    let approve = json!({ "decision": "approved" });
+    let submit = format!("{base}/draft/submit");
+    let doc = json!({ "document": {} });
+    let (st, _) = h.call("PUT", &draft, &sess, None, doc.clone()).await;
+    assert_eq!(st, StatusCode::OK);
+    h.call("POST", &submit, &sess, None, Value::Null).await;
+    let (st, _, body) = h.post(&review, &pat, approve.clone()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    let (st, _, body) = h
+        .send(
+            Request::put(&draft)
+                .header(header::AUTHORIZATION, format!("Bearer {pat}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(doc.to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    h.call("POST", &submit, &sess, None, Value::Null).await;
+    let (st, body) = h.call("POST", &review, &sess, None, approve.clone()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+
+    // Approval requests.
+    let (_, request) = h
+        .call(
+            "POST",
+            "/api/v1/approvals",
+            &sess,
+            None,
+            json!({
+                "computer_id": "pc-1",
+                "hostname": "PC-1",
+                "requester_sid": "S-1-5-21-1",
+                "requester_email": "author@palisade.test",
+                "file_name": "tool.exe",
+                "file_path": "C:/tool.exe",
+                "reason": "needed",
+            }),
+        )
+        .await;
+    let decide = format!(
+        "/api/v1/approvals/{}/approve",
+        request["id"].as_str().unwrap()
+    );
+    let (st, _, body) = h.post(&decide, &pat, json!({})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+    // Someone else's token still counts as a second person.
+    let reviewer = h.user("reviewer", "Super Admin");
+    let other = h.pat(&reviewer, &["policy:full", "approval:full"]);
+    let (st, _, body) = h.post(&review, &other, approve).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, _, body) = h.post(&decide, &other, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn step_up_guesses_lock_the_account() {
+    let h = Harness::new();
+    h.user("admin", "Super Admin");
+    let sess = h.login("admin").await;
+    let step_up = |password: &str| json!({ "password": password });
+    let path = "/api/v1/auth/step-up";
+    for _ in 1..crate::mgmt::auth::MAX_USER_FAILURES {
+        let (st, _) = h.call("POST", path, &sess, None, step_up("wrong")).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    let (st, _) = h.call("POST", path, &sess, None, step_up("wrong")).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    // Even the right password waits for the lockout to pass.
+    let (st, _) = h.call("POST", path, &sess, None, step_up(PASSWORD)).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    h.advance(crate::mgmt::auth::BASE_LOCKOUT_SECS + 1);
+    let (st, body) = h.call("POST", path, &sess, None, step_up(PASSWORD)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_deleted_mapped_role_does_not_keep_old_directory_grants() {
+    use crate::mgmt::identity::{MappingInput, MappingRule, MappingTarget, apply_mapping};
+    let h = Harness::new();
+    let user = h.bare_user("sso");
+    let staff_role = h.role("Staff", &["policy.view"]);
+    let rule = |id: &str, group: &str, role: &str| -> MappingRule {
+        serde_json::from_value(json!({
+            "id": id,
+            "source": "oidc_claim",
+            "match": { "claim": "groups", "value": group },
+            "roles": [role],
+        }))
+        .unwrap()
+    };
+    h.state.identity.replace_rules(
+        &h.root,
+        vec![
+            rule("r1", "admins", "Super Admin"),
+            rule("r2", "staff", &staff_role),
+        ],
+    );
+    let sign_in = |group: &str| {
+        let mut input = MappingInput::default();
+        input
+            .oidc_claims
+            .insert("groups".to_owned(), vec![group.to_owned()]);
+        apply_mapping(
+            &h.state.identity,
+            &h.state.rbac,
+            MappingTarget {
+                tenant_id: &h.root,
+                tenant_ancestors: &BTreeSet::new(),
+                user_id: &user,
+                source: BindingSource::Idp,
+                now: h.now(),
+            },
+            &input,
+            || h.state.next_id().to_string(),
+        )
+    };
+    assert_eq!(sign_in("admins").unwrap().1.len(), 1);
+    h.state.rbac.delete_role(&staff_role).unwrap();
+    // The identity provider moved the user out of `admins`.
+    assert!(sign_in("staff").unwrap().1.is_empty());
+    assert!(h.state.rbac.bindings_for_principal(&user).is_empty());
+}
+
+#[tokio::test]
+async fn console_approval_needs_the_request_types_permission() {
+    let h = Harness::new();
+    h.user("boss", "Super Admin");
+    h.user("helpdesk", "Helpdesk");
+    let boss = h.login("boss").await;
+    let helpdesk = h.login("helpdesk").await;
+    for (kind, needed) in [
+        ("elevate", Some("approval.approve_with_elevation")),
+        ("install", Some("approval.approve_new_install")),
+        ("execute", None),
+    ] {
+        let (_, req) = h
+            .call(
+                "POST",
+                "/api/v1/approvals",
+                &boss,
+                None,
+                json!({
+                    "request_type": kind,
+                    "computer_id": "pc-1",
+                    "hostname": "PC-1",
+                    "requester_sid": "S-1-5-21-1",
+                    "file_name": "tool.exe",
+                    "file_path": "C:/tool.exe",
+                    "reason": "needed",
+                }),
+            )
+            .await;
+        let path = format!("/api/v1/approvals/{}/approve", req["id"].as_str().unwrap());
+        let (st, body) = h.call("POST", &path, &helpdesk, None, json!({})).await;
+        match needed {
+            Some(perm) => {
+                assert_eq!(st, StatusCode::FORBIDDEN, "{kind}: {body}");
+                assert_eq!(body["missing_permission"], perm);
+                let (st, body) = h.call("POST", &path, &boss, None, json!({})).await;
+                assert_eq!(st, StatusCode::OK, "{kind}: {body}");
+            }
+            None => assert_eq!(st, StatusCode::OK, "{kind}: {body}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn deleted_tenants_are_read_only() {
+    let h = Harness::new();
+    h.user("admin", "Super Admin");
+    let child = h.child("acme");
+    let sess = h.login("admin").await;
+    let (st, body) = h
+        .call(
+            "DELETE",
+            &format!("/api/v1/tenants/{child}"),
+            &sess,
+            None,
+            json!({ "confirm_slug": "acme" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/policies",
+            &sess,
+            Some(&child),
+            json!({ "name": "Late" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    let (st, _) = h
+        .call("GET", "/api/v1/policies", &sess, Some(&child), Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    // Resuming is the way back.
+    let resume = format!("/api/v1/tenants/{child}/resume");
+    let (st, body) = h.call("POST", &resume, &sess, None, Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn rollback_replaces_the_queued_revision() {
+    let h = Harness::new();
+    h.user("admin", "Super Admin");
+    let sess = h.login("admin").await;
+    let (_, policy) = h
+        .call(
+            "POST",
+            "/api/v1/policies",
+            &sess,
+            None,
+            json!({ "name": "Servers" }),
+        )
+        .await;
+    let base = format!("/api/v1/policies/{}", policy["id"].as_str().unwrap());
+    for _ in 0..2 {
+        let doc = json!({ "document": {} });
+        h.call("PUT", &format!("{base}/draft"), &sess, None, doc)
+            .await;
+        let (st, body) = h
+            .call("POST", &format!("{base}/publish"), &sess, None, Value::Null)
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+    let (st, body) = h
+        .call(
+            "POST",
+            &format!("{base}/rollback"),
+            &sess,
+            None,
+            json!({ "target_revision": 1, "reason": "revision 2 blocks payroll" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let (_, queue) = h
+        .call("GET", "/api/v1/deployments/queue", &sess, None, Value::Null)
+        .await;
+    assert_eq!(queue["pending_count"], 1);
+    assert_eq!(queue["items"][0]["revision_no"], 3, "{queue}");
+}
+
+#[tokio::test]
+async fn admin_changes_are_audited() {
+    let h = Harness::new();
+    h.user("admin", "Super Admin");
+    let role = h.role("Viewer", &[]);
+    let sess = h.login("admin").await;
+    let id_of = |v: &Value| v["id"].as_str().unwrap().to_owned();
+    let post = |path: &str, body: Value| {
+        let (h, sess, path) = (&h, &sess, path.to_owned());
+        async move { h.call("POST", &path, sess, None, body).await.1 }
+    };
+    let group = id_of(&post("/api/v1/groups", json!({ "name": "Kiosks" })).await);
+    let policy = id_of(&post("/api/v1/policies", json!({ "name": "Kiosks" })).await);
+    let policy_path = format!("/api/v1/policies/{policy}");
+    let doc = json!({ "document": {} });
+    h.call("PUT", &format!("{policy_path}/draft"), &sess, None, doc)
+        .await;
+    post(&format!("{policy_path}/publish"), json!({})).await;
+    let mut deployments = Vec::new();
+    for _ in 0..2 {
+        let body = json!({
+            "items": [{ "policy_id": policy, "revision_no": 1, "previous_revision_no": 1 }],
+            "strategy": { "type": "immediate" },
+        });
+        deployments.push(id_of(&post("/api/v1/deployments", body).await));
+    }
+    h.call("DELETE", &policy_path, &sess, None, Value::Null)
+        .await;
+    let rule_group = id_of(&post("/api/v1/rule-groups", json!({ "name": "Tools" })).await);
+    let rule_group = format!("/api/v1/rule-groups/{rule_group}");
+    let group = format!("/api/v1/groups/{group}");
+    let deploy = |n: usize, op: &str| format!("/api/v1/deployments/{}/{op}", deployments[n]);
+    let none = Value::Null;
+    for (method, path, body, action) in [
+        (
+            "PUT",
+            format!("/api/v1/rbac/roles/{role}"),
+            json!({ "permissions": ["policy.view"] }),
+            "role.update",
+        ),
+        (
+            "PATCH",
+            group.clone(),
+            json!({ "mode": "pass_through" }),
+            "group.update",
+        ),
+        ("DELETE", group, none.clone(), "group.delete"),
+        (
+            "POST",
+            "/api/v1/groups/batch".to_owned(),
+            json!({ "items": [{ "name": "B1" }] }),
+            "group.create",
+        ),
+        (
+            "POST",
+            "/api/v1/groups/batch".to_owned(),
+            json!({ "atomic": true, "items": [{ "name": "B2" }] }),
+            "group.create",
+        ),
+        (
+            "PUT",
+            "/api/v1/assignment-rules".to_owned(),
+            json!({ "rules": [] }),
+            "assignment_rules.replace",
+        ),
+        (
+            "POST",
+            format!("{policy_path}/restore"),
+            none.clone(),
+            "policy.restore",
+        ),
+        (
+            "PUT",
+            rule_group.clone(),
+            json!({ "entries": [] }),
+            "rule_group.update",
+        ),
+        ("DELETE", rule_group, none.clone(), "rule_group.delete"),
+        ("POST", deploy(0, "pause"), none.clone(), "deploy.pause"),
+        ("POST", deploy(0, "resume"), none.clone(), "deploy.resume"),
+        ("POST", deploy(0, "advance"), none.clone(), "deploy.advance"),
+        ("POST", deploy(1, "abort"), none.clone(), "deploy.abort"),
+    ] {
+        let before = h.audit_actions().len();
+        let (st, res) = h.call(method, &path, &sess, None, body).await;
+        assert!(st.is_success(), "{method} {path}: {st} {res}");
+        let new = h.audit_actions().split_off(before);
+        assert_eq!(new, [action], "{method} {path}");
+    }
+    assert!(h.audit_actions().contains(&"rule_group.create".to_owned()));
+}
+
+#[tokio::test]
+async fn failed_logins_are_audited_until_the_lockout() {
+    let h = Harness::new();
+    h.user("admin", "Super Admin");
+    let failures = || {
+        h.audit_actions()
+            .iter()
+            .filter(|a| *a == "admin.login.failure")
+            .count()
+    };
+    for _ in 0..3 * crate::mgmt::auth::MAX_USER_FAILURES {
+        h.send(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "username": "admin", "password": "wrong" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    }
+    // Attempts refused by the lockout are not recorded, so guessing cannot
+    // flood the audit log.
+    assert_eq!(failures(), crate::mgmt::auth::MAX_USER_FAILURES - 1);
+    let log = serde_json::to_string(&h.state.audit.all_for_tenant(&h.root)).unwrap();
+    assert!(!log.contains("wrong"));
+}

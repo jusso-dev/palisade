@@ -1938,3 +1938,15 @@ async fn destinations_route_lists_metrics() {
 fn checkpoint_module_constants() {
     assert_eq!(checkpoint::MAX_PULL_LIMIT, 10_000);
 }
+
+#[test]
+fn records_past_retention_are_dropped_without_a_pull() {
+    let s = SiemExportStore::new(codec(), 1_000, ExportJobStore::default());
+    for t in 0..100 {
+        s.ingest_event("t1", t * 1_000, serde_json::Map::new());
+    }
+    let logs = s.logs();
+    let log = &logs[&("t1".to_owned(), SiemStream::Events)];
+    assert_eq!(log.len(), 2);
+    assert_eq!((log.pruned_through(), log.high_water()), (98, 100));
+}
