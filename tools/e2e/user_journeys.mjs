@@ -955,10 +955,12 @@ async function run() {
         ]) {
           await checkPageWidth(path);
           // IP addresses, versions and short hashes stay on one line.
+          // Skip collapsed `<details>` content: Chromium reports empty `innerText`
+          // for hidden `<details>` children while still computing `offsetHeight`.
           const split = await evalJs(
             cdp,
             `[...document.querySelectorAll(".data-table code.mono")]
-              .filter((c) => c.innerText.length <= 15 && c.offsetHeight > 30)
+              .filter((c) => !c.closest("details:not([open])") && c.innerText.trim().length > 0 && c.innerText.length <= 15 && c.offsetHeight > 30)
               .map((c) => c.innerText).join(", ")`,
           );
           assert(split === "", `${path} splits short values over several lines: ${split}`);
