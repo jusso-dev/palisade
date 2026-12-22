@@ -5,10 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{Html, bidi_ltr_code, el};
+use crate::html::{Html, bidi_ltr_code, el, url_encode};
 use crate::shell::{
-    ConsoleContext, render_app_shell, render_badge, render_can_button, render_pql_bar,
-    render_redacted_lock,
+    ApiAction, ConsoleContext, api_form, form_field, render_api_button, render_app_shell,
+    render_badge, render_empty_row, render_pql_bar, render_query_error, render_redacted_lock,
 };
 
 /// Single execution event row (#137).
@@ -53,6 +53,10 @@ pub struct EventsSearchView {
     pub group_by: String,
     /// Event rows.
     pub rows: Vec<ExecutionEventRow>,
+    /// Why the query was not applied, if it was refused.
+    pub query_error: Option<String>,
+    /// Grouped counts `(field, buckets)` for a grouped or `| stats` query.
+    pub stats: Option<(String, Vec<(String, u64)>)>,
 }
 
 impl Default for EventsSearchView {
@@ -62,6 +66,8 @@ impl Default for EventsSearchView {
             time_range: "24h".to_owned(),
             group_by: "none".to_owned(),
             rows: Vec::new(),
+            query_error: None,
+            stats: None,
         }
     }
 }
@@ -93,14 +99,26 @@ pub fn render_events_page(ctx: &ConsoleContext, view: &EventsSearchView) -> Html
                         .attr("href", "/events/saved-searches")
                         .text(&ctx.t("nav-saved-searches")),
                 )
-                .opt_child(render_can_button(
-                    ctx,
-                    "event.export",
-                    "Export CSV / NDJSON",
-                    "btn",
-                    None,
-                    false,
-                )),
+                .opt_child(ctx.can("event.export").then(|| {
+                    el("a")
+                        .class("btn")
+                        .attr(
+                            "href",
+                            &ctx.link_with_query("/events/export", &[("format", "csv")]),
+                        )
+                        .text("Export CSV")
+                        .build()
+                }))
+                .opt_child(ctx.can("event.export").then(|| {
+                    el("a")
+                        .class("btn")
+                        .attr(
+                            "href",
+                            &ctx.link_with_query("/events/export", &[("format", "ndjson")]),
+                        )
+                        .text("Export NDJSON")
+                        .build()
+                })),
         );
 
     let toolbar = el("div").class("table-toolbar").child(render_pql_bar(
@@ -116,6 +134,7 @@ pub fn render_events_page(ctx: &ConsoleContext, view: &EventsSearchView) -> Html
         let (badge_label, badge_tone) = match ev.decision.as_str() {
             "block" => ("Blocked", "danger"),
             "audit_block" => ("Audit (Would Block)", "warn"),
+            "would_block" => ("Audit (Would Block)", "warn"),
             "simulated_block" => ("Simulated Block", "info"),
             "allow" => ("Allowed", "ok"),
             other => (other, "neutral"),
@@ -152,6 +171,43 @@ pub fn render_events_page(ctx: &ConsoleContext, view: &EventsSearchView) -> Html
         );
     }
 
+    if view.rows.is_empty() {
+        tbody = tbody.child(render_empty_row(11, "No events match."));
+    }
+
+    if let Some((field, buckets)) = &view.stats {
+        let mut rows = el("tbody");
+        for (key, count) in buckets {
+            rows = rows.elem(
+                el("tr")
+                    .elem(el("td").child(bidi_ltr_code(key)))
+                    .elem(el("td").text(&count.to_string())),
+            );
+        }
+        if buckets.is_empty() {
+            rows = rows.child(render_empty_row(2, "No events match."));
+        }
+        let grouped = el("div").class("card").elem(
+            el("div").class("table-wrap").elem(
+                el("table")
+                    .class("data-table")
+                    .elem(
+                        el("thead").elem(
+                            el("tr")
+                                .elem(el("th").text(field))
+                                .elem(el("th").text("Events")),
+                        ),
+                    )
+                    .elem(rows),
+            ),
+        );
+        return render_app_shell(
+            ctx,
+            &ctx.t("events-title"),
+            Html::join(&[header.build(), toolbar.build(), grouped.build()]),
+        );
+    }
+
     let table = el("div").class("card").elem(
         el("div").class("table-wrap").elem(
             el("table")
@@ -179,7 +235,12 @@ pub fn render_events_page(ctx: &ConsoleContext, view: &EventsSearchView) -> Html
     render_app_shell(
         ctx,
         &ctx.t("events-title"),
-        Html::join(&[header.build(), toolbar.build(), table.build()]),
+        Html::join(&[
+            header.build(),
+            toolbar.build(),
+            render_query_error(view.query_error.as_deref()),
+            table.build(),
+        ]),
     )
 }
 
@@ -214,48 +275,18 @@ pub struct EventDetailView {
 /// Renders the Event Detail page with decision trace, ±10m context, and process tree (#137).
 #[must_use]
 pub fn render_event_detail_page(ctx: &ConsoleContext, view: &EventDetailView) -> Html {
-    let header = el("div")
-        .class("page-header")
-        .elem(
-            el("div")
-                .elem(
-                    el("h1")
-                        .class("page-title")
-                        .text(&format!("Event {}", view.event.id)),
-                )
-                .elem(el("p").class("page-subtitle").text(&format!(
-                    "{} · {} · {}",
-                    view.event.computer, view.event.user, view.event.timestamp
-                ))),
-        )
-        .elem(
-            el("div")
-                .class("btn-group")
-                .opt_child(render_can_button(
-                    ctx,
-                    "policy.edit_draft",
-                    "Create Allow Rule",
-                    "btn btn-primary",
-                    None,
-                    false,
-                ))
-                .opt_child(render_can_button(
-                    ctx,
-                    "blocklist.manage",
-                    "Add to Blocklist",
-                    "btn btn-danger",
-                    None,
-                    false,
-                ))
-                .opt_child(render_can_button(
-                    ctx,
-                    "file.upload_request",
-                    "Request File Upload",
-                    "btn",
-                    None,
-                    false,
-                )),
-        );
+    let header = el("div").class("page-header").elem(
+        el("div")
+            .elem(
+                el("h1")
+                    .class("page-title")
+                    .text(&format!("Event {}", view.event.id)),
+            )
+            .elem(el("p").class("page-subtitle").text(&format!(
+                "{} · {} · {}",
+                view.event.computer, view.event.user, view.event.timestamp
+            ))),
+    );
 
     let cmdline_dd = if ctx.can("event.view_command_line") {
         el("dd").child(bidi_ltr_code(
@@ -280,6 +311,10 @@ pub fn render_event_detail_page(ctx: &ConsoleContext, view: &EventDetailView) ->
         );
     }
 
+    if view.process_tree.is_empty() {
+        tree_ul = tree_ul.elem(el("li").text("No process lineage was recorded for this event."));
+    }
+
     let mut ctx_rows = el("tbody");
     for (ts, proc_name, dec) in &view.context_window_events {
         ctx_rows = ctx_rows.elem(
@@ -288,6 +323,13 @@ pub fn render_event_detail_page(ctx: &ConsoleContext, view: &EventDetailView) ->
                 .elem(el("td").text(proc_name))
                 .elem(el("td").child(render_badge(dec, "neutral"))),
         );
+    }
+
+    if view.context_window_events.is_empty() {
+        ctx_rows = ctx_rows.child(render_empty_row(
+            3,
+            "No other events from this computer in the window.",
+        ));
     }
 
     let content = Html::join(&[
@@ -308,6 +350,20 @@ pub fn render_event_detail_page(ctx: &ConsoleContext, view: &EventDetailView) ->
                             .elem(el("dd").child(bidi_ltr_code(&view.event.file)))
                             .elem(el("dt").text("SHA-256"))
                             .elem(el("dd").child(bidi_ltr_code(&view.event.sha256)))
+                            .elem(el("dt").text("Decision"))
+                            .elem(el("dd").text(&format!(
+                                "{} ({} mode)",
+                                view.event.decision, view.event.mode
+                            )))
+                            .elem(el("dt").text("Publisher"))
+                            .elem(el("dd").text(&view.event.publisher))
+                            .elem(el("dt").text("Parent Process"))
+                            .elem(el("dd").text(&view.event.parent))
+                            .elem(el("dt").text("Matched Rule"))
+                            .elem(el("dd").text(&format!(
+                                "{} (policy {})",
+                                view.event.rule, view.event.policy_revision
+                            )))
                             .elem(el("dt").text("Command Line"))
                             .elem(cmdline_dd),
                     )
@@ -374,59 +430,38 @@ pub struct SavedSearchRow {
 pub fn render_admin_audit_page(
     ctx: &ConsoleContext,
     pql_query: &str,
+    query_error: Option<&str>,
     chain_verified: bool,
     chain_summary: &str,
     entries: &[AdminAuditRow],
     saved_searches: &[SavedSearchRow],
 ) -> Html {
-    let header = el("div")
-        .class("page-header")
-        .elem(
-            el("div")
-                .elem(
-                    el("h1")
-                        .class("page-title")
-                        .text(&ctx.t("events-audit-title")),
-                )
-                .elem(
-                    el("p")
-                        .class("page-subtitle")
-                        .child(render_badge(
-                            if chain_verified {
-                                "Hash Chain Verified"
-                            } else {
-                                "Chain Integrity Alert"
-                            },
-                            if chain_verified { "ok" } else { "danger" },
-                        ))
-                        .text(&format!(" {chain_summary}")),
-                ),
-        )
-        .elem(
-            el("div")
-                .class("btn-group")
-                .opt_child(render_can_button(
-                    ctx,
-                    "audit.verify_chain",
-                    "Verify Hash Chain",
-                    "btn btn-primary",
-                    None,
-                    false,
-                ))
-                .opt_child(render_can_button(
-                    ctx,
-                    "audit.export",
-                    "Export Signed Audit",
-                    "btn",
-                    None,
-                    false,
-                )),
-        );
+    let header = el("div").class("page-header").elem(
+        el("div")
+            .elem(
+                el("h1")
+                    .class("page-title")
+                    .text(&ctx.t("events-audit-title")),
+            )
+            .elem(
+                el("p")
+                    .class("page-subtitle")
+                    .child(render_badge(
+                        if chain_verified {
+                            "Hash Chain Verified"
+                        } else {
+                            "Chain Integrity Alert"
+                        },
+                        if chain_verified { "ok" } else { "danger" },
+                    ))
+                    .text(&format!(" {chain_summary}")),
+            ),
+    );
 
     let toolbar = el("div").class("table-toolbar").child(render_pql_bar(
         "/events/audit",
         pql_query,
-        "action startswith \"policy.\" AND actor = \"admin@example.com\"",
+        "category = \"policy\" AND outcome = \"success\"",
         None,
         None,
     ));
@@ -461,7 +496,14 @@ pub fn render_admin_audit_page(
         );
     }
 
+    if entries.is_empty() {
+        tbody = tbody.child(render_empty_row(8, "No audit entries match."));
+    }
+
     let mut saved_ul = el("ul");
+    if saved_searches.is_empty() {
+        saved_ul = saved_ul.elem(el("li").text("No saved searches."));
+    }
     for s in saved_searches {
         saved_ul = saved_ul.elem(
             el("li")
@@ -476,6 +518,7 @@ pub fn render_admin_audit_page(
     let content = Html::join(&[
         header.build(),
         toolbar.build(),
+        render_query_error(query_error),
         el("section")
             .class("card")
             .elem(
@@ -511,4 +554,96 @@ pub fn render_admin_audit_page(
     ]);
 
     render_app_shell(ctx, &ctx.t("events-audit-title"), content)
+}
+
+/// Renders the Saved Searches page: run, delete and create (#132).
+#[must_use]
+pub fn render_saved_searches_page(
+    ctx: &ConsoleContext,
+    searches: &[(String, SavedSearchRow)],
+) -> Html {
+    let can_manage = ctx.can("event.saved_search_manage");
+    let mut tbody = el("tbody");
+    for (id, s) in searches {
+        tbody = tbody.elem(
+            el("tr")
+                .elem(
+                    el("td").elem(
+                        el("a")
+                            .attr("href", &format!("/events?pql={}", url_encode(&s.pql)))
+                            .text(&s.name),
+                    ),
+                )
+                .elem(el("td").child(bidi_ltr_code(&s.pql)))
+                .elem(el("td").child(render_badge(&s.scope, "neutral")))
+                .elem(el("td").opt_child(render_api_button(
+                    ctx,
+                    "event.saved_search_manage",
+                    &ApiAction {
+                        label: "Delete",
+                        class: "btn btn-danger",
+                        method: "DELETE",
+                        path: &format!("/api/v1/saved-searches/{}", url_encode(id)),
+                        body: "",
+                        reason_field: None,
+                        done: "Saved search deleted",
+                    },
+                ))),
+        );
+    }
+    if searches.is_empty() {
+        tbody = tbody.child(render_empty_row(4, "No saved searches yet."));
+    }
+    let list = el("section")
+        .class("card")
+        .elem(
+            el("h1")
+                .class("card-title")
+                .text(&ctx.t("events-saved-title")),
+        )
+        .elem(
+            el("div").class("table-wrap").elem(
+                el("table")
+                    .class("data-table")
+                    .elem(
+                        el("thead").elem(
+                            el("tr")
+                                .elem(el("th").text("Name"))
+                                .elem(el("th").text("Query"))
+                                .elem(el("th").text("Visibility"))
+                                .elem(el("th").text("Action")),
+                        ),
+                    )
+                    .elem(tbody),
+            ),
+        );
+    let create = can_manage.then(|| {
+        el("section")
+            .class("card")
+            .elem(el("h2").class("card-title").text("New saved search"))
+            .elem(
+                api_form("POST", "/api/v1/saved-searches", "Search saved")
+                    .attr("data-api-body", "{\"domain\":\"event\"}")
+                    .child(form_field("Name", "name", "", true))
+                    .child(form_field("PQL query", "query_text", "", true))
+                    .elem(
+                        el("label")
+                            .class("check")
+                            .elem(el("input").attr("type", "checkbox").attr("name", "shared"))
+                            .text("Share with everyone in this tenant"),
+                    )
+                    .elem(
+                        el("button")
+                            .class("btn btn-primary")
+                            .attr("type", "submit")
+                            .text("Save search"),
+                    ),
+            )
+            .build()
+    });
+    render_app_shell(
+        ctx,
+        &ctx.t("events-saved-title"),
+        Html::join(&[list.build(), create.unwrap_or_default()]),
+    )
 }

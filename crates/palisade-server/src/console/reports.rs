@@ -53,7 +53,7 @@ fn is_server(c: &ManagedComputer) -> bool {
     matches!(c.machine_type.as_str(), "server" | "dc")
 }
 
-fn is_internet_facing(c: &ManagedComputer) -> bool {
+pub(super) fn is_internet_facing(c: &ManagedComputer) -> bool {
     c.tags
         .iter()
         .any(|t| t.eq_ignore_ascii_case(INTERNET_FACING_TAG))
@@ -88,7 +88,7 @@ struct RecentEvent {
     file_key: String,
 }
 
-fn str_field<'a>(item: &'a Value, keys: &[&str]) -> &'a str {
+pub(super) fn str_field<'a>(item: &'a Value, keys: &[&str]) -> &'a str {
     keys.iter()
         .find_map(|k| {
             item.get(*k)
@@ -109,7 +109,7 @@ fn classify_event(item: &Value) -> Option<RecentEvent> {
     let kind = match decision.as_str() {
         "block" | "blocked" | "deny" | "denied" if audit_mode => EventKind::WouldBlock,
         "block" | "blocked" | "deny" | "denied" => EventKind::Blocked,
-        "would_block" | "audited" | "audit" => EventKind::WouldBlock,
+        "would_block" | "audit_block" | "audited" | "audit" => EventKind::WouldBlock,
         _ => EventKind::Allowed,
     };
     Some(RecentEvent {
@@ -124,19 +124,154 @@ fn classify_event(item: &Value) -> Option<RecentEvent> {
     })
 }
 
-/// Events from the last `days` days, unredacted fields not needed.
-fn recent_events(state: &MgmtState, principal: &Principal, days: i64) -> Vec<RecentEvent> {
-    let query = format!("time >= -{days}d");
+/// Redacted event records from the last `days` days.
+fn recent_items(state: &MgmtState, principal: &Principal, days: i64) -> Vec<Value> {
     state
         .events
         .search(
             &principal.acting_tenant,
-            &query,
+            &format!("time >= -{days}d"),
             &principal.permissions,
             state.now_secs(),
         )
-        .map(|r| r.items.iter().filter_map(classify_event).collect())
+        .map(|r| r.items)
         .unwrap_or_default()
+}
+
+/// Events from one computer in the last 30 days, matched on its lowercase hostname.
+pub(super) fn events_for_host(state: &MgmtState, principal: &Principal, host: &str) -> Vec<Value> {
+    recent_items(state, principal, 30)
+        .into_iter()
+        .filter(|i| str_field(i, &["computer", "hostname"]).eq_ignore_ascii_case(host))
+        .collect()
+}
+
+/// What one computer's events say about it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HostActivity {
+    /// Time of its latest event in the last 30 days, in Unix seconds.
+    pub(super) last_seen_secs: i64,
+    /// Enforced blocks in the last 24 hours.
+    pub(super) blocks_24h: u64,
+}
+
+/// Activity by lowercase hostname. Agents' check-ins are not kept by the
+/// management store, so the latest event is the only evidence of life here.
+pub(super) fn host_activity(
+    state: &MgmtState,
+    principal: &Principal,
+) -> BTreeMap<String, HostActivity> {
+    let day_ago = state.now_secs() - DAY;
+    let mut out: BTreeMap<String, HostActivity> = BTreeMap::new();
+    for e in recent_events(state, principal, 30) {
+        let entry = out.entry(e.computer.to_ascii_lowercase()).or_default();
+        entry.last_seen_secs = entry.last_seen_secs.max(e.at_secs);
+        if e.kind == EventKind::Blocked && e.at_secs >= day_ago {
+            entry.blocks_24h = entry.blocks_24h.saturating_add(1);
+        }
+    }
+    out
+}
+
+/// Events matched per rule in the last 7 days.
+pub(super) fn rule_hit_counts(state: &MgmtState, principal: &Principal) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for item in recent_items(state, principal, 7) {
+        let rule = str_field(&item, &["rule.id", "rule_id", "rule"]);
+        if !rule.is_empty() {
+            *out.entry(rule.to_owned()).or_insert(0) += 1;
+        }
+    }
+    out
+}
+
+/// The dashboard's 24-hour activity figures.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DayActivity {
+    pub(super) blocks: u64,
+    pub(super) would_block: u64,
+    pub(super) active_hosts: u64,
+    pub(super) new_unsigned: u64,
+    pub(super) new_unsigned_servers: u64,
+    pub(super) files: Vec<(String, u64)>,
+    pub(super) rules: Vec<(String, u64)>,
+    pub(super) hosts: Vec<(String, u64)>,
+}
+
+/// Top five entries of a count map, largest first.
+fn top_five(map: BTreeMap<String, u64>) -> Vec<(String, u64)> {
+    let mut rows: Vec<(String, u64)> = map.into_iter().filter(|(k, _)| !k.is_empty()).collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    rows.truncate(5);
+    rows
+}
+
+/// Summarises the last 24 hours. A file is new when none of the last 30
+/// days' events before the window mention it. `servers` holds lowercase hostnames.
+pub(super) fn day_activity(
+    state: &MgmtState,
+    principal: &Principal,
+    servers: &BTreeSet<String>,
+) -> DayActivity {
+    let day_ago = state.now_secs() - DAY;
+    let mut out = DayActivity::default();
+    let (mut files, mut rules, mut hosts) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let mut active = BTreeSet::new();
+    let mut known = BTreeSet::new();
+    let mut unsigned: BTreeMap<String, bool> = BTreeMap::new();
+    for item in recent_items(state, principal, 30) {
+        let Some(event) = classify_event(&item) else {
+            continue;
+        };
+        let host = event.computer.to_ascii_lowercase();
+        if event.at_secs < day_ago {
+            known.insert(event.file_key);
+            continue;
+        }
+        active.insert(host.clone());
+        let is_unsigned = item
+            .get("file.signed")
+            .or_else(|| item.get("signed"))
+            .and_then(Value::as_bool)
+            .map_or_else(
+                || {
+                    str_field(&item, &["publisher", "file.publisher"])
+                        .eq_ignore_ascii_case("unsigned")
+                },
+                |signed| !signed,
+            );
+        if is_unsigned && !event.file_key.is_empty() {
+            *unsigned.entry(event.file_key.clone()).or_default() |= servers.contains(&host);
+        }
+        match event.kind {
+            EventKind::Allowed => {}
+            EventKind::WouldBlock => out.would_block += 1,
+            EventKind::Blocked => {
+                out.blocks += 1;
+                let file = str_field(&item, &["file", "file.name", "file.path"]);
+                *files.entry(file.to_owned()).or_insert(0) += 1;
+                let rule = str_field(&item, &["rule", "rule.id", "rule_id"]);
+                *rules.entry(rule.to_owned()).or_insert(0) += 1;
+                *hosts.entry(event.computer).or_insert(0) += 1;
+            }
+        }
+    }
+    unsigned.retain(|file, _| !known.contains(file));
+    out.new_unsigned = count(unsigned.iter());
+    out.new_unsigned_servers = count(unsigned.values().filter(|on_server| **on_server));
+    out.active_hosts = count(active.iter());
+    out.files = top_five(files);
+    out.rules = top_five(rules);
+    out.hosts = top_five(hosts);
+    out
+}
+
+/// Events from the last `days` days, unredacted fields not needed.
+fn recent_events(state: &MgmtState, principal: &Principal, days: i64) -> Vec<RecentEvent> {
+    recent_items(state, principal, days)
+        .iter()
+        .filter_map(classify_event)
+        .collect()
 }
 
 // ============================================================================
@@ -433,7 +568,7 @@ fn unevaluated(ism_id: &str, title: &str, level: u8) -> ControlRow {
     }
 }
 
-fn build_e8(state: &MgmtState, principal: &Principal) -> E8PostureView {
+pub(super) fn build_e8(state: &MgmtState, principal: &Principal) -> E8PostureView {
     let tid = &principal.acting_tenant;
     let now = state.now_rfc3339();
     let computers = state.groups.list_computers(tid);
@@ -731,8 +866,11 @@ macro_rules! report_handler {
                 &$state,
                 &headers,
                 tab.path(),
+                raw_q.as_deref(),
                 tab.required_permission(),
-            ) {
+            )
+            .await
+            {
                 Ok(p) => p,
                 Err(r) => return r,
             };

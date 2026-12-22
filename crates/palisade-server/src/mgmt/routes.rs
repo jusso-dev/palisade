@@ -3799,7 +3799,7 @@ async fn authorize_list_request(
 
 /// Authorizes an object-scoped endpoint where the target object's ID is in the
 /// URL path (`group_id`, `policy_id`, or `rule_group_id`).
-async fn authorize_object_request(
+pub(crate) async fn authorize_object_request(
     state: &MgmtState,
     headers: &HeaderMap,
     method: &Method,
@@ -4023,7 +4023,7 @@ pub(crate) async fn audit_action_required(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn audit_action(
+pub(crate) async fn audit_action(
     state: &MgmtState,
     principal: &Principal,
     headers: &HeaderMap,
@@ -7310,7 +7310,7 @@ struct SaveDraftRequest {
     keep_lock: bool,
 }
 
-async fn policies_save_draft(
+pub(crate) async fn policies_save_draft(
     State(state): State<MgmtState>,
     headers: HeaderMap,
     Path(id): Path<String>,

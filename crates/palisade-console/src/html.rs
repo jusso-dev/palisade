@@ -162,7 +162,8 @@ pub fn sanitize_href(url: &str) -> Option<&str> {
     if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    if trimmed.starts_with("//") {
+    // Browsers read `\` as `/`, so `/\host` is protocol-relative too.
+    if trimmed.starts_with("//") || trimmed.starts_with("/\\") {
         return None;
     }
     if trimmed.starts_with('/') || trimmed.starts_with('?') || trimmed.starts_with('#') {

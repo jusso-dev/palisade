@@ -946,3 +946,69 @@ details > summary {
     display: block;
   }
 }
+
+/* Toasts, API forms and live result boxes */
+#palisade-toast-region {
+  position: fixed;
+  inset-block-end: 20px;
+  inset-inline-end: 20px;
+  display: grid;
+  gap: 8px;
+  max-width: min(420px, calc(100vw - 40px));
+  z-index: 950;
+}
+
+#palisade-toast-region .badge {
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  white-space: normal;
+}
+
+.form-grid {
+  display: grid;
+  gap: 10px;
+  max-width: 560px;
+}
+
+.form-grid label {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.form-grid label.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 400;
+}
+
+.form-note {
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+
+.form-error {
+  background: var(--status-danger-bg);
+  color: var(--status-danger-fg);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+}
+
+.form-error[hidden],
+.api-result[hidden] {
+  display: none;
+}
+
+.empty-cell {
+  color: var(--fg-muted);
+  text-align: center;
+  padding: 20px;
+}
+
+[aria-busy="true"] {
+  opacity: 0.6;
+  cursor: progress;
+}

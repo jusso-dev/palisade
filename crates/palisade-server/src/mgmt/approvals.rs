@@ -730,7 +730,7 @@ fn map_op_error(err: ApprovalOpError) -> Response {
     }
 }
 
-fn sla_for_request(req: &ApprovalRequest, now_secs: i64) -> SlaState {
+pub(crate) fn sla_for_request(req: &ApprovalRequest, now_secs: i64) -> SlaState {
     let policy = SlaPolicy::default();
     let cal = BusinessCalendar::always_on_utc();
     compute_sla_state(

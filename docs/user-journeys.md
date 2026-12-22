@@ -18,6 +18,8 @@ node tools/e2e/user_journeys.mjs \
   --username e2e-admin
 ```
 
+`run-local.sh` also passes `--write-journeys`, which approves a request, creates, edits, publishes and deploys a policy, and revokes an exception by clicking through the console. Leave that flag out when the target is a server you care about. The suite always follows every link the console shows, and fails on a dead link, a content security policy violation or a sideways-scrolling page on a phone-sized screen.
+
 ---
 
 ## Journey 1: Unauthenticated Guard, Strict Security Headers & Sign-In

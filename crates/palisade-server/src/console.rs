@@ -26,15 +26,15 @@ use palisade_console::html::{Html, el};
 use palisade_console::i18n::LocaleCatalogue;
 use palisade_console::messages::{MessageTemplate, MessageType, PreviewScenario};
 use palisade_console::pages::approvals::{
-    ApprovalQueueTab, ApprovalRequestRow, ApprovalsView, ExceptionOverrideRow,
+    ApprovalQueueTab, ApprovalRequestRow, ApprovalsSection, ApprovalsView, ExceptionOverrideRow,
     render_approvals_page,
 };
 use palisade_console::pages::computers::{
     ComputerRow, ComputersListView, render_computers_list_page,
 };
-use palisade_console::pages::dashboard::{DashboardView, render_dashboard_page};
+use palisade_console::pages::dashboard::{DashboardView, RankedCount, render_dashboard_page};
 use palisade_console::pages::events::{EventsSearchView, ExecutionEventRow, render_events_page};
-use palisade_console::pages::files::{FileRow, render_files_list_page};
+use palisade_console::pages::files::render_files_list_page;
 use palisade_console::pages::login::{LoginView, render_login_page};
 use palisade_console::pages::osquery::{
     LiveQueryRow, NodeResultView, OsqueryNodeRow, OsqueryView, QueryResultView, SavedQueryRow,
@@ -48,8 +48,13 @@ use palisade_console::pages::settings::{
 };
 use palisade_console::shell::{
     Breadcrumb, ConsoleContext, ConsoleTheme, TenantNode, render_app_shell, render_badge,
+    render_error_page,
 };
-use palisade_proto::approvals::RequestStatus;
+use palisade_policy::exceptions::register::ExceptionStatus;
+use palisade_policy::exceptions::windows::WindowStatus;
+use palisade_policy::static_lint::LintReport;
+use palisade_proto::approvals::governance::SlaState;
+use palisade_proto::approvals::{ApprovalRequest, RequestStatus};
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
@@ -57,6 +62,7 @@ use tokio_stream::Stream;
 
 use crate::mgmt::MgmtState;
 use crate::mgmt::api::{IndicatorState, evaluate_server_health};
+use crate::mgmt::approvals::sla_for_request;
 use crate::mgmt::audit::{
     ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
 };
@@ -64,16 +70,26 @@ use crate::mgmt::auth::{
     CSRF_COOKIE_NAME, CSRF_HEADER_NAME, Principal, SESSION_COOKIE_NAME, clear_cookie, ct_eq,
     extract_cookie_from_headers, format_csrf_cookie, format_session_cookie, random_token_256,
 };
-use crate::mgmt::groups::EnforcementMode;
+use crate::mgmt::deploy::DeploymentState;
+use crate::mgmt::groups::{EnforcementMode, ManagedComputer};
+use crate::mgmt::m2_controls::{
+    MaintenanceWindowRecord, OverrideCodeGrantRecord, OverrideCodeStatus,
+};
+use crate::mgmt::policy_lifecycle::{DraftStatus, ManagedPolicy};
+use crate::mgmt::pql::PqlDomain;
 use crate::mgmt::routes::{
-    RouteAccess, authorize_request, client_ip_from_headers, next_id_or_500, parse_query_map,
-    problem_resp, request_id_from_headers, resolve_client_ip_middleware, resolve_principal,
-    user_agent_from_headers,
+    RouteAccess, audit_action, authorize_request, client_ip_from_headers, next_id_or_500,
+    parse_query_map, problem_resp, request_id_from_headers, resolve_client_ip_middleware,
+    resolve_principal, user_agent_from_headers,
 };
 
-/// Cookie name used for pre-login double-submit CSRF verification on `POST /login`.
+mod pages;
 mod reports;
 
+/// Cookie holding the tenant selected with the console's tenant switcher.
+const TENANT_COOKIE: &str = "__Host-palisade_tenant";
+
+/// Cookie name used for pre-login double-submit CSRF verification on `POST /login`.
 const LOGIN_CSRF_COOKIE: &str = "palisade_login_csrf";
 
 /// Mounts all server-rendered `palisade-console` HTML pages and hashed static
@@ -84,13 +100,40 @@ pub fn router(state: MgmtState) -> Router {
         .route("/login", get(console_login_get).post(console_login_post))
         .route("/logout", post(console_logout_post))
         .route("/dashboard", get(console_dashboard))
+        .route("/tenant", post(pages::console_tenant_post))
+        .route("/tenant/reset", get(pages::console_tenant_reset))
+        .route("/live/summary", get(pages::console_live_summary))
+        .route("/search", get(pages::console_search))
         .route("/computers", get(console_computers))
+        .route("/computers/groups", get(pages::console_groups))
+        .route("/computers/assignment-rules", get(pages::console_groups))
+        .route("/computers/{id}", get(pages::console_computer_detail))
         .route("/policies", get(console_policies))
+        .route("/policies/rule-groups", get(pages::console_policy_feeds))
+        .route("/policies/blocklists", get(pages::console_policy_feeds))
+        .route("/policies/deployments", get(pages::console_policy_feeds))
+        .route("/policies/messages", get(pages::console_policy_messages))
+        .route("/policies/{id}", get(pages::console_policy_detail))
+        .route("/policies/{id}/rules", post(pages::console_policy_add_rule))
         .route("/files", get(console_files))
+        .route("/files/publishers", get(pages::console_publishers))
+        .route("/files/applications", get(pages::console_publishers))
+        .route("/files/{sha}", get(pages::console_file_detail))
         .route("/osquery", get(console_osquery))
         .route("/osquery/run", post(console_osquery_run))
         .route("/events", get(console_events))
+        .route("/events/export", get(pages::console_events_export))
+        .route("/events/audit", get(pages::console_admin_audit))
+        .route("/events/saved-searches", get(pages::console_saved_searches))
+        .route("/events/{id}", get(pages::console_event_detail))
         .route("/approvals", get(console_approvals))
+        .route("/approvals/exceptions", get(pages::console_exceptions))
+        .route(
+            "/approvals/challenge-response",
+            get(pages::console_challenge_response),
+        )
+        .route("/approvals/catalogue", get(pages::console_catalogue))
+        .route("/approvals/{number}", get(pages::console_approval_detail))
         .route("/settings", get(console_settings))
         .route("/messages", get(console_messages))
         .route("/branding", get(console_branding))
@@ -174,26 +217,102 @@ fn extract_csrf_cookie(headers: &HeaderMap) -> String {
         .to_owned()
 }
 
-#[allow(clippy::result_large_err)]
-fn require_console_page(
+/// Adds the tenant chosen in the switcher as the API's tenant header, so
+/// console pages and the management API resolve and check it the same way.
+fn with_selected_tenant(headers: &HeaderMap) -> HeaderMap {
+    let mut out = headers.clone();
+    if !out.contains_key("palisade-tenant")
+        && !out.contains_key("x-palisade-tenant")
+        && let Some(v) = extract_cookie_from_headers(headers, TENANT_COOKIE)
+            .filter(|v| !v.is_empty())
+            .and_then(|v| HeaderValue::from_str(v).ok())
+    {
+        out.insert("palisade-tenant", v);
+    }
+    out
+}
+
+/// `Set-Cookie` value selecting `tenant`, or clearing the selection.
+fn tenant_cookie(tenant: Option<&str>) -> String {
+    tenant.map_or_else(
+        || clear_cookie(TENANT_COOKIE),
+        |t| format!("{TENANT_COOKIE}={t}; Path=/; Secure; HttpOnly; SameSite=Strict"),
+    )
+}
+
+/// Renders an HTML error page for a console request.
+fn console_error(
+    state: &MgmtState,
+    headers: &HeaderMap,
+    status: StatusCode,
+    title: &str,
+    detail: &str,
+) -> Response {
+    let ctx = build_unauthenticated_context(state, extract_csrf_cookie(headers));
+    let back = if extract_cookie_from_headers(headers, TENANT_COOKIE).is_some_and(|v| !v.is_empty())
+    {
+        ("/tenant/reset", "Back to your own tenant")
+    } else {
+        ("/dashboard", "Back to dashboard")
+    };
+    html_response(status, render_error_page(&ctx, title, detail, back))
+}
+
+/// Turns an API refusal into a sign-in redirect or an HTML error page.
+fn console_denied(
     state: &MgmtState,
     headers: &HeaderMap,
     path: &str,
+    raw_q: Option<&str>,
+    refused: Response,
+) -> Response {
+    let status = refused.status();
+    if status == StatusCode::UNAUTHORIZED {
+        let target = match raw_q.filter(|q| !q.is_empty()) {
+            Some(q) => format!("{path}?{q}"),
+            None => path.to_owned(),
+        };
+        let next = palisade_console::html::url_encode(&target).replace("%2F", "/");
+        return Redirect::to(&format!("/login?next={next}")).into_response();
+    }
+    let problem = refused.extensions().get::<crate::problem::Problem>();
+    let mut res = console_error(
+        state,
+        headers,
+        status,
+        problem.map_or("Request refused", |p| p.title),
+        problem.map_or("The server refused this request.", |p| p.detail.as_str()),
+    );
+    if let Some(v) = refused.headers().get(header::RETRY_AFTER) {
+        res.headers_mut().insert(header::RETRY_AFTER, v.clone());
+    }
+    res
+}
+
+/// Authorises a console page exactly as the management API authorises a
+/// route: rate limit, session, selected tenant, tenant network policy,
+/// support access and role scope. Pages show tenant-wide data, so a role
+/// scoped to single groups or policies does not open them.
+#[allow(clippy::result_large_err)]
+async fn require_console_page(
+    state: &MgmtState,
+    headers: &HeaderMap,
+    path: &str,
+    raw_q: Option<&str>,
     required_perm: &'static str,
 ) -> Result<Principal, Response> {
-    let Some(principal) = try_authenticate_console(state, headers) else {
-        let location = format!("/login?next={path}");
-        return Err(Redirect::to(&location).into_response());
-    };
-    if !principal.permissions.contains(required_perm) {
-        return Err(problem_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Forbidden",
-            format!("missing required permission '{required_perm}'"),
-        ));
-    }
-    Ok(principal)
+    authorize_request(
+        state,
+        &with_selected_tenant(headers),
+        &Method::GET,
+        RouteAccess::Permission {
+            perm: required_perm,
+            step_up: false,
+        },
+        None,
+    )
+    .await
+    .map_err(|r| console_denied(state, headers, path, raw_q, *r))
 }
 
 fn build_console_context(
@@ -218,6 +337,17 @@ fn build_console_context(
         .tenants
         .list(Some(&principal.home_tenant), true)
         .into_iter()
+        .filter(|t| {
+            t.id == principal.home_tenant
+                || t.id == principal.acting_tenant
+                || principal.permissions.contains("tenant.impersonate")
+                || state.rbac.principal_has_binding_in_tenant(
+                    &principal.id,
+                    &t.id,
+                    &state.tenants.ancestors_of(&t.id),
+                    state.now_secs(),
+                )
+        })
         .map(|t| TenantNode {
             id: t.id,
             name: t.display_name,
@@ -271,13 +401,18 @@ fn build_console_context(
         role_name: if principal.is_instance_operator {
             "Instance Operator".to_owned()
         } else {
-            "Console User".to_owned()
+            role_names(state, &principal.id)
         },
         permissions: perms,
         active_tenant_id: tenant_id.clone(),
         active_tenant_name: tenant_name,
         tenant_tree,
-        impersonating_tenant: principal.on_behalf_of_tenant.clone(),
+        impersonating_tenant: principal.on_behalf_of_tenant.as_ref().map(|id| {
+            state
+                .tenants
+                .get(id)
+                .map_or_else(|| id.clone(), |t| t.display_name)
+        }),
         lockdown_banner,
         data_classification_banner: data_label,
         locale,
@@ -294,6 +429,26 @@ fn build_console_context(
         current_path: current_path.to_owned(),
         query_params,
         breadcrumbs,
+    }
+}
+
+/// The roles bound to a principal, for display.
+fn role_names(state: &MgmtState, principal_id: &str) -> String {
+    let names: BTreeSet<String> = state
+        .rbac
+        .bindings_for_principal(principal_id)
+        .into_iter()
+        .map(|b| {
+            state
+                .rbac
+                .get_role(&b.role_id)
+                .map_or(b.role_id, |r| r.name)
+        })
+        .collect();
+    if names.is_empty() {
+        "No role".to_owned()
+    } else {
+        names.into_iter().collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -328,13 +483,16 @@ fn build_unauthenticated_context(state: &MgmtState, csrf_token: String) -> Conso
     }
 }
 
+/// A same-origin path to return to after sign-in. Browsers read `\\` as `/`
+/// and drop tabs and newlines, so `/\\host` and `/<tab>/host` leave the site
+/// just as `//host` does.
 fn safe_next_path(raw: Option<&str>) -> String {
     match raw.map(str::trim) {
         Some(p)
             if p.starts_with('/')
                 && !p.starts_with("//")
-                && !p.contains('\r')
-                && !p.contains('\n') =>
+                && !p.contains('\\')
+                && !p.chars().any(char::is_control) =>
         {
             p.to_owned()
         }
@@ -367,7 +525,11 @@ async fn console_login_get(
     let existing_csrf = extract_cookie_from_headers(&headers, LOGIN_CSRF_COOKIE).map(str::to_owned);
     let csrf_token = match existing_csrf {
         Some(t) if !t.is_empty() => t,
-        _ => random_token_256().unwrap_or_else(|_| "fallback-csrf-token".to_owned()),
+        _ => match random_token_256() {
+            Ok(t) => t,
+            // Without randomness a token would be guessable: refuse instead.
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
     };
     let ctx = build_unauthenticated_context(&state, csrf_token.clone());
     let view = LoginView {
@@ -509,8 +671,10 @@ async fn console_login_post(
             {
                 res.headers_mut().append(header::SET_COOKIE, v);
             }
-            if let Ok(v) = HeaderValue::from_str(&clear_cookie(LOGIN_CSRF_COOKIE)) {
-                res.headers_mut().append(header::SET_COOKIE, v);
+            for name in [LOGIN_CSRF_COOKIE, TENANT_COOKIE] {
+                if let Ok(v) = HeaderValue::from_str(&clear_cookie(name)) {
+                    res.headers_mut().append(header::SET_COOKIE, v);
+                }
             }
             res
         }
@@ -584,8 +748,10 @@ async fn console_logout_post(
     if let Ok(v) = HeaderValue::from_str(&clear_cookie(SESSION_COOKIE_NAME)) {
         res.headers_mut().append(header::SET_COOKIE, v);
     }
-    if let Ok(v) = HeaderValue::from_str(&clear_cookie(CSRF_COOKIE_NAME)) {
-        res.headers_mut().append(header::SET_COOKIE, v);
+    for name in [CSRF_COOKIE_NAME, TENANT_COOKIE] {
+        if let Ok(v) = HeaderValue::from_str(&clear_cookie(name)) {
+            res.headers_mut().append(header::SET_COOKIE, v);
+        }
     }
     res
 }
@@ -599,7 +765,15 @@ async fn console_dashboard(
     headers: HeaderMap,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    let principal = match require_console_page(&state, &headers, "/dashboard", "tenant.view") {
+    let principal = match require_console_page(
+        &state,
+        &headers,
+        "/dashboard",
+        raw_q.as_deref(),
+        "tenant.view",
+    )
+    .await
+    {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -641,12 +815,129 @@ async fn console_dashboard(
     let other_servers = total_computers.saturating_sub(workstations);
     let pending_requests = u64::try_from(state.approvals.count_open(tid)).unwrap_or(0);
     let pending_deploys = u64::try_from(state.deploy.list_pending(tid).len()).unwrap_or(0);
-    let active_rollouts = u64::try_from(state.deploy.list_deployments(tid).len()).unwrap_or(0);
-    let active_windows_and_overrides = u64::try_from(
-        state.m2_controls.list_windows(tid).len()
-            + state.m2_controls.list_override_grants(tid).len(),
-    )
-    .unwrap_or(0);
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let now = state.now_secs();
+    let active_rollouts = count(
+        state
+            .deploy
+            .list_deployments(tid)
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.state,
+                    DeploymentState::Queued | DeploymentState::InProgress | DeploymentState::Paused
+                )
+            })
+            .count(),
+    );
+    let active_windows_and_overrides = count(
+        state
+            .m2_controls
+            .list_windows(tid)
+            .iter()
+            .filter(|w| window_open(w))
+            .count()
+            + state
+                .m2_controls
+                .list_override_grants(tid)
+                .iter()
+                .filter(|g| override_open(g, now))
+                .count(),
+    );
+    let groups = state.groups.list_groups(tid);
+    let default_groups: BTreeSet<&str> = groups
+        .iter()
+        .filter(|g| g.built_in && matches!(g.name.as_str(), "Default" | "Unmanaged"))
+        .map(|g| g.id.as_str())
+        .collect();
+    let policies = state.policies.list_policies(tid, false);
+    let revisions: Vec<_> = policies
+        .iter()
+        .filter_map(|p| state.policies.active_revision(tid, &p.id))
+        .collect();
+    let self_approving: BTreeSet<&str> = groups
+        .iter()
+        .filter(|g| {
+            revisions.iter().any(|r| {
+                r.document.self_approval_enabled && g.assigned_policy_ids.contains(&r.policy_id)
+            })
+        })
+        .map(|g| g.id.as_str())
+        .collect();
+    let today = unix_rfc3339(now).chars().take(10).collect::<String>();
+    let rules_due_for_review = count(
+        revisions
+            .iter()
+            .flat_map(|r| &r.document.rules)
+            .filter(|r| r.enabled && r.review_by.as_deref().is_some_and(|d| d <= today.as_str()))
+            .count(),
+    );
+    let expiring_exceptions = count(
+        state
+            .m2_controls
+            .list_exceptions(tid)
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.effective_status(now),
+                    ExceptionStatus::Active | ExceptionStatus::Expiring
+                ) && e
+                    .expires_at_unix_secs
+                    .is_some_and(|t| t.saturating_sub(now) <= 7 * 86_400)
+            })
+            .count(),
+    );
+    let sla_breached_requests = count(
+        state
+            .approvals
+            .list_requests(tid, None)
+            .iter()
+            .filter(|r| r.status.is_open() && sla_for_request(r, now) == SlaState::Breached)
+            .count(),
+    );
+    let internet_facing_servers = count(
+        computers
+            .iter()
+            .filter(|c| c.machine_type != "workstation" && reports::is_internet_facing(c))
+            .count(),
+    );
+    let servers: BTreeSet<String> = computers
+        .iter()
+        .filter(|c| c.machine_type != "workstation")
+        .map(|c| c.hostname.to_ascii_lowercase())
+        .collect();
+    // Event-derived figures need the event permission as well.
+    let day = if principal.permissions.contains("event.view") {
+        reports::day_activity(&state, &principal, &servers)
+    } else {
+        reports::DayActivity::default()
+    };
+    let ranked = |rows: Vec<(String, u64)>, field: &str| -> Vec<RankedCount> {
+        rows.into_iter()
+            .map(|(label, count)| RankedCount {
+                href: format!(
+                    "/events?pql={}",
+                    palisade_console::html::url_encode(&if field == "computer" {
+                        format!("computer = {}", pql_string(&label))
+                    } else {
+                        r#"decision = "block""#.to_owned()
+                    })
+                ),
+                detail: label.clone(),
+                label,
+                count,
+            })
+            .collect()
+    };
+    let e8 = reports::build_e8(&state, &principal);
+    let e8_maturity_summary = e8.strategies.first().map_or_else(String::new, |s| {
+        format!(
+            "{}: ML{} of target ML{}",
+            s.name,
+            s.achieved_ml(),
+            s.target_ml
+        )
+    });
 
     let audit_chain = state.audit.verify(tid);
     let muted = state
@@ -669,22 +960,48 @@ async fn console_dashboard(
 
     let view = DashboardView {
         total_computers,
-        online_24h: total_computers.saturating_sub(mode_disabled),
+        online_24h: day.active_hosts,
         mode_enforced,
         mode_audit,
         mode_disabled,
         workstations,
-        internet_facing_servers: 0,
-        other_servers,
+        internet_facing_servers,
+        other_servers: other_servers.saturating_sub(internet_facing_servers),
+        gap_default_or_unmanaged: count(
+            computers
+                .iter()
+                .filter(|c| default_groups.contains(c.primary_group_id.as_str()))
+                .count(),
+        ),
+        gap_outdated_policy: count(
+            computers
+                .iter()
+                .filter(|c| c.desired_revisions != c.applied_revisions)
+                .count(),
+        ),
+        gap_self_approval_enabled: count(
+            computers
+                .iter()
+                .filter(|c| self_approving.contains(c.primary_group_id.as_str()))
+                .count(),
+        ),
+        blocks_24h: day.blocks,
+        audit_would_block_24h: day.would_block,
+        new_unsigned_24h: day.new_unsigned,
+        new_unsigned_servers_24h: day.new_unsigned_servers,
+        top_blocked_files: ranked(day.files, "file"),
+        top_blocking_rules: ranked(day.rules, "rule"),
+        top_blocked_computers: ranked(day.hosts, "computer"),
+        sla_breached_requests,
+        expiring_exceptions,
+        rules_due_for_review,
         pending_requests,
         active_windows_and_overrides,
         pending_deploys,
         active_rollouts,
-        latest_blocklist_fleet_pct: if total_computers == 0 { 100 } else { 98 },
-        latest_blocklist_version: "2026.12".to_owned(),
         server_health_status,
         server_health_summary: format!("{} indicators evaluated", health_snap.indicators.len()),
-        e8_maturity_summary: "Essential Eight ML2 readiness".to_owned(),
+        e8_maturity_summary,
         ..DashboardView::default()
     };
 
@@ -695,17 +1012,110 @@ async fn console_reports_root() -> Response {
     Redirect::to("/reports/executive").into_response()
 }
 
+/// Rows per page of the computers list.
+const COMPUTERS_PAGE: usize = 200;
+
+/// Quotes a value as a PQL string literal.
+fn pql_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Whether a maintenance window can still take effect.
+fn window_open(w: &MaintenanceWindowRecord) -> bool {
+    matches!(
+        w.window.status,
+        WindowStatus::Scheduled | WindowStatus::Armed | WindowStatus::Active
+    )
+}
+
+/// Whether an issued override code can still be used.
+fn override_open(g: &OverrideCodeGrantRecord, now: i64) -> bool {
+    matches!(
+        g.status,
+        OverrideCodeStatus::AwaitingUse | OverrideCodeStatus::Active
+    ) && g.expires_at_unix_secs > now
+}
+
+fn or_dash(s: String) -> String {
+    if s.is_empty() { "—".to_owned() } else { s }
+}
+
+fn computer_row(
+    tenant: &str,
+    c: ManagedComputer,
+    group_names: &BTreeMap<String, String>,
+    activity: &BTreeMap<String, reports::HostActivity>,
+) -> ComputerRow {
+    let mode = if c.disabled {
+        "disabled"
+    } else {
+        match c.mode {
+            EnforcementMode::Enforce => "enforce",
+            EnforcementMode::Audit => "audit",
+            EnforcementMode::PassThrough => "pass_through",
+        }
+    };
+    let seen = activity.get(&c.hostname.to_ascii_lowercase());
+    ComputerRow {
+        group: group_names
+            .get(&c.primary_group_id)
+            .cloned()
+            .unwrap_or_else(|| c.primary_group_id.clone()),
+        id: c.id,
+        name: c.hostname,
+        tenant: tenant.to_owned(),
+        mode: mode.to_owned(),
+        machine_type: c.machine_type,
+        os_version: if c.os_edition.is_empty() {
+            format!("Build {}", c.os_build)
+        } else {
+            c.os_edition
+        },
+        agent_version: if c.agent_version.is_empty() {
+            "unknown".to_owned()
+        } else {
+            c.agent_version
+        },
+        connectivity: if c.disabled { "disabled" } else { "enrolled" }.to_owned(),
+        last_checkin: seen.map_or_else(
+            || "No events in 30 days".to_owned(),
+            |a| unix_rfc3339(a.last_seen_secs),
+        ),
+        policy_sync: if c.desired_revisions.is_empty() && c.applied_revisions.is_empty() {
+            "no policy"
+        } else if c.desired_revisions == c.applied_revisions {
+            "in-sync"
+        } else {
+            "pending"
+        }
+        .to_owned(),
+        health_flags: Vec::new(),
+        tags: c.tags,
+        ip_address: c.ip_address,
+        domain_ou: format!("{}/{}", c.domain, c.ou),
+        blocks_24h: seen.map_or(0, |a| a.blocks_24h),
+    }
+}
+
 async fn console_computers(
     State(state): State<MgmtState>,
     headers: HeaderMap,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    let principal = match require_console_page(&state, &headers, "/computers", "computer.view") {
+    let principal = match require_console_page(
+        &state,
+        &headers,
+        "/computers",
+        raw_q.as_deref(),
+        "computer.view",
+    )
+    .await
+    {
         Ok(p) => p,
         Err(r) => return r,
     };
     let q = parse_query_map(raw_q.as_deref());
-    let pql_query = q.get("q").cloned().unwrap_or_default();
+    let pql_query = pages::filter_text(&q);
     let ctx = build_console_context(
         &state,
         &principal,
@@ -716,77 +1126,140 @@ async fn console_computers(
     );
 
     let tid = &principal.acting_tenant;
-    let group_names: BTreeMap<String, String> = state
-        .groups
-        .list_groups(tid)
+    let group_names = pages::group_names(&state, tid);
+    let (mut matched, query_error) = pages::filter_items(
+        PqlDomain::Computer,
+        &pql_query,
+        &principal.permissions,
+        state.now_secs(),
+        state.groups.list_computers(tid),
+        |c| {
+            let mut m = c.to_pql_map();
+            // Reports link by group ID; people type the name they see.
+            let name = group_names.get(&c.primary_group_id);
+            m.insert("group".to_owned(), json!([Some(&c.primary_group_id), name]));
+            m
+        },
+    );
+    matched.sort_by(|a, b| a.hostname.cmp(&b.hostname).then_with(|| a.id.cmp(&b.id)));
+    let total_estimate = u64::try_from(matched.len()).unwrap_or(u64::MAX);
+    let offset = ctx
+        .query_params
+        .get("cursor")
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+    let next = offset.saturating_add(COMPUTERS_PAGE);
+    let next_cursor = (next < matched.len()).then(|| next.to_string());
+    let activity = if principal.permissions.contains("event.view") {
+        reports::host_activity(&state, &principal)
+    } else {
+        BTreeMap::new()
+    };
+    let rows = matched
         .into_iter()
-        .map(|g| (g.id, g.name))
+        .skip(offset)
+        .take(COMPUTERS_PAGE)
+        .map(|c| computer_row(&ctx.active_tenant_name, c, &group_names, &activity))
         .collect();
-    let rows: Vec<ComputerRow> = state
-        .groups
-        .list_computers(tid)
-        .into_iter()
-        .map(|c| {
-            let group_name = group_names
-                .get(&c.primary_group_id)
-                .cloned()
-                .unwrap_or_else(|| c.primary_group_id.clone());
-            let mode = if c.disabled {
-                "disabled"
-            } else {
-                match c.mode {
-                    EnforcementMode::Enforce => "enforce",
-                    EnforcementMode::Audit => "audit",
-                    EnforcementMode::PassThrough => "pass_through",
-                }
-            }
-            .to_owned();
-            let in_sync = c.desired_revisions == c.applied_revisions;
-            ComputerRow {
-                id: c.id,
-                name: c.hostname,
-                tenant: ctx.active_tenant_name.clone(),
-                group: group_name,
-                mode,
-                machine_type: c.machine_type,
-                os_version: if c.os_edition.is_empty() {
-                    format!("Build {}", c.os_build)
-                } else {
-                    c.os_edition
-                },
-                agent_version: if c.agent_version.is_empty() {
-                    "0.1.0".to_owned()
-                } else {
-                    c.agent_version
-                },
-                connectivity: if c.disabled {
-                    "offline".to_owned()
-                } else {
-                    "online (direct)".to_owned()
-                },
-                last_checkin: state.now_rfc3339(),
-                policy_sync: if in_sync {
-                    "in-sync".to_owned()
-                } else {
-                    "pending".to_owned()
-                },
-                health_flags: Vec::new(),
-                tags: c.tags,
-                ip_address: c.ip_address,
-                domain_ou: format!("{}/{}", c.domain, c.ou),
-                blocks_24h: 0,
-            }
-        })
-        .collect();
-
-    let total_estimate = u64::try_from(rows.len()).unwrap_or(u64::MAX);
     let view = ComputersListView {
         pql_query,
         total_estimate,
-        next_cursor: None,
+        next_cursor,
+        query_error,
         rows,
     };
     html_response(StatusCode::OK, render_computers_list_page(&ctx, &view))
+}
+
+/// Lint findings as display lines, worst first.
+fn lint_lines(report: &LintReport) -> Vec<String> {
+    let mut found: Vec<_> = report.diagnostics.iter().collect();
+    found.sort_by_key(|d| std::cmp::Reverse(d.severity));
+    found
+        .into_iter()
+        .map(|d| format!("{} {:?}: {}", d.id, d.severity, d.message))
+        .collect()
+}
+
+fn policy_row(state: &MgmtState, p: ManagedPolicy) -> PolicySummaryRow {
+    let active = state.policies.active_revision(&p.tenant_id, &p.id);
+    let draft = state.policies.active_draft(&p.tenant_id, &p.id);
+    let mode = active
+        .as_ref()
+        .map(|r| r.document.mode)
+        .or_else(|| draft.as_ref().map(|d| d.document.mode));
+    let latest = state
+        .policies
+        .list_revisions(&p.tenant_id, &p.id)
+        .iter()
+        .map(|r| r.revision_no)
+        .max()
+        .unwrap_or(0);
+    let owners: BTreeSet<String> = active
+        .iter()
+        .flat_map(|r| &r.document.rules)
+        .map(|r| r.owner.clone())
+        .filter(|o| !o.is_empty())
+        .collect();
+    let horizon = unix_rfc3339(state.now_secs())
+        .chars()
+        .take(10)
+        .collect::<String>();
+    let review_due = active
+        .iter()
+        .flat_map(|r| &r.document.rules)
+        .filter(|r| {
+            r.enabled
+                && r.review_by
+                    .as_deref()
+                    .is_some_and(|d| d <= horizon.as_str())
+        })
+        .count();
+    let lint = state.policy_lint.latest_summary(&p.tenant_id, &p.id);
+    PolicySummaryRow {
+        scope: format!("{:?}", p.scope_level).to_ascii_lowercase(),
+        mode_summary: match mode {
+            Some(EnforcementMode::Enforce) => "enforce",
+            Some(EnforcementMode::Audit) => "audit",
+            Some(EnforcementMode::PassThrough) => "pass_through",
+            None => "—",
+        }
+        .to_owned(),
+        latest_revision: u32::try_from(latest).unwrap_or(0),
+        active_revision: active
+            .as_ref()
+            .and_then(|r| u32::try_from(r.revision_no).ok())
+            .unwrap_or(0),
+        draft_state: match draft.as_ref().map(|d| d.status) {
+            Some(DraftStatus::Editing) => "editing",
+            Some(DraftStatus::InReview) => "in_review",
+            Some(DraftStatus::Approved) => "approved",
+            Some(DraftStatus::ChangesRequested) => "changes_requested",
+            Some(DraftStatus::Rejected) => "rejected",
+            Some(DraftStatus::Published) | None => "none",
+        }
+        .to_owned(),
+        lock_holder: state
+            .policies
+            .current_lock(&p.tenant_id, &p.id, state.now_secs())
+            .map(|l| l.holder_display),
+        pending_deploy: state
+            .deploy
+            .list_pending(&p.tenant_id)
+            .iter()
+            .any(|i| i.policy_id == p.id),
+        owner: or_dash(owners.into_iter().collect::<Vec<_>>().join(", ")),
+        review_due_count: u64::try_from(review_due).unwrap_or(0),
+        lint_status: match lint {
+            None => "not run",
+            Some(l) if !l.error_ids.is_empty() => "errors",
+            Some(l) if !l.warning_ids.is_empty() => "warnings",
+            Some(_) => "ok",
+        }
+        .to_owned(),
+        id: p.id,
+        name: p.name,
+    }
 }
 
 async fn console_policies(
@@ -794,7 +1267,15 @@ async fn console_policies(
     headers: HeaderMap,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    let principal = match require_console_page(&state, &headers, "/policies", "policy.view") {
+    let principal = match require_console_page(
+        &state,
+        &headers,
+        "/policies",
+        raw_q.as_deref(),
+        "policy.view",
+    )
+    .await
+    {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -813,27 +1294,7 @@ async fn console_policies(
         .policies
         .list_policies(tid, false)
         .into_iter()
-        .map(|p| {
-            let active_rev = u32::try_from(p.active_revision_no.unwrap_or(0)).unwrap_or(0);
-            PolicySummaryRow {
-                id: p.id.clone(),
-                name: p.name,
-                scope: format!("{:?}", p.scope_level).to_ascii_lowercase(),
-                mode_summary: "enforce".to_owned(),
-                latest_revision: active_rev,
-                active_revision: active_rev,
-                draft_state: if active_rev > 0 {
-                    "clean".to_owned()
-                } else {
-                    "draft".to_owned()
-                },
-                lock_holder: None,
-                pending_deploy: false,
-                owner: "Policy Manager".to_owned(),
-                review_due_count: 0,
-                lint_status: "ok".to_owned(),
-            }
-        })
+        .map(|p| policy_row(&state, p))
         .collect();
 
     html_response(StatusCode::OK, render_policies_list_page(&ctx, &policies))
@@ -844,12 +1305,14 @@ async fn console_files(
     headers: HeaderMap,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    let principal = match require_console_page(&state, &headers, "/files", "file.view") {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    let principal =
+        match require_console_page(&state, &headers, "/files", raw_q.as_deref(), "file.view").await
+        {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
     let q = parse_query_map(raw_q.as_deref());
-    let pql_query = q.get("q").cloned().unwrap_or_default();
+    let pql_query = pages::filter_text(&q);
     let ctx = build_console_context(
         &state,
         &principal,
@@ -860,33 +1323,17 @@ async fn console_files(
     );
 
     let tid = &principal.acting_tenant;
-    let mut seen: BTreeMap<String, FileRow> = BTreeMap::new();
-    for req in state.approvals.list_requests(tid, None) {
-        if let Some(f) = req.file_identity {
-            let entry = seen.entry(f.sha256.clone()).or_insert_with(|| FileRow {
-                sha256: f.sha256.clone(),
-                name: f.file_name.clone(),
-                publisher: f.signer_cn.clone().unwrap_or_else(|| "Unsigned".to_owned()),
-                product: f.product_name.clone().unwrap_or_default(),
-                version: f.file_version.clone().unwrap_or_default(),
-                signed: f.is_signed,
-                first_seen: state.now_rfc3339(),
-                prevalence: 0,
-                global_state: match req.status {
-                    RequestStatus::Approved | RequestStatus::AutoApproved => "allowed",
-                    RequestStatus::Rejected => "blocked",
-                    _ => "unknown",
-                }
-                .to_owned(),
-                reputation: "unknown".to_owned(),
-            });
-            entry.prevalence = entry.prevalence.saturating_add(1);
-        }
-    }
-    let files: Vec<FileRow> = seen.into_values().collect();
+    let (files, query_error) = pages::filter_items(
+        PqlDomain::File,
+        &pql_query,
+        &principal.permissions,
+        state.now_secs(),
+        pages::collect_files(&state, tid),
+        pages::file_record,
+    );
     html_response(
         StatusCode::OK,
-        render_files_list_page(&ctx, &pql_query, &files),
+        render_files_list_page(&ctx, &pql_query, query_error.as_deref(), &files),
     )
 }
 
@@ -1017,7 +1464,15 @@ async fn console_osquery(
     headers: HeaderMap,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    let principal = match require_console_page(&state, &headers, "/osquery", "osquery.view") {
+    let principal = match require_console_page(
+        &state,
+        &headers,
+        "/osquery",
+        raw_q.as_deref(),
+        "osquery.view",
+    )
+    .await
+    {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1041,24 +1496,32 @@ async fn console_osquery_run(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let principal = match require_console_page(&state, &headers, "/osquery", "osquery.query") {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     let form = parse_form_fields(&body);
-    let csrf_cookie = extract_cookie_from_headers(&headers, CSRF_COOKIE_NAME);
-    let csrf_ok = matches!(
-        (csrf_cookie, form.get("csrf_token")),
-        (Some(a), Some(b)) if !a.is_empty() && ct_eq(a.as_bytes(), b.as_bytes())
-    );
-    if !csrf_ok {
-        return problem_resp(
-            StatusCode::FORBIDDEN,
-            "csrf-invalid",
-            "Forbidden",
-            "missing or invalid CSRF token on the live query form",
-        );
+    // A plain HTML form cannot set the CSRF header, so its hidden field stands
+    // in for it; the write is then authorised like any API mutation.
+    let mut scoped = with_selected_tenant(&headers);
+    scoped.remove(CSRF_HEADER_NAME);
+    if let Some(v) = form
+        .get("csrf_token")
+        .and_then(|t| HeaderValue::from_str(t).ok())
+    {
+        scoped.insert(CSRF_HEADER_NAME, v);
     }
+    let principal = match authorize_request(
+        &state,
+        &scoped,
+        &Method::POST,
+        RouteAccess::Permission {
+            perm: "osquery.query",
+            step_up: false,
+        },
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return console_denied(&state, &headers, "/osquery", None, *r),
+    };
     let pick = |k: &str, none: &str| {
         form.get(k)
             .map(|v| v.trim().to_owned())
@@ -1104,17 +1567,63 @@ async fn console_osquery_run(
     }
 }
 
+/// Most events the Events page renders; exports return more.
+const EVENTS_PAGE: usize = 500;
+
+/// The selected time range, limited to the drop-down's values.
+fn event_range(q: &BTreeMap<String, String>) -> &'static str {
+    match q.get("range").map(String::as_str) {
+        Some("15m") => "15m",
+        Some("1h") => "1h",
+        Some("7d") => "7d",
+        Some("30d") => "30d",
+        _ => "24h",
+    }
+}
+
+fn event_row(item: &serde_json::Value) -> ExecutionEventRow {
+    let field = |keys: &[&str]| or_dash(reports::str_field(item, keys).to_owned());
+    let revision = ["policy_revision", "policy.revision"]
+        .iter()
+        .find_map(|k| item.get(*k));
+    ExecutionEventRow {
+        id: reports::str_field(item, &["id"]).to_owned(),
+        timestamp: field(&["occurred_at", "time"]),
+        computer: field(&["computer", "hostname"]),
+        user: field(&["user", "user_name"]),
+        decision: field(&["decision", "outcome"]),
+        mode: field(&["mode"]),
+        file: field(&["file", "file.path", "file.name", "file_path", "file_name"]),
+        sha256: field(&["sha256", "file.sha256", "file_sha256"]),
+        publisher: field(&["publisher", "file.publisher", "file_publisher"]),
+        parent: field(&["parent", "parent.path", "parent_path"]),
+        rule: field(&["rule", "rule.id", "rule_id"]),
+        policy_revision: match revision {
+            Some(serde_json::Value::Number(n)) => format!("r{n}"),
+            Some(serde_json::Value::String(v)) => v.clone(),
+            _ => "—".to_owned(),
+        },
+        command_line: item
+            .get("command_line")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+    }
+}
+
 async fn console_events(
     State(state): State<MgmtState>,
     headers: HeaderMap,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    let principal = match require_console_page(&state, &headers, "/events", "event.view") {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    let principal =
+        match require_console_page(&state, &headers, "/events", raw_q.as_deref(), "event.view")
+            .await
+        {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
     let q = parse_query_map(raw_q.as_deref());
-    let pql_query = q.get("q").cloned().unwrap_or_default();
+    let pql_query = pages::filter_text(&q);
     let ctx = build_console_context(
         &state,
         &principal,
@@ -1125,89 +1634,57 @@ async fn console_events(
     );
 
     let tid = &principal.acting_tenant;
-    let rows = match state
-        .events
-        .search(tid, &pql_query, &principal.permissions, state.now_secs())
-    {
-        Ok(resp) => resp
-            .items
-            .into_iter()
-            .map(|item| ExecutionEventRow {
-                id: item
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("evt")
-                    .to_owned(),
-                timestamp: item
-                    .get("occurred_at")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                computer: item
-                    .get("computer")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                user: item
-                    .get("user")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                decision: item
-                    .get("decision")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("block")
-                    .to_owned(),
-                mode: item
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("enforce")
-                    .to_owned(),
-                file: item
-                    .get("file")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                sha256: item
-                    .get("sha256")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                publisher: item
-                    .get("publisher")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Unsigned")
-                    .to_owned(),
-                parent: item
-                    .get("parent")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                rule: item
-                    .get("rule")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                policy_revision: item
-                    .get("policy_revision")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("v1")
-                    .to_owned(),
-                command_line: item
-                    .get("command_line")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned),
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-
-    let view = EventsSearchView {
+    let range = event_range(&ctx.query_params).to_owned();
+    let group_by = ctx
+        .query_params
+        .get("group_by")
+        .filter(|g| matches!(g.as_str(), "file" | "rule" | "computer"))
+        .cloned()
+        .unwrap_or_else(|| "none".to_owned());
+    let query = pages::compose_event_query(&pql_query, &range, &group_by, &principal.permissions);
+    let mut view = EventsSearchView {
         pql_query,
-        time_range: "24h".to_owned(),
-        group_by: "none".to_owned(),
-        rows,
+        time_range: range,
+        group_by,
+        ..EventsSearchView::default()
     };
+    match state
+        .events
+        .search(tid, &query, &principal.permissions, state.now_secs())
+    {
+        Ok(resp) => {
+            if !view.pql_query.is_empty() {
+                audit_action(
+                    &state,
+                    &principal,
+                    &headers,
+                    "admin.events.searched",
+                    AuditCategory::Audit,
+                    AuditOutcome::Success,
+                    AuditSeverity::Info,
+                    "events",
+                    tid,
+                    "event_search",
+                    None,
+                    Some(json!({ "query": query, "total": resp.total })),
+                    None,
+                    None,
+                )
+                .await;
+            }
+            view.stats = resp
+                .stats_field
+                .zip(resp.stats)
+                .map(|(field, buckets)| pages::stats_rows(field, buckets));
+            let mut rows: Vec<ExecutionEventRow> = resp.items.iter().map(event_row).collect();
+            if !view.pql_query.contains('|') {
+                rows.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+            }
+            rows.truncate(EVENTS_PAGE);
+            view.rows = rows;
+        }
+        Err(e) => view.query_error = Some(e.to_string()),
+    }
     html_response(StatusCode::OK, render_events_page(&ctx, &view))
 }
 
@@ -1216,12 +1693,88 @@ async fn console_approvals(
     headers: HeaderMap,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    let principal = match require_console_page(&state, &headers, "/approvals", "approval.view") {
+    approvals_page(
+        state,
+        headers,
+        raw_q,
+        "/approvals",
+        ApprovalsSection::Queue,
+        None,
+    )
+    .await
+}
+
+fn in_tab(r: &ApprovalRequest, tab: ApprovalQueueTab, me: &str) -> bool {
+    match tab {
+        ApprovalQueueTab::Pending => {
+            matches!(r.status, RequestStatus::Pending | RequestStatus::InReview)
+        }
+        ApprovalQueueTab::Escalated => r.status == RequestStatus::Escalated,
+        ApprovalQueueTab::PendingReview => r.status == RequestStatus::PendingReview,
+        ApprovalQueueTab::NotLearned => r.status == RequestStatus::NotLearned,
+        ApprovalQueueTab::Closed => !r.status.is_open(),
+        ApprovalQueueTab::Mine => r.claimed_by.as_deref() == Some(me),
+    }
+}
+
+/// Renders the approvals area. `selected` names one request (`REQ-…` or its
+/// ID) to open; its queue tab is chosen to match.
+async fn approvals_page(
+    state: MgmtState,
+    headers: HeaderMap,
+    raw_q: Option<String>,
+    path: &str,
+    section: ApprovalsSection,
+    selected: Option<String>,
+) -> Response {
+    let need = match section {
+        ApprovalsSection::Queue => "approval.view",
+        ApprovalsSection::Exceptions => "exception.view",
+        ApprovalsSection::ChallengeResponse => "override.generate",
+    };
+    let principal = match require_console_page(&state, &headers, path, raw_q.as_deref(), need).await
+    {
         Ok(p) => p,
         Err(r) => return r,
     };
     let q = parse_query_map(raw_q.as_deref());
+    let tid = principal.acting_tenant.clone();
+    let tid = &tid;
+    let mut all = if principal.permissions.contains("approval.view") {
+        state.approvals.list_requests(tid, None)
+    } else {
+        Vec::new()
+    };
+    all.sort_by(|a, b| {
+        b.created_at_unix_secs
+            .cmp(&a.created_at_unix_secs)
+            .then_with(|| b.number.cmp(&a.number))
+    });
+    let chosen = match &selected {
+        Some(key) => match all.iter().find(|r| r.number == *key || r.id == *key) {
+            Some(r) => Some(r.clone()),
+            None => {
+                return console_error(
+                    &state,
+                    &headers,
+                    StatusCode::NOT_FOUND,
+                    "Not found",
+                    "That request does not exist, or belongs to another tenant.",
+                );
+            }
+        },
+        None => None,
+    };
     let active_tab = match q.get("tab").map(String::as_str) {
+        None if chosen.is_some() => ApprovalQueueTab::ALL
+            .iter()
+            .map(|(tab, _, _)| *tab)
+            .find(|tab| {
+                chosen
+                    .as_ref()
+                    .is_some_and(|r| in_tab(r, *tab, &principal.id))
+            })
+            .unwrap_or(ApprovalQueueTab::Closed),
         Some("escalated") => ApprovalQueueTab::Escalated,
         Some("pending-review") => ApprovalQueueTab::PendingReview,
         Some("not-learned") => ApprovalQueueTab::NotLearned,
@@ -1238,72 +1791,106 @@ async fn console_approvals(
         q,
     );
 
-    let tid = &principal.acting_tenant;
-    let requests: Vec<ApprovalRequestRow> = state
-        .approvals
-        .list_requests(tid, None)
-        .into_iter()
-        .map(|r| {
-            let f = r.file_identity.as_ref();
-            ApprovalRequestRow {
-                number: r.number,
-                file_name: f.map_or_else(String::new, |x| x.file_name.clone()),
-                sha256: f.map_or_else(String::new, |x| x.sha256.clone()),
-                publisher: f
-                    .and_then(|x| x.signer_cn.clone())
-                    .unwrap_or_else(|| "Unsigned".to_owned()),
-                requester: r.requester.user_upn.unwrap_or(r.requester.user_sid),
-                computer: r.device.hostname,
-                justification: r.reason,
-                status: r.status.as_str().to_owned(),
-                claimed_by: r.claimed_by,
-                sla_breached: false,
-                prevalence: u64::from(r.submit_count),
-                matching_app: None,
-            }
-        })
+    let now = state.now_secs();
+    let display = |id: &str| {
+        state
+            .auth
+            .get_user(id)
+            .map_or_else(|| id.to_owned(), |u| u.username)
+    };
+    let request_row = |r: ApprovalRequest| {
+        let sla_breached = r.status.is_open() && sla_for_request(&r, now) == SlaState::Breached;
+        let hosts: BTreeSet<String> = r
+            .file_identity
+            .as_ref()
+            .map(|f| {
+                all.iter()
+                    .filter(|o| {
+                        o.file_identity
+                            .as_ref()
+                            .is_some_and(|x| x.sha256 == f.sha256)
+                    })
+                    .map(|o| o.device.hostname.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let f = r.file_identity.as_ref();
+        ApprovalRequestRow {
+            id: r.id.clone(),
+            revision: r.revision,
+            open: r.status.is_open(),
+            number: r.number.clone(),
+            file_name: f.map_or_else(String::new, |x| x.file_name.clone()),
+            sha256: f.map_or_else(String::new, |x| x.sha256.clone()),
+            publisher: f
+                .and_then(|x| x.signer_cn.clone())
+                .unwrap_or_else(|| "Unsigned".to_owned()),
+            matching_app: f.and_then(|x| x.product_name.clone()),
+            requester: r.requester.user_upn.unwrap_or(r.requester.user_sid),
+            computer: r.device.hostname,
+            justification: r.reason,
+            status: r.status.as_str().to_owned(),
+            claimed_by: r.claimed_by.as_deref().map(display),
+            sla_breached,
+            prevalence: u64::try_from(hosts.len()).unwrap_or(0),
+        }
+    };
+    let requests: Vec<ApprovalRequestRow> = all
+        .iter()
+        .filter(|r| in_tab(r, active_tab, &principal.id))
+        .take(500)
+        .cloned()
+        .map(request_row)
         .collect();
 
     let mut exceptions = Vec::new();
     for ex in state.m2_controls.list_exceptions(tid) {
+        let status = ex.effective_status(now);
         exceptions.push(ExceptionOverrideRow {
             id: ex.id,
             kind: format!("{:?}", ex.kind),
             scope: ex.object_ref,
-            issued_by: ex.owner_id,
+            issued_by: display(&ex.owner_id),
             expires_at: ex
                 .expires_at_unix_secs
-                .map_or_else(|| "Review required".to_owned(), |t| t.to_string()),
-            state: format!("{:?}", ex.status).to_ascii_lowercase(),
+                .map_or_else(|| "No expiry".to_owned(), unix_rfc3339),
+            state: format!("{status:?}").to_ascii_lowercase(),
+            revocable: !matches!(status, ExceptionStatus::Revoked | ExceptionStatus::Expired),
         });
     }
     for ov in state.m2_controls.list_override_grants(tid) {
+        let open = override_open(&ov, now);
         exceptions.push(ExceptionOverrideRow {
             id: ov.id,
             kind: "override_code".to_owned(),
             scope: ov.endpoint_id,
-            issued_by: ov.issuer_id,
-            expires_at: ov.expires_at_unix_secs.to_string(),
+            issued_by: display(&ov.issuer_id),
+            expires_at: unix_rfc3339(ov.expires_at_unix_secs),
             state: format!("{:?}", ov.status).to_ascii_lowercase(),
+            revocable: open,
         });
     }
     for w in state.m2_controls.list_windows(tid) {
+        let open = window_open(&w);
         exceptions.push(ExceptionOverrideRow {
             id: w.window.id,
             kind: "maintenance_window".to_owned(),
             scope: w.name,
-            issued_by: w.window.requested_by,
+            issued_by: display(&w.window.requested_by),
             expires_at: format!("{} min", w.window.duration_minutes),
             state: format!("{:?}", w.window.status).to_ascii_lowercase(),
+            revocable: open,
         });
     }
 
-    let selected_request = requests.first().cloned();
+    let selected_request = chosen
+        .map(request_row)
+        .or_else(|| requests.first().cloned());
     let view = ApprovalsView {
+        section,
         active_tab,
         requests,
         selected_request,
-        challenge_response_preview: None,
         exceptions,
     };
     html_response(StatusCode::OK, render_approvals_page(&ctx, &view))
@@ -1314,7 +1901,15 @@ async fn console_settings(
     headers: HeaderMap,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    let principal = match require_console_page(&state, &headers, "/settings", "tenant.view") {
+    let principal = match require_console_page(
+        &state,
+        &headers,
+        "/settings",
+        raw_q.as_deref(),
+        "tenant.view",
+    )
+    .await
+    {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1340,12 +1935,12 @@ async fn console_settings(
         .into_iter()
         .map(|u| UserRoleRow {
             username: u.username,
-            roles: vec!["Assigned".to_owned()],
+            roles: vec![role_names(&state, &u.id)],
             scope: ctx.active_tenant_name.clone(),
             mfa_status: if u.mfa_enabled {
                 "TOTP Enrolled".to_owned()
             } else {
-                "Pending".to_owned()
+                "Not enrolled".to_owned()
             },
             state: format!("{:?}", u.status).to_ascii_lowercase(),
         })
@@ -1356,10 +1951,11 @@ async fn console_settings(
         .into_iter()
         .map(|s| SessionTokenRow {
             id_prefix: s.id.chars().take(8).collect(),
+            id: s.id,
             kind: "session".to_owned(),
             principal: ctx.username.clone(),
             binding: s.client_ip,
-            expires_at: s.absolute_expires_secs.to_string(),
+            expires_at: unix_rfc3339(s.absolute_expires_secs),
         })
         .collect();
     let audit_chain = state.audit.verify(tid);
@@ -1391,12 +1987,9 @@ async fn console_settings(
 
     let legal_hold_active = state.legal_holds.list(tid).iter().any(|h| h.active);
     let view = SettingsView {
+        tenant_id: tid.clone(),
         tenant_name: ctx.active_tenant_name.clone(),
-        data_label: if settings.data_label.is_empty() {
-            "OFFICIAL".to_owned()
-        } else {
-            settings.data_label
-        },
+        data_label: settings.data_label,
         sso_only: settings.sso_only,
         session_idle_minutes: u32::try_from(settings.idle_timeout_mins).unwrap_or(30),
         event_retention_days: settings.retention_days_events,
@@ -1414,7 +2007,15 @@ async fn console_messages(
     headers: HeaderMap,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    let principal = match require_console_page(&state, &headers, "/messages", "message.view") {
+    let principal = match require_console_page(
+        &state,
+        &headers,
+        "/messages",
+        raw_q.as_deref(),
+        "message.view",
+    )
+    .await
+    {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1447,16 +2048,14 @@ async fn console_messages(
         q,
     );
     let tid = &principal.acting_tenant;
-    let template = state
-        .m2_controls
-        .list_messages(tid)
-        .into_iter()
-        .next()
-        .map_or_else(
-            || MessageTemplate::builtin_default(MessageType::Block),
-            |m| m.template,
-        );
+    let saved = state.m2_controls.list_messages(tid).into_iter().next();
+    let stored = saved.is_some();
+    let template = saved.map_or_else(
+        || MessageTemplate::builtin_default(MessageType::Block),
+        |m| m.template,
+    );
     let view = MessageDesignerView {
+        stored,
         template,
         scenario,
         preview_theme,
@@ -1472,7 +2071,15 @@ async fn console_branding(
     headers: HeaderMap,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    let principal = match require_console_page(&state, &headers, "/branding", "tenant.view") {
+    let principal = match require_console_page(
+        &state,
+        &headers,
+        "/branding",
+        raw_q.as_deref(),
+        "tenant.view",
+    )
+    .await
+    {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1629,9 +2236,10 @@ impl Stream for MpscSseStream {
 
 /// Authenticated, tenant-scoped Server-Sent Events live stream (`GET /api/v1/stream`).
 pub(crate) async fn sse_stream(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
+    // `EventSource` cannot send headers, so honour the tenant switcher's cookie.
     let principal = match authorize_request(
         &state,
-        &headers,
+        &with_selected_tenant(&headers),
         &Method::GET,
         RouteAccess::Permission {
             perm: "tenant.view",
@@ -1693,6 +2301,9 @@ pub(crate) async fn sse_stream(State(state): State<MgmtState>, headers: HeaderMa
 }
 
 #[cfg(test)]
+mod route_tests;
+
+#[cfg(test)]
 mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
@@ -1707,7 +2318,7 @@ mod tests {
     use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
     use crate::mgmt::tenants::{TenantKind, TenantSettings};
 
-    fn seed_user_with_role(
+    pub(super) fn seed_user_with_role(
         state: &MgmtState,
         tenant_id: &str,
         username: &str,
@@ -1767,7 +2378,11 @@ mod tests {
         map
     }
 
-    async fn login_cookie_header(app: &Router, username: &str, password: &str) -> (String, String) {
+    pub(super) async fn login_cookie_header(
+        app: &Router,
+        username: &str,
+        password: &str,
+    ) -> (String, String) {
         let login_page = app
             .clone()
             .oneshot(Request::get("/login").body(Body::empty()).unwrap())

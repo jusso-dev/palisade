@@ -1151,6 +1151,26 @@ impl EventSearchStore {
             .unwrap_or_default()
     }
 
+    /// One stored event by its `id`, redacted for `caller_perms`.
+    #[must_use]
+    pub fn get(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        caller_perms: &PermSet,
+    ) -> Option<Map<String, Value>> {
+        let mut row = self
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(tenant_id)?
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
+            .cloned()?;
+        redact_record_fields(&mut row, caller_perms);
+        Some(row)
+    }
+
     /// Executes a PQL event search with mandatory time bound, permission checks,
     /// and field-level redaction (#131, #132, #202).
     pub fn search(

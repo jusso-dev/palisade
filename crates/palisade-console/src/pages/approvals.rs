@@ -4,8 +4,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{Html, bidi_ltr_code, el};
-use crate::shell::{ConsoleContext, render_app_shell, render_badge, render_can_button};
+use crate::html::{Html, bidi_ltr_code, el, url_encode};
+use crate::shell::{
+    ApiAction, ConsoleContext, api_form, form_field, render_api_button, render_app_shell,
+    render_badge, render_empty_row,
+};
 
 /// Queue tab in the Approvals shell (#137, #141).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,7 +30,8 @@ pub enum ApprovalQueueTab {
 }
 
 impl ApprovalQueueTab {
-    const ALL: &'static [(Self, &'static str, &'static str)] = &[
+    /// Every tab with its URL slug and label.
+    pub const ALL: &'static [(Self, &'static str, &'static str)] = &[
         (Self::Pending, "pending", "Pending"),
         (Self::Escalated, "escalated", "Escalated"),
         (Self::PendingReview, "pending-review", "Pending Review"),
@@ -40,6 +44,12 @@ impl ApprovalQueueTab {
 /// Single approval request row in the queue.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRequestRow {
+    /// Request identifier used by the management API.
+    pub id: String,
+    /// Concurrency revision the page was rendered from.
+    pub revision: u64,
+    /// Whether the request can still be decided.
+    pub open: bool,
     /// Request number (e.g. `REQ-2026-00412`).
     pub number: String,
     /// Requested file name.
@@ -81,19 +91,34 @@ pub struct ExceptionOverrideRow {
     pub expires_at: String,
     /// Current state (`active`, `expiring`, `revoked`).
     pub state: String,
+    /// Whether it can still be revoked.
+    pub revocable: bool,
+}
+
+/// Which part of the approvals area a page shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalsSection {
+    /// The request queue and workbench.
+    #[default]
+    Queue,
+    /// The exceptions and overrides register.
+    Exceptions,
+    /// The challenge/response generator.
+    ChallengeResponse,
 }
 
 /// View model for the Approvals Queue & Research Workbench page (#137, #141).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalsView {
+    /// Section to render.
+    pub section: ApprovalsSection,
     /// Active queue tab.
     pub active_tab: ApprovalQueueTab,
     /// Requests matching the active tab.
     pub requests: Vec<ApprovalRequestRow>,
     /// Currently selected request in the Approver Research Workbench.
     pub selected_request: Option<ApprovalRequestRow>,
-    /// Optional generated Challenge/Response authorisation code preview (#121).
-    pub challenge_response_preview: Option<String>,
     /// Active exceptions, overrides, and maintenance windows.
     pub exceptions: Vec<ExceptionOverrideRow>,
 }
@@ -152,7 +177,7 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
                 .elem(
                     el("td").elem(
                         el("a")
-                            .attr("href", &format!("/approvals/{}", req.number))
+                            .attr("href", &format!("/approvals/{}", url_encode(&req.number)))
                             .text(&req.number),
                     ),
                 )
@@ -162,6 +187,10 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
                 .elem(status_cell)
                 .elem(claim_cell),
         );
+    }
+
+    if view.requests.is_empty() {
+        tbody = tbody.child(render_empty_row(6, "No requests in this queue."));
     }
 
     let queue_card = el("section").class("card").elem(
@@ -185,6 +214,18 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
 
     // Approver Research Workbench (#141)
     let workbench = view.selected_request.as_ref().map(|req| {
+        let api_base = format!("/api/v1/approvals/{}", url_encode(&req.id));
+        let approve_path = format!("{api_base}/approve");
+        let deny_path = format!("{api_base}/deny");
+        let approve_body = format!(
+            "{{\"expected_revision\":{},\"resolution\":\"rule_hash\"}}",
+            req.revision
+        );
+        let temporary_body = format!(
+            "{{\"expected_revision\":{},\"resolution\":\"rule_hash\",\"temporary\":true}}",
+            req.revision
+        );
+        let deny_body = format!("{{\"expected_revision\":{}}}", req.revision);
         el("section")
             .class("card")
             .elem(
@@ -227,30 +268,63 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
             .elem(
                 el("div")
                     .class("btn-group")
-                    .opt_child(render_can_button(
-                        ctx,
-                        "approval.approve_computer",
-                        "Approve (Publisher + Product Rule)",
-                        "btn btn-primary",
-                        None,
-                        false,
-                    ))
-                    .opt_child(render_can_button(
-                        ctx,
-                        "approval.temporary_approve",
-                        "Temporary Approve (24h)",
-                        "btn",
-                        None,
-                        false,
-                    ))
-                    .opt_child(render_can_button(
-                        ctx,
-                        "approval.reject",
-                        "Reject Request",
-                        "btn btn-danger",
-                        None,
-                        false,
-                    )),
+                    .opt_child(
+                        req.open
+                            .then(|| {
+                                render_api_button(
+                                    ctx,
+                                    "approval.approve_computer",
+                                    &ApiAction {
+                                        label: "Approve",
+                                        class: "btn btn-primary",
+                                        method: "POST",
+                                        path: &approve_path,
+                                        body: &approve_body,
+                                        reason_field: Some("comment"),
+                                        done: "Request approved",
+                                    },
+                                )
+                            })
+                            .flatten(),
+                    )
+                    .opt_child(
+                        req.open
+                            .then(|| {
+                                render_api_button(
+                                    ctx,
+                                    "approval.temporary_approve",
+                                    &ApiAction {
+                                        label: "Approve temporarily",
+                                        class: "btn",
+                                        method: "POST",
+                                        path: &approve_path,
+                                        body: &temporary_body,
+                                        reason_field: Some("comment"),
+                                        done: "Request approved temporarily",
+                                    },
+                                )
+                            })
+                            .flatten(),
+                    )
+                    .opt_child(
+                        req.open
+                            .then(|| {
+                                render_api_button(
+                                    ctx,
+                                    "approval.reject",
+                                    &ApiAction {
+                                        label: "Reject",
+                                        class: "btn btn-danger",
+                                        method: "POST",
+                                        path: &deny_path,
+                                        body: &deny_body,
+                                        reason_field: Some("comment"),
+                                        done: "Request rejected",
+                                    },
+                                )
+                            })
+                            .flatten(),
+                    ),
             )
             .build()
     });
@@ -265,37 +339,32 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
                     .text(&ctx.t("approvals-challenge-title")),
             )
             .elem(
-                el("form")
-                    .attr("method", "post")
-                    .attr("action", "/api/v1/overrides/challenge-response")
-                    .elem(
-                        el("input")
-                            .attr("type", "hidden")
-                            .attr("name", "csrf_token")
-                            .attr("value", &ctx.csrf_token),
-                    )
-                    .elem(
-                        el("input")
-                            .class("input")
-                            .attr("type", "text")
-                            .attr("name", "challenge_code")
-                            .attr("placeholder", "Enter endpoint challenge code…")
-                            .attr("aria-label", "Endpoint challenge code"),
-                    )
-                    .text(" ")
-                    .elem(
-                        el("button")
-                            .class("btn btn-primary")
-                            .attr("type", "submit")
-                            .text("Generate Signed Response"),
-                    ),
+                api_form(
+                    "POST",
+                    "/api/v1/challenge-response/respond",
+                    "Response generated",
+                )
+                .attr("data-api-result", "cr-response")
+                .attr("data-api-result-field", "response_code")
+                .child(form_field("Computer ID", "endpoint_id", "", true))
+                .child(form_field("Challenge code", "challenge_code", "", true))
+                .child(form_field("Reason", "reason", "", true))
+                .child(form_field("Ticket reference", "ticket_ref", "", false))
+                .elem(
+                    el("button")
+                        .class("btn btn-primary")
+                        .attr("type", "submit")
+                        .text("Generate response"),
+                ),
             )
-            .opt_child(view.challenge_response_preview.as_deref().map(|code| {
+            .elem(
                 el("p")
-                    .text("Generated response code: ")
-                    .child(bidi_ltr_code(code))
-                    .build()
-            }))
+                    .class("api-result")
+                    .attr("role", "status")
+                    .bool_attr("hidden", true)
+                    .text("Response code: ")
+                    .elem(el("code").id("cr-response").class("mono bidi-ltr")),
+            )
             .build()
     });
 
@@ -310,15 +379,11 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
                 .elem(el("td").text(&exc.issued_by))
                 .elem(el("td").text(&exc.expires_at))
                 .elem(el("td").child(render_badge(&exc.state, "warn")))
-                .elem(el("td").opt_child(render_can_button(
-                    ctx,
-                    "override.revoke",
-                    "Revoke",
-                    "btn btn-danger",
-                    None,
-                    false,
-                ))),
+                .elem(el("td").opt_child(render_revoke_button(ctx, exc))),
         );
+    }
+    if view.exceptions.is_empty() {
+        exc_rows = exc_rows.child(render_empty_row(7, "No exceptions, overrides or windows."));
     }
     let exc_card = el("section")
         .class("card")
@@ -345,14 +410,67 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
                 .elem(exc_rows),
         );
 
-    let mut parts = vec![header.build(), tabs.build(), queue_card.build()];
-    if let Some(w) = workbench {
-        parts.push(w);
+    let mut parts = vec![header.build()];
+    match view.section {
+        ApprovalsSection::Queue => {
+            parts.push(tabs.build());
+            parts.push(queue_card.build());
+            parts.extend(workbench);
+        }
+        ApprovalsSection::Exceptions => parts.push(exc_card.build()),
+        ApprovalsSection::ChallengeResponse => match cr_card {
+            Some(card) => parts.push(card),
+            None => parts.push(
+                el("p")
+                    .text("Generating response codes needs the override.generate permission.")
+                    .build(),
+            ),
+        },
     }
-    if let Some(cr) = cr_card {
-        parts.push(cr);
-    }
-    parts.push(exc_card.build());
 
     render_app_shell(ctx, &ctx.t("approvals-title"), Html::join(&parts))
+}
+
+fn render_revoke_button(ctx: &ConsoleContext, exc: &ExceptionOverrideRow) -> Option<Html> {
+    if !exc.revocable {
+        return None;
+    }
+    let id = url_encode(&exc.id);
+    let (perm, method, path, reason_field) = match exc.kind.as_str() {
+        "override_code" => (
+            "override.revoke",
+            "POST",
+            format!("/api/v1/override-codes/{id}/revoke"),
+            None,
+        ),
+        "maintenance_window" => (
+            "maintenance.start_end",
+            "POST",
+            format!("/api/v1/windows/{id}/end"),
+            Some("reason"),
+        ),
+        _ => (
+            "exception.manage",
+            "DELETE",
+            format!("/api/v1/exceptions/{id}"),
+            None,
+        ),
+    };
+    render_api_button(
+        ctx,
+        perm,
+        &ApiAction {
+            label: if exc.kind == "maintenance_window" {
+                "End window"
+            } else {
+                "Revoke"
+            },
+            class: "btn btn-danger",
+            method,
+            path: &path,
+            body: "",
+            reason_field,
+            done: "Revoked",
+        },
+    )
 }

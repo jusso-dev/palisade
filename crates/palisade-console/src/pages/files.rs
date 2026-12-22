@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::html::{Html, bidi_ltr_code, el};
 use crate::shell::{
-    ConsoleContext, render_app_shell, render_badge, render_can_button, render_pql_bar,
+    ApiAction, ConsoleContext, render_api_button, render_app_shell, render_badge, render_empty_row,
+    render_pql_bar, render_query_error,
 };
 
 /// Row in the Files catalogue table (#137).
@@ -101,7 +102,12 @@ pub struct ApplicationRow {
 
 /// Renders the Files catalogue list page with Find Files bar (#137).
 #[must_use]
-pub fn render_files_list_page(ctx: &ConsoleContext, pql_query: &str, files: &[FileRow]) -> Html {
+pub fn render_files_list_page(
+    ctx: &ConsoleContext,
+    pql_query: &str,
+    query_error: Option<&str>,
+    files: &[FileRow],
+) -> Html {
     let header = el("div")
         .class("page-header")
         .elem(el("h1").class("page-title").text(&ctx.t("files-title")))
@@ -161,6 +167,10 @@ pub fn render_files_list_page(ctx: &ConsoleContext, pql_query: &str, files: &[Fi
         );
     }
 
+    if files.is_empty() {
+        tbody = tbody.child(render_empty_row(9, "No files match."));
+    }
+
     let table = el("div").class("card").elem(
         el("div").class("table-wrap").elem(
             el("table")
@@ -186,7 +196,12 @@ pub fn render_files_list_page(ctx: &ConsoleContext, pql_query: &str, files: &[Fi
     render_app_shell(
         ctx,
         &ctx.t("files-title"),
-        Html::join(&[header.build(), toolbar.build(), table.build()]),
+        Html::join(&[
+            header.build(),
+            toolbar.build(),
+            render_query_error(query_error),
+            table.build(),
+        ]),
     )
 }
 
@@ -205,40 +220,28 @@ pub fn render_file_detail_page(ctx: &ConsoleContext, view: &FileDetailView) -> H
                 ))),
         )
         .elem(
-            el("div")
-                .class("btn-group")
-                .opt_child(render_can_button(
-                    ctx,
-                    "policy.edit_draft",
-                    "Create Rule",
-                    "btn btn-primary",
-                    None,
-                    false,
-                ))
-                .opt_child(render_can_button(
-                    ctx,
-                    "file.manage_state",
-                    "Ban File",
-                    "btn btn-danger",
-                    None,
-                    false,
-                ))
-                .opt_child(render_can_button(
-                    ctx,
-                    "file.upload_request",
-                    "Request Upload",
-                    "btn",
-                    None,
-                    false,
-                ))
-                .opt_child(render_can_button(
-                    ctx,
-                    "file.reputation_lookup",
-                    "Reputation Lookup",
-                    "btn",
-                    None,
-                    false,
-                )),
+            el("div").class("btn-group").opt_child(
+                (view.file.global_state != "blocked")
+                    .then(|| {
+                        render_api_button(
+                            ctx,
+                            "rule.manage_hash",
+                            &ApiAction {
+                                label: "Block file",
+                                class: "btn btn-danger",
+                                method: "POST",
+                                path: "/api/v1/hashes/batch",
+                                body: &format!(
+                                    "{{\"action\":\"add\",\"list\":\"block\",\"hashes\":[\"{}\"]}}",
+                                    view.file.sha256
+                                ),
+                                reason_field: Some("reason"),
+                                done: "File added to the block list",
+                            },
+                        )
+                    })
+                    .flatten(),
+            ),
         );
 
     let hashes_card = el("section")
@@ -265,6 +268,9 @@ pub fn render_file_detail_page(ctx: &ConsoleContext, view: &FileDetailView) -> H
                 .elem(el("td").child(bidi_ltr_code(&cert.tbs_sha256)))
                 .elem(el("td").text(&cert.validity)),
         );
+    }
+    if view.signer_chain.is_empty() {
+        chain_rows = chain_rows.child(render_empty_row(4, "No certificate chain recorded."));
     }
     let signer_card = el("section")
         .class("card")
@@ -305,6 +311,9 @@ pub fn render_file_detail_page(ctx: &ConsoleContext, view: &FileDetailView) -> H
     for r in &view.matching_rules {
         rules_ul = rules_ul.elem(el("li").text(r));
     }
+    if view.matching_rules.is_empty() {
+        rules_ul = rules_ul.elem(el("li").text("No published rule names this file."));
+    }
     let rules_card = el("section")
         .class("card")
         .elem(el("h2").class("card-title").text("Matching Policy Rules"))
@@ -344,16 +353,12 @@ pub fn render_publishers_and_apps_page(
                 .elem(el("td").child(bidi_ltr_code(&p.thumbprint)))
                 .elem(el("td").child(render_badge(&p.status, "ok")))
                 .elem(el("td").text(&p.signed_file_count.to_string()))
-                .elem(el("td").text(&p.rule_count.to_string()))
-                .elem(el("td").opt_child(render_can_button(
-                    ctx,
-                    "certificate.manage",
-                    "Trust Publisher + Product",
-                    "btn",
-                    None,
-                    false,
-                ))),
+                .elem(el("td").text(&p.rule_count.to_string())),
         );
+    }
+
+    if publishers.is_empty() {
+        p_rows = p_rows.child(render_empty_row(5, "No publishers observed yet."));
     }
 
     let mut a_rows = el("tbody");
@@ -366,6 +371,10 @@ pub fn render_publishers_and_apps_page(
                 .elem(el("td").text(&app.file_count.to_string()))
                 .elem(el("td").text(&app.rule_set)),
         );
+    }
+
+    if applications.is_empty() {
+        a_rows = a_rows.child(render_empty_row(5, "No applications observed yet."));
     }
 
     let content = Html::join(&[
@@ -386,8 +395,7 @@ pub fn render_publishers_and_apps_page(
                                 .elem(el("th").text("Thumbprint"))
                                 .elem(el("th").text("Status"))
                                 .elem(el("th").text("Files"))
-                                .elem(el("th").text("Rules"))
-                                .elem(el("th").text("Action")),
+                                .elem(el("th").text("Rules")),
                         ),
                     )
                     .elem(p_rows),
