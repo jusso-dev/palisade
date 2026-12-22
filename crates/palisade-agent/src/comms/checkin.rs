@@ -1320,7 +1320,12 @@ impl CheckInContext {
                                     _ => None,
                                 };
                                 if let Some(lvl) = parsed {
-                                    crate::host::set_log_level(lvl);
+                                    match duration_s {
+                                        Some(secs) => {
+                                            crate::host::set_temporary_log_level(lvl, None, *secs)
+                                        }
+                                        None => crate::host::set_log_level(lvl),
+                                    };
                                     tracing::info!(
                                         event = "comms.command.set_log_level",
                                         level = level.as_str(),

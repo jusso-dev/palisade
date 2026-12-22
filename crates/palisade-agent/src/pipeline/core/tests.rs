@@ -774,6 +774,109 @@ fn server_time_skew_over_five_minutes_emits_clock_unsynced() {
     assert_eq!(events[1].clock_skew_ms, Some(600_000));
 }
 
+/// A day behind the server: `ts` is corrected a day forward, so the windows
+/// must be closed by the corrected time too.
+#[test]
+fn a_slow_clock_does_not_hold_back_summaries_and_repeat_counts() {
+    let storage = MemoryStorage::default();
+    let mut p = pipeline(&storage);
+    p.set_clock(ClockState {
+        synced: false,
+        skew_ms: Some(-86_400_000),
+    });
+    p.submit(exec(Outcome::Allowed, 0, r"C:\Apps\a.exe"), 1);
+    p.submit(exec(Outcome::Blocked, 0, r"C:\Apps\b.exe"), 1);
+    p.submit(exec(Outcome::Blocked, 1, r"C:\Apps\b.exe"), 1);
+    p.tick(at(2), 2);
+    let aggregates = |p: &mut Pipeline| {
+        spooled(p)
+            .iter()
+            .filter_map(|e| Some((e.outcome, e.aggregate.as_ref()?.count.get())))
+            .collect::<Vec<_>>()
+    };
+    assert!(aggregates(&mut p).is_empty(), "no window has ended yet");
+    p.tick(at(11 * 60), 3);
+    let mut sent = aggregates(&mut p);
+    sent.sort_by_key(|(outcome, _)| *outcome == Outcome::Blocked);
+    assert_eq!(sent, [(Outcome::Allowed, 1), (Outcome::Blocked, 1)]);
+}
+
+/// A summary opened while the clock was a year ahead is reported once the
+/// clock is right, not when it reaches that year.
+#[test]
+fn a_clock_set_back_closes_the_windows_opened_before_it() {
+    let storage = MemoryStorage::default();
+    let mut p = pipeline(&storage);
+    p.submit(exec(Outcome::Allowed, 365 * 86_400, r"C:\Apps\a.exe"), 1);
+    p.tick(at(0), 2);
+    let events = spooled(&mut p);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].aggregate.as_ref().unwrap().count.get(), 1);
+}
+
+/// Forty days ahead of the server: records are dated by the corrected time,
+/// so expiry must not measure their age with the local clock.
+#[test]
+fn a_fast_clock_does_not_expire_events_that_were_just_recorded() {
+    let storage = MemoryStorage::default();
+    let mut p = pipeline(&storage);
+    p.set_clock(ClockState {
+        synced: false,
+        skew_ms: Some(40 * 86_400_000),
+    });
+    p.submit(event(EventType::ProcessCreated, Outcome::Info, 0), 1);
+    p.tick(at(1), 2);
+    assert_eq!(p.stats().lost, 0);
+    let events = spooled(&mut p);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, EventType::ProcessCreated);
+}
+
+/// A clock that was a year ahead and is then set right must not leave the
+/// hourly quota full until that year has passed.
+#[test]
+fn a_clock_set_back_does_not_jam_the_hourly_quota() {
+    const HOUR: u64 = 3_600_000_000;
+    let storage = MemoryStorage::default();
+    let settings = PipelineSettings {
+        throttle: ThrottleSettings {
+            per_hour: 10,
+            ..ThrottleSettings::default()
+        },
+        ..PipelineSettings::default()
+    };
+    let mut p = pipeline_with(&storage, settings, SpoolLimits::default());
+    let year = 365 * 86_400;
+    for _ in 0..10 {
+        p.submit(exec(Outcome::Allowed, year, r"C:\Apps\a.exe"), HOUR);
+    }
+    p.submit(exec(Outcome::Allowed, year, r"C:\Apps\a.exe"), HOUR);
+    assert_eq!(p.stats().lost, 1, "the quota is full");
+    // Two hours later by the monotonic clock, with the wall clock corrected.
+    p.submit(exec(Outcome::Allowed, 7200, r"C:\Apps\a.exe"), 3 * HOUR);
+    assert_eq!(p.stats().lost, 1, "the hour has passed");
+}
+
+/// The native journal makes a prepared record durable before it is spooled.
+/// The records it is chained to must be durable by then: a power loss that
+/// took them would leave a record no spool can ever continue with.
+#[test]
+fn a_prepared_native_record_still_follows_the_spool_after_a_power_loss() {
+    let storage = MemoryStorage::default();
+    let mut p = pipeline(&storage);
+    p.submit(event(EventType::ProcessCreated, Outcome::Info, 0), 1);
+    let prepared = p
+        .prepare_native(exec(Outcome::Blocked, 1, r"C:\Apps\a.exe"), 2)
+        .unwrap()
+        .unwrap();
+    storage.crash(|_| 0);
+    let mut p = pipeline(&storage);
+    assert!(p.commit_native(prepared).unwrap());
+    let events = spooled(&mut p);
+    assert_eq!(events.len(), 2);
+    assert!(chain::verify(None, &events));
+}
+
 #[test]
 fn aggregate_flush_preserves_each_original_owner_across_enrolment() {
     let mut pipeline = pipeline(&MemoryStorage::default());

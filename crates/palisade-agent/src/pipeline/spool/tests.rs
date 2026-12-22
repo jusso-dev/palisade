@@ -452,6 +452,30 @@ fn a_failed_write_is_an_error_and_the_next_record_starts_a_new_segment() {
 }
 
 #[test]
+fn a_segment_left_empty_by_a_failed_write_is_replaced_and_later_ones_are_reclaimed() {
+    let storage = MemoryStorage::default();
+    let limits = SpoolLimits {
+        segment_bytes: MAGIC_LEN + len(10),
+        ..SpoolLimits::default()
+    };
+    let (mut spool, _) = open(&storage, limits);
+    // The disk has room for the segment header but not for the record.
+    storage.fail_appends(true);
+    spool.append(rec(0, Class::Security, 10)).unwrap_err();
+    storage.fail_appends(false);
+    // The pipeline reuses the sequence number of a record that was not kept.
+    assert!(spool.append(rec(0, Class::Security, 10)).unwrap().stored);
+    storage.fail_appends(true);
+    spool.append(rec(1, Class::Security, 10)).unwrap_err();
+    storage.fail_appends(false);
+    assert!(spool.append(rec(2, Class::Security, 10)).unwrap().stored);
+    assert_eq!(all(&mut spool, Class::Security), [0, 2]);
+    spool.ack(Class::Security, 2).unwrap();
+    assert!(storage.list_ids().is_empty(), "{:?}", storage.list_ids());
+    assert_eq!(spool.stats().bytes, 0);
+}
+
+#[test]
 fn limits_have_the_documented_defaults() {
     let limits = SpoolLimits::default();
     assert_eq!(limits.segment_bytes, 4 << 20);

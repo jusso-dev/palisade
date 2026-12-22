@@ -42,6 +42,7 @@ mod diagnostics;
 mod event_load;
 mod initial_learning;
 mod inventory_signing;
+mod log_level;
 mod renewal;
 mod rotation;
 #[cfg(not(windows))] // The disposable MSI signer is not in the Windows OS trust store.
@@ -1522,6 +1523,63 @@ async fn sealed_image_enrols_five_distinct_clones_and_recovers_their_identity() 
     assert_eq!(keys.len(), 6);
     drop(state);
     fs::remove_dir_all(root).unwrap();
+}
+
+/// What an enrolled device finds in its policy cache when it starts names
+/// the device, so it is delivered instead of being retired as unowned.
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_findings_at_startup_belong_to_the_enrolled_device() {
+    use crate::pipeline::core::EventOwner;
+
+    let env = start("ABCDEFGHJKMN").await;
+    let root = data_dir("startup-findings");
+    let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
+    let boot = || {
+        let uploader = events::LiveEventUploader::new();
+        let (intake, outlet) = crate::pipeline::intake::channel(16, 16);
+        let sink = crate::pipeline::intake::PolicySink::new(
+            intake.with_uploader(Arc::new(uploader.clone())),
+            Box::new(crate::pipeline::subsystem::ClockAdapter(
+                crate::platform::SystemClock,
+            )),
+        );
+        let machine = machine.clone();
+        let service = subsystem::CommsSubsystem::new(
+            CommsConfig {
+                data_dir: root.clone(),
+                enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+                ..CommsConfig::default()
+            },
+            Box::new(move || Ok(Box::new(machine.clone()))),
+            Arc::new(crate::platform::SystemClock),
+            "desktop".into(),
+        )
+        .with_enrolling_cache(Arc::new(PolicyCache::unenrolled(
+            Default::default(),
+            Arc::new(sink),
+        )))
+        .with_event_uploader(uploader);
+        (service, outlet)
+    };
+    let (first, _outlet) = boot();
+    let ctx = first.start().await.unwrap();
+    let owner = EventOwner {
+        tenant: ctx.tenant_id.unwrap(),
+        device: ctx.device_id.unwrap(),
+    };
+    drop(ctx);
+
+    std::fs::write(root.join("policy").join("active"), b"damaged").unwrap();
+    let (restarted, outlet) = boot();
+    restarted.start().await.unwrap();
+    let mut found = Vec::new();
+    while let Some(event) = outlet.recv(std::time::Duration::ZERO) {
+        found.push((event.event_type.as_str(), EventOwner::of(&event)));
+    }
+    assert!(!found.is_empty());
+    assert!(found.iter().all(|(_, of)| *of == owner), "{found:?}");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 // Exercise the installed cache setup with independent portable machine keys.
