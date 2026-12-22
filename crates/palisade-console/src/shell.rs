@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::assets::AssetRegistry;
 use crate::branding::{BrandingConfig, parse_hex_color};
-use crate::html::{Html, el, render_svg_matrix, url_encode};
+use crate::html::{Element, Html, el, render_svg_matrix, url_encode};
 use crate::i18n::{LocaleCatalogue, TextDirection, normalize_locale, text_direction_for_locale};
 
 /// Visual theme preference for the console UI (#136, #148).
@@ -795,7 +795,7 @@ pub fn render_app_shell(ctx: &ConsoleContext, page_title: &str, body_content: Ht
                 .elem(
                     el("form")
                         .attr("method", "post")
-                        .attr("action", "/api/v1/tenants/stop-impersonation")
+                        .attr("action", "/tenant")
                         .elem(
                             el("input")
                                 .attr("type", "hidden")
@@ -834,6 +834,7 @@ pub fn render_app_shell(ctx: &ConsoleContext, page_title: &str, body_content: Ht
         .child(shell_grid)
         .child(render_step_up_modal(ctx))
         .child(render_conflict_modal())
+        .child(render_reason_modal(ctx))
         .child(render_shortcuts_modal())
         .child(render_toast_region());
 
@@ -895,6 +896,11 @@ fn render_html_head(ctx: &ConsoleContext, title: &str) -> Html {
                 .attr("name", "palisade-csrf")
                 .attr("content", &ctx.csrf_token),
         )
+        .elem(
+            el("meta")
+                .attr("name", "palisade-tenant")
+                .attr("content", &ctx.active_tenant_id),
+        )
         .elem(el("title").text(title))
         .elem(
             el("link")
@@ -909,8 +915,10 @@ fn render_html_head(ctx: &ConsoleContext, title: &str) -> Html {
                 .map(|fav| el("link").attr("rel", "icon").attr("href", fav).build()),
         );
 
-    // Safe tenant accent colour override (validated #RRGGBB only, CSP nonce-compatible).
-    if parse_hex_color(&ctx.branding.colours.accent.background).is_some()
+    // Safe tenant accent colour override (validated #RRGGBB only). Without a
+    // nonce the strict CSP blocks inline styles, so it is not emitted at all.
+    if let Some(nonce) = ctx.csp_nonce.as_deref().filter(|n| !n.is_empty())
+        && parse_hex_color(&ctx.branding.colours.accent.background).is_some()
         && parse_hex_color(&ctx.branding.colours.accent.foreground).is_some()
     {
         let css_override = format!(
@@ -918,11 +926,7 @@ fn render_html_head(ctx: &ConsoleContext, title: &str) -> Html {
             ctx.branding.colours.accent.background.trim(),
             ctx.branding.colours.accent.foreground.trim()
         );
-        let mut style_el = el("style").text(&css_override);
-        if let Some(nonce) = &ctx.csp_nonce {
-            style_el = style_el.attr("nonce", nonce);
-        }
-        head = head.elem(style_el);
+        head = head.elem(el("style").attr("nonce", nonce).text(&css_override));
     }
 
     head = head.elem(
@@ -969,12 +973,20 @@ fn render_sidebar(ctx: &ConsoleContext) -> Html {
 
     let mut nav = el("nav").attr("aria-label", "Primary navigation");
 
-    for group in visible_nav_groups(ctx) {
+    let groups = visible_nav_groups(ctx);
+    // `/events/audit` is under `/events` too: only the closest entry is current.
+    let current = groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .map(|i| i.href)
+        .filter(|href| {
+            ctx.current_path == *href || ctx.current_path.starts_with(&format!("{href}/"))
+        })
+        .max_by_key(|href| href.len());
+    for group in groups {
         let mut list = el("ul").class("nav-list");
         for item in group.items {
-            let is_current = ctx.current_path == item.href
-                || (item.href != "/dashboard"
-                    && ctx.current_path.starts_with(&format!("{}/", item.href)));
+            let is_current = current == Some(item.href);
             let mut link = el("a")
                 .class("nav-link")
                 .attr("href", item.href)
@@ -1019,7 +1031,34 @@ fn render_topbar(ctx: &ConsoleContext) -> Html {
         tenant_select = tenant_select.elem(opt);
     }
 
-    let search_q = ctx.query_params.get("q").map_or("", String::as_str);
+    let tenant_switcher = if ctx.tenant_tree.len() > 1 {
+        el("form")
+            .class("global-search-form")
+            .attr("method", "post")
+            .attr("action", "/tenant")
+            .elem(
+                el("input")
+                    .attr("type", "hidden")
+                    .attr("name", "csrf_token")
+                    .attr("value", &ctx.csrf_token),
+            )
+            .elem(tenant_select)
+            .elem(
+                el("button")
+                    .class("btn")
+                    .attr("type", "submit")
+                    .text("Switch"),
+            )
+    } else {
+        el("strong").text(&ctx.active_tenant_name)
+    };
+
+    // List pages keep their own filter in `q`; only the search page owns this box.
+    let search_q = if ctx.current_path == "/search" {
+        ctx.query_params.get("q").map_or("", String::as_str)
+    } else {
+        ""
+    };
 
     let search_form = el("form")
         .class("global-search-form")
@@ -1075,17 +1114,6 @@ fn render_topbar(ctx: &ConsoleContext) -> Html {
 
     right = right
         .elem(
-            el("span")
-                .class("badge badge-info")
-                .attr("title", &ctx.t("topbar-notifications"))
-                .text(&format!("{}: ", ctx.t("topbar-notifications")))
-                .elem(
-                    el("span")
-                        .id("badge-notifications")
-                        .text(&ctx.unread_notifications.to_string()),
-                ),
-        )
-        .elem(
             el("button")
                 .class("btn")
                 .attr("type", "button")
@@ -1121,7 +1149,7 @@ fn render_topbar(ctx: &ConsoleContext) -> Html {
         .elem(
             el("div")
                 .class("topbar-left")
-                .elem(tenant_select)
+                .elem(tenant_switcher)
                 .elem(search_form),
         )
         .elem(right)
@@ -1218,6 +1246,144 @@ pub fn render_can_button(
     }
 }
 
+/// A management REST call wired to a console button. The strict-CSP client
+/// script sends it with the CSRF header and active tenant, handles step-up
+/// MFA, and shows the server's error text when it is refused.
+#[derive(Clone, Copy, Debug)]
+pub struct ApiAction<'a> {
+    /// Visible button label.
+    pub label: &'a str,
+    /// CSS classes.
+    pub class: &'a str,
+    /// HTTP method.
+    pub method: &'a str,
+    /// Same-origin path.
+    pub path: &'a str,
+    /// JSON object body, or `""` for none.
+    pub body: &'a str,
+    /// Body field filled from the reason dialog, when the action needs one.
+    pub reason_field: Option<&'a str>,
+    /// Message shown once the call succeeds.
+    pub done: &'a str,
+}
+
+/// Renders `action` as a button when the caller holds `required_perm`.
+#[must_use]
+pub fn render_api_button(
+    ctx: &ConsoleContext,
+    required_perm: &str,
+    action: &ApiAction<'_>,
+) -> Option<Html> {
+    if !ctx.can(required_perm) {
+        return None;
+    }
+    let mut btn = el("button")
+        .class(action.class)
+        .attr("type", "button")
+        .attr("data-api-method", action.method)
+        .attr("data-api-path", action.path)
+        .attr("data-api-done", action.done);
+    if !action.body.is_empty() {
+        btn = btn.attr("data-api-body", action.body);
+    }
+    if let Some(field) = action.reason_field {
+        btn = btn.attr("data-api-reason", field);
+    }
+    Some(btn.text(action.label).build())
+}
+
+/// Starts a form the client script submits as JSON to a management endpoint.
+/// Dots in field names nest objects.
+#[must_use]
+pub fn api_form(method: &str, path: &str, done: &str) -> Element {
+    el("form")
+        .class("form-grid")
+        .attr("method", "post")
+        .attr("data-api-method", method)
+        .attr("data-api-path", path)
+        .attr("data-api-done", done)
+}
+
+/// Renders a labelled text input for an [`api_form`].
+#[must_use]
+pub fn form_field(label: &str, name: &str, value: &str, required: bool) -> Html {
+    el("label")
+        .text(label)
+        .elem(
+            el("input")
+                .class("input")
+                .attr("type", "text")
+                .attr("name", name)
+                .attr("value", value)
+                .bool_attr("required", required),
+        )
+        .build()
+}
+
+/// Renders a labelled select for an [`api_form`] from `(value, label)` pairs.
+#[must_use]
+pub fn form_select(label: &str, name: &str, options: &[(&str, &str)], selected: &str) -> Html {
+    let mut sel = el("select").class("select").attr("name", name);
+    for (value, text) in options {
+        sel = sel.elem(
+            el("option")
+                .attr("value", value)
+                .bool_attr("selected", *value == selected)
+                .text(text),
+        );
+    }
+    el("label").text(label).elem(sel).build()
+}
+
+/// Renders a full-width table row saying why the table is empty.
+#[must_use]
+pub fn render_empty_row(columns: usize, message: &str) -> Html {
+    el("tr")
+        .elem(
+            el("td")
+                .class("empty-cell")
+                .attr("colspan", &columns.to_string())
+                .text(message),
+        )
+        .build()
+}
+
+/// Renders the reason a filter could not be applied.
+#[must_use]
+pub fn render_query_error(error: Option<&str>) -> Html {
+    error.map_or_else(Html::empty, |e| {
+        el("p")
+            .class("form-error")
+            .attr("role", "alert")
+            .text(&format!("The filter was not applied: {e}"))
+            .build()
+    })
+}
+
+/// Renders a console error page with a way back, as `(href, label)`.
+#[must_use]
+pub fn render_error_page(
+    ctx: &ConsoleContext,
+    title: &str,
+    detail: &str,
+    back: (&str, &str),
+) -> Html {
+    render_auth_shell(
+        ctx,
+        title,
+        el("div")
+            .elem(el("h1").class("page-title").text(title))
+            .elem(el("p").text(detail))
+            .elem(
+                el("a")
+                    .class("btn btn-primary")
+                    .attr("href", back.0)
+                    .text(back.1),
+            )
+            .build(),
+    )
+}
+
 /// Renders a reusable PQL filter bar with query preservation and optional time-range selector (#136).
 #[must_use]
 pub fn render_pql_bar(
@@ -1291,43 +1457,41 @@ pub fn render_pql_bar(
     .build()
 }
 
-/// Renders a destructive-action confirmation modal with optional typed confirmation phrase (#136).
+/// Renders a high-impact action modal that posts JSON to `action_url` (#136).
+///
+/// `typed_phrase` is the phrase to type, with the body field it is sent in
+/// when the endpoint checks it too. The last argument is the submit label and
+/// the message shown on success.
 #[must_use]
 pub fn render_confirm_modal(
     modal_id: &str,
     title: &str,
     impact_summary: &str,
-    typed_phrase: Option<&str>,
+    typed_phrase: Option<(&str, Option<&str>)>,
+    fields: &[Html],
     action_url: &str,
-    submit_label: &str,
-    csrf_token: &str,
+    (submit_label, done): (&str, &str),
 ) -> Html {
     let submit_id = format!("{modal_id}-submit");
-    let mut form = el("form")
-        .attr("method", "post")
-        .attr("action", action_url)
-        .elem(
-            el("input")
-                .attr("type", "hidden")
-                .attr("name", "csrf_token")
-                .attr("value", csrf_token),
-        );
+    let mut form = api_form("POST", action_url, done).children(fields.iter().cloned());
 
-    if let Some(phrase) = typed_phrase {
+    if let Some((phrase, field)) = typed_phrase {
+        let mut input = el("input")
+            .class("input")
+            .attr("type", "text")
+            .attr("aria-label", "Confirmation phrase")
+            .attr("autocomplete", "off")
+            .attr("data-confirm-phrase", phrase)
+            .attr("data-confirm-submit", &submit_id)
+            .attr("placeholder", phrase);
+        if let Some(name) = field {
+            input = input.attr("name", name);
+        }
         form = form
             .elem(el("p").text(&format!(
                 "Type '{phrase}' below to confirm this high-impact action:"
             )))
-            .elem(
-                el("input")
-                    .class("input")
-                    .attr("type", "text")
-                    .attr("name", "confirm_phrase")
-                    .attr("autocomplete", "off")
-                    .attr("data-confirm-phrase", phrase)
-                    .attr("data-confirm-submit", &submit_id)
-                    .attr("placeholder", phrase),
-            );
+            .elem(input);
     }
 
     let submit_btn = el("button")
@@ -1388,28 +1552,87 @@ pub fn render_step_up_modal(ctx: &ConsoleContext) -> Html {
                 .elem(el("p").text(&ctx.t("auth-step-up-desc")))
                 .elem(
                     el("form")
+                        .id("step-up-form")
+                        .class("form-grid")
                         .attr("method", "post")
-                        .attr("action", "/api/v1/auth/step-up")
                         .elem(
-                            el("input")
-                                .attr("type", "hidden")
-                                .attr("name", "csrf_token")
-                                .attr("value", &ctx.csrf_token),
+                            el("p")
+                                .id("step-up-error")
+                                .class("form-error")
+                                .attr("role", "alert")
+                                .bool_attr("hidden", true),
                         )
                         .elem(
-                            el("label")
-                                .attr("for", "step-up-totp")
-                                .text(&ctx.t("auth-totp-code")),
+                            el("label").text(&ctx.t("auth-password")).elem(
+                                el("input")
+                                    .id("step-up-password")
+                                    .class("input")
+                                    .attr("type", "password")
+                                    .attr("name", "password")
+                                    .attr("autocomplete", "current-password")
+                                    .bool_attr("required", true),
+                            ),
                         )
                         .elem(
-                            el("input")
-                                .id("step-up-totp")
-                                .class("input")
-                                .attr("type", "text")
-                                .attr("name", "totp_code")
-                                .attr("inputmode", "numeric")
-                                .attr("pattern", "[0-9]{6}")
-                                .bool_attr("required", true),
+                            el("label").text(&ctx.t("auth-totp-code")).elem(
+                                el("input")
+                                    .id("step-up-totp")
+                                    .class("input")
+                                    .attr("type", "text")
+                                    .attr("name", "totp_code")
+                                    .attr("inputmode", "numeric")
+                                    .attr("autocomplete", "one-time-code"),
+                            ),
+                        )
+                        .elem(
+                            el("div")
+                                .class("btn-group")
+                                .elem(
+                                    el("button")
+                                        .class("btn")
+                                        .attr("type", "button")
+                                        .attr("data-close-modal", "true")
+                                        .text(&ctx.t("action-cancel")),
+                                )
+                                .elem(
+                                    el("button")
+                                        .class("btn btn-primary")
+                                        .attr("type", "submit")
+                                        .text(&ctx.t("action-confirm")),
+                                ),
+                        ),
+                ),
+        )
+        .build()
+}
+
+/// Renders the dialog that collects a reason before an audited action.
+fn render_reason_modal(ctx: &ConsoleContext) -> Html {
+    el("div")
+        .id("palisade-reason-modal")
+        .class("modal-backdrop")
+        .attr("role", "dialog")
+        .attr("aria-modal", "true")
+        .attr("aria-labelledby", "reason-modal-title")
+        .bool_attr("hidden", true)
+        .elem(
+            el("div")
+                .class("modal-dialog")
+                .elem(el("h2").id("reason-modal-title").text("Confirm"))
+                .elem(
+                    el("form")
+                        .id("reason-form")
+                        .class("form-grid")
+                        .attr("method", "post")
+                        .elem(
+                            el("label").text("Reason (recorded in the audit log)").elem(
+                                el("textarea")
+                                    .id("reason-modal-input")
+                                    .class("textarea")
+                                    .attr("rows", "3")
+                                    .attr("maxlength", "1000")
+                                    .bool_attr("required", true),
+                            ),
                         )
                         .elem(
                             el("div")
@@ -1447,10 +1670,10 @@ fn render_conflict_modal() -> Html {
                 .elem(
                     el("h2")
                         .id("conflict-modal-title")
-                        .text("Optimistic Concurrency Conflict (409)"),
+                        .text("This item has changed"),
                 )
                 .elem(el("p").text(
-                    "This resource was updated by another administrator while you were editing. Reload the latest version or inspect the diff before retrying.",
+                    "This item changed since the page was loaded, or is no longer in a state that allows this action. Reload to see the latest version.",
                 ))
                 .elem(
                     el("div")
@@ -1463,9 +1686,10 @@ fn render_conflict_modal() -> Html {
                                 .text("Close"),
                         )
                         .elem(
-                            el("a")
+                            el("button")
                                 .class("btn btn-primary")
-                                .attr("href", "?reload=1")
+                                .attr("type", "button")
+                                .attr("data-reload", "true")
                                 .text("Reload Latest"),
                         ),
                 ),

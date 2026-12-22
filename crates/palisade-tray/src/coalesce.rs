@@ -120,6 +120,9 @@ impl TrayCoalescer {
             return TrayCoalesceDecision::UpdateExistingCounter { count: entry.count };
         }
 
+        self.buckets.retain(|_, entry| {
+            now_unix_secs.saturating_sub(entry.started_at_unix_secs) < COALESCE_WINDOW_SECS
+        });
         self.buckets.insert(
             key,
             WindowEntry {
@@ -179,5 +182,14 @@ mod tests {
             c.ingest_block("abcd", "r1", 201),
             TrayCoalesceDecision::ShowNow { count: 1 }
         );
+    }
+
+    #[test]
+    fn ended_windows_are_forgotten() {
+        let mut coalescer = TrayCoalescer::new(false);
+        for n in 0..1_000i64 {
+            coalescer.ingest_block(&format!("{n:064x}"), "rule", n * COALESCE_WINDOW_SECS);
+        }
+        assert_eq!(coalescer.buckets.len(), 1);
     }
 }

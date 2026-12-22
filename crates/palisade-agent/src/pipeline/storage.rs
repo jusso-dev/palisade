@@ -256,6 +256,8 @@ struct MemoryInner {
     state: Option<Vec<u8>>,
     /// Fail every write from now on, as a full disk would.
     fail_writes: bool,
+    /// Appends fail, but creating a segment still works.
+    fail_appends: bool,
 }
 
 /// Segments in memory. Clones share the same files, so a test can keep a
@@ -284,6 +286,12 @@ impl MemoryStorage {
     /// or succeed again.
     pub fn fail_writes(&self, fail: bool) {
         self.inner().fail_writes = fail;
+    }
+
+    /// Makes only appends fail, as when a disk has room for a new segment's
+    /// header but not for its first record.
+    pub fn fail_appends(&self, fail: bool) {
+        self.inner().fail_appends = fail;
     }
 
     /// Changes the stored bytes of a segment, for tests of damaged files.
@@ -346,7 +354,7 @@ impl Storage for MemoryStorage {
 
     fn append(&mut self, id: SegmentId, bytes: &[u8]) -> io::Result<()> {
         let mut inner = self.inner();
-        if inner.fail_writes {
+        if inner.fail_writes || inner.fail_appends {
             return Err(full());
         }
         let (file, _) = inner.files.get_mut(&id).ok_or_else(|| missing(id))?;

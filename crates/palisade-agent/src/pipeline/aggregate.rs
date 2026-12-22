@@ -281,6 +281,8 @@ const BARE_ID: palisade_proto::events::Uuid7 = super::fixed_uuid(0);
 struct Open {
     /// The representative occurrence: the first in the window.
     sample: Box<Event>,
+    /// When the window opened, in microseconds.
+    opened: i64,
     /// When the window closes, in microseconds since the epoch.
     closes: i64,
     /// When the next partial summary is due.
@@ -310,6 +312,11 @@ pub struct Aggregator {
     pending: Vec<Event>,
     stats: AggregateStats,
 }
+
+/// A window that opened further ahead of the clock than this, in
+/// microseconds, was opened before the clock was set back: it is closed
+/// rather than held until the clock reaches it again.
+const MAX_SET_BACK: i64 = 5 * 60 * 1_000_000;
 
 fn micros(d: Duration) -> i64 {
     i64::try_from(d.as_micros()).unwrap_or(i64::MAX)
@@ -476,6 +483,7 @@ impl Aggregator {
         };
         let mut open = Open {
             sample: Box::new(event.clone()),
+            opened: start,
             closes: start.saturating_add(micros(window)),
             partial_due: start.saturating_add(partial),
             count: 0,
@@ -510,7 +518,7 @@ impl Aggregator {
         let mut closed = Vec::new();
         let mut partials = Vec::new();
         for (key, open) in &mut self.open {
-            if now >= open.closes {
+            if now >= open.closes || now < open.opened.saturating_sub(MAX_SET_BACK) {
                 closed.push(*key);
             } else if key.summary && now >= open.partial_due {
                 open.partial_due = now.saturating_add(partial);

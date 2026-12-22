@@ -48,7 +48,7 @@ check "1. PostgreSQL publicNetworkAccess == Disabled ($PG_PUB)" "$([[ "$PG_PUB" 
 
 # 2. PostgreSQL require_secure_transport == ON
 PG_SSL="$(az postgres flexible-server parameter show -g "$RG" --server-name "$PG_NAME" --name require_secure_transport --query value -o tsv 2>/dev/null || echo 'OFF')"
-check "2. PostgreSQL require_secure_transport == ON ($PG_SSL)" "$([[ "${PG_SSL^^}" == "ON" ]] && echo true || echo false)"
+check "2. PostgreSQL require_secure_transport == ON ($PG_SSL)" "$([[ "$(tr '[:lower:]' '[:upper:]' <<< "$PG_SSL")" == "ON" ]] && echo true || echo false)"
 
 # 3. PostgreSQL ssl_min_protocol_version >= TLSv1.2
 PG_TLS="$(az postgres flexible-server parameter show -g "$RG" --server-name "$PG_NAME" --name ssl_min_protocol_version --query value -o tsv 2>/dev/null || echo '')"
@@ -88,7 +88,7 @@ check "11. Admin Container App allowInsecure == false" "$([[ "$ADMIN_INSEC" == "
 
 # 12. Agent Container App uses TCP passthrough for end-to-end mTLS
 AGENT_TRANS="$(az containerapp show -g "$RG" -n "$AGENT_APP" --query properties.configuration.ingress.transport -o tsv 2>/dev/null || echo '')"
-check "12. Agent Container App ingress transport == Tcp (mTLS passthrough)" "$([[ "${AGENT_TRANS,,}" == "tcp" ]] && echo true || echo false)"
+check "12. Agent Container App ingress transport == Tcp (mTLS passthrough)" "$([[ "$(tr '[:upper:]' '[:lower:]' <<< "$AGENT_TRANS")" == "tcp" ]] && echo true || echo false)"
 
 # 13. Admin Container App latest revision healthy
 ADMIN_REV="$(az containerapp show -g "$RG" -n "$ADMIN_APP" --query properties.runningStatus -o tsv 2>/dev/null || echo '')"

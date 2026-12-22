@@ -1110,6 +1110,11 @@ async fn serve_async(config: Config) -> ExitCode {
             }
         }
     }
+    tracing::warn!(
+        event = "server.management_state_not_persisted",
+        "console and API changes to users, MFA, roles, groups, policies, deployments, approvals \
+         and exceptions are kept in memory only and are lost when this process stops"
+    );
     let syslog_output = match &syslog_output_settings {
         Some(settings) => match crate::forward::Forwarder::start(
             settings,

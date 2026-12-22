@@ -1549,7 +1549,9 @@ impl AuthStore {
         totp_code_opt: Option<&str>,
         now_secs: i64,
     ) -> Result<(), AuthError> {
-        let (user_id, password_hash) = {
+        // Failures share the login lockout, so a stolen session cannot guess
+        // the password or code here instead of at the login endpoint.
+        let (user_id, password_hash, bucket_key, client_ip) = {
             let guard = self.lock();
             let sess = guard
                 .sessions
@@ -1559,14 +1561,30 @@ impl AuthStore {
                 .users
                 .get(&sess.user_id)
                 .ok_or(AuthError::InvalidCredentials)?;
-            (user.id.clone(), user.password_hash.clone())
+            let bucket_key = format!("{}:{}", user.tenant_id, user.username_norm);
+            if let Some(retry_after_secs) =
+                active_lockout_remaining(&guard, &bucket_key, &sess.client_ip, now_secs)
+            {
+                return Err(AuthError::LockedOut { retry_after_secs });
+            }
+            (
+                user.id.clone(),
+                user.password_hash.clone(),
+                bucket_key,
+                sess.client_ip.clone(),
+            )
         };
 
         if !verify_password(password, &password_hash) {
-            return Err(AuthError::InvalidCredentials);
+            return Err(self.record_login_failure(&bucket_key, &client_ip, now_secs));
         }
 
         let mut guard = self.lock();
+        if let Some(retry_after_secs) =
+            active_lockout_remaining(&guard, &bucket_key, &client_ip, now_secs)
+        {
+            return Err(AuthError::LockedOut { retry_after_secs });
+        }
         let eligible_ids: Vec<String> = guard
             .mfa_factors
             .values()
@@ -1576,8 +1594,12 @@ impl AuthStore {
         if !eligible_ids.is_empty() {
             let code = totp_code_opt.ok_or(AuthError::MfaRequired)?;
             if !verify_any_factor(&mut guard, &eligible_ids, code, now_secs, true) {
-                return Err(AuthError::InvalidCredentials);
+                drop(guard);
+                return Err(self.record_login_failure(&bucket_key, &client_ip, now_secs));
             }
+        }
+        if let Some(b) = guard.user_lockouts.get_mut(&bucket_key) {
+            b.reset();
         }
         let sess = guard
             .sessions

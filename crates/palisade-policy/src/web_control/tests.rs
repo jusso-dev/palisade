@@ -295,6 +295,7 @@ fn users_and_schedules_fail_towards_restriction() {
     let p = CompiledWebPolicy::compile(&p).unwrap();
     let d = decide_with(&p, "https://social.test/", |r| {
         r.user_sid = Some("s-1-5-21-1-2-3-1001");
+        r.user_name = Some("CORP\\adult");
         r.user_groups = Some(&[]);
     });
     assert_eq!(d.verdict, WebVerdict::Allow);
@@ -700,4 +701,65 @@ fn validation_limits_rule_and_tag_list_sizes() {
     let errors = p.validate().unwrap_err();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].pointer, "/tag_lists/big");
+}
+
+#[test]
+fn a_prefix_with_a_port_matches_only_that_port() {
+    let allow = |value: &str| {
+        let mut p = policy(vec![rule(
+            "a",
+            WebAction::Allow,
+            MatchKind::UrlPrefix,
+            value,
+        )]);
+        p.default = WebDefault::Deny;
+        CompiledWebPolicy::compile(&p).unwrap()
+    };
+    for (value, url, allowed) in [
+        (
+            "https://app.example:8443/",
+            "https://app.example:8443/x",
+            true,
+        ),
+        ("https://app.example:8443/", "https://app.example/x", false),
+        (
+            "https://app.example:8443/",
+            "https://app.example:9999/x",
+            false,
+        ),
+        // The scheme's own port, written out, is still that port only.
+        ("https://app.example:443/", "https://app.example/x", true),
+        (
+            "https://app.example:443/",
+            "https://app.example:8443/x",
+            false,
+        ),
+        ("http://[::1]:8080/", "http://[::1]:8080/", true),
+        ("http://[::1]:8080/", "http://[::1]/", false),
+        // No port: any port, as before.
+        ("https://app.example/", "https://app.example:8443/x", true),
+    ] {
+        let verdict = decide(&allow(value), url).verdict;
+        assert_eq!(verdict == WebVerdict::Allow, allowed, "{value} {url}");
+    }
+}
+
+#[test]
+fn a_deny_naming_an_account_holds_when_only_the_sid_is_known() {
+    let mut r = rule("d", WebAction::Deny, MatchKind::Domain, "example.com");
+    r.users = vec!["CORP\\bob".to_owned()];
+    let p = CompiledWebPolicy::compile(&policy(vec![r])).unwrap();
+    let url = ParsedUrl::parse("https://example.com/").unwrap();
+    let groups = ["S-1-5-32-545".to_owned()];
+    let request = |name| WebRequest {
+        url: Some(&url),
+        user_sid: Some("S-1-5-21-1-2-3-1001"),
+        user_name: name,
+        user_groups: Some(&groups),
+        ..WebRequest::default()
+    };
+    let denied = |name| p.evaluate(&request(name), &NoCategories).verdict == WebVerdict::Deny;
+    assert!(denied(None));
+    assert!(denied(Some("corp\\BOB")));
+    assert!(!denied(Some("CORP\\alice")));
 }

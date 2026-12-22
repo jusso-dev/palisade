@@ -1877,7 +1877,12 @@ pub fn merge_policies(policies: &[CiPolicy]) -> Result<CiPolicy, XmlError> {
                 .into_iter()
                 .map(|id| rule_map.get(&id).cloned().unwrap_or(id))
                 .collect();
-            if let Some(existing) = merged.signers.iter_mut().find(|x| x.same_identity(&cloned)) {
+            let uses = signer_uses(other, &s.id, Some(&rule_map));
+            let shared = merged.signers.iter().position(|x| {
+                x.same_identity(&cloned)
+                    && can_share_signer(x, &signer_uses(&merged, &x.id, None), &cloned, &uses)
+            });
+            if let Some(existing) = shared.and_then(|i| merged.signers.get_mut(i)) {
                 for fa in cloned.file_attrib_refs {
                     if !existing.file_attrib_refs.contains(&fa) {
                         existing.file_attrib_refs.push(fa);
@@ -1993,13 +1998,76 @@ fn unique_suffixed_id(base: &str, used: &mut BTreeSet<String>) -> String {
     }
 }
 
-fn rewrite_macro_refs(s: &str, map: &BTreeMap<String, String>) -> String {
-    let mut out = s.to_owned();
-    for (old, new) in map {
-        if old != new {
-            out = out.replace(&format!("$({old})"), &format!("$({new})"));
+/// Where a policy uses a signer: the scenario, which of its signer sets, and
+/// whether it is denied there, with the exceptions to that use.
+type SignerUses = BTreeMap<(u32, u8, bool), BTreeSet<String>>;
+
+fn signer_uses(
+    policy: &CiPolicy,
+    id: &str,
+    rule_map: Option<&BTreeMap<String, String>>,
+) -> SignerUses {
+    let mapped = |rules: &[String]| -> BTreeSet<String> {
+        rules
+            .iter()
+            .map(|r| rule_map.and_then(|m| m.get(r)).unwrap_or(r).clone())
+            .collect()
+    };
+    let mut uses = SignerUses::new();
+    for sc in &policy.scenarios {
+        for (n, set) in [
+            (0, &sc.product_signers),
+            (1, &sc.test_signers),
+            (2, &sc.test_signing_signers),
+        ] {
+            for a in set.allowed_signers.iter().filter(|a| a.signer_id == id) {
+                uses.entry((sc.value, n, false))
+                    .or_default()
+                    .extend(mapped(&a.except_deny_rules));
+            }
+            for d in set.denied_signers.iter().filter(|d| d.signer_id == id) {
+                uses.entry((sc.value, n, true))
+                    .or_default()
+                    .extend(mapped(&d.except_allow_rules));
+            }
         }
     }
+    uses
+}
+
+/// Whether two signers with the same certificates can become one without
+/// changing what either decides. `FileAttribRef`s limit every use of a
+/// signer, and an exception every match of one, so signers are only joined
+/// when both have the same limits, or when both are used for the same thing
+/// and are limited to files, whose lists then add up.
+fn can_share_signer(a: &Signer, a_uses: &SignerUses, b: &Signer, b_uses: &SignerUses) -> bool {
+    let limits = |s: &Signer| s.file_attrib_refs.iter().cloned().collect::<BTreeSet<_>>();
+    let (a_limits, b_limits) = (limits(a), limits(b));
+    if a_limits == b_limits {
+        return a_uses
+            .iter()
+            .all(|(at, except)| b_uses.get(at).is_none_or(|e| e == except));
+    }
+    !a_limits.is_empty() && !b_limits.is_empty() && a_uses == b_uses
+}
+
+/// Renames the `$(Macro)` references of an `AppIDs` value, each once: a new
+/// name may also be the old name of another macro.
+fn rewrite_macro_refs(s: &str, map: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("$(") {
+        let (head, tail) = rest.split_at(start + 2);
+        out.push_str(head);
+        let Some(end) = tail.find(')') else {
+            rest = tail;
+            break;
+        };
+        let (name, after) = tail.split_at(end);
+        out.push_str(map.get(name).map_or(name, String::as_str));
+        rest = after;
+    }
+    out.push_str(rest);
     out
 }
 
@@ -2195,6 +2263,110 @@ mod tests {
             validate_xml_ir(&p4)
                 .iter()
                 .any(|i| i.code == "dangling_macro_ref")
+        );
+    }
+
+    #[test]
+    fn merge_keeps_what_each_signer_decides() {
+        fn policy(seed: &str, deny: bool, file: Option<&str>, except: Option<&str>) -> CiPolicy {
+            let mut p = CiPolicy::new_base(deterministic_guid(seed), seed);
+            let mut refs = Vec::new();
+            if let Some(name) = file {
+                let id = format!("ID_FILEATTRIB_F_{seed}");
+                let mut fa = FileRule::new(id.clone(), FileRuleKind::FileAttrib);
+                fa.file_name = Some(name.into());
+                p.file_rules.push(fa);
+                refs.push(id);
+            }
+            let mut exceptions = Vec::new();
+            if let Some(hash) = except {
+                let id = format!("ID_ALLOW_A_{seed}");
+                let mut fr = FileRule::new(id.clone(), FileRuleKind::Allow);
+                fr.hash = Some(hash.repeat(32));
+                p.file_rules.push(fr);
+                exceptions.push(id);
+            }
+            p.signers.push(Signer {
+                id: "ID_SIGNER_S_1".into(),
+                name: "S".into(),
+                sign_time_after: None,
+                cert_root: CertRoot::Tbs("D1".repeat(32)),
+                cert_ekus: Vec::new(),
+                cert_issuer: None,
+                cert_publisher: None,
+                cert_oem_id: None,
+                file_attrib_refs: refs,
+                comment: None,
+                origin: Origin::Manual,
+                backref: None,
+            });
+            let sc = p.scenarios.iter_mut().find(|s| s.value == 12).unwrap();
+            if deny {
+                sc.product_signers.denied_signers.push(DeniedSigner {
+                    signer_id: "ID_SIGNER_S_1".into(),
+                    except_allow_rules: exceptions,
+                });
+            } else {
+                sc.product_signers.allowed_signers.push(AllowedSigner {
+                    signer_id: "ID_SIGNER_S_1".into(),
+                    except_deny_rules: exceptions,
+                });
+            }
+            p
+        }
+        let signers = |a: &CiPolicy, b: &CiPolicy| {
+            merge_policies(&[a.clone(), b.clone()])
+                .unwrap()
+                .signers
+                .len()
+        };
+        let whole = policy("A", true, None, None);
+        // A deny of everything the signer signed is not cut to one file, or
+        // given another policy's exception.
+        assert_eq!(signers(&whole, &policy("B", true, Some("x.exe"), None)), 2);
+        assert_eq!(signers(&policy("B", true, Some("x.exe"), None), &whole), 2);
+        assert_eq!(signers(&whole, &policy("B", true, None, Some("AB"))), 2);
+        // An allowed file is not denied because another file is.
+        let allow = policy("A", false, Some("good.exe"), None);
+        assert_eq!(
+            signers(&allow, &policy("B", true, Some("bad.exe"), None)),
+            2
+        );
+        // The same use adds up, and the same signer is kept once.
+        assert_eq!(
+            signers(&allow, &policy("B", false, Some("ok.exe"), None)),
+            1
+        );
+        assert_eq!(signers(&whole, &policy("B", true, None, None)), 1);
+    }
+
+    #[test]
+    fn merge_renames_each_macro_reference_once() {
+        let policy = |seed: &str, macros: &[(&str, &str)], app_ids: &str| {
+            let mut p = CiPolicy::new_base(deterministic_guid(seed), seed);
+            for (id, value) in macros {
+                p.macros.push(Macro {
+                    id: (*id).into(),
+                    value: (*value).into(),
+                });
+            }
+            let mut fr = FileRule::new(format!("ID_ALLOW_A_{seed}"), FileRuleKind::Allow);
+            fr.hash = Some("AB".repeat(32));
+            fr.app_ids = Some(app_ids.into());
+            p.file_rules.push(fr);
+            p
+        };
+        let a = policy("A", &[("App1", "z.exe"), ("App2", "x.exe")], "$(App1)");
+        let b = policy(
+            "B",
+            &[("App1", "x.exe"), ("App2", "y.exe")],
+            "$(App1);w.exe",
+        );
+        let merged = merge_policies(&[a, b]).unwrap();
+        // `x.exe` is `App2` in the merged policy; the old `App2` is not it.
+        assert_eq!(
+            merged.file_rules[1].app_ids.as_deref(),
+            Some("$(App2);w.exe")
         );
     }
 

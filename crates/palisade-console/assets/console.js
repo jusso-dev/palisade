@@ -70,10 +70,22 @@
     for (var i = 0; i < modals.length; i++) {
       modals[i].hidden = true;
     }
+    settleStepUp(false);
+    settleReason(null);
     resetBodyPointerEvents();
   }
 
-  /* Authenticated fetch wrapper with CSRF header, 401 step_up_required, and 409 conflict handling */
+  function getActiveTenant() {
+    var meta = document.querySelector('meta[name="palisade-tenant"]');
+    return meta && meta.content ? meta.content : "";
+  }
+
+  function problemSlug(body) {
+    var type = body && typeof body.type === "string" ? body.type : "";
+    return type.slice(type.lastIndexOf("/") + 1);
+  }
+
+  /* Authenticated fetch wrapper: CSRF header, active tenant, step-up MFA retry, and 409 handling */
   function palisadeFetch(url, options) {
     var opts = Object.assign({}, options || {});
     var method = (opts.method || "GET").toUpperCase();
@@ -84,121 +96,335 @@
         headers.set(CSRF_HEADER, token);
       }
     }
+    var tenant = getActiveTenant();
+    if (tenant && !headers.has("Palisade-Tenant")) {
+      headers.set("Palisade-Tenant", tenant);
+    }
     opts.headers = headers;
     opts.credentials = "same-origin";
 
     return window.fetch(url, opts).then(function (resp) {
-      if (resp.status === 401) {
-        return resp
-          .clone()
-          .json()
-          .then(function (body) {
-            if (body && body.error === "step_up_required") {
-              promptStepUpMfa(url, opts);
-              return resp;
-            }
-            return resp;
-          })
-          .catch(function () {
-            return resp;
-          });
-      }
       if (resp.status === 409) {
         openModal("palisade-conflict-modal");
+        return resp;
       }
-      return resp;
+      if (resp.status !== 403) {
+        return resp;
+      }
+      return resp
+        .clone()
+        .json()
+        .catch(function () {
+          return null;
+        })
+        .then(function (body) {
+          if (problemSlug(body) !== "step-up-required" || opts.palisadeRetried) {
+            return resp;
+          }
+          return promptStepUpMfa().then(function (confirmed) {
+            if (!confirmed) {
+              return resp;
+            }
+            return palisadeFetch(url, Object.assign({}, opts, { palisadeRetried: true }));
+          });
+        });
     });
   }
 
-  function promptStepUpMfa(retryUrl, retryOpts) {
+  /* Opens the re-authentication dialog; resolves true once the server accepts it. */
+  var stepUpResolve = null;
+
+  function settleStepUp(confirmed) {
+    var done = stepUpResolve;
+    stepUpResolve = null;
+    if (done) {
+      done(confirmed);
+    }
+  }
+
+  function promptStepUpMfa() {
     var modal = document.getElementById("palisade-step-up-modal");
     if (!modal) {
+      return Promise.resolve(false);
+    }
+    settleStepUp(false);
+    openModal("palisade-step-up-modal");
+    return new Promise(function (resolve) {
+      stepUpResolve = resolve;
+    });
+  }
+
+  /* Reason dialog for actions whose audit record needs a justification. */
+  var reasonResolve = null;
+
+  function settleReason(value) {
+    var done = reasonResolve;
+    reasonResolve = null;
+    if (done) {
+      done(value);
+    }
+  }
+
+  function promptReason(label) {
+    var modal = document.getElementById("palisade-reason-modal");
+    if (!modal) {
+      return Promise.resolve(null);
+    }
+    settleReason(null);
+    document.getElementById("reason-modal-title").textContent = label;
+    var input = document.getElementById("reason-modal-input");
+    input.value = "";
+    openModal("palisade-reason-modal");
+    input.focus();
+    return new Promise(function (resolve) {
+      reasonResolve = resolve;
+    });
+  }
+
+  function setPath(target, path, value) {
+    var parts = path.split(".");
+    var node = target;
+    for (var i = 0; i < parts.length - 1; i++) {
+      if (!node[parts[i]] || typeof node[parts[i]] !== "object") {
+        node[parts[i]] = {};
+      }
+      node = node[parts[i]];
+    }
+    node[parts[parts.length - 1]] = value;
+  }
+
+  function parseBody(el) {
+    var raw = el.getAttribute("data-api-body");
+    return raw ? JSON.parse(raw) : {};
+  }
+
+  /* Reads named fields into JSON; data-type picks int or bool, blank fields are left out. */
+  function formToJson(form) {
+    var out = parseBody(form);
+    for (var i = 0; i < form.elements.length; i++) {
+      var field = form.elements[i];
+      if (!field.name || field.disabled) {
+        continue;
+      }
+      if (field.type === "checkbox") {
+        setPath(out, field.name, field.checked);
+        continue;
+      }
+      var value = field.value;
+      if (value.trim() === "" && !field.hasAttribute("data-keep-empty")) {
+        continue;
+      }
+      setPath(out, field.name, field.getAttribute("data-type") === "int" ? parseInt(value, 10) : value);
+    }
+    return out;
+  }
+
+  /* Calls the REST endpoint named by an element's data-api-* attributes. */
+  function callApi(el, body) {
+    var path = el.getAttribute("data-api-path") || "";
+    if (path.charAt(0) !== "/" || path.charAt(1) === "/" || el.getAttribute("aria-busy") === "true") {
       return;
     }
-    modal.dataset.retryUrl = retryUrl || "";
-    modal.dataset.retryMethod = (retryOpts && retryOpts.method) || "POST";
-    openModal("palisade-step-up-modal");
+    var opts = { method: el.getAttribute("data-api-method") || "POST" };
+    if (body && Object.keys(body).length > 0) {
+      opts.headers = { "Content-Type": "application/json" };
+      opts.body = JSON.stringify(body);
+    }
+    el.setAttribute("aria-busy", "true");
+    palisadeFetch(path, opts)
+      .then(function (resp) {
+        return resp
+          .text()
+          .then(function (text) {
+            var data = null;
+            try {
+              data = text ? JSON.parse(text) : null;
+            } catch (_err) {
+              data = null;
+            }
+            if (!resp.ok) {
+              showToast((data && (data.detail || data.title)) || "Request failed (" + resp.status + ")", "danger");
+              return;
+            }
+            var resultId = el.getAttribute("data-api-result");
+            var result = resultId ? document.getElementById(resultId) : null;
+            if (result) {
+              result.textContent = (data && data[el.getAttribute("data-api-result-field")]) || "";
+              result.parentNode.hidden = false;
+              return;
+            }
+            var next = el.getAttribute("data-api-next");
+            try {
+              window.sessionStorage.setItem("palisade-toast", el.getAttribute("data-api-done") || "Done");
+            } catch (_err) {
+              /* Storage may be disabled; the reload still shows the result */
+            }
+            if (next) {
+              window.location.assign(next.replace("{id}", encodeURIComponent((data && data.id) || "")));
+            } else {
+              window.location.reload();
+            }
+          });
+      })
+      .catch(function () {
+        showToast("The server could not be reached. Nothing was changed.", "danger");
+      })
+      .then(function () {
+        el.removeAttribute("aria-busy");
+      });
   }
 
-  /* SSE live updates with polling fallback */
+  function showStoredToast() {
+    try {
+      var message = window.sessionStorage.getItem("palisade-toast");
+      if (message) {
+        window.sessionStorage.removeItem("palisade-toast");
+        showToast(message, "ok");
+      }
+    } catch (_err) {
+      /* Storage may be disabled */
+    }
+  }
+
+  function submitStepUp(form) {
+    var errorBox = document.getElementById("step-up-error");
+    errorBox.hidden = true;
+    palisadeFetch("/api/v1/auth/step-up", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(formToJson(form)),
+      palisadeRetried: true,
+    })
+      .then(function (resp) {
+        if (resp.ok) {
+          form.reset();
+          document.getElementById("palisade-step-up-modal").hidden = true;
+          settleStepUp(true);
+          return;
+        }
+        errorBox.textContent = "That password or code was not accepted.";
+        errorBox.hidden = false;
+      })
+      .catch(function () {
+        errorBox.textContent = "The server could not be reached.";
+        errorBox.hidden = false;
+      });
+  }
+
+  function bindApiActions() {
+    document.addEventListener("click", function (ev) {
+      var btn = ev.target.closest("button[data-api-path]");
+      if (!btn) {
+        return;
+      }
+      ev.preventDefault();
+      var body = parseBody(btn);
+      var reasonField = btn.getAttribute("data-api-reason");
+      if (!reasonField) {
+        callApi(btn, body);
+        return;
+      }
+      promptReason(btn.textContent).then(function (reason) {
+        if (reason !== null) {
+          setPath(body, reasonField, reason);
+          callApi(btn, body);
+        }
+      });
+    });
+
+    document.addEventListener("submit", function (ev) {
+      var form = ev.target;
+      if (form.id === "step-up-form") {
+        ev.preventDefault();
+        submitStepUp(form);
+      } else if (form.id === "reason-form") {
+        ev.preventDefault();
+        var reason = document.getElementById("reason-modal-input").value.trim();
+        if (reason) {
+          document.getElementById("palisade-reason-modal").hidden = true;
+          settleReason(reason);
+        }
+      } else if (form.hasAttribute("data-api-path")) {
+        ev.preventDefault();
+        callApi(form, formToJson(form));
+      }
+    });
+  }
+
+  /* Live badges: SSE events trigger a refresh, and a slow poll covers a dropped stream. */
+  var LIVE_EVENTS = [
+    "approval.created",
+    "approval.updated",
+    "approval.escalated",
+    "policy.published",
+    "policy.rolled_back",
+    "deployment.started",
+  ];
+  var liveSource = null;
+  var livePending = false;
+
+  function setText(id, value) {
+    var el = document.getElementById(id);
+    if (el && typeof value === "number") {
+      el.textContent = String(value);
+    }
+  }
+
+  function refreshLiveBadges() {
+    if (livePending) {
+      return;
+    }
+    livePending = true;
+    palisadeFetch("/live/summary", { method: "GET" })
+      .then(function (resp) {
+        return resp.ok ? resp.json() : null;
+      })
+      .then(function (data) {
+        if (data) {
+          setText("badge-pending-approvals", data.pending_approvals);
+          setText("nav-badge-approvals", data.pending_approvals);
+          setText("badge-pending-deploys", data.pending_deploys);
+          setText("nav-badge-deploys", data.pending_deploys);
+        }
+      })
+      .catch(function () {
+        /* Retried on the next event or tick */
+      })
+      .then(function () {
+        livePending = false;
+      });
+  }
+
+  function closeLiveStream() {
+    if (liveSource) {
+      liveSource.close();
+      liveSource = null;
+    }
+  }
+
+  function openLiveStream() {
+    if (liveSource || typeof window.EventSource !== "function") {
+      return;
+    }
+    liveSource = new window.EventSource("/api/v1/stream");
+    LIVE_EVENTS.forEach(function (name) {
+      liveSource.addEventListener(name, refreshLiveBadges);
+    });
+  }
+
   function startLiveUpdates() {
-    var badgeApprovals = document.getElementById("badge-pending-approvals");
-    var badgeDeploys = document.getElementById("badge-pending-deploys");
-    var badgeNotifs = document.getElementById("badge-notifications");
-    var lockdownBanner = document.getElementById("banner-lockdown");
-
-    function applyEventPayload(data) {
-      if (!data || typeof data !== "object") {
-        return;
-      }
-      if (typeof data.pending_approvals === "number" && badgeApprovals) {
-        badgeApprovals.textContent = String(data.pending_approvals);
-      }
-      if (typeof data.pending_deploys === "number" && badgeDeploys) {
-        badgeDeploys.textContent = String(data.pending_deploys);
-      }
-      if (typeof data.unread_notifications === "number" && badgeNotifs) {
-        badgeNotifs.textContent = String(data.unread_notifications);
-      }
-      if (typeof data.lockdown_active === "boolean" && lockdownBanner) {
-        lockdownBanner.hidden = !data.lockdown_active;
-      }
-      if (typeof data.toast === "string" && data.toast.length > 0) {
-        showToast(data.toast, data.toast_level || "info");
-      }
+    if (!document.getElementById("badge-pending-approvals") && !document.getElementById("badge-pending-deploys")) {
+      return;
     }
-
-    if (typeof window.EventSource === "function") {
-      try {
-        var es = new window.EventSource("/api/v1/stream");
-        es.onmessage = function (ev) {
-          try {
-            applyEventPayload(JSON.parse(ev.data));
-          } catch (_err) {
-            /* Ignore malformed frames */
-          }
-        };
-        es.onerror = function () {
-          es.close();
-          startPollingFallback(applyEventPayload);
-        };
-        var closeStream = function () {
-          try {
-            es.close();
-          } catch (_err) {
-            /* Ignore close errors on unload */
-          }
-        };
-        window.addEventListener("pagehide", closeStream);
-        window.addEventListener("beforeunload", closeStream);
-        window.addEventListener("pageshow", function (ev) {
-          if (ev.persisted) {
-            initLiveUpdates();
-          }
-        });
-        return;
-      } catch (_err) {
-        /* Fall through to polling */
+    openLiveStream();
+    window.setInterval(refreshLiveBadges, 60000);
+    window.addEventListener("pagehide", closeLiveStream);
+    window.addEventListener("pageshow", function (ev) {
+      if (ev.persisted) {
+        openLiveStream();
+        refreshLiveBadges();
       }
-    }
-    startPollingFallback(applyEventPayload);
-  }
-
-  function startPollingFallback(applyFn) {
-    window.setInterval(function () {
-      palisadeFetch("/api/v1/stream/summary", { method: "GET" })
-        .then(function (r) {
-          return r.ok ? r.json() : null;
-        })
-        .then(function (data) {
-          if (data) {
-            applyFn(data);
-          }
-        })
-        .catch(function () {
-          /* Silently retry next tick */
-        });
-    }, 30000);
+    });
   }
 
   /* Keyboard shortcuts: /, ?, g d, g c, g p, g f, g e, g a, g s, Escape */
@@ -271,6 +497,11 @@
         window.print();
         return;
       }
+      if (ev.target.closest("[data-reload]")) {
+        ev.preventDefault();
+        window.location.reload();
+        return;
+      }
       var openBtn = ev.target.closest("[data-open-modal]");
       if (openBtn) {
         ev.preventDefault();
@@ -282,6 +513,8 @@
       if (closeBtn) {
         ev.preventDefault();
         closeModal(closeBtn.closest(".modal-backdrop"));
+        settleStepUp(false);
+        settleReason(null);
         return;
       }
 
@@ -302,8 +535,8 @@
         var token = varBtn.getAttribute("data-insert-var");
         var bodyField = document.getElementById("designer-body-input");
         if (bodyField && token) {
-          var start = bodyField.selectionStart || bodyField.value.length;
-          var end = bodyField.selectionEnd || bodyField.value.length;
+          var start = bodyField.selectionStart;
+          var end = bodyField.selectionEnd;
           bodyField.value =
             bodyField.value.slice(0, start) + token + bodyField.value.slice(end);
           bodyField.dispatchEvent(new Event("input", { bubbles: true }));
@@ -375,6 +608,8 @@
     bindKeyboardShortcuts();
     bindModalsAndConfirmations();
     bindDialogDesigner();
+    bindApiActions();
+    showStoredToast();
     startLiveUpdates();
     window.palisadeConsole = {
       fetch: palisadeFetch,

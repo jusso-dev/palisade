@@ -272,16 +272,31 @@ impl Journal {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let text = match fs::metadata(path) {
+        let bytes = match fs::metadata(path) {
             Ok(m) if m.len() > MAX_JOURNAL_BYTES => {
                 return Err(
                     io::Error::new(io::ErrorKind::InvalidData, "admin journal too large").into(),
                 );
             }
-            Ok(_) => fs::read_to_string(path)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Ok(_) => fs::read(path)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
+        // Every entry ends in a newline, written last. An unfinished one was cut
+        // short by a crash or a full disk before its change was made, so the
+        // file ends at the entry before it.
+        let whole = bytes
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |end| end + 1);
+        if whole < bytes.len() {
+            tracing::warn!("dropped an unfinished last entry from the admin journal");
+            let f = OpenOptions::new().write(true).open(path)?;
+            f.set_len(whole as u64)?;
+            f.sync_data()?;
+        }
+        let text = std::str::from_utf8(&bytes[..whole])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let mut state = self.lock();
         for (i, line) in text.lines().enumerate() {
             let n = i + 1;
@@ -323,8 +338,13 @@ impl Journal {
         let mac = hmac(&self.key, &state.last_mac, body.as_bytes());
         if let Some(path) = &self.path {
             let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-            writeln!(f, "{body}\t{}", hex(&mac))?;
-            f.sync_data()?;
+            let before = f.metadata()?.len();
+            let line = format!("{body}\t{}\n", hex(&mac));
+            if let Err(e) = f.write_all(line.as_bytes()).and_then(|()| f.sync_data()) {
+                // Later entries must not follow a half-written one.
+                let _ = f.set_len(before);
+                return Err(e);
+            }
         }
         state.last_mac = mac;
         if let Entry::Intent { seq, .. } = &entry {

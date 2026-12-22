@@ -909,7 +909,12 @@ details > summary {
 /* Responsive mobile layout (Approvals & small viewports) */
 @media (max-width: 960px) {
   .app-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .data-table {
+    display: block;
+    overflow-x: auto;
   }
 
   .sidebar {
@@ -918,7 +923,7 @@ details > summary {
   }
 
   .two-col {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -945,4 +950,86 @@ details > summary {
   details > :not(summary) {
     display: block;
   }
+}
+
+/* Toasts, API forms and live result boxes */
+#palisade-toast-region {
+  position: fixed;
+  inset-block-end: 20px;
+  inset-inline-end: 20px;
+  display: grid;
+  gap: 8px;
+  max-width: min(420px, calc(100vw - 40px));
+  z-index: 950;
+}
+
+#palisade-toast-region .badge {
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  white-space: normal;
+}
+
+.form-grid {
+  display: grid;
+  gap: 10px;
+  max-width: 560px;
+}
+
+.data-table + .form-grid,
+.table-wrap + .form-grid,
+dl + .form-grid {
+  margin-block-start: 20px;
+}
+
+.form-grid > .btn {
+  justify-self: start;
+}
+
+.bar-row > a {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.form-grid label {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.form-grid label.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 400;
+}
+
+.form-note {
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+
+.form-error {
+  background: var(--status-danger-bg);
+  color: var(--status-danger-fg);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+}
+
+.form-error[hidden],
+.api-result[hidden] {
+  display: none;
+}
+
+.empty-cell {
+  color: var(--fg-muted);
+  text-align: center;
+  padding: 20px;
+}
+
+[aria-busy="true"] {
+  opacity: 0.6;
+  cursor: progress;
 }

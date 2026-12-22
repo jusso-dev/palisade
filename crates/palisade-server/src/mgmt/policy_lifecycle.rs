@@ -1076,6 +1076,21 @@ impl PolicyStore {
         Ok(lock)
     }
 
+    /// The unexpired check-out lock on a policy, if any.
+    #[must_use]
+    pub fn current_lock(
+        &self,
+        tenant_id: &str,
+        policy_id: &str,
+        now_secs: i64,
+    ) -> Option<PolicyLock> {
+        self.lock()
+            .locks
+            .get(policy_id)
+            .filter(|l| l.tenant_id == tenant_id && l.expires_at_secs > now_secs)
+            .cloned()
+    }
+
     /// Releases a check-out lock. If `force_override` is false, only the holder
     /// may release it; `force_override` requires `policy.lock_override`.
     pub fn release_lock(

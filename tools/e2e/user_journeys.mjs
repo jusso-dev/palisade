@@ -16,7 +16,11 @@
  *   8. Approvals view + Elevation (JIT, Offline C/R, Discovery, Audit) & Self-Service API
  *   9. Reports Suite: Executive Summary, Essential Eight Posture, Readiness, Agent Health
  *  10. Settings, Messages, Branding + SIEM, OTLP, Webhooks, Alerting, ITSM, Dev Mode, Signing CA, Dev Exceptions
- *  11. Browser Logout & Session Revocation Verification
+ *  11. Every link reachable from the console opens (no dead links)
+ *  12. Filter bar, grouping, bad-query message and global search in the browser
+ *  13. Phone-sized viewport has no sideways page scroll
+ *  14. (--write-journeys) Approve a request; create, edit, publish and deploy a policy; revoke an exception
+ *  15. Browser Logout & Session Revocation Verification
  *
  * Environment variables (never logged or written to reports):
  *   PALISADE_E2E_BASE_URL   Target server URL (overridable by --base-url)
@@ -41,6 +45,7 @@ function parseArgs(argv) {
     screenshotsDir: "",
     reportJson: "",
     readOnly: false,
+    writeJourneys: false,
     viewportWidth: 1440,
     viewportHeight: 900,
     fullPage: false,
@@ -53,11 +58,14 @@ function parseArgs(argv) {
     else if (arg === "--screenshots-dir") opts.screenshotsDir = argv[++i] || "";
     else if (arg === "--report-json") opts.reportJson = argv[++i] || "";
     else if (arg === "--read-only") opts.readOnly = true;
+    else if (arg === "--write-journeys") opts.writeJourneys = true;
     else if (arg === "--full-page") opts.fullPage = true;
     else if (arg === "--help" || arg === "-h") {
       console.log(
         "Usage: node tools/e2e/user_journeys.mjs --base-url <url> [--username <user>] " +
-          "[--token-file <path>] [--screenshots-dir <dir>] [--report-json <path>] [--read-only]",
+          "[--token-file <path>] [--screenshots-dir <dir>] [--report-json <path>] [--read-only] " +
+          "[--write-journeys]\n\n--write-journeys approves requests, publishes and deploys a policy, and revokes an " +
+          "exception.\nUse it only against a disposable server.",
       );
       process.exit(0);
     } else {
@@ -237,6 +245,7 @@ async function launchBrowser(opts) {
     await cdp.connect();
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
+  await cdp.send("Log.enable");
     await cdp.send("Network.enable");
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: opts.viewportWidth,
@@ -359,6 +368,56 @@ async function navigateAndCheck(cdp, telemetry, url, opts, screenshotName) {
   return info;
 }
 
+/** Runs `action`, then waits for the page load it causes. */
+async function afterReload(cdp, action, label = "the action") {
+  const load = waitForLoad(cdp, 8_000);
+  try {
+    await action();
+    await load.promise.catch(async (err) => {
+      const shown = await evalJs(
+        cdp,
+        "location.pathname + ': ' + [...document.querySelectorAll('#palisade-toast-region .badge, .modal-backdrop:not([hidden]) h2')].map((n) => n.innerText).join('; ')",
+      );
+      throw new Error(`${err.message} after ${label} (${shown})`);
+    });
+  } finally {
+    load.cancel();
+  }
+  await new Promise((r) => setTimeout(r, 150));
+}
+
+/** Fills named fields (and fields by id), submits the form as a user would, and waits for the reload. */
+async function submitForm(cdp, selector, fields, byId = {}) {
+  await afterReload(cdp, async () => {
+    const problem = await evalJs(
+      cdp,
+      `(() => {
+        const form = document.querySelector(${JSON.stringify(selector)});
+        if (!form) return "no form " + ${JSON.stringify(selector)};
+        for (const [name, value] of Object.entries(${JSON.stringify(fields)})) {
+          if (!form.elements[name]) return "no field " + name;
+          form.elements[name].value = value;
+        }
+        for (const [id, value] of Object.entries(${JSON.stringify(byId)})) document.getElementById(id).value = value;
+        if (!form.reportValidity()) return "the form is not valid";
+        const button = form.querySelector("button[type=submit]");
+        if (!button || button.disabled) return "no enabled submit button";
+        button.click();
+        return "";
+      })()`,
+    );
+    assert(!problem, `${selector}: ${problem}`);
+  }, `submitting ${selector}`);
+}
+
+async function clickButton(cdp, label) {
+  const ok = await evalJs(
+    cdp,
+    `(() => { const b = [...document.querySelectorAll("button")].find((x) => x.innerText.trim() === ${JSON.stringify(label)} && x.offsetParent); if (b) b.click(); return Boolean(b); })()`,
+  );
+  assert(ok, `No visible "${label}" button`);
+}
+
 async function apiFetch(baseUrl, path, { method = "GET", headers = {}, body } = {}) {
   const res = await fetch(`${baseUrl}${path}`, {
     method,
@@ -431,11 +490,17 @@ async function run() {
       telemetry.consoleErrors.push(msg || "console.error");
     }
   });
+  // CSP violations and failed integrity checks arrive here, not as exceptions.
+  cdp.on("Log.entryAdded", ({ entry }) => {
+    if (entry.level === "error" && entry.source === "security") {
+      telemetry.consoleErrors.push(entry.text);
+    }
+  });
   cdp.on("Network.responseReceived", (params) => {
     const resp = params.response || {};
     const status = resp.status || 0;
     const url = resp.url || "";
-    if (status >= 500) {
+    if (status >= 500 || (status >= 400 && params.type === "Document")) {
       telemetry.badResponses.push(`${status} ${url}`);
     } else if (
       status >= 400 &&
@@ -792,8 +857,126 @@ async function run() {
       }
     });
 
-    // Journey 11: Browser Logout & Session Revocation
-    await journey("11 Browser logout & session revocation guard", async () => {
+    await journey("11 Every console link opens", async () => {
+      const queue = ["/dashboard"];
+      const seen = new Set();
+      const broken = [];
+      while (queue.length > 0 && seen.size < 300) {
+        const path = queue.shift();
+        if (seen.has(path)) continue;
+        seen.add(path);
+        const res = await evalJs(
+          cdp,
+          `fetch(${JSON.stringify(path)}).then(async (r) => {
+            const html = (r.headers.get("content-type") || "").includes("text/html") ? await r.text() : "";
+            const doc = new DOMParser().parseFromString(html, "text/html");
+            return { status: r.status, links: [...doc.querySelectorAll("a[href^='/']")].map((a) => a.getAttribute("href").split("#")[0]) };
+          })`,
+        );
+        if (res.status >= 400) broken.push(`${res.status} ${path}`);
+        queue.push(...res.links);
+      }
+      assert(broken.length === 0, `Dead links: ${broken.join(", ")}`);
+      assert(seen.size > 30, `Only ${seen.size} pages were reachable`);
+    });
+
+    await journey("12 Filter bar, grouping, bad query & global search", async () => {
+      await navigateAndCheck(cdp, telemetry, `${opts.baseUrl}/events?range=30d`, opts);
+      const total = await evalJs(cdp, "document.querySelectorAll('.data-table tbody tr').length");
+      await submitForm(cdp, ".pql-bar", { pql: 'decision = "block"' });
+      const badges = await evalJs(
+        cdp,
+        "[...document.querySelectorAll('.data-table tbody tr td:nth-child(4)')].map((n) => n.innerText)",
+      );
+      assert(badges.every((b) => b === "Blocked"), `Filter kept: ${badges.join(", ")}`);
+      assert(total === 0 || badges.length <= total, "Filtering added rows");
+      await submitForm(cdp, ".pql-bar", { pql: "", group_by: "computer" });
+      const grouped = await evalJs(cdp, "document.querySelector('.data-table thead').innerText");
+      assert(/events/i.test(grouped), `Grouping did not apply: ${grouped}`);
+      await submitForm(cdp, ".pql-bar", { pql: "nonsense = = 1", group_by: "none" });
+      const alert = await evalJs(cdp, "document.querySelector('.form-error')?.innerText || ''");
+      assert(alert.includes("not applied"), "A bad query was not reported");
+      await submitForm(cdp, "form[action='/search']", { q: "a" });
+      const found = await evalJs(cdp, "location.pathname + ' ' + document.querySelector('h1').innerText");
+      assert(found === "/search Search", `Global search landed on ${found}`);
+    });
+
+    await journey("13 Phone-sized viewport", async () => {
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width: 390,
+        height: 844,
+        deviceScaleFactor: 2,
+        mobile: true,
+      });
+      try {
+        for (const path of ["/dashboard", "/approvals", "/events", "/settings"]) {
+          await navigateAndCheck(cdp, telemetry, `${opts.baseUrl}${path}`, opts);
+          const over = await evalJs(
+            cdp,
+            "document.documentElement.scrollWidth - document.documentElement.clientWidth",
+          );
+          assert(over <= 1, `${path} scrolls sideways by ${over}px`);
+        }
+      } finally {
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: opts.viewportWidth,
+          height: opts.viewportHeight,
+          deviceScaleFactor: 2,
+          mobile: false,
+        });
+      }
+    });
+
+    if (opts.writeJourneys && !opts.readOnly) {
+      await journey("14 Approve, publish, deploy & revoke in the browser", async () => {
+        await navigateAndCheck(cdp, telemetry, `${opts.baseUrl}/approvals`, opts);
+        const number = await evalJs(cdp, "document.querySelector('.data-table tbody a').innerText");
+        await clickButton(cdp, "Approve");
+        await submitForm(cdp, "#reason-form", {}, { "reason-modal-input": "E2E approval" });
+        await navigateAndCheck(cdp, telemetry, `${opts.baseUrl}/approvals/${number}`, opts);
+        const row = await evalJs(
+          cdp,
+          `[...document.querySelectorAll('.data-table tbody tr')].find((r) => r.innerText.includes(${JSON.stringify(number)}))?.innerText || ""`,
+        );
+        assert(row.includes("approved"), `${number} was not approved: ${row}`);
+
+        await navigateAndCheck(cdp, telemetry, `${opts.baseUrl}/policies`, opts);
+        const name = `E2E policy ${Date.now()}`;
+        await submitForm(cdp, "form[data-api-path='/api/v1/policies']", { name });
+        const title = await evalJs(cdp, "document.querySelector('h1').innerText");
+        assert(title === name, `Creating a policy opened "${title}"`);
+        await submitForm(cdp, "form[data-api-path$='/rules']", {
+          name: "Allow example",
+          match_value: "Example Software",
+          justification: "E2E",
+        });
+        const rules = await evalJs(cdp, "document.querySelector('.data-table tbody').innerText");
+        assert(rules.includes("Allow example"), "The new rule is not in the draft");
+        await clickButton(cdp, "Publish Revision");
+        await evalJs(
+          cdp,
+          `(() => { const i = document.querySelector("[data-confirm-phrase]"); i.value = "PUBLISH"; i.dispatchEvent(new Event("input", { bubbles: true })); })()`,
+        );
+        await submitForm(cdp, "#modal-publish-policy form", { reason: "E2E publish" });
+        const sub = await evalJs(cdp, "document.querySelector('.page-subtitle').innerText");
+        assert(sub.includes("Active: r1"), `Publishing left the policy at: ${sub}`);
+
+        await navigateAndCheck(cdp, telemetry, `${opts.baseUrl}/policies/deployments`, opts);
+        await clickButton(cdp, "Deploy now");
+        await submitForm(cdp, "#reason-form", {}, { "reason-modal-input": "E2E deploy" });
+        const deployed = await evalJs(cdp, "document.querySelector('.data-table tbody').innerText");
+        assert(deployed.includes(name), `The deployment is not listed: ${deployed}`);
+
+        await navigateAndCheck(cdp, telemetry, `${opts.baseUrl}/approvals/exceptions`, opts);
+        await afterReload(cdp, () => clickButton(cdp, "Revoke"));
+        const state = await evalJs(cdp, "document.querySelector('.data-table tbody').innerText");
+        assert(state.includes("revoked"), `The exception is still open: ${state}`);
+        assert(telemetry.exceptions.length === 0, telemetry.exceptions.join("; "));
+      });
+    }
+
+    // Journey 15: Browser Logout & Session Revocation
+    await journey("15 Browser logout & session revocation guard", async () => {
       const hasLogout = await evalJs(
         cdp,
         `Boolean(document.querySelector('form[action="/logout"]'))`,

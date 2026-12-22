@@ -746,3 +746,51 @@ fn request_bodies_match_the_server_contract() {
     );
     assert_eq!(reqs[3].path, "/api/v1/policies/p1/diff?from=2&to=4");
 }
+
+/// `pal ... | head` closes stdout early. That is not a crash, but the output
+/// was cut short, so it is not success either.
+#[test]
+fn a_closed_stdout_ends_quietly() {
+    let policy = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/examples/policies/minimal.yaml"
+    );
+    for args in [
+        &["policy", "validate", policy][..],
+        &["policy", "lint", policy],
+        &["script-types", "list"],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_pal"))
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// The parser's own message quotes the bad line, secrets and all.
+#[test]
+fn a_broken_config_file_is_reported_without_quoting_it() {
+    let dir = std::env::temp_dir().join(format!("pal-bad-config-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "[profiles.a]\ntoken = \"pasted-secret\" oops\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pal"))
+        .args(["profile", "list"])
+        .env("PAL_CONFIG", &config)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("line 2"), "{err}");
+    assert!(!err.contains("pasted-secret"), "{err}");
+}

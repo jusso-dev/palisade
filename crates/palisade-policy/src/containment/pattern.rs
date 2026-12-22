@@ -323,11 +323,20 @@ impl PathTrie {
     /// The lowest index of a pattern that matches `comps` and covers `op`.
     pub(crate) fn lookup(&self, comps: &[String], op: Operation) -> Option<usize> {
         let mut best = None;
-        self.walk(comps, op, &mut best);
+        self.walk(comps, op, &mut best, &mut BTreeMap::new());
         best
     }
 
-    fn walk(&self, comps: &[String], op: Operation, best: &mut Option<usize>) {
+    /// `tried` holds, for each `**` node, the longest rest of the path it was
+    /// tried on. It was then tried on every shorter rest too, so each node
+    /// meets each rest once, however many `**` lead to it.
+    fn walk(
+        &self,
+        comps: &[String],
+        op: Operation,
+        best: &mut Option<usize>,
+        tried: &mut BTreeMap<*const Self, usize>,
+    ) {
         match (self.min_index, *best) {
             (None, _) => return,
             (Some(min), Some(b)) if min >= b => return,
@@ -337,17 +346,23 @@ impl PathTrie {
             first_covering(&self.terms, op, best);
         }
         if let Some(g) = &self.globstar {
-            for k in 0..=comps.len() {
-                g.walk(&comps[k..], op, best);
+            let node: *const Self = &raw const **g;
+            let done = tried.get(&node).copied();
+            if done.is_none_or(|done| comps.len() > done) {
+                tried.insert(node, comps.len());
+                let new = done.map_or(comps.len() + 1, |done| comps.len() - done);
+                for k in 0..new {
+                    g.walk(&comps[k..], op, best, tried);
+                }
             }
         }
         if let Some((first, rest)) = comps.split_first() {
             if let Some(child) = self.lit.get(first) {
-                child.walk(rest, op, best);
+                child.walk(rest, op, best, tried);
             }
             for (pattern, child) in &self.wild {
                 if wild_match(pattern, first) {
-                    child.walk(rest, op, best);
+                    child.walk(rest, op, best, tried);
                 }
             }
         }

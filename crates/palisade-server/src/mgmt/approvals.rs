@@ -38,8 +38,8 @@ use super::MgmtState;
 use super::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use super::auth::Principal;
 use super::routes::{
-    RouteAccess, audit_action_required, authorize_request, decode_json_body, next_id_or_500,
-    parse_query_map, problem_resp,
+    RouteAccess, audit_action_required, authorize_request, decode_json_body,
+    forbidden_missing_perm, next_id_or_500, parse_query_map, problem_resp,
 };
 
 /// Maximum length of a Challenge/Response or Armed Install reason (#121, #123).
@@ -615,8 +615,12 @@ fn perm_access(p: &'static str) -> RouteAccess {
 }
 
 fn build_approver_identity(state: &MgmtState, principal: &Principal) -> ApproverIdentity {
-    let user_email = state.auth.get_user(&principal.id).map(|u| u.email);
-    let user_name = state.auth.get_user(&principal.id).map(|u| u.username);
+    // A personal access token decides as its user, so the requester cannot
+    // approve their own request through one.
+    let person = state.api_auth.person_behind(&principal.id);
+    let user = state.auth.get_user(&person);
+    let user_email = user.as_ref().map(|u| u.email.clone());
+    let user_name = user.map(|u| u.username);
     let mut token_scopes = BTreeSet::new();
     if principal.token_id.is_some()
         && (principal.permissions.contains("approval.approve_computer")
@@ -625,7 +629,7 @@ fn build_approver_identity(state: &MgmtState, principal: &Principal) -> Approver
         token_scopes.insert("approvals:decide".to_owned());
     }
     ApproverIdentity {
-        actor_id: principal.id.clone(),
+        actor_id: person,
         actor_type: Some(if principal.token_id.is_some() {
             ActorType::ApiToken
         } else {
@@ -730,7 +734,7 @@ fn map_op_error(err: ApprovalOpError) -> Response {
     }
 }
 
-fn sla_for_request(req: &ApprovalRequest, now_secs: i64) -> SlaState {
+pub(crate) fn sla_for_request(req: &ApprovalRequest, now_secs: i64) -> SlaState {
     let policy = SlaPolicy::default();
     let cal = BusinessCalendar::always_on_utc();
     compute_sla_state(
@@ -761,9 +765,25 @@ async fn list_approvals(
         Err(r) => return *r,
     };
     let q = parse_query_map(raw_q.as_deref());
-    let status_filter = q
-        .get("status")
-        .and_then(|s| serde_json::from_value::<RequestStatus>(Value::String(s.clone())).ok());
+    // By name (`pending`) or stable numeric code. An unknown value is refused:
+    // ignoring it would answer with every request.
+    let status_filter = match q.get("status").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => {
+            let found = RequestStatus::ALL
+                .iter()
+                .find(|s| s.as_str() == raw || s.code().to_string() == raw);
+            if found.is_none() {
+                return problem_resp(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Validation failed",
+                    format!("unknown approval status '{raw}'"),
+                );
+            }
+            found.copied()
+        }
+    };
     let now_secs = state.now_secs();
     let items: Vec<Value> = state
         .approvals
@@ -924,6 +944,13 @@ async fn approve_request(
             Err(r) => return *r,
         }
     };
+    if let Some((req, _)) = state.approvals.get_request(&principal.acting_tenant, &id)
+        && let Some(needed) =
+            crate::approval_channels::gateway::request_type_permission(req.request_type)
+        && !principal.permissions.contains(needed)
+    {
+        return forbidden_missing_perm(needed);
+    }
     let ev_id = match next_id_or_500(&state) {
         Ok(v) => v.to_string(),
         Err(r) => return *r,

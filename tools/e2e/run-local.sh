@@ -86,6 +86,7 @@ node_args=(
   "--base-url" "$base_url"
   "--username" "alex.chen"
   "--token-file" "$token_file"
+  "--write-journeys"
 )
 if [[ -n "$screenshots_dir" ]]; then
   node_args+=("--screenshots-dir" "$screenshots_dir")

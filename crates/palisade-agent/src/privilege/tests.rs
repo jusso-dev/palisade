@@ -402,6 +402,37 @@ fn a_tampered_journal_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A crash or a full disk can cut the last write anywhere. That entry's change
+/// was not made yet, so the journal carries on from the entry before it:
+/// refusing the file would switch admin removal off for good.
+#[test]
+fn a_journal_entry_cut_short_by_a_crash_is_dropped_and_the_rest_is_kept() {
+    let dir = std::env::temp_dir().join(format!("palisade-admin-journal-c-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let protector = crate::policy_cache::MemoryProtector::new().unwrap();
+    let random = |b: &mut [u8]| {
+        b.fill(4);
+        Ok(())
+    };
+    let path = dir.join(super::journal::JOURNAL_FILE);
+    let j = Journal::open(&dir, &protector, random).unwrap();
+    j.append(Entry::RemovedOnce { policy_version: 7 }).unwrap();
+    let kept = std::fs::read(&path).unwrap();
+    j.append(Entry::RemovedOnce { policy_version: 8 }).unwrap();
+    drop(j);
+    let whole = std::fs::read(&path).unwrap();
+    for cut in kept.len() + 1..whole.len() {
+        std::fs::write(&path, &whole[..cut]).unwrap();
+        let j = Journal::open(&dir, &protector, random).unwrap();
+        assert!(j.removed_once(7) && !j.removed_once(8), "cut at {cut}");
+        j.append(Entry::RemovedOnce { policy_version: 9 }).unwrap();
+        drop(j);
+        let j = Journal::open(&dir, &protector, random).unwrap();
+        assert!(j.removed_once(7) && j.removed_once(9), "cut at {cut}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 struct Elevated(Vec<u32>);
 
 impl ActorOracle for Elevated {

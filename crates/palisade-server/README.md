@@ -467,6 +467,14 @@ either way. A second signal during the drain exits `1` immediately.
 
 ## Not here yet
 
+**Management state is not saved.** Changes made through the console or the management API live in
+memory until the process stops: users, passwords and MFA enrolments, roles and bindings, tenants,
+groups, policies and drafts, deployments, lockdowns, approvals, exceptions, override codes, branding
+and message templates. Only the admin audit log is written to Postgres. At startup the server reads
+tenants, users, roles and bindings from the database, so a restart also undoes security changes: a
+disabled account or a removed role comes back, and MFA enrolled through the console is forgotten.
+`serve` logs `server.management_state_not_persisted` as a reminder.
+
 Tracked in [#126](https://github.com/jusso-dev/palisade/issues/126) unless noted:
 `create-admin`, `backup` and `restore` subcommands (also
 [#138](https://github.com/jusso-dev/palisade/issues/138)); `/version` with git SHA and schema

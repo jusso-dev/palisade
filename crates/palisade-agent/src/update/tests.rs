@@ -2456,6 +2456,16 @@ fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
     };
     let mut mgr = manager(v("0.1.0"));
 
+    // A root the server got wrong once is fetched again, not kept.
+    transport.root = b"not the pinned root".to_vec();
+    mgr.set_admin_requested(true);
+    let wrong_root =
+        block_on(mgr.handle_offer(&offer("0.2.0", 100), &transport, Some(f.pointer), ts(60)))
+            .unwrap();
+    assert_eq!(wrong_root.state, UpdateState::Failed);
+    mgr.set_admin_requested(false);
+    transport.root = f.root.clone();
+
     // Default policy is Manual -> offer without admin request is Blocked.
     let rep1 =
         block_on(mgr.handle_offer(&offer("0.2.0", 100), &transport, Some(f.pointer), ts(60)))
