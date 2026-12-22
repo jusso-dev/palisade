@@ -1025,7 +1025,28 @@ fn run_agent(command: AgentCommand) -> ExitCode {
     }
 }
 
+/// Ends quietly when the reader of stdout goes away, as in `pal ... | head`.
+/// `println!` panics then. The code is the generic failure: the output was cut
+/// short, so a script must not take it for a clean result.
+fn quiet_on_closed_stdout() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let closed = info.payload_as_str().is_some_and(|m| {
+            m.starts_with("failed printing to stdout")
+                // EPIPE; ERROR_BROKEN_PIPE and ERROR_NO_DATA on Windows.
+                && ["(os error 32)", "(os error 109)", "(os error 232)"]
+                    .iter()
+                    .any(|code| m.ends_with(code))
+        });
+        if closed {
+            std::process::exit(i32::from(exit::GENERIC));
+        }
+        report(info);
+    }));
+}
+
 fn main() -> ExitCode {
+    quiet_on_closed_stdout();
     // clap exits 2 on a usage error, the documented code.
     let cli = Cli::parse();
     match cli.command {

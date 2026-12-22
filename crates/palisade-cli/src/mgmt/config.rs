@@ -143,8 +143,18 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, Failure> {
         match read_limited(path)? {
             None => Ok(Self::default()),
+            // The full error quotes the line, which may hold a pasted token.
             Some(text) => toml::from_str(&text).map_err(|e| {
-                Failure::usage(format!("invalid config file {}: {e}", path.display()))
+                let line = e.span().map_or(1, |s| {
+                    text.get(..s.start)
+                        .map_or(0, |before| before.matches('\n').count())
+                        + 1
+                });
+                Failure::usage(format!(
+                    "invalid config file {}, line {line}: {}",
+                    path.display(),
+                    e.message().lines().next().unwrap_or("not valid TOML")
+                ))
             }),
         }
     }
