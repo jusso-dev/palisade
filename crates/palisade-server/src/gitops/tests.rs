@@ -826,6 +826,7 @@ async fn unsigned_webhooks_cannot_flood_the_audit_log() {
             "name": "Main",
             "repo_url": "https://forge.example.internal/org/policy.git",
             "ref": "main",
+            "env": "prod",
         })),
     )
     .await;

@@ -1749,15 +1749,17 @@ async fn a_deleted_mapped_role_does_not_keep_old_directory_grants() {
 
 #[tokio::test]
 async fn console_approval_needs_the_request_types_permission() {
+    use palisade_proto::approvals::RequestType;
+
     let h = Harness::new();
     h.user("boss", "Super Admin");
     h.user("helpdesk", "Helpdesk");
     let boss = h.login("boss").await;
     let helpdesk = h.login("helpdesk").await;
     for (kind, needed) in [
-        ("elevate", Some("approval.approve_with_elevation")),
-        ("install", Some("approval.approve_new_install")),
-        ("execute", None),
+        (RequestType::Elevate, Some("approval.approve_with_elevation")),
+        (RequestType::Install, Some("approval.approve_new_install")),
+        (RequestType::Execute, None),
     ] {
         let (_, req) = h
             .call(
@@ -1780,12 +1782,12 @@ async fn console_approval_needs_the_request_types_permission() {
         let (st, body) = h.call("POST", &path, &helpdesk, None, json!({})).await;
         match needed {
             Some(perm) => {
-                assert_eq!(st, StatusCode::FORBIDDEN, "{kind}: {body}");
+                assert_eq!(st, StatusCode::FORBIDDEN, "{kind:?}: {body}");
                 assert_eq!(body["missing_permission"], perm);
                 let (st, body) = h.call("POST", &path, &boss, None, json!({})).await;
-                assert_eq!(st, StatusCode::OK, "{kind}: {body}");
+                assert_eq!(st, StatusCode::OK, "{kind:?}: {body}");
             }
-            None => assert_eq!(st, StatusCode::OK, "{kind}: {body}"),
+            None => assert_eq!(st, StatusCode::OK, "{kind:?}: {body}"),
         }
     }
 }
