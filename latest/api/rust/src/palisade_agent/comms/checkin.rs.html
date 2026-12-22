@@ -1320,410 +1320,415 @@
 <a href=#1320 id=1320 data-nosnippet>1320</a>                                    <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
 <a href=#1321 id=1321 data-nosnippet>1321</a>                                };
 <a href=#1322 id=1322 data-nosnippet>1322</a>                                <span class="kw">if let </span><span class="prelude-val">Some</span>(lvl) = parsed {
-<a href=#1323 id=1323 data-nosnippet>1323</a>                                    <span class="kw">crate</span>::host::set_log_level(lvl);
-<a href=#1324 id=1324 data-nosnippet>1324</a>                                    <span class="macro">tracing::info!</span>(
-<a href=#1325 id=1325 data-nosnippet>1325</a>                                        event = <span class="string">"comms.command.set_log_level"</span>,
-<a href=#1326 id=1326 data-nosnippet>1326</a>                                        level = level.as_str(),
-<a href=#1327 id=1327 data-nosnippet>1327</a>                                        duration_s = <span class="question-mark">?</span>duration_s,
-<a href=#1328 id=1328 data-nosnippet>1328</a>                                        <span class="string">"applied signed set_log_level command"
-<a href=#1329 id=1329 data-nosnippet>1329</a>                                    </span>);
-<a href=#1330 id=1330 data-nosnippet>1330</a>                                } <span class="kw">else </span>{
-<a href=#1331 id=1331 data-nosnippet>1331</a>                                    status = CommandAckStatus::Failed;
-<a href=#1332 id=1332 data-nosnippet>1332</a>                                }
-<a href=#1333 id=1333 data-nosnippet>1333</a>                            }
-<a href=#1334 id=1334 data-nosnippet>1334</a>                            CommandAction::RefreshPolicy { emergency } =&gt; {
-<a href=#1335 id=1335 data-nosnippet>1335</a>                                <span class="kw">if </span><span class="kw-2">*</span>emergency {
-<a href=#1336 id=1336 data-nosnippet>1336</a>                                    <span class="self">self</span>.pending_emergency_refresh = <span class="bool-val">true</span>;
+<a href=#1323 id=1323 data-nosnippet>1323</a>                                    <span class="kw">match </span>duration_s {
+<a href=#1324 id=1324 data-nosnippet>1324</a>                                        <span class="prelude-val">Some</span>(secs) =&gt; {
+<a href=#1325 id=1325 data-nosnippet>1325</a>                                            <span class="kw">crate</span>::host::set_temporary_log_level(lvl, <span class="prelude-val">None</span>, <span class="kw-2">*</span>secs)
+<a href=#1326 id=1326 data-nosnippet>1326</a>                                        }
+<a href=#1327 id=1327 data-nosnippet>1327</a>                                        <span class="prelude-val">None </span>=&gt; <span class="kw">crate</span>::host::set_log_level(lvl),
+<a href=#1328 id=1328 data-nosnippet>1328</a>                                    };
+<a href=#1329 id=1329 data-nosnippet>1329</a>                                    <span class="macro">tracing::info!</span>(
+<a href=#1330 id=1330 data-nosnippet>1330</a>                                        event = <span class="string">"comms.command.set_log_level"</span>,
+<a href=#1331 id=1331 data-nosnippet>1331</a>                                        level = level.as_str(),
+<a href=#1332 id=1332 data-nosnippet>1332</a>                                        duration_s = <span class="question-mark">?</span>duration_s,
+<a href=#1333 id=1333 data-nosnippet>1333</a>                                        <span class="string">"applied signed set_log_level command"
+<a href=#1334 id=1334 data-nosnippet>1334</a>                                    </span>);
+<a href=#1335 id=1335 data-nosnippet>1335</a>                                } <span class="kw">else </span>{
+<a href=#1336 id=1336 data-nosnippet>1336</a>                                    status = CommandAckStatus::Failed;
 <a href=#1337 id=1337 data-nosnippet>1337</a>                                }
 <a href=#1338 id=1338 data-nosnippet>1338</a>                            }
-<a href=#1339 id=1339 data-nosnippet>1339</a>                            CommandAction::EnterRapidCheckIn { duration_s } =&gt; {
-<a href=#1340 id=1340 data-nosnippet>1340</a>                                <span class="self">self</span>.pending_rapid_duration_s = <span class="prelude-val">Some</span>(<span class="kw-2">*</span>duration_s);
-<a href=#1341 id=1341 data-nosnippet>1341</a>                            }
-<a href=#1342 id=1342 data-nosnippet>1342</a>                            CommandAction::Repository { command } =&gt; {
-<a href=#1343 id=1343 data-nosnippet>1343</a>                                repo_commands.push(command.clone());
-<a href=#1344 id=1344 data-nosnippet>1344</a>                            }
-<a href=#1345 id=1345 data-nosnippet>1345</a>                        }
-<a href=#1346 id=1346 data-nosnippet>1346</a>                        <span class="kw">if let </span><span class="prelude-val">Some</span>(sink) = <span class="kw-2">&amp;</span><span class="self">self</span>.on_command {
-<a href=#1347 id=1347 data-nosnippet>1347</a>                            sink(<span class="kw-2">&amp;</span>payload);
-<a href=#1348 id=1348 data-nosnippet>1348</a>                        }
-<a href=#1349 id=1349 data-nosnippet>1349</a>                        <span class="macro">tracing::info!</span>(
-<a href=#1350 id=1350 data-nosnippet>1350</a>                            event = <span class="string">"comms.command.executed"</span>,
-<a href=#1351 id=1351 data-nosnippet>1351</a>                            command_id = %payload.command_id,
-<a href=#1352 id=1352 data-nosnippet>1352</a>                            <span class="question-mark">?</span>status,
-<a href=#1353 id=1353 data-nosnippet>1353</a>                            <span class="string">"verified signed server command handled"
-<a href=#1354 id=1354 data-nosnippet>1354</a>                        </span>);
-<a href=#1355 id=1355 data-nosnippet>1355</a>                        acks.push(CommandAck {
-<a href=#1356 id=1356 data-nosnippet>1356</a>                            command_id: payload.command_id,
-<a href=#1357 id=1357 data-nosnippet>1357</a>                            status,
-<a href=#1358 id=1358 data-nosnippet>1358</a>                            acknowledged_at: now,
-<a href=#1359 id=1359 data-nosnippet>1359</a>                            detail: <span class="prelude-val">None</span>,
-<a href=#1360 id=1360 data-nosnippet>1360</a>                        });
-<a href=#1361 id=1361 data-nosnippet>1361</a>                    }
-<a href=#1362 id=1362 data-nosnippet>1362</a>                    <span class="prelude-val">Err</span>(rejection) =&gt; {
-<a href=#1363 id=1363 data-nosnippet>1363</a>                        <span class="macro">tracing::warn!</span>(
-<a href=#1364 id=1364 data-nosnippet>1364</a>                            event = <span class="string">"comms.command.rejected"</span>,
-<a href=#1365 id=1365 data-nosnippet>1365</a>                            command_id = %payload.command_id,
-<a href=#1366 id=1366 data-nosnippet>1366</a>                            reason = rejection.as_str(),
-<a href=#1367 id=1367 data-nosnippet>1367</a>                            <span class="string">"signed server command rejected by replay protection"
-<a href=#1368 id=1368 data-nosnippet>1368</a>                        </span>);
-<a href=#1369 id=1369 data-nosnippet>1369</a>                        acks.push(CommandAck {
-<a href=#1370 id=1370 data-nosnippet>1370</a>                            command_id: payload.command_id,
-<a href=#1371 id=1371 data-nosnippet>1371</a>                            status: CommandAckStatus::Rejected,
-<a href=#1372 id=1372 data-nosnippet>1372</a>                            acknowledged_at: now,
-<a href=#1373 id=1373 data-nosnippet>1373</a>                            detail: Text::new(rejection.as_str()).ok(),
-<a href=#1374 id=1374 data-nosnippet>1374</a>                        });
-<a href=#1375 id=1375 data-nosnippet>1375</a>                    }
-<a href=#1376 id=1376 data-nosnippet>1376</a>                },
-<a href=#1377 id=1377 data-nosnippet>1377</a>                <span class="prelude-val">Err</span>(rejection) =&gt; {
-<a href=#1378 id=1378 data-nosnippet>1378</a>                    <span class="macro">tracing::warn!</span>(
-<a href=#1379 id=1379 data-nosnippet>1379</a>                        event = <span class="string">"comms.command.rejected"</span>,
-<a href=#1380 id=1380 data-nosnippet>1380</a>                        reason = rejection.as_str(),
-<a href=#1381 id=1381 data-nosnippet>1381</a>                        <span class="string">"signed server command failed verification"
-<a href=#1382 id=1382 data-nosnippet>1382</a>                    </span>);
-<a href=#1383 id=1383 data-nosnippet>1383</a>                    <span class="kw">if let </span><span class="prelude-val">Some</span>(command_id) = envelope.unverified_command_id() {
-<a href=#1384 id=1384 data-nosnippet>1384</a>                        acks.push(CommandAck {
-<a href=#1385 id=1385 data-nosnippet>1385</a>                            command_id,
-<a href=#1386 id=1386 data-nosnippet>1386</a>                            status: CommandAckStatus::Rejected,
-<a href=#1387 id=1387 data-nosnippet>1387</a>                            acknowledged_at: now,
-<a href=#1388 id=1388 data-nosnippet>1388</a>                            detail: Text::new(rejection.as_str()).ok(),
-<a href=#1389 id=1389 data-nosnippet>1389</a>                        });
-<a href=#1390 id=1390 data-nosnippet>1390</a>                    }
-<a href=#1391 id=1391 data-nosnippet>1391</a>                }
-<a href=#1392 id=1392 data-nosnippet>1392</a>            }
-<a href=#1393 id=1393 data-nosnippet>1393</a>        }
-<a href=#1394 id=1394 data-nosnippet>1394</a>        <span class="kw">if </span>!repo_commands.is_empty()
-<a href=#1395 id=1395 data-nosnippet>1395</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(repo) = <span class="self">self</span>.repo.as_mut()
-<a href=#1396 id=1396 data-nosnippet>1396</a>        {
-<a href=#1397 id=1397 data-nosnippet>1397</a>            <span class="kw">let </span>transport = ClientTransport(<span class="self">self</span>.client.clone());
-<a href=#1398 id=1398 data-nosnippet>1398</a>            repo.handle(<span class="kw-2">&amp;</span>repo_commands, <span class="kw-2">&amp;</span>transport, std::time::Instant::now())
-<a href=#1399 id=1399 data-nosnippet>1399</a>                .<span class="kw">await</span>;
-<a href=#1400 id=1400 data-nosnippet>1400</a>        }
-<a href=#1401 id=1401 data-nosnippet>1401</a>        <span class="kw">if </span>!acks.is_empty()
-<a href=#1402 id=1402 data-nosnippet>1402</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Ok</span>(bounded) = BoundedVec::new(acks.clone())
-<a href=#1403 id=1403 data-nosnippet>1403</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Ok</span>(body) = serde_json::to_vec(<span class="kw-2">&amp;</span>CommandAckBatch { acks: bounded })
-<a href=#1404 id=1404 data-nosnippet>1404</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Err</span>(error) = <span class="self">self
-<a href=#1405 id=1405 data-nosnippet>1405</a>                </span>.client
-<a href=#1406 id=1406 data-nosnippet>1406</a>                .request(<span class="string">"POST"</span>, PATH_COMMANDS_ACK, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>body), MAX_COMMANDS_BODY)
-<a href=#1407 id=1407 data-nosnippet>1407</a>                .<span class="kw">await
-<a href=#1408 id=1408 data-nosnippet>1408</a>        </span>{
-<a href=#1409 id=1409 data-nosnippet>1409</a>            <span class="macro">tracing::warn!</span>(%error, <span class="string">"signed command acknowledgement failed"</span>);
-<a href=#1410 id=1410 data-nosnippet>1410</a>        }
-<a href=#1411 id=1411 data-nosnippet>1411</a>        acks
-<a href=#1412 id=1412 data-nosnippet>1412</a>    }
-<a href=#1413 id=1413 data-nosnippet>1413</a>
-<a href=#1414 id=1414 data-nosnippet>1414</a>    <span class="kw">async fn </span>sync_policy(<span class="kw-2">&amp;mut </span><span class="self">self</span>, reply: <span class="kw-2">&amp;</span>CheckInResponse, now: Timestamp) -&gt; bool {
-<a href=#1415 id=1415 data-nosnippet>1415</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(cache) = <span class="self">self</span>.cache.clone() <span class="kw">else </span>{
-<a href=#1416 id=1416 data-nosnippet>1416</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#1417 id=1417 data-nosnippet>1417</a>        };
-<a href=#1418 id=1418 data-nosnippet>1418</a>        cache.mark_advertised(reply.policy_version);
-<a href=#1419 id=1419 data-nosnippet>1419</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(want) = reply.policy_version <span class="kw">else </span>{
-<a href=#1420 id=1420 data-nosnippet>1420</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#1421 id=1421 data-nosnippet>1421</a>        };
-<a href=#1422 id=1422 data-nosnippet>1422</a>        <span class="kw">let </span>current = <span class="kw">match </span>cache.current().load() {
-<a href=#1423 id=1423 data-nosnippet>1423</a>            Load::Active { bundle, .. } | Load::Previous(bundle) =&gt; <span class="prelude-val">Some</span>(bundle),
-<a href=#1424 id=1424 data-nosnippet>1424</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#1425 id=1425 data-nosnippet>1425</a>        };
-<a href=#1426 id=1426 data-nosnippet>1426</a>        <span class="kw">if </span>current.is_some_and(|b| b.version == want &amp;&amp; <span class="prelude-val">Some</span>(b.sha256) == reply.bundle_hash) {
-<a href=#1427 id=1427 data-nosnippet>1427</a>            <span class="self">self</span>.deferred_policy = <span class="prelude-val">None</span>;
-<a href=#1428 id=1428 data-nosnippet>1428</a>            <span class="self">self</span>.pending_emergency_refresh = <span class="bool-val">false</span>;
-<a href=#1429 id=1429 data-nosnippet>1429</a>            cache.mark_current(now);
-<a href=#1430 id=1430 data-nosnippet>1430</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#1431 id=1431 data-nosnippet>1431</a>        }
-<a href=#1432 id=1432 data-nosnippet>1432</a>        <span class="kw">let </span><span class="kw-2">mut </span>envelope = <span class="kw">if let </span><span class="prelude-val">Some</span>(deferred) = <span class="self">self
-<a href=#1433 id=1433 data-nosnippet>1433</a>            </span>.deferred_policy
-<a href=#1434 id=1434 data-nosnippet>1434</a>            .as_ref()
-<a href=#1435 id=1435 data-nosnippet>1435</a>            .filter(|d| d.version == want &amp;&amp; d.bundle_hash == reply.bundle_hash)
-<a href=#1436 id=1436 data-nosnippet>1436</a>        {
-<a href=#1437 id=1437 data-nosnippet>1437</a>            deferred.envelope.clone()
-<a href=#1438 id=1438 data-nosnippet>1438</a>        } <span class="kw">else </span>{
-<a href=#1439 id=1439 data-nosnippet>1439</a>            <span class="kw">let </span>url = current.map_or_else(
-<a href=#1440 id=1440 data-nosnippet>1440</a>                || comms::PATH_POLICY.to_owned(),
-<a href=#1441 id=1441 data-nosnippet>1441</a>                |b| <span class="macro">format!</span>(<span class="string">"{}?base={}"</span>, comms::PATH_POLICY, b.sha256),
-<a href=#1442 id=1442 data-nosnippet>1442</a>            );
-<a href=#1443 id=1443 data-nosnippet>1443</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(fetched) = <span class="self">self</span>.fetch_policy(<span class="kw-2">&amp;</span>url).<span class="kw">await else </span>{
-<a href=#1444 id=1444 data-nosnippet>1444</a>                <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#1445 id=1445 data-nosnippet>1445</a>            };
-<a href=#1446 id=1446 data-nosnippet>1446</a>            fetched
-<a href=#1447 id=1447 data-nosnippet>1447</a>        };
-<a href=#1448 id=1448 data-nosnippet>1448</a>        <span class="kw">use </span>palisade_proto::policy_bundle::envelope::Kind;
-<a href=#1449 id=1449 data-nosnippet>1449</a>        <span class="kw">if </span>envelope.get(<span class="number">1</span>) == <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>Kind::Delta.code()) {
-<a href=#1450 id=1450 data-nosnippet>1450</a>            <span class="kw">let </span>worker = Arc::clone(<span class="kw-2">&amp;</span>cache);
-<a href=#1451 id=1451 data-nosnippet>1451</a>            <span class="kw">let </span>delta = envelope.clone();
-<a href=#1452 id=1452 data-nosnippet>1452</a>            <span class="kw">let </span>result =
-<a href=#1453 id=1453 data-nosnippet>1453</a>                tokio::task::spawn_blocking(<span class="kw">move </span>|| worker.rebuild_from_delta(<span class="kw-2">&amp;</span>delta)).<span class="kw">await</span>;
-<a href=#1454 id=1454 data-nosnippet>1454</a>            <span class="kw">match </span>result {
-<a href=#1455 id=1455 data-nosnippet>1455</a>                <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(full)) =&gt; envelope = full,
-<a href=#1456 id=1456 data-nosnippet>1456</a>                <span class="kw">_ </span>=&gt; {
-<a href=#1457 id=1457 data-nosnippet>1457</a>                    <span class="comment">// The local base changed between the check-in and fetch,
-<a href=#1458 id=1458 data-nosnippet>1458</a>                    // or the delta did not reconstitute the signed target.
-<a href=#1459 id=1459 data-nosnippet>1459</a>                    </span><span class="kw">let </span><span class="prelude-val">Some</span>(full) = <span class="self">self</span>.fetch_policy(comms::PATH_POLICY).<span class="kw">await else </span>{
-<a href=#1460 id=1460 data-nosnippet>1460</a>                        <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#1461 id=1461 data-nosnippet>1461</a>                    };
-<a href=#1462 id=1462 data-nosnippet>1462</a>                    envelope = full;
-<a href=#1463 id=1463 data-nosnippet>1463</a>                }
-<a href=#1464 id=1464 data-nosnippet>1464</a>            }
-<a href=#1465 id=1465 data-nosnippet>1465</a>        }
-<a href=#1466 id=1466 data-nosnippet>1466</a>        <span class="comment">// Honour `comms.policy_apply_window` for non-emergency updates once an
-<a href=#1467 id=1467 data-nosnippet>1467</a>        // initial signed policy is already active. First policy activation and
-<a href=#1468 id=1468 data-nosnippet>1468</a>        // emergency `RefreshPolicy` commands activate immediately.
-<a href=#1469 id=1469 data-nosnippet>1469</a>        </span><span class="kw">if </span>current.is_some()
-<a href=#1470 id=1470 data-nosnippet>1470</a>            &amp;&amp; !<span class="self">self</span>.pending_emergency_refresh
-<a href=#1471 id=1471 data-nosnippet>1471</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(window) = <span class="self">self</span>.settings().map(|s| s.policy_apply_window)
-<a href=#1472 id=1472 data-nosnippet>1472</a>            &amp;&amp; !window.is_default()
-<a href=#1473 id=1473 data-nosnippet>1473</a>        {
-<a href=#1474 id=1474 data-nosnippet>1474</a>            <span class="kw">let </span>jitter_seed = apply_window_seed(<span class="self">self</span>.device_id, want);
-<a href=#1475 id=1475 data-nosnippet>1475</a>            <span class="kw">let </span>now_secs = now.unix_micros().div_euclid(<span class="number">1_000_000</span>);
-<a href=#1476 id=1476 data-nosnippet>1476</a>            <span class="kw">if </span>!window.allows_apply(now_secs, jitter_seed) {
-<a href=#1477 id=1477 data-nosnippet>1477</a>                <span class="macro">tracing::info!</span>(
-<a href=#1478 id=1478 data-nosnippet>1478</a>                    event = <span class="string">"policy.deferred"</span>,
-<a href=#1479 id=1479 data-nosnippet>1479</a>                    policy_version = want,
-<a href=#1480 id=1480 data-nosnippet>1480</a>                    <span class="string">"policy update deferred until configured apply window"
-<a href=#1481 id=1481 data-nosnippet>1481</a>                </span>);
-<a href=#1482 id=1482 data-nosnippet>1482</a>                <span class="self">self</span>.deferred_policy = <span class="prelude-val">Some</span>(DeferredPolicy {
-<a href=#1483 id=1483 data-nosnippet>1483</a>                    version: want,
-<a href=#1484 id=1484 data-nosnippet>1484</a>                    bundle_hash: reply.bundle_hash,
-<a href=#1485 id=1485 data-nosnippet>1485</a>                    envelope,
-<a href=#1486 id=1486 data-nosnippet>1486</a>                });
-<a href=#1487 id=1487 data-nosnippet>1487</a>                <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#1488 id=1488 data-nosnippet>1488</a>            }
-<a href=#1489 id=1489 data-nosnippet>1489</a>        }
-<a href=#1490 id=1490 data-nosnippet>1490</a>        <span class="kw">let </span>result = tokio::task::spawn_blocking(<span class="kw">move </span>|| cache.activate(<span class="kw-2">&amp;</span>envelope, now)).<span class="kw">await</span>;
-<a href=#1491 id=1491 data-nosnippet>1491</a>        <span class="kw">match </span>result {
-<a href=#1492 id=1492 data-nosnippet>1492</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(Activated::Activated(meta))) =&gt; {
-<a href=#1493 id=1493 data-nosnippet>1493</a>                <span class="self">self</span>.deferred_policy = <span class="prelude-val">None</span>;
-<a href=#1494 id=1494 data-nosnippet>1494</a>                <span class="self">self</span>.pending_emergency_refresh = <span class="bool-val">false</span>;
-<a href=#1495 id=1495 data-nosnippet>1495</a>                <span class="macro">tracing::info!</span>(policy_version = meta.version, <span class="string">"policy activated"</span>);
-<a href=#1496 id=1496 data-nosnippet>1496</a>                <span class="bool-val">true
-<a href=#1497 id=1497 data-nosnippet>1497</a>            </span>}
-<a href=#1498 id=1498 data-nosnippet>1498</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(Activated::AlreadyCurrent)) =&gt; {
-<a href=#1499 id=1499 data-nosnippet>1499</a>                <span class="self">self</span>.deferred_policy = <span class="prelude-val">None</span>;
-<a href=#1500 id=1500 data-nosnippet>1500</a>                <span class="self">self</span>.pending_emergency_refresh = <span class="bool-val">false</span>;
-<a href=#1501 id=1501 data-nosnippet>1501</a>                <span class="bool-val">false
+<a href=#1339 id=1339 data-nosnippet>1339</a>                            CommandAction::RefreshPolicy { emergency } =&gt; {
+<a href=#1340 id=1340 data-nosnippet>1340</a>                                <span class="kw">if </span><span class="kw-2">*</span>emergency {
+<a href=#1341 id=1341 data-nosnippet>1341</a>                                    <span class="self">self</span>.pending_emergency_refresh = <span class="bool-val">true</span>;
+<a href=#1342 id=1342 data-nosnippet>1342</a>                                }
+<a href=#1343 id=1343 data-nosnippet>1343</a>                            }
+<a href=#1344 id=1344 data-nosnippet>1344</a>                            CommandAction::EnterRapidCheckIn { duration_s } =&gt; {
+<a href=#1345 id=1345 data-nosnippet>1345</a>                                <span class="self">self</span>.pending_rapid_duration_s = <span class="prelude-val">Some</span>(<span class="kw-2">*</span>duration_s);
+<a href=#1346 id=1346 data-nosnippet>1346</a>                            }
+<a href=#1347 id=1347 data-nosnippet>1347</a>                            CommandAction::Repository { command } =&gt; {
+<a href=#1348 id=1348 data-nosnippet>1348</a>                                repo_commands.push(command.clone());
+<a href=#1349 id=1349 data-nosnippet>1349</a>                            }
+<a href=#1350 id=1350 data-nosnippet>1350</a>                        }
+<a href=#1351 id=1351 data-nosnippet>1351</a>                        <span class="kw">if let </span><span class="prelude-val">Some</span>(sink) = <span class="kw-2">&amp;</span><span class="self">self</span>.on_command {
+<a href=#1352 id=1352 data-nosnippet>1352</a>                            sink(<span class="kw-2">&amp;</span>payload);
+<a href=#1353 id=1353 data-nosnippet>1353</a>                        }
+<a href=#1354 id=1354 data-nosnippet>1354</a>                        <span class="macro">tracing::info!</span>(
+<a href=#1355 id=1355 data-nosnippet>1355</a>                            event = <span class="string">"comms.command.executed"</span>,
+<a href=#1356 id=1356 data-nosnippet>1356</a>                            command_id = %payload.command_id,
+<a href=#1357 id=1357 data-nosnippet>1357</a>                            <span class="question-mark">?</span>status,
+<a href=#1358 id=1358 data-nosnippet>1358</a>                            <span class="string">"verified signed server command handled"
+<a href=#1359 id=1359 data-nosnippet>1359</a>                        </span>);
+<a href=#1360 id=1360 data-nosnippet>1360</a>                        acks.push(CommandAck {
+<a href=#1361 id=1361 data-nosnippet>1361</a>                            command_id: payload.command_id,
+<a href=#1362 id=1362 data-nosnippet>1362</a>                            status,
+<a href=#1363 id=1363 data-nosnippet>1363</a>                            acknowledged_at: now,
+<a href=#1364 id=1364 data-nosnippet>1364</a>                            detail: <span class="prelude-val">None</span>,
+<a href=#1365 id=1365 data-nosnippet>1365</a>                        });
+<a href=#1366 id=1366 data-nosnippet>1366</a>                    }
+<a href=#1367 id=1367 data-nosnippet>1367</a>                    <span class="prelude-val">Err</span>(rejection) =&gt; {
+<a href=#1368 id=1368 data-nosnippet>1368</a>                        <span class="macro">tracing::warn!</span>(
+<a href=#1369 id=1369 data-nosnippet>1369</a>                            event = <span class="string">"comms.command.rejected"</span>,
+<a href=#1370 id=1370 data-nosnippet>1370</a>                            command_id = %payload.command_id,
+<a href=#1371 id=1371 data-nosnippet>1371</a>                            reason = rejection.as_str(),
+<a href=#1372 id=1372 data-nosnippet>1372</a>                            <span class="string">"signed server command rejected by replay protection"
+<a href=#1373 id=1373 data-nosnippet>1373</a>                        </span>);
+<a href=#1374 id=1374 data-nosnippet>1374</a>                        acks.push(CommandAck {
+<a href=#1375 id=1375 data-nosnippet>1375</a>                            command_id: payload.command_id,
+<a href=#1376 id=1376 data-nosnippet>1376</a>                            status: CommandAckStatus::Rejected,
+<a href=#1377 id=1377 data-nosnippet>1377</a>                            acknowledged_at: now,
+<a href=#1378 id=1378 data-nosnippet>1378</a>                            detail: Text::new(rejection.as_str()).ok(),
+<a href=#1379 id=1379 data-nosnippet>1379</a>                        });
+<a href=#1380 id=1380 data-nosnippet>1380</a>                    }
+<a href=#1381 id=1381 data-nosnippet>1381</a>                },
+<a href=#1382 id=1382 data-nosnippet>1382</a>                <span class="prelude-val">Err</span>(rejection) =&gt; {
+<a href=#1383 id=1383 data-nosnippet>1383</a>                    <span class="macro">tracing::warn!</span>(
+<a href=#1384 id=1384 data-nosnippet>1384</a>                        event = <span class="string">"comms.command.rejected"</span>,
+<a href=#1385 id=1385 data-nosnippet>1385</a>                        reason = rejection.as_str(),
+<a href=#1386 id=1386 data-nosnippet>1386</a>                        <span class="string">"signed server command failed verification"
+<a href=#1387 id=1387 data-nosnippet>1387</a>                    </span>);
+<a href=#1388 id=1388 data-nosnippet>1388</a>                    <span class="kw">if let </span><span class="prelude-val">Some</span>(command_id) = envelope.unverified_command_id() {
+<a href=#1389 id=1389 data-nosnippet>1389</a>                        acks.push(CommandAck {
+<a href=#1390 id=1390 data-nosnippet>1390</a>                            command_id,
+<a href=#1391 id=1391 data-nosnippet>1391</a>                            status: CommandAckStatus::Rejected,
+<a href=#1392 id=1392 data-nosnippet>1392</a>                            acknowledged_at: now,
+<a href=#1393 id=1393 data-nosnippet>1393</a>                            detail: Text::new(rejection.as_str()).ok(),
+<a href=#1394 id=1394 data-nosnippet>1394</a>                        });
+<a href=#1395 id=1395 data-nosnippet>1395</a>                    }
+<a href=#1396 id=1396 data-nosnippet>1396</a>                }
+<a href=#1397 id=1397 data-nosnippet>1397</a>            }
+<a href=#1398 id=1398 data-nosnippet>1398</a>        }
+<a href=#1399 id=1399 data-nosnippet>1399</a>        <span class="kw">if </span>!repo_commands.is_empty()
+<a href=#1400 id=1400 data-nosnippet>1400</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(repo) = <span class="self">self</span>.repo.as_mut()
+<a href=#1401 id=1401 data-nosnippet>1401</a>        {
+<a href=#1402 id=1402 data-nosnippet>1402</a>            <span class="kw">let </span>transport = ClientTransport(<span class="self">self</span>.client.clone());
+<a href=#1403 id=1403 data-nosnippet>1403</a>            repo.handle(<span class="kw-2">&amp;</span>repo_commands, <span class="kw-2">&amp;</span>transport, std::time::Instant::now())
+<a href=#1404 id=1404 data-nosnippet>1404</a>                .<span class="kw">await</span>;
+<a href=#1405 id=1405 data-nosnippet>1405</a>        }
+<a href=#1406 id=1406 data-nosnippet>1406</a>        <span class="kw">if </span>!acks.is_empty()
+<a href=#1407 id=1407 data-nosnippet>1407</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Ok</span>(bounded) = BoundedVec::new(acks.clone())
+<a href=#1408 id=1408 data-nosnippet>1408</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Ok</span>(body) = serde_json::to_vec(<span class="kw-2">&amp;</span>CommandAckBatch { acks: bounded })
+<a href=#1409 id=1409 data-nosnippet>1409</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Err</span>(error) = <span class="self">self
+<a href=#1410 id=1410 data-nosnippet>1410</a>                </span>.client
+<a href=#1411 id=1411 data-nosnippet>1411</a>                .request(<span class="string">"POST"</span>, PATH_COMMANDS_ACK, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>body), MAX_COMMANDS_BODY)
+<a href=#1412 id=1412 data-nosnippet>1412</a>                .<span class="kw">await
+<a href=#1413 id=1413 data-nosnippet>1413</a>        </span>{
+<a href=#1414 id=1414 data-nosnippet>1414</a>            <span class="macro">tracing::warn!</span>(%error, <span class="string">"signed command acknowledgement failed"</span>);
+<a href=#1415 id=1415 data-nosnippet>1415</a>        }
+<a href=#1416 id=1416 data-nosnippet>1416</a>        acks
+<a href=#1417 id=1417 data-nosnippet>1417</a>    }
+<a href=#1418 id=1418 data-nosnippet>1418</a>
+<a href=#1419 id=1419 data-nosnippet>1419</a>    <span class="kw">async fn </span>sync_policy(<span class="kw-2">&amp;mut </span><span class="self">self</span>, reply: <span class="kw-2">&amp;</span>CheckInResponse, now: Timestamp) -&gt; bool {
+<a href=#1420 id=1420 data-nosnippet>1420</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(cache) = <span class="self">self</span>.cache.clone() <span class="kw">else </span>{
+<a href=#1421 id=1421 data-nosnippet>1421</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#1422 id=1422 data-nosnippet>1422</a>        };
+<a href=#1423 id=1423 data-nosnippet>1423</a>        cache.mark_advertised(reply.policy_version);
+<a href=#1424 id=1424 data-nosnippet>1424</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(want) = reply.policy_version <span class="kw">else </span>{
+<a href=#1425 id=1425 data-nosnippet>1425</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#1426 id=1426 data-nosnippet>1426</a>        };
+<a href=#1427 id=1427 data-nosnippet>1427</a>        <span class="kw">let </span>current = <span class="kw">match </span>cache.current().load() {
+<a href=#1428 id=1428 data-nosnippet>1428</a>            Load::Active { bundle, .. } | Load::Previous(bundle) =&gt; <span class="prelude-val">Some</span>(bundle),
+<a href=#1429 id=1429 data-nosnippet>1429</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#1430 id=1430 data-nosnippet>1430</a>        };
+<a href=#1431 id=1431 data-nosnippet>1431</a>        <span class="kw">if </span>current.is_some_and(|b| b.version == want &amp;&amp; <span class="prelude-val">Some</span>(b.sha256) == reply.bundle_hash) {
+<a href=#1432 id=1432 data-nosnippet>1432</a>            <span class="self">self</span>.deferred_policy = <span class="prelude-val">None</span>;
+<a href=#1433 id=1433 data-nosnippet>1433</a>            <span class="self">self</span>.pending_emergency_refresh = <span class="bool-val">false</span>;
+<a href=#1434 id=1434 data-nosnippet>1434</a>            cache.mark_current(now);
+<a href=#1435 id=1435 data-nosnippet>1435</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#1436 id=1436 data-nosnippet>1436</a>        }
+<a href=#1437 id=1437 data-nosnippet>1437</a>        <span class="kw">let </span><span class="kw-2">mut </span>envelope = <span class="kw">if let </span><span class="prelude-val">Some</span>(deferred) = <span class="self">self
+<a href=#1438 id=1438 data-nosnippet>1438</a>            </span>.deferred_policy
+<a href=#1439 id=1439 data-nosnippet>1439</a>            .as_ref()
+<a href=#1440 id=1440 data-nosnippet>1440</a>            .filter(|d| d.version == want &amp;&amp; d.bundle_hash == reply.bundle_hash)
+<a href=#1441 id=1441 data-nosnippet>1441</a>        {
+<a href=#1442 id=1442 data-nosnippet>1442</a>            deferred.envelope.clone()
+<a href=#1443 id=1443 data-nosnippet>1443</a>        } <span class="kw">else </span>{
+<a href=#1444 id=1444 data-nosnippet>1444</a>            <span class="kw">let </span>url = current.map_or_else(
+<a href=#1445 id=1445 data-nosnippet>1445</a>                || comms::PATH_POLICY.to_owned(),
+<a href=#1446 id=1446 data-nosnippet>1446</a>                |b| <span class="macro">format!</span>(<span class="string">"{}?base={}"</span>, comms::PATH_POLICY, b.sha256),
+<a href=#1447 id=1447 data-nosnippet>1447</a>            );
+<a href=#1448 id=1448 data-nosnippet>1448</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(fetched) = <span class="self">self</span>.fetch_policy(<span class="kw-2">&amp;</span>url).<span class="kw">await else </span>{
+<a href=#1449 id=1449 data-nosnippet>1449</a>                <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#1450 id=1450 data-nosnippet>1450</a>            };
+<a href=#1451 id=1451 data-nosnippet>1451</a>            fetched
+<a href=#1452 id=1452 data-nosnippet>1452</a>        };
+<a href=#1453 id=1453 data-nosnippet>1453</a>        <span class="kw">use </span>palisade_proto::policy_bundle::envelope::Kind;
+<a href=#1454 id=1454 data-nosnippet>1454</a>        <span class="kw">if </span>envelope.get(<span class="number">1</span>) == <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>Kind::Delta.code()) {
+<a href=#1455 id=1455 data-nosnippet>1455</a>            <span class="kw">let </span>worker = Arc::clone(<span class="kw-2">&amp;</span>cache);
+<a href=#1456 id=1456 data-nosnippet>1456</a>            <span class="kw">let </span>delta = envelope.clone();
+<a href=#1457 id=1457 data-nosnippet>1457</a>            <span class="kw">let </span>result =
+<a href=#1458 id=1458 data-nosnippet>1458</a>                tokio::task::spawn_blocking(<span class="kw">move </span>|| worker.rebuild_from_delta(<span class="kw-2">&amp;</span>delta)).<span class="kw">await</span>;
+<a href=#1459 id=1459 data-nosnippet>1459</a>            <span class="kw">match </span>result {
+<a href=#1460 id=1460 data-nosnippet>1460</a>                <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(full)) =&gt; envelope = full,
+<a href=#1461 id=1461 data-nosnippet>1461</a>                <span class="kw">_ </span>=&gt; {
+<a href=#1462 id=1462 data-nosnippet>1462</a>                    <span class="comment">// The local base changed between the check-in and fetch,
+<a href=#1463 id=1463 data-nosnippet>1463</a>                    // or the delta did not reconstitute the signed target.
+<a href=#1464 id=1464 data-nosnippet>1464</a>                    </span><span class="kw">let </span><span class="prelude-val">Some</span>(full) = <span class="self">self</span>.fetch_policy(comms::PATH_POLICY).<span class="kw">await else </span>{
+<a href=#1465 id=1465 data-nosnippet>1465</a>                        <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#1466 id=1466 data-nosnippet>1466</a>                    };
+<a href=#1467 id=1467 data-nosnippet>1467</a>                    envelope = full;
+<a href=#1468 id=1468 data-nosnippet>1468</a>                }
+<a href=#1469 id=1469 data-nosnippet>1469</a>            }
+<a href=#1470 id=1470 data-nosnippet>1470</a>        }
+<a href=#1471 id=1471 data-nosnippet>1471</a>        <span class="comment">// Honour `comms.policy_apply_window` for non-emergency updates once an
+<a href=#1472 id=1472 data-nosnippet>1472</a>        // initial signed policy is already active. First policy activation and
+<a href=#1473 id=1473 data-nosnippet>1473</a>        // emergency `RefreshPolicy` commands activate immediately.
+<a href=#1474 id=1474 data-nosnippet>1474</a>        </span><span class="kw">if </span>current.is_some()
+<a href=#1475 id=1475 data-nosnippet>1475</a>            &amp;&amp; !<span class="self">self</span>.pending_emergency_refresh
+<a href=#1476 id=1476 data-nosnippet>1476</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(window) = <span class="self">self</span>.settings().map(|s| s.policy_apply_window)
+<a href=#1477 id=1477 data-nosnippet>1477</a>            &amp;&amp; !window.is_default()
+<a href=#1478 id=1478 data-nosnippet>1478</a>        {
+<a href=#1479 id=1479 data-nosnippet>1479</a>            <span class="kw">let </span>jitter_seed = apply_window_seed(<span class="self">self</span>.device_id, want);
+<a href=#1480 id=1480 data-nosnippet>1480</a>            <span class="kw">let </span>now_secs = now.unix_micros().div_euclid(<span class="number">1_000_000</span>);
+<a href=#1481 id=1481 data-nosnippet>1481</a>            <span class="kw">if </span>!window.allows_apply(now_secs, jitter_seed) {
+<a href=#1482 id=1482 data-nosnippet>1482</a>                <span class="macro">tracing::info!</span>(
+<a href=#1483 id=1483 data-nosnippet>1483</a>                    event = <span class="string">"policy.deferred"</span>,
+<a href=#1484 id=1484 data-nosnippet>1484</a>                    policy_version = want,
+<a href=#1485 id=1485 data-nosnippet>1485</a>                    <span class="string">"policy update deferred until configured apply window"
+<a href=#1486 id=1486 data-nosnippet>1486</a>                </span>);
+<a href=#1487 id=1487 data-nosnippet>1487</a>                <span class="self">self</span>.deferred_policy = <span class="prelude-val">Some</span>(DeferredPolicy {
+<a href=#1488 id=1488 data-nosnippet>1488</a>                    version: want,
+<a href=#1489 id=1489 data-nosnippet>1489</a>                    bundle_hash: reply.bundle_hash,
+<a href=#1490 id=1490 data-nosnippet>1490</a>                    envelope,
+<a href=#1491 id=1491 data-nosnippet>1491</a>                });
+<a href=#1492 id=1492 data-nosnippet>1492</a>                <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#1493 id=1493 data-nosnippet>1493</a>            }
+<a href=#1494 id=1494 data-nosnippet>1494</a>        }
+<a href=#1495 id=1495 data-nosnippet>1495</a>        <span class="kw">let </span>result = tokio::task::spawn_blocking(<span class="kw">move </span>|| cache.activate(<span class="kw-2">&amp;</span>envelope, now)).<span class="kw">await</span>;
+<a href=#1496 id=1496 data-nosnippet>1496</a>        <span class="kw">match </span>result {
+<a href=#1497 id=1497 data-nosnippet>1497</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(Activated::Activated(meta))) =&gt; {
+<a href=#1498 id=1498 data-nosnippet>1498</a>                <span class="self">self</span>.deferred_policy = <span class="prelude-val">None</span>;
+<a href=#1499 id=1499 data-nosnippet>1499</a>                <span class="self">self</span>.pending_emergency_refresh = <span class="bool-val">false</span>;
+<a href=#1500 id=1500 data-nosnippet>1500</a>                <span class="macro">tracing::info!</span>(policy_version = meta.version, <span class="string">"policy activated"</span>);
+<a href=#1501 id=1501 data-nosnippet>1501</a>                <span class="bool-val">true
 <a href=#1502 id=1502 data-nosnippet>1502</a>            </span>}
-<a href=#1503 id=1503 data-nosnippet>1503</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Err</span>(e)) =&gt; {
+<a href=#1503 id=1503 data-nosnippet>1503</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(Activated::AlreadyCurrent)) =&gt; {
 <a href=#1504 id=1504 data-nosnippet>1504</a>                <span class="self">self</span>.deferred_policy = <span class="prelude-val">None</span>;
-<a href=#1505 id=1505 data-nosnippet>1505</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"a policy bundle from the server was not activated"</span>);
+<a href=#1505 id=1505 data-nosnippet>1505</a>                <span class="self">self</span>.pending_emergency_refresh = <span class="bool-val">false</span>;
 <a href=#1506 id=1506 data-nosnippet>1506</a>                <span class="bool-val">false
 <a href=#1507 id=1507 data-nosnippet>1507</a>            </span>}
-<a href=#1508 id=1508 data-nosnippet>1508</a>            <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#1509 id=1509 data-nosnippet>1509</a>                <span class="macro">tracing::error!</span>(error = %e, <span class="string">"policy activation panicked"</span>);
-<a href=#1510 id=1510 data-nosnippet>1510</a>                <span class="bool-val">false
-<a href=#1511 id=1511 data-nosnippet>1511</a>            </span>}
-<a href=#1512 id=1512 data-nosnippet>1512</a>        }
-<a href=#1513 id=1513 data-nosnippet>1513</a>    }
-<a href=#1514 id=1514 data-nosnippet>1514</a>    <span class="kw">async fn </span>fetch_policy(<span class="kw-2">&amp;</span><span class="self">self</span>, path: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Vec&lt;u8&gt;&gt; {
-<a href=#1515 id=1515 data-nosnippet>1515</a>        <span class="kw">match </span><span class="self">self
-<a href=#1516 id=1516 data-nosnippet>1516</a>            </span>.client
-<a href=#1517 id=1517 data-nosnippet>1517</a>            .request(<span class="string">"GET"</span>, path, <span class="prelude-val">None</span>, MAX_POLICY_BYTES)
-<a href=#1518 id=1518 data-nosnippet>1518</a>            .<span class="kw">await
-<a href=#1519 id=1519 data-nosnippet>1519</a>        </span>{
-<a href=#1520 id=1520 data-nosnippet>1520</a>            <span class="prelude-val">Ok</span>(r) <span class="kw">if </span>r.status == <span class="number">200 </span>=&gt; <span class="prelude-val">Some</span>(r.body),
-<a href=#1521 id=1521 data-nosnippet>1521</a>            <span class="prelude-val">Ok</span>(r) =&gt; {
-<a href=#1522 id=1522 data-nosnippet>1522</a>                <span class="macro">tracing::warn!</span>(status = r.status, <span class="string">"policy fetch refused"</span>);
-<a href=#1523 id=1523 data-nosnippet>1523</a>                <span class="prelude-val">None
-<a href=#1524 id=1524 data-nosnippet>1524</a>            </span>}
-<a href=#1525 id=1525 data-nosnippet>1525</a>            <span class="prelude-val">Err</span>(error) =&gt; {
-<a href=#1526 id=1526 data-nosnippet>1526</a>                <span class="macro">tracing::warn!</span>(%error, <span class="string">"policy fetch failed"</span>);
-<a href=#1527 id=1527 data-nosnippet>1527</a>                <span class="prelude-val">None
-<a href=#1528 id=1528 data-nosnippet>1528</a>            </span>}
-<a href=#1529 id=1529 data-nosnippet>1529</a>        }
-<a href=#1530 id=1530 data-nosnippet>1530</a>    }
-<a href=#1531 id=1531 data-nosnippet>1531</a>}
-<a href=#1532 id=1532 data-nosnippet>1532</a>
-<a href=#1533 id=1533 data-nosnippet>1533</a><span class="doccomment">/// The largest policy envelope fetched, in bytes: the bundle format's own
-<a href=#1534 id=1534 data-nosnippet>1534</a>/// limit.
-<a href=#1535 id=1535 data-nosnippet>1535</a></span><span class="kw">pub const </span>MAX_POLICY_BYTES: usize = palisade_policy::bundle::BundleLimits::DEFAULT.max_bytes
-<a href=#1536 id=1536 data-nosnippet>1536</a>    + palisade_proto::policy_bundle::envelope::MAX_OVERHEAD;
+<a href=#1508 id=1508 data-nosnippet>1508</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Err</span>(e)) =&gt; {
+<a href=#1509 id=1509 data-nosnippet>1509</a>                <span class="self">self</span>.deferred_policy = <span class="prelude-val">None</span>;
+<a href=#1510 id=1510 data-nosnippet>1510</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"a policy bundle from the server was not activated"</span>);
+<a href=#1511 id=1511 data-nosnippet>1511</a>                <span class="bool-val">false
+<a href=#1512 id=1512 data-nosnippet>1512</a>            </span>}
+<a href=#1513 id=1513 data-nosnippet>1513</a>            <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#1514 id=1514 data-nosnippet>1514</a>                <span class="macro">tracing::error!</span>(error = %e, <span class="string">"policy activation panicked"</span>);
+<a href=#1515 id=1515 data-nosnippet>1515</a>                <span class="bool-val">false
+<a href=#1516 id=1516 data-nosnippet>1516</a>            </span>}
+<a href=#1517 id=1517 data-nosnippet>1517</a>        }
+<a href=#1518 id=1518 data-nosnippet>1518</a>    }
+<a href=#1519 id=1519 data-nosnippet>1519</a>    <span class="kw">async fn </span>fetch_policy(<span class="kw-2">&amp;</span><span class="self">self</span>, path: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Vec&lt;u8&gt;&gt; {
+<a href=#1520 id=1520 data-nosnippet>1520</a>        <span class="kw">match </span><span class="self">self
+<a href=#1521 id=1521 data-nosnippet>1521</a>            </span>.client
+<a href=#1522 id=1522 data-nosnippet>1522</a>            .request(<span class="string">"GET"</span>, path, <span class="prelude-val">None</span>, MAX_POLICY_BYTES)
+<a href=#1523 id=1523 data-nosnippet>1523</a>            .<span class="kw">await
+<a href=#1524 id=1524 data-nosnippet>1524</a>        </span>{
+<a href=#1525 id=1525 data-nosnippet>1525</a>            <span class="prelude-val">Ok</span>(r) <span class="kw">if </span>r.status == <span class="number">200 </span>=&gt; <span class="prelude-val">Some</span>(r.body),
+<a href=#1526 id=1526 data-nosnippet>1526</a>            <span class="prelude-val">Ok</span>(r) =&gt; {
+<a href=#1527 id=1527 data-nosnippet>1527</a>                <span class="macro">tracing::warn!</span>(status = r.status, <span class="string">"policy fetch refused"</span>);
+<a href=#1528 id=1528 data-nosnippet>1528</a>                <span class="prelude-val">None
+<a href=#1529 id=1529 data-nosnippet>1529</a>            </span>}
+<a href=#1530 id=1530 data-nosnippet>1530</a>            <span class="prelude-val">Err</span>(error) =&gt; {
+<a href=#1531 id=1531 data-nosnippet>1531</a>                <span class="macro">tracing::warn!</span>(%error, <span class="string">"policy fetch failed"</span>);
+<a href=#1532 id=1532 data-nosnippet>1532</a>                <span class="prelude-val">None
+<a href=#1533 id=1533 data-nosnippet>1533</a>            </span>}
+<a href=#1534 id=1534 data-nosnippet>1534</a>        }
+<a href=#1535 id=1535 data-nosnippet>1535</a>    }
+<a href=#1536 id=1536 data-nosnippet>1536</a>}
 <a href=#1537 id=1537 data-nosnippet>1537</a>
-<a href=#1538 id=1538 data-nosnippet>1538</a><span class="kw">fn </span>refused(status: u16, body: <span class="kw-2">&amp;</span>[u8], retry_after: <span class="prelude-ty">Option</span>&lt;u32&gt;) -&gt; Round {
-<a href=#1539 id=1539 data-nosnippet>1539</a>    <span class="kw">let </span>code = serde_json::from_slice::&lt;serde_json::Value&gt;(body)
-<a href=#1540 id=1540 data-nosnippet>1540</a>        .ok()
-<a href=#1541 id=1541 data-nosnippet>1541</a>        .and_then(|v| v.get(<span class="string">"code"</span>).cloned())
-<a href=#1542 id=1542 data-nosnippet>1542</a>        .and_then(|c| serde_json::from_value::&lt;ErrorCode&gt;(c).ok());
-<a href=#1543 id=1543 data-nosnippet>1543</a>    <span class="kw">if </span>code == <span class="prelude-val">Some</span>(ErrorCode::DeviceRejected) {
-<a href=#1544 id=1544 data-nosnippet>1544</a>        <span class="macro">tracing::error!</span>(
-<a href=#1545 id=1545 data-nosnippet>1545</a>            event = <span class="string">"device.rejected"</span>,
-<a href=#1546 id=1546 data-nosnippet>1546</a>            <span class="string">"the server no longer accepts this device; re-enrolment is needed"
-<a href=#1547 id=1547 data-nosnippet>1547</a>        </span>);
-<a href=#1548 id=1548 data-nosnippet>1548</a>        <span class="kw">return </span>Round::Rejected;
-<a href=#1549 id=1549 data-nosnippet>1549</a>    }
-<a href=#1550 id=1550 data-nosnippet>1550</a>    Round::Retry {
-<a href=#1551 id=1551 data-nosnippet>1551</a>        reason: <span class="macro">format!</span>(<span class="string">"the server answered {status}"</span>),
-<a href=#1552 id=1552 data-nosnippet>1552</a>        after: retry_after.map(|s| Duration::from_secs(u64::from(s))),
-<a href=#1553 id=1553 data-nosnippet>1553</a>    }
-<a href=#1554 id=1554 data-nosnippet>1554</a>}
-<a href=#1555 id=1555 data-nosnippet>1555</a>
-<a href=#1556 id=1556 data-nosnippet>1556</a><span class="doccomment">/// Deterministic per-device, per-version FNV-1a mix used to stagger
-<a href=#1557 id=1557 data-nosnippet>1557</a>/// `policy_apply_window` jitter across a fleet.
-<a href=#1558 id=1558 data-nosnippet>1558</a></span><span class="kw">fn </span>apply_window_seed(device_id: <span class="prelude-ty">Option</span>&lt;HostId&gt;, version: u64) -&gt; u64 {
-<a href=#1559 id=1559 data-nosnippet>1559</a>    <span class="kw">let </span><span class="kw-2">mut </span>hash = <span class="number">0xcbf2_9ce4_8422_2325_u64</span>;
-<a href=#1560 id=1560 data-nosnippet>1560</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(id) = device_id {
-<a href=#1561 id=1561 data-nosnippet>1561</a>        <span class="kw">for </span><span class="kw-2">&amp;</span>b <span class="kw">in </span>id.<span class="number">0</span>.as_bytes() {
-<a href=#1562 id=1562 data-nosnippet>1562</a>            hash ^= u64::from(b);
-<a href=#1563 id=1563 data-nosnippet>1563</a>            hash = hash.wrapping_mul(<span class="number">0x0100_0000_01b3</span>);
-<a href=#1564 id=1564 data-nosnippet>1564</a>        }
-<a href=#1565 id=1565 data-nosnippet>1565</a>    }
-<a href=#1566 id=1566 data-nosnippet>1566</a>    <span class="kw">for </span>b <span class="kw">in </span>version.to_be_bytes() {
-<a href=#1567 id=1567 data-nosnippet>1567</a>        hash ^= u64::from(b);
-<a href=#1568 id=1568 data-nosnippet>1568</a>        hash = hash.wrapping_mul(<span class="number">0x0100_0000_01b3</span>);
-<a href=#1569 id=1569 data-nosnippet>1569</a>    }
-<a href=#1570 id=1570 data-nosnippet>1570</a>    hash
-<a href=#1571 id=1571 data-nosnippet>1571</a>}
-<a href=#1572 id=1572 data-nosnippet>1572</a>
-<a href=#1573 id=1573 data-nosnippet>1573</a><span class="kw">fn </span>due(last: <span class="prelude-ty">Option</span>&lt;tokio::time::Instant&gt;, seconds: <span class="prelude-ty">Option</span>&lt;u32&gt;) -&gt; bool {
-<a href=#1574 id=1574 data-nosnippet>1574</a>    last.zip(seconds)
-<a href=#1575 id=1575 data-nosnippet>1575</a>        .is_none_or(|(last, seconds)| last.elapsed() &gt;= Duration::from_secs(u64::from(seconds)))
+<a href=#1538 id=1538 data-nosnippet>1538</a><span class="doccomment">/// The largest policy envelope fetched, in bytes: the bundle format's own
+<a href=#1539 id=1539 data-nosnippet>1539</a>/// limit.
+<a href=#1540 id=1540 data-nosnippet>1540</a></span><span class="kw">pub const </span>MAX_POLICY_BYTES: usize = palisade_policy::bundle::BundleLimits::DEFAULT.max_bytes
+<a href=#1541 id=1541 data-nosnippet>1541</a>    + palisade_proto::policy_bundle::envelope::MAX_OVERHEAD;
+<a href=#1542 id=1542 data-nosnippet>1542</a>
+<a href=#1543 id=1543 data-nosnippet>1543</a><span class="kw">fn </span>refused(status: u16, body: <span class="kw-2">&amp;</span>[u8], retry_after: <span class="prelude-ty">Option</span>&lt;u32&gt;) -&gt; Round {
+<a href=#1544 id=1544 data-nosnippet>1544</a>    <span class="kw">let </span>code = serde_json::from_slice::&lt;serde_json::Value&gt;(body)
+<a href=#1545 id=1545 data-nosnippet>1545</a>        .ok()
+<a href=#1546 id=1546 data-nosnippet>1546</a>        .and_then(|v| v.get(<span class="string">"code"</span>).cloned())
+<a href=#1547 id=1547 data-nosnippet>1547</a>        .and_then(|c| serde_json::from_value::&lt;ErrorCode&gt;(c).ok());
+<a href=#1548 id=1548 data-nosnippet>1548</a>    <span class="kw">if </span>code == <span class="prelude-val">Some</span>(ErrorCode::DeviceRejected) {
+<a href=#1549 id=1549 data-nosnippet>1549</a>        <span class="macro">tracing::error!</span>(
+<a href=#1550 id=1550 data-nosnippet>1550</a>            event = <span class="string">"device.rejected"</span>,
+<a href=#1551 id=1551 data-nosnippet>1551</a>            <span class="string">"the server no longer accepts this device; re-enrolment is needed"
+<a href=#1552 id=1552 data-nosnippet>1552</a>        </span>);
+<a href=#1553 id=1553 data-nosnippet>1553</a>        <span class="kw">return </span>Round::Rejected;
+<a href=#1554 id=1554 data-nosnippet>1554</a>    }
+<a href=#1555 id=1555 data-nosnippet>1555</a>    Round::Retry {
+<a href=#1556 id=1556 data-nosnippet>1556</a>        reason: <span class="macro">format!</span>(<span class="string">"the server answered {status}"</span>),
+<a href=#1557 id=1557 data-nosnippet>1557</a>        after: retry_after.map(|s| Duration::from_secs(u64::from(s))),
+<a href=#1558 id=1558 data-nosnippet>1558</a>    }
+<a href=#1559 id=1559 data-nosnippet>1559</a>}
+<a href=#1560 id=1560 data-nosnippet>1560</a>
+<a href=#1561 id=1561 data-nosnippet>1561</a><span class="doccomment">/// Deterministic per-device, per-version FNV-1a mix used to stagger
+<a href=#1562 id=1562 data-nosnippet>1562</a>/// `policy_apply_window` jitter across a fleet.
+<a href=#1563 id=1563 data-nosnippet>1563</a></span><span class="kw">fn </span>apply_window_seed(device_id: <span class="prelude-ty">Option</span>&lt;HostId&gt;, version: u64) -&gt; u64 {
+<a href=#1564 id=1564 data-nosnippet>1564</a>    <span class="kw">let </span><span class="kw-2">mut </span>hash = <span class="number">0xcbf2_9ce4_8422_2325_u64</span>;
+<a href=#1565 id=1565 data-nosnippet>1565</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(id) = device_id {
+<a href=#1566 id=1566 data-nosnippet>1566</a>        <span class="kw">for </span><span class="kw-2">&amp;</span>b <span class="kw">in </span>id.<span class="number">0</span>.as_bytes() {
+<a href=#1567 id=1567 data-nosnippet>1567</a>            hash ^= u64::from(b);
+<a href=#1568 id=1568 data-nosnippet>1568</a>            hash = hash.wrapping_mul(<span class="number">0x0100_0000_01b3</span>);
+<a href=#1569 id=1569 data-nosnippet>1569</a>        }
+<a href=#1570 id=1570 data-nosnippet>1570</a>    }
+<a href=#1571 id=1571 data-nosnippet>1571</a>    <span class="kw">for </span>b <span class="kw">in </span>version.to_be_bytes() {
+<a href=#1572 id=1572 data-nosnippet>1572</a>        hash ^= u64::from(b);
+<a href=#1573 id=1573 data-nosnippet>1573</a>        hash = hash.wrapping_mul(<span class="number">0x0100_0000_01b3</span>);
+<a href=#1574 id=1574 data-nosnippet>1574</a>    }
+<a href=#1575 id=1575 data-nosnippet>1575</a>    hash
 <a href=#1576 id=1576 data-nosnippet>1576</a>}
 <a href=#1577 id=1577 data-nosnippet>1577</a>
-<a href=#1578 id=1578 data-nosnippet>1578</a><span class="doccomment">/// The delay after `failures` consecutive failures: 1 s doubling, capped at
-<a href=#1579 id=1579 data-nosnippet>1579</a>/// four check-in intervals, then jittered to between half and all of it.
-<a href=#1580 id=1580 data-nosnippet>1580</a></span><span class="attr">#[must_use]
-<a href=#1581 id=1581 data-nosnippet>1581</a></span><span class="kw">pub fn </span>backoff(failures: u32, interval: Duration, jitter: f64) -&gt; Duration {
-<a href=#1582 id=1582 data-nosnippet>1582</a>    <span class="kw">let </span>cap = interval.saturating_mul(<span class="number">4</span>).max(Duration::from_secs(<span class="number">1</span>));
-<a href=#1583 id=1583 data-nosnippet>1583</a>    <span class="kw">let </span>base = Duration::from_secs(<span class="number">1u64 </span>&lt;&lt; failures.min(<span class="number">20</span>)).min(cap);
-<a href=#1584 id=1584 data-nosnippet>1584</a>    base.mul_f64(<span class="number">0.5 </span>+ <span class="number">0.5 </span>* jitter.clamp(<span class="number">0.0</span>, <span class="number">1.0</span>))
-<a href=#1585 id=1585 data-nosnippet>1585</a>}
-<a href=#1586 id=1586 data-nosnippet>1586</a>
-<a href=#1587 id=1587 data-nosnippet>1587</a><span class="doccomment">/// Apply the configured symmetric jitter to one device interval.
-<a href=#1588 id=1588 data-nosnippet>1588</a></span><span class="attr">#[must_use]
-<a href=#1589 id=1589 data-nosnippet>1589</a></span><span class="kw">pub fn </span>jittered(interval: Duration, jitter: f64, percent: u8) -&gt; Duration {
-<a href=#1590 id=1590 data-nosnippet>1590</a>    <span class="kw">let </span>fraction = f64::from(percent.min(<span class="number">100</span>)) / <span class="number">100.0</span>;
-<a href=#1591 id=1591 data-nosnippet>1591</a>    interval
-<a href=#1592 id=1592 data-nosnippet>1592</a>        .mul_f64(<span class="number">1.0 </span>+ fraction * (<span class="number">2.0 </span>* jitter.clamp(<span class="number">0.0</span>, <span class="number">1.0</span>) - <span class="number">1.0</span>))
-<a href=#1593 id=1593 data-nosnippet>1593</a>        .max(Duration::from_secs(<span class="number">1</span>))
-<a href=#1594 id=1594 data-nosnippet>1594</a>}
-<a href=#1595 id=1595 data-nosnippet>1595</a>
-<a href=#1596 id=1596 data-nosnippet>1596</a><span class="doccomment">/// A uniform draw in `[0, 1)` from the OS secure random source, or 0.5 if
-<a href=#1597 id=1597 data-nosnippet>1597</a>/// it fails.
-<a href=#1598 id=1598 data-nosnippet>1598</a></span><span class="attr">#[must_use]
-<a href=#1599 id=1599 data-nosnippet>1599</a></span><span class="kw">pub fn </span>random_unit() -&gt; f64 {
-<a href=#1600 id=1600 data-nosnippet>1600</a>    <span class="kw">let </span><span class="kw-2">mut </span>b = [<span class="number">0u8</span>; <span class="number">4</span>];
-<a href=#1601 id=1601 data-nosnippet>1601</a>    <span class="kw">match </span><span class="kw">super</span>::tls::provider().secure_random.fill(<span class="kw-2">&amp;mut </span>b) {
-<a href=#1602 id=1602 data-nosnippet>1602</a>        <span class="prelude-val">Ok</span>(()) =&gt; f64::from(u32::from_be_bytes(b)) / (f64::from(u32::MAX) + <span class="number">1.0</span>),
-<a href=#1603 id=1603 data-nosnippet>1603</a>        <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="number">0.5</span>,
-<a href=#1604 id=1604 data-nosnippet>1604</a>    }
-<a href=#1605 id=1605 data-nosnippet>1605</a>}
-<a href=#1606 id=1606 data-nosnippet>1606</a>
-<a href=#1607 id=1607 data-nosnippet>1607</a><span class="doccomment">/// The shortest wait before a priority check-in (#67).
-<a href=#1608 id=1608 data-nosnippet>1608</a></span><span class="kw">pub const </span>MIN_NUDGE_GAP: Duration = Duration::from_secs(<span class="number">5</span>);
-<a href=#1609 id=1609 data-nosnippet>1609</a>
-<a href=#1610 id=1610 data-nosnippet>1610</a><span class="doccomment">/// The interval before the first reply arrives.
-<a href=#1611 id=1611 data-nosnippet>1611</a></span><span class="kw">pub const </span>DEFAULT_INTERVAL: Duration = Duration::from_secs(DEFAULT_CHECKIN_INTERVAL_S <span class="kw">as </span>u64);
-<a href=#1612 id=1612 data-nosnippet>1612</a>
-<a href=#1613 id=1613 data-nosnippet>1613</a><span class="attr">#[cfg(test)]
-<a href=#1614 id=1614 data-nosnippet>1614</a></span><span class="kw">mod </span>tests {
-<a href=#1615 id=1615 data-nosnippet>1615</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#1616 id=1616 data-nosnippet>1616</a>
-<a href=#1617 id=1617 data-nosnippet>1617</a>    <span class="attr">#[test]
-<a href=#1618 id=1618 data-nosnippet>1618</a>    </span><span class="kw">fn </span>backoff_doubles_to_a_cap_with_jitter() {
-<a href=#1619 id=1619 data-nosnippet>1619</a>        <span class="kw">let </span>i = Duration::from_secs(<span class="number">60</span>);
-<a href=#1620 id=1620 data-nosnippet>1620</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">0</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">1</span>));
-<a href=#1621 id=1621 data-nosnippet>1621</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">3</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">8</span>));
-<a href=#1622 id=1622 data-nosnippet>1622</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">30</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">240</span>));
-<a href=#1623 id=1623 data-nosnippet>1623</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">30</span>, i, <span class="number">0.0</span>), Duration::from_secs(<span class="number">120</span>));
-<a href=#1624 id=1624 data-nosnippet>1624</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">0</span>, Duration::ZERO, <span class="number">1.0</span>), Duration::from_secs(<span class="number">1</span>));
-<a href=#1625 id=1625 data-nosnippet>1625</a>    }
-<a href=#1626 id=1626 data-nosnippet>1626</a>
-<a href=#1627 id=1627 data-nosnippet>1627</a>    <span class="attr">#[test]
-<a href=#1628 id=1628 data-nosnippet>1628</a>    </span><span class="kw">fn </span>one_thousand_devices_spread_across_the_whole_heartbeat_window() {
-<a href=#1629 id=1629 data-nosnippet>1629</a>        <span class="kw">let </span><span class="kw-2">mut </span>bins = [<span class="number">0usize</span>; <span class="number">12</span>];
-<a href=#1630 id=1630 data-nosnippet>1630</a>        <span class="kw">let </span><span class="kw-2">mut </span>seed = <span class="number">0x6db7_132d_u32</span>;
-<a href=#1631 id=1631 data-nosnippet>1631</a>        <span class="kw">for _ in </span><span class="number">0</span>..<span class="number">1000 </span>{
-<a href=#1632 id=1632 data-nosnippet>1632</a>            <span class="comment">// Independent deterministic draws so the distribution check is reproducible.
-<a href=#1633 id=1633 data-nosnippet>1633</a>            </span>seed ^= seed &lt;&lt; <span class="number">13</span>;
-<a href=#1634 id=1634 data-nosnippet>1634</a>            seed ^= seed &gt;&gt; <span class="number">17</span>;
-<a href=#1635 id=1635 data-nosnippet>1635</a>            seed ^= seed &lt;&lt; <span class="number">5</span>;
-<a href=#1636 id=1636 data-nosnippet>1636</a>            <span class="kw">let </span>u = f64::from(seed) / (f64::from(u32::MAX) + <span class="number">1.0</span>);
-<a href=#1637 id=1637 data-nosnippet>1637</a>            <span class="kw">let </span>delay = jittered(Duration::from_secs(<span class="number">60</span>), u, <span class="number">20</span>);
-<a href=#1638 id=1638 data-nosnippet>1638</a>            <span class="kw">let </span>bin = usize::try_from((delay.as_secs() - <span class="number">48</span>) / <span class="number">2</span>).unwrap();
-<a href=#1639 id=1639 data-nosnippet>1639</a>            <span class="kw-2">*</span>bins.get_mut(bin).unwrap() += <span class="number">1</span>;
-<a href=#1640 id=1640 data-nosnippet>1640</a>        }
-<a href=#1641 id=1641 data-nosnippet>1641</a>        <span class="macro">assert!</span>(
-<a href=#1642 id=1642 data-nosnippet>1642</a>            bins.into_iter().all(|count| (<span class="number">45</span>..<span class="number">120</span>).contains(<span class="kw-2">&amp;</span>count)),
-<a href=#1643 id=1643 data-nosnippet>1643</a>            <span class="string">"{bins:?}"
-<a href=#1644 id=1644 data-nosnippet>1644</a>        </span>);
-<a href=#1645 id=1645 data-nosnippet>1645</a>    }
-<a href=#1646 id=1646 data-nosnippet>1646</a>
-<a href=#1647 id=1647 data-nosnippet>1647</a>    <span class="attr">#[test]
-<a href=#1648 id=1648 data-nosnippet>1648</a>    </span><span class="kw">fn </span>one_thousand_agent_multi_round_jitter_simulation_prevents_synchronisation_spikes() {
-<a href=#1649 id=1649 data-nosnippet>1649</a>        <span class="comment">// 1,000 agents all boot simultaneously at t = 0 with a 60 s interval
-<a href=#1650 id=1650 data-nosnippet>1650</a>        // and 20% jitter. Over 5 consecutive rounds (300 s), check-ins across
-<a href=#1651 id=1651 data-nosnippet>1651</a>        // each 10-second bucket after initial desynchronisation must remain
-<a href=#1652 id=1652 data-nosnippet>1652</a>        // well distributed without a thundering-herd spike.
-<a href=#1653 id=1653 data-nosnippet>1653</a>        </span><span class="kw">const </span>AGENTS: usize = <span class="number">1_000</span>;
-<a href=#1654 id=1654 data-nosnippet>1654</a>        <span class="kw">const </span>INTERVAL: Duration = Duration::from_secs(<span class="number">60</span>);
-<a href=#1655 id=1655 data-nosnippet>1655</a>        <span class="kw">const </span>ROUNDS: usize = <span class="number">5</span>;
-<a href=#1656 id=1656 data-nosnippet>1656</a>
-<a href=#1657 id=1657 data-nosnippet>1657</a>        <span class="kw">let </span><span class="kw-2">mut </span>next_at = [<span class="number">0u64</span>; AGENTS];
-<a href=#1658 id=1658 data-nosnippet>1658</a>        <span class="kw">let </span><span class="kw-2">mut </span>seed = <span class="number">0x9e37_79b9_u64</span>;
-<a href=#1659 id=1659 data-nosnippet>1659</a>        <span class="kw">let </span><span class="kw-2">mut </span>next_unit = || {
-<a href=#1660 id=1660 data-nosnippet>1660</a>            <span class="comment">// SplitMix64 deterministic PRNG for reproducible fleet simulation.
-<a href=#1661 id=1661 data-nosnippet>1661</a>            </span>seed = seed.wrapping_add(<span class="number">0x9e37_79b9_7f4a_7c15</span>);
-<a href=#1662 id=1662 data-nosnippet>1662</a>            <span class="kw">let </span><span class="kw-2">mut </span>z = seed;
-<a href=#1663 id=1663 data-nosnippet>1663</a>            z = (z ^ (z &gt;&gt; <span class="number">30</span>)).wrapping_mul(<span class="number">0xbf58_476d_1ce4_e5b9</span>);
-<a href=#1664 id=1664 data-nosnippet>1664</a>            z = (z ^ (z &gt;&gt; <span class="number">27</span>)).wrapping_mul(<span class="number">0x94d0_49bb_1331_11eb</span>);
-<a href=#1665 id=1665 data-nosnippet>1665</a>            z ^= z &gt;&gt; <span class="number">31</span>;
-<a href=#1666 id=1666 data-nosnippet>1666</a>            (z &gt;&gt; <span class="number">11</span>) <span class="kw">as </span>f64 / ((<span class="number">1u64 </span>&lt;&lt; <span class="number">53</span>) <span class="kw">as </span>f64)
-<a href=#1667 id=1667 data-nosnippet>1667</a>        };
-<a href=#1668 id=1668 data-nosnippet>1668</a>
-<a href=#1669 id=1669 data-nosnippet>1669</a>        <span class="kw">let </span><span class="kw-2">mut </span>buckets = [<span class="number">0usize</span>; <span class="number">36</span>]; <span class="comment">// 10-second buckets covering 0..360 s
-<a href=#1670 id=1670 data-nosnippet>1670</a>        </span><span class="kw">for </span>_round <span class="kw">in </span><span class="number">0</span>..ROUNDS {
-<a href=#1671 id=1671 data-nosnippet>1671</a>            <span class="kw">for </span>t <span class="kw">in </span><span class="kw-2">&amp;mut </span>next_at {
-<a href=#1672 id=1672 data-nosnippet>1672</a>                <span class="kw">let </span>wait = jittered(INTERVAL, next_unit(), <span class="number">20</span>);
-<a href=#1673 id=1673 data-nosnippet>1673</a>                <span class="macro">assert!</span>(
-<a href=#1674 id=1674 data-nosnippet>1674</a>                    (Duration::from_secs(<span class="number">48</span>)..=Duration::from_secs(<span class="number">72</span>)).contains(<span class="kw-2">&amp;</span>wait),
-<a href=#1675 id=1675 data-nosnippet>1675</a>                    <span class="string">"jittered wait out of +/-20% bounds: {wait:?}"
-<a href=#1676 id=1676 data-nosnippet>1676</a>                </span>);
-<a href=#1677 id=1677 data-nosnippet>1677</a>                <span class="kw-2">*</span>t = t.saturating_add(wait.as_secs());
-<a href=#1678 id=1678 data-nosnippet>1678</a>                <span class="kw">let </span>bucket = usize::try_from(<span class="kw-2">*</span>t / <span class="number">10</span>).unwrap();
-<a href=#1679 id=1679 data-nosnippet>1679</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(slot) = buckets.get_mut(bucket) {
-<a href=#1680 id=1680 data-nosnippet>1680</a>                    <span class="kw-2">*</span>slot += <span class="number">1</span>;
-<a href=#1681 id=1681 data-nosnippet>1681</a>                }
-<a href=#1682 id=1682 data-nosnippet>1682</a>            }
-<a href=#1683 id=1683 data-nosnippet>1683</a>        }
-<a href=#1684 id=1684 data-nosnippet>1684</a>        <span class="comment">// After round 2 (t &gt;= 180 s, buckets 18..30), expected average is
-<a href=#1685 id=1685 data-nosnippet>1685</a>        // ~167 check-ins per 10 s bucket; no bucket may spike above 350
-<a href=#1686 id=1686 data-nosnippet>1686</a>        // (whereas an unjittered fleet would spike to 1,000 in one bucket).
-<a href=#1687 id=1687 data-nosnippet>1687</a>        </span><span class="kw">let </span>steady_state = <span class="kw-2">&amp;</span>buckets[<span class="number">18</span>..<span class="number">30</span>];
-<a href=#1688 id=1688 data-nosnippet>1688</a>        <span class="kw">let </span>max_bucket = steady_state.iter().copied().max().unwrap();
-<a href=#1689 id=1689 data-nosnippet>1689</a>        <span class="kw">let </span>active_buckets = steady_state.iter().filter(|&amp;&amp;c| c &gt; <span class="number">0</span>).count();
-<a href=#1690 id=1690 data-nosnippet>1690</a>        <span class="macro">assert!</span>(
-<a href=#1691 id=1691 data-nosnippet>1691</a>            max_bucket &lt; <span class="number">350</span>,
-<a href=#1692 id=1692 data-nosnippet>1692</a>            <span class="string">"synchronisation spike detected: max={max_bucket}, buckets={steady_state:?}"
-<a href=#1693 id=1693 data-nosnippet>1693</a>        </span>);
-<a href=#1694 id=1694 data-nosnippet>1694</a>        <span class="macro">assert!</span>(
-<a href=#1695 id=1695 data-nosnippet>1695</a>            active_buckets &gt;= <span class="number">10</span>,
-<a href=#1696 id=1696 data-nosnippet>1696</a>            <span class="string">"fleet check-ins clustered too narrowly: active={active_buckets}, buckets={steady_state:?}"
-<a href=#1697 id=1697 data-nosnippet>1697</a>        </span>);
-<a href=#1698 id=1698 data-nosnippet>1698</a>    }
-<a href=#1699 id=1699 data-nosnippet>1699</a>
-<a href=#1700 id=1700 data-nosnippet>1700</a>    <span class="attr">#[test]
-<a href=#1701 id=1701 data-nosnippet>1701</a>    </span><span class="kw">fn </span>jitter_spreads_twenty_percent_either_way() {
-<a href=#1702 id=1702 data-nosnippet>1702</a>        <span class="kw">let </span>i = Duration::from_secs(<span class="number">100</span>);
-<a href=#1703 id=1703 data-nosnippet>1703</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">0.0</span>, <span class="number">20</span>), Duration::from_secs(<span class="number">80</span>));
-<a href=#1704 id=1704 data-nosnippet>1704</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">1.0</span>, <span class="number">20</span>), Duration::from_secs(<span class="number">120</span>));
-<a href=#1705 id=1705 data-nosnippet>1705</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">0.5</span>, <span class="number">20</span>), Duration::from_secs(<span class="number">100</span>));
-<a href=#1706 id=1706 data-nosnippet>1706</a>        <span class="kw">let </span>r = random_unit();
-<a href=#1707 id=1707 data-nosnippet>1707</a>        <span class="macro">assert!</span>((<span class="number">0.0</span>..<span class="number">1.0</span>).contains(<span class="kw-2">&amp;</span>r));
-<a href=#1708 id=1708 data-nosnippet>1708</a>    }
-<a href=#1709 id=1709 data-nosnippet>1709</a>
-<a href=#1710 id=1710 data-nosnippet>1710</a>    <span class="attr">#[test]
-<a href=#1711 id=1711 data-nosnippet>1711</a>    </span><span class="kw">fn </span>a_rejected_device_stops_and_other_refusals_retry() {
-<a href=#1712 id=1712 data-nosnippet>1712</a>        <span class="macro">assert_eq!</span>(
-<a href=#1713 id=1713 data-nosnippet>1713</a>            refused(<span class="number">403</span>, <span class="string">br#"{"code":"device_rejected"}"#</span>, <span class="prelude-val">None</span>),
-<a href=#1714 id=1714 data-nosnippet>1714</a>            Round::Rejected
-<a href=#1715 id=1715 data-nosnippet>1715</a>        );
-<a href=#1716 id=1716 data-nosnippet>1716</a>        <span class="macro">assert_eq!</span>(
-<a href=#1717 id=1717 data-nosnippet>1717</a>            refused(<span class="number">429</span>, <span class="string">br#"{"code":"rate_limited"}"#</span>, <span class="prelude-val">Some</span>(<span class="number">9</span>)),
-<a href=#1718 id=1718 data-nosnippet>1718</a>            Round::Retry {
-<a href=#1719 id=1719 data-nosnippet>1719</a>                reason: <span class="string">"the server answered 429"</span>.to_owned(),
-<a href=#1720 id=1720 data-nosnippet>1720</a>                after: <span class="prelude-val">Some</span>(Duration::from_secs(<span class="number">9</span>))
-<a href=#1721 id=1721 data-nosnippet>1721</a>            }
-<a href=#1722 id=1722 data-nosnippet>1722</a>        );
-<a href=#1723 id=1723 data-nosnippet>1723</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#1724 id=1724 data-nosnippet>1724</a>            refused(<span class="number">500</span>, <span class="string">b""</span>, <span class="prelude-val">None</span>),
-<a href=#1725 id=1725 data-nosnippet>1725</a>            Round::Retry { after: <span class="prelude-val">None</span>, .. }
-<a href=#1726 id=1726 data-nosnippet>1726</a>        ));
-<a href=#1727 id=1727 data-nosnippet>1727</a>    }
-<a href=#1728 id=1728 data-nosnippet>1728</a>}
+<a href=#1578 id=1578 data-nosnippet>1578</a><span class="kw">fn </span>due(last: <span class="prelude-ty">Option</span>&lt;tokio::time::Instant&gt;, seconds: <span class="prelude-ty">Option</span>&lt;u32&gt;) -&gt; bool {
+<a href=#1579 id=1579 data-nosnippet>1579</a>    last.zip(seconds)
+<a href=#1580 id=1580 data-nosnippet>1580</a>        .is_none_or(|(last, seconds)| last.elapsed() &gt;= Duration::from_secs(u64::from(seconds)))
+<a href=#1581 id=1581 data-nosnippet>1581</a>}
+<a href=#1582 id=1582 data-nosnippet>1582</a>
+<a href=#1583 id=1583 data-nosnippet>1583</a><span class="doccomment">/// The delay after `failures` consecutive failures: 1 s doubling, capped at
+<a href=#1584 id=1584 data-nosnippet>1584</a>/// four check-in intervals, then jittered to between half and all of it.
+<a href=#1585 id=1585 data-nosnippet>1585</a></span><span class="attr">#[must_use]
+<a href=#1586 id=1586 data-nosnippet>1586</a></span><span class="kw">pub fn </span>backoff(failures: u32, interval: Duration, jitter: f64) -&gt; Duration {
+<a href=#1587 id=1587 data-nosnippet>1587</a>    <span class="kw">let </span>cap = interval.saturating_mul(<span class="number">4</span>).max(Duration::from_secs(<span class="number">1</span>));
+<a href=#1588 id=1588 data-nosnippet>1588</a>    <span class="kw">let </span>base = Duration::from_secs(<span class="number">1u64 </span>&lt;&lt; failures.min(<span class="number">20</span>)).min(cap);
+<a href=#1589 id=1589 data-nosnippet>1589</a>    base.mul_f64(<span class="number">0.5 </span>+ <span class="number">0.5 </span>* jitter.clamp(<span class="number">0.0</span>, <span class="number">1.0</span>))
+<a href=#1590 id=1590 data-nosnippet>1590</a>}
+<a href=#1591 id=1591 data-nosnippet>1591</a>
+<a href=#1592 id=1592 data-nosnippet>1592</a><span class="doccomment">/// Apply the configured symmetric jitter to one device interval.
+<a href=#1593 id=1593 data-nosnippet>1593</a></span><span class="attr">#[must_use]
+<a href=#1594 id=1594 data-nosnippet>1594</a></span><span class="kw">pub fn </span>jittered(interval: Duration, jitter: f64, percent: u8) -&gt; Duration {
+<a href=#1595 id=1595 data-nosnippet>1595</a>    <span class="kw">let </span>fraction = f64::from(percent.min(<span class="number">100</span>)) / <span class="number">100.0</span>;
+<a href=#1596 id=1596 data-nosnippet>1596</a>    interval
+<a href=#1597 id=1597 data-nosnippet>1597</a>        .mul_f64(<span class="number">1.0 </span>+ fraction * (<span class="number">2.0 </span>* jitter.clamp(<span class="number">0.0</span>, <span class="number">1.0</span>) - <span class="number">1.0</span>))
+<a href=#1598 id=1598 data-nosnippet>1598</a>        .max(Duration::from_secs(<span class="number">1</span>))
+<a href=#1599 id=1599 data-nosnippet>1599</a>}
+<a href=#1600 id=1600 data-nosnippet>1600</a>
+<a href=#1601 id=1601 data-nosnippet>1601</a><span class="doccomment">/// A uniform draw in `[0, 1)` from the OS secure random source, or 0.5 if
+<a href=#1602 id=1602 data-nosnippet>1602</a>/// it fails.
+<a href=#1603 id=1603 data-nosnippet>1603</a></span><span class="attr">#[must_use]
+<a href=#1604 id=1604 data-nosnippet>1604</a></span><span class="kw">pub fn </span>random_unit() -&gt; f64 {
+<a href=#1605 id=1605 data-nosnippet>1605</a>    <span class="kw">let </span><span class="kw-2">mut </span>b = [<span class="number">0u8</span>; <span class="number">4</span>];
+<a href=#1606 id=1606 data-nosnippet>1606</a>    <span class="kw">match </span><span class="kw">super</span>::tls::provider().secure_random.fill(<span class="kw-2">&amp;mut </span>b) {
+<a href=#1607 id=1607 data-nosnippet>1607</a>        <span class="prelude-val">Ok</span>(()) =&gt; f64::from(u32::from_be_bytes(b)) / (f64::from(u32::MAX) + <span class="number">1.0</span>),
+<a href=#1608 id=1608 data-nosnippet>1608</a>        <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="number">0.5</span>,
+<a href=#1609 id=1609 data-nosnippet>1609</a>    }
+<a href=#1610 id=1610 data-nosnippet>1610</a>}
+<a href=#1611 id=1611 data-nosnippet>1611</a>
+<a href=#1612 id=1612 data-nosnippet>1612</a><span class="doccomment">/// The shortest wait before a priority check-in (#67).
+<a href=#1613 id=1613 data-nosnippet>1613</a></span><span class="kw">pub const </span>MIN_NUDGE_GAP: Duration = Duration::from_secs(<span class="number">5</span>);
+<a href=#1614 id=1614 data-nosnippet>1614</a>
+<a href=#1615 id=1615 data-nosnippet>1615</a><span class="doccomment">/// The interval before the first reply arrives.
+<a href=#1616 id=1616 data-nosnippet>1616</a></span><span class="kw">pub const </span>DEFAULT_INTERVAL: Duration = Duration::from_secs(DEFAULT_CHECKIN_INTERVAL_S <span class="kw">as </span>u64);
+<a href=#1617 id=1617 data-nosnippet>1617</a>
+<a href=#1618 id=1618 data-nosnippet>1618</a><span class="attr">#[cfg(test)]
+<a href=#1619 id=1619 data-nosnippet>1619</a></span><span class="kw">mod </span>tests {
+<a href=#1620 id=1620 data-nosnippet>1620</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#1621 id=1621 data-nosnippet>1621</a>
+<a href=#1622 id=1622 data-nosnippet>1622</a>    <span class="attr">#[test]
+<a href=#1623 id=1623 data-nosnippet>1623</a>    </span><span class="kw">fn </span>backoff_doubles_to_a_cap_with_jitter() {
+<a href=#1624 id=1624 data-nosnippet>1624</a>        <span class="kw">let </span>i = Duration::from_secs(<span class="number">60</span>);
+<a href=#1625 id=1625 data-nosnippet>1625</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">0</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">1</span>));
+<a href=#1626 id=1626 data-nosnippet>1626</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">3</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">8</span>));
+<a href=#1627 id=1627 data-nosnippet>1627</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">30</span>, i, <span class="number">1.0</span>), Duration::from_secs(<span class="number">240</span>));
+<a href=#1628 id=1628 data-nosnippet>1628</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">30</span>, i, <span class="number">0.0</span>), Duration::from_secs(<span class="number">120</span>));
+<a href=#1629 id=1629 data-nosnippet>1629</a>        <span class="macro">assert_eq!</span>(backoff(<span class="number">0</span>, Duration::ZERO, <span class="number">1.0</span>), Duration::from_secs(<span class="number">1</span>));
+<a href=#1630 id=1630 data-nosnippet>1630</a>    }
+<a href=#1631 id=1631 data-nosnippet>1631</a>
+<a href=#1632 id=1632 data-nosnippet>1632</a>    <span class="attr">#[test]
+<a href=#1633 id=1633 data-nosnippet>1633</a>    </span><span class="kw">fn </span>one_thousand_devices_spread_across_the_whole_heartbeat_window() {
+<a href=#1634 id=1634 data-nosnippet>1634</a>        <span class="kw">let </span><span class="kw-2">mut </span>bins = [<span class="number">0usize</span>; <span class="number">12</span>];
+<a href=#1635 id=1635 data-nosnippet>1635</a>        <span class="kw">let </span><span class="kw-2">mut </span>seed = <span class="number">0x6db7_132d_u32</span>;
+<a href=#1636 id=1636 data-nosnippet>1636</a>        <span class="kw">for _ in </span><span class="number">0</span>..<span class="number">1000 </span>{
+<a href=#1637 id=1637 data-nosnippet>1637</a>            <span class="comment">// Independent deterministic draws so the distribution check is reproducible.
+<a href=#1638 id=1638 data-nosnippet>1638</a>            </span>seed ^= seed &lt;&lt; <span class="number">13</span>;
+<a href=#1639 id=1639 data-nosnippet>1639</a>            seed ^= seed &gt;&gt; <span class="number">17</span>;
+<a href=#1640 id=1640 data-nosnippet>1640</a>            seed ^= seed &lt;&lt; <span class="number">5</span>;
+<a href=#1641 id=1641 data-nosnippet>1641</a>            <span class="kw">let </span>u = f64::from(seed) / (f64::from(u32::MAX) + <span class="number">1.0</span>);
+<a href=#1642 id=1642 data-nosnippet>1642</a>            <span class="kw">let </span>delay = jittered(Duration::from_secs(<span class="number">60</span>), u, <span class="number">20</span>);
+<a href=#1643 id=1643 data-nosnippet>1643</a>            <span class="kw">let </span>bin = usize::try_from((delay.as_secs() - <span class="number">48</span>) / <span class="number">2</span>).unwrap();
+<a href=#1644 id=1644 data-nosnippet>1644</a>            <span class="kw-2">*</span>bins.get_mut(bin).unwrap() += <span class="number">1</span>;
+<a href=#1645 id=1645 data-nosnippet>1645</a>        }
+<a href=#1646 id=1646 data-nosnippet>1646</a>        <span class="macro">assert!</span>(
+<a href=#1647 id=1647 data-nosnippet>1647</a>            bins.into_iter().all(|count| (<span class="number">45</span>..<span class="number">120</span>).contains(<span class="kw-2">&amp;</span>count)),
+<a href=#1648 id=1648 data-nosnippet>1648</a>            <span class="string">"{bins:?}"
+<a href=#1649 id=1649 data-nosnippet>1649</a>        </span>);
+<a href=#1650 id=1650 data-nosnippet>1650</a>    }
+<a href=#1651 id=1651 data-nosnippet>1651</a>
+<a href=#1652 id=1652 data-nosnippet>1652</a>    <span class="attr">#[test]
+<a href=#1653 id=1653 data-nosnippet>1653</a>    </span><span class="kw">fn </span>one_thousand_agent_multi_round_jitter_simulation_prevents_synchronisation_spikes() {
+<a href=#1654 id=1654 data-nosnippet>1654</a>        <span class="comment">// 1,000 agents all boot simultaneously at t = 0 with a 60 s interval
+<a href=#1655 id=1655 data-nosnippet>1655</a>        // and 20% jitter. Over 5 consecutive rounds (300 s), check-ins across
+<a href=#1656 id=1656 data-nosnippet>1656</a>        // each 10-second bucket after initial desynchronisation must remain
+<a href=#1657 id=1657 data-nosnippet>1657</a>        // well distributed without a thundering-herd spike.
+<a href=#1658 id=1658 data-nosnippet>1658</a>        </span><span class="kw">const </span>AGENTS: usize = <span class="number">1_000</span>;
+<a href=#1659 id=1659 data-nosnippet>1659</a>        <span class="kw">const </span>INTERVAL: Duration = Duration::from_secs(<span class="number">60</span>);
+<a href=#1660 id=1660 data-nosnippet>1660</a>        <span class="kw">const </span>ROUNDS: usize = <span class="number">5</span>;
+<a href=#1661 id=1661 data-nosnippet>1661</a>
+<a href=#1662 id=1662 data-nosnippet>1662</a>        <span class="kw">let </span><span class="kw-2">mut </span>next_at = [<span class="number">0u64</span>; AGENTS];
+<a href=#1663 id=1663 data-nosnippet>1663</a>        <span class="kw">let </span><span class="kw-2">mut </span>seed = <span class="number">0x9e37_79b9_u64</span>;
+<a href=#1664 id=1664 data-nosnippet>1664</a>        <span class="kw">let </span><span class="kw-2">mut </span>next_unit = || {
+<a href=#1665 id=1665 data-nosnippet>1665</a>            <span class="comment">// SplitMix64 deterministic PRNG for reproducible fleet simulation.
+<a href=#1666 id=1666 data-nosnippet>1666</a>            </span>seed = seed.wrapping_add(<span class="number">0x9e37_79b9_7f4a_7c15</span>);
+<a href=#1667 id=1667 data-nosnippet>1667</a>            <span class="kw">let </span><span class="kw-2">mut </span>z = seed;
+<a href=#1668 id=1668 data-nosnippet>1668</a>            z = (z ^ (z &gt;&gt; <span class="number">30</span>)).wrapping_mul(<span class="number">0xbf58_476d_1ce4_e5b9</span>);
+<a href=#1669 id=1669 data-nosnippet>1669</a>            z = (z ^ (z &gt;&gt; <span class="number">27</span>)).wrapping_mul(<span class="number">0x94d0_49bb_1331_11eb</span>);
+<a href=#1670 id=1670 data-nosnippet>1670</a>            z ^= z &gt;&gt; <span class="number">31</span>;
+<a href=#1671 id=1671 data-nosnippet>1671</a>            (z &gt;&gt; <span class="number">11</span>) <span class="kw">as </span>f64 / ((<span class="number">1u64 </span>&lt;&lt; <span class="number">53</span>) <span class="kw">as </span>f64)
+<a href=#1672 id=1672 data-nosnippet>1672</a>        };
+<a href=#1673 id=1673 data-nosnippet>1673</a>
+<a href=#1674 id=1674 data-nosnippet>1674</a>        <span class="kw">let </span><span class="kw-2">mut </span>buckets = [<span class="number">0usize</span>; <span class="number">36</span>]; <span class="comment">// 10-second buckets covering 0..360 s
+<a href=#1675 id=1675 data-nosnippet>1675</a>        </span><span class="kw">for </span>_round <span class="kw">in </span><span class="number">0</span>..ROUNDS {
+<a href=#1676 id=1676 data-nosnippet>1676</a>            <span class="kw">for </span>t <span class="kw">in </span><span class="kw-2">&amp;mut </span>next_at {
+<a href=#1677 id=1677 data-nosnippet>1677</a>                <span class="kw">let </span>wait = jittered(INTERVAL, next_unit(), <span class="number">20</span>);
+<a href=#1678 id=1678 data-nosnippet>1678</a>                <span class="macro">assert!</span>(
+<a href=#1679 id=1679 data-nosnippet>1679</a>                    (Duration::from_secs(<span class="number">48</span>)..=Duration::from_secs(<span class="number">72</span>)).contains(<span class="kw-2">&amp;</span>wait),
+<a href=#1680 id=1680 data-nosnippet>1680</a>                    <span class="string">"jittered wait out of +/-20% bounds: {wait:?}"
+<a href=#1681 id=1681 data-nosnippet>1681</a>                </span>);
+<a href=#1682 id=1682 data-nosnippet>1682</a>                <span class="kw-2">*</span>t = t.saturating_add(wait.as_secs());
+<a href=#1683 id=1683 data-nosnippet>1683</a>                <span class="kw">let </span>bucket = usize::try_from(<span class="kw-2">*</span>t / <span class="number">10</span>).unwrap();
+<a href=#1684 id=1684 data-nosnippet>1684</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(slot) = buckets.get_mut(bucket) {
+<a href=#1685 id=1685 data-nosnippet>1685</a>                    <span class="kw-2">*</span>slot += <span class="number">1</span>;
+<a href=#1686 id=1686 data-nosnippet>1686</a>                }
+<a href=#1687 id=1687 data-nosnippet>1687</a>            }
+<a href=#1688 id=1688 data-nosnippet>1688</a>        }
+<a href=#1689 id=1689 data-nosnippet>1689</a>        <span class="comment">// After round 2 (t &gt;= 180 s, buckets 18..30), expected average is
+<a href=#1690 id=1690 data-nosnippet>1690</a>        // ~167 check-ins per 10 s bucket; no bucket may spike above 350
+<a href=#1691 id=1691 data-nosnippet>1691</a>        // (whereas an unjittered fleet would spike to 1,000 in one bucket).
+<a href=#1692 id=1692 data-nosnippet>1692</a>        </span><span class="kw">let </span>steady_state = <span class="kw-2">&amp;</span>buckets[<span class="number">18</span>..<span class="number">30</span>];
+<a href=#1693 id=1693 data-nosnippet>1693</a>        <span class="kw">let </span>max_bucket = steady_state.iter().copied().max().unwrap();
+<a href=#1694 id=1694 data-nosnippet>1694</a>        <span class="kw">let </span>active_buckets = steady_state.iter().filter(|&amp;&amp;c| c &gt; <span class="number">0</span>).count();
+<a href=#1695 id=1695 data-nosnippet>1695</a>        <span class="macro">assert!</span>(
+<a href=#1696 id=1696 data-nosnippet>1696</a>            max_bucket &lt; <span class="number">350</span>,
+<a href=#1697 id=1697 data-nosnippet>1697</a>            <span class="string">"synchronisation spike detected: max={max_bucket}, buckets={steady_state:?}"
+<a href=#1698 id=1698 data-nosnippet>1698</a>        </span>);
+<a href=#1699 id=1699 data-nosnippet>1699</a>        <span class="macro">assert!</span>(
+<a href=#1700 id=1700 data-nosnippet>1700</a>            active_buckets &gt;= <span class="number">10</span>,
+<a href=#1701 id=1701 data-nosnippet>1701</a>            <span class="string">"fleet check-ins clustered too narrowly: active={active_buckets}, buckets={steady_state:?}"
+<a href=#1702 id=1702 data-nosnippet>1702</a>        </span>);
+<a href=#1703 id=1703 data-nosnippet>1703</a>    }
+<a href=#1704 id=1704 data-nosnippet>1704</a>
+<a href=#1705 id=1705 data-nosnippet>1705</a>    <span class="attr">#[test]
+<a href=#1706 id=1706 data-nosnippet>1706</a>    </span><span class="kw">fn </span>jitter_spreads_twenty_percent_either_way() {
+<a href=#1707 id=1707 data-nosnippet>1707</a>        <span class="kw">let </span>i = Duration::from_secs(<span class="number">100</span>);
+<a href=#1708 id=1708 data-nosnippet>1708</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">0.0</span>, <span class="number">20</span>), Duration::from_secs(<span class="number">80</span>));
+<a href=#1709 id=1709 data-nosnippet>1709</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">1.0</span>, <span class="number">20</span>), Duration::from_secs(<span class="number">120</span>));
+<a href=#1710 id=1710 data-nosnippet>1710</a>        <span class="macro">assert_eq!</span>(jittered(i, <span class="number">0.5</span>, <span class="number">20</span>), Duration::from_secs(<span class="number">100</span>));
+<a href=#1711 id=1711 data-nosnippet>1711</a>        <span class="kw">let </span>r = random_unit();
+<a href=#1712 id=1712 data-nosnippet>1712</a>        <span class="macro">assert!</span>((<span class="number">0.0</span>..<span class="number">1.0</span>).contains(<span class="kw-2">&amp;</span>r));
+<a href=#1713 id=1713 data-nosnippet>1713</a>    }
+<a href=#1714 id=1714 data-nosnippet>1714</a>
+<a href=#1715 id=1715 data-nosnippet>1715</a>    <span class="attr">#[test]
+<a href=#1716 id=1716 data-nosnippet>1716</a>    </span><span class="kw">fn </span>a_rejected_device_stops_and_other_refusals_retry() {
+<a href=#1717 id=1717 data-nosnippet>1717</a>        <span class="macro">assert_eq!</span>(
+<a href=#1718 id=1718 data-nosnippet>1718</a>            refused(<span class="number">403</span>, <span class="string">br#"{"code":"device_rejected"}"#</span>, <span class="prelude-val">None</span>),
+<a href=#1719 id=1719 data-nosnippet>1719</a>            Round::Rejected
+<a href=#1720 id=1720 data-nosnippet>1720</a>        );
+<a href=#1721 id=1721 data-nosnippet>1721</a>        <span class="macro">assert_eq!</span>(
+<a href=#1722 id=1722 data-nosnippet>1722</a>            refused(<span class="number">429</span>, <span class="string">br#"{"code":"rate_limited"}"#</span>, <span class="prelude-val">Some</span>(<span class="number">9</span>)),
+<a href=#1723 id=1723 data-nosnippet>1723</a>            Round::Retry {
+<a href=#1724 id=1724 data-nosnippet>1724</a>                reason: <span class="string">"the server answered 429"</span>.to_owned(),
+<a href=#1725 id=1725 data-nosnippet>1725</a>                after: <span class="prelude-val">Some</span>(Duration::from_secs(<span class="number">9</span>))
+<a href=#1726 id=1726 data-nosnippet>1726</a>            }
+<a href=#1727 id=1727 data-nosnippet>1727</a>        );
+<a href=#1728 id=1728 data-nosnippet>1728</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#1729 id=1729 data-nosnippet>1729</a>            refused(<span class="number">500</span>, <span class="string">b""</span>, <span class="prelude-val">None</span>),
+<a href=#1730 id=1730 data-nosnippet>1730</a>            Round::Retry { after: <span class="prelude-val">None</span>, .. }
+<a href=#1731 id=1731 data-nosnippet>1731</a>        ));
+<a href=#1732 id=1732 data-nosnippet>1732</a>    }
+<a href=#1733 id=1733 data-nosnippet>1733</a>}
 </code></pre></div></section></main></body></html>

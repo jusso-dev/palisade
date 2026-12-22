@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["render_admin_audit_page","render_event_detail_page","render_events_page"],"struct":["AdminAuditRow","EventDetailView","EventsSearchView","ExecutionEventRow","ProcessTreeNode","SavedSearchRow"]};
+window.SIDEBAR_ITEMS = {"fn":["render_admin_audit_page","render_event_detail_page","render_events_page","render_saved_searches_page"],"struct":["AdminAuditRow","EventDetailView","EventsSearchView","ExecutionEventRow","ProcessTreeNode","SavedSearchRow"]};

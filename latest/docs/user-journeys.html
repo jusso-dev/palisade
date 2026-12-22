@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-d3a90ac2.js";
+            window.path_to_searchindex_js = "../searchindex-01b8199f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-d9322cbf.js"></script>
@@ -197,6 +197,7 @@ node tools/e2e/user_journeys.mjs \
   --base-url https://palisade.example:8443 \
   --username e2e-admin
 </code></pre>
+<p><code>run-local.sh</code> also passes <code>--write-journeys</code>, which approves a request, creates, edits, publishes and deploys a policy, and revokes an exception by clicking through the console. Leave that flag out when the target is a server you care about. The suite always follows every link the console shows, and fails on a dead link, a content security policy violation or a sideways-scrolling page on a phone-sized screen.</p>
 <hr>
 <h2 id="journey-1-unauthenticated-guard-strict-security-headers--sign-in"><a class="header" href="#journey-1-unauthenticated-guard-strict-security-headers--sign-in">Journey 1: Unauthenticated Guard, Strict Security Headers &amp; Sign-In</a></h2>
 <p>Unauthenticated requests to <code>/</code> or <code>/dashboard</code> redirect to <code>/login</code>. Every HTML response enforces strict zero-inline Content Security Policy (<code>default-src 'self'</code>), <code>X-Frame-Options: DENY</code>, <code>X-Content-Type-Options: nosniff</code>, <code>Referrer-Policy: no-referrer</code>, <code>Cross-Origin-Opener-Policy: same-origin</code>, and HSTS. Invalid CSRF tokens on <code>POST /login</code> are rejected with <code>403 Forbidden</code>.</p>

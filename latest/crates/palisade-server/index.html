@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-d3a90ac2.js";
+            window.path_to_searchindex_js = "../../searchindex-01b8199f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-d9322cbf.js"></script>
@@ -607,6 +607,13 @@ finish their in-flight requests and close (HTTP/1.1 after the current response, 
 GOAWAY). If any remain after <code>shutdown.grace_secs</code>, they are dropped. The process exits <code>0</code>
 either way. A second signal during the drain exits <code>1</code> immediately.</p>
 <h2 id="not-here-yet"><a class="header" href="#not-here-yet">Not here yet</a></h2>
+<p><strong>Management state is not saved.</strong> Changes made through the console or the management API live in
+memory until the process stops: users, passwords and MFA enrolments, roles and bindings, tenants,
+groups, policies and drafts, deployments, lockdowns, approvals, exceptions, override codes, branding
+and message templates. Only the admin audit log is written to Postgres. At startup the server reads
+tenants, users, roles and bindings from the database, so a restart also undoes security changes: a
+disabled account or a removed role comes back, and MFA enrolled through the console is forgotten.
+<code>serve</code> logs <code>server.management_state_not_persisted</code> as a reminder.</p>
 <p>Tracked in <a href="https://github.com/jusso-dev/palisade/issues/126">#126</a> unless noted:
 <code>create-admin</code>, <code>backup</code> and <code>restore</code> subcommands (also
 <a href="https://github.com/jusso-dev/palisade/issues/138">#138</a>); <code>/version</code> with git SHA and schema

@@ -2217,7 +2217,7 @@
 <a href=#2217 id=2217 data-nosnippet>2217</a>        })
 <a href=#2218 id=2218 data-nosnippet>2218</a>        .collect();
 <a href=#2219 id=2219 data-nosnippet>2219</a>    <span class="kw">let </span>outcome = evaluate_rules(<span class="kw-2">&amp;</span>rules, input);
-<a href=#2220 id=2220 data-nosnippet>2220</a>    <span class="kw">let </span>bindings = grants_to_bindings(
+<a href=#2220 id=2220 data-nosnippet>2220</a>    <span class="kw">let </span><span class="kw-2">mut </span>bindings = grants_to_bindings(
 <a href=#2221 id=2221 data-nosnippet>2221</a>        <span class="kw-2">&amp;</span>outcome,
 <a href=#2222 id=2222 data-nosnippet>2222</a>        target.user_id,
 <a href=#2223 id=2223 data-nosnippet>2223</a>        target.tenant_id,
@@ -2225,18 +2225,30 @@
 <a href=#2225 id=2225 data-nosnippet>2225</a>        next_id,
 <a href=#2226 id=2226 data-nosnippet>2226</a>        target.now,
 <a href=#2227 id=2227 data-nosnippet>2227</a>    );
-<a href=#2228 id=2228 data-nosnippet>2228</a>    <span class="kw">let </span>stored = rbac
-<a href=#2229 id=2229 data-nosnippet>2229</a>        .replace_managed_bindings(
-<a href=#2230 id=2230 data-nosnippet>2230</a>            target.user_id,
-<a href=#2231 id=2231 data-nosnippet>2231</a>            target.tenant_id,
-<a href=#2232 id=2232 data-nosnippet>2232</a>            target.source,
-<a href=#2233 id=2233 data-nosnippet>2233</a>            bindings,
-<a href=#2234 id=2234 data-nosnippet>2234</a>            target.tenant_ancestors,
-<a href=#2235 id=2235 data-nosnippet>2235</a>        )
-<a href=#2236 id=2236 data-nosnippet>2236</a>        .map_err(|e| e.to_string())<span class="question-mark">?</span>;
-<a href=#2237 id=2237 data-nosnippet>2237</a>    <span class="prelude-val">Ok</span>((outcome, stored))
-<a href=#2238 id=2238 data-nosnippet>2238</a>}
-<a href=#2239 id=2239 data-nosnippet>2239</a>
-<a href=#2240 id=2240 data-nosnippet>2240</a><span class="attr">#[cfg(test)]
-<a href=#2241 id=2241 data-nosnippet>2241</a></span><span class="kw">mod </span>tests;
+<a href=#2228 id=2228 data-nosnippet>2228</a>    <span class="comment">// A rule may name a role that was deleted or disabled since. Drop only
+<a href=#2229 id=2229 data-nosnippet>2229</a>    // that grant: failing here would leave the previous bindings in place,
+<a href=#2230 id=2230 data-nosnippet>2230</a>    // so a user removed from a group would keep its roles.
+<a href=#2231 id=2231 data-nosnippet>2231</a>    </span>bindings.retain(|b| {
+<a href=#2232 id=2232 data-nosnippet>2232</a>        <span class="kw">let </span>known = rbac
+<a href=#2233 id=2233 data-nosnippet>2233</a>            .resolve_enabled_role(<span class="kw-2">&amp;</span>b.role_id, <span class="kw-2">&amp;</span>b.scope.tenant_id, target.tenant_ancestors)
+<a href=#2234 id=2234 data-nosnippet>2234</a>            .is_some();
+<a href=#2235 id=2235 data-nosnippet>2235</a>        <span class="kw">if </span>!known {
+<a href=#2236 id=2236 data-nosnippet>2236</a>            <span class="macro">tracing::warn!</span>(role = %b.role_id, <span class="string">"role mapping names an unknown or disabled role"</span>);
+<a href=#2237 id=2237 data-nosnippet>2237</a>        }
+<a href=#2238 id=2238 data-nosnippet>2238</a>        known
+<a href=#2239 id=2239 data-nosnippet>2239</a>    });
+<a href=#2240 id=2240 data-nosnippet>2240</a>    <span class="kw">let </span>stored = rbac
+<a href=#2241 id=2241 data-nosnippet>2241</a>        .replace_managed_bindings(
+<a href=#2242 id=2242 data-nosnippet>2242</a>            target.user_id,
+<a href=#2243 id=2243 data-nosnippet>2243</a>            target.tenant_id,
+<a href=#2244 id=2244 data-nosnippet>2244</a>            target.source,
+<a href=#2245 id=2245 data-nosnippet>2245</a>            bindings,
+<a href=#2246 id=2246 data-nosnippet>2246</a>            target.tenant_ancestors,
+<a href=#2247 id=2247 data-nosnippet>2247</a>        )
+<a href=#2248 id=2248 data-nosnippet>2248</a>        .map_err(|e| e.to_string())<span class="question-mark">?</span>;
+<a href=#2249 id=2249 data-nosnippet>2249</a>    <span class="prelude-val">Ok</span>((outcome, stored))
+<a href=#2250 id=2250 data-nosnippet>2250</a>}
+<a href=#2251 id=2251 data-nosnippet>2251</a>
+<a href=#2252 id=2252 data-nosnippet>2252</a><span class="attr">#[cfg(test)]
+<a href=#2253 id=2253 data-nosnippet>2253</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

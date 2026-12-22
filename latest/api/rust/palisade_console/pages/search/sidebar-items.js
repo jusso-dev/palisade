@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["render_catalogue_page","render_search_page"],"struct":["SearchHit"]};

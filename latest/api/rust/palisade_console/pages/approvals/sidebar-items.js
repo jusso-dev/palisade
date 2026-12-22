@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ApprovalQueueTab"],"fn":["render_approvals_page"],"struct":["ApprovalRequestRow","ApprovalsView","ExceptionOverrideRow"]};
+window.SIDEBAR_ITEMS = {"enum":["ApprovalQueueTab","ApprovalsSection"],"fn":["render_approvals_page"],"struct":["ApprovalRequestRow","ApprovalsView","ExceptionOverrideRow"]};
