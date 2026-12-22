@@ -95,6 +95,7 @@ In `deploy/on-prem/rhel-podman/palisade-server.container`:
 Secret=palisade_tls_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/server.key
 Secret=palisade_db_runtime_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-runtime.password
 Secret=palisade_db_owner_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-owner.password
+Secret=palisade_management_kek,mode=0400,uid=65532,gid=65532,target=/run/secrets/management-kek.key
 ```
 
 Podman mounts each secret into memory inside the container with owner `65532:65532` and mode `0400`. `palisade-server` validates `mode & 0o077 == 0` at startup, loads the bytes into a zeroising `Secret<Vec<u8>>` buffer, and never logs or echoes them. Once initial provisioning finishes, delete plaintext copies from `~/palisade-secrets/secrets/` and store master backups in your offline vault.
@@ -121,6 +122,7 @@ podman run --rm --network palisade-net --user 65532:65532 \
   --secret palisade_tls_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/server.key \
   --secret palisade_db_runtime_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-runtime.password \
   --secret palisade_db_owner_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-owner.password \
+  --secret palisade_management_kek,mode=0400,uid=65532,gid=65532,target=/run/secrets/management-kek.key \
   "${DIGEST}" check-config --config /etc/palisade/server.toml
 
 podman run --rm --network palisade-net --user 65532:65532 \

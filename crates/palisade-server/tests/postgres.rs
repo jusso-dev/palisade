@@ -1221,10 +1221,12 @@ fn check_config_checks_the_database_files() {
     let pki = common::pki("pg-check", &["localhost"]);
     let dir = &pki.dir;
     write_password(&dir.join("runtime.password"), "pw");
+    write_password(&dir.join("management.key"), &"a".repeat(64));
     let body = |extra: &str| {
         format!(
             "[listen.admin]\nbind = \"127.0.0.1\"\nport = 1\n\
              [listen.agent]\nbind = \"127.0.0.1\"\nport = 2\nclient_ca_file = \"agent-ca.crt\"\n\
+             [management]\nkek_file = \"management.key\"\n\
              [database]\nhost = \"127.0.0.1\"\nname = \"p\"\nuser = \"app\"\n\
              password_file = \"runtime.password\"\n{extra}"
         )

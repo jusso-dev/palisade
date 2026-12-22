@@ -541,8 +541,9 @@ fn check_config(path: Option<&Path>) -> ExitCode {
 }
 
 /// [`server::prepare`] plus the database checks that need no connection
-/// ([`db::preflight`]) and enrolment ceremony file checks, with every problem
-/// reported at once. `check-config` and `serve` both run it before binding.
+/// ([`db::preflight`]), management key checks, and enrolment ceremony file
+/// checks, with every problem reported at once. `check-config` and `serve`
+/// both run it before binding.
 fn prepare_all(config: &Config, host: &[net::HostAddr]) -> Result<server::Prepared, Vec<String>> {
     use palisade_proto::pki::Clock as _;
     let prepared = server::prepare(config, host);
@@ -551,6 +552,10 @@ fn prepare_all(config: &Config, host: &[net::HostAddr]) -> Result<server::Prepar
         .as_ref()
         .map(db::preflight)
         .unwrap_or_default();
+    extra_errors.extend(crate::mgmt::persist::preflight(
+        &config.management,
+        config.database.is_some(),
+    ));
     if let Some(enrol) = &config.enrol {
         extra_errors.extend(crate::enrol::production::preflight(
             enrol,
@@ -599,9 +604,6 @@ fn serve(path: Option<&Path>) -> ExitCode {
         Ok(l) => l,
         Err(errors) => return report_logged(&errors),
     };
-    for w in &warnings {
-        tracing::warn!("{w}");
-    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("palisade-server")
@@ -613,7 +615,7 @@ fn serve(path: Option<&Path>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(serve_async(config))
+    runtime.block_on(serve_async(config, warnings))
 }
 
 fn dev_server(args: &DevServerArgs) -> ExitCode {
@@ -965,7 +967,7 @@ fn report_logged(errors: &[String]) -> ExitCode {
     ExitCode::from(EXIT_CONFIG)
 }
 
-async fn serve_async(config: Config) -> ExitCode {
+async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     let host = tokio::task::spawn_blocking(host_addrs_or_empty)
         .await
         .unwrap_or_default();
@@ -973,7 +975,7 @@ async fn serve_async(config: Config) -> ExitCode {
         Ok(p) => p,
         Err(errors) => return report_logged(&errors),
     };
-    for w in &prepared.warnings {
+    for w in load_warnings.iter().chain(&prepared.warnings) {
         tracing::warn!("{w}");
     }
     tracing::info!(

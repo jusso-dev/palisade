@@ -33,7 +33,8 @@ status` exits `3` when migrations are pending.
 
 `check-config` runs every check `serve` runs before it binds a socket: the TOML and environment
 overrides, value ranges, the certificate chain and private key, the agent CA bundle, the TLS
-policy, the database password files and CA file, the refused `PG*` variables (see
+policy, the database password files and CA file, `management.kek_file` (required whenever
+`[database]` is configured) and `management.previous_kek_file`, the refused `PG*` variables (see
 [Database](#database)), and that each `public_url` host is a subject alternative name (DNS or IP) of the server
 certificate. It reports every problem at once, prints placement warnings (see
 [Overlay deployments](#overlay-deployments)), and prints the effective configuration as JSON
@@ -196,8 +197,10 @@ address family); serving every surface on one port with path routing is not supp
 ### Secret files
 
 Secrets are only ever given as file paths, never as values, so the configuration file, the
-environment, `check-config` output and the logs never contain them. The secrets are `tls.key_file`
-and the database password files. It must be a regular file of at most 64 KiB, and on Unix it must not grant any
+environment, `check-config` output and the logs never contain them. The secrets are `tls.key_file`,
+the database password files, and `management.kek_file` (plus `management.previous_kek_file` during
+rotation). Each must be a regular file: `tls.key_file` is at most 64 KiB, and each management KEK
+file is at most 4 KiB. On Unix it must not grant any
 access to the group or others (`chmod 600` or stricter); otherwise the server refuses to start.
 The database password files (`database.password_file`, `database.migration.password_file`) follow
 the same rules, with a limit of 4 KiB; a trailing newline is not part of the password.
