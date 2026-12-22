@@ -549,7 +549,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                 assigned_policy: "Workstations — E8 L2".to_owned(),
             }],
             &[AssignmentRuleRow {
-                priority: 1,
+                priority: Some(1),
                 name: "Finance OU".to_owned(),
                 condition: "ou contains \"Finance\"".to_owned(),
                 target_group: "Workstations".to_owned(),
@@ -632,6 +632,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                     policy: "Workstations".to_owned(),
                     policy_id: "pol-01".to_owned(),
                     revision_no: 44,
+                    active_revision: Some(43),
                     published_at: "2026-12-06 09:30".to_owned(),
                 }],
                 &[DeploymentRow {

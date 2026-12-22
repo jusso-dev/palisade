@@ -736,6 +736,8 @@ pub struct PendingDeployRow {
     pub policy_id: String,
     /// Revision number.
     pub revision_no: i64,
+    /// The policy's active revision, which the deployment API checks.
+    pub active_revision: Option<i64>,
     /// When it was published.
     pub published_at: String,
 }
@@ -899,8 +901,11 @@ pub fn render_deployments_and_feeds_page(
                         method: "POST",
                         path: "/api/v1/deployments",
                         body: &format!(
-                            "{{\"items\":[{{\"policy_id\":\"{}\",\"revision_no\":{}}}],\"strategy\":DEPLOY_STRATEGY}}",
-                            item.policy_id, item.revision_no
+                            "{{\"items\":[{{\"policy_id\":\"{}\",\"revision_no\":{},\"previous_revision_no\":{}}}],\"strategy\":{{\"type\":\"immediate\"}}}}",
+                            item.policy_id,
+                            item.revision_no,
+                            item.active_revision
+                                .map_or_else(|| "null".to_owned(), |r| r.to_string())
                         ),
                         reason_field: Some("reason"),
                         done: "Deployment started",

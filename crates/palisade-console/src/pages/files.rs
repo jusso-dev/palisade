@@ -351,7 +351,14 @@ pub fn render_publishers_and_apps_page(
             el("tr")
                 .elem(el("td").text(&p.subject))
                 .elem(el("td").child(bidi_ltr_code(&p.thumbprint)))
-                .elem(el("td").child(render_badge(&p.status, "ok")))
+                .elem(el("td").child(render_badge(
+                    &p.status,
+                    match p.status.as_str() {
+                        "allowed" | "Valid" => "ok",
+                        "blocked" => "danger",
+                        _ => "neutral",
+                    },
+                )))
                 .elem(el("td").text(&p.signed_file_count.to_string()))
                 .elem(el("td").text(&p.rule_count.to_string())),
         );

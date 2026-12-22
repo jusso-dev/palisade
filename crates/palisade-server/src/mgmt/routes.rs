@@ -5567,7 +5567,7 @@ async fn audit_list(
 /// Verifies `tenant`'s audit chain where it is stored. With a database the
 /// in-memory log only holds what this process wrote, so it cannot be checked
 /// on its own.
-async fn verify_audit_chain(
+pub(crate) async fn verify_audit_chain(
     state: &MgmtState,
     tenant: &str,
 ) -> Result<super::audit::ChainVerification, crate::db::DbError> {

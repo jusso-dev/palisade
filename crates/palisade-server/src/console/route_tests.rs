@@ -293,6 +293,9 @@ async fn every_console_link_form_and_button_leads_somewhere() {
             problems.push(format!("{status} {path} linked from {from}"));
             continue;
         }
+        if html.matches(r#"aria-current="page"><span>"#).count() > 1 {
+            problems.push(format!("{path} marks several sidebar entries as current"));
+        }
         for href in attr_values(&html, "href") {
             let target = href.split('#').next().unwrap_or("").to_owned();
             if target.starts_with('/') && !target.starts_with("/assets/") {
@@ -304,6 +307,11 @@ async fn every_console_link_form_and_button_leads_somewhere() {
         }
         for tag in html.split('<').filter(|t| t.contains("data-api-path=")) {
             let method = attr_values(tag, "data-api-method").remove(0);
+            for body in attr_values(tag, "data-api-body") {
+                if serde_json::from_str::<Value>(&body).is_err() {
+                    problems.push(format!("a button on {path} sends invalid JSON: {body}"));
+                }
+            }
             calls.insert((method, attr_values(tag, "data-api-path").remove(0)));
         }
         for label in dead_buttons(&html) {
@@ -514,6 +522,14 @@ async fn approval_tabs_show_only_their_requests() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+    // The API's own status filter works by name and refuses nonsense.
+    for (query, count) in [("approved", 1), ("4", 1), ("pending", 0)] {
+        let (_, body, _) = get(&app, &format!("/api/v1/approvals?status={query}"), &cookie).await;
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["total"], count, "{query}");
+    }
+    let (status, _, _) = get(&app, "/api/v1/approvals?status=nope", &cookie).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let (_, pending, _) = get(&app, "/approvals?tab=pending", &cookie).await;
     let (_, closed, _) = get(&app, "/approvals?tab=closed", &cookie).await;
     assert!(!pending.contains(&first.number));

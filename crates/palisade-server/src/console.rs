@@ -924,7 +924,12 @@ async fn console_dashboard(
                     })
                 ),
                 detail: label.clone(),
-                label,
+                // Paths show their file name; the full path is the tooltip.
+                label: label
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .filter(|n| field == "file" && !n.is_empty())
+                    .map_or_else(|| label.clone(), str::to_owned),
                 count,
             })
             .collect()
@@ -939,7 +944,7 @@ async fn console_dashboard(
         )
     });
 
-    let audit_chain = state.audit.verify(tid);
+    let audit_chain = pages::chain_status(&state, tid).await;
     let muted = state
         .muted_health
         .lock()
@@ -1786,8 +1791,20 @@ async fn approvals_page(
         &state,
         &principal,
         &headers,
-        "/approvals",
-        vec![Breadcrumb::current("Approvals")],
+        path,
+        match section {
+            ApprovalsSection::Queue if chosen.is_none() => vec![Breadcrumb::current("Approvals")],
+            _ => vec![
+                Breadcrumb::link("Approvals", "/approvals"),
+                Breadcrumb::current(match (section, &chosen) {
+                    (ApprovalsSection::Exceptions, _) => "Exceptions & Overrides".to_owned(),
+                    (ApprovalsSection::ChallengeResponse, _) => "Response Codes".to_owned(),
+                    (ApprovalsSection::Queue, r) => {
+                        r.as_ref().map_or_else(String::new, |r| r.number.clone())
+                    }
+                }),
+            ],
+        },
         q,
     );
 
@@ -1958,7 +1975,7 @@ async fn console_settings(
             expires_at: unix_rfc3339(s.absolute_expires_secs),
         })
         .collect();
-    let audit_chain = state.audit.verify(tid);
+    let audit_chain = pages::chain_status(&state, tid).await;
     let muted = state
         .muted_health
         .lock()

@@ -973,12 +973,20 @@ fn render_sidebar(ctx: &ConsoleContext) -> Html {
 
     let mut nav = el("nav").attr("aria-label", "Primary navigation");
 
-    for group in visible_nav_groups(ctx) {
+    let groups = visible_nav_groups(ctx);
+    // `/events/audit` is under `/events` too: only the closest entry is current.
+    let current = groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .map(|i| i.href)
+        .filter(|href| {
+            ctx.current_path == *href || ctx.current_path.starts_with(&format!("{href}/"))
+        })
+        .max_by_key(|href| href.len());
+    for group in groups {
         let mut list = el("ul").class("nav-list");
         for item in group.items {
-            let is_current = ctx.current_path == item.href
-                || (item.href != "/dashboard"
-                    && ctx.current_path.starts_with(&format!("{}/", item.href)));
+            let is_current = current == Some(item.href);
             let mut link = el("a")
                 .class("nav-link")
                 .attr("href", item.href)

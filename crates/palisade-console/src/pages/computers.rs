@@ -467,8 +467,8 @@ pub struct GroupTreeNode {
 /// Dynamic assignment rule row (#129, #137).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssignmentRuleRow {
-    /// Evaluation priority order.
-    pub priority: u32,
+    /// Evaluation priority order (`None` for the catch-all, which runs last).
+    pub priority: Option<u32>,
     /// Rule name.
     pub name: String,
     /// Condition expression (e.g. `ou contains "Finance" AND os_type = "workstation"`).
@@ -501,7 +501,12 @@ pub fn render_groups_and_assignment_page(
     for r in assignment_rules {
         r_rows = r_rows.elem(
             el("tr")
-                .elem(el("td").text(&r.priority.to_string()))
+                .elem(
+                    el("td").text(
+                        &r.priority
+                            .map_or_else(|| "Last".to_owned(), |p| p.to_string()),
+                    ),
+                )
                 .elem(el("td").text(&r.name))
                 .elem(el("td").child(bidi_ltr_code(&r.condition)))
                 .elem(el("td").text(&r.target_group))

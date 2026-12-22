@@ -127,9 +127,14 @@ pub struct ApprovalsView {
 /// Challenge/Response generator, and Exceptions & Overrides views (#137, #141).
 #[must_use]
 pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html {
+    let title = match view.section {
+        ApprovalsSection::Queue => ctx.t("approvals-title"),
+        ApprovalsSection::Exceptions => ctx.t("approvals-exceptions-title"),
+        ApprovalsSection::ChallengeResponse => ctx.t("approvals-challenge-title"),
+    };
     let header = el("div")
         .class("page-header")
-        .elem(el("h1").class("page-title").text(&ctx.t("approvals-title")))
+        .elem(el("h1").class("page-title").text(&title))
         .elem(
             el("div")
                 .class("btn-group")
@@ -428,7 +433,7 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
         },
     }
 
-    render_app_shell(ctx, &ctx.t("approvals-title"), Html::join(&parts))
+    render_app_shell(ctx, &title, Html::join(&parts))
 }
 
 fn render_revoke_button(ctx: &ConsoleContext, exc: &ExceptionOverrideRow) -> Option<Html> {

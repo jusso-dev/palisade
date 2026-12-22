@@ -41,7 +41,9 @@ use super::{
 };
 use crate::api_catalogue::TrustState;
 use crate::mgmt::MgmtState;
-use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
+use crate::mgmt::audit::{
+    AuditCategory, AuditEntry, AuditOutcome, AuditSeverity, ChainVerification, pg_list_audit,
+};
 use crate::mgmt::auth::{CSRF_HEADER_NAME, Principal};
 use crate::mgmt::deploy::{DeploymentState, PolicyDeployment, RingState};
 use crate::mgmt::groups::ComputerGroup;
@@ -51,7 +53,7 @@ use crate::mgmt::rbac::{PermSet, ResourceRef};
 use crate::mgmt::routes::{
     RouteAccess, audit_action, authenticate_request_context, authorize_object_request,
     authorize_request, decode_json_body, next_id_or_500, parse_query_map, policies_save_draft,
-    problem_resp,
+    problem_resp, verify_audit_chain,
 };
 
 /// Most rows any one list page renders.
@@ -63,6 +65,46 @@ const fn perm(p: &'static str) -> RouteAccess {
     RouteAccess::Permission {
         perm: p,
         step_up: false,
+    }
+}
+
+/// The audit chain's verdict, at most a minute old. Checking rehashes every
+/// entry, too much work for each page load; the API and the `audit_verify`
+/// job always check afresh. A chain that cannot be read is not "verified".
+pub(super) async fn chain_status(state: &MgmtState, tid: &str) -> ChainVerification {
+    let now = state.now_secs();
+    if let Some(v) = state.audit.recent_verification(tid, now, 60) {
+        return v;
+    }
+    let verdict = verify_audit_chain(state, tid)
+        .await
+        .unwrap_or_else(|e| ChainVerification {
+            tenant_id: tid.to_owned(),
+            valid: false,
+            checked_count: 0,
+            latest_seq: 0,
+            latest_hash: None,
+            first_broken_seq: None,
+            error: Some(format!("the audit chain could not be read: {e}")),
+        });
+    state.audit.remember_verification(now, &verdict);
+    verdict
+}
+
+/// Up to the latest 10,000 audit entries, from the database when there is
+/// one: this process's memory only holds what it wrote since it started.
+async fn recent_audit(
+    state: &MgmtState,
+    tid: &str,
+    latest_seq: i64,
+) -> Result<Vec<AuditEntry>, String> {
+    // Room for entries written since `latest_seq` was read.
+    let after = Some(latest_seq.saturating_sub(9_000).max(0));
+    match (&state.database, tid.parse()) {
+        (Some(db), Ok(tenant)) => pg_list_audit(db, tenant, after, 10_000)
+            .await
+            .map_err(|e| e.to_string()),
+        _ => Ok(state.audit.list(tid, after, 10_000)),
     }
 }
 
@@ -506,7 +548,9 @@ pub(super) async fn console_computer_detail(
             }
         }
         ComputerDetailTab::Audit if can("audit.view") => {
-            for e in state.audit.all_for_tenant(tid) {
+            let latest = chain_status(&state, tid).await.latest_seq;
+            let entries = recent_audit(&state, tid, latest).await.unwrap_or_default();
+            for e in entries {
                 if e.target_id == id {
                     records.push((e.occurred_at, e.action, e.outcome, String::new()));
                 }
@@ -657,7 +701,7 @@ pub(super) async fn console_groups(
         rules
             .into_iter()
             .map(|r| AssignmentRuleRow {
-                priority: u32::try_from(r.priority).unwrap_or(0),
+                priority: (!r.is_catchall).then(|| u32::try_from(r.priority).unwrap_or(0)),
                 condition: if r.is_catchall {
                     "all other computers".to_owned()
                 } else {
@@ -1059,6 +1103,10 @@ pub(super) async fn console_policy_feeds(
                 .get(&p.policy_id)
                 .cloned()
                 .unwrap_or_else(|| p.policy_id.clone()),
+            active_revision: policies
+                .iter()
+                .find(|x| x.id == p.policy_id)
+                .and_then(|x| x.active_revision_no),
             policy_id: p.policy_id,
             revision_no: p.revision_no,
             published_at: unix_rfc3339(p.published_at_secs),
@@ -1635,9 +1683,20 @@ pub(super) async fn console_admin_audit(
         q,
     );
     let tid = &principal.acting_tenant;
-    let verification = state.audit.verify(tid);
-    let mut entries = state.audit.all_for_tenant(tid);
-    let recorded = entries.len();
+    let verification = chain_status(&state, tid).await;
+    let mut entries = match recent_audit(&state, tid, verification.latest_seq).await {
+        Ok(entries) => entries,
+        Err(e) => {
+            return super::console_error(
+                &state,
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Audit log unavailable",
+                &e,
+            );
+        }
+    };
+    let searched = entries.len();
     entries.sort_by_key(|e| std::cmp::Reverse(e.seq));
     let (mut entries, query_error) = filter_items(
         PqlDomain::Audit,
@@ -1681,7 +1740,11 @@ pub(super) async fn console_admin_audit(
         })
         .collect();
     let summary = format!(
-        "{recorded} entries recorded; showing {} of {matched} matching",
+        "{}Showing {} of {matched} matching, from the latest {searched} entries. Chain checked within the last minute.",
+        verification
+            .error
+            .as_ref()
+            .map_or_else(String::new, |e| format!("{e}. ")),
         rows.len()
     );
     let saved: Vec<SavedSearchRow> = saved_rows(&state, &principal)

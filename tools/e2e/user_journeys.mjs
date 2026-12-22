@@ -369,11 +369,17 @@ async function navigateAndCheck(cdp, telemetry, url, opts, screenshotName) {
 }
 
 /** Runs `action`, then waits for the page load it causes. */
-async function afterReload(cdp, action) {
-  const load = waitForLoad(cdp);
+async function afterReload(cdp, action, label = "the action") {
+  const load = waitForLoad(cdp, 8_000);
   try {
     await action();
-    await load.promise;
+    await load.promise.catch(async (err) => {
+      const shown = await evalJs(
+        cdp,
+        "location.pathname + ': ' + [...document.querySelectorAll('#palisade-toast-region .badge, .modal-backdrop:not([hidden]) h2')].map((n) => n.innerText).join('; ')",
+      );
+      throw new Error(`${err.message} after ${label} (${shown})`);
+    });
   } finally {
     load.cancel();
   }
@@ -401,7 +407,7 @@ async function submitForm(cdp, selector, fields, byId = {}) {
       })()`,
     );
     assert(!problem, `${selector}: ${problem}`);
-  });
+  }, `submitting ${selector}`);
 }
 
 async function clickButton(cdp, label) {

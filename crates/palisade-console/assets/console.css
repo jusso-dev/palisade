@@ -909,7 +909,12 @@ details > summary {
 /* Responsive mobile layout (Approvals & small viewports) */
 @media (max-width: 960px) {
   .app-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .data-table {
+    display: block;
+    overflow-x: auto;
   }
 
   .sidebar {
@@ -918,7 +923,7 @@ details > summary {
   }
 
   .two-col {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -969,6 +974,22 @@ details > summary {
   display: grid;
   gap: 10px;
   max-width: 560px;
+}
+
+.data-table + .form-grid,
+.table-wrap + .form-grid,
+dl + .form-grid {
+  margin-block-start: 20px;
+}
+
+.form-grid > .btn {
+  justify-self: start;
+}
+
+.bar-row > a {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .form-grid label {

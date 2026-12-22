@@ -468,21 +468,30 @@ pub fn render_admin_audit_page(
 
     let mut tbody = el("tbody");
     for row in entries {
-        let mut diff_cell = el("td");
-        if let Some(before) = &row.before_json {
-            diff_cell = diff_cell.elem(
-                el("div")
-                    .class("diff-row diff-removed")
-                    .child(bidi_ltr_code(&format!("- {before}"))),
-            );
+        let mut diff = Html::empty();
+        for (sign, class, doc) in [
+            ("-", "diff-row diff-removed", &row.before_json),
+            ("+", "diff-row diff-added", &row.after_json),
+        ] {
+            if let Some(doc) = doc {
+                diff.push(
+                    &el("div")
+                        .class(class)
+                        .child(bidi_ltr_code(&format!("{sign} {doc}")))
+                        .build(),
+                );
+            }
         }
-        if let Some(after) = &row.after_json {
-            diff_cell = diff_cell.elem(
-                el("div")
-                    .class("diff-row diff-added")
-                    .child(bidi_ltr_code(&format!("+ {after}"))),
-            );
-        }
+        // Snapshots run to thousands of characters, so long ones start folded.
+        let diff_cell = if diff.as_str().len() > 400 {
+            el("td").elem(
+                el("details")
+                    .elem(el("summary").text("Show change"))
+                    .child(diff),
+            )
+        } else {
+            el("td").child(diff)
+        };
         tbody = tbody.elem(
             el("tr")
                 .elem(el("td").text(&row.timestamp))
