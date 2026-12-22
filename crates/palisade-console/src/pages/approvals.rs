@@ -180,7 +180,7 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
         tbody = tbody.elem(
             el("tr")
                 .elem(
-                    el("td").elem(
+                    el("td").class("nowrap").elem(
                         el("a")
                             .attr("href", &format!("/approvals/{}", url_encode(&req.number)))
                             .text(&req.number),

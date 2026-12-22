@@ -909,3 +909,22 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
             .contains("<code class=\"mono bidi-ltr nowrap\" dir=\"ltr\">")
     );
 }
+
+/// The console draws every page with its own fonts, so the stylesheet must
+/// name files the server has.
+#[test]
+fn the_stylesheet_uses_the_embedded_fonts() {
+    let registry = AssetRegistry::new();
+    for font in &registry.fonts {
+        assert!(
+            CONSOLE_CSS.contains(&font.hashed_path),
+            "{}",
+            font.hashed_path
+        );
+        let served = registry.lookup(&font.hashed_path).unwrap();
+        assert_eq!(served.content_type, "font/woff2");
+        assert!(served.body.starts_with(b"wOF2"));
+    }
+    assert_eq!(CONSOLE_CSS.matches("url(").count(), registry.fonts.len());
+    assert_eq!(CONSOLE_CSS.matches("https://").count(), 0);
+}

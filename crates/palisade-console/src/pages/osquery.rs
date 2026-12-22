@@ -229,6 +229,7 @@ fn render_run_form(ctx: &ConsoleContext, view: &OsqueryView) -> Option<Html> {
         groups = groups.elem(el("option").attr("value", &g.id).text(&g.label));
     }
     let form = el("form")
+        .class("form-grid")
         .attr("method", "post")
         .attr("action", "/osquery/run")
         .elem(
@@ -237,16 +238,11 @@ fn render_run_form(ctx: &ConsoleContext, view: &OsqueryView) -> Option<Html> {
                 .attr("name", "csrf_token")
                 .attr("value", &ctx.csrf_token),
         )
+        .elem(el("label").text("Query").elem(saved))
         .elem(
-            el("div")
-                .class("form-row")
-                .elem(el("label").text("Query "))
-                .elem(saved),
-        )
-        .elem(
-            el("div").class("form-row").elem(
+            el("label").text("SQL").elem(
                 el("textarea")
-                    .class("input mono")
+                    .class("textarea mono")
                     .attr("name", "sql")
                     .attr("rows", "4")
                     .attr("maxlength", "8192")
@@ -257,10 +253,8 @@ fn render_run_form(ctx: &ConsoleContext, view: &OsqueryView) -> Option<Html> {
         .elem(
             el("div")
                 .class("form-row")
-                .elem(el("label").text("Target node "))
-                .elem(nodes)
-                .elem(el("label").text(" or group "))
-                .elem(groups),
+                .elem(el("label").text("Target node").elem(nodes))
+                .elem(el("label").text("Or group").elem(groups)),
         )
         .elem(
             el("button")
@@ -289,13 +283,13 @@ fn render_saved(view: &OsqueryView) -> Html {
     for q in &view.saved {
         tbody = tbody.elem(
             el("tr")
-                .elem(el("td").text(&q.name).child(if q.built_in {
+                .elem(el("td").text(&format!("{} ", q.name)).child(if q.built_in {
                     render_badge("Built-in", "info")
                 } else {
                     Html::default()
                 }))
                 .elem(el("td").text(&q.description))
-                .elem(el("td").child(bidi_ltr_code(&q.sql))),
+                .elem(el("td").class("wide-code").child(bidi_ltr_code(&q.sql))),
         );
     }
     card(

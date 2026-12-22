@@ -4,13 +4,14 @@ app-name = Palisade
 app-skip-to-content = Skip to main content
 
 # Navigation groups & items
+nav-menu = Menu
 nav-dashboard = Dashboard
 nav-computers-group = Computers
-nav-computers = Computers
+nav-computers = All Computers
 nav-groups = Groups
 nav-assignment-rules = Assignment Rules
 nav-policies-group = Policies
-nav-policies = Policies
+nav-policies = All Policies
 nav-rule-groups = Rule Groups
 nav-blocklists = Blocklists
 nav-messages = Messages

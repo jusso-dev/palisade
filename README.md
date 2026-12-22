@@ -9,7 +9,7 @@ Palisade explores how application control works end to end on Windows: deciding 
 
 > **About this project:** Palisade is a personal learning project that I've worked on for my own professional development, to understand how application control works end to end. It is **not** a replacement for enterprise products or enterprise support, and it should not be relied on to protect production environments. Use it to learn, experiment and explore.
 
-> Status: **pre-alpha / design phase**. The roadmap lives in [GitHub Issues](https://github.com/jusso-dev/palisade/issues) and [Milestones](https://github.com/jusso-dev/palisade/milestones).
+> **Status: pre-alpha.** Every planned milestone has working code and tests on `main`, with some [known gaps](#known-gaps). Anything may still change. Open work is in [GitHub Issues](https://github.com/jusso-dev/palisade/issues).
 
 > **Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.**
 
@@ -32,7 +32,7 @@ Palisade explores how application control works end to end on Windows: deciding 
 
 ## Architecture
 
-Palisade enforces baseline allowlists through Windows' own Code Integrity / rule-collection engines ([ADR 0002](docs/adr/0002-enforcement-strategy.md)), augments them with an optional minifilter driver (`palisade-driver`) and script/containment controls, and separates its central server into two independent TLS surfaces (`Admin HTTPS :8443` and `Agent mTLS :8444`) backed by PostgreSQL 16 with two-role `FORCE ROW LEVEL SECURITY` tenant isolation.
+Palisade enforces baseline allowlists through Windows' own Code Integrity / rule-collection engines ([ADR 0002](docs/adr/0002-enforcement-strategy.md)), augments them with an optional minifilter driver (`palisade-driver`) and script/containment controls, and separates its central server into two independent TLS surfaces (`Admin HTTPS :8443` and `Agent mTLS :8444`) backed by PostgreSQL 16 or later with two-role `FORCE ROW LEVEL SECURITY` tenant isolation. What administrators change is saved in PostgreSQL together with its audit record, so it survives a restart and applies on every replica ([ADR 0023](docs/adr/0023-management-state-storage.md)).
 
 ![Palisade End-to-End System Architecture](docs/architecture/diagrams/export/01-system-architecture.svg)
 
@@ -55,7 +55,7 @@ Every trust boundary (`TB-01` to `TB-14`), STRIDE threat ID (`T-*`), and applica
 
 ## Console & end-to-end user journeys
 
-Every console screen, browser CSRF login/logout flow, PQL search, hash-chained audit check, and REST workflow is exercised end to end by [`tools/e2e/user_journeys.mjs`](tools/e2e/user_journeys.mjs) (`./tools/e2e/run-local.sh`). See the complete 15-screen walkthrough in [docs/user-journeys.md](docs/user-journeys.md).
+Every console screen, browser CSRF login/logout flow, PQL search, hash-chained audit check, and REST workflow is exercised end to end by [`tools/e2e/user_journeys.mjs`](tools/e2e/user_journeys.mjs) (`./tools/e2e/run-local.sh`). See the complete 15-screen walkthrough in [docs/user-journeys.md](docs/user-journeys.md). The cloud hosting guide under [docs/](docs) shows a run on two Windows Server VMs, with desktop screenshots.
 
 | Fleet Overview Dashboard | Execution Events & PQL Search |
 |---|---|
@@ -67,7 +67,7 @@ Every console screen, browser CSRF login/logout flow, PQL search, hash-chained a
 
 ## Status by milestone
 
-All planned milestones (M0–M6) have core Rust implementations and automated test suites on `main` (educational / personal-development project — not production-certified):
+All planned milestones (M0 to M6) have core Rust implementations and automated tests on `main`. None of it is certified for production.
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -78,6 +78,12 @@ All planned milestones (M0–M6) have core Rust implementations and automated te
 | [M4 Elevation & Self-Service](https://github.com/jusso-dev/palisade/milestone/5) | Just-in-time elevation, user requests, trusted developer workflows | Implemented |
 | [M5 Integrations & Policy-as-Code](https://github.com/jusso-dev/palisade/milestone/6) | SIEM, ITSM, identity, CLI, GitOps, CI/CD, PowerShell module | Implemented |
 | [M6 Compliance & Advanced](https://github.com/jusso-dev/palisade/milestone/7) | Essential Eight reporting, application containment, minifilter driver, change control | Implemented |
+
+### Known gaps
+
+- **The console is not connected to enrolled agents.** On a real server its list of computers and its execution events stay empty, and a deployment started there does not reach any agent. Enrolment, check-in and policy delivery work through the server's agent API.
+- **Some server state is lost at a restart:** alert rules and incidents, ticketing connectors, the code-signing CA and a few others. The [server README](crates/palisade-server/README.md#not-here-yet) has the full list.
+- **There is no signed release.** `main-snapshot` is an unsigned pre-release with the Windows agent packages. The server is built from source or as a container image.
 
 ## Try an audit run
 
@@ -93,6 +99,30 @@ cargo run --locked -p palisade-cli -- policy test --policy docs/examples/policie
 Choose a fresh output filename for each run. See the [lab guide](docs/book/src/getting-started/lab-install.md)
 to compare a candidate policy or import your own CSV.
 
+## Try the console
+
+This starts the console on your own machine with sample computers, events and policies. Choose any password of 14 characters or more:
+
+```sh
+PALISADE_DEMO_USER=admin PALISADE_DEMO_PASSWORD='<your password>' \
+  cargo run --locked -p palisade-server --example demo_console
+```
+
+It prints the address to open in Chrome, Edge or Firefox, and forgets everything when you stop it.
+
+## Run the server
+
+A real server needs PostgreSQL 16 or later, TLS certificates and a few secret files. `deploy/scripts/bootstrap-pki.sh` creates the certificates and secrets, `palisade-server migrate up` creates the schema, and `palisade-server create-admin` creates the first administrator.
+
+Back up `management-kek.key`. It encrypts the secrets in the database, and the server does not start without it.
+
+| Where | Guide |
+|---|---|
+| A public cloud, with containers or on a Windows Server VM | The cloud hosting guide under [docs/](docs) |
+| Your own Linux hosts, Kubernetes, or an air-gapped site | [docs/on-prem](docs/on-prem/README.md) |
+| Every setting and command | [Server README](crates/palisade-server/README.md) |
+| Agents on Windows | [docs/packaging.md](docs/packaging.md) |
+
 ## Building
 
 The Cargo workspace holds one crate per component under `crates/`, plus `xtask` for repository checks. Each crate's README gives its purpose, allowed dependencies and platform support. Windows-only crates build as stubs on other platforms, so the whole workspace builds and tests anywhere.
@@ -106,7 +136,7 @@ cargo build --workspace --exclude palisade-driver
 cargo test --workspace --exclude palisade-driver
 ```
 
-The kernel driver needs the Windows Driver Kit and is built separately ([#22](https://github.com/jusso-dev/palisade/issues/22)). For now it is a placeholder that builds anywhere, so `--workspace` without the exclusion also works.
+The kernel driver itself needs the Windows Driver Kit and is built separately. Its decision logic is portable and has no kernel code, so `--workspace` without the exclusion also builds and tests anywhere ([driver README](crates/palisade-driver/README.md)).
 
 **Linux and other desktop OS**:
 
@@ -133,6 +163,7 @@ The documentation site, <https://jusso-dev.github.io/palisade/>, brings all of t
 - [SECURITY.md](SECURITY.md): how to report a vulnerability privately
 - [PRIVACY.md](PRIVACY.md): what data Palisade handles and where it can go
 - [docs/code-signing-policy.md](docs/code-signing-policy.md): how releases are signed, and by whom
+- [docs/architecture/README.md](docs/architecture/README.md): diagrams, and design notes such as [management state storage](docs/architecture/management-state-storage.md)
 - [docs/security/threat-model.md](docs/security/threat-model.md): STRIDE threat model, attack trees and residual risks
 - [SUPPORT.md](SUPPORT.md): where to ask questions, and what support to expect
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): Contributor Covenant 2.1

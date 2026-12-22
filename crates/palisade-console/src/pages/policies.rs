@@ -940,7 +940,7 @@ pub fn render_deployments_and_feeds_page(
                     .class("card-header")
                     .elem(
                         el("h1")
-                            .class("card-title")
+                            .class("page-title")
                             .text(&ctx.t("policies-deployments-title")),
                     )
                     .elem(
@@ -1003,25 +1003,31 @@ pub fn render_deployments_and_feeds_page(
             let title = ctx.t("policies-rule-groups-title");
             let card = el("section")
                 .class("card")
-                .elem(el("h1").class("card-title").text(&title))
                 .child(simple_table(
                     &["Name", "Rules", "Used by", "Kind"],
                     rg_rows.build(),
                 ))
                 .build();
-            (title, card)
+            let header = el("div")
+                .class("page-header")
+                .elem(el("h1").class("page-title").text(&title))
+                .build();
+            (title, Html::join(&[header, card]))
         }
         FeedSection::Blocklists => {
             let title = ctx.t("policies-blocklists-title");
             let card = el("section")
                 .class("card")
-                .elem(el("h1").class("card-title").text(&title))
                 .child(simple_table(
                     &["Name", "Version", "Fleet", "Update mode", "Latest change"],
                     bl_rows.build(),
                 ))
                 .build();
-            (title, card)
+            let header = el("div")
+                .class("page-header")
+                .elem(el("h1").class("page-title").text(&title))
+                .build();
+            (title, Html::join(&[header, card]))
         }
     };
 
@@ -1182,23 +1188,25 @@ pub fn render_message_designer_page(ctx: &ConsoleContext, view: &MessageDesigner
                     el("div")
                         .class("btn-group")
                         .elem(
-                            el("input")
-                                .id("designer-banner-bg")
-                                .class("input")
-                                .attr("type", "text")
-                                .attr("name", "banner.background_hex")
-                                .bool_attr("disabled", !solid_banner)
-                                .attr("value", bg_hex)
-                                .attr("aria-label", "Banner background hex"),
+                            el("label").text("Banner background hex").elem(
+                                el("input")
+                                    .id("designer-banner-bg")
+                                    .class("input")
+                                    .attr("type", "text")
+                                    .attr("name", "banner.background_hex")
+                                    .bool_attr("disabled", !solid_banner)
+                                    .attr("value", bg_hex),
+                            ),
                         )
                         .elem(
-                            el("input")
-                                .id("designer-banner-fg")
-                                .class("input")
-                                .attr("type", "text")
-                                .attr("name", "banner.text_hex")
-                                .attr("value", fg_hex)
-                                .attr("aria-label", "Banner text hex"),
+                            el("label").text("Banner text hex").elem(
+                                el("input")
+                                    .id("designer-banner-fg")
+                                    .class("input")
+                                    .attr("type", "text")
+                                    .attr("name", "banner.text_hex")
+                                    .attr("value", fg_hex),
+                            ),
                         )
                         .child(render_badge(&ratio_label, "info")),
                 )
@@ -1323,6 +1331,7 @@ pub fn render_message_designer_page(ctx: &ConsoleContext, view: &MessageDesigner
 
     let root = el("div")
         .id("message-designer-root")
+        .class("page-stack")
         .elem(header)
         .elem(
             el("div")

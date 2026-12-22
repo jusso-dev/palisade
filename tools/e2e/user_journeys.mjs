@@ -920,6 +920,18 @@ async function run() {
         for (const path of ["/dashboard", "/approvals", "/events", "/settings"]) {
           await checkPageWidth(path);
         }
+        // The menu starts closed on a phone, so the page comes first.
+        const menu = `(() => {
+          const shown = () => document.querySelector("#primary-nav").offsetHeight > 0;
+          const button = document.querySelector(".nav-toggle");
+          const before = shown();
+          button.click();
+          const opened = shown() && button.getAttribute("aria-expanded") === "true";
+          button.click();
+          return [before, opened, shown()].join();
+        })()`;
+        const states = await evalJs(cdp, menu);
+        assert(states === "false,true,false", `The phone menu went ${states}`);
         // The same on a small laptop, where tables are wider than their card.
         await cdp.send("Emulation.setDeviceMetricsOverride", {
           width: 1100,

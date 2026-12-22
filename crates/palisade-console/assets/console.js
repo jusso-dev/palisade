@@ -385,6 +385,13 @@
           setText("nav-badge-approvals", data.pending_approvals);
           setText("badge-pending-deploys", data.pending_deploys);
           setText("nav-badge-deploys", data.pending_deploys);
+          ["approvals", "deploys"].forEach(function (what) {
+            var badge = document.getElementById("badge-pending-" + what);
+            if (badge) {
+              badge.parentElement.className =
+                data["pending_" + what] > 0 ? badge.parentElement.dataset.pendingClass : "badge badge-neutral";
+            }
+          });
         }
       })
       .catch(function () {
@@ -502,6 +509,12 @@
         window.location.reload();
         return;
       }
+      var navBtn = ev.target.closest(".nav-toggle");
+      if (navBtn) {
+        var open = navBtn.closest(".sidebar").classList.toggle("is-open");
+        navBtn.setAttribute("aria-expanded", String(open));
+        return;
+      }
       var openBtn = ev.target.closest("[data-open-modal]");
       if (openBtn) {
         ev.preventDefault();
@@ -583,14 +596,7 @@
       if (bodyInput && previewBody) {
         previewBody.textContent = bodyInput.value;
       }
-      if (previewBanner) {
-        if (bgInput && bgInput.value) {
-          previewBanner.style.backgroundColor = bgInput.value;
-        }
-        if (fgInput && fgInput.value) {
-          previewBanner.style.color = fgInput.value;
-        }
-      }
+      paintBanner();
       if (previewStage && themeSelect) {
         previewStage.setAttribute("data-theme", themeSelect.value || "light");
       }
@@ -599,8 +605,46 @@
       }
     }
 
+    function paintBanner() {
+      if (previewBanner) {
+        if (bgInput && bgInput.value) {
+          previewBanner.style.backgroundColor = bgInput.value;
+        }
+        if (fgInput && fgInput.value) {
+          previewBanner.style.color = fgInput.value;
+        }
+      }
+    }
+
+    paintBanner();
     designer.addEventListener("input", updatePreview);
     designer.addEventListener("change", updatePreview);
+  }
+
+  /* The menu is taller than most screens: bring the current page into view. */
+  function showCurrentNavItem() {
+    var sidebar = document.querySelector(".sidebar");
+    var current = sidebar && sidebar.querySelector('[aria-current="page"]');
+    if (!current) {
+      return;
+    }
+    var gap = current.getBoundingClientRect().bottom - sidebar.getBoundingClientRect().bottom;
+    if (gap > 0) {
+      sidebar.scrollTop += gap + sidebar.clientHeight / 3;
+    }
+  }
+
+  /* A table that scrolls sideways must be reachable from the keyboard. */
+  function labelScrollingTables() {
+    document.querySelectorAll(".table-wrap").forEach(function (wrap) {
+      if (wrap.scrollWidth > wrap.clientWidth && !wrap.hasAttribute("tabindex")) {
+        var card = wrap.closest(".card");
+        var title = (card && card.querySelector(".card-title")) || document.querySelector("h1");
+        wrap.tabIndex = 0;
+        wrap.setAttribute("role", "region");
+        wrap.setAttribute("aria-label", title ? title.textContent : document.title);
+      }
+    });
   }
 
   function init() {
@@ -608,6 +652,8 @@
     bindKeyboardShortcuts();
     bindModalsAndConfirmations();
     bindDialogDesigner();
+    showCurrentNavItem();
+    labelScrollingTables();
     bindApiActions();
     showStoredToast();
     startLiveUpdates();

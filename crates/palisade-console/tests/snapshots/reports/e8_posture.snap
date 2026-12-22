@@ -75,7 +75,7 @@ source: crates/palisade-console/tests/reports.rs
 <tbody>
 <tr>
 <td>
-<a class="mono" href="/compliance/controls/ISM-0843" aria-label="ISM-0843 evidence">ISM-0843</a>
+<a class="mono nowrap" href="/compliance/controls/ISM-0843" aria-label="ISM-0843 evidence">ISM-0843</a>
 </td>
 <td>Requirement ISM-0843</td>
 <td>ML1</td>
@@ -83,7 +83,9 @@ source: crates/palisade-console/tests/reports.rs
 <span class="badge badge-ok">Effective</span>
 </td>
 <td>Good</td>
-<td>2026-12-10T00:00:00Z</td>
+<td>
+<span class="nowrap">2026-12-10T00:00:00Z</span>
+</td>
 <td>
 <span>
 <svg class="sparkline" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true" focusable="false">
@@ -96,7 +98,7 @@ source: crates/palisade-console/tests/reports.rs
 </tr>
 <tr>
 <td>
-<a class="mono" href="/compliance/controls/ISM-1490" aria-label="ISM-1490 evidence">ISM-1490</a>
+<a class="mono nowrap" href="/compliance/controls/ISM-1490" aria-label="ISM-1490 evidence">ISM-1490</a>
 </td>
 <td>Requirement ISM-1490</td>
 <td>ML2</td>
@@ -104,7 +106,9 @@ source: crates/palisade-console/tests/reports.rs
 <span class="badge badge-danger">Not effective</span>
 </td>
 <td>Good</td>
-<td>2026-12-10T00:00:00Z</td>
+<td>
+<span class="nowrap">2026-12-10T00:00:00Z</span>
+</td>
 <td>
 <span>
 <svg class="sparkline" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true" focusable="false">
@@ -117,7 +121,7 @@ source: crates/palisade-console/tests/reports.rs
 </tr>
 <tr>
 <td>
-<a class="mono" href="/compliance/controls/ISM-1656" aria-label="ISM-1656 evidence">ISM-1656</a>
+<a class="mono nowrap" href="/compliance/controls/ISM-1656" aria-label="ISM-1656 evidence">ISM-1656</a>
 </td>
 <td>Requirement ISM-1656</td>
 <td>ML3</td>
@@ -125,7 +129,9 @@ source: crates/palisade-console/tests/reports.rs
 <span class="badge badge-warn">No visibility</span>
 </td>
 <td>Good</td>
-<td>2026-12-10T00:00:00Z</td>
+<td>
+<span class="nowrap">2026-12-10T00:00:00Z</span>
+</td>
 <td>
 <span>
 <span class="kpi-meta">No history yet</span>
