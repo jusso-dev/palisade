@@ -982,7 +982,14 @@ fn codec() -> CheckpointCodec {
 fn checkpoints_are_opaque_and_bound_to_tenant_and_stream() {
     let c = codec();
     let tok = c.seal("tenant-a", SiemStream::Events, 42);
-    assert!(!tok.contains("42"));
+    // Opaque: sealing the same position twice gives unrelated tokens, and
+    // the length says nothing about the sequence. (Looking for "42" in
+    // random base64 fails about once in a hundred runs.)
+    assert_ne!(tok, c.seal("tenant-a", SiemStream::Events, 42));
+    assert_eq!(
+        tok.len(),
+        c.seal("tenant-a", SiemStream::Events, u64::MAX).len()
+    );
     assert_eq!(c.open("tenant-a", SiemStream::Events, &tok), Ok(42));
     // Another tenant or stream cannot use it.
     assert_eq!(
