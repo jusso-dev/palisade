@@ -7,16 +7,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use palisade_core::codeintegrity::{LEGACY_ENTERPRISE_POLICY_TYPE_ID, RuleOption, VersionEx};
+use palisade_core::path::VolumeMap;
 use palisade_core::{Guid, Mode, ObjectType, RuleId};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Action, Criterion, Field, Match, Operator, PolicyDocument, Rule, RuleSet};
+use crate::condition::CompiledMatch;
+use crate::context::EvaluationContext;
+use crate::facts::{ObjectFacts, PathFact, PathVariable, PathVariables};
+use crate::model::{
+    Action, ActionKind, Criterion, EnforcementOverride, Field, Match, Operator, PolicyDocument,
+    Rule, RuleSet, SubjectComponent,
+};
 use crate::native::ci::ir::{
     AllowedSigner, CertRoot, CiPolicy, DeniedSigner, Eku, FileRule, FileRuleKind, IdGenerator,
     Macro, Origin, PolicyType, RuleBackref, SCENARIO_KERNEL, SCENARIO_USER, Signer,
     deterministic_guid,
 };
 use crate::native::os_ids::{CERTIFIED_DRIVER_EKU_HEX, CERTIFIED_DRIVER_EKU_OID};
+use crate::ops::{EvalContext, Tri};
 
 /// Admin-equivalent SIDs the OS code integrity engine accepts when verifying
 /// runtime `FilePath` rule writeability (#81, #91).
@@ -1167,7 +1175,7 @@ fn try_emit_level(
                 origin: Origin::Palisade,
                 backref,
             };
-            let sid = upsert_signer(policy, ids, signer);
+            let sid = upsert_signer(policy, ids, signer, is_deny, &scenarios);
             attach_signer_to_scenarios(policy, &sid, is_deny, &scenarios);
             Ok(Ok(()))
         }
@@ -1200,7 +1208,7 @@ fn try_emit_level(
                 origin: Origin::Palisade,
                 backref,
             };
-            let sid = upsert_signer(policy, ids, signer);
+            let sid = upsert_signer(policy, ids, signer, is_deny, &scenarios);
             attach_signer_to_scenarios(policy, &sid, is_deny, &scenarios);
             Ok(Ok(()))
         }
@@ -1228,7 +1236,7 @@ fn try_emit_level(
                 origin: Origin::Palisade,
                 backref,
             };
-            let sid = upsert_signer(policy, ids, signer);
+            let sid = upsert_signer(policy, ids, signer, is_deny, &scenarios);
             attach_signer_to_scenarios(policy, &sid, is_deny, &scenarios);
             Ok(Ok(()))
         }
@@ -1288,7 +1296,7 @@ fn try_emit_level(
                 origin: Origin::Palisade,
                 backref,
             };
-            let sid = upsert_signer(policy, ids, signer);
+            let sid = upsert_signer(policy, ids, signer, is_deny, &scenarios);
             attach_signer_to_scenarios(policy, &sid, is_deny, &scenarios);
             Ok(Ok(()))
         }
@@ -1349,12 +1357,12 @@ fn try_emit_level(
                 origin: Origin::Palisade,
                 backref,
             };
-            let sid = upsert_signer(policy, ids, signer);
             let drv_scenarios = if rec.is_user_mode {
                 vec![SCENARIO_KERNEL, SCENARIO_USER]
             } else {
                 vec![SCENARIO_KERNEL]
             };
+            let sid = upsert_signer(policy, ids, signer, is_deny, &drv_scenarios);
             attach_signer_to_scenarios(policy, &sid, is_deny, &drv_scenarios);
             Ok(Ok(()))
         }
@@ -1550,8 +1558,32 @@ fn ensure_certified_driver_eku(policy: &mut CiPolicy, ids: &mut IdGenerator) -> 
 
 /// Inserts a signer into `policy.signers`, deduplicating identical signers and
 /// merging their `FileAttribRef` lists (#81).
-fn upsert_signer(policy: &mut CiPolicy, ids: &mut IdGenerator, mut signer: Signer) -> String {
-    if let Some(existing) = policy.signers.iter_mut().find(|s| s.same_identity(&signer)) {
+///
+/// `FileAttribRef`s limit everything a signer is used for, so lists are only
+/// merged between signers used for the same thing: both allowed or both
+/// denied, in the same scenarios, and both limited to files. Otherwise a deny
+/// of a whole publisher would shrink to the one file another rule names.
+fn upsert_signer(
+    policy: &mut CiPolicy,
+    ids: &mut IdGenerator,
+    mut signer: Signer,
+    is_deny: bool,
+    scenarios: &[u32],
+) -> String {
+    let used_alike = |id: &str| {
+        policy.scenarios.iter().all(|sc| {
+            let set = &sc.product_signers;
+            let here = scenarios.contains(&sc.value);
+            set.denied_signers.iter().any(|d| d.signer_id == id) == (here && is_deny)
+                && set.allowed_signers.iter().any(|a| a.signer_id == id) == (here && !is_deny)
+        })
+    };
+    let existing = policy.signers.iter().position(|s| {
+        s.same_identity(&signer)
+            && s.file_attrib_refs.is_empty() == signer.file_attrib_refs.is_empty()
+            && used_alike(&s.id)
+    });
+    if let Some(existing) = existing.and_then(|i| policy.signers.get_mut(i)) {
         for fa in signer.file_attrib_refs {
             if !existing.file_attrib_refs.contains(&fa) {
                 existing.file_attrib_refs.push(fa);
@@ -1746,9 +1778,21 @@ pub fn translate_policy(
                 palisade_rule_id: rule.id,
                 source_policy: Some(source_label.clone()),
             };
+            if let Some((reason, suggestion)) = unexpressible_rule_option(doc, rs, rule, opts.mode)
+            {
+                record_untranslatable(
+                    rule.id,
+                    reason,
+                    suggestion,
+                    opts.on_untranslatable,
+                    &mut report,
+                );
+                continue;
+            }
             translate_single_rule(
                 &mut policy,
                 &mut ids,
+                doc,
                 rule,
                 store,
                 opts,
@@ -1799,6 +1843,7 @@ pub fn translate_policy(
 fn translate_single_rule(
     policy: &mut CiPolicy,
     ids: &mut IdGenerator,
+    doc: &PolicyDocument,
     rule: &Rule,
     store: &dyn FileIdentityStore,
     opts: &TranslateOptions,
@@ -1850,13 +1895,21 @@ fn translate_single_rule(
 
     // Check for untranslatable context fields (user, command-line, time, network, probes, parent chains).
     let is_dll_rule = rule.object_types.contains(&ObjectType::Library);
-    let mut host_app_id: Option<String> = None;
     for c in positive.iter().chain(negated.iter()) {
         if let Some((reason, suggestion)) = check_untranslatable_field(c, is_dll_rule) {
             record_untranslatable(rule.id, reason, &suggestion, opts.on_untranslatable, report);
             return Ok(());
         }
-        if is_dll_rule && matches!(c.field, Field::ParentFileName | Field::ParentPath) {
+    }
+
+    // The hosting application of a per-app library rule is an attribute of
+    // whatever the rest of the rule becomes.
+    let (hosts, positive): (Vec<&Criterion>, Vec<&Criterion>) = positive
+        .into_iter()
+        .partition(|c| matches!(c.field, Field::ParentFileName | Field::ParentPath));
+    let host_app_id = match hosts.as_slice() {
+        [] => None,
+        [c] if c.operator == Operator::Equals => {
             if !opts.target.supports_app_ids {
                 record_untranslatable(
                     rule.id,
@@ -1870,14 +1923,28 @@ fn translate_single_rule(
                 );
                 return Ok(());
             }
-            if let Some(v) = c.values.first() {
-                host_app_id = Some(v.clone());
-            }
+            Some(c.values.join(";"))
         }
-    }
+        _ => {
+            record_untranslatable(
+                rule.id,
+                "a hosting application can only be named by one `equals` condition".to_owned(),
+                "list the hosting applications in one `equals` condition or enforce via the Palisade agent",
+                opts.on_untranslatable,
+                report,
+            );
+            return Ok(());
+        }
+    };
 
-    // Check if the identity store has concrete file records for this rule.
-    let store_records = store.lookup_by_rule_id(rule.id);
+    // Check if the identity store has concrete file records for this rule. A
+    // record's rules cannot carry a hosting application, so a per-app rule is
+    // translated from its own criteria.
+    let store_records = if host_app_id.is_none() {
+        store.lookup_by_rule_id(rule.id)
+    } else {
+        Vec::new()
+    };
     if !store_records.is_empty() {
         for rec in store_records {
             let outcome = translate_file_record(
@@ -1904,83 +1971,117 @@ fn translate_single_rule(
         return Ok(());
     }
 
+    let is_path_rule = positive
+        .iter()
+        .any(|c| matches!(c.field, Field::PathFull | Field::PathDirectory));
+    if is_path_rule && rule.object_types == [ObjectType::Driver] {
+        record_untranslatable(
+            rule.id,
+            "FilePath rules cannot be emitted into the kernel driver scenario".to_owned(),
+            "use CertifiedDriverFilePublisher, FilePublisher, or Hash rules for kernel drivers",
+            opts.on_untranslatable,
+            report,
+        );
+        return Ok(());
+    }
+    let is_plain_path_rule = is_path_rule && positive.len() == 1;
+    if !negated.is_empty() {
+        if !is_plain_path_rule {
+            record_untranslatable(
+                rule.id,
+                "native code integrity rules cannot express a negated condition".to_owned(),
+                "write the exception as its own deny or allow rule, or enforce via the Palisade agent",
+                opts.on_untranslatable,
+                report,
+            );
+            return Ok(());
+        }
+        match opts.on_unsupported_exclusion {
+            OnUnsupportedExclusion::Reject => {
+                return Err(TranslateError::UnsupportedExclusion {
+                    rule_id: rule.id,
+                    detail: "native code integrity FilePath rules do not support exclusions"
+                        .to_owned(),
+                });
+            }
+            OnUnsupportedExclusion::ExpandToHashes => {
+                expand_path_rule_to_hashes(
+                    policy, ids, doc, rule, &positive, store, opts, is_deny, &backref, report,
+                );
+                return Ok(());
+            }
+            OnUnsupportedExclusion::DropExclusionAndWarn => {
+                report.warnings.push(format!(
+                    "rule {}: dropped unsupported path exclusion on FilePath rule (scope widened)",
+                    rule.id
+                ));
+            }
+        }
+    }
+
+    // Every remaining condition must have a native form. One that was left
+    // out would silently widen an allow, or make a deny block something else.
+    let shape = match native_shape(doc, &positive, is_deny, &opts.target)? {
+        Ok(shape) => shape,
+        Err((reason, suggestion)) => {
+            record_untranslatable(rule.id, reason, &suggestion, opts.on_untranslatable, report);
+            return Ok(());
+        }
+    };
+
     let scenarios = scenarios_for_object_types(&rule.object_types, is_deny);
     if scenarios.contains(&SCENARIO_USER) {
         *emitted_user_rules = true;
     }
-
     let app_ids_attr = host_app_id.as_deref().map(|host| {
         let macro_id = ensure_macro(policy, host);
         format!("$({macro_id})")
     });
+    let kind = if is_deny {
+        FileRuleKind::Deny
+    } else {
+        FileRuleKind::Allow
+    };
+    let next_id = |ids: &mut IdGenerator, key: &str| {
+        if is_deny {
+            ids.deny_id(key)
+        } else {
+            ids.allow_id(key)
+        }
+    };
 
-    // Check PFN criteria.
-    if let Some(pfn_c) = positive
-        .iter()
-        .find(|c| c.field == Field::PackageFamilyName)
-    {
-        for pfn in &pfn_c.values {
-            if let Err(reason) = validate_pfn_pattern(pfn, &opts.target) {
+    match shape {
+        NativeShape::PackageFamily(pfns) => {
+            if app_ids_attr.is_some() {
                 record_untranslatable(
                     rule.id,
-                    reason,
-                    "target Windows 11+ or remove wildcards from PackageFamilyName",
+                    "a PackageFamilyName rule cannot name a hosting application".to_owned(),
+                    "enforce via the Palisade agent",
                     opts.on_untranslatable,
                     report,
                 );
                 return Ok(());
             }
-            let kind = if is_deny {
-                FileRuleKind::Deny
-            } else {
-                FileRuleKind::Allow
-            };
-            let key = format!("pfn:{}:{pfn}", kind.xml_tag());
-            let rid = if is_deny {
-                ids.deny_id(&key)
-            } else {
-                ids.allow_id(&key)
-            };
-            let mut fr = FileRule::new(rid.clone(), kind);
-            fr.friendly_name = Some(rule.name.clone());
-            fr.package_family_name = Some(pfn.clone());
-            fr.package_version = Some(VersionEx::ZERO);
-            fr.backref = Some(backref.clone());
-            policy.file_rules.push(fr);
-            add_file_rule_ref(policy, SCENARIO_USER, &rid);
+            for pfn in pfns {
+                let rid = next_id(ids, &format!("pfn:{}:{pfn}", kind.xml_tag()));
+                let mut fr = FileRule::new(rid.clone(), kind);
+                fr.friendly_name = Some(rule.name.clone());
+                fr.package_family_name = Some(pfn);
+                fr.package_version = Some(VersionEx::ZERO);
+                fr.backref = Some(backref.clone());
+                policy.file_rules.push(fr);
+                add_file_rule_ref(policy, SCENARIO_USER, &rid);
+            }
             *has_pfn_rules = true;
             *emitted_user_rules = true;
         }
-        report.translated_rules += 1;
-        return Ok(());
-    }
-
-    // Check Hash criteria.
-    let hash_criteria: Vec<&&Criterion> = positive
-        .iter()
-        .filter(|c| {
-            matches!(
-                c.field,
-                Field::HashSha256
-                    | Field::HashAuthenticodeSha256
-                    | Field::HashAuthenticodeSha1
-                    | Field::HashPageSha256
-                    | Field::HashPageSha1
-                    | Field::HashSha1
-            )
-        })
-        .collect();
-    if !hash_criteria.is_empty() {
-        let kind = if is_deny {
-            FileRuleKind::Deny
-        } else {
-            FileRuleKind::Allow
-        };
-        for hc in hash_criteria {
-            for val in &hc.values {
+        NativeShape::Hashes(field, hashes) => {
+            let mut emitted_flat = false;
+            for hash in hashes {
                 // If identity store knows this hash, run through the fallback chain.
-                if matches!(hc.field, Field::HashSha256 | Field::HashAuthenticodeSha256)
-                    && let Some(rec) = store.lookup_by_sha256(val)
+                if app_ids_attr.is_none()
+                    && matches!(field, Field::HashSha256 | Field::HashAuthenticodeSha256)
+                    && let Some(rec) = store.lookup_by_sha256(&hash)
                 {
                     let outcome = translate_file_record(
                         policy,
@@ -2000,14 +2101,10 @@ fn translate_single_rule(
                     report.warnings.extend(outcome.warnings);
                     continue;
                 }
-                let upper = val.to_ascii_uppercase();
+                emitted_flat |= matches!(field, Field::HashSha256 | Field::HashSha1);
+                let upper = hash.to_ascii_uppercase();
                 for &sc in &scenarios {
-                    let key = format!("hash:{}:{sc}:{upper}", kind.xml_tag());
-                    let rid = if is_deny {
-                        ids.deny_id(&key)
-                    } else {
-                        ids.allow_id(&key)
-                    };
+                    let rid = next_id(ids, &format!("hash:{}:{sc}:{upper}", kind.xml_tag()));
                     let mut fr = FileRule::new(rid.clone(), kind);
                     fr.friendly_name = Some(rule.name.clone());
                     fr.hash = Some(upper.clone());
@@ -2017,242 +2114,125 @@ fn translate_single_rule(
                     add_file_rule_ref(policy, sc, &rid);
                 }
             }
-        }
-        report.translated_rules += 1;
-        return Ok(());
-    }
-
-    // Check Signer criteria (TBS hash + optional publisher/issuer/EKU/version/filename).
-    let tbs_c = positive.iter().find(|c| c.field == Field::SignerTbsHash);
-    let pub_c = positive.iter().find(|c| c.field == Field::SignerPublisher);
-    let issuer_c = positive.iter().find(|c| c.field == Field::SignerIssuer);
-    let eku_c = positive.iter().find(|c| c.field == Field::SignerEku);
-    if tbs_c.is_some() || pub_c.is_some() {
-        let Some(tbs) = tbs_c.and_then(|c| c.values.first()) else {
-            record_untranslatable(
-                rule.id,
-                "signer rule without signer.tbs_hash cannot construct a native CertRoot without a FileIdentityStore entry"
-                    .to_owned(),
-                "supply signer.tbs_hash or populate FileIdentityStore",
-                opts.on_untranslatable,
-                report,
-            );
-            return Ok(());
-        };
-
-        let mut cert_ekus = Vec::new();
-        if let Some(ec) = eku_c
-            && ec.values.iter().any(|v| v == CERTIFIED_DRIVER_EKU_OID)
-        {
-            cert_ekus.push(ensure_certified_driver_eku(policy, ids));
-        }
-
-        let ver_c = positive.iter().find(|c| c.field == Field::MetaFileVersion);
-        let ver_range = if let Some(vc) = ver_c {
-            Some(map_version_constraint(
-                Some(vc.operator),
-                &vc.values,
-                is_deny,
-            )?)
-        } else {
-            None
-        };
-
-        let meta_name = extract_meta_filename(&positive);
-        let mut file_attrib_refs = Vec::new();
-        if meta_name.is_some() || ver_range.is_some() || app_ids_attr.is_some() {
-            let key = format!("fa:{}:{:?}:{:?}", rule.id, meta_name, ver_range);
-            let fa_id = ids.file_attrib_id(&key);
-            let mut fa = FileRule::new(fa_id.clone(), FileRuleKind::FileAttrib);
-            fa.friendly_name = Some(rule.name.clone());
-            if let Some((lvl, val)) = meta_name {
-                apply_specific_name(&mut fa, lvl, val);
+            if emitted_flat {
+                report.warnings.push(format!(
+                    "rule {}: a flat-file hash only matches scripts and other files with no Authenticode image hash; use hash.authenticode_sha256 for executables, libraries and drivers",
+                    rule.id
+                ));
             }
-            if let Some(vr) = ver_range {
-                fa.minimum_file_version = vr.min;
-                fa.maximum_file_version = vr.max;
-            }
-            fa.app_ids.clone_from(&app_ids_attr);
-            fa.backref = Some(backref.clone());
-            policy.file_rules.push(fa);
-            file_attrib_refs.push(fa_id);
         }
-
-        let sign_time_after = tbs_c
-            .or(pub_c)
-            .and_then(|c| c.signer.as_ref())
-            .and_then(|s| s.signed_after.clone());
-
-        let signer = Signer {
-            id: String::new(),
-            name: issuer_c
-                .and_then(|c| c.values.first().cloned())
-                .or_else(|| pub_c.and_then(|c| c.values.first().cloned()))
-                .unwrap_or_else(|| rule.name.clone()),
+        NativeShape::Signer {
+            roots,
+            publishers,
+            issuers,
+            certified_driver,
             sign_time_after,
-            cert_root: CertRoot::Tbs(tbs.to_ascii_uppercase()),
-            cert_ekus,
-            cert_issuer: issuer_c.and_then(|c| c.values.first().cloned()),
-            cert_publisher: pub_c.and_then(|c| c.values.first().cloned()),
-            cert_oem_id: None,
-            file_attrib_refs,
-            comment: None,
-            origin: Origin::Palisade,
-            backref: Some(backref),
-        };
-        let sid = upsert_signer(policy, ids, signer);
-        attach_signer_to_scenarios(policy, &sid, is_deny, &scenarios);
-        if rule.object_types.contains(&ObjectType::PackagedApp) {
-            *has_packaged_signer_rules = true;
-        }
-        report.translated_rules += 1;
-        return Ok(());
-    }
-
-    // Check FilePath criteria.
-    if let Some(path_c) = positive
-        .iter()
-        .find(|c| matches!(c.field, Field::PathFull | Field::PathDirectory))
-    {
-        if rule.object_types == [ObjectType::Driver] {
-            record_untranslatable(
-                rule.id,
-                "FilePath rules cannot be emitted into the kernel driver scenario".to_owned(),
-                "use CertifiedDriverFilePublisher, FilePublisher, or Hash rules for kernel drivers",
-                opts.on_untranslatable,
-                report,
-            );
-            return Ok(());
-        }
-        // Check for path exclusions (negated path criteria).
-        let has_path_exclusion = !negated.is_empty();
-        if has_path_exclusion {
-            match opts.on_unsupported_exclusion {
-                OnUnsupportedExclusion::Reject => {
-                    return Err(TranslateError::UnsupportedExclusion {
-                        rule_id: rule.id,
-                        detail: "native code integrity FilePath rules do not support exclusions"
-                            .to_owned(),
-                    });
+            names,
+            version,
+        } => {
+            let cert_ekus = if certified_driver {
+                vec![ensure_certified_driver_eku(policy, ids)]
+            } else {
+                Vec::new()
+            };
+            let mut file_attrib_refs = Vec::new();
+            for name in &names {
+                if name.is_empty() && version.is_none() && app_ids_attr.is_none() {
+                    continue;
                 }
-                OnUnsupportedExclusion::ExpandToHashes => {
-                    let mut expanded = 0;
-                    for p in &path_c.values {
-                        for rec in store.lookup_by_path_prefix(p) {
-                            expanded += emit_hashes_for_record(
-                                policy,
-                                ids,
-                                rec,
-                                is_deny,
-                                &[SCENARIO_USER],
-                                Some(backref.clone()),
-                            );
-                        }
+                let key = format!("fa:{}:{name:?}:{version:?}", rule.id);
+                let fa_id = ids.file_attrib_id(&key);
+                let mut fa = FileRule::new(fa_id.clone(), FileRuleKind::FileAttrib);
+                fa.friendly_name = Some(rule.name.clone());
+                for (level, value) in name {
+                    apply_specific_name(&mut fa, *level, value.clone());
+                }
+                if let Some(range) = version {
+                    fa.minimum_file_version = range.min;
+                    fa.maximum_file_version = range.max;
+                }
+                fa.app_ids.clone_from(&app_ids_attr);
+                fa.backref = Some(backref.clone());
+                policy.file_rules.push(fa);
+                file_attrib_refs.push(fa_id);
+            }
+            for root in &roots {
+                for publisher in &publishers {
+                    for issuer in &issuers {
+                        let signer = Signer {
+                            id: String::new(),
+                            name: issuer
+                                .clone()
+                                .or_else(|| publisher.clone())
+                                .unwrap_or_else(|| rule.name.clone()),
+                            sign_time_after: sign_time_after.clone(),
+                            cert_root: CertRoot::Tbs(root.to_ascii_uppercase()),
+                            cert_ekus: cert_ekus.clone(),
+                            cert_issuer: issuer.clone(),
+                            cert_publisher: publisher.clone(),
+                            cert_oem_id: None,
+                            file_attrib_refs: file_attrib_refs.clone(),
+                            comment: None,
+                            origin: Origin::Palisade,
+                            backref: Some(backref.clone()),
+                        };
+                        let sid = upsert_signer(policy, ids, signer, is_deny, &scenarios);
+                        attach_signer_to_scenarios(policy, &sid, is_deny, &scenarios);
                     }
-                    report.warnings.push(format!(
-                        "rule {}: expanded path rule with exclusions into {expanded} hash rule(s)",
-                        rule.id
-                    ));
-                    report.translated_rules += 1;
-                    return Ok(());
                 }
-                OnUnsupportedExclusion::DropExclusionAndWarn => {
-                    report.warnings.push(format!(
-                        "rule {}: dropped unsupported path exclusion on FilePath rule (scope widened)",
-                        rule.id
-                    ));
-                }
+            }
+            if rule.object_types.contains(&ObjectType::PackagedApp) {
+                *has_packaged_signer_rules = true;
             }
         }
-        let kind = if is_deny {
-            FileRuleKind::Deny
-        } else {
-            FileRuleKind::Allow
-        };
-        for raw_path in &path_c.values {
-            let native_path = if path_c.field == Field::PathDirectory && !raw_path.ends_with('*') {
-                if raw_path.ends_with('\\') {
-                    format!("{raw_path}*")
-                } else {
-                    format!("{raw_path}\\*")
-                }
-            } else {
-                raw_path.clone()
-            };
-            if let Err(reason) = validate_native_file_path(&native_path, &opts.target) {
-                record_untranslatable(
-                    rule.id,
-                    reason,
-                    "use %OSDRIVE%, %WINDIR%, or %SYSTEM32% and wildcards supported by the target OS",
-                    opts.on_untranslatable,
-                    report,
-                );
-                return Ok(());
+        NativeShape::Paths(paths) => {
+            if rule.object_types.contains(&ObjectType::Driver) {
+                report.warnings.push(format!(
+                    "rule {}: FilePath rules are user-mode only, so this rule does not cover drivers natively",
+                    rule.id
+                ));
             }
-            let key = format!("filepath:{}:{native_path}", kind.xml_tag());
-            let rid = if is_deny {
-                ids.deny_id(&key)
-            } else {
-                ids.allow_id(&key)
-            };
-            let mut fr = FileRule::new(rid.clone(), kind);
-            fr.friendly_name = Some(rule.name.clone());
-            fr.file_path = Some(native_path);
-            fr.app_ids.clone_from(&app_ids_attr);
-            fr.backref = Some(backref.clone());
-            policy.file_rules.push(fr);
-            add_file_rule_ref(policy, SCENARIO_USER, &rid);
+            for path in paths {
+                let rid = next_id(ids, &format!("filepath:{}:{path}", kind.xml_tag()));
+                let mut fr = FileRule::new(rid.clone(), kind);
+                fr.friendly_name = Some(rule.name.clone());
+                fr.file_path = Some(path);
+                fr.app_ids.clone_from(&app_ids_attr);
+                fr.backref = Some(backref.clone());
+                policy.file_rules.push(fr);
+                add_file_rule_ref(policy, SCENARIO_USER, &rid);
+            }
             *emitted_user_rules = true;
         }
-        report.translated_rules += 1;
-        return Ok(());
-    }
-
-    // Check FileName-only metadata rules.
-    if let Some((lvl, val)) = extract_meta_filename(&positive) {
-        report.warnings.push(format!(
-            "rule {}: FileName-only rule (`{val}`) uses a mutable attribute and is not suitable for Essential Eight (ISM-1471)",
-            rule.id
-        ));
-        let ver_c = positive.iter().find(|c| c.field == Field::MetaFileVersion);
-        let ver_range = map_version_constraint(
-            ver_c.map(|c| c.operator),
-            ver_c.map_or(&[], |c| c.values.as_slice()),
-            is_deny,
-        )?;
-        let kind = if is_deny {
-            FileRuleKind::Deny
-        } else {
-            FileRuleKind::Allow
-        };
-        let key = format!("filename:{}:{lvl:?}:{val}", kind.xml_tag());
-        let rid = if is_deny {
-            ids.deny_id(&key)
-        } else {
-            ids.allow_id(&key)
-        };
-        let mut fr = FileRule::new(rid.clone(), kind);
-        fr.friendly_name = Some(rule.name.clone());
-        apply_specific_name(&mut fr, lvl, val);
-        fr.minimum_file_version = ver_range.min;
-        fr.maximum_file_version = ver_range.max;
-        fr.app_ids.clone_from(&app_ids_attr);
-        fr.backref = Some(backref);
-        policy.file_rules.push(fr);
-        for sc in scenarios {
-            add_file_rule_ref(policy, sc, &rid);
+        NativeShape::FileNames(names, range) => {
+            for name in names {
+                let label = name
+                    .iter()
+                    .map(|(_, v)| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("`, `");
+                report.warnings.push(format!(
+                    "rule {}: FileName-only rule (`{label}`) uses a mutable attribute and is not suitable for Essential Eight (ISM-1471)",
+                    rule.id
+                ));
+                let rid = next_id(ids, &format!("filename:{}:{name:?}", kind.xml_tag()));
+                let mut fr = FileRule::new(rid.clone(), kind);
+                fr.friendly_name = Some(rule.name.clone());
+                for (level, value) in name {
+                    apply_specific_name(&mut fr, level, value);
+                }
+                fr.minimum_file_version = range.min;
+                fr.maximum_file_version = range.max;
+                fr.app_ids.clone_from(&app_ids_attr);
+                fr.backref = Some(backref.clone());
+                policy.file_rules.push(fr);
+                for &sc in &scenarios {
+                    add_file_rule_ref(policy, sc, &rid);
+                }
+            }
         }
-        report.translated_rules += 1;
-        return Ok(());
     }
-
-    record_untranslatable(
-        rule.id,
-        "rule criteria have no direct OS-native code integrity mapping".to_owned(),
-        "enforce via the Palisade agent or supply file identities in FileIdentityStore",
-        opts.on_untranslatable,
-        report,
-    );
+    report.translated_rules += 1;
     Ok(())
 }
 
@@ -2363,32 +2343,643 @@ fn check_untranslatable_field(c: &Criterion, is_dll_rule: bool) -> Option<(Strin
                 "enforce via the Palisade agent".to_owned(),
             ))
         }
+        f if f.is_context() => Some((
+            format!("`{f:?}` conditions have no native code integrity equivalent"),
+            "enforce via the Palisade agent".to_owned(),
+        )),
         _ => None,
     }
 }
 
-fn extract_meta_filename(criteria: &[&Criterion]) -> Option<(SpecificFileNameLevel, String)> {
-    for c in criteria {
-        let Some(v) = c.values.first() else {
-            continue;
-        };
-        match c.field {
-            Field::MetaOriginalFilename => {
-                return Some((SpecificFileNameLevel::OriginalFileName, v.clone()));
-            }
-            Field::MetaInternalName => {
-                return Some((SpecificFileNameLevel::InternalName, v.clone()));
-            }
-            Field::MetaFileDescription => {
-                return Some((SpecificFileNameLevel::FileDescription, v.clone()));
-            }
-            Field::MetaProductName => {
-                return Some((SpecificFileNameLevel::ProductName, v.clone()));
-            }
-            _ => {}
-        }
+/// Why a condition has no native form, and what to do instead.
+type Unexpressible = (String, String);
+
+/// The version-resource names one native rule tests, all of which must match.
+type FileNames = Vec<(SpecificFileNameLevel, String)>;
+
+/// The most native rules one Palisade rule may fan out to.
+const MAX_FAN_OUT: usize = 1_000;
+
+/// A rule whose every condition has a native form. Each list holds
+/// alternatives: a native rule is emitted for every one.
+enum NativeShape {
+    /// Package family names.
+    PackageFamily(Vec<String>),
+    /// Digests of one hash field, as lower-case hex.
+    Hashes(Field, Vec<String>),
+    /// Signing certificates, each with every publisher and issuer.
+    Signer {
+        roots: Vec<String>,
+        publishers: Vec<Option<String>>,
+        issuers: Vec<Option<String>>,
+        certified_driver: bool,
+        sign_time_after: Option<String>,
+        names: Vec<FileNames>,
+        version: Option<NativeVersionRange>,
+    },
+    /// `FilePath` patterns.
+    Paths(Vec<String>),
+    /// Version-resource names, with their version range.
+    FileNames(Vec<FileNames>, NativeVersionRange),
+}
+
+/// Why something outside the match tree keeps `rule` from being expressed
+/// natively: code integrity policies have no scopes, clock or per-rule mode.
+fn unexpressible_rule_option(
+    doc: &PolicyDocument,
+    set: &RuleSet,
+    rule: &Rule,
+    mode: Mode,
+) -> Option<(String, &'static str)> {
+    if doc.policy.scope.is_some()
+        || doc
+            .policy
+            .rule_set_scopes
+            .iter()
+            .any(|a| a.rule_set == set.id)
+    {
+        return Some((
+            "the policy or rule set has a user/device/time scope which code integrity policies cannot express"
+                .to_owned(),
+            "remove the scope and deploy the policy only to the devices it is for, or enforce via the Palisade agent",
+        ));
+    }
+    if rule.activates_at.is_some() || rule.expires_at.is_some() {
+        return Some((
+            "rule has an activation or expiry time, but a native rule applies until the policy is replaced"
+                .to_owned(),
+            "remove the time limit or enforce via the Palisade agent",
+        ));
+    }
+    let report_only = rule.enforcement_override == EnforcementOverride::NeverEnforce
+        || (set.mode_override.is_some_and(|m| m != Mode::Enforce)
+            && rule.enforcement_override != EnforcementOverride::AlwaysEnforce);
+    if mode == Mode::Enforce && matches!(rule.action, Action::Deny(_)) && report_only {
+        return Some((
+            "rule only reports what it would block, but an enforced native policy would block it"
+                .to_owned(),
+            "emit the rule in a separate audit policy or enforce via the Palisade agent",
+        ));
     }
     None
+}
+
+/// Finds the native form of a rule's positive criteria. Every criterion must
+/// be part of it.
+fn native_shape(
+    doc: &PolicyDocument,
+    criteria: &[&Criterion],
+    is_deny: bool,
+    target: &TargetProfile,
+) -> Result<Result<NativeShape, Unexpressible>, TranslateError> {
+    if let Some(c) = criteria.iter().find(|c| {
+        crate::ops::effective_case_sensitive(c, &doc.policy.settings.case_sensitivity_defaults)
+            && c.field.class().has_case()
+    }) {
+        return Ok(Err((
+            format!(
+                "`{:?}` is compared case-sensitively, but native rules ignore case",
+                c.field
+            ),
+            "remove `case_sensitive` or enforce via the Palisade agent".to_owned(),
+        )));
+    }
+
+    let mut groups: BTreeMap<Field, Vec<&Criterion>> = BTreeMap::new();
+    for c in criteria {
+        groups.entry(c.field).or_default().push(c);
+    }
+    if let Some(field) = groups
+        .iter()
+        .find_map(|(f, cs)| (cs.len() > 1).then_some(f))
+    {
+        return Ok(Err((
+            format!(
+                "two conditions on `{field:?}` must both match, which one native rule cannot express"
+            ),
+            "combine them into one condition or enforce via the Palisade agent".to_owned(),
+        )));
+    }
+    let mut fields: BTreeMap<Field, &Criterion> = groups
+        .into_iter()
+        .filter_map(|(f, cs)| cs.first().map(|c| (f, *c)))
+        .collect();
+
+    let version = match fields.remove(&Field::MetaFileVersion) {
+        Some(c) if c.operator != Operator::VersionBetween && c.values.len() != 1 => {
+            return Ok(Err((
+                "a native rule tests one file version or range, not several".to_owned(),
+                "split into separate rules per version".to_owned(),
+            )));
+        }
+        Some(c) => Some(map_version_constraint(
+            Some(c.operator),
+            &c.values,
+            is_deny,
+        )?),
+        None => None,
+    };
+    let names = match take_file_names(&mut fields) {
+        Ok(names) => names,
+        Err(why) => return Ok(Err(why)),
+    };
+    let has_names = names.iter().any(|n| !n.is_empty());
+
+    let shape = if fields.contains_key(&Field::SignerTbsHash)
+        || fields.contains_key(&Field::SignerPublisher)
+    {
+        signer_shape(&mut fields, names, version)
+    } else if has_names {
+        Ok(NativeShape::FileNames(
+            names,
+            match version {
+                Some(range) => range,
+                None => map_version_constraint(None, &[], is_deny)?,
+            },
+        ))
+    } else if version.is_some() {
+        Err(no_native_mapping())
+    } else if let Some(c) = fields.remove(&Field::PackageFamilyName) {
+        package_shape(c, target)
+    } else if let Some(field) = fields.keys().copied().find(|f| is_native_hash(*f)) {
+        fields
+            .remove(&field)
+            .map_or_else(|| Err(no_native_mapping()), hash_shape)
+    } else if let Some(c) = fields
+        .remove(&Field::PathFull)
+        .or_else(|| fields.remove(&Field::PathDirectory))
+    {
+        path_shape(c, target)
+    } else {
+        Err(no_native_mapping())
+    };
+    // What is left was not used by the shape.
+    Ok(match (shape, fields.keys().next()) {
+        (Ok(_), Some(extra)) => Err((
+            format!(
+                "`{extra:?}` cannot be combined with the rule's other conditions in one native rule"
+            ),
+            "remove the condition or enforce via the Palisade agent".to_owned(),
+        )),
+        (shape, _) => shape,
+    })
+}
+
+fn no_native_mapping() -> Unexpressible {
+    (
+        "rule criteria have no direct OS-native code integrity mapping".to_owned(),
+        "enforce via the Palisade agent or supply file identities in FileIdentityStore".to_owned(),
+    )
+}
+
+const fn is_native_hash(field: Field) -> bool {
+    matches!(
+        field,
+        Field::HashSha256
+            | Field::HashAuthenticodeSha256
+            | Field::HashAuthenticodeSha1
+            | Field::HashPageSha256
+            | Field::HashPageSha1
+            | Field::HashSha1
+    )
+}
+
+/// The literal values of a criterion, if it is a plain `equals`. A native
+/// rule would read `*` and `?` in one as wildcards.
+fn literal_values(c: &Criterion) -> Result<Vec<String>, Unexpressible> {
+    if c.operator != Operator::Equals {
+        return Err((
+            format!(
+                "`{:?}` is only matched by `equals` in native rules, not `{:?}`",
+                c.field, c.operator
+            ),
+            "use `equals` or enforce via the Palisade agent".to_owned(),
+        ));
+    }
+    if let Some(v) = c.values.iter().find(|v| v.contains(['*', '?'])) {
+        return Err((
+            format!("native rules would read the literal value `{v}` as a wildcard"),
+            "use the `wildcard` operator if a pattern is meant".to_owned(),
+        ));
+    }
+    Ok(c.values.clone())
+}
+
+/// Removes the version-resource name conditions from `fields`, as every
+/// combination of their values. One empty combination if there are none.
+fn take_file_names(
+    fields: &mut BTreeMap<Field, &Criterion>,
+) -> Result<Vec<FileNames>, Unexpressible> {
+    let mut out: Vec<FileNames> = vec![Vec::new()];
+    for (field, level) in [
+        (
+            Field::MetaOriginalFilename,
+            SpecificFileNameLevel::OriginalFileName,
+        ),
+        (Field::MetaInternalName, SpecificFileNameLevel::InternalName),
+        (
+            Field::MetaFileDescription,
+            SpecificFileNameLevel::FileDescription,
+        ),
+        (Field::MetaProductName, SpecificFileNameLevel::ProductName),
+    ] {
+        let Some(c) = fields.remove(&field) else {
+            continue;
+        };
+        // The one native wildcard here is a lone `*`: any value.
+        let any_value = c.operator == Operator::Wildcard && c.values == ["*"];
+        let values = if any_value {
+            c.values.clone()
+        } else {
+            literal_values(c)?
+        };
+        if out.len().saturating_mul(values.len()) > MAX_FAN_OUT {
+            return Err(too_many_combinations());
+        }
+        out = out
+            .iter()
+            .flat_map(|name| {
+                values.iter().map(move |v| {
+                    let mut name = name.clone();
+                    name.push((level, v.clone()));
+                    name
+                })
+            })
+            .collect();
+    }
+    Ok(out)
+}
+
+fn too_many_combinations() -> Unexpressible {
+    (
+        format!("the rule's values combine into more than {MAX_FAN_OUT} native rules"),
+        "split the rule or list fewer values".to_owned(),
+    )
+}
+
+fn signer_shape(
+    fields: &mut BTreeMap<Field, &Criterion>,
+    names: Vec<FileNames>,
+    version: Option<NativeVersionRange>,
+) -> Result<NativeShape, Unexpressible> {
+    let tbs = fields.remove(&Field::SignerTbsHash);
+    let publisher = fields.remove(&Field::SignerPublisher);
+    let issuer = fields.remove(&Field::SignerIssuer);
+    let eku = fields.remove(&Field::SignerEku);
+    let Some(tbs) = tbs else {
+        return Err((
+            "signer rule without signer.tbs_hash cannot construct a native CertRoot without a FileIdentityStore entry"
+                .to_owned(),
+            "supply signer.tbs_hash or populate FileIdentityStore".to_owned(),
+        ));
+    };
+
+    let mut sign_time_after: Option<String> = None;
+    for c in [Some(tbs), publisher, issuer, eku].into_iter().flatten() {
+        let Some(o) = c.signer.as_deref() else {
+            continue;
+        };
+        // Where in the chain a certificate sits needs no native test: a TBS
+        // hash names one certificate.
+        let expressible = crate::model::SignerOptions {
+            position: o.position,
+            signed_after: o.signed_after.clone(),
+            component: o.component.filter(|c| *c == SubjectComponent::Cn),
+            ..Default::default()
+        };
+        if *o != expressible {
+            return Err((
+                format!(
+                    "the `signer` options on `{:?}` have no native equivalent",
+                    c.field
+                ),
+                "keep only `position` and `signed_after`, or enforce via the Palisade agent"
+                    .to_owned(),
+            ));
+        }
+        if let Some(t) = &o.signed_after {
+            if sign_time_after.as_ref().is_some_and(|s| s != t) {
+                return Err((
+                    "a native signer has one `signed_after` time, not several".to_owned(),
+                    "use the same `signed_after` on every signer condition".to_owned(),
+                ));
+            }
+            sign_time_after = Some(t.clone());
+        }
+    }
+
+    // `member_of`, `any_of` and `all_of` are the same for a single value.
+    let certified_driver = match eku {
+        None => false,
+        Some(c) if c.values == [CERTIFIED_DRIVER_EKU_OID] => true,
+        Some(_) => {
+            return Err((
+                format!(
+                    "only the hardware-certification EKU ({CERTIFIED_DRIVER_EKU_OID}), on its own, can be tested natively"
+                ),
+                "remove the EKU condition or enforce via the Palisade agent".to_owned(),
+            ));
+        }
+    };
+    let roots = tbs
+        .values
+        .iter()
+        .map(|v| crate::ops::normalize_hex(v))
+        .collect::<Option<Vec<_>>>()
+        .filter(|_| tbs.operator == Operator::Equals)
+        .ok_or_else(no_native_mapping)?;
+    let optional = |c: Option<&Criterion>| -> Result<Vec<Option<String>>, Unexpressible> {
+        c.map_or_else(
+            || Ok(vec![None]),
+            |c| Ok(literal_values(c)?.into_iter().map(Some).collect()),
+        )
+    };
+    let publishers = optional(publisher)?;
+    let issuers = optional(issuer)?;
+    if roots.len() * publishers.len() * issuers.len() > MAX_FAN_OUT {
+        return Err(too_many_combinations());
+    }
+    Ok(NativeShape::Signer {
+        roots,
+        publishers,
+        issuers,
+        certified_driver,
+        sign_time_after,
+        names,
+        version,
+    })
+}
+
+fn package_shape(c: &Criterion, target: &TargetProfile) -> Result<NativeShape, Unexpressible> {
+    let pfns = if c.operator == Operator::Wildcard && !c.values.iter().any(|v| v.contains('[')) {
+        c.values.iter().map(|v| collapse_stars(v)).collect()
+    } else {
+        literal_values(c)?
+    };
+    for pfn in &pfns {
+        validate_pfn_pattern(pfn, target).map_err(|reason| {
+            (
+                reason,
+                "target Windows 11+ or remove wildcards from PackageFamilyName".to_owned(),
+            )
+        })?;
+    }
+    Ok(NativeShape::PackageFamily(pfns))
+}
+
+fn hash_shape(c: &Criterion) -> Result<NativeShape, Unexpressible> {
+    if c.set.is_some() || c.operator != Operator::Equals {
+        return Err((
+            "a library hash set is not expanded into native rules".to_owned(),
+            "list the hashes in the rule or enforce via the Palisade agent".to_owned(),
+        ));
+    }
+    c.values
+        .iter()
+        .map(|v| crate::ops::normalize_hex(v))
+        .collect::<Option<Vec<_>>>()
+        .map(|hashes| NativeShape::Hashes(c.field, hashes))
+        .ok_or_else(no_native_mapping)
+}
+
+fn path_shape(c: &Criterion, target: &TargetProfile) -> Result<NativeShape, Unexpressible> {
+    let mut paths = Vec::new();
+    for v in &c.values {
+        for path in native_file_paths(c.field, c.operator, v)? {
+            validate_native_file_path(&path, target).map_err(|reason| {
+                (
+                    reason,
+                    "use %OSDRIVE%, %WINDIR%, or %SYSTEM32% and wildcards supported by the target OS"
+                        .to_owned(),
+                )
+            })?;
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(NativeShape::Paths(paths))
+}
+
+/// Replaces every run of `*` with one: native patterns have a single
+/// wildcard, which matches any run of characters.
+fn collapse_stars(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    for c in pattern.chars() {
+        if c != '*' || !out.ends_with('*') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The native `FilePath` patterns that together match what one path value
+/// matches ([`crate::ops`]). The native `*` matches across `\`, so it is
+/// Palisade's `**`; a single `*`, which stays within one component, has no
+/// native form.
+fn native_file_paths(
+    field: Field,
+    operator: Operator,
+    value: &str,
+) -> Result<Vec<String>, Unexpressible> {
+    let mut value = value.replace('/', "\\");
+    if operator != Operator::Wildcard {
+        // `..`, `\\?\` and the like are resolved before a path is compared.
+        let path = palisade_core::path::normalize(&value);
+        if path.is_resolved() {
+            path.as_str().clone_into(&mut value);
+        }
+    }
+    let has_wildcard = value.contains(['*', '?']);
+    let is_directory = field == Field::PathDirectory;
+    match operator {
+        Operator::Equals if is_directory => Err((
+            format!("a native path rule for the folder `{value}` would also cover its subfolders"),
+            "use `starts_with` to cover the subfolders too, or enforce via the Palisade agent"
+                .to_owned(),
+        )),
+        Operator::Equals | Operator::StartsWith if has_wildcard => Err((
+            format!("native rules would read the literal value `{value}` as a wildcard"),
+            "use the `wildcard` operator if a pattern is meant".to_owned(),
+        )),
+        Operator::Equals => Ok(vec![value]),
+        Operator::StartsWith => {
+            let base = value.trim_end_matches('\\');
+            let below = format!("{base}\\*");
+            // A drive or a path variable on its own is a folder, never a file.
+            if is_directory || base.ends_with([':', '%']) {
+                Ok(vec![below])
+            } else {
+                Ok(vec![base.to_owned(), below])
+            }
+        }
+        Operator::Wildcard => {
+            let single_star = value.split(|c| c != '*').any(|run| run.len() == 1);
+            if single_star {
+                return Err((
+                    format!(
+                        "`*` in `{value}` stays within one folder, but a native `*` also matches subfolders"
+                    ),
+                    "use `**` to cover the subfolders too, or enforce via the Palisade agent"
+                        .to_owned(),
+                ));
+            }
+            if value.contains('[') {
+                return Err((
+                    format!("`{value}` escapes a wildcard, which native rules cannot"),
+                    "enforce via the Palisade agent".to_owned(),
+                ));
+            }
+            if is_directory && !value.ends_with("\\**") {
+                return Err((
+                    format!(
+                        "a native path rule for the folder `{value}` would also cover its subfolders"
+                    ),
+                    "end the pattern with `\\**` or enforce via the Palisade agent".to_owned(),
+                ));
+            }
+            let mut native = collapse_stars(&value);
+            while native.contains("\\*\\*\\") {
+                native = native.replace("\\*\\*\\", "\\*\\");
+            }
+            // `\**\` also matches no folder at all, which `\*\` does not.
+            let mut out = vec![String::new()];
+            for (i, part) in native.split("\\*\\").enumerate() {
+                if i > 4 {
+                    return Err(too_many_combinations());
+                }
+                out = out
+                    .iter()
+                    .flat_map(|head| {
+                        if i == 0 {
+                            vec![part.to_owned()]
+                        } else {
+                            vec![format!("{head}\\{part}"), format!("{head}\\*\\{part}")]
+                        }
+                    })
+                    .collect();
+            }
+            Ok(out)
+        }
+        other => Err((
+            format!("`{other:?}` path conditions have no native code integrity equivalent"),
+            "use `equals`, `starts_with` or `wildcard`, or enforce via the Palisade agent"
+                .to_owned(),
+        )),
+    }
+}
+
+/// Translates a path rule with exclusions into hash rules for the files the
+/// identity store knows. Only files the whole rule matches, exclusions
+/// included, are emitted.
+#[allow(clippy::too_many_arguments)]
+fn expand_path_rule_to_hashes(
+    policy: &mut CiPolicy,
+    ids: &mut IdGenerator,
+    doc: &PolicyDocument,
+    rule: &Rule,
+    positive: &[&Criterion],
+    store: &dyn FileIdentityStore,
+    opts: &TranslateOptions,
+    is_deny: bool,
+    backref: &RuleBackref,
+    report: &mut CompileReport,
+) {
+    let tree = CompiledMatch::compile_with_case_defaults(
+        &rule.match_,
+        &doc.policy.settings.case_sensitivity_defaults,
+    );
+    let variables = PathVariables::new()
+        .with(PathVariable::OsDrive, &["C:\\"])
+        .with(PathVariable::Windir, &["C:\\Windows"])
+        .with(PathVariable::System32, &["C:\\Windows\\System32"]);
+    // A deny's reading of a path: whether users can write it plays no part in
+    // which files the rule covers.
+    let ctx = EvalContext {
+        action: ActionKind::Deny,
+        variables: &variables,
+        context: &EvaluationContext::EMPTY,
+    };
+    let (mut expanded, mut undecided) = (0_usize, 0_usize);
+    if let Ok(tree) = &tree {
+        for value in positive.iter().flat_map(|c| &c.values) {
+            for rec in store.lookup_by_path_prefix(value) {
+                match tree.eval(&record_facts(rec), &ctx).result {
+                    Tri::Match => {
+                        expanded += emit_hashes_for_record(
+                            policy,
+                            ids,
+                            rec,
+                            is_deny,
+                            &[SCENARIO_USER],
+                            Some(backref.clone()),
+                        );
+                    }
+                    Tri::Unknown => undecided += 1,
+                    Tri::NoMatch => {}
+                }
+            }
+        }
+    }
+    if undecided > 0 {
+        report.warnings.push(format!(
+            "rule {}: left out {undecided} known file(s) whose identity record does not say whether an exclusion applies",
+            rule.id
+        ));
+    }
+    if expanded == 0 {
+        record_untranslatable(
+            rule.id,
+            "no known file matches the path rule and its exclusions, so there is no hash to emit"
+                .to_owned(),
+            "populate FileIdentityStore or enforce via the Palisade agent",
+            opts.on_untranslatable,
+            report,
+        );
+        return;
+    }
+    report.warnings.push(format!(
+        "rule {}: expanded path rule with exclusions into {expanded} hash rule(s)",
+        rule.id
+    ));
+    report.translated_rules += 1;
+}
+
+/// The facts an identity record gives about its file.
+fn record_facts(rec: &FileIdentityRecord) -> ObjectFacts {
+    let mut facts = ObjectFacts::new();
+    for (field, value) in [
+        (Field::HashSha256, &rec.flat_sha256),
+        (Field::HashAuthenticodeSha256, &rec.authenticode_sha256),
+        (Field::HashAuthenticodeSha1, &rec.authenticode_sha1),
+        (Field::HashPageSha256, &rec.page_sha256),
+        (Field::HashPageSha1, &rec.page_sha1),
+        (Field::MetaOriginalFilename, &rec.original_filename),
+        (Field::MetaInternalName, &rec.internal_name),
+        (Field::MetaFileDescription, &rec.file_description),
+        (Field::MetaProductName, &rec.product_name),
+    ] {
+        if let Some(v) = value {
+            facts.set(field, v.clone());
+        }
+    }
+    if let Some(v) = rec.file_version {
+        facts.set(Field::MetaFileVersion, v.to_string());
+    }
+    if let Some(path) = &rec.path {
+        // Records name well-known folders by the native macros.
+        let expanded = NATIVE_PATH_MACROS
+            .iter()
+            .zip(["C:", "C:\\Windows", "C:\\Windows\\System32"])
+            .find_map(|(name, folder)| {
+                let head = path.get(..name.len())?;
+                head.eq_ignore_ascii_case(name)
+                    .then(|| format!("{folder}{}", &path[name.len()..]))
+            });
+        let path = expanded.as_deref().unwrap_or(path);
+        facts = facts.with_path(PathFact::new(path, &VolumeMap::new()));
+    }
+    facts
 }
 
 fn scenarios_for_object_types(types: &[ObjectType], is_deny: bool) -> Vec<u32> {
@@ -3699,6 +4290,406 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rep_pfn.untranslatable.len(), 1);
+    }
+
+    fn translate_one(rule: Rule) -> (CiPolicy, CompileReport) {
+        translate_policy(
+            &base_doc(vec![rule]),
+            &EmptyFileIdentityStore,
+            &TranslateOptions::default(),
+        )
+        .unwrap()
+    }
+
+    fn deny() -> Action {
+        Action::Deny(crate::model::DenyOptions::default())
+    }
+
+    fn is_empty(ci: &CiPolicy) -> bool {
+        ci.file_rules.is_empty() && ci.signers.is_empty()
+    }
+
+    #[test]
+    fn a_condition_with_no_native_form_is_reported_and_emits_nothing() {
+        let hash = || crit(Field::HashSha256, Operator::Equals, &[&"ab".repeat(32)]);
+        let tbs = || crit(Field::SignerTbsHash, Operator::Equals, &[&"d1".repeat(32)]);
+        let path = || crit(Field::PathFull, Operator::Equals, &["%WINDIR%\\a.exe"]);
+        let mut set = Criterion::new(Field::HashSha256, Operator::MemberOf, [""; 0]);
+        set.set = Some(crate::library::LibraryRef {
+            id: crate::library::LibraryId(id(9)),
+            pin: Default::default(),
+        });
+        let mut strong_key =
+            Criterion::new(Field::SignerTbsHash, Operator::Equals, ["d1".repeat(32)]);
+        strong_key.signer = Some(Box::new(crate::model::SignerOptions {
+            min_key_bits: Some(3072),
+            ..Default::default()
+        }));
+        let mut cased = Criterion::new(Field::PathFull, Operator::Equals, ["C:\\a.exe"]);
+        cased.case_sensitive = Some(true);
+        let not = |m| Match::Not(Box::new(m));
+        let cases = [
+            (
+                "device",
+                Match::All(vec![
+                    hash(),
+                    crit(Field::DeviceTags, Operator::MemberOf, &["kiosk"]),
+                ]),
+            ),
+            (
+                "session",
+                Match::All(vec![
+                    hash(),
+                    crit(Field::SessionIsRemote, Operator::IsFalse, &[]),
+                ]),
+            ),
+            (
+                "extra name",
+                Match::All(vec![
+                    path(),
+                    crit(Field::MetaProductName, Operator::Equals, &["X"]),
+                ]),
+            ),
+            ("extra path", Match::All(vec![tbs(), path()])),
+            (
+                "extra company",
+                Match::All(vec![
+                    tbs(),
+                    crit(Field::MetaCompanyName, Operator::Equals, &["X"]),
+                ]),
+            ),
+            (
+                "two hashes",
+                Match::All(vec![
+                    hash(),
+                    crit(Field::HashPageSha256, Operator::Equals, &[&"cd".repeat(32)]),
+                ]),
+            ),
+            (
+                "other eku",
+                Match::All(vec![
+                    tbs(),
+                    crit(Field::SignerEku, Operator::MemberOf, &["1.3.6.1.5.5.7.3.3"]),
+                ]),
+            ),
+            ("signer exclusion", Match::All(vec![tbs(), not(hash())])),
+            ("hash exclusion", Match::All(vec![hash(), not(path())])),
+            (
+                "name exclusion",
+                Match::All(vec![
+                    crit(Field::MetaProductName, Operator::Equals, &["X"]),
+                    not(hash()),
+                ]),
+            ),
+            ("signer options", Match::Criterion(strong_key)),
+            ("hash set", Match::Criterion(set)),
+            ("case-sensitive", Match::Criterion(cased)),
+            (
+                "name contains",
+                crit(Field::MetaOriginalFilename, Operator::Contains, &["miner"]),
+            ),
+            (
+                "name wildcard",
+                crit(Field::MetaOriginalFilename, Operator::Wildcard, &["m*.exe"]),
+            ),
+            (
+                "path regex",
+                crit(Field::PathFull, Operator::Regex, &[r"C:\\Bad\\.*"]),
+            ),
+            (
+                "path contains",
+                crit(Field::PathFull, Operator::Contains, &["\\Bad\\"]),
+            ),
+            (
+                "one-level wildcard",
+                crit(Field::PathFull, Operator::Wildcard, &["C:\\Apps\\*"]),
+            ),
+            (
+                "one folder",
+                crit(Field::PathDirectory, Operator::Equals, &["C:\\Apps"]),
+            ),
+        ];
+        for (name, tree) in cases {
+            for action in [Action::Allow {}, deny()] {
+                let rule = make_rule(1, action, tree.clone(), vec![ObjectType::Executable]);
+                let (ci, report) = translate_one(rule);
+                assert!(
+                    is_empty(&ci),
+                    "{name}: {:?} {:?}",
+                    ci.file_rules,
+                    ci.signers
+                );
+                assert_eq!(report.untranslatable.len(), 1, "{name}");
+                assert_eq!(report.translated_rules, 0, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_time_limit_scope_or_report_only_override_is_reported() {
+        let rule = |action| {
+            make_rule(
+                1,
+                action,
+                crit(
+                    Field::HashAuthenticodeSha256,
+                    Operator::Equals,
+                    &[&"ab".repeat(32)],
+                ),
+                vec![ObjectType::Executable],
+            )
+        };
+        let mut expired = rule(Action::Allow {});
+        expired.expires_at = Some("2020-01-01T00:00:00Z".parse().unwrap());
+        let mut later = rule(Action::Allow {});
+        later.activates_at = Some("2090-01-01T00:00:00Z".parse().unwrap());
+        for r in [expired, later] {
+            let (ci, report) = translate_one(r);
+            assert!(is_empty(&ci));
+            assert_eq!(report.untranslatable.len(), 1);
+        }
+
+        let mut assigned = base_doc(vec![rule(Action::Allow {})]);
+        assigned.policy.rule_set_scopes = vec![crate::scope::RuleSetScope {
+            rule_set: assigned.rule_sets[0].id,
+            scopes: vec![Default::default()],
+        }];
+        let mut scoped = base_doc(vec![rule(Action::Allow {})]);
+        scoped.policy.scope = Some(Default::default());
+        for doc in [assigned, scoped] {
+            let (ci, report) =
+                translate_policy(&doc, &EmptyFileIdentityStore, &TranslateOptions::default())
+                    .unwrap();
+            assert!(is_empty(&ci));
+            assert_eq!(report.untranslatable.len(), 1);
+        }
+
+        let mut never = rule(deny());
+        never.enforcement_override = EnforcementOverride::NeverEnforce;
+        for (mode, emitted) in [(Mode::Enforce, false), (Mode::Audit, true)] {
+            let opts = TranslateOptions {
+                mode,
+                ..Default::default()
+            };
+            let doc = base_doc(vec![never.clone()]);
+            let (ci, _) = translate_policy(&doc, &EmptyFileIdentityStore, &opts).unwrap();
+            assert_eq!(!is_empty(&ci), emitted, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn every_value_and_name_reaches_the_native_policy() {
+        let (a, b) = ("d1".repeat(32), "d2".repeat(32));
+        let (ci, report) = translate_one(make_rule(
+            1,
+            deny(),
+            Match::All(vec![
+                crit(Field::SignerTbsHash, Operator::Equals, &[&a, &b]),
+                crit(Field::SignerPublisher, Operator::Equals, &["P1", "P2"]),
+                crit(
+                    Field::MetaOriginalFilename,
+                    Operator::Equals,
+                    &["x.exe", "y.exe"],
+                ),
+                crit(Field::MetaProductName, Operator::Equals, &["Suite"]),
+            ]),
+            vec![ObjectType::Executable],
+        ));
+        assert_eq!(report.translated_rules, 1);
+        assert_eq!(ci.signers.len(), 4);
+        assert!(ci.signers.iter().all(|s| s.file_attrib_refs.len() == 2));
+        assert!(
+            ci.file_rules
+                .iter()
+                .all(|f| f.file_name.is_some() && f.product_name.as_deref() == Some("Suite"))
+        );
+
+        let (ci, _) = translate_one(make_rule(
+            2,
+            deny(),
+            crit(
+                Field::MetaOriginalFilename,
+                Operator::Equals,
+                &["x.exe", "y.exe"],
+            ),
+            vec![ObjectType::Executable],
+        ));
+        let names: Vec<_> = ci
+            .file_rules
+            .iter()
+            .filter_map(|f| f.file_name.as_deref())
+            .collect();
+        assert_eq!(names, ["x.exe", "y.exe"]);
+
+        let (ci, report) = translate_one(make_rule(
+            3,
+            deny(),
+            crit(Field::HashSha256, Operator::Equals, &[&format!("0x{a}")]),
+            vec![ObjectType::Executable],
+        ));
+        assert_eq!(
+            ci.file_rules[0].hash.as_deref(),
+            Some(a.to_uppercase().as_str())
+        );
+        assert!(report.warnings.iter().any(|w| w.contains("flat-file hash")));
+
+        let (ci, _) = translate_one(make_rule(
+            4,
+            deny(),
+            crit(Field::PathFull, Operator::StartsWith, &["C:\\Bad\\"]),
+            vec![ObjectType::Executable],
+        ));
+        let paths: Vec<_> = ci
+            .file_rules
+            .iter()
+            .filter_map(|f| f.file_path.as_deref())
+            .collect();
+        assert_eq!(paths, ["C:\\Bad", "C:\\Bad\\*"]);
+    }
+
+    #[test]
+    fn signers_used_differently_keep_their_own_file_limits() {
+        let tbs = || crit(Field::SignerTbsHash, Operator::Equals, &[&"d1".repeat(32)]);
+        let named = |n: &str| {
+            Match::All(vec![
+                tbs(),
+                crit(Field::MetaOriginalFilename, Operator::Equals, &[n]),
+            ])
+        };
+        let exe = || vec![ObjectType::Executable];
+        // A deny of the whole publisher stays whole, whichever comes first.
+        for rules in [
+            vec![
+                make_rule(1, deny(), tbs(), exe()),
+                make_rule(2, deny(), named("x.exe"), exe()),
+            ],
+            vec![
+                make_rule(2, deny(), named("x.exe"), exe()),
+                make_rule(1, deny(), tbs(), exe()),
+            ],
+        ] {
+            let (ci, _) = translate_policy(
+                &base_doc(rules),
+                &EmptyFileIdentityStore,
+                &TranslateOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                ci.signers
+                    .iter()
+                    .filter(|s| s.file_attrib_refs.is_empty())
+                    .count(),
+                1
+            );
+        }
+        // An allow and a deny never share a list; two allows do.
+        let (ci, _) = translate_policy(
+            &base_doc(vec![
+                make_rule(1, Action::Allow {}, named("good.exe"), exe()),
+                make_rule(2, deny(), named("bad.exe"), exe()),
+                make_rule(3, Action::Allow {}, named("fine.exe"), exe()),
+            ]),
+            &EmptyFileIdentityStore,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let mut refs: Vec<usize> = ci
+            .signers
+            .iter()
+            .map(|s| s.file_attrib_refs.len())
+            .collect();
+        refs.sort_unstable();
+        assert_eq!(refs, [1, 2]);
+    }
+
+    #[test]
+    fn expanding_an_exclusion_leaves_the_excluded_files_out() {
+        let mut store = InMemoryFileIdentityStore::default();
+        for (n, path) in [
+            ("b1", "%OSDRIVE%\\Tools\\good.exe"),
+            ("b2", "%OSDRIVE%\\Tools\\bad.exe"),
+            ("b3", "%OSDRIVE%\\ToolsElsewhere\\other.exe"),
+        ] {
+            store.insert(FileIdentityRecord {
+                path: Some(path.into()),
+                authenticode_sha256: Some(n.repeat(32)),
+                is_user_mode: true,
+                ..Default::default()
+            });
+        }
+        let opts = TranslateOptions {
+            on_unsupported_exclusion: OnUnsupportedExclusion::ExpandToHashes,
+            ..Default::default()
+        };
+        let doc = |excluded: &str| {
+            base_doc(vec![make_rule(
+                1,
+                Action::Allow {},
+                Match::All(vec![
+                    crit(
+                        Field::PathDirectory,
+                        Operator::StartsWith,
+                        &["%OSDRIVE%\\Tools"],
+                    ),
+                    Match::Not(Box::new(crit(
+                        Field::PathFull,
+                        Operator::Wildcard,
+                        &[excluded],
+                    ))),
+                ]),
+                vec![ObjectType::Executable],
+            )])
+        };
+        let (ci, _) = translate_policy(&doc("C:\\Tools\\bad.exe"), &store, &opts).unwrap();
+        let hashes: Vec<_> = ci
+            .file_rules
+            .iter()
+            .filter_map(|f| f.hash.clone())
+            .collect();
+        assert_eq!(hashes, ["B1".repeat(32)]);
+        let (ci, report) = translate_policy(&doc("C:\\Tools\\**"), &store, &opts).unwrap();
+        assert!(is_empty(&ci));
+        assert_eq!(report.untranslatable.len(), 1);
+    }
+
+    fn path_component() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec!["a", "b", "ab", "a.exe", "**"])
+    }
+
+    proptest! {
+        /// A path value either has no native form, or its native patterns
+        /// match exactly what the evaluator matches.
+        #[test]
+        fn native_paths_match_what_the_evaluator_matches(
+            pattern in prop::collection::vec(path_component(), 1..5),
+            path in prop::collection::vec(prop::sample::select(vec!["a", "b", "ab", "a.exe"]), 1..6),
+            operator in prop::sample::select(vec![
+                Operator::Equals, Operator::StartsWith, Operator::Wildcard,
+            ]),
+            field in prop::sample::select(vec![Field::PathFull, Field::PathDirectory]),
+        ) {
+            let value = format!("C:\\{}", pattern.join("\\"));
+            let raw = format!("C:\\{}", path.join("\\"));
+            if let Ok(native) = native_file_paths(field, operator, &value) {
+                let tree = CompiledMatch::compile(&crit(field, operator, &[&value])).unwrap();
+                let facts = ObjectFacts::new().with_path(PathFact::new(&raw, &VolumeMap::new()));
+                let ctx = EvalContext {
+                    action: ActionKind::Deny,
+                    variables: &PathVariables::new(),
+                    context: &EvaluationContext::EMPTY,
+                };
+                let ours = tree.eval(&facts, &ctx).matches();
+                let theirs = native
+                    .iter()
+                    .any(|n| crate::native::simulate::wildcard_match_ci(n, &raw));
+                // `C:\a\**` also matches a file called `C:\a`, which cannot
+                // exist beside a folder of that name.
+                let folder_itself = operator == Operator::Wildcard
+                    && native.iter().any(|n| n.strip_suffix("\\*").is_some_and(
+                        |dir| crate::native::simulate::wildcard_match_ci(dir, &raw)));
+                prop_assert!(ours == theirs || folder_itself, "{value} {raw} {native:?}");
+            }
+        }
     }
 
     proptest! {

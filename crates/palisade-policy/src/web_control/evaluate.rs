@@ -47,7 +47,7 @@ use super::model::{
     MAX_RULES, MAX_TAG_ENTRIES, MAX_VALUE_BYTES, MatchKind, WebAction, WebDefault, WebMode,
     WebPolicy, WebPolicyError, WebRule,
 };
-use super::url::{Host, ParsedUrl, domain_matches};
+use super::url::{Host, ParsedUrl, domain_matches, names_port};
 
 /// The compiled-size limit of one `url_regex`, in bytes.
 pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -217,6 +217,8 @@ const CLASS_IP: u8 = 5;
 struct HostPattern {
     scheme: Option<String>,
     host: Host,
+    /// The port a prefix names. Without one, every port matches.
+    port: Option<u16>,
     include_subdomains: bool,
     /// `None` for a bare domain.
     path_prefix: Option<String>,
@@ -235,6 +237,7 @@ impl HostPattern {
         Ok(Self {
             scheme: None,
             host,
+            port: None,
             include_subdomains: include_subdomains || wildcard,
             path_prefix: None,
         })
@@ -258,6 +261,9 @@ impl HostPattern {
         Ok(Self {
             scheme,
             host: parsed.host().clone(),
+            port: names_port(host_part)
+                .then(|| parsed.effective_port())
+                .flatten(),
             include_subdomains: include_subdomains || wildcard,
             path_prefix: Some(parsed.path().to_owned()),
         })
@@ -273,6 +279,9 @@ impl HostPattern {
             if !same {
                 return None;
             }
+        }
+        if self.port.is_some() && self.port != url.effective_port() {
+            return None;
         }
         let exact = match (&self.host, url.host()) {
             (Host::Domain(rule), Host::Domain(host)) => {
@@ -829,17 +838,24 @@ fn user_in(users: &[String], request: &WebRequest<'_>) -> Option<bool> {
     if direct {
         return Some(true);
     }
-    match request.user_groups {
-        Some(groups) => Some(
-            groups
-                .iter()
-                .any(|g| users.iter().any(|u| u.eq_ignore_ascii_case(g))),
-        ),
-        // Group membership not collected: a group-scoped rule cannot be
-        // ruled out.
-        None if users.iter().any(|u| u.starts_with("s-1-")) => None,
-        None => Some(false),
+    let groups = request.user_groups;
+    if groups
+        .iter()
+        .flat_map(|gs| gs.iter())
+        .any(|g| users.iter().any(|u| u.eq_ignore_ascii_case(g)))
+    {
+        return Some(true);
     }
+    // A SID may be the user's or a group's, and a name only the user's: an
+    // entry whose fact was not collected cannot be ruled out.
+    let undecided = users.iter().any(|u| {
+        if u.starts_with("s-1-") {
+            sid.is_none() || groups.is_none()
+        } else {
+            name.is_none()
+        }
+    });
+    (!undecided).then_some(false)
 }
 
 fn ip_candidates<'a>(
