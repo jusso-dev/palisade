@@ -152,6 +152,34 @@ fn recompiling_an_imported_signer_rule_gives_an_equivalent_signer() {
     );
 }
 
+#[test]
+fn an_imported_signer_needs_every_eku_it_lists() {
+    let mut src = supplemental_with_signer();
+    for (id, value_hex) in [
+        ("ID_EKU_E_1", CERTIFIED_DRIVER_EKU_HEX),
+        // 1.3.6.1.5.5.7.3.3, code signing.
+        ("ID_EKU_E_2", "01082B06010505070303"),
+    ] {
+        src.ekus.push(Eku {
+            id: id.into(),
+            friendly_name: None,
+            value_hex: value_hex.into(),
+            comment: None,
+            origin: Origin::Manual,
+            backref: None,
+        });
+        src.signers[0].cert_ekus.push(id.into());
+    }
+    let out = ci_xml::import(&xml(&src), &ImportOptions::default()).unwrap();
+    let rules = all_rules(&out.document);
+    let eku = criteria(&rules[0].match_)
+        .into_iter()
+        .find(|c| c.field == Field::SignerEku)
+        .unwrap();
+    assert_eq!(eku.values.len(), 2);
+    assert_eq!(eku.operator, Operator::AllOf);
+}
+
 fn base_with_everything() -> CiPolicy {
     let mut p = CiPolicy::new_base(deterministic_guid("everything"), "Corp base");
     p.options.insert(RuleOption::EnabledUmci);
