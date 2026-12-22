@@ -125,7 +125,7 @@ pub fn render_computers_list_page(ctx: &ConsoleContext, view: &ComputersListView
                 .elem(el("td").text(&row.group))
                 .elem(el("td").child(render_badge(&row.mode, mode_tone)))
                 .elem(el("td").text(&row.machine_type))
-                .elem(el("td").text(&row.os_version))
+                .elem(el("td").class("os-cell").text(&row.os_version))
                 .elem(el("td").child(bidi_ltr_code(&row.agent_version)))
                 .elem(
                     el("td")
@@ -525,17 +525,20 @@ pub fn render_groups_and_assignment_page(
         r_rows = r_rows.child(render_empty_row(5, "No assignment rules."));
     }
 
+    let header = el("div").class("page-header").elem(
+        el("h1")
+            .class("page-title")
+            .text(&ctx.t("computers-groups-title")),
+    );
     let content = el("div")
         .class("two-col")
         .elem(
             el("section")
                 .class("card")
                 .elem(
-                    el("div").class("card-header").elem(
-                        el("h1")
-                            .class("card-title")
-                            .text(&ctx.t("computers-groups-title")),
-                    ),
+                    el("div")
+                        .class("card-header")
+                        .elem(el("h2").class("card-title").text(&ctx.t("nav-groups"))),
                 )
                 .elem(
                     el("table")
@@ -602,5 +605,9 @@ pub fn render_groups_and_assignment_page(
         )
         .build();
 
-    render_app_shell(ctx, &ctx.t("computers-groups-title"), content)
+    render_app_shell(
+        ctx,
+        &ctx.t("computers-groups-title"),
+        Html::join(&[header.build(), content]),
+    )
 }

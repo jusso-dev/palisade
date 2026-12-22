@@ -791,10 +791,10 @@ pub fn render_e8_posture_body(ctx: &ConsoleContext, view: &E8PostureView) -> Htm
         let mut rows = Vec::new();
         for c in &s.controls {
             let control_cell = if c.evidence_href.is_empty() {
-                el("span").class("mono").text(&c.ism_id).build()
+                el("span").class("mono nowrap").text(&c.ism_id).build()
             } else {
                 el("a")
-                    .class("mono")
+                    .class("mono nowrap")
                     .attr("href", &c.evidence_href)
                     .attr("aria-label", &format!("{} evidence", c.ism_id))
                     .text(&c.ism_id)
@@ -812,11 +812,14 @@ pub fn render_e8_posture_body(ctx: &ConsoleContext, view: &E8PostureView) -> Htm
                 Html::text(&format!("ML{}", c.maturity_level)),
                 render_badge(c.outcome.label(), c.outcome.tone()),
                 Html::text(c.evidence_quality.label()),
-                Html::text(if c.last_evaluated.is_empty() {
-                    "Never"
-                } else {
-                    &c.last_evaluated
-                }),
+                el("span")
+                    .class("nowrap")
+                    .text(if c.last_evaluated.is_empty() {
+                        "Never"
+                    } else {
+                        &c.last_evaluated
+                    })
+                    .build(),
                 el("span")
                     .child(sparkline(&c.trend_pct))
                     .opt_child(

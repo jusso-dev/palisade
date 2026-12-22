@@ -2138,6 +2138,7 @@ async fn console_branding(
         );
     }
     let body = el("div")
+        .class("page-stack")
         .elem(
             el("div")
                 .class("page-header")

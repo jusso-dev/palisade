@@ -2,13 +2,14 @@
 
 app-name = باليسيد
 app-skip-to-content = انتقل إلى المحتوى الرئيسي
+nav-menu = القائمة
 nav-dashboard = لوحة التحكم
 nav-computers-group = الأجهزة
-nav-computers = الأجهزة
+nav-computers = جميع الأجهزة
 nav-groups = المجموعات
 nav-assignment-rules = قواعد التعيين
 nav-policies-group = السياسات
-nav-policies = السياسات
+nav-policies = جميع السياسات
 nav-rule-groups = مجموعات القواعد
 nav-blocklists = قوائم الحظر
 nav-messages = الرسائل

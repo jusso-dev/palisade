@@ -11,6 +11,14 @@ pub const CONSOLE_CSS: &str = include_str!("../assets/console.css");
 /// Embedded strict-CSP console script (`assets/console.js`).
 pub const CONSOLE_JS: &str = include_str!("../assets/console.js");
 
+/// Embedded text font, a Latin subset of Geist with weights 400 to 700 (SIL Open
+/// Font License 1.1, `assets/fonts/OFL.txt`).
+const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/geist.woff2");
+
+/// Embedded monospace font, a Latin subset of Geist Mono with weights 400 to
+/// 600 (same licence).
+const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/geist-mono.woff2");
+
 /// Recommended `Cache-Control` header value for content-hashed static assets.
 pub const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
@@ -23,8 +31,8 @@ pub struct StaticAsset {
     pub hashed_path: String,
     /// HTTP `Content-Type` header value.
     pub content_type: &'static str,
-    /// Raw UTF-8 asset body.
-    pub body: &'static str,
+    /// Raw asset body.
+    pub body: &'static [u8],
     /// Lowercase hex SHA-256 digest of `body`.
     pub sha256_hex: String,
     /// Strong HTTP ETag (`"<sha256_hex>"`).
@@ -40,6 +48,8 @@ pub struct AssetRegistry {
     pub css: StaticAsset,
     /// Embedded external JavaScript asset.
     pub js: StaticAsset,
+    /// Embedded fonts. The stylesheet names their hashed paths.
+    pub fonts: [StaticAsset; 2],
 }
 
 impl Default for AssetRegistry {
@@ -58,15 +68,25 @@ impl AssetRegistry {
                 "console",
                 "css",
                 "text/css; charset=utf-8",
-                CONSOLE_CSS,
+                CONSOLE_CSS.as_bytes(),
             ),
             js: build_asset(
                 "console.js",
                 "console",
                 "js",
                 "application/javascript; charset=utf-8",
-                CONSOLE_JS,
+                CONSOLE_JS.as_bytes(),
             ),
+            fonts: [
+                build_asset("geist.woff2", "geist", "woff2", "font/woff2", FONT_SANS),
+                build_asset(
+                    "geist-mono.woff2",
+                    "geist-mono",
+                    "woff2",
+                    "font/woff2",
+                    FONT_MONO,
+                ),
+            ],
         }
     }
 
@@ -79,7 +99,7 @@ impl AssetRegistry {
         if path == self.js.hashed_path || path == "/assets/console.js" {
             return Some(&self.js);
         }
-        None
+        self.fonts.iter().find(|f| path == f.hashed_path)
     }
 
     /// Returns a strict `Content-Security-Policy` header value compatible with
@@ -107,9 +127,9 @@ fn build_asset(
     stem: &str,
     ext: &str,
     content_type: &'static str,
-    body: &'static str,
+    body: &'static [u8],
 ) -> StaticAsset {
-    let digest = Sha256::digest(body.as_bytes());
+    let digest = Sha256::digest(body);
     let sha256_hex = hex_lower(&digest);
     let short = &sha256_hex[..12];
     let hashed_path = format!("/assets/{stem}.{short}.{ext}");

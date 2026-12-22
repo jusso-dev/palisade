@@ -971,24 +971,49 @@ fn render_sidebar(ctx: &ConsoleContext) -> Html {
             ),
     );
 
-    let mut nav = el("nav").attr("aria-label", "Primary navigation");
+    // Shown on small screens only, where the menu starts closed.
+    brand_box = brand_box.elem(
+        el("button")
+            .class("btn nav-toggle")
+            .attr("type", "button")
+            .attr("aria-expanded", "false")
+            .attr("aria-controls", "primary-nav")
+            .text(&ctx.t("nav-menu")),
+    );
+
+    let mut nav = el("nav")
+        .id("primary-nav")
+        .attr("aria-label", "Primary navigation");
 
     let groups = visible_nav_groups(ctx);
     // `/events/audit` is under `/events` too: only the closest entry is current.
+    // `/policies/messages` redirects to `/messages`.
+    let path = match ctx.current_path.as_str() {
+        "/messages" => "/policies/messages",
+        other => other,
+    };
     let current = groups
         .iter()
         .flat_map(|g| &g.items)
         .map(|i| i.href)
-        .filter(|href| {
-            ctx.current_path == *href || ctx.current_path.starts_with(&format!("{href}/"))
-        })
+        .filter(|href| path == *href || path.starts_with(&format!("{href}/")))
         .max_by_key(|href| href.len());
-    for group in groups {
+    for (index, group) in groups.into_iter().enumerate() {
+        // A section with one page of the same name needs no heading above it.
+        let single = matches!(group.items.as_slice(), [only] if only.label == group.title);
+        let title_id = format!("nav-group-{index}");
         let mut list = el("ul").class("nav-list");
+        if !single {
+            list = list.attr("aria-labelledby", &title_id);
+        }
         for item in group.items {
             let is_current = current == Some(item.href);
             let mut link = el("a")
-                .class("nav-link")
+                .class(if single {
+                    "nav-link nav-link-section"
+                } else {
+                    "nav-link"
+                })
                 .attr("href", item.href)
                 .elem(el("span").text(&item.label));
             if is_current {
@@ -999,12 +1024,16 @@ fn render_sidebar(ctx: &ConsoleContext) -> Html {
             }
             list = list.elem(el("li").elem(link));
         }
-        nav = nav.elem(
-            el("div")
-                .class("nav-group")
-                .elem(el("div").class("nav-group-title").text(&group.title))
-                .elem(list),
-        );
+        let mut section = el("div").class("nav-group");
+        if !single {
+            section = section.elem(
+                el("div")
+                    .id(&title_id)
+                    .class("nav-group-title")
+                    .text(&group.title),
+            );
+        }
+        nav = nav.elem(section.elem(list));
     }
 
     el("aside")
@@ -1012,6 +1041,16 @@ fn render_sidebar(ctx: &ConsoleContext) -> Html {
         .elem(brand_box)
         .elem(nav)
         .build()
+}
+
+/// Nothing pending needs no alarm colour. `console.js` applies the same rule to
+/// live updates.
+fn pending_class(count: u64, class: &'static str) -> &'static str {
+    if count == 0 {
+        "badge badge-neutral"
+    } else {
+        class
+    }
 }
 
 fn render_topbar(ctx: &ConsoleContext) -> Html {
@@ -1086,7 +1125,8 @@ fn render_topbar(ctx: &ConsoleContext) -> Html {
     if ctx.can_any(&["deploy.view", "deploy.queue", "deploy.execute"]) {
         right = right.elem(
             el("a")
-                .class("badge badge-danger")
+                .class(pending_class(ctx.pending_deploys, "badge badge-danger"))
+                .attr("data-pending-class", "badge badge-danger")
                 .attr("href", "/policies/deployments")
                 .attr("title", &ctx.t("topbar-pending-deploys"))
                 .text(&format!("{}: ", ctx.t("topbar-pending-deploys")))
@@ -1100,7 +1140,8 @@ fn render_topbar(ctx: &ConsoleContext) -> Html {
     if ctx.can("approval.view") {
         right = right.elem(
             el("a")
-                .class("badge badge-warn")
+                .class(pending_class(ctx.pending_approvals, "badge badge-warn"))
+                .attr("data-pending-class", "badge badge-warn")
                 .attr("href", "/approvals")
                 .attr("title", &ctx.t("topbar-pending-approvals"))
                 .text(&format!("{}: ", ctx.t("topbar-pending-approvals")))

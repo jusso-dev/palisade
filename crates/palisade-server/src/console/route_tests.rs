@@ -243,6 +243,10 @@ fn dead_buttons(html: &str) -> Vec<String> {
             ]
             .iter()
             .any(|hook| attrs.contains(hook))
+                // The menu button opens the element it names.
+                && !attr_values(attrs, "aria-controls")
+                    .iter()
+                    .any(|id| html.contains(&format!("id=\"{id}\"")))
         })
         .map(|(_, body)| body.split('<').next().unwrap_or("").to_owned())
         .collect()
