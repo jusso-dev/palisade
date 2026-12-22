@@ -1789,3 +1789,39 @@ async fn console_approval_needs_the_request_types_permission() {
         }
     }
 }
+
+#[tokio::test]
+async fn deleted_tenants_are_read_only() {
+    let h = Harness::new();
+    h.user("admin", "Super Admin");
+    let child = h.child("acme");
+    let sess = h.login("admin").await;
+    let (st, body) = h
+        .call(
+            "DELETE",
+            &format!("/api/v1/tenants/{child}"),
+            &sess,
+            None,
+            json!({ "confirm_slug": "acme" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/policies",
+            &sess,
+            Some(&child),
+            json!({ "name": "Late" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    let (st, _) = h
+        .call("GET", "/api/v1/policies", &sess, Some(&child), Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    // Resuming is the way back.
+    let resume = format!("/api/v1/tenants/{child}/resume");
+    let (st, body) = h.call("POST", &resume, &sess, None, Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}

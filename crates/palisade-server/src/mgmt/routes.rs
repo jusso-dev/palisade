@@ -3251,6 +3251,14 @@ fn enforce_tenant_policies(
             "tenant is suspended and read-only",
         )));
     }
+    if tenant.status == TenantStatus::Deleting && is_write && !allow_suspended_write {
+        return Err(Box::new(problem_resp(
+            StatusCode::FORBIDDEN,
+            "tenant-deleted",
+            "Forbidden",
+            "tenant is being deleted and is read-only",
+        )));
+    }
     if is_instance_operator {
         match evaluate_support_access(&tenant.settings, is_write, now_secs) {
             SupportAccessVerdict::Allowed => {
