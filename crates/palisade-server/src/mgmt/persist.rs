@@ -55,24 +55,80 @@ fn sha256(bytes: &[u8]) -> Hash {
     sha2::Sha256::digest(bytes).into()
 }
 
+fn read_key(path: &Path) -> Result<(KekId, zeroize::Zeroizing<[u8; 32]>), String> {
+    let key = crate::enrol::production::load_32_byte_key(path, "management key")?;
+    // Named after the key itself, so a row says which key it needs.
+    let name = format!("mgmt-{}", hex(sha256(&*key).get(..6).unwrap_or_default()));
+    let id = KekId::new(name).map_err(|e| e.to_string())?;
+    Ok((id, key))
+}
+
+/// Validates `[management]` key settings before binding listeners
+/// (`check-config` and `serve` preflight). Returns every problem found.
+pub fn preflight(settings: &crate::config::ManagementSettings, has_database: bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    let current = match &settings.kek_file {
+        Some(path) => match read_key(path) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                errors.push(format!("management.kek_file: {e}"));
+                None
+            }
+        },
+        None => {
+            if has_database {
+                errors.push(crate::config::MISSING_KEK.to_owned());
+            }
+            None
+        }
+    };
+    let previous = match &settings.previous_kek_file {
+        Some(path) => match read_key(path) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                errors.push(format!("management.previous_kek_file: {e}"));
+                None
+            }
+        },
+        None => None,
+    };
+    match (current, previous) {
+        (Some((id, key)), Some((old_id, old_key))) => {
+            match SoftwareKekProvider::new(old_id, &old_key) {
+                Ok(mut keys) => {
+                    if let Err(e) = keys.rotate(id, &key) {
+                        errors.push(format!("management.previous_kek_file: {e}"));
+                    }
+                }
+                Err(e) => errors.push(format!("management.previous_kek_file: {e}")),
+            }
+        }
+        (Some((id, key)), None) => {
+            if let Err(e) = SoftwareKekProvider::new(id, &key) {
+                errors.push(format!("management.kek_file: {e}"));
+            }
+        }
+        (None, Some((old_id, old_key))) => {
+            if let Err(e) = SoftwareKekProvider::new(old_id, &old_key) {
+                errors.push(format!("management.previous_kek_file: {e}"));
+            }
+        }
+        (None, None) => {}
+    }
+    errors
+}
+
 /// Reads `management.kek_file`: 32 bytes, raw, or as hex or base64 text. With
 /// `previous`, objects encrypted under that key are still read, and are
 /// encrypted again under the new one at start-up.
 pub fn load_keys(path: &Path, previous: Option<&Path>) -> Result<Arc<dyn KekProvider>, String> {
-    let read = |path: &Path| {
-        let key = crate::enrol::production::load_32_byte_key(path, "management key")?;
-        // Named after the key itself, so a row says which key it needs.
-        let name = format!("mgmt-{}", hex(sha256(&*key).get(..6).unwrap_or_default()));
-        let id = KekId::new(name).map_err(|e| e.to_string())?;
-        Ok::<_, String>((id, key))
-    };
-    let (id, key) = read(path)?;
+    let (id, key) = read_key(path)?;
     let Some(previous) = previous else {
         return Ok(Arc::new(
             SoftwareKekProvider::new(id, &key).map_err(|e| e.to_string())?,
         ));
     };
-    let (old_id, old_key) = read(previous)?;
+    let (old_id, old_key) = read_key(previous)?;
     let mut keys = SoftwareKekProvider::new(old_id, &old_key).map_err(|e| e.to_string())?;
     keys.rotate(id, &key).map_err(|e| e.to_string())?;
     Ok(Arc::new(keys))

@@ -526,3 +526,136 @@ fn serve_logs_json_and_exits_zero_on_sigterm() {
     assert!(all.contains("shutdown signal received"), "{all}");
     assert!(all.contains("shutdown complete"), "{all}");
 }
+
+fn write_secret_file(path: &std::path::Path, content: &str) {
+    std::fs::write(path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[test]
+fn check_config_rejects_database_without_management_kek_file() {
+    let pki = pki("cli-no-kek", &["localhost"]);
+    write_secret_file(&pki.dir.join("runtime.password"), "pw\n");
+    let path = write_config(
+        &pki,
+        &config_body(
+            1,
+            2,
+            "[database]\nhost = \"127.0.0.1\"\nname = \"p\"\nuser = \"app\"\n\
+             password_file = \"runtime.password\"\ntls = \"disable\"\n",
+        ),
+    );
+    let (code, _, err) = run(&["check-config", "-c", path.to_str().unwrap()], &[]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("management.kek_file is not set"), "{err}");
+}
+
+#[test]
+fn check_config_validates_management_kek_files() {
+    let pki = pki("cli-kek-files", &["localhost"]);
+    write_secret_file(&pki.dir.join("runtime.password"), "pw\n");
+    write_secret_file(
+        &pki.dir.join("kek-1.key"),
+        &format!("{}\n", "11".repeat(32)),
+    );
+    write_secret_file(
+        &pki.dir.join("kek-2.key"),
+        &format!("{}\n", "22".repeat(32)),
+    );
+    write_secret_file(
+        &pki.dir.join("kek-1-copy.key"),
+        &format!("{}\n", "11".repeat(32)),
+    );
+    write_secret_file(&pki.dir.join("kek-short.key"), "not-32-bytes\n");
+
+    let check = |management: &str| {
+        let extra = format!(
+            "[database]\nhost = \"127.0.0.1\"\nname = \"p\"\nuser = \"app\"\n\
+             password_file = \"runtime.password\"\ntls = \"disable\"\n{management}"
+        );
+        let path = write_config(&pki, &config_body(1, 2, &extra));
+        run(&["check-config", "-c", path.to_str().unwrap()], &[])
+    };
+
+    let (code, _, err) = check("[management]\nkek_file = \"kek-1.key\"\n");
+    assert_eq!(code, 0, "{err}");
+
+    let (code, _, err) =
+        check("[management]\nkek_file = \"kek-2.key\"\nprevious_kek_file = \"kek-1.key\"\n");
+    assert_eq!(code, 0, "{err}");
+
+    let (code, _, err) = check("[management]\nkek_file = \"missing-kek.key\"\n");
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("management.kek_file"), "{err}");
+
+    let (code, _, err) = check("[management]\nkek_file = \"kek-short.key\"\n");
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("management.kek_file") && err.contains("32 bytes"),
+        "{err}"
+    );
+
+    let (code, _, err) =
+        check("[management]\nkek_file = \"kek-1.key\"\nprevious_kek_file = \"kek-1-copy.key\"\n");
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("management.previous_kek_file") && err.contains("already exists"),
+        "{err}"
+    );
+
+    let (code, _, err) =
+        check("[management]\nkek_file = \"kek-1.key\"\nprevious_kek_file = \"missing-prev.key\"\n");
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("management.previous_kek_file"), "{err}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            pki.dir.join("kek-1.key"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let (code, _, err) = check("[management]\nkek_file = \"kek-1.key\"\n");
+        assert_eq!(code, 2, "{err}");
+        assert!(
+            err.contains("management.kek_file") && err.contains("chmod 600"),
+            "{err}"
+        );
+        std::fs::set_permissions(
+            pki.dir.join("kek-1.key"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn serve_rejects_database_without_management_kek_file_in_preflight() {
+    let pki = pki("cli-serve-no-kek", &["localhost"]);
+    write_secret_file(&pki.dir.join("runtime.password"), "pw\n");
+    let [admin, agent] = free_ports();
+    // Point at a port with no Postgres running: preflight must fail with exit 2
+    // before attempting any database connection.
+    let path = write_config(
+        &pki,
+        &config_body(
+            admin,
+            agent,
+            "[database]\nhost = \"127.0.0.1\"\nport = 1\nname = \"p\"\nuser = \"app\"\n\
+             password_file = \"runtime.password\"\ntls = \"disable\"\n",
+        ),
+    );
+    let (code, _, err) = run(&["serve", "--config", path.to_str().unwrap()], &[]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("management.kek_file is not set"), "{err}");
+    assert!(err.contains("configuration invalid; not starting"), "{err}");
+    assert!(
+        !err.contains("\"level\":\"WARN\""),
+        "missing KEK should be logged as an error, not a warning: {err}"
+    );
+}
