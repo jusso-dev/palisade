@@ -18,8 +18,21 @@ fn config_body(admin: u16, agent: u16, extra: &str) -> String {
     )
 }
 
-fn run(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+/// A `palisade-server` command without the `PG*` variables the server
+/// refuses. The hosted Windows x64 runner sets `PGPASSWORD` for its bundled
+/// PostgreSQL, so a child that inherited it would fail every `[database]`
+/// config check. Removing them from the child is safe, unlike changing this
+/// process's environment, which races with other tests.
+fn server() -> Command {
     let mut cmd = Command::new(BIN);
+    for name in palisade_server::db::REFUSED_PG_ENV {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
+fn run(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = server();
     cmd.args(args);
     for (k, v) in env {
         cmd.env(k, v);
@@ -146,7 +159,7 @@ fn check_config_rejects_a_key_fifo_without_a_writer() {
             .unwrap()
             .success()
     );
-    let mut child = Command::new(BIN)
+    let mut child = server()
         .args(["check-config", "-c"])
         .arg(path)
         .stderr(Stdio::piped())
@@ -231,7 +244,7 @@ fn start_dev_server(cwd: &std::path::Path, [admin, agent]: [u16; 2]) -> DevStart
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    let mut child = Command::new(BIN)
+    let mut child = server()
         .current_dir(cwd)
         .args(["dev-server", "rel/server"])
         .args(["--admin-port", &admin.to_string()])
@@ -385,7 +398,7 @@ fn second_signal_during_drain_exits_one() {
         &pki,
         &config_body(admin, agent, "[shutdown]\ngrace_secs = 600\n"),
     );
-    let mut child = Command::new(BIN)
+    let mut child = server()
         .args(["serve", "--config", path.to_str().unwrap()])
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
@@ -460,7 +473,7 @@ fn serve_logs_json_and_exits_zero_on_sigterm() {
     let key = std::fs::read_to_string(&pki.server_key).unwrap();
     let key_body: String = key.lines().nth(1).unwrap().to_owned();
 
-    let mut child = Command::new(BIN)
+    let mut child = server()
         .args(["serve", "--config", path.to_str().unwrap()])
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
