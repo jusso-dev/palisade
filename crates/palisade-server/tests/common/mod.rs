@@ -5,8 +5,8 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub mod x509;
 
@@ -94,29 +94,73 @@ pub fn pki(tag: &str, server_sans: &[&str]) -> Pki {
     }
 }
 
-/// A free TCP port on loopback (racy, but good enough for tests).
-///
-/// For more than one port, use [`free_ports`]: separate calls can return
-/// the same number, because each probe socket is closed before the next
-/// one asks the OS for a port.
+/// A free TCP port on loopback, reserved for this process until it exits.
 pub fn free_port() -> u16 {
     let [port] = free_ports::<1>();
     port
 }
 
-/// `N` distinct free TCP ports on loopback. Every probe socket stays open
-/// until all `N` have been chosen, so the OS cannot hand the same port out
-/// twice. (The ports can still be taken by another process before the test
-/// binds them, as with [`free_port`].)
+/// `N` distinct free TCP ports on loopback, reserved for this process until
+/// it exits. No other test gets them, in this process or another.
+///
+/// Asking the OS for port 0 and closing the socket does not reserve
+/// anything: before the server under test binds the port, the OS can give it
+/// to another test process, which then holds it for longer than the server's
+/// test waits. So the ports come from below the range the OS hands out
+/// (Linux starts at 32768, others at 49152), in blocks that one process
+/// claims with a file lock.
 pub fn free_ports<const N: usize>() -> [u16; N] {
-    let held: Vec<std::net::TcpListener> = (0..N)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let mut ports = [0u16; N];
-    for (slot, listener) in ports.iter_mut().zip(&held) {
-        *slot = listener.local_addr().unwrap().port();
+    let mut ports = PORTS.lock().unwrap_or_else(PoisonError::into_inner);
+    std::array::from_fn(|_| ports.next_free())
+}
+
+const FIRST_PORT: u16 = 20_000;
+const BLOCK: u16 = 100;
+const BLOCKS: u16 = 120;
+
+static PORTS: Mutex<ReservedPorts> = Mutex::new(ReservedPorts {
+    locks: Vec::new(),
+    left: 0..0,
+});
+
+struct ReservedPorts {
+    /// The lock of every block taken. The OS releases them at exit.
+    locks: Vec<std::fs::File>,
+    /// What is left of the newest block.
+    left: std::ops::Range<u16>,
+}
+
+impl ReservedPorts {
+    fn next_free(&mut self) -> u16 {
+        loop {
+            let Some(port) = self.left.next() else {
+                self.take_block();
+                continue;
+            };
+            // Something other than these tests may listen here.
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
     }
-    ports
+
+    fn take_block(&mut self) {
+        let dir = std::env::temp_dir().join("palisade-test-ports");
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = u16::try_from(std::process::id() % u32::from(BLOCKS)).unwrap();
+        for i in 0..BLOCKS {
+            let block = (start + i) % BLOCKS;
+            let lock = std::fs::File::create(dir.join(format!("{block}.lock"))).unwrap();
+            // Fails for a block this process already holds, too.
+            if lock.try_lock().is_ok() {
+                self.locks.push(lock);
+                let first = FIRST_PORT + block * BLOCK;
+                self.left = first..first + BLOCK;
+                return;
+            }
+        }
+        panic!("every block of test ports is taken; see {}", dir.display());
+    }
 }
 
 /// Builds a client config trusting the test server CA.
@@ -244,14 +288,18 @@ pub fn write_config(pki: &Pki, body: &str) -> PathBuf {
 
 #[cfg(test)]
 mod port_tests {
-    /// Regression test: two listeners in one test must never get the same
-    /// port. Separate `free_port` calls could, and the server then refused
-    /// to start ("listen.admin and listen.agent both use 127.0.0.1 port …").
+    /// Regression test: a port must stay reserved after the call that chose
+    /// it. When it did not, another test could take it before the server
+    /// under test bound it, and the server never became ready.
     #[test]
-    fn free_ports_are_distinct() {
-        for _ in 0..200 {
-            let [a, b, c] = super::free_ports::<3>();
-            assert!(a != b && b != c && a != c, "{a} {b} {c}");
+    fn free_ports_are_never_handed_out_twice() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..100 {
+            for port in super::free_ports::<3>() {
+                assert!(seen.insert(port), "{port} was handed out twice");
+                // Below every range the OS picks from for port 0.
+                assert!(port < 32_768, "{port}");
+            }
         }
     }
 }

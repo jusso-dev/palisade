@@ -410,7 +410,8 @@ async fn start_with_db(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(running.health().readiness().ready);
+    let readiness = running.health().readiness();
+    assert!(readiness.ready, "not ready: {}", readiness.body);
     (running, prod, cfg)
 }
 
