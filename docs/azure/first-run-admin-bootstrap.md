@@ -35,8 +35,8 @@ palisade-server migrate verify --config /etc/palisade/jump-owner.toml
 
 ## Step 3: Create the initial break-glass Super Admin
 
-On a new installation, `--tenant` is an ID you choose (a UUIDv7). `create-admin` creates the root
-tenant with it. Later, use the ID of an existing tenant.
+On a new installation, `create-admin` also creates the root tenant. The account goes into the root tenant
+unless `--tenant` names another.
 
 Write a 24+ character password to a `0600` temporary file (never pass passwords on command-line arguments) and run `create-admin`:
 
@@ -47,7 +47,6 @@ chmod 0600 /tmp/breakglass-admin.pw
 
 palisade-server create-admin \
   --config /etc/palisade/jump-runtime.toml \
-  --tenant 01950000-0000-7000-8000-000000000001 \
   --username breakglass-admin \
   --email secops-breakglass@corp.example \
   --display-name "Break-Glass Super Admin" \

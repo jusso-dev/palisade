@@ -893,6 +893,24 @@ fn clock_millis(clock: &dyn Clock) -> u64 {
     u64::try_from(micros.max(0) / 1000).unwrap_or(0)
 }
 
+/// The root tenant, if the installation has one.
+///
+/// # Errors
+///
+/// If the database cannot be read.
+pub async fn pg_root_tenant(db: &Database) -> Result<Option<Uuid7>, DbError> {
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM palisade.tenant_index")
+        .fetch_all(db.pool())
+        .await?;
+    let mut tx = db.tenant_tx(&TenantScope::new(ids)?).await?;
+    let root: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM palisade.tenant WHERE kind = 'root'")
+            .fetch_optional(tx.conn())
+            .await?;
+    tx.commit().await?;
+    Ok(root.and_then(|id| Uuid7::from_bytes(*id.as_bytes())))
+}
+
 /// Inserts a break-glass local Super Admin user into Postgres (for
 /// `palisade-server create-admin`) and writes a `critical` audit record inside
 /// the same tenant-scoped transaction (#130, #132).

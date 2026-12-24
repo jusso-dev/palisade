@@ -105,11 +105,27 @@ kubectl -n palisade create secret generic palisade-management-kek \
 kubectl -n palisade create secret generic palisade-db-admin \
   --from-file=admin-password=./palisade-secrets/secrets/pg-bootstrap-admin.password
 
-# Public CA bundles (Agent Issuing CA + PostgreSQL CA)
+# Agent enrolment and policy signing
+kubectl -n palisade create secret generic palisade-enrol \
+  --from-file=./palisade-secrets/tls/agent-ca.key \
+  --from-file=./palisade-secrets/secrets/enrol-pepper.key \
+  --from-file=./palisade-secrets/secrets/policy-signing.key \
+  --from-file=./palisade-secrets/secrets/unlock-signing.key \
+  --from-file=./palisade-secrets/secrets/escrow-kek.key
+
+# Public files: the CAs, and the signed list of keys that agents trust
 kubectl -n palisade create configmap palisade-ca-bundles \
+  --from-file=./palisade-secrets/tls/root-ca.crt \
+  --from-file=./palisade-secrets/tls/trust-set.bin \
   --from-file=agent-ca.crt=./palisade-secrets/tls/agent-ca.crt \
   --from-file=db-ca.crt=./palisade-secrets/tls/root-ca.crt
 ```
+
+> **Agents check the server against a pinned root CA**, the one in `root-ca.crt`. A server certificate from
+> another CA, such as the cert-manager issuer below, works for browsers, but agents refuse it. For a
+> cluster that agents connect to, create `palisade-server-tls` from `tls/server.crt` and
+> `tls/server.key` instead of applying the certificate resource, and replace it before its 397 days end
+> ([how](../../crates/palisade-server/README.md#setting-up)).
 
 ### Step 3: Apply the Tanzu Kustomize overlay
 

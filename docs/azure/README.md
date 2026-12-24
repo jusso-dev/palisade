@@ -40,7 +40,7 @@ Branded PDF and editable Word editions (styled in the Kelpie documentation desig
 | `deploy/azure/Deploy-PalisadeAzure.ps1` | PowerShell 7.3+ equivalent of `deploy.sh` |
 | `deploy/azure/Test-PalisadeAzure.ps1` | PowerShell 7.3+ equivalent of `verify.sh` |
 | `deploy/terraform/azure/` | Baseline Terraform equivalent (`versions.tf`, `variables.tf`, `main.tf`, `outputs.tf`) |
-| `deploy/scripts/bootstrap-pki.sh` | Generates P-384 Root CA, Agent Issuing CA, SAN-matched Server TLS cert, and `0600` secret files |
+| `deploy/scripts/bootstrap-pki.sh` | Runs `palisade-server init`: root and issuing CA, server certificate, trust set, signing keys and `0600` secret files |
 | `deploy/scripts/bootstrap-postgres.sh` | Idempotently provisions `palisade_runtime`, `palisade_owner`, and `palisade_app` (`NOSUPERUSER NOBYPASSRLS`) |
 
 ## Quick start

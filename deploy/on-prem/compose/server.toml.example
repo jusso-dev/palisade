@@ -39,6 +39,17 @@ level = "info"
 [management]
 kek_file = "/run/secrets/management-kek.key"
 
+# Lets agents enrol, and signs the policy they get.
+[enrol]
+root_cert_file = "/etc/palisade/tls/root-ca.crt"
+issuing_cert_file = "/etc/palisade/tls/agent-ca.crt"
+issuing_key_file = "/run/secrets/agent-ca.key"
+trust_set_file = "/etc/palisade/tls/trust-set.bin"
+pepper_file = "/run/secrets/enrol-pepper.key"
+policy_key_file = "/run/secrets/policy-signing.key"
+unlock_key_file = "/run/secrets/unlock-signing.key"
+escrow_kek_file = "/run/secrets/escrow-kek.key"
+
 [database]
 host = "postgres"
 port = 5432

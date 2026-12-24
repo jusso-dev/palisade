@@ -3,8 +3,9 @@
 # Prerequisites:
 #   1. Generate PKI & 0600 secrets:
 #        ./deploy/scripts/bootstrap-pki.sh --out-dir ./palisade-secrets \
-#          --admin-host palisade-admin.corp.example --agent-host palisade-agent.corp.example
-#   2. Copy server.toml.example -> ./palisade-secrets/server.toml and set your FQDNs.
+#          --admin-host palisade-admin.corp.example --agent-host palisade-agent.corp.example \
+#          --extra-san postgres
+#   2. Copy server.toml.example over ./palisade-secrets/server.toml and set your FQDNs.
 #   3. Start PostgreSQL first, run deploy/scripts/bootstrap-postgres.sh and
 #      `palisade-server migrate up`, then bring up palisade-server.
 services:
@@ -68,6 +69,8 @@ services:
       - ./palisade-secrets/server.toml:/etc/palisade/server.toml:ro
       - ./palisade-secrets/tls/server.crt:/etc/palisade/tls/server.crt:ro
       - ./palisade-secrets/tls/agent-ca.crt:/etc/palisade/tls/agent-ca.crt:ro
+      - ./palisade-secrets/tls/root-ca.crt:/etc/palisade/tls/root-ca.crt:ro
+      - ./palisade-secrets/tls/trust-set.bin:/etc/palisade/tls/trust-set.bin:ro
       - ./palisade-secrets/tls/root-ca.crt:/etc/palisade/tls/db-ca.crt:ro
     secrets:
       - source: tls_key
@@ -90,6 +93,31 @@ services:
         uid: "65532"
         gid: "65532"
         mode: 0400
+      - source: issuing_key
+        target: /run/secrets/agent-ca.key
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
+      - source: enrol_pepper
+        target: /run/secrets/enrol-pepper.key
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
+      - source: policy_key
+        target: /run/secrets/policy-signing.key
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
+      - source: unlock_key
+        target: /run/secrets/unlock-signing.key
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
+      - source: escrow_kek
+        target: /run/secrets/escrow-kek.key
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
     networks:
       - palisade-internal
     command: ["serve", "--config", "/etc/palisade/server.toml"]
@@ -105,6 +133,16 @@ secrets:
     file: ./palisade-secrets/secrets/db-owner.password
   management_kek:
     file: ./palisade-secrets/secrets/management-kek.key
+  issuing_key:
+    file: ./palisade-secrets/tls/agent-ca.key
+  enrol_pepper:
+    file: ./palisade-secrets/secrets/enrol-pepper.key
+  policy_key:
+    file: ./palisade-secrets/secrets/policy-signing.key
+  unlock_key:
+    file: ./palisade-secrets/secrets/unlock-signing.key
+  escrow_kek:
+    file: ./palisade-secrets/secrets/escrow-kek.key
 
 volumes:
   palisade-pgdata:

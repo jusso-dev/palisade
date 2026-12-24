@@ -9,8 +9,10 @@ For smaller branch offices, lab environments, or **completely disconnected / air
 ./deploy/scripts/bootstrap-pki.sh \
   --out-dir deploy/on-prem/compose/palisade-secrets \
   --admin-host palisade-admin.corp.example \
-  --agent-host palisade-agent.corp.example
+  --agent-host palisade-agent.corp.example \
+  --extra-san postgres
 
+# The configuration for these container paths. Set your names in it.
 cp deploy/on-prem/compose/server.toml.example \
    deploy/on-prem/compose/palisade-secrets/server.toml
 

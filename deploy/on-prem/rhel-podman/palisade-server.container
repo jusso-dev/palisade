@@ -24,6 +24,8 @@ PublishPort=127.0.0.1:9464:9464
 Volume=%h/palisade/config/server.toml:/etc/palisade/server.toml:ro,Z
 Volume=%h/palisade/tls/server.crt:/etc/palisade/tls/server.crt:ro,Z
 Volume=%h/palisade/tls/agent-ca.crt:/etc/palisade/tls/agent-ca.crt:ro,Z
+Volume=%h/palisade/tls/root-ca.crt:/etc/palisade/tls/root-ca.crt:ro,Z
+Volume=%h/palisade/tls/trust-set.bin:/etc/palisade/tls/trust-set.bin:ro,Z
 Volume=%h/palisade/tls/db-ca.crt:/etc/palisade/tls/db-ca.crt:ro,Z
 
 # Strictly restricted Podman secrets (mode 0400, owned by container UID 65532)
@@ -31,6 +33,11 @@ Secret=palisade_tls_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/server
 Secret=palisade_db_runtime_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-runtime.password
 Secret=palisade_db_owner_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-owner.password
 Secret=palisade_management_kek,mode=0400,uid=65532,gid=65532,target=/run/secrets/management-kek.key
+Secret=palisade_issuing_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/agent-ca.key
+Secret=palisade_enrol_pepper,mode=0400,uid=65532,gid=65532,target=/run/secrets/enrol-pepper.key
+Secret=palisade_policy_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/policy-signing.key
+Secret=palisade_unlock_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/unlock-signing.key
+Secret=palisade_escrow_kek,mode=0400,uid=65532,gid=65532,target=/run/secrets/escrow-kek.key
 
 # Hardened container posture
 User=65532:65532

@@ -19,15 +19,15 @@ private DNS zone gives the server the names `console.palisade.internal` and
 
 1. **Install PostgreSQL 16 or later** as a Windows service. The PostgreSQL binaries need the Visual
    C++ runtime.
-2. **Create the certificates and secrets** on a machine with Bash and OpenSSL, and copy the files
-   that `server.toml` names to `C:\Palisade`:
+2. **Create the certificates, secrets and `server.toml`:**
 
-   ```bash
-   ./deploy/scripts/bootstrap-pki.sh --out-dir ./palisade-secrets \
+   ```powershell
+   .\palisade-server.exe init --out-dir C:\Palisade `
      --admin-host console.palisade.internal --agent-host agents.palisade.internal
    ```
 
-   Back up `secrets/management-kek.key`. The server cannot read its stored state without it.
+   Back up `secrets\management-kek.key`. The server cannot read its stored state without it. Move
+   `tls\root-ca.key` to offline storage.
 3. **Restrict the secret files** to SYSTEM and Administrators
    ([rules](../../crates/palisade-server/README.md#secret-files)):
 
@@ -38,16 +38,14 @@ private DNS zone gives the server the names `console.palisade.internal` and
 
 4. **Create the database roles** with
    [`bootstrap.sql`](../../crates/palisade-server/sql/bootstrap.sql), and set their passwords.
-5. **Write `server.toml`.** Start from
-   [`server.example.toml`](../../crates/palisade-server/config/server.example.toml) and use Windows
-   paths in single quotes, such as `kek_file = 'C:\Palisade\secrets\management-kek.key'`.
-6. **Create the schema and the first administrator.** On a new installation, `--tenant` is an ID you
-   choose (a UUIDv7), and it becomes the root tenant:
+5. **Check `server.toml`** with `.\palisade-server.exe check-config -c C:\Palisade\server.toml`. To change a
+   setting, use Windows paths in single quotes, such as `ca_file = 'C:\Palisade\tls\db-ca.crt'`.
+6. **Create the schema and the first administrator.** This also creates the root tenant:
 
    ```powershell
    .\palisade-server.exe migrate up -c server.toml
-   .\palisade-server.exe create-admin -c server.toml --tenant 01950000-0000-7000-8000-000000000001 `
-     --username breakglass-admin --email secops@corp.example --password-file secrets\breakglass.password
+   .\palisade-server.exe create-admin -c server.toml --username breakglass-admin `
+     --email secops@corp.example --password-file secrets\breakglass.password
    ```
 
    Delete the password file afterwards.

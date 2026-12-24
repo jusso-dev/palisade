@@ -2,19 +2,42 @@
 
 The central management server: policy distribution, approvals, inventory and event storage.
 
-**Status:** process skeleton with a database foundation. The binary starts, loads and validates
-its configuration, serves TLS on separate admin, agent and metrics listeners, answers liveness and
-readiness probes, and shuts down gracefully. It connects to Postgres, applies its embedded
-migrations, and isolates tenants with row-level security (see [Database](#database)). It serves
-device enrolment and check-in (see [Enrolment](#enrolment-and-check-in)); the rest of the agent and
-API functionality is still to come. Work is tracked in
-[#126](https://github.com/jusso-dev/palisade/issues/126) and
-[#127](https://github.com/jusso-dev/palisade/issues/127) (epic
-[#10](https://github.com/jusso-dev/palisade/issues/10)).
+**Status:** pre-alpha. It serves the console and management API, device enrolment and check-in, policy
+delivery and event upload, with everything stored in Postgres. See [Not here yet](#not-here-yet).
+
+## Setting up
+
+```sh
+# 1. Certificates, keys, secrets and server.toml. Prints the CA pin for agents.
+palisade-server init --out-dir /etc/palisade \
+  --admin-host palisade.example.com --agent-host palisade.example.com
+# 2. The database and its two roles, with the generated passwords.
+sudo -u postgres ./deploy/scripts/bootstrap-postgres.sh \
+  --owner-password-file /etc/palisade/secrets/db-owner.password \
+  --runtime-password-file /etc/palisade/secrets/db-runtime.password
+# 3. The schema and the first administrator.
+palisade-server migrate up --config /etc/palisade/server.toml
+palisade-server create-admin --config /etc/palisade/server.toml \
+  --username admin --email you@example.com --password-file admin.password
+# 4. Start.
+palisade-server serve --config /etc/palisade/server.toml
+```
+
+Then sign in to `https://palisade.example.com:8443`, create a group, and make an enrolment code under
+**Computers, Enrol Computers**. That page shows the command that installs an agent.
+
+`init` keeps files that exist and makes the ones that are missing. To replace the server certificate
+before its 397 days end, delete `tls/server.crt` and `tls/server.key`, run it again with the same names,
+and restart the server. `tls/root-ca.key` is not needed for that: keep it offline. The issuing CA and
+the policy and unlock keys last five years.
+
+Agents check that the server's certificate chain ends in the root CA they were given (`CA_PIN`). A
+certificate from another CA works for browsers only.
 
 ## Commands
 
 ```text
+palisade-server init          --out-dir <DIR> --admin-host <NAME> --agent-host <NAME>
 palisade-server serve         --config <PATH>   # run until SIGTERM or Ctrl-C
 palisade-server check-config  --config <PATH>   # validate, then print the effective config
 palisade-server migrate up      --config <PATH> # apply pending migrations, then verify
