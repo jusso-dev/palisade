@@ -9,7 +9,7 @@ Palisade explores how application control works end to end on Windows: deciding 
 
 > **About this project:** Palisade is a personal learning project that I've worked on for my own professional development, to understand how application control works end to end. It is **not** a replacement for enterprise products or enterprise support, and it should not be relied on to protect production environments. Use it to learn, experiment and explore.
 
-> **Status: pre-alpha.** Every planned milestone has working code and tests on `main`, with some [known gaps](#known-gaps). Anything may still change. Open work is in [GitHub Issues](https://github.com/jusso-dev/palisade/issues).
+> **Status: pre-alpha.** You can install a server, enrol Windows computers, and audit or block what they run from one console. That whole path was tested on Windows Server 2025 virtual machines in December 2026, with some [known gaps](#known-gaps). Anything may still change. Open work is in [GitHub Issues](https://github.com/jusso-dev/palisade/issues).
 
 > **Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.**
 
@@ -65,6 +65,23 @@ Every console screen, browser CSRF login/logout flow, PQL search, hash-chained a
 |---|---|
 | ![Approvals Workbench](docs/screenshots/08-approvals.png) | ![Essential Eight Posture](docs/screenshots/10-reports-e8.png) |
 
+## Protect your first computer
+
+Once the [server runs](#run-the-server), everything else happens in the console:
+
+1. **Make a group** under **Computers, Groups**. New groups start in audit mode, which reports what a policy would block and blocks nothing.
+2. **Enrol a computer** under **Computers, Enrol Computers**. Create a code, then run the command the page shows, as an administrator on the computer. It appears in the console within seconds:
+
+   ```bat
+   msiexec /i Palisade-x64.msi /qn SERVER_URL=https://palisade.example.com:8443 CA_PIN=sha256/... ENROLL_TOKEN=<code>
+   ```
+
+3. **Write a policy** under **Policies**, publish it, and assign it to the group. Each computer takes it within seconds.
+4. **Look at the events.** **Events, Executions** lists what the policy would have blocked. Allow what people need, and publish again.
+5. **Enforce.** Switch the group to Enforce. It asks for a readiness report or a reason. Later changes go out as [deployments](docs/architecture/console-fleet.md), to everybody at once or to a share of the computers first.
+
+If a policy stops a computer from working or reaching the server, the agent puts the previous one back by itself, after 30 minutes at most. An enrolled agent cannot be stopped, upgraded or removed without a token from the computer's page. For a computer you cannot reach at all, see [recovering a locked-out machine](docs/dev/windows.md).
+
 ## Status by milestone
 
 All planned milestones (M0 to M6) have core Rust implementations and automated tests on `main`. None of it is certified for production.
@@ -81,9 +98,12 @@ All planned milestones (M0 to M6) have core Rust implementations and automated t
 
 ### Known gaps
 
-- **The console is not connected to enrolled agents.** On a real server its list of computers and its execution events stay empty, and a deployment started there does not reach any agent. Enrolment, check-in and policy delivery work through the server's agent API.
-- **Some server state is lost at a restart:** alert rules and incidents, ticketing connectors, the code-signing CA and a few others. The [server README](crates/palisade-server/README.md#not-here-yet) has the full list.
+- **Tested on one system.** Enrolment and enforcement were tested on Windows Server 2025 (x64). Windows 11 and ARM64 build and pass their automated tests, but nobody has run enforcement on them.
+- **Some rules only audit.** Windows enforces rules by hash, publisher and path. It cannot enforce rules about the parent process, the command line, the user or the time of day. `palisade-agent --status` and the computer's page list every rule that is not enforced, and why. The optional driver that would cover them is not part of the installer.
+- **Programs from the Windows vendor run from any folder**, because Windows itself needs them. Use the recommended block rules for the ones that can be misused.
+- **The first file scan takes hours.** Until it ends, publisher rules only know the files seen so far. The scan uses little CPU, and stops while somebody works at the computer.
 - **There is no signed release.** `main-snapshot` is an unsigned pre-release with the Windows agent packages. The server is built from source or as a container image.
+- The [server README](crates/palisade-server/README.md#not-here-yet) lists what the server does not do yet.
 
 ## Try an audit run
 
@@ -112,9 +132,25 @@ It prints the address to open in Chrome, Edge or Firefox, and forgets everything
 
 ## Run the server
 
-A real server needs PostgreSQL 16 or later, TLS certificates and a few secret files. `deploy/scripts/bootstrap-pki.sh` creates the certificates and secrets, `palisade-server migrate up` creates the schema, and `palisade-server create-admin` creates the first administrator.
+A real server needs PostgreSQL 16 or later. On the Linux host that runs both:
 
-Back up `management-kek.key`. It encrypts the secrets in the database, and the server does not start without it.
+```sh
+# Certificates, keys, secrets and a configuration that uses them. Prints the pin that agents check.
+palisade-server init --out-dir /etc/palisade \
+  --admin-host palisade.example.com --agent-host palisade.example.com
+# The database, with one role for the schema and one for the server.
+./deploy/scripts/bootstrap-postgres.sh --local \
+  --owner-password-file /etc/palisade/secrets/db-owner.password \
+  --runtime-password-file /etc/palisade/secrets/db-runtime.password
+palisade-server migrate up --config /etc/palisade/server.toml
+palisade-server create-admin --config /etc/palisade/server.toml \
+  --username admin --email you@example.com --password-file admin.password
+palisade-server serve --config /etc/palisade/server.toml
+```
+
+Sign in at `https://palisade.example.com:8443`. A systemd unit is in [`packaging/server`](packaging/server/palisade-server.service).
+
+Back up `/etc/palisade`, and `secrets/management-kek.key` above all: it encrypts the secrets in the database, and the server does not start without it. Then move `tls/root-ca.key` to offline storage. The server never needs it.
 
 | Where | Guide |
 |---|---|
