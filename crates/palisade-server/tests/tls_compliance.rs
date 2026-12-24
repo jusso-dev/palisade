@@ -406,7 +406,8 @@ async fn start_with_db(
         request_head_timeout: Duration::from_millis(2000),
     });
     let running = prod.mount(server).start();
-    for _ in 0..200 {
+    // A busy CI runner has needed more than two seconds.
+    for _ in 0..1000 {
         if running.health().readiness().ready {
             break;
         }
