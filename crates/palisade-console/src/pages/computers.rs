@@ -972,6 +972,7 @@ pub fn render_group_detail_page(ctx: &ConsoleContext, view: &GroupDetailView) ->
             for p in view.policies.iter().filter(|p| p.inherited_from.is_none()) {
                 list = list.elem(
                     el("label")
+                        .class("check")
                         .elem(
                             el("input")
                                 .attr("type", "checkbox")

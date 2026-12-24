@@ -343,6 +343,7 @@ async fn codes_create(State(state): State<MgmtState>, headers: HeaderMap, body: 
             "group_name": group.name,
             "expires_at": expires_at,
             "max_uses": req.max_uses,
+            "server_url": link.server_url(),
             "ca_pin": link.ca_pin(),
         })),
     )

@@ -779,11 +779,7 @@ pub(super) async fn console_enrolment(
     };
     match (state.fleet.get(), tid.parse()) {
         (Some(link), Ok(tenant)) => {
-            let host = headers
-                .get(header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("this-server");
-            view.server_url = format!("https://{host}");
+            link.server_url().clone_into(&mut view.server_url);
             view.ca_pin = link.ca_pin();
             match crate::mgmt::fleet::routes::codes(link, TenantId(tenant)).await {
                 Ok(codes) => {

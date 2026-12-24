@@ -1339,6 +1339,32 @@ dl + .form-grid {
   font-weight: 400;
 }
 
+.card pre {
+  margin: 12px 0 0;
+  padding: 12px 14px;
+  background: var(--bg-surface-muted);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.form-grid fieldset {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.form-grid legend {
+  padding: 0 4px;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-strong);
+}
+
 .auth-card form,
 .auth-card form > div {
   display: grid;

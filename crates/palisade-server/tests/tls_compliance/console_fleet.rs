@@ -72,7 +72,10 @@ impl Site {
         let key = SoftwareKekProvider::new(KekId::new("test-1").unwrap(), &[7; 32]).unwrap();
         state.attach_persistence(Arc::new(key)).await.unwrap();
         state
-            .attach_fleet(Arc::clone(&stack.service))
+            .attach_fleet(
+                Arc::clone(&stack.service),
+                "https://palisade.example.test:8443".to_owned(),
+            )
             .await
             .unwrap();
         let prepared = server::prepare(&cfg, &[]).unwrap();
@@ -453,7 +456,12 @@ async fn what_the_console_says_reaches_enrolled_devices() {
     let pin = live.stack.authority.root_key().spki_sha256().to_string();
     page(
         "/computers/enrolment".into(),
-        &[&pin, "1 of 1", "used up", "CA_PIN="],
+        &[
+            &pin,
+            "1 of 1",
+            "used up",
+            "SERVER_URL=https://palisade.example.test:8443 CA_PIN=",
+        ],
     )
     .await;
     page("/policies/deployments".into(), &["1 of 1 computers"]).await;

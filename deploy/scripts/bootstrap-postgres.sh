@@ -7,7 +7,12 @@
 #
 # Passwords are read from restricted 0600 files (never passed on CLI args).
 #
-# Usage:
+# Usage, for PostgreSQL on this machine, as root:
+#   ./deploy/scripts/bootstrap-postgres.sh --local \
+#     --owner-password-file /etc/palisade/secrets/db-owner.password \
+#     --runtime-password-file /etc/palisade/secrets/db-runtime.password
+#
+# For a server elsewhere, connect as its administrator:
 #   PGHOST=pg.internal PGUSER=pgadmin PGSSLMODE=verify-full \
 #     ./deploy/scripts/bootstrap-postgres.sh \
 #       --owner-password-file /run/secrets/db-owner.password \
@@ -20,9 +25,12 @@ OWNER_USER="palisade_owner"
 RUNTIME_USER="palisade_app"
 OWNER_PW_FILE=""
 RUNTIME_PW_FILE=""
+PSQL=(psql)
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    # Root reads the password files, and psql runs as the database's own user.
+    --local) PSQL=(runuser -u postgres -- psql); shift ;;
     --database) DATABASE="$2"; shift 2 ;;
     --owner) OWNER_USER="$2"; shift 2 ;;
     --runtime-user) RUNTIME_USER="$2"; shift 2 ;;
@@ -55,13 +63,18 @@ RUNTIME_PW="$(tr -d '\r\n' < "$RUNTIME_PW_FILE")"
 
 echo "Bootstrapping PostgreSQL database '$DATABASE' with roles '$OWNER_USER' and '$RUNTIME_USER'..."
 
-psql -v ON_ERROR_STOP=1 \
-  -v owner="$OWNER_USER" \
-  -v runtime_user="$RUNTIME_USER" \
-  -v database="$DATABASE" \
-  -v owner_pw="$OWNER_PW" \
-  -v runtime_pw="$RUNTIME_PW" \
-  postgres <<'SQL'
+# Quotes a value for psql's \\set.
+quote() {
+  local v="${1//\\/\\\\}"
+  printf "'%s'" "${v//\'/\'\'}"
+}
+
+# The passwords go in through standard input: arguments show in the process list.
+cd /
+{
+  printf '\\set owner_pw %s\n' "$(quote "$OWNER_PW")"
+  printf '\\set runtime_pw %s\n' "$(quote "$RUNTIME_PW")"
+  cat <<'SQL'
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'palisade_runtime') THEN
@@ -111,6 +124,11 @@ GRANT CONNECT ON DATABASE :"database" TO palisade_runtime;
 \connect :"database"
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 SQL
+} | "${PSQL[@]}" -q -v ON_ERROR_STOP=1 \
+  -v owner="$OWNER_USER" \
+  -v runtime_user="$RUNTIME_USER" \
+  -v database="$DATABASE" \
+  postgres
 
 unset OWNER_PW RUNTIME_PW
 echo "PostgreSQL bootstrap complete. Next: run 'palisade-server migrate up --config <path>'."

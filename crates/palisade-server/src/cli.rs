@@ -1049,6 +1049,13 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     let syslog_settings = config.syslog.clone();
     let syslog_output_settings = config.syslog_output.clone();
     let tls_settings = config.tls.clone();
+    let server_url = config
+        .listeners
+        .iter()
+        .find(|l| l.kind == ListenerKind::Admin)
+        .and_then(|l| l.public_url.as_ref())
+        .map(|u| u.url.trim_end_matches('/').to_owned())
+        .unwrap_or_default();
     let enrol_stack = match &config.enrol {
         Some(enrol_cfg) => match crate::enrol::production::ProductionEnrol::load(
             enrol_cfg,
@@ -1129,7 +1136,7 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
         }
         if let Some(stack) = &enrol_stack
             && let Err(e) = mgmt_state
-                .attach_fleet(std::sync::Arc::clone(&stack.service))
+                .attach_fleet(std::sync::Arc::clone(&stack.service), server_url)
                 .await
         {
             tracing::error!(error = %e, "the console could not be connected to enrolled devices; not starting");

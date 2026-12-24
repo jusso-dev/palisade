@@ -35,6 +35,8 @@ const FRESH_FOR: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub struct FleetLink {
     pub(super) service: Arc<EnrolService>,
+    /// The address that agents enrol at.
+    server_url: String,
     refreshed: tokio::sync::Mutex<Option<Instant>>,
     window: tokio::sync::Mutex<events::Window>,
     /// Groups whose policy could not be published, with what was tried.
@@ -97,6 +99,11 @@ impl FleetLink {
         }
     }
 
+    /// The address that agents enrol at.
+    pub(crate) fn server_url(&self) -> &str {
+        &self.server_url
+    }
+
     /// The pin of the root CA that agents check.
     pub(crate) fn ca_pin(&self) -> String {
         let root = self.service.authority().root_key().spki_sha256();
@@ -111,18 +118,23 @@ impl FleetLink {
 }
 
 impl MgmtState {
-    /// Connects the console to the devices that `service` enrols. Needs
-    /// [`MgmtState::attach_persistence`] first.
+    /// Connects the console to the devices that `service` enrols at
+    /// `server_url`. Needs [`MgmtState::attach_persistence`] first.
     ///
     /// # Errors
     ///
     /// If the database cannot be read or written.
-    pub async fn attach_fleet(&self, service: Arc<EnrolService>) -> Result<(), DbError> {
+    pub async fn attach_fleet(
+        &self,
+        service: Arc<EnrolService>,
+        server_url: String,
+    ) -> Result<(), DbError> {
         if service.postgres().is_none() || self.persistence.is_none() {
             return Ok(());
         }
         let link = Arc::new(FleetLink {
             service,
+            server_url,
             refreshed: tokio::sync::Mutex::new(None),
             window: tokio::sync::Mutex::default(),
             failed: Mutex::default(),
