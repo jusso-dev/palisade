@@ -2408,15 +2408,15 @@ async fn the_subsystem_enrols_checks_in_and_stops_cleanly() {
     assert_eq!(sub.health(), Health::Healthy);
     assert!(intake.offer(audit_event()));
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        loop {
-            if !env.server.state.lock().unwrap().batches.is_empty()
-                && matches!(pipeline.health(), Health::Degraded(reason) if reason.contains("events rejected during delivery (total 1)"))
-            {
-                break;
-            }
+        while env.server.state.lock().unwrap().batches.is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
+    // The event from before enrolment names no device. Every new installation
+    // has some, so they are left out without a fault.
+    assert_eq!(pipeline.health(), Health::Healthy);
     {
         use palisade_proto::comms::ingest::{Item, read_batch};
         let state = env.server.state.lock().unwrap();
@@ -2742,7 +2742,10 @@ async fn enrolled_intake_preserves_original_records_and_does_not_starve_current_
     .await
     .unwrap();
     assert_eq!(report.acked.get(&Class::Security), Some(&2));
-    assert_eq!(report.rejected.get(&Class::Security), Some(&4));
+    // Two records name another device or tenant. The two written while no
+    // identity was attached are retired without counting as a failure.
+    assert_eq!(report.rejected.get(&Class::Security), Some(&2));
+    assert_eq!(report.unowned, 2);
     assert!(empty);
     let received = env.server.state.lock().unwrap().batches.clone();
     assert_eq!(
@@ -2771,7 +2774,8 @@ async fn enrolled_intake_preserves_original_records_and_does_not_starve_current_
         refusal.unwrap(),
         Ack::WithRejections {
             seq: 3,
-            rejected: 1
+            rejected: 1,
+            unowned: 0
         }
     );
     let _ = std::fs::remove_dir_all(&temp);

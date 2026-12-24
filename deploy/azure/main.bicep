@@ -85,6 +85,11 @@ param tlsServerKeyPem string
 @description('PEM-encoded Agent Issuing CA certificate bundle used by the Agent listener to verify mTLS client certificates.')
 param agentClientCaCertPem string
 
+@secure()
+@description('''What the server needs to enrol agents, from the directory that `palisade-server init` makes. Leave it empty to run a server that agents cannot join.
+Members: rootCaCertPem (tls/root-ca.crt), issuingCaKeyPem (tls/agent-ca.key), trustSetBase64 (tls/trust-set.bin in base64), pepper (secrets/enrol-pepper.key), escrowKek (secrets/escrow-kek.key), policySigningKeyPem (secrets/policy-signing.key), unlockSigningKeyPem (secrets/unlock-signing.key).''')
+param enrolment object = {}
+
 @description('Optional existing Azure Container Registry name (in this resource group) for Managed Identity AcrPull.')
 param acrName string = ''
 
@@ -105,6 +110,9 @@ param privateEndpointsSubnetPrefix string = '10.70.3.0/24'
 
 @description('Deploy Container Apps Environment as internal VNet ILB only (required for PROTECTED / Front Door Private Link / App Gateway WAF v2).')
 param internalIngressOnly bool = false
+
+@description('Port that browsers and enrolling agents use for adminPublicHostname: 8443 when they reach the Container App directly, 443 behind an edge such as Front Door.')
+param adminPublicPort int = internalIngressOnly ? 443 : 8443
 
 @description('Enable availability-zone redundancy on the Container Apps Environment (requires AZ-capable region such as australiaeast).')
 param zoneRedundantContainerApps bool = false
@@ -231,6 +239,7 @@ var keyVaultSecretsUserRoleId = subscriptionResourceId('Microsoft.Authorization/
 
 var hasAcr = !empty(acrName)
 var hasKeyVault = !empty(keyVaultName)
+var hasEnrolment = !empty(enrolment)
 var hasOwnerMigration = !empty(postgresOwnerPassword) && autoMigrate
 
 var adminIpRestrictions = [
@@ -270,7 +279,7 @@ profile = "${PALISADE_TLS_PROFILE}"
 [listen.admin]
 bind = "0.0.0.0"
 port = 8443
-public_url = "https://${PALISADE_ADMIN_HOST}"
+public_url = "https://${PALISADE_ADMIN_HOST}:${PALISADE_ADMIN_PORT}"
 body_limit_bytes = 16777216
 request_timeout_secs = 30
 max_connections = 4096
@@ -278,7 +287,7 @@ max_connections = 4096
 [listen.agent]
 bind = "0.0.0.0"
 port = 8444
-public_url = "https://${PALISADE_AGENT_HOST}"
+public_url = "https://${PALISADE_AGENT_HOST}:8444"
 client_ca_file = "/run/palisade/tls/agent-ca.crt"
 body_limit_bytes = 8388608
 request_timeout_secs = 30
@@ -314,6 +323,26 @@ if [ "${PALISADE_AUTO_MIGRATE}" = "true" ] && [ -s /run/palisade/secrets/db-owne
 [database.migration]
 user = "${PALISADE_DB_OWNER}"
 password_file = "/run/palisade/secrets/db-owner.password"
+EOF
+fi
+if [ -s /mnt/secrets/enrol-issuing-key ]; then
+  install -m 0644 /mnt/secrets/enrol-root-ca /run/palisade/tls/root-ca.crt
+  install -m 0600 /mnt/secrets/enrol-issuing-key /run/palisade/tls/agent-ca.key
+  base64 -d /mnt/secrets/enrol-trust-set > /run/palisade/tls/trust-set.bin
+  for name in enrol-pepper escrow-kek policy-signing unlock-signing; do
+    install -m 0600 "/mnt/secrets/$name" "/run/palisade/secrets/$name.key"
+  done
+  cat >> /run/palisade/config/server.toml <<EOF
+
+[enrol]
+root_cert_file = "/run/palisade/tls/root-ca.crt"
+issuing_cert_file = "/run/palisade/tls/agent-ca.crt"
+issuing_key_file = "/run/palisade/tls/agent-ca.key"
+trust_set_file = "/run/palisade/tls/trust-set.bin"
+pepper_file = "/run/palisade/secrets/enrol-pepper.key"
+policy_key_file = "/run/palisade/secrets/policy-signing.key"
+unlock_key_file = "/run/palisade/secrets/unlock-signing.key"
+escrow_kek_file = "/run/palisade/secrets/escrow-kek.key"
 EOF
 fi
 '''
@@ -935,7 +964,19 @@ resource appsEnvDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-pr
   }
 }
 
-var sharedSecrets = [
+var enrolSecrets = hasEnrolment
+  ? [
+      { name: 'enrol-root-ca', value: enrolment.rootCaCertPem }
+      { name: 'enrol-issuing-key', value: enrolment.issuingCaKeyPem }
+      { name: 'enrol-trust-set', value: enrolment.trustSetBase64 }
+      { name: 'enrol-pepper', value: enrolment.pepper }
+      { name: 'escrow-kek', value: enrolment.escrowKek }
+      { name: 'policy-signing', value: enrolment.policySigningKeyPem }
+      { name: 'unlock-signing', value: enrolment.unlockSigningKeyPem }
+    ]
+  : []
+
+var sharedSecrets = concat(enrolSecrets, [
   {
     name: 'server-cert'
     value: tlsServerCertPem
@@ -960,7 +1001,7 @@ var sharedSecrets = [
     name: 'db-owner-pw'
     value: empty(postgresOwnerPassword) ? 'unused' : postgresOwnerPassword
   }
-]
+])
 
 var sharedRegistries = hasAcr
   ? [
@@ -992,6 +1033,7 @@ var commonEnv = [
   { name: 'PALISADE_TLS_MIN_VERSION', value: tlsMinVersion }
   { name: 'PALISADE_TLS_PROFILE', value: tlsProfile }
   { name: 'PALISADE_ADMIN_HOST', value: adminPublicHostname }
+  { name: 'PALISADE_ADMIN_PORT', value: string(adminPublicPort) }
   { name: 'PALISADE_AGENT_HOST', value: agentPublicHostname }
   { name: 'PALISADE_LOG_LEVEL', value: logLevel }
   { name: 'PALISADE_DB_HOST', value: postgres.properties.fullyQualifiedDomainName }

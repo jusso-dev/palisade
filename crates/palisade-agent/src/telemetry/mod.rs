@@ -26,6 +26,7 @@ mod health_window;
 pub mod kernel;
 pub mod monitor;
 pub mod output;
+pub(crate) mod own;
 pub mod recovery;
 pub mod session;
 pub mod tree;

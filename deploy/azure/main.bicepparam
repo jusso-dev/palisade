@@ -16,6 +16,7 @@ param autoMigrate = readEnvironmentVariable('PALISADE_AUTO_MIGRATE', 'false') ==
 param tlsServerCertPem = readEnvironmentVariable('PALISADE_TLS_CERT_PEM')
 param tlsServerKeyPem = readEnvironmentVariable('PALISADE_TLS_KEY_PEM')
 param agentClientCaCertPem = readEnvironmentVariable('PALISADE_AGENT_CA_PEM')
+param enrolment = json(readEnvironmentVariable('PALISADE_ENROLMENT_JSON', '{}'))
 param acrName = readEnvironmentVariable('PALISADE_ACR_NAME', '')
 param keyVaultName = readEnvironmentVariable('PALISADE_KEY_VAULT_NAME', '')
 param internalIngressOnly = readEnvironmentVariable('PALISADE_INTERNAL_INGRESS', 'false') == 'true'

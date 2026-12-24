@@ -11,7 +11,7 @@ use palisade_console::branding::{
 use palisade_console::html::{el, render_restricted_markdown, sanitize_href};
 use palisade_console::i18n::{
     LocaleCatalogue, TextDirection, fallback_chain, format_bytes, format_number,
-    format_relative_seconds, text_direction_for_locale,
+    format_relative_seconds, format_timestamp, text_direction_for_locale,
 };
 use palisade_console::messages::{
     ActionButton, BannerConfig, ButtonKind, EscapeContext, LocalisedMessageCopy, MessageTemplate,
@@ -41,8 +41,8 @@ use palisade_console::pages::login::{
 };
 use palisade_console::pages::policies::{
     BlocklistFeedRow, DeploymentRow, FeedSection, MessageDesignerView, PendingDeployRow,
-    PolicyDiffItem, PolicyEditorView, PolicyRevisionEntry, PolicyRuleRow, PolicySummaryRow,
-    PolicyTesterResult, RuleGroupRow, render_deployments_and_feeds_page,
+    PolicyDiffItem, PolicyEditorView, PolicyProblem, PolicyRevisionEntry, PolicyRuleRow,
+    PolicySummaryRow, PolicyTesterResult, RuleGroupRow, render_deployments_and_feeds_page,
     render_message_designer_page, render_policies_list_page, render_policy_editor_page,
 };
 use palisade_console::pages::settings::{
@@ -239,6 +239,12 @@ fn fluent_i18n_fallback_plurals_rtl_and_staleness_lint() {
 
     // Formatting helpers
     assert_eq!(format_number(12_345, "en-AU"), "12,345");
+    let at = "2026-12-04T03:17:24.580466Z";
+    assert_eq!(format_timestamp(at, false), "4 Dec 2026, 03:17 UTC");
+    assert_eq!(format_timestamp(at, true), "4 Dec 2026, 03:17:24 UTC");
+    for other in ["Never", "Not checked in yet", "2026-13-40T99:99:99Z", ""] {
+        assert_eq!(format_timestamp(other, true), other);
+    }
     assert_eq!(format_bytes(1_572_864), "1.5 MiB");
     assert_eq!(format_relative_seconds(300), "in 5 minutes");
     assert_eq!(format_relative_seconds(-7200), "2 hours ago");
@@ -492,7 +498,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         };
         assert_eq!(dash_view.total_coverage_gap_flags(), 36);
         let dash_html = render_dashboard_page(&ctx, &dash_view);
-        assert!(dash_html.as_str().contains("Audit (Gap): 15"));
+        assert!(dash_html.as_str().contains("Audit: 15"));
         assert!(dash_html.as_str().contains("OFFICIAL: Sensitive"));
         assert!(dash_html.as_str().contains("Emergency lockdown active"));
 
@@ -517,6 +523,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         let detail_html = render_computer_detail_page(
             &ctx,
             &ComputerDetailView {
+                device: None,
                 computer: sample_computer.clone(),
                 active_tab: ComputerDetailTab::EffectivePolicy,
                 clock_skew: "+15 ms".to_owned(),
@@ -545,6 +552,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                 id: "grp-1".to_owned(),
                 name: "Workstations".to_owned(),
                 depth: 0,
+                mode: "audit".into(),
                 member_count: 80,
                 assigned_policy: "Workstations — E8 L2".to_owned(),
             }],
@@ -581,7 +589,13 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                     inherited_from: Some("Tenant Default".to_owned()),
                     shadowed_marker: Some("Superseded by r0".to_owned()),
                 }],
-                lint_messages: vec!["r1 shadowed by r0".to_owned()],
+                problems: vec![PolicyProblem {
+                    code: "PAL1001".to_owned(),
+                    severity: "warning".to_owned(),
+                    messages: vec!["r1 shadowed by r0".to_owned()],
+                    fix: "Remove r1.".to_owned(),
+                }],
+                rule_counts: BTreeMap::from([("publisher".to_owned(), 1)]),
                 tester_result: Some(PolicyTesterResult {
                     subject: "setup.exe".to_owned(),
                     active_decision: "block".to_owned(),
@@ -641,6 +655,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                     ring: "Canary 5%".to_owned(),
                     gate_state: "passing".to_owned(),
                     progress_pct: 40,
+                    applied: " · 3 of 4 computers".into(),
                     state: "in_progress".to_owned(),
                 }],
             )

@@ -15,6 +15,9 @@ use serde_json::{Map, Value, json};
 use super::pql::{self, PqlDomain};
 use super::rbac::PermSet;
 
+/// Starts the assignment reason of a computer that an assignment rule placed.
+pub const PLACED_BY_RULE: &str = "rule: ";
+
 /// Maximum depth of a computer group hierarchy (#129).
 pub const MAX_GROUP_DEPTH: usize = 5;
 
@@ -98,8 +101,23 @@ pub struct ComputerGroup {
     /// Optional dynamic membership PQL query (when `kind == Dynamic`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub membership_query: Option<String>,
+    /// Why the group enforces without evidence that its rules cover what its
+    /// computers run. Cleared when it stops enforcing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_override: Option<ReadinessOverride>,
     /// Optimistic concurrency revision.
     pub revision: i64,
+}
+
+/// A decision to enforce without a readiness report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadinessOverride {
+    /// The reason given.
+    pub reason: String,
+    /// Who decided.
+    pub actor_id: String,
+    /// When, in epoch seconds.
+    pub at_secs: i64,
 }
 
 /// An ordered dynamic assignment rule (#129).
@@ -121,6 +139,38 @@ pub struct AssignmentRule {
     pub enabled: bool,
     /// Undeletable bottom catch-all rule (`[all others] -> Default`).
     pub is_catchall: bool,
+}
+
+/// What an enrolled device last reported, for a computer that is one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceStatus {
+    /// `online`, `polling`, `offline` or `stale`.
+    pub connectivity: String,
+    /// When it last checked in, as RFC 3339 UTC. Absent before the first check-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_checkin: Option<String>,
+    /// When it enrolled, as RFC 3339 UTC.
+    pub enrolled_at: String,
+    /// `healthy`, `degraded` or `unhealthy`, as the agent reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    /// Why the agent is degraded, as it reported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health_reasons: Vec<String>,
+    /// Whether the mode was reported by the agent, rather than assumed.
+    pub mode_reported: bool,
+    /// The policy version the agent runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<i64>,
+    /// The policy version it should run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desired_policy_version: Option<i64>,
+    /// Whether it runs exactly the bundle it should.
+    pub policy_current: bool,
+    /// Isolated by an administrator, or as a suspected duplicate.
+    pub quarantined: bool,
+    /// Another device may share its identity.
+    pub duplicate_suspected: bool,
 }
 
 /// Tracked managed computer record for assignment previews, RSoP, and rollouts.
@@ -177,9 +227,21 @@ pub struct ManagedComputer {
     /// System serial number reported by the agent (#370).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware_serial: Option<String>,
+    /// The enrolled device's status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceStatus>,
 }
 
 impl ManagedComputer {
+    /// Whether it still runs an older policy than it should.
+    #[must_use]
+    pub fn policy_outdated(&self) -> bool {
+        self.device.as_ref().map_or_else(
+            || self.desired_revisions != self.applied_revisions,
+            |d| d.desired_policy_version.is_some() && !d.policy_current,
+        )
+    }
+
     /// Converts this computer's attributes into a JSON map for PQL evaluation.
     #[must_use]
     pub fn to_pql_map(&self) -> Map<String, Value> {
@@ -341,11 +403,54 @@ struct GroupInner {
     computers: BTreeMap<String, ManagedComputer>,
 }
 
+impl GroupInner {
+    fn check_deletable(&self, tenant_id: &str, group_id: &str) -> Result<(), GroupError> {
+        let Some(g) = self
+            .groups
+            .get(group_id)
+            .filter(|g| g.tenant_id == tenant_id)
+        else {
+            return Err(GroupError::NotFound(format!(
+                "group '{group_id}' not found"
+            )));
+        };
+        if g.built_in {
+            return Err(GroupError::Conflict(format!(
+                "built-in group '{}' cannot be deleted",
+                g.name
+            )));
+        }
+        let has_children = self
+            .groups
+            .values()
+            .any(|c| c.tenant_id == tenant_id && c.parent_id.as_deref() == Some(group_id));
+        if has_children {
+            return Err(GroupError::Conflict(
+                "group has child groups; delete or re-parent children first".to_owned(),
+            ));
+        }
+        let referenced_by_rule = self
+            .assignment_rules
+            .get(tenant_id)
+            .is_some_and(|rules| rules.iter().any(|r| r.target_group_id == group_id));
+        if referenced_by_rule {
+            return Err(GroupError::Conflict(
+                "group is targeted by an assignment rule; remove or retarget the rule first"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Thread-safe in-memory store for computer groups, assignment rules, and
 /// managed computers.
 #[derive(Debug, Default)]
 pub struct GroupStore {
     inner: Tracked<GroupInner>,
+    /// Enrolled devices, read from the enrolment tables. Never stored as
+    /// management state.
+    enrolled: std::sync::RwLock<BTreeMap<String, ManagedComputer>>,
 }
 
 impl GroupStore {
@@ -369,6 +474,18 @@ impl GroupStore {
 
     fn lock(&self) -> TrackedGuard<'_, GroupInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn enrolled(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, ManagedComputer>> {
+        self.enrolled.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces the enrolled devices with what the enrolment tables hold now.
+    pub(crate) fn set_enrolled(&self, computers: BTreeMap<String, ManagedComputer>) {
+        *self
+            .enrolled
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = computers;
     }
 
     /// Seeds the four built-in groups (`Default`, `Unmanaged`, `Staging`,
@@ -441,6 +558,7 @@ impl GroupStore {
                 auto_deploy_on_publish: auto_deploy,
                 assigned_policy_ids: Vec::new(),
                 membership_query: None,
+                readiness_override: None,
                 revision: 1,
             };
             guard.groups.insert(g.id.clone(), g.clone());
@@ -536,6 +654,7 @@ impl GroupStore {
             auto_deploy_on_publish: auto_deploy,
             assigned_policy_ids: Vec::new(),
             membership_query,
+            readiness_override: None,
             revision: 1,
         };
         guard.groups.insert(group.id.clone(), group.clone());
@@ -637,6 +756,7 @@ impl GroupStore {
                 auto_deploy_on_publish: auto_deploy,
                 assigned_policy_ids: Vec::new(),
                 membership_query,
+                readiness_override: None,
                 revision: 1,
             };
             staged.insert(group.id.clone(), group.clone());
@@ -648,6 +768,69 @@ impl GroupStore {
         }
         guard.groups = staged;
         Ok(created)
+    }
+
+    /// Every group of every tenant.
+    pub(crate) fn all_groups(&self) -> Vec<ComputerGroup> {
+        self.lock().groups.values().cloned().collect()
+    }
+
+    /// The tenant that owns `group_id`.
+    pub(crate) fn group_tenant(&self, group_id: &str) -> Option<String> {
+        self.lock()
+            .groups
+            .get(group_id)
+            .map(|g| g.tenant_id.clone())
+    }
+
+    /// Adds a group that already exists in the enrolment tables. Its name
+    /// gets a suffix if a sibling has it.
+    pub(crate) fn adopt_group(
+        &self,
+        id: Uuid7,
+        tenant_id: &str,
+        parent_id: Option<String>,
+        name: &str,
+    ) {
+        let mut guard = self.lock();
+        let parent_id = parent_id.filter(|p| {
+            guard
+                .groups
+                .get(p)
+                .is_some_and(|g| g.tenant_id == tenant_id)
+        });
+        let base: String = name.chars().take(80).collect();
+        let mut unique = base.clone();
+        let mut n = 2_u32;
+        while guard.groups.values().any(|g| {
+            g.tenant_id == tenant_id
+                && g.parent_id == parent_id
+                && g.name.eq_ignore_ascii_case(&unique)
+        }) {
+            unique = format!("{base} ({n})");
+            n = n.saturating_add(1);
+        }
+        let group = ComputerGroup {
+            id: id.to_string(),
+            tenant_id: tenant_id.to_owned(),
+            parent_id,
+            name: unique,
+            description: "Created before the console managed enrolment groups.".to_owned(),
+            kind: GroupKind::Static,
+            platform: Platform::Any,
+            built_in: false,
+            staging_only: false,
+            mode: EnforcementMode::Audit,
+            poll_interval_secs: 300,
+            allow_auto_in: true,
+            allow_auto_out: true,
+            auto_deploy_on_publish: true,
+            assigned_policy_ids: Vec::new(),
+            membership_query: None,
+            readiness_override: None,
+            revision: 1,
+        };
+        guard.groups.insert(group.id.clone(), group);
     }
 
     /// Lists all groups in `tenant_id`.
@@ -743,6 +926,9 @@ impl GroupStore {
         }
         if let Some(m) = mode {
             g.mode = m;
+            if m != EnforcementMode::Enforce {
+                g.readiness_override = None;
+            }
         }
         if let Some(p) = assigned_policy_ids {
             g.assigned_policy_ids = p;
@@ -757,6 +943,32 @@ impl GroupStore {
         Ok(g.clone())
     }
 
+    /// Records why a group enforces without a readiness report.
+    pub fn set_readiness_override(
+        &self,
+        tenant_id: &str,
+        group_id: &str,
+        decision: ReadinessOverride,
+    ) {
+        if let Some(g) = self
+            .lock()
+            .groups
+            .get_mut(group_id)
+            .filter(|g| g.tenant_id == tenant_id)
+        {
+            g.readiness_override = Some(decision);
+        }
+    }
+
+    /// Whether the group may be deleted once it has no computers.
+    ///
+    /// # Errors
+    ///
+    /// The reason it may not.
+    pub fn check_deletable(&self, tenant_id: &str, group_id: &str) -> Result<(), GroupError> {
+        self.lock().check_deletable(tenant_id, group_id)
+    }
+
     /// Deletes a group; refuses built-in groups or groups with members unless
     /// `force` is true (which moves members to `Default`).
     pub fn delete_group(
@@ -766,39 +978,17 @@ impl GroupStore {
         force: bool,
     ) -> Result<(), GroupError> {
         let mut guard = self.lock();
-        let Some(g) = guard
-            .groups
-            .get(group_id)
-            .filter(|g| g.tenant_id == tenant_id)
-        else {
-            return Err(GroupError::NotFound(format!(
-                "group '{group_id}' not found"
-            )));
-        };
-        if g.built_in {
-            return Err(GroupError::Conflict(format!(
-                "built-in group '{}' cannot be deleted",
-                g.name
-            )));
-        }
-        let has_children = guard
-            .groups
+        guard.check_deletable(tenant_id, group_id)?;
+        let enrolled = self
+            .enrolled()
             .values()
-            .any(|c| c.tenant_id == tenant_id && c.parent_id.as_deref() == Some(group_id));
-        if has_children {
-            return Err(GroupError::Conflict(
-                "group has child groups; delete or re-parent children first".to_owned(),
-            ));
-        }
-        let referenced_by_rule = guard
-            .assignment_rules
-            .get(tenant_id)
-            .is_some_and(|rules| rules.iter().any(|r| r.target_group_id == group_id));
-        if referenced_by_rule {
-            return Err(GroupError::Conflict(
-                "group is targeted by an assignment rule; remove or retarget the rule first"
-                    .to_owned(),
-            ));
+            .filter(|c| c.tenant_id == tenant_id && c.primary_group_id == group_id)
+            .count();
+        if enrolled > 0 {
+            return Err(GroupError::Conflict(format!(
+                "group has {enrolled} enrolled computer(s); move them first, or pass force=true \
+                 to move them to Default"
+            )));
         }
         let member_ids: Vec<String> = guard
             .computers
@@ -893,6 +1083,7 @@ impl GroupStore {
                 auto_deploy_on_publish: src.auto_deploy_on_publish,
                 assigned_policy_ids: Vec::new(),
                 membership_query: src.membership_query,
+                readiness_override: None,
                 revision: 1,
             };
             guard.groups.insert(g.id.clone(), g.clone());
@@ -909,22 +1100,29 @@ impl GroupStore {
     /// Lists all computers in `tenant_id`.
     #[must_use]
     pub fn list_computers(&self, tenant_id: &str) -> Vec<ManagedComputer> {
-        self.lock()
+        let mut all: Vec<ManagedComputer> = self
+            .lock()
             .computers
             .values()
             .filter(|c| c.tenant_id == tenant_id)
             .cloned()
-            .collect()
+            .collect();
+        all.extend(
+            self.enrolled()
+                .values()
+                .filter(|c| c.tenant_id == tenant_id)
+                .cloned(),
+        );
+        all
     }
 
     /// Returns one computer in `tenant_id`.
     #[must_use]
     pub fn get_computer(&self, tenant_id: &str, computer_id: &str) -> Option<ManagedComputer> {
-        self.lock()
-            .computers
-            .get(computer_id)
+        let stored = self.lock().computers.get(computer_id).cloned();
+        stored
+            .or_else(|| self.enrolled().get(computer_id).cloned())
             .filter(|c| c.tenant_id == tenant_id)
-            .cloned()
     }
 
     /// Sets every non-disabled group and computer in `tenant_id` to `Enforce`
@@ -1083,6 +1281,7 @@ impl GroupStore {
             compiled.push((rule, expr));
         }
 
+        let computers = self.list_computers(tenant_id);
         let guard = self.lock();
         // Validate every proposed rule's target group exists in `tenant_id`
         // (matching `replace_assignment_rules` validation).
@@ -1099,11 +1298,7 @@ impl GroupStore {
             }
         }
         let mut moves = Vec::new();
-        for computer in guard
-            .computers
-            .values()
-            .filter(|c| c.tenant_id == tenant_id)
-        {
+        for computer in &computers {
             if computer.assignment_locked {
                 continue;
             }
@@ -1121,6 +1316,15 @@ impl GroupStore {
                     None => true,
                 };
                 if matched {
+                    // "All others" collects computers a rule placed and no
+                    // longer matches. One that enrolled into its group, or
+                    // that somebody moved there, stays.
+                    if rule.is_catchall
+                        && computer.device.is_some()
+                        && !computer.assignment_reason.starts_with(PLACED_BY_RULE)
+                    {
+                        break;
+                    }
                     if rule.target_group_id != computer.primary_group_id {
                         let dst_allows_in = guard
                             .groups
@@ -1152,15 +1356,18 @@ impl GroupStore {
         computer_id: &str,
         global_policies: &[(String, String, Option<i64>, Option<String>)],
     ) -> Result<EffectivePolicySummary, GroupError> {
-        let guard = self.lock();
-        let computer = guard
-            .computers
-            .get(computer_id)
-            .filter(|c| c.tenant_id == tenant_id)
+        let computer = self
+            .get_computer(tenant_id, computer_id)
             .ok_or_else(|| GroupError::NotFound(format!("computer '{computer_id}' not found")))?;
+        let guard = self.lock();
 
         let mut sources = Vec::new();
-        let mut strictest = computer.mode;
+        // An enrolled device reports the mode its policy gave it.
+        let mut strictest = if computer.device.is_some() {
+            EnforcementMode::PassThrough
+        } else {
+            computer.mode
+        };
 
         // Collect parent chain from root group down to primary group.
         let mut chain = Vec::new();
@@ -1371,6 +1578,7 @@ mod tests {
             disabled: false,
             hardware_uuid: None,
             hardware_serial: None,
+            device: None,
         });
 
         let proposed = vec![AssignmentRule {

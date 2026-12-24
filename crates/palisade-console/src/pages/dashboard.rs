@@ -176,13 +176,13 @@ pub fn render_dashboard_page(ctx: &ConsoleContext, view: &DashboardView) -> Html
                         ))
                         .text(" ")
                         .child(render_badge(
-                            &format!("Audit (Gap): {}", view.mode_audit),
-                            "warn",
+                            &format!("Audit: {}", view.mode_audit),
+                            if view.mode_audit > 0 { "warn" } else { "neutral" },
                         ))
                         .text(" ")
                         .child(render_badge(
                             &format!("Disabled: {}", view.mode_disabled),
-                            "danger",
+                            if view.mode_disabled > 0 { "danger" } else { "neutral" },
                         )),
                 ),
         )
@@ -200,7 +200,7 @@ pub fn render_dashboard_page(ctx: &ConsoleContext, view: &DashboardView) -> Html
                         .text(&format_number(view.total_coverage_gap_flags(), loc)),
                 )
                 .elem(el("div").class("kpi-meta").text(&format!(
-                    "Default/Unmanaged: {} · Audit: {} · Outdated Policy: {} · Self-Approval: {}",
+                    "In the default group: {} · In audit mode: {} · Waiting for a policy update: {} · Can approve their own requests: {}",
                     view.gap_default_or_unmanaged,
                     view.mode_audit,
                     view.gap_outdated_policy,
@@ -210,7 +210,7 @@ pub fn render_dashboard_page(ctx: &ConsoleContext, view: &DashboardView) -> Html
         .elem(
             el("div")
                 .class("kpi-card")
-                .elem(el("div").class("kpi-label").text("Blocks & Unsigned (24h)"))
+                .elem(el("div").class("kpi-label").text("Blocked (24h)"))
                 .elem(
                     el("div")
                         .class("kpi-value")
@@ -220,15 +220,15 @@ pub fn render_dashboard_page(ctx: &ConsoleContext, view: &DashboardView) -> Html
                     el("div")
                         .class("kpi-meta")
                         .text(&format!(
-                            "Audit would-block: {} · New unsigned: {} ",
+                            "Would be blocked in audit mode: {} · New unsigned files: {} ",
                             view.audit_would_block_24h, view.new_unsigned_24h
                         ))
                         .child(render_badge(
-                            &format!("Servers: {}", view.new_unsigned_servers_24h),
+                            &format!("On servers: {}", view.new_unsigned_servers_24h),
                             if view.new_unsigned_servers_24h > 0 {
                                 "danger"
                             } else {
-                                "ok"
+                                "neutral"
                             },
                         )),
                 ),

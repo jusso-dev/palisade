@@ -114,11 +114,11 @@ With several replicas, stop the others first: they cannot read objects under the
 
 ## What is not stored
 
-`serve` logs this as `not_stored`. It is the console's own copy of execution events and what is derived
-from it: the event search, the SIEM pull stream `events`, and telemetry waiting to be sent to a
-collector. In a production server nothing fills it (see below), and the enrolment service stores the
-events themselves. After a restart a SIEM checkpoint for `events` answers 410 with the oldest checkpoint
-that is valid, instead of skipping events.
+`serve` logs this as `not_stored`: the SIEM pull stream `events`, and telemetry waiting to be sent to a
+collector. Both are copies of events in `agent_event`. Each server streams the events that it received
+since it started. After a restart a SIEM checkpoint for `events` answers 410 with the oldest checkpoint
+that is valid, instead of skipping events; a bulk export covers the gap. With several replicas, use the
+syslog output, which each server queues on disk, or bulk exports.
 
 Rate limits, access tokens fetched from other systems, and counters shown as status are each server's
 own. `every_lock_in_a_store_is_classified` names them all with the reason.
@@ -135,16 +135,11 @@ own. `every_lock_in_a_store_is_classified` names them all with the reason.
   into memory.
 - **One change at a time.** Changes across the whole installation run in order.
 
-## The console is not connected to the fleet
+## Enrolled devices
 
-A separate piece of work: in a production server nothing fills the console's list of computers or its
-execution events, and starting a deployment in the console only records it. Enrolled devices, their
-events and the policy bundles they receive are handled by the enrolment service, which the management
-code does not call.
-
-When that is connected, computers and events should be read from the enrolment service's tables and
-not copied into management state. A deployment ring should publish its bundle in the transaction of
-the change that advances it.
+Computers, their events and the bundles they receive stay in the enrolment service's tables. The console
+reads them there, and a change publishes its bundles in its own transaction:
+[the console and enrolled devices](console-fleet.md).
 
 ## Tests
 

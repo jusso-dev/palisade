@@ -409,6 +409,7 @@ fn synthetic_sessions_sustain_500_starts_per_sec_with_per_process_attribution() 
                 pid,
                 sequence: Some(u64::from(pid)),
                 created,
+                logged: created,
                 parent_pid: 4,
                 parent_sequence: None,
                 session_id,

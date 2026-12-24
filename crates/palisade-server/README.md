@@ -2,19 +2,42 @@
 
 The central management server: policy distribution, approvals, inventory and event storage.
 
-**Status:** process skeleton with a database foundation. The binary starts, loads and validates
-its configuration, serves TLS on separate admin, agent and metrics listeners, answers liveness and
-readiness probes, and shuts down gracefully. It connects to Postgres, applies its embedded
-migrations, and isolates tenants with row-level security (see [Database](#database)). It serves
-device enrolment and check-in (see [Enrolment](#enrolment-and-check-in)); the rest of the agent and
-API functionality is still to come. Work is tracked in
-[#126](https://github.com/jusso-dev/palisade/issues/126) and
-[#127](https://github.com/jusso-dev/palisade/issues/127) (epic
-[#10](https://github.com/jusso-dev/palisade/issues/10)).
+**Status:** pre-alpha. It serves the console and management API, device enrolment and check-in, policy
+delivery and event upload, with everything stored in Postgres. See [Not here yet](#not-here-yet).
+
+## Setting up
+
+```sh
+# 1. Certificates, keys, secrets and server.toml. Prints the CA pin for agents.
+palisade-server init --out-dir /etc/palisade \
+  --admin-host palisade.example.com --agent-host palisade.example.com
+# 2. The database and its two roles, with the generated passwords (as root).
+./deploy/scripts/bootstrap-postgres.sh --local \
+  --owner-password-file /etc/palisade/secrets/db-owner.password \
+  --runtime-password-file /etc/palisade/secrets/db-runtime.password
+# 3. The schema and the first administrator.
+palisade-server migrate up --config /etc/palisade/server.toml
+palisade-server create-admin --config /etc/palisade/server.toml \
+  --username admin --email you@example.com --password-file admin.password
+# 4. Start.
+palisade-server serve --config /etc/palisade/server.toml
+```
+
+Then sign in to `https://palisade.example.com:8443`, create a group, and make an enrolment code under
+**Computers, Enrol Computers**. That page shows the command that installs an agent.
+
+`init` keeps files that exist and makes the ones that are missing. To replace the server certificate
+before its 397 days end, delete `tls/server.crt` and `tls/server.key`, run it again with the same names,
+and restart the server. `tls/root-ca.key` is not needed for that: keep it offline. The issuing CA and
+the policy and unlock keys last five years.
+
+Agents check that the server's certificate chain ends in the root CA they were given (`CA_PIN`). A
+certificate from another CA works for browsers only.
 
 ## Commands
 
 ```text
+palisade-server init          --out-dir <DIR> --admin-host <NAME> --agent-host <NAME>
 palisade-server serve         --config <PATH>   # run until SIGTERM or Ctrl-C
 palisade-server check-config  --config <PATH>   # validate, then print the effective config
 palisade-server migrate up      --config <PATH> # apply pending migrations, then verify
@@ -474,26 +497,23 @@ either way. A second signal during the drain exits `1` immediately.
 
 **Management state needs a database.** What administrators change is stored in Postgres and shared by
 every replica ([design](../../docs/architecture/management-state-storage.md)). Without a `[database]`
-section nothing is saved. The one thing kept in memory only is the console's own copy of execution
-events, with the SIEM stream and telemetry made from it; `serve` lists it as `not_stored` at startup.
+section nothing is saved. What is kept in memory only is the SIEM pull stream of execution
+events and telemetry waiting to be sent; `serve` lists them as `not_stored` at startup.
 
-**The console does not show the enrolled fleet.** Its list of computers and its execution events stay
-empty in production, and starting a deployment records it without sending a policy to agents.
+**The console and enrolled devices** share groups, computers, events and policy when the
+configuration has `[database]`, `[enrol]` and `enrol.policy_key_file`
+([design and limits](../../docs/architecture/console-fleet.md)).
 
-Tracked in [#126](https://github.com/jusso-dev/palisade/issues/126) unless noted:
-`create-admin`, `backup` and `restore` subcommands (also
-[#138](https://github.com/jusso-dev/palisade/issues/138)); `/version` with git SHA and schema
-version; single-port mode; compression, CORS, rate-limit, auth and tenant layers;
-the metrics exposition and OTLP; runtime log-level changes; the job runner
-and scheduler; relay role. Elsewhere: the rest of the schema, secrets at rest, soft delete, retention and
-partitioning ([#127](https://github.com/jusso-dev/palisade/issues/127) and the issues that own
-each table), the audit log ([#132](https://github.com/jusso-dev/palisade/issues/132)), enrolment and device certificate
-checks ([#223](https://github.com/jusso-dev/palisade/issues/223)), agent RPCs
-([#62](https://github.com/jusso-dev/palisade/issues/62)), REST conventions
-([#185](https://github.com/jusso-dev/palisade/issues/185)), certificate hot reload
-([#224](https://github.com/jusso-dev/palisade/issues/224)), secrets hardening
-([#227](https://github.com/jusso-dev/palisade/issues/227)), server hardening
-([#229](https://github.com/jusso-dev/palisade/issues/229)).
+The server does not have these yet:
+
+- **Removing old events.** Events that agents upload stay in `palisade.agent_event` until you delete
+  them, so watch the size of the database.
+- **Backup and restore commands.** Use PostgreSQL's own tools, and back up the configuration folder with
+  `secrets/management-kek.key`: the stored secrets cannot be read without it.
+- **Metrics.** The metrics listener serves `/healthz` and a detailed `/readyz`, not a metrics format.
+  `/version` does not exist; `palisade-server version` prints it.
+- **Certificate reload.** Restart the server after you replace a certificate.
+- **The relay role**, runtime changes of the log level, and one port for both listeners.
 
 ## Applications
 

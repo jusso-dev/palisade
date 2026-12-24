@@ -12,8 +12,10 @@ use axum::response::{IntoResponse, Redirect, Response};
 use palisade_console::html::url_encode;
 use palisade_console::pages::approvals::ApprovalsSection;
 use palisade_console::pages::computers::{
-    AssignmentRuleRow, ComputerDetailTab, ComputerDetailView, EffectiveRuleEntry, GroupTreeNode,
-    render_computer_detail_page, render_groups_and_assignment_page,
+    AssignmentRuleRow, ComputerDetailTab, ComputerDetailView, DeviceFacts, EffectiveRuleEntry,
+    EnrolmentCodeRow, EnrolmentView, GroupDetailView, GroupPolicyRow, GroupTreeNode,
+    render_computer_detail_page, render_enrolment_page, render_group_detail_page,
+    render_groups_and_assignment_page,
 };
 use palisade_console::pages::events::{
     AdminAuditRow, EventDetailView, SavedSearchRow, render_admin_audit_page,
@@ -32,6 +34,7 @@ use palisade_console::pages::search::{SearchHit, render_catalogue_page, render_s
 use palisade_console::shell::Breadcrumb;
 use palisade_policy::model::Timestamp as PolicyTimestamp;
 use palisade_policy::static_lint::{LintConfig, LintContext, lint_policy};
+use palisade_proto::events::TenantId;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -46,7 +49,7 @@ use crate::mgmt::audit::{
 };
 use crate::mgmt::auth::{CSRF_HEADER_NAME, Principal};
 use crate::mgmt::deploy::{DeploymentState, PolicyDeployment, RingState};
-use crate::mgmt::groups::ComputerGroup;
+use crate::mgmt::groups::{ComputerGroup, EnforcementMode};
 use crate::mgmt::policy_lifecycle::{PolicyRule, RuleGroup};
 use crate::mgmt::pql::{self, PqlDomain, StatsBucket};
 use crate::mgmt::rbac::{PermSet, ResourceRef};
@@ -203,6 +206,9 @@ fn split_pipes(query: &str) -> (&str, &str) {
     (query.trim(), "")
 }
 
+/// Without a filter, the ends of processes only repeat their starts.
+const ENDS_LEFT_OUT: &str = r#"NOT event_type = "process.exited""#;
+
 /// Combines the filter bar's query, time range and grouping. A time predicate
 /// or `|` stage typed by the operator wins over the drop-downs.
 pub(super) fn compose_event_query(
@@ -218,7 +224,7 @@ pub(super) fn compose_event_query(
     let mut out = if typed_time {
         filter.to_owned()
     } else if filter.is_empty() {
-        format!("time >= -{range}")
+        format!("time >= -{range} AND {ENDS_LEFT_OUT}")
     } else {
         format!("time >= -{range} AND ({filter})")
     };
@@ -391,7 +397,7 @@ pub(super) async fn console_search(
             }
         }
         if can("file.view") {
-            for f in collect_files(&state, tid) {
+            for f in collect_files(&state, tid, exact_hash(&query)).await {
                 if has(&f.name) || has(&f.sha256) || has(&f.publisher) {
                     hits.push(SearchHit {
                         kind: "File".to_owned(),
@@ -526,7 +532,7 @@ pub(super) async fn console_computer_detail(
     match active_tab {
         ComputerDetailTab::Events if can("event.view") => {
             for item in reports::events_for_host(&state, &principal, &host) {
-                let row = event_row(&item);
+                let row = event_row(&item, &BTreeMap::new());
                 records.push((
                     row.timestamp,
                     row.file,
@@ -576,10 +582,43 @@ pub(super) async fn console_computer_detail(
         .count();
     let groups = group_names(&state, tid);
     let activity = reports::host_activity(&state, &principal);
+    let device = computer.device.as_ref().map(|d| {
+        let version = |v: Option<i64>| v.map_or_else(|| "none".to_owned(), |v| v.to_string());
+        DeviceFacts {
+            name: computer.hostname.clone(),
+            mode: mode_name(computer.mode).to_owned(),
+            last_seen: d
+                .last_checkin
+                .clone()
+                .unwrap_or_else(|| "Not checked in yet".to_owned()),
+            enrolled_at: d.enrolled_at.clone(),
+            health: d
+                .health
+                .clone()
+                .unwrap_or_else(|| "Not reported".to_owned()),
+            health_reasons: d.health_reasons.clone(),
+            policy_versions: if d.desired_policy_version.is_none() {
+                "None assigned".to_owned()
+            } else if d.policy_current {
+                format!("Version {}, up to date", version(d.policy_version))
+            } else {
+                format!(
+                    "Version {}, waiting for {}",
+                    version(d.policy_version),
+                    version(d.desired_policy_version)
+                )
+            },
+            placement: computer.assignment_reason.clone(),
+            quarantined: d.quarantined,
+            groups: movable_groups(&state, tid),
+            group_id: computer.primary_group_id.clone(),
+        }
+    });
     let view = ComputerDetailView {
+        device,
         computer: computer_row(&ctx.active_tenant_name, computer, &groups, &activity),
         active_tab,
-        clock_skew: "Not reported".to_owned(),
+        clock_skew: String::new(),
         maintenance_state: if windows + overrides == 0 {
             "None active".to_owned()
         } else {
@@ -591,6 +630,201 @@ pub(super) async fn console_computer_detail(
         records,
     };
     html_response(StatusCode::OK, render_computer_detail_page(&ctx, &view))
+}
+
+/// Groups that can hold computers: `(ID, name, mode)`, by name.
+fn movable_groups(state: &MgmtState, tid: &str) -> Vec<(String, String, String)> {
+    let mut groups: Vec<(String, String, String)> = state
+        .groups
+        .list_groups(tid)
+        .into_iter()
+        .filter(|g| !g.staging_only)
+        .map(|g| (g.id, g.name, mode_name(g.mode).to_owned()))
+        .collect();
+    groups.sort_by(|a, b| a.1.cmp(&b.1));
+    groups
+}
+
+const fn mode_name(mode: EnforcementMode) -> &'static str {
+    match mode {
+        EnforcementMode::PassThrough => "pass_through",
+        EnforcementMode::Audit => "audit",
+        EnforcementMode::Enforce => "enforce",
+    }
+}
+
+pub(super) async fn console_group_detail(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    RawQuery(raw_q): RawQuery,
+) -> Response {
+    let path = format!("/computers/groups/{}", url_encode(&id));
+    let principal =
+        match require_console_page(&state, &headers, &path, raw_q.as_deref(), "group.view").await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+    let tid = &principal.acting_tenant;
+    let Some(group) = state.groups.get_group(tid, &id) else {
+        return not_found(&state, &headers, "group");
+    };
+    let ctx = build_console_context(
+        &state,
+        &principal,
+        &headers,
+        &path,
+        vec![
+            Breadcrumb::link("Computers", "/computers"),
+            Breadcrumb::link("Groups", "/computers/groups"),
+            Breadcrumb::current(group.name.clone()),
+        ],
+        parse_query_map(raw_q.as_deref()),
+    );
+    let (effective, applies) = crate::mgmt::fleet::publish::applies_to(&state, tid, &group);
+    let rollout = state.deploy.rollout(&group.id);
+    let names = group_names(&state, tid);
+    let mut policies: Vec<GroupPolicyRow> = applies
+        .into_iter()
+        .filter_map(|(policy, owner, from)| {
+            let p = state
+                .policies
+                .get_policy(&owner, &policy)
+                .filter(|p| p.deleted_at_secs.is_none())?;
+            let global = owner != *tid;
+            Some(GroupPolicyRow {
+                assigned: from.is_none(),
+                inherited_from: from.map(|g| {
+                    names
+                        .get(&g)
+                        .cloned()
+                        .unwrap_or_else(|| "A tenant above this one".to_owned())
+                }),
+                // A policy from above is sent as soon as it is published.
+                given: if global {
+                    p.active_revision_no
+                } else {
+                    rollout.revisions.get(&policy).copied()
+                },
+                published: p.active_revision_no,
+                canary: rollout
+                    .canary
+                    .as_ref()
+                    .and_then(|c| Some((*c.revisions.get(&policy)?, c.percent))),
+                id: policy,
+                name: p.name,
+            })
+        })
+        .collect();
+    for p in state.policies.list_policies(tid, false) {
+        if !policies.iter().any(|row| row.id == p.id) {
+            policies.push(GroupPolicyRow {
+                published: p.active_revision_no,
+                id: p.id,
+                name: p.name,
+                ..GroupPolicyRow::default()
+            });
+        }
+    }
+    let members: Vec<_> = state
+        .groups
+        .list_computers(tid)
+        .into_iter()
+        .filter(|c| c.primary_group_id == group.id)
+        .collect();
+    let view = GroupDetailView {
+        mode: mode_name(group.mode).to_owned(),
+        effective_mode: mode_name(effective).to_owned(),
+        member_count: members.len() as u64,
+        current_count: members
+            .iter()
+            .filter(|c| c.device.as_ref().is_some_and(|d| d.policy_current))
+            .count() as u64,
+        built_in: group.built_in,
+        readiness_override: group.readiness_override.map(|o| o.reason),
+        policies,
+        id: group.id,
+        name: group.name,
+        description: group.description,
+    };
+    html_response(StatusCode::OK, render_group_detail_page(&ctx, &view))
+}
+
+pub(super) async fn console_enrolment(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw_q): RawQuery,
+) -> Response {
+    let path = "/computers/enrolment";
+    let principal = match require_console_page(
+        &state,
+        &headers,
+        path,
+        raw_q.as_deref(),
+        "group.manage_enrolment_key",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let q = parse_query_map(raw_q.as_deref());
+    let selected_group = q.get("group").cloned().unwrap_or_default();
+    let ctx = build_console_context(
+        &state,
+        &principal,
+        &headers,
+        path,
+        vec![
+            Breadcrumb::link("Computers", "/computers"),
+            Breadcrumb::current("Enrol Computers"),
+        ],
+        q,
+    );
+    let tid = &principal.acting_tenant;
+    let names = group_names(&state, tid);
+    let mut view = EnrolmentView {
+        groups: movable_groups(&state, tid),
+        selected_group,
+        ..EnrolmentView::default()
+    };
+    match (state.fleet.get(), tid.parse()) {
+        (Some(link), Ok(tenant)) => {
+            link.server_url().clone_into(&mut view.server_url);
+            view.ca_pin = link.ca_pin();
+            match crate::mgmt::fleet::routes::codes(link, TenantId(tenant)).await {
+                Ok(codes) => {
+                    view.codes = codes
+                        .into_iter()
+                        .take(MAX_LIST_ROWS)
+                        .map(|c| EnrolmentCodeRow {
+                            group: names.get(&c.group_id).cloned().unwrap_or(c.group_id),
+                            status: c.status.to_owned(),
+                            uses: c.max_uses.map_or_else(
+                                || c.uses.to_string(),
+                                |m| format!("{} of {m}", c.uses),
+                            ),
+                            expires_at: c.expires_at.unwrap_or_else(|| "Never".to_owned()),
+                            hash: c.hash,
+                        })
+                        .collect();
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "enrolment codes could not be read");
+                    view.unavailable =
+                        Some("The enrolment codes cannot be read right now. Try again.".to_owned());
+                }
+            }
+        }
+        _ => {
+            view.unavailable = Some(
+                "Computers cannot enrol with this server: its configuration has no [enrol] section \
+                 or no [database] section."
+                    .to_owned(),
+            );
+        }
+    }
+    html_response(StatusCode::OK, render_enrolment_page(&ctx, &view))
 }
 
 pub(super) fn group_names(state: &MgmtState, tid: &str) -> BTreeMap<String, String> {
@@ -676,6 +910,7 @@ pub(super) async fn console_groups(
         .map(|(depth, g)| GroupTreeNode {
             id: g.id.clone(),
             name: g.name.clone(),
+            mode: mode_name(g.mode).replace('_', " "),
             depth,
             member_count: computers
                 .iter()
@@ -805,11 +1040,12 @@ pub(super) async fn console_policy_detail(
             owner: r.owner.clone(),
             review_by: r.review_by.clone(),
             hit_count: hits
-                .get(&r.id)
+                .get(&format!("{}:{}", policy.id, r.id))
+                .or_else(|| hits.get(&r.id))
                 .or_else(|| hits.get(&r.name))
                 .copied()
                 .unwrap_or(0),
-            last_match: "last 7 days".to_owned(),
+            last_match: "7 days".to_owned(),
             inherited_from: None,
             shadowed_marker: None,
         })
@@ -825,7 +1061,19 @@ pub(super) async fn console_policy_detail(
     let mut lint_ctx = LintContext::at(PolicyTimestamp(state.now_secs()));
     lint_ctx.fleet = Some(fleet);
     let report = lint_policy(&canonical, &LintConfig::default(), &lint_ctx);
-    let lint_messages = super::lint_lines(&report);
+    let problems = super::policy_problems(&report);
+    let rule_counts = RULE_TABS
+        .iter()
+        .chain(&["deny"])
+        .map(|tab| {
+            let n = document
+                .rules
+                .iter()
+                .filter(|r| rule_in_tab(r, tab))
+                .count();
+            ((*tab).to_owned(), n)
+        })
+        .collect();
 
     let mut revisions = state.policies.list_revisions(tid, &id);
     revisions.sort_by_key(|r| std::cmp::Reverse(r.revision_no));
@@ -855,7 +1103,8 @@ pub(super) async fn console_policy_detail(
         policy: policy_row(&state, policy),
         active_tab,
         rules,
-        lint_messages,
+        problems,
+        rule_counts,
         tester_result: None,
         revisions: if principal.permissions.contains("policy.view_history") {
             revisions
@@ -1020,6 +1269,17 @@ fn deployment_row(d: &PolicyDeployment, names: &BTreeMap<String, String>) -> Dep
             .map_or_else(|| "All targets".to_owned(), |r| r.name.clone()),
         gate_state: state.replace('_', " "),
         progress_pct: u8::try_from(progress.min(100)).unwrap_or(100),
+        applied: d
+            .rings
+            .get(d.current_ring)
+            .filter(|r| r.metrics.online_targets > 0)
+            .map(|r| {
+                format!(
+                    " · {} of {} computers",
+                    r.metrics.applied_targets, r.metrics.online_targets
+                )
+            })
+            .unwrap_or_default(),
         state,
     }
 }
@@ -1142,10 +1402,56 @@ const fn trust_label(t: TrustState) -> &'static str {
     }
 }
 
-/// Files the server knows: fleet inventory first, then files seen only in
-/// approval requests, with explicit hash list decisions applied to both.
-pub(super) fn collect_files(state: &MgmtState, tid: &str) -> Vec<FileRow> {
+/// `query`, if it is a whole SHA-256.
+pub(super) fn exact_hash(query: &str) -> Option<&str> {
+    let q = query.trim();
+    (q.len() == 64 && q.bytes().all(|b| b.is_ascii_hexdigit())).then_some(q)
+}
+
+/// Files the server knows: those on enrolled computers, newest first and at
+/// most [`MAX_FILES`](crate::mgmt::fleet::files::MAX_FILES), then files seen
+/// only in imports and approval requests, with explicit hash list decisions
+/// applied to all. With `hash`, only that file.
+pub(super) async fn collect_files(
+    state: &MgmtState,
+    tid: &str,
+    hash: Option<&str>,
+) -> Vec<FileRow> {
     let mut seen: BTreeMap<String, FileRow> = BTreeMap::new();
+    let found = state.fleet_files(tid, hash).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "the files on enrolled computers could not be read");
+        Vec::new()
+    });
+    for f in found {
+        let name = f
+            .path
+            .as_deref()
+            .and_then(|p| p.rsplit(['\\', '/']).next())
+            .map(str::to_owned)
+            .or(f.facts.file_name)
+            .unwrap_or_else(|| "Unknown".to_owned());
+        seen.insert(
+            f.sha256.clone(),
+            FileRow {
+                sha256: f.sha256,
+                name,
+                signed: f.facts.signature == crate::apps::evidence::SignaturePresence::Signed,
+                publisher: f.facts.publisher.unwrap_or_else(|| {
+                    if f.facts.signature == crate::apps::evidence::SignaturePresence::Signed {
+                        "Signed, not trusted".to_owned()
+                    } else {
+                        "Unsigned".to_owned()
+                    }
+                }),
+                product: f.facts.product_name.unwrap_or_default(),
+                version: f.facts.file_version.unwrap_or_default(),
+                first_seen: f.first_seen,
+                prevalence: f.computers,
+                global_state: trust_label(TrustState::Neutral).to_owned(),
+                reputation: "Not checked".to_owned(),
+            },
+        );
+    }
     let (inventory, _) = state.api_catalogue.search_inventory(
         tid,
         None,
@@ -1171,6 +1477,9 @@ pub(super) fn collect_files(state: &MgmtState, tid: &str) -> Vec<FileRow> {
             reputation: "Not checked".to_owned(),
         });
         entry.prevalence = entry.prevalence.max(rec.computer_count);
+        if rec.trust_state != TrustState::Neutral {
+            entry.global_state = trust_label(rec.trust_state).to_owned();
+        }
     }
     let listed: BTreeMap<String, TrustState> = state
         .api_catalogue
@@ -1225,6 +1534,12 @@ pub(super) fn collect_files(state: &MgmtState, tid: &str) -> Vec<FileRow> {
             row.prevalence = row.prevalence.max(set.len() as u64);
         }
     }
+    // An explicit decision about a file wins, wherever the file was seen.
+    for (sha, trust) in listed {
+        if let Some(row) = seen.get_mut(&sha.to_ascii_lowercase()) {
+            row.global_state = trust_label(trust).to_owned();
+        }
+    }
     let mut rows: Vec<FileRow> = seen.into_values().collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.sha256.cmp(&b.sha256)));
     rows
@@ -1258,7 +1573,8 @@ pub(super) async fn console_file_detail(
         };
     let tid = &principal.acting_tenant;
     let sha = sha.to_ascii_lowercase();
-    let Some(file) = collect_files(&state, tid)
+    let Some(file) = collect_files(&state, tid, Some(&sha))
+        .await
         .into_iter()
         .find(|f| f.sha256 == sha)
     else {
@@ -1357,7 +1673,7 @@ pub(super) async fn console_publishers(
         ],
         parse_query_map(raw_q.as_deref()),
     );
-    let files = collect_files(&state, tid);
+    let files = collect_files(&state, tid, None).await;
     let mut rule_counts: BTreeMap<String, u64> = BTreeMap::new();
     for p in state.policies.list_policies(tid, false) {
         for r in state
@@ -1448,15 +1764,27 @@ pub(super) async fn console_event_detail(
             Err(r) => return r,
         };
     let tid = &principal.acting_tenant;
-    let Some(item) = state.events.get(tid, &id, &principal.permissions) else {
-        return not_found(&state, &headers, "event");
+    let item = match state.event_by_id(tid, &id, &principal.permissions).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return not_found(&state, &headers, "event"),
+        Err(e) => {
+            tracing::error!(error = %e, "an event could not be read");
+            return super::console_error(
+                &state,
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Event unavailable",
+                "The event could not be read right now. Try again.",
+            );
+        }
     };
-    let event = event_row(&Value::Object(item));
+    let rules = reports::known_rules(&state, tid);
+    let event = event_row(&Value::Object(item), &rules);
     let host = event.computer.to_ascii_lowercase();
     let at = pql::parse_timestamp_secs(&event.timestamp);
     let context_window_events = reports::events_for_host(&state, &principal, &host)
         .iter()
-        .map(event_row)
+        .map(|i| event_row(i, &rules))
         .filter(|e| {
             e.id != event.id
                 && at
@@ -1521,13 +1849,16 @@ pub(super) async fn console_events_export(
         "none",
         &principal.permissions,
     );
-    let found = match state.events.search(
-        &principal.acting_tenant,
-        &query,
-        &principal.permissions,
-        state.now_secs(),
-    ) {
-        Ok(r) => r.items,
+    let (rows, truncated) = match state
+        .search_events_up_to(
+            &principal.acting_tenant,
+            &query,
+            &principal.permissions,
+            MAX_EXPORT_ROWS,
+        )
+        .await
+    {
+        Ok(r) => (r.items, r.truncated),
         Err(e) => {
             return super::console_error(
                 &state,
@@ -1538,16 +1869,15 @@ pub(super) async fn console_events_export(
             );
         }
     };
-    let truncated = found.len() > MAX_EXPORT_ROWS;
-    let rows = &found[..found.len().min(MAX_EXPORT_ROWS)];
     let csv = q.get("format").is_none_or(|f| f != "ndjson");
     let mut out = String::new();
     if csv {
         out.push_str(
             "time,computer,user,decision,mode,file,sha256,publisher,parent,rule,policy_revision,command_line\r\n",
         );
-        for item in rows {
-            let r = event_row(item);
+        let rules = reports::known_rules(&state, &principal.acting_tenant);
+        for item in &rows {
+            let r = event_row(item, &rules);
             let line: Vec<String> = [
                 r.timestamp.as_str(),
                 &r.computer,
@@ -1569,7 +1899,7 @@ pub(super) async fn console_events_export(
             out.push_str("\r\n");
         }
     } else {
-        for item in rows {
+        for item in &rows {
             out.push_str(&item.to_string());
             out.push('\n');
         }
@@ -1872,7 +2202,10 @@ mod tests {
     #[test]
     fn event_query_applies_range_and_grouping_unless_typed() {
         let p = PermSet::all();
-        assert_eq!(compose_event_query("", "24h", "none", &p), "time >= -24h");
+        assert_eq!(
+            compose_event_query("", "24h", "none", &p),
+            r#"time >= -24h AND NOT event_type = "process.exited""#
+        );
         assert_eq!(
             compose_event_query(r#"decision = "block" OR mode = "audit""#, "1h", "file", &p),
             r#"time >= -1h AND (decision = "block" OR mode = "audit") | stats count by file.name"#

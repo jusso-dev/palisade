@@ -2165,6 +2165,22 @@ fn actor_uuid(verified: &VerifiedToken) -> Result<Uuid7, Box<Response>> {
             verified.tenant.0
         )
     };
+    id_for(&key)
+        .ok_or_else(|| Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "actor ID error")))
+}
+
+/// The ID that tokens and the audit record give the administrator
+/// `principal`, who may not have a UUID.
+pub(crate) fn person_id(tenant: TenantId, principal: &str) -> Option<Uuid7> {
+    Uuid7::from_str(principal).ok().or_else(|| {
+        id_for(&format!(
+            "palisade-admin-principal-v1\x00{}\x00{principal}",
+            tenant.0
+        ))
+    })
+}
+
+fn id_for(key: &str) -> Option<Uuid7> {
     let digest = palisade_proto::secrets::sha256_hex(key.as_bytes());
     let mut b = *digest
         .as_bytes()
@@ -2173,7 +2189,6 @@ fn actor_uuid(verified: &VerifiedToken) -> Result<Uuid7, Box<Response>> {
     b[6] = (b[6] & 0x0f) | 0x70;
     b[8] = (b[8] & 0x3f) | 0x80;
     Uuid7::from_bytes(b)
-        .ok_or_else(|| Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "actor ID error")))
 }
 
 fn parse_uuid7(raw: &str, name: &str) -> Result<Uuid7, Box<Response>> {

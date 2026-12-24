@@ -11,7 +11,7 @@ use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
 use std::collections::BTreeMap;
 use std::sync::PoisonError;
 
-use palisade_core::{Mode, ObjectType, PolicyId, RuleId, RuleSetId, SchemaVersion, Uuid7};
+use palisade_core::{Mode, PolicyId, RuleId, RuleSetId, SchemaVersion, Uuid7};
 use palisade_policy::model::{
     Action, Criterion, Date, Effects, EnforcementOverride, Field, Match, Metadata, ModeOptions,
     OnExpire, Operator, Os, Policy, PolicyDocument as CanonicalPolicyDocument, PolicySettings,
@@ -415,34 +415,26 @@ pub fn convert_managed_policy(
 
 fn convert_managed_rule(rule: &PolicyRule, idx: usize) -> Rule {
     let rid = RuleId(parse_or_derive_uuid(&rule.id, 100 + idx as u64));
-    let rt = rule.rule_type.trim().to_ascii_lowercase();
-    let (field, op, object_types) = match rt.as_str() {
-        "hash" => {
-            let f = match rule.match_value.trim().len() {
+    // The same translation as for the bundle, so that the findings are about
+    // the policy that computers get. A rule that cannot be translated cannot
+    // be published either; it is still checked, for a better explanation.
+    let (object_types, match_) = crate::policy_sim::criterion_for_managed_rule(rule)
+        .unwrap_or_else(|_| {
+            let field = match rule.match_value.trim().len() {
+                _ if !rule.rule_type.trim().eq_ignore_ascii_case("hash") => Field::PathFileName,
                 32 => Field::HashMd5,
                 40 => Field::HashSha1,
                 _ => Field::HashSha256,
             };
-            (f, Operator::Equals, Vec::new())
-        }
-        "publisher" => (Field::SignerPublisher, Operator::Equals, Vec::new()),
-        "path" => {
-            let o = if rule.match_value.contains('*') || rule.match_value.contains('?') {
-                Operator::Wildcard
-            } else {
-                Operator::StartsWith
-            };
-            (Field::PathFull, o, Vec::new())
-        }
-        "driver" => (Field::PathFull, Operator::Equals, vec![ObjectType::Driver]),
-        "dll" => (Field::PathFull, Operator::Equals, vec![ObjectType::Library]),
-        _ => (Field::PathFileName, Operator::Equals, Vec::new()),
-    };
+            let value = rule.match_value.as_str();
+            let criterion = Criterion::new(field, Operator::Equals, [value]);
+            (Vec::new(), Match::Criterion(criterion))
+        });
 
-    let action = if rule.action.eq_ignore_ascii_case("deny") {
-        Action::deny()
-    } else {
-        Action::Allow {}
+    let action = match rule.action.trim().to_ascii_lowercase().as_str() {
+        "deny" | "block" => Action::deny(),
+        "audit" => Action::Audit {},
+        _ => Action::Allow {},
     };
 
     let meta = Metadata {
@@ -468,7 +460,7 @@ fn convert_managed_rule(rule: &PolicyRule, idx: usize) -> Rule {
         expires_at: None,
         on_expire: OnExpire::Deactivate,
         object_types,
-        match_: Match::Criterion(Criterion::new(field, op, [rule.match_value.as_str()])),
+        match_,
         catch_all: false,
         attribute: false,
         action,

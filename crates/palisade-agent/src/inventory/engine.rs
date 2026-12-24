@@ -25,7 +25,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use palisade_core::platform::{MonotonicTime, UtcTime};
-use palisade_fileid::fsctx::fold_case;
 use palisade_fileid::fsctx::ntfs::JournalData;
 use palisade_fileid::fsctx::volume::LocationClass;
 use palisade_fileid::identity::ContentReadBudget;
@@ -983,23 +982,11 @@ fn update_by_path(
     path: &str,
     mut update: impl FnMut(&mut InvEntry),
 ) -> Result<usize, StoreError> {
-    const PAGE: usize = 1_000;
-    let target = fold_case(path.trim());
     let mut updated = 0usize;
-    let mut after = None;
-    loop {
-        let page = store.entries_after(after.as_ref(), PAGE)?;
-        let Some(last) = page.last().map(|e| e.key) else {
-            break;
-        };
-        for mut entry in page {
-            if fold_case(&entry.path) == target {
-                update(&mut entry);
-                store.put(entry)?;
-                updated += 1;
-            }
-        }
-        after = Some(last);
+    for mut entry in store.entries_at(path)? {
+        update(&mut entry);
+        store.put(entry)?;
+        updated += 1;
     }
     Ok(updated)
 }

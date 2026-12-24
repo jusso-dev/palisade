@@ -725,6 +725,29 @@ dd {
   filter: brightness(1.12);
 }
 
+/* On a page. The dialog that follows has the solid one. */
+.btn-danger-quiet,
+.btn-danger-quiet:hover {
+  color: var(--status-danger-fg);
+  border-color: currentcolor;
+}
+
+.problem + .problem {
+  margin-block-start: 12px;
+  padding-block-start: 12px;
+  border-block-start: 1px solid var(--border-subtle);
+}
+
+.card pre + .btn {
+  margin-block-start: 12px;
+}
+
+.card dl + .table-wrap,
+.card dl + table,
+.card dl + form {
+  margin-block-start: 20px;
+}
+
 .btn[disabled],
 .btn.is-disabled {
   opacity: 0.5;
@@ -1337,6 +1360,32 @@ dl + .form-grid {
   align-items: center;
   gap: 8px;
   font-weight: 400;
+}
+
+.card pre {
+  margin: 12px 0 0;
+  padding: 12px 14px;
+  background: var(--bg-surface-muted);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.form-grid fieldset {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.form-grid legend {
+  padding: 0 4px;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-strong);
 }
 
 .auth-card form,

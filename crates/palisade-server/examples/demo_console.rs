@@ -440,6 +440,7 @@ fn seed_groups_and_computers(
             disabled: false,
             hardware_uuid: None,
             hardware_serial: None,
+            device: None,
         });
     }
 

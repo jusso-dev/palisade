@@ -4,10 +4,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{Html, bidi_ltr_code, el};
+use crate::html::{Element, Html, bidi_ltr_code, el};
+use crate::i18n::format_timestamp;
 use crate::shell::{
-    ConsoleContext, api_form, form_field, form_select, render_app_shell, render_badge,
-    render_empty_row, render_pql_bar, render_query_error,
+    ApiAction, Choice, ConsoleContext, action_tone, api_form, form_field, form_select,
+    form_select_confirming, render_api_button, render_api_button_to, render_app_shell,
+    render_badge, render_empty_row, render_pql_bar, render_query_error,
 };
 
 /// Single computer row in the fleet table (#137, #239).
@@ -90,7 +92,14 @@ pub fn render_computers_list_page(ctx: &ConsoleContext, view: &ComputersListView
                         .class("btn")
                         .attr("href", "/computers/assignment-rules")
                         .text("Assignment Rules"),
-                ),
+                )
+                .opt_child(ctx.can("group.manage_enrolment_key").then(|| {
+                    el("a")
+                        .class("btn btn-primary")
+                        .attr("href", "/computers/enrolment")
+                        .text("Enrol computers")
+                        .build()
+                })),
         );
 
     let toolbar = el("div").class("table-toolbar").child(render_pql_bar(
@@ -103,10 +112,12 @@ pub fn render_computers_list_page(ctx: &ConsoleContext, view: &ComputersListView
 
     let mut tbody = el("tbody");
     for row in &view.rows {
-        let mode_tone = match row.mode.as_str() {
-            "enforce" => "ok",
-            "audit" => "warn",
-            _ => "danger",
+        // What it is set to do counts only once it runs that policy.
+        let pending = row.policy_sync == "Update pending";
+        let tone = if pending {
+            "warn"
+        } else {
+            mode_tone(&row.mode)
         };
         let mut flags_cell = el("td");
         for flag in &row.health_flags {
@@ -123,13 +134,17 @@ pub fn render_computers_list_page(ctx: &ConsoleContext, view: &ComputersListView
                 )
                 .elem(el("td").text(&row.tenant))
                 .elem(el("td").text(&row.group))
-                .elem(el("td").child(render_badge(&row.mode, mode_tone)))
+                .elem(el("td").child(render_badge(mode_label(&row.mode), tone)))
                 .elem(el("td").text(&row.machine_type))
                 .elem(el("td").class("os-cell").text(&row.os_version))
                 .elem(el("td").child(bidi_ltr_code(&row.agent_version)))
                 .elem(
                     el("td")
-                        .elem(el("span").class("nowrap").text(&row.last_checkin))
+                        .elem(
+                            el("span")
+                                .class("nowrap")
+                                .text(&format_timestamp(&row.last_checkin, false)),
+                        )
                         .text(&format!(" ({})", row.connectivity)),
                 )
                 .elem(el("td").text(&row.policy_sync))
@@ -251,9 +266,38 @@ pub struct EffectiveRuleEntry {
     pub precedence: u32,
 }
 
+/// What an enrolled computer last reported, and what can be done to it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceFacts {
+    /// The computer's name.
+    pub name: String,
+    /// The mode it runs in: `enforce`, `audit` or `pass_through`.
+    pub mode: String,
+    /// When it was last heard from.
+    pub last_seen: String,
+    /// When it enrolled.
+    pub enrolled_at: String,
+    /// Health as the agent reported it.
+    pub health: String,
+    /// Why the agent is degraded.
+    pub health_reasons: Vec<String>,
+    /// The policy version it runs, and the one it should run.
+    pub policy_versions: String,
+    /// How it came to be in its group.
+    pub placement: String,
+    /// Whether it is in quarantine.
+    pub quarantined: bool,
+    /// Groups it can move to: `(ID, name, mode)`.
+    pub groups: Vec<(String, String, String)>,
+    /// The group it is in.
+    pub group_id: String,
+}
+
 /// View model for the Computer Detail page (#137).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputerDetailView {
+    /// Set for an enrolled computer.
+    pub device: Option<DeviceFacts>,
     /// Core computer summary.
     pub computer: ComputerRow,
     /// Active tab.
@@ -273,12 +317,304 @@ pub struct ComputerDetailView {
     pub records: Vec<(String, String, String, String)>,
 }
 
+/// A mode as people read it.
+const fn mode_label(mode: &str) -> &str {
+    match mode.as_bytes() {
+        b"enforce" => "Enforce",
+        b"audit" => "Audit",
+        b"pass_through" => "Pass-through",
+        b"disabled" => "Disabled",
+        _ => mode,
+    }
+}
+
+const fn mode_tone(mode: &str) -> &'static str {
+    match mode.as_bytes() {
+        b"enforce" => "ok",
+        b"audit" => "warn",
+        _ => "danger",
+    }
+}
+
+/// A choice of groups, `(id, name, mode)`, each shown with its mode.
+fn group_select(
+    label: &str,
+    groups: &[(String, String, String)],
+    selected: &str,
+    consequence: impl Fn(&str) -> Option<String>,
+) -> Html {
+    let rows: Vec<(&str, String, String)> = groups
+        .iter()
+        .map(|(id, name, mode)| {
+            (
+                id.as_str(),
+                format!("{name} ({})", mode_label(mode).to_lowercase()),
+                consequence(mode).unwrap_or_default(),
+            )
+        })
+        .collect();
+    let choices: Vec<Choice<'_>> = rows
+        .iter()
+        .map(|(value, label, consequence)| Choice {
+            value,
+            label,
+            consequence,
+            confirm: "Move to an enforcing group",
+        })
+        .collect();
+    form_select_confirming(label, "group_id", &choices, selected)
+}
+
+/// Makes the token without which an enrolled agent cannot be stopped.
+fn unlock_section(id: &str, enforces: bool) -> Html {
+    let operation = |label: &str, value: &str, checked: bool| {
+        el("label")
+            .class("check")
+            .elem(
+                el("input")
+                    .attr("type", "checkbox")
+                    .attr("name", "operations")
+                    .attr("data-type", "list")
+                    .attr("value", value)
+                    .bool_attr("checked", checked),
+            )
+            .text(&format!(" {label}"))
+    };
+    el("section")
+        .class("card")
+        .elem(
+            el("h2")
+                .class("card-title")
+                .text("Upgrade or remove the agent"),
+        )
+        .elem(el("p").text(
+            "The agent cannot be stopped, upgraded or removed without a token from this page. A \
+             token works once, on this computer only, and expires after 4 hours.",
+        ))
+        .elem(
+            api_form(
+                "POST",
+                &format!("/api/v1/computers/{id}/unlock-token"),
+                "Token created",
+            )
+            .attr("data-api-result", "unlock-token")
+            .attr("data-api-result-field", "token")
+            .elem(
+                el("fieldset")
+                    .elem(el("legend").text("Allow"))
+                    .elem(operation(
+                        "Stop the agent, to upgrade or repair it",
+                        "stop",
+                        true,
+                    ))
+                    .elem(operation("Remove the agent", "uninstall", false)),
+            )
+            .elem(
+                el("label").text("Reason").elem(
+                    el("input")
+                        .class("input")
+                        .attr("name", "reason")
+                        .attr("maxlength", "128")
+                        .bool_attr("required", true),
+                ),
+            )
+            .elem(
+                el("button")
+                    .class("btn")
+                    .attr("type", "submit")
+                    .text("Create token"),
+            ),
+        )
+        .elem(
+            el("p")
+                .bool_attr("hidden", true)
+                .text("Token: ")
+                .elem(el("code").id("unlock-token").attr("dir", "ltr")),
+        )
+        .opt_child(enforces.then(|| {
+            el("p")
+                .text(
+                    "This computer enforces its policy, so it also refuses an installer that no \
+                     rule allows. Before an upgrade, allow the new Palisade-x64.msi by its SHA-256 \
+                     hash, or move the computer to a group in audit mode until it is done.",
+                )
+                .build()
+        }))
+        .elem(el("p").text("Then run one of these as an administrator on the computer:"))
+        .elem(
+            el("pre").elem(
+                el("code")
+                    .attr("dir", "ltr")
+                    .attr("data-fill-from", "unlock-token")
+                    .attr("data-fill-text", "<token>")
+                    .text(
+                        "msiexec /i Palisade-x64.msi /qn UNLOCK_TOKEN=<token>\n\
+                         msiexec /x Palisade-x64.msi /qn UNLOCK_TOKEN=<token>",
+                    ),
+            ),
+        )
+        .build()
+}
+
+fn device_section(ctx: &ConsoleContext, id: &str, d: &DeviceFacts) -> Html {
+    let api = |action: &str| format!("/api/v1/computers/{id}/{action}");
+    let (checkin, quarantine, retire) = (api("check-in"), api("quarantine"), api("retire"));
+    let locked = format!(
+        "{} will block every program that its rules allow, except Windows itself. It stays on the \
+         network.",
+        d.name
+    );
+    let gone = format!(
+        "{} leaves this list, and the server stops talking to it. It must enrol again to come \
+         back. To remove the agent, make a token first.",
+        d.name
+    );
+    let (label, body, done, consequence) = if d.quarantined {
+        (
+            "Release from quarantine",
+            "{\"quarantined\":false}",
+            "Computer released",
+            "",
+        )
+    } else {
+        (
+            "Quarantine",
+            "{\"quarantined\":true}",
+            "Computer quarantined",
+            locked.as_str(),
+        )
+    };
+    let actions = el("div")
+        .class("btn-group")
+        .opt_child(render_api_button(
+            ctx,
+            "computer.force_checkin",
+            &ApiAction {
+                label: "Check in now",
+                class: "btn",
+                method: "POST",
+                path: &checkin,
+                body: "",
+                reason_field: None,
+                consequence: "",
+                done: "Check-in requested",
+            },
+        ))
+        .opt_child(render_api_button(
+            ctx,
+            "computer.set_mode",
+            &ApiAction {
+                label,
+                class: if d.quarantined {
+                    "btn"
+                } else {
+                    "btn btn-danger-quiet"
+                },
+                method: "POST",
+                path: &quarantine,
+                body,
+                reason_field: Some("reason"),
+                consequence,
+                done,
+            },
+        ))
+        .opt_child(render_api_button_to(
+            ctx,
+            "computer.archive",
+            &ApiAction {
+                label: "Retire",
+                class: "btn btn-danger-quiet",
+                method: "POST",
+                path: &retire,
+                body: "",
+                reason_field: Some("reason"),
+                consequence: &gone,
+                done: "Computer retired",
+            },
+            "/computers",
+        ));
+    let move_form = ctx.can("computer.move_group").then(|| {
+        api_form("POST", "/api/v1/computers/move", "Computer moved")
+            .attr("data-api-body", &format!("{{\"computer_ids\":[\"{id}\"]}}"))
+            .child(group_select(
+                "Move to group",
+                &d.groups,
+                &d.group_id,
+                |mode| {
+                    (mode == "enforce").then(|| {
+                        format!(
+                            "This group enforces. On {}, programs that its rules do not allow will \
+                         stop running.",
+                            d.name
+                        )
+                    })
+                },
+            ))
+            .elem(
+                el("button")
+                    .class("btn")
+                    .attr("type", "submit")
+                    .text("Move"),
+            )
+            .build()
+    });
+    let health_tone = match d.health.as_str() {
+        "healthy" => "ok",
+        "unhealthy" => "danger",
+        _ => "warn",
+    };
+    let mut facts = el("dl")
+        .elem(el("dt").text("Mode"))
+        .elem(el("dd").child(render_badge(mode_label(&d.mode), mode_tone(&d.mode))))
+        .elem(el("dt").text("Policy"))
+        .elem(el("dd").text(&d.policy_versions))
+        .elem(el("dt").text("Last heard from"))
+        .elem(el("dd").text(&format_timestamp(&d.last_seen, false)))
+        .elem(el("dt").text("Health"))
+        .elem(el("dd").child(render_badge(&d.health, health_tone)));
+    if !d.health_reasons.is_empty() {
+        let mut reasons = el("ul");
+        for reason in &d.health_reasons {
+            reasons = reasons.elem(el("li").text(reason));
+        }
+        facts = facts
+            .elem(el("dt").text("Reported problems"))
+            .elem(el("dd").elem(reasons));
+    }
+    el("section")
+        .class("card")
+        .elem(
+            el("div")
+                .class("card-header")
+                .elem(el("h2").class("card-title").text("Agent"))
+                .elem(actions),
+        )
+        .elem(
+            facts
+                .elem(el("dt").text("Enrolled"))
+                .elem(el("dd").text(&format_timestamp(&d.enrolled_at, false)))
+                .elem(el("dt").text("In this group because of"))
+                .elem(el("dd").text(&d.placement)),
+        )
+        .opt_child(move_form)
+        .build()
+}
+
 /// Renders the Computer Detail page with all 8 tabs (#137).
 #[must_use]
 pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailView) -> Html {
     let base = format!("/computers/{}", view.computer.id);
     let mut tabs = el("nav").class("tabs").attr("role", "tablist");
     for &(tab, slug, label) in ComputerDetailTab::ALL {
+        // Neither is kept for an enrolled computer yet.
+        let empty = match tab {
+            ComputerDetailTab::CheckIns => view.checkin_history.is_empty(),
+            ComputerDetailTab::Commands => view.commands.is_empty(),
+            _ => false,
+        };
+        if empty && tab != view.active_tab {
+            continue;
+        }
         let mut a = el("a")
             .class("tab-link")
             .attr("role", "tab")
@@ -302,30 +638,38 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
     let tab_body = match view.active_tab {
         ComputerDetailTab::Overview => el("section")
             .class("card")
-            .elem(el("h2").class("card-title").text("Device Facts & State"))
-            .elem(
-                el("dl")
+            .elem(el("h2").class("card-title").text("About this computer"))
+            .elem({
+                let mut facts = el("dl")
                     .elem(el("dt").text("Device ID"))
                     .elem(el("dd").child(bidi_ltr_code(&view.computer.id)))
-                    .elem(el("dt").text("Clock Skew"))
-                    .elem(el("dd").text(&view.clock_skew))
-                    .elem(el("dt").text("Maintenance & Override"))
-                    .elem(el("dd").text(&view.maintenance_state))
-                    .elem(el("dt").text("Policy Sync"))
-                    .elem(el("dd").text(&view.computer.policy_sync))
-                    .elem(el("dt").text("Mode"))
-                    .elem(el("dd").text(&view.computer.mode))
-                    .elem(el("dt").text("Agent Version"))
+                    .elem(el("dt").text("Agent version"))
                     .elem(el("dd").child(bidi_ltr_code(&view.computer.agent_version)))
-                    .elem(el("dt").text("IP Address"))
+                    .elem(el("dt").text("IP address"))
                     .elem(el("dd").child(bidi_ltr_code(&view.computer.ip_address)))
-                    .elem(el("dt").text("Domain / OU"))
-                    .elem(el("dd").text(&view.computer.domain_ou))
-                    .elem(el("dt").text("Last Activity"))
-                    .elem(el("dd").text(&view.computer.last_checkin))
-                    .elem(el("dt").text("Tags"))
-                    .elem(el("dd").text(&view.computer.tags.join(", "))),
-            )
+                    .elem(el("dt").text("Maintenance and overrides"))
+                    .elem(el("dd").text(&view.maintenance_state));
+                // What only some computers have, or the server does not know.
+                for (name, value) in [
+                    ("Domain / OU", &view.computer.domain_ou),
+                    ("Clock skew", &view.clock_skew),
+                    ("Tags", &view.computer.tags.join(", ")),
+                ] {
+                    if !value.is_empty() {
+                        facts = facts.elem(el("dt").text(name)).elem(el("dd").text(value));
+                    }
+                }
+                if view.device.is_none() {
+                    facts = facts
+                        .elem(el("dt").text("Mode"))
+                        .elem(el("dd").text(mode_label(&view.computer.mode)))
+                        .elem(el("dt").text("Policy"))
+                        .elem(el("dd").text(&view.computer.policy_sync))
+                        .elem(el("dt").text("Last activity"))
+                        .elem(el("dd").text(&format_timestamp(&view.computer.last_checkin, false)));
+                }
+                facts
+            })
             .build(),
         ComputerDetailTab::EffectivePolicy => {
             let mut tbody = el("tbody");
@@ -334,7 +678,7 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
                     el("tr")
                         .elem(el("td").text(&r.precedence.to_string()))
                         .elem(el("td").text(&r.rule_name))
-                        .elem(el("td").child(render_badge(&r.action, "info")))
+                        .elem(el("td").child(render_badge(&r.action, action_tone(&r.action))))
                         .elem(el("td").text(&r.source_policy)),
                 );
             }
@@ -387,7 +731,10 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
                 );
             }
             if view.commands.is_empty() {
-                tbody = tbody.child(render_empty_row(3, "No remote commands have been sent."));
+                tbody = tbody.child(render_empty_row(
+                    3,
+                    "The server does not keep a list of commands for this computer.",
+                ));
             }
             el("section")
                 .class("card")
@@ -416,7 +763,7 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
                 };
                 tbody = tbody.elem(
                     el("tr")
-                        .elem(el("td").text(when))
+                        .elem(el("td").class("nowrap").text(&format_timestamp(when, true)))
                         .elem(what_cell)
                         .elem(el("td").text(result)),
                 );
@@ -446,11 +793,23 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
         }
     };
 
-    render_app_shell(
-        ctx,
-        &view.computer.name,
-        Html::join(&[header.build(), tabs.build(), tab_body]),
-    )
+    let mut parts = vec![header.build(), tabs.build()];
+    if view.active_tab == ComputerDetailTab::Overview {
+        parts.extend(
+            view.device
+                .as_ref()
+                .map(|d| device_section(ctx, &view.computer.id, d)),
+        );
+    }
+    parts.push(tab_body);
+    if view.active_tab == ComputerDetailTab::Overview
+        && view.device.is_some()
+        && ctx.can("computer.uninstall_token")
+    {
+        let enforces = view.device.as_ref().is_some_and(|d| d.mode == "enforce");
+        parts.push(unlock_section(&view.computer.id, enforces));
+    }
+    render_app_shell(ctx, &view.computer.name, Html::join(&parts))
 }
 
 /// Computer group hierarchy tree node (#129, #137).
@@ -462,6 +821,8 @@ pub struct GroupTreeNode {
     pub name: String,
     /// Tree indentation depth.
     pub depth: usize,
+    /// Enforcement mode.
+    pub mode: String,
     /// Member computer count.
     pub member_count: u64,
     /// Assigned policy name.
@@ -495,7 +856,14 @@ pub fn render_groups_and_assignment_page(
         let indent = "— ".repeat(g.depth);
         g_rows = g_rows.elem(
             el("tr")
-                .elem(el("td").text(&format!("{indent}{}", g.name)))
+                .elem(
+                    el("td").text(&indent).elem(
+                        el("a")
+                            .attr("href", &format!("/computers/groups/{}", g.id))
+                            .text(&g.name),
+                    ),
+                )
+                .elem(el("td").child(render_badge(mode_label(&g.mode), mode_tone(&g.mode))))
                 .elem(el("td").text(&g.member_count.to_string()))
                 .elem(el("td").text(&g.assigned_policy)),
         );
@@ -547,6 +915,7 @@ pub fn render_groups_and_assignment_page(
                             el("thead").elem(
                                 el("tr")
                                     .elem(el("th").text("Group Hierarchy"))
+                                    .elem(el("th").text("Mode"))
                                     .elem(el("th").text("Members"))
                                     .elem(el("th").text("Assigned Policy")),
                             ),
@@ -562,9 +931,9 @@ pub fn render_groups_and_assignment_page(
                             "Mode",
                             "mode",
                             &[
-                                ("audit", "Audit"),
-                                ("enforce", "Enforce"),
-                                ("pass_through", "Pass-through"),
+                                ("audit", "Audit: report, block nothing"),
+                                ("enforce", "Enforce: block what no rule allows"),
+                                ("pass_through", "Pass-through: do not evaluate"),
                             ],
                             "audit",
                         ))
@@ -609,5 +978,449 @@ pub fn render_groups_and_assignment_page(
         ctx,
         &ctx.t("computers-groups-title"),
         Html::join(&[header.build(), content]),
+    )
+}
+
+/// A policy as one group's page shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupPolicyRow {
+    /// Policy ID.
+    pub id: String,
+    /// Policy name.
+    pub name: String,
+    /// Assigned to this group itself.
+    pub assigned: bool,
+    /// The group it comes from, if that is an ancestor.
+    pub inherited_from: Option<String>,
+    /// The revision the group's computers were given.
+    pub given: Option<i64>,
+    /// The newest published revision.
+    pub published: Option<i64>,
+    /// A revision that some of the computers have, with their share.
+    pub canary: Option<(i64, u8)>,
+}
+
+/// View model for one group's page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDetailView {
+    /// Group ID.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Description.
+    pub description: String,
+    /// The group's own mode: `audit`, `enforce` or `pass_through`.
+    pub mode: String,
+    /// The mode its computers get, which an ancestor can make stricter.
+    pub effective_mode: String,
+    /// Computers in it.
+    pub member_count: u64,
+    /// Computers in it that run the policy they should.
+    pub current_count: u64,
+    /// A built-in group cannot be deleted.
+    pub built_in: bool,
+    /// Why it enforces without a readiness report.
+    pub readiness_override: Option<String>,
+    /// Every policy of the tenant, and inherited ones.
+    pub policies: Vec<GroupPolicyRow>,
+}
+
+fn group_policy_table(view: &GroupDetailView) -> Element {
+    let mut rows = el("tbody");
+    let mut any = false;
+    for p in view
+        .policies
+        .iter()
+        .filter(|p| p.assigned || p.inherited_from.is_some())
+    {
+        any = true;
+        let revision = |r: Option<i64>| r.map_or_else(|| "None".to_owned(), |n| format!("r{n}"));
+        let state = match (p.given, p.published, p.canary) {
+            (_, None, _) => render_badge("Not published", "warn"),
+            (_, _, Some((n, percent))) => {
+                render_badge(&format!("r{n} on {percent}% of computers"), "info")
+            }
+            (Some(g), Some(n), None) if g >= n => render_badge("Up to date", "ok"),
+            _ => render_badge("Waiting to be deployed", "warn"),
+        };
+        rows = rows.elem(
+            el("tr")
+                .elem(
+                    el("td").elem(
+                        el("a")
+                            .attr("href", &format!("/policies/{}", p.id))
+                            .text(&p.name),
+                    ),
+                )
+                .elem(el("td").text(p.inherited_from.as_deref().unwrap_or("This group")))
+                .elem(el("td").text(&revision(p.given)))
+                .elem(el("td").text(&revision(p.published)))
+                .elem(el("td").child(state)),
+        );
+    }
+    if !any {
+        rows = rows.child(render_empty_row(
+            5,
+            "No policy is assigned, so computers in this group only report what runs.",
+        ));
+    }
+    let mut head = el("tr");
+    for title in [
+        "Policy",
+        "Assigned to",
+        "On computers",
+        "Published",
+        "State",
+    ] {
+        head = head.elem(el("th").text(title));
+    }
+    el("div").class("table-wrap").elem(
+        el("table")
+            .class("data-table")
+            .elem(el("thead").elem(head))
+            .elem(rows),
+    )
+}
+
+/// Renders one group: what its computers run, and the form that changes it.
+#[must_use]
+pub fn render_group_detail_page(ctx: &ConsoleContext, view: &GroupDetailView) -> Html {
+    let path = format!("/api/v1/groups/{}", view.id);
+    let inherited = (view.effective_mode != view.mode).then(|| {
+        format!(
+            " from a group above this one; this group is set to {}",
+            mode_label(&view.mode)
+        )
+    });
+    let header = el("div")
+        .class("page-header")
+        .elem(
+            el("div")
+                .elem(el("h1").class("page-title").text(&view.name))
+                .elem(el("p").class("page-subtitle").text(&view.description)),
+        )
+        .elem(
+            el("div")
+                .class("btn-group")
+                .elem(
+                    el("a")
+                        .class("btn")
+                        .attr("href", &format!("/computers?q=group+%3D+%22{}%22", view.id))
+                        .text("Show computers"),
+                )
+                .opt_child(ctx.can("group.manage_enrolment_key").then(|| {
+                    el("a")
+                        .class("btn")
+                        .attr("href", &format!("/computers/enrolment?group={}", view.id))
+                        .text("Enrol computers")
+                        .build()
+                }))
+                .opt_child(
+                    (!view.built_in)
+                        .then(|| {
+                            render_api_button_to(
+                                ctx,
+                                "group.delete",
+                                &ApiAction {
+                                    label: "Delete group",
+                                    class: "btn btn-danger-quiet",
+                                    method: "DELETE",
+                                    path: &path,
+                                    body: "",
+                                    reason_field: None,
+                                    consequence: "Its policy assignments are deleted with it. This cannot be undone.",
+                                    done: "Group deleted",
+                                },
+                                "/computers/groups",
+                            )
+                        })
+                        .flatten(),
+                ),
+        );
+    let mut facts = el("dl")
+        .elem(el("dt").text("Mode"))
+        .elem(
+            el("dd")
+                .child(render_badge(
+                    mode_label(&view.effective_mode),
+                    mode_tone(&view.effective_mode),
+                ))
+                .text(inherited.as_deref().unwrap_or_default()),
+        )
+        .elem(el("dt").text("Computers"))
+        .elem(el("dd").text(&if view.member_count == 0 {
+            "None yet".to_owned()
+        } else {
+            format!("{} of {} up to date", view.current_count, view.member_count)
+        }));
+    if let Some(reason) = &view.readiness_override {
+        facts = facts
+            .elem(el("dt").text("Enforcing without a readiness report"))
+            .elem(el("dd").text(reason));
+    }
+    let policies = el("section")
+        .class("card")
+        .elem(el("h2").class("card-title").text("Mode and policies"))
+        .elem(facts)
+        .elem(group_policy_table(view));
+
+    let settings = ctx.can("group.update").then(|| {
+        let stops = format!(
+            "Programs that no rule allows will stop running on {}.",
+            match view.member_count {
+                0 => "every computer that joins this group".to_owned(),
+                1 => "1 computer".to_owned(),
+                n => format!("{n} computers"),
+            }
+        );
+        let choice = |value, label, consequence| Choice {
+            value,
+            label,
+            consequence,
+            confirm: "Start enforcing",
+        };
+        let mut modes = vec![
+            choice("audit", "Audit: report, block nothing", ""),
+            choice("enforce", "Enforce: block what no rule allows", &stops),
+            choice("pass_through", "Pass-through: do not evaluate", ""),
+        ];
+        if view.mode != "enforce" && !ctx.can("policy.set_mode_enforce") {
+            modes.retain(|c| c.value != "enforce");
+        }
+        let mut form = api_form("PATCH", &path, "Group saved")
+            .child(form_select_confirming("Mode", "mode", &modes, &view.mode))
+            .child(form_field(
+                "Reason, to enforce without a readiness report",
+                "readiness_override_reason",
+                "",
+                false,
+            ));
+        if ctx.can("group.assign_policy") {
+            let mut list = el("fieldset").elem(el("legend").text("Assigned policies"));
+            for p in view.policies.iter().filter(|p| p.inherited_from.is_none()) {
+                list = list.elem(
+                    el("label")
+                        .class("check")
+                        .elem(
+                            el("input")
+                                .attr("type", "checkbox")
+                                .attr("name", "assigned_policy_ids")
+                                .attr("data-type", "list")
+                                .attr("value", &p.id)
+                                .bool_attr("checked", p.assigned),
+                        )
+                        .text(&format!(" {}", p.name)),
+                );
+            }
+            if view.policies.is_empty() {
+                list = list.elem(el("p").text("There are no policies yet."));
+            }
+            form = form.elem(list);
+        }
+        el("section")
+            .class("card")
+            .elem(el("h2").class("card-title").text("Change"))
+            .elem(
+                form.elem(
+                    el("button")
+                        .class("btn btn-primary")
+                        .attr("type", "submit")
+                        .text("Save"),
+                ),
+            )
+            .build()
+    });
+    let mut parts = vec![header.build(), policies.build()];
+    parts.extend(settings);
+    render_app_shell(ctx, &view.name, Html::join(&parts))
+}
+
+/// An enrolment code in the list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolmentCodeRow {
+    /// Identifies the code without revealing it.
+    pub hash: String,
+    /// The group's name.
+    pub group: String,
+    /// `active`, `expired`, `used_up` or `revoked`.
+    pub status: String,
+    /// `3 of 10`, or `3` without a limit.
+    pub uses: String,
+    /// When it expires.
+    pub expires_at: String,
+}
+
+/// View model for the enrolment page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolmentView {
+    /// Why computers cannot enrol, if they cannot.
+    pub unavailable: Option<String>,
+    /// Address of this server, as the browser reached it.
+    pub server_url: String,
+    /// The root CA pin that agents check.
+    pub ca_pin: String,
+    /// Groups to enrol into: `(ID, name, mode)`.
+    pub groups: Vec<(String, String, String)>,
+    /// The group chosen in the form.
+    pub selected_group: String,
+    /// The codes that exist.
+    pub codes: Vec<EnrolmentCodeRow>,
+}
+
+/// Renders the page that makes enrolment codes and says how to use them.
+#[must_use]
+pub fn render_enrolment_page(ctx: &ConsoleContext, view: &EnrolmentView) -> Html {
+    let title = ctx.t("nav-enrolment");
+    let header = el("div")
+        .class("page-header")
+        .elem(el("h1").class("page-title").text(&title));
+    if let Some(why) = &view.unavailable {
+        let note = el("section").class("card").elem(el("p").text(why)).build();
+        return render_app_shell(ctx, &title, Html::join(&[header.build(), note]));
+    }
+    let number = |label: &str, name: &str, value: &str| {
+        el("label").text(label).elem(
+            el("input")
+                .class("input")
+                .attr("type", "number")
+                .attr("min", "1")
+                .attr("name", name)
+                .attr("data-type", "int")
+                .bool_attr("required", true)
+                .attr("value", value),
+        )
+    };
+    let create = el("section")
+        .class("card")
+        .elem(el("h2").class("card-title").text("1. Create a code"))
+        .elem(el("p").text(
+            "A code lets computers join one group. It is shown once. Treat it like a password.",
+        ))
+        .elem(
+            api_form("POST", "/api/v1/enrolment-codes", "Code created")
+                .attr("data-api-result", "enrolment-code")
+                .attr("data-api-result-field", "code")
+                .child(group_select(
+                    "Group",
+                    &view.groups,
+                    &view.selected_group,
+                    |_| None,
+                ))
+                .elem(number("Valid for (hours)", "expires_in_hours", "24"))
+                .elem(number("Computers that may use it", "max_uses", "1"))
+                .elem(
+                    el("button")
+                        .class("btn btn-primary")
+                        .attr("type", "submit")
+                        .text("Create code"),
+                ),
+        )
+        .elem(
+            el("p")
+                .bool_attr("hidden", true)
+                .text("Code: ")
+                .elem(el("code").id("enrolment-code").attr("dir", "ltr")),
+        );
+    let command = format!(
+        "msiexec /i Palisade-x64.msi /qn SERVER_URL={} CA_PIN={} ENROLL_TOKEN=<code>",
+        view.server_url, view.ca_pin
+    );
+    let install = el("section")
+        .class("card")
+        .elem(el("h2").class("card-title").text("2. Install the agent"))
+        .elem(el("p").text(
+            "Copy Palisade-x64.msi from the release you run to the computer. Then run this there \
+             as an administrator. The code you create is filled in for you.",
+        ))
+        .elem(
+            el("pre").elem(
+                el("code")
+                    .id("install-command")
+                    .attr("dir", "ltr")
+                    .attr("data-fill-from", "enrolment-code")
+                    .attr("data-fill-text", "<code>")
+                    .text(&command),
+            ),
+        )
+        .elem(
+            el("button")
+                .class("btn")
+                .attr("type", "button")
+                .attr("data-copy", "install-command")
+                .text("Copy command"),
+        )
+        .elem(el("p").class("page-subtitle").text(
+            "CA_PIN makes the agent refuse any other server. The computer appears under Computers \
+             within a minute.",
+        ));
+
+    let mut rows = el("tbody");
+    for c in &view.codes {
+        let tone = if c.status == "active" {
+            "ok"
+        } else {
+            "neutral"
+        };
+        rows = rows.elem(
+            el("tr")
+                .elem(el("td").text(&c.group))
+                .elem(el("td").child(render_badge(&c.status.replace('_', " "), tone)))
+                .elem(el("td").text(&c.uses))
+                .elem(
+                    el("td")
+                        .class("nowrap")
+                        .text(&format_timestamp(&c.expires_at, false)),
+                )
+                .elem(
+                    el("td").opt_child(
+                        (c.status == "active")
+                            .then(|| {
+                                render_api_button(
+                                    ctx,
+                                    "group.manage_enrolment_key",
+                                    &ApiAction {
+                                        label: "Revoke",
+                                        class: "btn btn-danger-quiet",
+                                        method: "DELETE",
+                                        path: &format!("/api/v1/enrolment-codes/{}", c.hash),
+                                        body: "",
+                                        reason_field: None,
+                                        consequence: "No more computers can enrol with this code. Computers that did stay enrolled.",
+                                        done: "Code revoked",
+                                    },
+                                )
+                            })
+                            .flatten(),
+                    ),
+                ),
+        );
+    }
+    if view.codes.is_empty() {
+        rows = rows.child(render_empty_row(5, "No codes have been made."));
+    }
+    let mut head = el("tr");
+    for title in ["Group", "Status", "Used", "Expires", "Action"] {
+        head = head.elem(el("th").text(title));
+    }
+    let codes = el("section")
+        .class("card")
+        .elem(el("h2").class("card-title").text("Existing codes"))
+        .elem(
+            el("div").class("table-wrap").elem(
+                el("table")
+                    .class("data-table")
+                    .elem(el("thead").elem(head))
+                    .elem(rows),
+            ),
+        );
+    render_app_shell(
+        ctx,
+        &title,
+        Html::join(&[
+            header.build(),
+            create.build(),
+            install.build(),
+            codes.build(),
+        ]),
     )
 }

@@ -203,7 +203,7 @@ token. [Enrolment token](#enrolment-token)
 
 ### Properties
 
-All are optional. `SERVER_URL` must start with `https://`, `MODE` / `INITIALMODE` /
+All are optional. `SERVER_URL` must start with `https://`, `CA_PIN` with `sha256/`, `MODE` / `INITIALMODE` /
 `TELEMETRYLEVEL` / `LOGLEVEL` must match their accepted values, and `INSTALLDIR` is refused unless
 `ALLOWCUSTOMDIR=1` is also given; otherwise the install, or a repair or reinstall that passes them,
 is refused before anything changes. Removal never checks them, so a damaged stored value cannot
@@ -212,6 +212,7 @@ block it.
 | Property | Meaning |
 |---|---|
 | `SERVER_URL` | HTTPS base URL of the management server |
+| `CA_PIN` | The server's root CA, as `sha256/` and the SHA-256 of its public key in 64 lowercase hex digits. Needed to enrol: without it the agent has no way to check the server, stays unenrolled and logs why. The console shows it with every enrolment code |
 | `ENROLL_TOKEN` | Enrolment token. Hidden: never written to installer logs or the registry; stored DPAPI-protected for the agent ([Enrolment token](#enrolment-token)) |
 | `GROUP_KEY` | Policy group to join at enrolment |
 | `PROXY` | Proxy for agent traffic (`none`, `system`, `pac:<url>`, or `http://host:port`) |
@@ -238,7 +239,7 @@ block it.
 | `ADD_TO_PATH` | `1`: add the install folder (and `pal.exe`) to the system `PATH` |
 
 ```bat
-msiexec /i Palisade-0.1.0-arm64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SERVER_URL=https://palisade.example ENROLL_TOKEN=... GROUP_KEY=lab
+msiexec /i Palisade-0.1.0-arm64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SERVER_URL=https://palisade.example CA_PIN=sha256/... ENROLL_TOKEN=...
 msiexec /i Palisade-0.1.0-x64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SKIP_ENROLL=1 CONFIGFILE=C:\deploy\agent.signed.toml POLICY_BUNDLE=C:\deploy\baseline.bundle
 msiexec /x Palisade-0.1.0-x64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" UNLOCK_TOKEN=... KEEPDATA=1
 ```
@@ -314,7 +315,7 @@ A file that fails the check, or is not a single token, is deleted and not used, 
 logged; the token itself is never logged.
 
 ```powershell
-msiexec /i Palisade-0.1.0-x64.msi /qn SERVER_URL=https://palisade.example GROUP_KEY=lab
+msiexec /i Palisade-0.1.0-x64.msi /qn SERVER_URL=https://palisade.example CA_PIN=sha256/...
 Set-Content -NoNewline -Encoding ascii "$env:ProgramData\Palisade\enroll.token" $token
 Restart-Service PalisadeAgent
 ```

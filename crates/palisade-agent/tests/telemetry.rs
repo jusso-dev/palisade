@@ -30,6 +30,7 @@ fn start(pid: u32, created: i64, parent: u32, sequence: u64, parent_sequence: u6
         pid,
         sequence: Some(sequence),
         created: UtcTime(created),
+        logged: UtcTime(created),
         parent_pid: parent,
         parent_sequence: Some(parent_sequence),
         session_id: 1,
@@ -318,7 +319,8 @@ fn kernel_file_create_write_rename_delete_tracks_writer_across_pid_reuse() {
     );
     let mut writer2 = start(700, T0 + 50, 4, 11, 0);
     writer2.image_name = "\\Device\\HarddiskVolume3\\Windows\\System32\\clean.exe".into();
-    m.handle(&encode::process_start(&writer2, 4, 0), &NoEnrichment);
+    let header = u64::try_from((T0 + 50 + 11_644_473_600_000_000) * 10).unwrap();
+    m.handle(&encode::process_start(&writer2, 4, header), &NoEnrichment);
 
     // A delayed write timestamped while writer1 was still alive resolves to
     // writer1's ProcessKey rather than writer2's reused PID.

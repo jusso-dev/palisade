@@ -42,6 +42,7 @@ fn group(id: &str, name: &str, mode: EnforcementMode, built_in: bool) -> Compute
         auto_deploy_on_publish: false,
         assigned_policy_ids: vec!["pol-1".into()],
         membership_query: None,
+        readiness_override: None,
         revision: 1,
     }
 }
@@ -79,6 +80,7 @@ fn computer(
         mode,
         disabled: false,
         hardware_serial: None,
+        device: None,
         hardware_uuid: None,
     }
 }

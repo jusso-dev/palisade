@@ -1127,6 +1127,9 @@ pub struct EventSearchResponse {
     pub default_time_bound_applied: bool,
     /// Total matched items.
     pub total: usize,
+    /// More events matched than a search returns. Narrow the query to see them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// Thread-safe in-memory execution event store and saved-search repository.
@@ -1155,6 +1158,28 @@ impl EventSearchStore {
             .entry(tenant_id.to_owned())
             .or_default()
             .push(event);
+    }
+
+    /// Adds events read from the enrolment tables, and keeps the newest `cap`
+    /// by the time they happened.
+    pub(crate) fn extend_window(
+        &self,
+        tenant_id: &str,
+        fresh: Vec<Map<String, Value>>,
+        cap: usize,
+    ) {
+        if fresh.is_empty() {
+            return;
+        }
+        let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        let rows = events.entry(tenant_id.to_owned()).or_default();
+        rows.extend(fresh);
+        // Events can arrive long after they happened. The times are all in the
+        // same RFC 3339 form, whose text sorts by time.
+        let at = |r: &Map<String, Value>| r.get("occurred_at").map(ToString::to_string);
+        rows.sort_by_cached_key(at);
+        let excess = rows.len().saturating_sub(cap);
+        rows.drain(..excess);
     }
 
     /// Every stored event record for `tenant_id`, unredacted, for server-side
@@ -1219,6 +1244,7 @@ impl EventSearchStore {
                     stats_field: None,
                     default_time_bound_applied: parsed.default_time_bound_applied,
                     total,
+                    truncated: false,
                 })
             }
             PqlExecResult::Stats { field, buckets } => {
@@ -1229,6 +1255,7 @@ impl EventSearchStore {
                     stats_field: Some(field),
                     default_time_bound_applied: parsed.default_time_bound_applied,
                     total,
+                    truncated: false,
                 })
             }
         }

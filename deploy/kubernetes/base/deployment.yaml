@@ -143,3 +143,17 @@ spec:
                   items:
                     - key: key
                       path: management-kek.key
+              # kubectl create secret generic palisade-enrol, from the files of these names
+              - secret:
+                  name: palisade-enrol
+                  items:
+                    - key: agent-ca.key
+                      path: agent-ca.key
+                    - key: enrol-pepper.key
+                      path: enrol-pepper.key
+                    - key: policy-signing.key
+                      path: policy-signing.key
+                    - key: unlock-signing.key
+                      path: unlock-signing.key
+                    - key: escrow-kek.key
+                      path: escrow-kek.key

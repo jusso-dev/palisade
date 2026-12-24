@@ -297,6 +297,8 @@ $r = Msiexec 'bad-telemetry' @('/i', "`"$CurrentMsi`"", 'TELEMETRYLEVEL=verbose'
 Check ($r.Code -eq 1603) 'an unknown TELEMETRYLEVEL is refused'
 $r = Msiexec 'bad-initial-mode' @('/i', "`"$CurrentMsi`"", 'INITIALMODE=enforce')
 Check ($r.Code -eq 1603) 'an unknown INITIALMODE is refused'
+$r = Msiexec 'bad-pin' @('/i', "`"$CurrentMsi`"", 'CA_PIN=md5/00')
+Check ($r.Code -eq 1603) 'a CA_PIN of another kind is refused'
 $r = Msiexec 'bad-loglevel' @('/i', "`"$CurrentMsi`"", 'LOGLEVEL=loud')
 Check ($r.Code -eq 1603) 'an unknown LOGLEVEL is refused'
 $r = Msiexec 'bad-enable-ppl' @('/i', "`"$CurrentMsi`"", 'PALISADE_ENABLE_PPL=yes')
@@ -304,7 +306,8 @@ Check ($r.Code -eq 1603) 'a PALISADE_ENABLE_PPL other than 0 or 1 is refused'
 Check ((Installed $UpgradeCode).Count -eq 0) 'nothing is installed after a refused install'
 
 # --- Install --------------------------------------------------------------
-$installArgs = @('/i', "`"$CurrentMsi`"", 'SERVER_URL=https://palisade.invalid/', 'GROUP_KEY=smoke', 'PROXY=system')
+$Pin = 'sha256/' + ('ab' * 32)
+$installArgs = @('/i', "`"$CurrentMsi`"", 'SERVER_URL=https://palisade.invalid/', "CA_PIN=$Pin", 'GROUP_KEY=smoke', 'PROXY=system')
 $r = Msiexec 'install' ($installArgs + "ENROLL_TOKEN=$Canary")
 $tokenStored = $r.Code -eq 0
 if ($ContainerLayer -and -not $tokenStored) {
@@ -413,6 +416,7 @@ $keyAcl = Get-Acl $SettingsKey
 $keyRules = @($keyAcl.Access | ForEach-Object { "$($_.AccessControlType):$($_.IdentityReference)" } | Sort-Object -Unique)
 Check ($keyAcl.AreAccessRulesProtected -and ($keyRules -join ',') -eq 'Allow:BUILTIN\Administrators,Allow:NT AUTHORITY\SYSTEM') "the settings key is SYSTEM and Administrators only ($($keyRules -join ', '))"
 Check ((Setting 'ServerUrl') -eq 'https://palisade.invalid/') 'SERVER_URL is stored'
+Check ((Setting 'CaPin') -eq $Pin) 'CA_PIN is stored'
 Check ($null -eq (Setting 'EnrollToken')) 'ENROLL_TOKEN is not written to the registry'
 $protected = Join-Path $DataDir 'enroll.token.dpapi'
 if ($tokenStored) {
@@ -486,6 +490,7 @@ Check ($null -eq (Setting 'PALISADE_REGCODE') -and $null -eq (Setting 'PROXYPASS
 Check ((Get-Content $state) -eq 'kept across upgrades') 'ProgramData state survives the upgrade'
 Check ((Test-Path $protected) -eq $tokenStored) 'an upgrade preserves whether a protected enrolment token exists'
 Check ((Setting 'ServerUrl') -eq 'https://palisade.invalid/') 'the upgrade keeps SERVER_URL'
+Check ((Setting 'CaPin') -eq $Pin) 'the upgrade keeps CA_PIN'
 Check ((Setting 'GroupKey') -eq 'smoke' -and (Setting 'Proxy') -eq 'system' -and (Setting 'Mode') -eq 'audit') 'the upgrade keeps GROUP_KEY, PROXY and MODE'
 Check ((Get-Service $Service).Status -eq 'Running') 'the service runs after the upgrade'
 Check ((Get-Item (Join-Path $InstallDir 'pal.exe')).VersionInfo.FileVersion -eq "$NewVersion.0") 'the upgraded binaries are in place'

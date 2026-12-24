@@ -47,6 +47,8 @@ chmod 0700 "$BASE" "$BASE/pgdata" "$BASE/pg-tls"
 # Copy non-secret certs & render server.toml
 cp "$SECRETS_DIR/tls/server.crt" "$BASE/tls/server.crt"
 cp "$SECRETS_DIR/tls/agent-ca.crt" "$BASE/tls/agent-ca.crt"
+cp "$SECRETS_DIR/tls/root-ca.crt" "$BASE/tls/root-ca.crt"
+cp "$SECRETS_DIR/tls/trust-set.bin" "$BASE/tls/trust-set.bin"
 cp "$SECRETS_DIR/tls/root-ca.crt" "$BASE/tls/db-ca.crt"
 
 sed -e "s|palisade-admin.corp.example|${ADMIN_HOST}|g" \
@@ -66,6 +68,11 @@ put_secret palisade_tls_key "$SECRETS_DIR/tls/server.key"
 put_secret palisade_db_runtime_pw "$SECRETS_DIR/secrets/db-runtime.password"
 put_secret palisade_db_owner_pw "$SECRETS_DIR/secrets/db-owner.password"
 put_secret palisade_management_kek "$SECRETS_DIR/secrets/management-kek.key"
+put_secret palisade_issuing_key "$SECRETS_DIR/tls/agent-ca.key"
+put_secret palisade_enrol_pepper "$SECRETS_DIR/secrets/enrol-pepper.key"
+put_secret palisade_policy_key "$SECRETS_DIR/secrets/policy-signing.key"
+put_secret palisade_unlock_key "$SECRETS_DIR/secrets/unlock-signing.key"
+put_secret palisade_escrow_kek "$SECRETS_DIR/secrets/escrow-kek.key"
 
 PG_ADMIN_FILE="$SECRETS_DIR/secrets/pg-bootstrap-admin.password"
 if [[ ! -f "$PG_ADMIN_FILE" ]]; then

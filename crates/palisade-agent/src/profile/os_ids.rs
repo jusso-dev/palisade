@@ -278,3 +278,7 @@ pub const SMART_APP_CONTROL_STATE: &str = "VerifiedAndReputablePolicyState";
 /// The value under [`CI_POLICY_KEY`] that is 1 when the OS edition runs in
 /// S mode.
 pub const S_MODE_POLICY: &str = "SkuPolicyRequired";
+
+/// The part of a component-store folder name that marks the operating
+/// system's own hotpatches, in lower case, with its publisher's key token.
+pub const HOTPATCH_COMPONENT: &str = "_microsoft-windows-hotpatches_31bf3856ad364e35_";

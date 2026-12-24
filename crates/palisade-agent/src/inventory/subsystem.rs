@@ -35,7 +35,7 @@ use super::engine::{
 use super::entry::{Discovery, PolicyEvalSummary, WriterProcess};
 use super::scope::{InventoryScope, ScanPriority, VolumeScope};
 use super::software::SoftwareInventory;
-use super::store::{InventoryStore, MemoryStore};
+use super::store::{InventoryStore, MemoryStore, SharedStore};
 use super::watch::DirectoryWatcher;
 use crate::control::{HostEvent, VolumeChange, drive_letters_from_mask};
 use crate::perf::exclusions::Exclusions;
@@ -927,12 +927,14 @@ impl Worker {
             tracing::warn!(error = %e, "inventory purge failed");
             return Health::Degraded(e.to_string());
         }
-        if let Some(reason) = failure {
-            Health::Degraded(reason)
-        } else if self.baseline_done.iter().all(|d| *d) {
+        failure.map_or_else(|| self.baseline_health(), Health::Degraded)
+    }
+
+    fn baseline_health(&self) -> Health {
+        let done = self.baseline_done.iter().filter(|d| **d).count();
+        if done == self.baseline_done.len() {
             Health::Healthy
         } else {
-            let done = self.baseline_done.iter().filter(|d| **d).count();
             Health::Degraded(format!(
                 "Baseline: scanning ({done} of {} volumes done)",
                 self.baseline_done.len()
@@ -1115,7 +1117,10 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
         engine.apply_policy_scope(&this.scope, policy_inv.as_ref(), &extra_excludes);
     }
     let h = {
-        let mut s = this.store.lock().unwrap_or_else(PoisonError::into_inner);
+        // The first scan takes hours. Say that it runs, not that it has not
+        // started.
+        set(&this.health, w.baseline_health());
+        let mut s = SharedStore(Arc::clone(&this.store));
         match &this.budget {
             Some(b) => {
                 let _background = BackgroundThread::enter();
@@ -1181,7 +1186,7 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
                         ok
                     }
                 }
-                let h = w.tick_with(&mut *s, &SystemClock, |serial| {
+                let h = w.tick_with(&mut s, &SystemClock, |serial| {
                     let inner = b.io_queues.throttle_for(
                         VolumeId::serial(serial),
                         Arc::clone(stop),
@@ -1206,7 +1211,7 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
             }
             None => {
                 let priority = this.scope.scan_priority;
-                w.tick_with(&mut *s, &SystemClock, |_| {
+                w.tick_with(&mut s, &SystemClock, |_| {
                     Box::new(PacedThrottle::new(Arc::clone(stop), priority))
                 })
             }
@@ -1437,6 +1442,77 @@ mod tests {
         fn volumes(&self, _scope: &InventoryScope) -> Vec<Volume> {
             vec![test_volume()]
         }
+    }
+
+    #[test]
+    fn the_monitor_records_a_run_while_the_scan_reads_the_file() {
+        use crate::inventory::engine::Identified;
+        use crate::inventory::entry::{EntryKey, InvEntry};
+        use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+        const WAIT: Duration = Duration::from_secs(10);
+
+        struct Slow {
+            reading: SyncSender<()>,
+            recorded: Receiver<()>,
+        }
+        impl Identifier for Slow {
+            fn identify(&mut self, key: EntryKey) -> Identified {
+                self.reading.send(()).unwrap();
+                self.recorded
+                    .recv_timeout(WAIT)
+                    .expect("the scan keeps the inventory locked while it reads a file");
+                test_volume().identifier.identify(key)
+            }
+        }
+        struct Once(Mutex<Option<Volume>>);
+        impl VolumeProvider for Once {
+            fn volumes(&self, _: &InventoryScope) -> Vec<Volume> {
+                self.0.lock().unwrap().take().into_iter().collect()
+            }
+        }
+
+        let (reading, is_reading) = sync_channel(1);
+        let (record, recorded) = sync_channel(1);
+        let volume = Volume {
+            identifier: Box::new(Slow { reading, recorded }),
+            initial_discovery: Discovery::Rescan,
+            ..test_volume()
+        };
+        let sub = InventorySubsystem::new(
+            InventoryScope::default(),
+            Arc::new(Once(Mutex::new(Some(volume)))),
+        );
+        let key = EntryKey {
+            volume_serial: 1,
+            file_id: [1; 16],
+        };
+        let path = r"C:\Apps\tool.exe";
+        sub.store
+            .lock()
+            .unwrap()
+            .put(InvEntry::new(
+                key,
+                path.into(),
+                UtcTime(1),
+                Discovery::InitialScan,
+            ))
+            .unwrap();
+        std::thread::scope(|s| {
+            let scan = s.spawn(|| {
+                tick_once(&sub, &Mutex::new(None), &Arc::new(AtomicBool::new(false)));
+            });
+            is_reading.recv_timeout(WAIT).unwrap();
+            assert!(
+                matches!(sub.health(), Health::Degraded(m) if m.starts_with("Baseline: scanning"))
+            );
+            assert_eq!(sub.record_execution(&path.to_uppercase(), UtcTime(77)), 1);
+            record.send(()).unwrap();
+            scan.join().unwrap();
+        });
+        let entry = sub.store.lock().unwrap().get(&key).unwrap().unwrap();
+        assert!(entry.identity.is_some());
+        assert_eq!(entry.last_executed, Some(UtcTime(77)));
+        assert_eq!(sub.health(), Health::Healthy);
     }
 
     #[test]

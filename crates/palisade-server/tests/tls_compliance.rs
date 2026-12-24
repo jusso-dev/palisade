@@ -17,6 +17,8 @@
 #[path = "tls_compliance/assignment_arch.rs"]
 mod assignment_arch;
 mod common;
+#[path = "tls_compliance/console_fleet.rs"]
+mod console_fleet;
 #[path = "tls_compliance/device_modes.rs"]
 mod device_modes;
 #[path = "tls_compliance/events.rs"]
@@ -1770,7 +1772,12 @@ async fn production_membership_survives_restart_move_and_renewal_retry() {
     assert_eq!(retry.body, first.body);
     let after = send(new_tls.clone(), agent, &checkin).await.unwrap();
     assert_eq!(after.status, 200);
-    assert_eq!(after.json()["bundle_hash"], moved.bundle_hash.to_string());
+    // Its agent takes only bundles for the group it enrolled into, numbered
+    // above the last, so it gets the new group's policy as one of its own.
+    let after = after.json();
+    assert_ne!(after["bundle_hash"], initial.bundle_hash.to_string());
+    assert_ne!(after["bundle_hash"], moved.bundle_hash.to_string());
+    assert_eq!(after["policy_version"], initial.version + 1);
     let revoke = http_req(
         "POST",
         &format!("/api/v1/devices/{}/revoke", device.device_id.0),

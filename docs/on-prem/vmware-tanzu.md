@@ -105,19 +105,40 @@ kubectl -n palisade create secret generic palisade-management-kek \
 kubectl -n palisade create secret generic palisade-db-admin \
   --from-file=admin-password=./palisade-secrets/secrets/pg-bootstrap-admin.password
 
-# Public CA bundles (Agent Issuing CA + PostgreSQL CA)
+# Agent enrolment and policy signing
+kubectl -n palisade create secret generic palisade-enrol \
+  --from-file=./palisade-secrets/tls/agent-ca.key \
+  --from-file=./palisade-secrets/secrets/enrol-pepper.key \
+  --from-file=./palisade-secrets/secrets/policy-signing.key \
+  --from-file=./palisade-secrets/secrets/unlock-signing.key \
+  --from-file=./palisade-secrets/secrets/escrow-kek.key
+
+# Public files: the CAs, and the signed list of keys that agents trust
 kubectl -n palisade create configmap palisade-ca-bundles \
+  --from-file=./palisade-secrets/tls/root-ca.crt \
+  --from-file=./palisade-secrets/tls/trust-set.bin \
   --from-file=agent-ca.crt=./palisade-secrets/tls/agent-ca.crt \
   --from-file=db-ca.crt=./palisade-secrets/tls/root-ca.crt
 ```
+
+> **Agents check the server against a pinned root CA**, the one in `root-ca.crt`. A server certificate from
+> another CA works for browsers, but agents refuse it. So create `palisade-server-tls` from the
+> generated files, and replace it before its 397 days end
+> ([how](../../crates/palisade-server/README.md#setting-up)):
+>
+> ```bash
+> kubectl -n palisade create secret tls palisade-server-tls \
+>   --cert=./palisade-secrets/tls/server.crt --key=./palisade-secrets/tls/server.key
+> ```
+>
+> For a console that no agent uses, cert-manager can issue it: add `cert-manager-certificates.yaml` to
+> the overlay's resources.
 
 ### Step 3: Apply the Tanzu Kustomize overlay
 
 ```bash
 kubectl apply -k deploy/on-prem/vmware-tanzu/
-
-# Verify cert-manager issued the P-384 TLS certificate
-kubectl -n palisade wait --for=condition=Ready certificate/palisade-server-tls --timeout=120s
+kubectl -n palisade rollout status deployment/palisade-server --timeout=180s
 ```
 
 ### Step 4: Bootstrap two-role PostgreSQL, run migration Job, and create first admin

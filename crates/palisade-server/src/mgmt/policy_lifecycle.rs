@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
+use crate::policy_sim::{PolicySimServerError, compile_managed_policy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::PoisonError;
 
@@ -53,6 +54,7 @@ pub enum OverridePermission {
 
 /// A single rule inside a managed policy document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyRule {
     /// Stable rule UUID preserved across revisions, imports, and diffs.
     pub id: String,
@@ -104,6 +106,7 @@ impl PolicyRule {
 
 /// Canonical policy document stored in drafts and immutable revisions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyDocument {
     /// Enforcement mode.
     #[serde(default)]
@@ -1476,6 +1479,17 @@ impl PolicyStore {
             tenant_id,
             &draft.document.rule_group_ids,
         )?;
+        // A published revision cannot be edited, so one that no computer could
+        // be sent must not become one.
+        let extra: Vec<PolicyRule> = resolved_rule_groups
+            .values()
+            .flat_map(|g| g.entries.iter().cloned())
+            .collect();
+        compile_managed_policy(&policy, 1, &draft.document, &extra).map_err(|e| match e {
+            PolicySimServerError::Validation(m) | PolicySimServerError::NotFound(m) => {
+                PolicyError::Validation(m)
+            }
+        })?;
         let content_sha256 = compute_revision_digest(&draft.document, &resolved_rule_groups);
 
         let revs = guard.revisions.entry(policy_id.to_owned()).or_default();
@@ -2063,6 +2077,18 @@ mod tests {
             review_by: None,
             tags: vec![],
         }
+    }
+
+    #[test]
+    fn a_document_in_another_format_is_refused_not_emptied() {
+        // The policy file format keeps its rules in `rule_sets`.
+        let file = json!({ "mode": "audit", "rule_sets": [{ "rules": [] }] });
+        assert!(serde_json::from_value::<PolicyDocument>(file).is_err());
+        let misspelt = json!({ "rules": [{
+            "id": "r1", "name": "Tool", "rule_type": "path", "action": "allow",
+            "match_value": "C:\\Tools\\*", "enable": false,
+        }] });
+        assert!(serde_json::from_value::<PolicyDocument>(misspelt).is_err());
     }
 
     #[test]

@@ -67,7 +67,9 @@ done
 az account show >/dev/null || { echo "Not logged in to Azure CLI. Run 'az login'." >&2; exit 1; }
 
 # 1. Verify required secret files exist with restricted permissions
-for f in tls/server.crt tls/server.key tls/agent-ca.crt secrets/db-runtime.password secrets/db-owner.password secrets/management-kek.key; do
+for f in tls/server.crt tls/server.key tls/root-ca.crt tls/agent-ca.crt tls/agent-ca.key tls/trust-set.bin \
+         secrets/db-runtime.password secrets/db-owner.password secrets/management-kek.key \
+         secrets/enrol-pepper.key secrets/escrow-kek.key secrets/policy-signing.key secrets/unlock-signing.key; do
   [[ -f "$SECRETS_DIR/$f" ]] || { echo "Missing required file: $SECRETS_DIR/$f (run deploy/scripts/bootstrap-pki.sh)" >&2; exit 1; }
 done
 
@@ -169,6 +171,13 @@ jq -n \
   --rawfile tlsCert "$SECRETS_DIR/tls/server.crt" \
   --rawfile tlsKey "$SECRETS_DIR/tls/server.key" \
   --rawfile agentCa "$SECRETS_DIR/tls/agent-ca.crt" \
+  --rawfile rootCa "$SECRETS_DIR/tls/root-ca.crt" \
+  --rawfile issuingKey "$SECRETS_DIR/tls/agent-ca.key" \
+  --rawfile trustSet <(openssl base64 -A -in "$SECRETS_DIR/tls/trust-set.bin") \
+  --rawfile pepper "$SECRETS_DIR/secrets/enrol-pepper.key" \
+  --rawfile escrowKek "$SECRETS_DIR/secrets/escrow-kek.key" \
+  --rawfile policyKey "$SECRETS_DIR/secrets/policy-signing.key" \
+  --rawfile unlockKey "$SECRETS_DIR/secrets/unlock-signing.key" \
   'def line: gsub("[\\r\\n]"; ""); def pem: sub("\\n+$"; "");
   {
     "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
@@ -180,7 +189,16 @@ jq -n \
       postgresOwnerPassword: ($pgOwner | line),
       tlsServerCertPem: ($tlsCert | pem),
       tlsServerKeyPem: ($tlsKey | pem),
-      agentClientCaCertPem: ($agentCa | pem)
+      agentClientCaCertPem: ($agentCa | pem),
+      enrolment: {
+        rootCaCertPem: ($rootCa | pem),
+        issuingCaKeyPem: ($issuingKey | pem),
+        trustSetBase64: ($trustSet | line),
+        pepper: ($pepper | line),
+        escrowKek: ($escrowKek | line),
+        policySigningKeyPem: ($policyKey | pem),
+        unlockSigningKeyPem: ($unlockKey | pem)
+      }
     } | map_values({value: .}))
   }' > "$SECRET_PARAMS"
 

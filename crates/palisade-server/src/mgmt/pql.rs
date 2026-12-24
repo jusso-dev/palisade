@@ -1752,6 +1752,28 @@ fn literal_to_sql_param(
     }
 }
 
+/// `col` with `/` for `\`: a path matches however its separators are written,
+/// as it does in memory.
+fn slashed(col: &str) -> String {
+    format!("REPLACE({col}, '\\', '/')")
+}
+
+/// `col` in the form that comparisons use: text ignores case and the kind of
+/// path separator.
+fn comparable(spec: &FieldSpec, col: &str) -> String {
+    match spec.field_type {
+        FieldType::String => format!("LOWER({})", slashed(col)),
+        _ => col.to_owned(),
+    }
+}
+
+fn comparable_param(spec: &FieldSpec, placeholder: &str) -> String {
+    match spec.field_type {
+        FieldType::Timestamp => format!("to_timestamp({placeholder})"),
+        _ => comparable(spec, placeholder),
+    }
+}
+
 fn compile_expr_sql(
     expr: &Expr,
     domain: PqlDomain,
@@ -1800,6 +1822,7 @@ fn compile_expr_sql(
                     )),
                 };
             }
+            let text = || normalize_path_slashes(&literal_as_str(value).unwrap_or_default());
             match op {
                 CompareOp::Eq
                 | CompareOp::Ne
@@ -1821,37 +1844,36 @@ fn compile_expr_sql(
                         start_idx,
                         literal_to_sql_param(spec, value, now_secs)?,
                     );
-                    if spec.field_type == FieldType::Timestamp {
-                        Ok(format!("({col} {sym} to_timestamp({ph}))"))
-                    } else {
-                        Ok(format!("({col} {sym} {ph})"))
-                    }
+                    Ok(format!(
+                        "({} {sym} {})",
+                        comparable(spec, col),
+                        comparable_param(spec, &ph)
+                    ))
                 }
                 CompareOp::Matches => {
                     let pat = literal_as_str(value).unwrap_or_default();
                     let ph = push_param(params, start_idx, SqlParam::Text(pat));
-                    Ok(format!("({col} ~ {ph})"))
+                    Ok(format!("({} ~ {ph})", slashed(col)))
                 }
                 CompareOp::Contains => {
-                    let s = escape_sql_like(&literal_as_str(value).unwrap_or_default());
+                    let s = escape_sql_like(&text());
                     let ph = push_param(params, start_idx, SqlParam::Text(format!("%{s}%")));
-                    Ok(format!("({col} ILIKE {ph} ESCAPE '\\')"))
+                    Ok(format!("({} ILIKE {ph} ESCAPE '\\')", slashed(col)))
                 }
                 CompareOp::StartsWith => {
-                    let s = escape_sql_like(&literal_as_str(value).unwrap_or_default());
+                    let s = escape_sql_like(&text());
                     let ph = push_param(params, start_idx, SqlParam::Text(format!("{s}%")));
-                    Ok(format!("({col} ILIKE {ph} ESCAPE '\\')"))
+                    Ok(format!("({} ILIKE {ph} ESCAPE '\\')", slashed(col)))
                 }
                 CompareOp::EndsWith => {
-                    let s = escape_sql_like(&literal_as_str(value).unwrap_or_default());
+                    let s = escape_sql_like(&text());
                     let ph = push_param(params, start_idx, SqlParam::Text(format!("%{s}")));
-                    Ok(format!("({col} ILIKE {ph} ESCAPE '\\')"))
+                    Ok(format!("({} ILIKE {ph} ESCAPE '\\')", slashed(col)))
                 }
                 CompareOp::Like => {
-                    let glob = literal_as_str(value).unwrap_or_default();
-                    let sql_like = glob_to_sql_like(&glob);
+                    let sql_like = glob_to_sql_like(&text());
                     let ph = push_param(params, start_idx, SqlParam::Text(sql_like));
-                    Ok(format!("({col} ILIKE {ph} ESCAPE '\\')"))
+                    Ok(format!("({} ILIKE {ph} ESCAPE '\\')", slashed(col)))
                 }
             }
         }
@@ -1865,13 +1887,13 @@ fn compile_expr_sql(
             let mut phs = Vec::with_capacity(values.len());
             for v in values {
                 let ph = push_param(params, start_idx, literal_to_sql_param(spec, v, now_secs)?);
-                if spec.field_type == FieldType::Timestamp {
-                    phs.push(format!("to_timestamp({ph})"));
-                } else {
-                    phs.push(ph);
-                }
+                phs.push(comparable_param(spec, &ph));
             }
-            Ok(format!("({} IN ({}))", spec.sql_column, phs.join(", ")))
+            Ok(format!(
+                "({} IN ({}))",
+                comparable(spec, spec.sql_column),
+                phs.join(", ")
+            ))
         }
         Expr::Between { field, low, high } => {
             let spec = domain
@@ -1890,15 +1912,29 @@ fn compile_expr_sql(
                 start_idx,
                 literal_to_sql_param(spec, high, now_secs)?,
             );
-            if spec.field_type == FieldType::Timestamp {
-                Ok(format!(
-                    "({} BETWEEN to_timestamp({p1}) AND to_timestamp({p2}))",
-                    spec.sql_column
-                ))
-            } else {
-                Ok(format!("({} BETWEEN {p1} AND {p2})", spec.sql_column))
-            }
+            Ok(format!(
+                "({} BETWEEN {} AND {})",
+                comparable(spec, spec.sql_column),
+                comparable_param(spec, &p1),
+                comparable_param(spec, &p2)
+            ))
         }
+    }
+}
+
+/// Applies a stage that follows a count to the count's buckets.
+pub(crate) fn apply_to_buckets(stage: &PipeStage, buckets: &mut Vec<StatsBucket>) {
+    match stage {
+        PipeStage::Sort { field, desc } => buckets.sort_by(|a, b| {
+            let ord = if field.eq_ignore_ascii_case("count") {
+                a.count.cmp(&b.count)
+            } else {
+                a.key.cmp(&b.key)
+            };
+            if *desc { ord.reverse() } else { ord }
+        }),
+        PipeStage::Limit(n) => buckets.truncate(*n),
+        PipeStage::StatsCountBy { .. } | PipeStage::Top { .. } => {}
     }
 }
 
@@ -2054,14 +2090,7 @@ pub fn execute_in_memory(
             }
             PipeStage::Sort { field, desc } => {
                 if let Some((_, buckets)) = &mut stats_result {
-                    buckets.sort_by(|a, b| {
-                        let ord = if field.eq_ignore_ascii_case("count") {
-                            a.count.cmp(&b.count)
-                        } else {
-                            a.key.cmp(&b.key)
-                        };
-                        if *desc { ord.reverse() } else { ord }
-                    });
+                    apply_to_buckets(stage, buckets);
                 } else {
                     matched.sort_by(|a, b| {
                         let av = lookup_record_value(a, field)
@@ -2312,7 +2341,7 @@ fn glob_match_ci(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn resolve_timestamp_literal(lit: &Literal, now_secs: i64) -> Option<i64> {
+pub(crate) fn resolve_timestamp_literal(lit: &Literal, now_secs: i64) -> Option<i64> {
     match lit {
         Literal::RelativeTimeSecs(offset) => Some(now_secs.saturating_add(*offset)),
         Literal::Int(secs) => Some(*secs),
@@ -2423,8 +2452,12 @@ mod tests {
         .unwrap();
         let compiled = compile_sql(&q, PqlDomain::Audit, 1_700_000_000, 2).unwrap();
         assert!(!compiled.where_clause.contains("DROP TABLE"));
-        assert!(compiled.where_clause.contains("actor_id = $2"));
-        assert!(compiled.where_clause.contains("action IN ($3, $4)"));
+        // Compared as in memory: in any case, with either path separator.
+        let text = |s: &str| format!("LOWER(REPLACE({s}, '\\', '/'))");
+        let actor = format!("{} = {}", text("actor_id"), text("$2"));
+        assert!(compiled.where_clause.contains(&actor));
+        let action = format!("{} IN ({}, {})", text("action"), text("$3"), text("$4"));
+        assert!(compiled.where_clause.contains(&action));
         assert!(
             compiled
                 .where_clause

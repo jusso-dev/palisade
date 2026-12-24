@@ -43,10 +43,18 @@ use palisade_fileid::authenticode::{RevocationSet, TrustConfig, ValidityPolicy};
 use palisade_fileid::fsctx::AdminSids;
 use palisade_fileid::fsctx::ntfs::{JournalRecord, reason};
 use palisade_fileid::hash::{AlgorithmSet, HashOptions};
-use palisade_fileid::identity::{IdentityContext, MAX_IN_MEMORY, ProtectedList};
+use palisade_fileid::identity::{IdentityContext, ProtectedList};
 
 use entry::EntryKey;
 use track::{Change, ChangeFlags};
+
+/// The largest file a scan reads into memory. A larger one still gets its
+/// kind and hashes, which are streamed, but no signer.
+///
+/// The file being read counts towards the agent's memory, and above
+/// `memory_hard_mb` the scan pauses and starts the file again. A file that
+/// cannot fit would stop the scan for good.
+const SCAN_MAX_IN_MEMORY: u64 = 128 * 1024 * 1024;
 
 /// Owned trust anchors, revocation, admin SIDs, and hash limits snapshotted
 /// from the active [`crate::policy_cache::PolicyCache`] for inventory file
@@ -124,7 +132,7 @@ impl ResolvedIdentityEnv {
             known_folders: None,
             flat_algorithms: AlgorithmSet::default(),
             hash_options: self.hash_options,
-            max_in_memory: MAX_IN_MEMORY,
+            max_in_memory: SCAN_MAX_IN_MEMORY,
             content_rules: None,
             admin_sids: self.admin_sids.as_ref(),
         }
@@ -190,6 +198,21 @@ mod tests {
             attributes,
             name: "a.exe".into(),
             name_lossy: false,
+        }
+    }
+
+    #[test]
+    fn a_file_being_scanned_fits_between_the_memory_budgets() {
+        use crate::perf::Budgets;
+        use crate::profile::DeviceClass;
+        for class in [
+            DeviceClass::Workstation,
+            DeviceClass::Server,
+            DeviceClass::MultiSession,
+        ] {
+            let b = Budgets::for_class(class);
+            let room = u64::from(b.memory_hard_mb - b.memory_soft_mb) * 1024 * 1024;
+            assert!(super::SCAN_MAX_IN_MEMORY < room, "{class:?}");
         }
     }
 

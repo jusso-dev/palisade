@@ -239,6 +239,22 @@ pub(crate) fn thread_owner_at(tid: u32, at: u64) -> Option<palisade_core::platfo
     })
 }
 
+/// The CPU time that the calling thread has used, in user and kernel mode.
+pub(crate) fn thread_cpu_time() -> Option<std::time::Duration> {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the pseudo-handle of the calling thread is always valid and
+    // needs no closing; all four outputs are distinct and writable.
+    if unsafe { GetThreadTimes(GetCurrentThread(), created, exited, kernel, user) } == 0 {
+        return None;
+    }
+    // FILETIME durations count 100 ns.
+    let ticks = filetime_u64(*kernel).saturating_add(filetime_u64(*user));
+    Some(std::time::Duration::from_nanos(ticks.saturating_mul(100)))
+}
+
 /// An open process handle, closed on drop. Holding it keeps the process
 /// object alive, so its ID cannot be reused while the handle is open.
 pub(crate) struct Process {
@@ -1586,9 +1602,19 @@ pub(crate) fn battery_state() -> Option<(bool, Option<u8>)> {
 
 /// Queries the interactive shell notification state via
 /// `SHQueryUserNotificationState` (#65).
+///
+/// The shell answers for the caller's own session. Session 0, where services
+/// run, has no shell, and Windows answers `QUNS_BUSY` there all the time. That
+/// says nothing about any user, so a service gets `None`.
 pub(crate) fn user_notification_state() -> Option<i32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
 
+    let mut session = 0_u32;
+    // SAFETY: `session` is a live, writable `u32`.
+    if unsafe { ProcessIdToSessionId(std::process::id(), &raw mut session) } == 0 || session == 0 {
+        return None;
+    }
     let mut state = 0_i32;
     // SAFETY: `state` is a live, writable `QUERY_USER_NOTIFICATION_STATE` (`i32`).
     let hr = unsafe { SHQueryUserNotificationState(&raw mut state) };

@@ -662,6 +662,11 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
         .unwrap();
     assert_eq!(allowed_ev.policy.as_ref().and_then(|p| p.version), Some(5));
     assert!(allowed_ev.policy.as_ref().and_then(|p| p.rule_id).is_some());
+    // The server learns who signed the file, once a rule made the agent look.
+    let signers = allowed_ev.file.as_ref().unwrap().signers.as_slice();
+    assert_eq!(signers.len(), 1);
+    assert!(signers[0].publisher.is_some() && signers[0].leaf_thumbprint.is_some());
+    assert_eq!(signers[0].chain_valid, Some(true));
 }
 
 #[test]
@@ -1143,6 +1148,7 @@ fn integrity_level_attribution_and_procinfo_fields_drive_policy_evaluation() {
             pid,
             sequence: Some(seq),
             created: UtcTime(Y2030_MICROS + i64::from(pid)),
+            logged: UtcTime(Y2030_MICROS + i64::from(pid)),
             parent_pid: 4,
             parent_sequence: Some(0),
             session_id: u32::from(pid != 1003),
@@ -1437,6 +1443,7 @@ fn renamed_interpreter_in_temp_triggers_masquerade_and_audit_decision() {
         pid: 4444,
         sequence: Some(50),
         created: UtcTime(Y2030_MICROS),
+        logged: UtcTime(Y2030_MICROS),
         parent_pid: 4,
         parent_sequence: Some(0),
         session_id: 1,
@@ -1617,6 +1624,7 @@ fn kernel_file_activity_feeds_writer_provenance_and_learning_path_write_trigger(
             pid,
             sequence: None,
             created: UtcTime(Y2030_MICROS + t),
+            logged: UtcTime(Y2030_MICROS + t),
             parent_pid: parent,
             parent_sequence: None,
             session_id: 1,

@@ -327,6 +327,31 @@ fn the_health_subsystem_nudges_on_worse_and_writes_the_snapshot() {
 }
 
 #[test]
+fn a_check_in_carries_the_rows_and_self_test_of_the_local_checks() {
+    let row = |name: &str| palisade_proto::comms::health::SubsystemHealth {
+        name: palisade_proto::comms::health::clip(name).unwrap(),
+        status: CheckStatus::Ok,
+        message: palisade_proto::comms::health::clip("class=Server"),
+        restarts: 0,
+    };
+    let sub = HealthSubsystem::new(
+        None,
+        Arc::new(crate::platform::SystemClock),
+        None,
+        Arc::new(Notify::new()),
+    )
+    .with_extra_rows(Arc::new(move || vec![row("platform_flags")]));
+    let local = sub.check(&healthy_report());
+    let sent = sub.supplement(detail(&healthy_report(), None));
+    assert_eq!(sent, local);
+    assert!(
+        sent.subsystems
+            .iter()
+            .any(|r| r.name.as_str() == "platform_flags")
+    );
+}
+
+#[test]
 fn snapshots_round_trip_and_bad_files_are_errors() {
     let dir = std::env::temp_dir().join(format!("palisade-snap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

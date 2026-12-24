@@ -81,9 +81,10 @@ enum Command {
     },
     /// Create a break-glass local Super Admin user in the configured database (#130).
     CreateAdmin {
-        /// Tenant ID (UUIDv7) that owns the admin account.
+        /// Tenant ID (UUIDv7) that owns the admin account. Defaults to the root
+        /// tenant, which a new installation gets with its first administrator.
         #[arg(long)]
-        tenant: palisade_proto::events::Uuid7,
+        tenant: Option<palisade_proto::events::Uuid7>,
         /// Username (case-insensitive, unique per tenant).
         #[arg(long)]
         username: String,
@@ -102,6 +103,9 @@ enum Command {
         #[command(subcommand)]
         action: AuditAction,
     },
+    /// Set up a new installation: make the certificates, keys, secrets and
+    /// `server.toml` in a directory. Files that exist are kept.
+    Init(crate::init::InitArgs),
     /// Development only: generate a throwaway CA and TLS files in DIR, then
     /// serve enrolment (admin listener), check-in and event upload (agent
     /// listener) on loopback with an in-memory store. Prints the
@@ -329,6 +333,7 @@ pub fn run() -> ExitCode {
             action: CatalogueAction::Validate { source },
         } => catalogue_source(&source, false),
         Command::CheckConfig => check_config(cli.config.as_deref()),
+        Command::Init(args) => init(&args),
         Command::Serve => serve(cli.config.as_deref()),
         Command::Migrate { action } => database_command(cli.config.as_deref(), async |settings| {
             migrate_async(settings, action).await
@@ -351,12 +356,24 @@ pub fn run() -> ExitCode {
             let db = db::start(&settings).await?;
             let now_secs = palisade_proto::pki::SystemClock.now().unix_micros() / 1_000_000;
             let display = display_name.as_deref().unwrap_or(&username);
-            let res = crate::mgmt::pg_create_break_glass_admin(
-                &db, tenant, &username, &email, display, &password, now_secs,
-            )
+            let res = async {
+                let tenant = match tenant {
+                    Some(t) => t,
+                    None => crate::mgmt::pg_root_tenant(&db).await?.unwrap_or_else(|| {
+                        crate::mgmt::api::new_uuid7(
+                            u64::try_from(now_secs).unwrap_or(0).saturating_mul(1000),
+                        )
+                    }),
+                };
+                crate::mgmt::pg_create_break_glass_admin(
+                    &db, tenant, &username, &email, display, &password, now_secs,
+                )
+                .await
+                .map(|(user, audit)| (tenant, user, audit))
+            }
             .await;
             db.close().await;
-            let (user_id, audit) = res?;
+            let (tenant, user_id, audit) = res?;
             print_json(&serde_json::json!({
                 "user_id": user_id.to_string(),
                 "tenant_id": tenant.to_string(),
@@ -589,6 +606,27 @@ fn report_plain(errors: &[String]) -> ExitCode {
     }
     eprintln!("configuration invalid ({} problem(s))", errors.len());
     ExitCode::from(EXIT_CONFIG)
+}
+
+fn init(args: &crate::init::InitArgs) -> ExitCode {
+    use palisade_proto::pki::Clock as _;
+    let made = match crate::init::run(args, palisade_proto::pki::SystemClock.now()) {
+        Ok(made) => made,
+        Err(e) => return report_plain(&[e]),
+    };
+    let dir = args.out_dir.display();
+    for name in &made.written {
+        println!("wrote {dir}/{name}");
+    }
+    for name in &made.kept {
+        println!("kept  {dir}/{name}");
+    }
+    println!("\nCA pin for agents (CA_PIN): {}", made.ca_pin);
+    println!(
+        "Move {dir}/tls/root-ca.key to offline storage: the server never needs it.\n\
+         Back up {dir}/secrets/management-kek.key: the server does not start without it."
+    );
+    ExitCode::SUCCESS
 }
 
 fn serve(path: Option<&Path>) -> ExitCode {
@@ -1011,6 +1049,13 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     let syslog_settings = config.syslog.clone();
     let syslog_output_settings = config.syslog_output.clone();
     let tls_settings = config.tls.clone();
+    let server_url = config
+        .listeners
+        .iter()
+        .find(|l| l.kind == ListenerKind::Admin)
+        .and_then(|l| l.public_url.as_ref())
+        .map(|u| u.url.trim_end_matches('/').to_owned())
+        .unwrap_or_default();
     let enrol_stack = match &config.enrol {
         Some(enrol_cfg) => match crate::enrol::production::ProductionEnrol::load(
             enrol_cfg,
@@ -1084,6 +1129,17 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
         };
         if let Err(e) = attached {
             tracing::error!(error = %e, "management state could not be loaded; not starting");
+            if let Some(db) = &database {
+                db.close().await;
+            }
+            return ExitCode::FAILURE;
+        }
+        if let Some(stack) = &enrol_stack
+            && let Err(e) = mgmt_state
+                .attach_fleet(std::sync::Arc::clone(&stack.service), server_url)
+                .await
+        {
+            tracing::error!(error = %e, "the console could not be connected to enrolled devices; not starting");
             if let Some(db) = &database {
                 db.close().await;
             }
@@ -1197,6 +1253,7 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     };
 
     let background_saves = tokio::spawn(mgmt_state.clone().run_background_saves());
+    let fleet_controller = tokio::spawn(mgmt_state.clone().run_fleet_controller());
 
     // Ruleset governance sweep (#211): exception expiry, scheduled review
     // campaigns and campaign notifications.
@@ -1256,6 +1313,7 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     signals.next().await;
     tracing::info!("shutdown signal received");
     governance_sweeper.abort();
+    fleet_controller.abort();
     if let Some(w) = itsm_worker {
         w.abort();
     }

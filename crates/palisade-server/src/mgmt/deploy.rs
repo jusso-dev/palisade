@@ -337,6 +337,14 @@ pub struct DeploymentRingState {
     /// Last gate evaluation verdict, if evaluated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_evaluation: Option<GateEvaluation>,
+    /// Whether the ring's groups were given the revisions. Rings stored
+    /// before deployments reached devices count as done.
+    #[serde(default = "done")]
+    pub applied: bool,
+}
+
+const fn done() -> bool {
+    true
 }
 
 /// A staged policy deployment (#135).
@@ -373,8 +381,53 @@ pub struct PolicyDeployment {
     /// Completion timestamp (epoch seconds).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at_secs: Option<i64>,
+    /// What each group ran before this deployment, for a rollback:
+    /// group ID to policy ID to revision number.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replaced: BTreeMap<String, BTreeMap<String, Option<i64>>>,
     /// Optimistic concurrency revision.
     pub revision: i64,
+}
+
+/// The policy revisions a group's computers were given.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GroupRollout {
+    /// Owning tenant ID.
+    pub tenant_id: String,
+    /// Policy ID to revision number.
+    #[serde(default)]
+    pub revisions: BTreeMap<String, i64>,
+    /// The published revisions that automatic deployment already gave the
+    /// group. It gives each one once, so that somebody can deploy an older one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub automatic: BTreeMap<String, i64>,
+    /// Revisions that only some of the group's computers have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary: Option<CanaryRollout>,
+}
+
+/// Revisions given to a share of a group's computers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CanaryRollout {
+    /// The deployment this belongs to.
+    pub deployment_id: String,
+    /// The share, in percent.
+    pub percent: u8,
+    /// Policy ID to revision number, over [`GroupRollout::revisions`].
+    pub revisions: BTreeMap<String, i64>,
+}
+
+/// A group as deployments see it.
+#[derive(Debug, Clone)]
+pub struct RolloutGroup {
+    /// Group ID.
+    pub id: String,
+    /// The group and its ancestors, nearest first.
+    pub chain: Vec<String>,
+    /// Policies that apply to it, its ancestors' included.
+    pub policies: Vec<String>,
+    /// Takes newly published revisions without a deployment.
+    pub auto_deploy: bool,
 }
 
 /// Tenant-wide emergency lockdown state and pre-lockdown mode snapshot (#135).
@@ -432,6 +485,7 @@ struct DeployInner {
     pending_queue: BTreeMap<String, Vec<PendingQueueItem>>,
     deployments: BTreeMap<String, PolicyDeployment>,
     lockdowns: BTreeMap<String, EmergencyLockdown>,
+    rollouts: BTreeMap<String, GroupRollout>,
 }
 
 /// Thread-safe in-memory store for deploy queue, staged rollouts, and
@@ -454,6 +508,10 @@ impl DeployStore {
             ))
             .readable(),
             part!(self.inner, "lockdown", lockdowns, |_, v| Some(
+                v.tenant_id.clone()
+            ))
+            .readable(),
+            part!(self.inner, "group_rollout", rollouts, |_, v| Some(
                 v.tenant_id.clone()
             ))
             .readable(),
@@ -530,6 +588,7 @@ impl DeployStore {
             correlation_id,
             started_at_secs: now_secs,
             finished_at_secs,
+            replaced: BTreeMap::new(),
             revision: 1,
         };
 
@@ -785,6 +844,115 @@ impl DeployStore {
         Ok(dep.clone())
     }
 
+    /// What `group_id`'s computers were given.
+    #[must_use]
+    pub fn rollout(&self, group_id: &str) -> GroupRollout {
+        self.lock()
+            .rollouts
+            .get(group_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Deployments of every tenant that still have rings to complete.
+    pub(crate) fn in_progress(&self) -> Vec<PolicyDeployment> {
+        self.lock()
+            .deployments
+            .values()
+            .filter(|d| d.state == DeploymentState::InProgress)
+            .cloned()
+            .collect()
+    }
+
+    /// Gives groups the revisions that deployments and automatic deployment
+    /// say they should have now. Idempotent: every ring is applied, and every
+    /// rollback undone, once. `published` is the active revision of each policy.
+    pub(crate) fn settle(
+        &self,
+        tenant_id: &str,
+        groups: &[RolloutGroup],
+        published: &BTreeMap<String, i64>,
+    ) {
+        let mut guard = self.lock();
+        let mut rollouts = guard.rollouts.clone();
+        let mut deployments: Vec<PolicyDeployment> = guard
+            .deployments
+            .values()
+            .filter(|d| d.tenant_id == tenant_id)
+            .cloned()
+            .collect();
+        deployments.sort_by(|a, b| (a.started_at_secs, &a.id).cmp(&(b.started_at_secs, &b.id)));
+
+        let mut changed = Vec::new();
+        for dep in &mut deployments {
+            let before = dep.clone();
+            dep.settle(groups, &mut rollouts);
+            if *dep != before {
+                changed.push(dep.clone());
+            }
+        }
+
+        // Automatic deployment, except of what a deployment is rolling out.
+        let rolling: std::collections::BTreeSet<&str> = deployments
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.state,
+                    DeploymentState::InProgress | DeploymentState::Paused
+                )
+            })
+            .flat_map(|d| d.items.iter().map(|i| i.policy_id.as_str()))
+            .collect();
+        for group in groups.iter().filter(|g| g.auto_deploy) {
+            for policy in &group.policies {
+                let Some(revision) = published.get(policy) else {
+                    continue;
+                };
+                if !rolling.contains(policy.as_str()) {
+                    let entry = rollouts.entry(group.id.clone()).or_default();
+                    tenant_id.clone_into(&mut entry.tenant_id);
+                    if entry.automatic.insert(policy.clone(), *revision) != Some(*revision) {
+                        entry.revisions.insert(policy.clone(), *revision);
+                    }
+                }
+            }
+        }
+        let known: std::collections::BTreeSet<&str> =
+            groups.iter().map(|g| g.id.as_str()).collect();
+        rollouts.retain(|id, r| r.tenant_id != tenant_id || known.contains(id.as_str()));
+
+        // Nothing waits for a deployment once every group has it.
+        let mut waiting = guard
+            .pending_queue
+            .get(tenant_id)
+            .cloned()
+            .unwrap_or_default();
+        let queued = waiting.len();
+        waiting.retain(|item| {
+            let mut users = groups
+                .iter()
+                .filter(|g| g.policies.contains(&item.policy_id))
+                .peekable();
+            users.peek().is_none()
+                || users.any(|g| {
+                    rollouts
+                        .get(&g.id)
+                        .and_then(|r| r.revisions.get(&item.policy_id))
+                        .is_none_or(|n| *n < item.revision_no)
+                })
+        });
+
+        if waiting.len() != queued {
+            guard.pending_queue.insert(tenant_id.to_owned(), waiting);
+        }
+        for dep in changed {
+            guard.deployments.insert(dep.id.clone(), dep);
+        }
+        if rollouts != guard.rollouts {
+            guard.rollouts = rollouts;
+        }
+    }
+
     /// Records an active emergency lockdown for `tenant_id` with its snapshot.
     #[allow(clippy::too_many_arguments)]
     pub fn activate_lockdown(
@@ -857,6 +1025,98 @@ impl DeployStore {
     }
 }
 
+impl PolicyDeployment {
+    fn settle(&mut self, groups: &[RolloutGroup], rollouts: &mut BTreeMap<String, GroupRollout>) {
+        if self.state == DeploymentState::RolledBack {
+            for (group, before) in std::mem::take(&mut self.replaced) {
+                let Some(rollout) = rollouts.get_mut(&group) else {
+                    continue;
+                };
+                for (policy, revision) in before {
+                    // Leave what a later deployment has put there since.
+                    let ours = self.items.iter().any(|i| {
+                        i.policy_id == policy
+                            && rollout.revisions.get(&policy) == Some(&i.revision_no)
+                    });
+                    if ours {
+                        match revision {
+                            Some(r) => rollout.revisions.insert(policy, r),
+                            None => rollout.revisions.remove(&policy),
+                        };
+                    }
+                }
+            }
+        }
+        if matches!(
+            self.state,
+            DeploymentState::RolledBack | DeploymentState::Aborted
+        ) {
+            for rollout in rollouts.values_mut() {
+                rollout.canary = rollout.canary.take().filter(|c| c.deployment_id != self.id);
+            }
+            for ring in &mut self.rings {
+                ring.applied = true;
+            }
+            return;
+        }
+        for index in 0..self.rings.len() {
+            let ring = &self.rings[index];
+            if ring.applied || !matches!(ring.state, RingState::Active | RingState::Completed) {
+                continue;
+            }
+            let percent = ring.percent.filter(|p| *p < 100);
+            let targets: Vec<&RolloutGroup> =
+                groups.iter().filter(|g| self.targets(index, g)).collect();
+            for group in targets {
+                let rollout = rollouts.entry(group.id.clone()).or_default();
+                self.tenant_id.clone_into(&mut rollout.tenant_id);
+                let revisions: BTreeMap<String, i64> = self
+                    .items
+                    .iter()
+                    .filter(|i| group.policies.contains(&i.policy_id))
+                    .map(|i| (i.policy_id.clone(), i.revision_no))
+                    .collect();
+                if let Some(percent) = percent {
+                    if !revisions.is_empty() {
+                        rollout.canary = Some(CanaryRollout {
+                            deployment_id: self.id.clone(),
+                            percent,
+                            revisions,
+                        });
+                    }
+                    continue;
+                }
+                rollout.canary = rollout.canary.take().filter(|c| c.deployment_id != self.id);
+                for (policy, revision) in revisions {
+                    let before = rollout.revisions.insert(policy.clone(), revision);
+                    self.replaced
+                        .entry(group.id.clone())
+                        .or_default()
+                        .entry(policy)
+                        .or_insert(before);
+                }
+            }
+            self.rings[index].applied = true;
+        }
+    }
+
+    /// Whether ring `index` includes `group`: it names the group, or its
+    /// nearest ancestor that any ring names. A ring that names none has all.
+    pub(crate) fn targets(&self, index: usize, group: &RolloutGroup) -> bool {
+        let Some(ring) = self.rings.get(index) else {
+            return false;
+        };
+        if ring.group_ids.is_empty() {
+            return true;
+        }
+        group
+            .chain
+            .iter()
+            .find(|id| self.rings.iter().any(|r| r.group_ids.contains(id)))
+            .is_some_and(|id| ring.group_ids.contains(id))
+    }
+}
+
 fn build_rings(
     strategy: &RolloutStrategy,
     now_secs: i64,
@@ -873,6 +1133,7 @@ fn build_rings(
             activated_at_secs: Some(now_secs),
             metrics: RingMetrics::default(),
             last_evaluation: None,
+            applied: false,
         }]),
         RolloutStrategy::Rings { rings } => {
             if rings.is_empty() {
@@ -908,6 +1169,7 @@ fn build_rings(
                     activated_at_secs: (i == 0).then_some(now_secs),
                     metrics: RingMetrics::default(),
                     last_evaluation: None,
+                    applied: false,
                 })
                 .collect())
         }
@@ -952,6 +1214,7 @@ fn build_rings(
                     activated_at_secs: (i == 0).then_some(now_secs),
                     metrics: RingMetrics::default(),
                     last_evaluation: None,
+                    applied: false,
                 })
                 .collect())
         }

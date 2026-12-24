@@ -236,6 +236,7 @@ pub fn render_file_detail_page(ctx: &ConsoleContext, view: &FileDetailView) -> H
                                     view.file.sha256
                                 ),
                                 reason_field: Some("reason"),
+                                consequence: "",
                                 done: "File added to the block list",
                             },
                         )

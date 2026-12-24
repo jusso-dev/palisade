@@ -49,8 +49,8 @@ use palisade_policy::facts::PathVariables;
 use palisade_policy::mode::DeviceState;
 use palisade_policy::model::{Field as PolicyField, ObjectType};
 use palisade_proto::events::{
-    Event, EventMode, EventType, File, Hashes, LongText, Name, Outcome as EventOutcome, PolicyRef,
-    Sha256Hex, TerminalSessionKind, Timestamp, User,
+    BoundedVec, Event, EventMode, EventType, File, Hashes, LongText, MAX_SIGNERS, Name,
+    Outcome as EventOutcome, PolicyRef, Sha256Hex, Signer, TerminalSessionKind, Timestamp, User,
 };
 
 use super::monitor::{DllEvents, MonitorSettings};
@@ -1444,8 +1444,11 @@ impl ExecutionEvaluator {
 
         // #59 image-hijack detection: an Executable image load whose path or
         // PE header checksum/timestamp disagrees with the process's start record.
+        // The loader also maps the OS's own hotpatch for the main image, which
+        // is a second file by design.
         if load.kind == ImageKind::Executable
             && let Some(ref proc_rec) = tracked
+            && !is_os_hotpatch(&proc_rec.image_path, path)
         {
             let path_mismatch = !proc_rec.image_path.eq_ignore_ascii_case(path);
             let checksum_mismatch = proc_rec
@@ -2291,6 +2294,36 @@ fn is_shell_image(path: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
 }
 
+/// Whether `loaded` is the operating system's hotpatch for the executable
+/// `main`: `<name>_hotpatch.exe` in the component store's own hotpatch
+/// component. Only the OS servicing account can write there.
+fn is_os_hotpatch(main: &str, loaded: &str) -> bool {
+    let (main, loaded) = (main.to_ascii_lowercase(), loaded.to_ascii_lowercase());
+    let (Some((root, _)), Some((_, main_name))) =
+        (main.split_once(r"\windows\"), main.rsplit_once('\\'))
+    else {
+        return false;
+    };
+    let Some(store) = loaded
+        .strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix(r"\windows\winsxs\"))
+    else {
+        return false;
+    };
+    let mut parts = store.split('\\');
+    let component = parts.next().unwrap_or_default();
+    let inside: Vec<_> = parts.collect();
+    let Some(patched) = inside
+        .last()
+        .and_then(|name| name.strip_suffix("_hotpatch.exe"))
+    else {
+        return false;
+    };
+    component.contains(crate::profile::os_ids::HOTPATCH_COMPONENT)
+        && !inside.contains(&"..")
+        && main_name.strip_suffix(".exe") == Some(patched)
+}
+
 fn extract_decision(outcome: EngineOutcome) -> Option<Decision> {
     match outcome {
         EngineOutcome::Decided(d) => d.map(|dec| (*dec).clone()),
@@ -2326,7 +2359,15 @@ fn build_decision_event(
         (PolicyOutcome::Blocked | PolicyOutcome::AllowedAudit, _) => (
             EventOutcome::Audited,
             "would_block",
-            "Image observed. Policy would block it.",
+            // Someone who allowed this folder by path needs to know why the
+            // rule has no effect.
+            if decision.matched_rule().is_none()
+                && facts.path.as_ref().and_then(|p| p.user_writable) == Some(true)
+            {
+                "Image observed. Policy would block it. Users can change this location, so rules that allow it by path do not apply."
+            } else {
+                "Image observed. Policy would block it."
+            },
         ),
         (PolicyOutcome::Ignored, _) => return None,
     };
@@ -2367,10 +2408,40 @@ fn build_decision_event(
                 .and_then(|h| h.parse::<Sha256Hex>().ok()),
             ..Hashes::default()
         },
+        signers: BoundedVec::new(
+            facts
+                .signers
+                .iter()
+                .flatten()
+                .take(MAX_SIGNERS)
+                .map(event_signer)
+                .collect(),
+        )
+        .unwrap_or_default(),
         user_writable_location: facts.path.as_ref().and_then(|p| p.user_writable),
         ..File::default()
     });
     Some(ev)
+}
+
+fn event_signer(fact: &palisade_policy::facts::SignerFact) -> Signer {
+    use palisade_policy::facts::SignerStatus;
+    let name = |n: &Option<String>| n.as_deref().and_then(|n| Name::new(n).ok());
+    Signer {
+        publisher: name(&fact.publisher),
+        issuer: name(&fact.issuer),
+        leaf_thumbprint: fact
+            .leaf_thumbprint_sha256
+            .as_deref()
+            .and_then(|h| h.parse().ok()),
+        chain_valid: Some(matches!(
+            fact.status,
+            SignerStatus::Valid
+                | SignerStatus::ValidExpiredTimestamped
+                | SignerStatus::CatalogSigned
+        )),
+        ..Signer::default()
+    }
 }
 
 /// A [`TelemetrySink`] that evaluates process starts and image loads through
@@ -2382,6 +2453,7 @@ pub struct EvaluatingSink {
     intake: Intake,
     exclusions: Option<Arc<Mutex<crate::perf::exclusions::Exclusions>>>,
     monitoring_excluded: Arc<AtomicU64>,
+    own: Arc<super::own::OwnTools>,
 }
 
 impl EvaluatingSink {
@@ -2393,6 +2465,7 @@ impl EvaluatingSink {
             intake,
             exclusions: None,
             monitoring_excluded: Arc::new(AtomicU64::new(0)),
+            own: Arc::default(),
         }
     }
 
@@ -2456,9 +2529,16 @@ impl EvaluatingSink {
 
 impl TelemetrySink for EvaluatingSink {
     fn offer(&self, event: TelemetryEvent) -> bool {
-        let output = self.evaluator.evaluate_event(&event);
+        let mut output = self.evaluator.evaluate_event(&event);
         let mut all_ok = output.learning != Some(Observed::Dropped);
+        let own = self.own.is_own(&event);
+        if own {
+            output
+                .events
+                .retain(|e| !matches!(e.outcome, EventOutcome::Allowed | EventOutcome::Info));
+        }
         if let TelemetryEvent::ProcessStart { process, ancestry } = &event
+            && !own
             && !self.is_monitoring_excluded(process, &output.events)
         {
             if let Some(mut created) = Intake::process_created(process, ancestry) {
@@ -2483,7 +2563,7 @@ impl TelemetrySink for EvaluatingSink {
                 all_ok = false;
             }
         }
-        if matches!(event, TelemetryEvent::ProcessStop { .. }) {
+        if !own && matches!(event, TelemetryEvent::ProcessStop { .. }) {
             all_ok &= TelemetrySink::offer(&self.intake, event);
         }
         for ev in output.events {
@@ -2738,6 +2818,39 @@ mod tests {
     fn empty_id() -> FileIdentity {
         let ctx = IdentityContext::untrusted(0);
         identify_bytes(b"", None, Tiers::EMPTY, &ctx)
+    }
+
+    #[test]
+    fn only_the_component_stores_own_patch_of_the_same_image_is_a_hotpatch() {
+        const MAIN: &str = r"C:\Windows\System32\conhost.exe";
+        let store = &format!(
+            r"C:\Windows\WinSxS\amd64{}10.0.26100.33922_none_919b8fa2d96d6aa0\1",
+            crate::profile::os_ids::HOTPATCH_COMPONENT
+        );
+        assert!(is_os_hotpatch(
+            MAIN,
+            &format!(r"{store}\conhost_hotpatch.exe")
+        ));
+        for (main, loaded) in [
+            (MAIN, format!(r"{store}\sshd_hotpatch.exe")),
+            (MAIN, format!(r"{store}\conhost.exe")),
+            (MAIN, format!(r"{store}\..\..\Temp\conhost_hotpatch.exe")),
+            (MAIN, r"C:\Windows\Temp\conhost_hotpatch.exe".into()),
+            (
+                MAIN,
+                r"C:\Windows\WinSxS\amd64_other_1\conhost_hotpatch.exe".into(),
+            ),
+            (
+                MAIN,
+                store.replace(r"C:\", r"D:\") + r"\conhost_hotpatch.exe",
+            ),
+            (
+                r"C:\Apps\conhost.exe",
+                format!(r"{store}\conhost_hotpatch.exe"),
+            ),
+        ] {
+            assert!(!is_os_hotpatch(main, &loaded), "{main} {loaded}");
+        }
     }
 
     #[test]

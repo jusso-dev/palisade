@@ -141,7 +141,14 @@ fn resolve_config(
                         Endpoint::parse(&server).map_err(|e| format!("ServerUrl: {e}"))?,
                         enrol::parse_pin(&pin)?,
                     )),
-                    None => None,
+                    None => {
+                        tracing::warn!(
+                            event = "enrol.no_ca_pin",
+                            "a server is set but no CA pin; unless this device is enrolled already, \
+                             it cannot enrol (install with CA_PIN)"
+                        );
+                        None
+                    }
                 },
                 None => None,
             };

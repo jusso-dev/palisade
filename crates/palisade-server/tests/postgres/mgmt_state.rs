@@ -52,6 +52,11 @@ impl World {
         .await
         .unwrap();
         db.close().await;
+        // `create-admin` without `--tenant` finds the root.
+        let db = Database::connect_runtime(&f.settings).unwrap();
+        let root = palisade_server::mgmt::pg_root_tenant(&db).await.unwrap();
+        assert_eq!(root, Some(uuid7(1)));
+        db.close().await;
         let keys = SoftwareKekProvider::new(KekId::new("test-1").unwrap(), &[7; 32]).unwrap();
         let tokens = Arc::new(MemoryTokenStore::default());
         let token = tokens

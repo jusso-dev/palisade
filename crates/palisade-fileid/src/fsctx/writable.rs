@@ -211,8 +211,8 @@ where
     let target_w = cache.result(target, kind, options);
     let mut ancestor_w = Vec::new();
     let mut first_user_writable_ancestor = None;
-    for a in ancestors {
-        let w = cache.result(a.descriptor.as_ref(), ObjectKind::Directory, options);
+    for (depth, a) in ancestors.into_iter().enumerate() {
+        let w = cache.result(a.descriptor.as_ref(), kind.above(depth), options);
         let writable = w.user_writable();
         ancestor_w.push(w);
         if writable && first_user_writable_ancestor.is_none() {

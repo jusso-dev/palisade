@@ -45,6 +45,7 @@ pub mod approvals;
 pub mod audit;
 pub mod auth;
 pub mod deploy;
+pub mod fleet;
 pub mod groups;
 pub mod identity;
 pub mod m2_controls;
@@ -133,6 +134,8 @@ pub struct MgmtState {
     /// Keeps every store in the database (ADR 0023), once
     /// [`MgmtState::attach_persistence`] ran.
     pub(crate) persistence: Option<Arc<persist::Persistence>>,
+    /// The enrolled devices, once [`MgmtState::attach_fleet`] ran.
+    pub(crate) fleet: Arc<OnceLock<Arc<fleet::FleetLink>>>,
     /// Serializes emergency lockdown activation/restore across `deploy` + `groups`.
     pub lockdown_lock: Arc<Mutex<()>>,
     /// Serializes legal-hold creation and privacy deletion checks atomically.
@@ -202,9 +205,9 @@ pub struct MgmtState {
 
 /// What is still in memory only. The server logs it at start-up.
 ///
-/// These are copies: the enrolment service stores the events devices send,
-/// and is where the console should read them from.
-pub const NOT_STORED_YET: &[&str] = &["the console's copy of execution events and its exports"];
+/// These are copies of events that the enrolment service stores.
+pub const NOT_STORED_YET: &[&str] =
+    &["the SIEM stream of execution events, and telemetry waiting to be sent"];
 
 impl std::fmt::Debug for MgmtState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -284,6 +287,7 @@ impl MgmtState {
             process_health: health_cell,
             database,
             persistence: None,
+            fleet: Arc::new(OnceLock::new()),
             lockdown_lock: Arc::new(Mutex::new(())),
             privacy_lock: Arc::new(Mutex::new(())),
             trusted_proxies: Arc::new(Vec::new()),
@@ -329,6 +333,20 @@ impl MgmtState {
         self.siem_export
             .ingest_event(tenant_id, now_ms, event.clone());
         self.events.ingest(tenant_id, event);
+    }
+
+    /// Passes on an event that an agent uploaded and the database now holds:
+    /// to alerting, the tenant's SIEM pull stream and the OTLP export.
+    pub(crate) fn agent_event(&self, tenant_id: &str, event: &palisade_proto::events::Event) {
+        let now_ms = i64::try_from(clock_millis(self.clock.as_ref())).unwrap_or(i64::MAX);
+        let Ok(serde_json::Value::Object(map)) = serde_json::to_value(event) else {
+            return;
+        };
+        let _ = self.otlp_export.enqueue_event(tenant_id, event.clone());
+        self.siem_export
+            .ingest_event(tenant_id, now_ms, map.clone());
+        self.alerting
+            .ingest(tenant_id, &serde_json::Value::Object(map), now_ms / 1000);
     }
 
     /// Attaches the outbound syslog forwarder (#198). Returns `false` if one
@@ -875,6 +893,24 @@ fn clock_millis(clock: &dyn Clock) -> u64 {
     u64::try_from(micros.max(0) / 1000).unwrap_or(0)
 }
 
+/// The root tenant, if the installation has one.
+///
+/// # Errors
+///
+/// If the database cannot be read.
+pub async fn pg_root_tenant(db: &Database) -> Result<Option<Uuid7>, DbError> {
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM palisade.tenant_index")
+        .fetch_all(db.pool())
+        .await?;
+    let mut tx = db.tenant_tx(&TenantScope::new(ids)?).await?;
+    let root: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM palisade.tenant WHERE kind = 'root'")
+            .fetch_optional(tx.conn())
+            .await?;
+    tx.commit().await?;
+    Ok(root.and_then(|id| Uuid7::from_bytes(*id.as_bytes())))
+}
+
 /// Inserts a break-glass local Super Admin user into Postgres (for
 /// `palisade-server create-admin`) and writes a `critical` audit record inside
 /// the same tenant-scoped transaction (#130, #132).
@@ -1067,6 +1103,7 @@ mod tests {
             "cursor_signer", // a page cursor lasts minutes
             "database",
             "events_tx", // live updates
+            "fleet",     // the enrolment tables
             "lockdown_lock",
             "persistence",
             "privacy_lock",
@@ -1137,9 +1174,10 @@ mod tests {
             ("itsm/engine.rs", "ssrf", "set by the program"),
             ("itsm/engine.rs", "tokens", "fetched again"),
             ("mgmt/api.rs", "buckets", "rate limit"),
-            ("mgmt/api.rs", "events", "listed in `NOT_STORED_YET`"),
+            ("mgmt/api.rs", "events", "a window of palisade.agent_event"),
             ("mgmt/audit.rs", "chains", "palisade.admin_audit"),
             ("mgmt/audit.rs", "recent", "verified again"),
+            ("mgmt/fleet/mod.rs", "failed", "tried again"),
             ("mgmt/osquery/mod.rs", "imports", "set by the program"),
             ("mgmt/osquery/mod.rs", "logs", "a bounded debugging history"),
             ("otlp_export/exporter.rs", "deliveries", "a test transport"),

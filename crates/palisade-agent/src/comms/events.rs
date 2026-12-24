@@ -276,16 +276,25 @@ impl EventUploader {
             }
         }
         if let Some(seq) = through {
-            tracing::warn!(
-                seq,
-                unbound,
-                foreign,
-                invalid,
-                "spooled records rejected before upload"
-            );
+            if unbound > 0 {
+                tracing::info!(
+                    seq,
+                    unbound,
+                    "records written before enrolment name no device and are not uploaded"
+                );
+            }
+            if foreign + invalid > 0 {
+                tracing::warn!(
+                    seq,
+                    foreign,
+                    invalid,
+                    "spooled records rejected before upload"
+                );
+            }
             return Ok(Ack::WithRejections {
                 seq,
-                rejected: unbound + foreign + invalid,
+                rejected: foreign + invalid,
+                unowned: unbound,
             });
         }
         if payloads.is_empty() {
@@ -320,7 +329,11 @@ impl EventUploader {
                     Ok(Ack::UpTo(seq))
                 } else {
                     tracing::warn!(seq, rejected, "server rejected spooled records");
-                    Ok(Ack::WithRejections { seq, rejected })
+                    Ok(Ack::WithRejections {
+                        seq,
+                        rejected,
+                        unowned: 0,
+                    })
                 }
             }
             Delivered::Nothing => Ok(Ack::Nothing),

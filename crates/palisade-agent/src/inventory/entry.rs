@@ -324,6 +324,18 @@ impl InvEntry {
         self.aged_out = false;
     }
 
+    /// Takes what only the monitor records from `current`, a newer copy of the
+    /// same entry.
+    pub(crate) fn keep_observations(&mut self, current: Self) {
+        if current.last_executed > self.last_executed {
+            self.aged_out = false;
+        }
+        self.last_executed = current.last_executed;
+        self.exec_count_7d = current.exec_count_7d;
+        self.writer = current.writer;
+        self.policy_eval = current.policy_eval;
+    }
+
     /// Records the process that last wrote this file (#59, #60).
     pub fn set_writer(&mut self, writer: WriterProcess) {
         self.writer = Some(writer);

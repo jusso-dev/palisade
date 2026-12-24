@@ -55,7 +55,7 @@ pub const RETENTION_JOB_IDENTITY: &str = "system:elevation-retention";
 /// preserve list of accounts allowed to stay local admins.
 ///
 /// The functions that take a [`MgmtState`] use the log in the database when
-/// there is one ([`stored`]), and `store` otherwise.
+/// there is one (`stored`), and `store` otherwise.
 #[derive(Debug, Default)]
 pub struct ElevationAuditService {
     /// The event log of a server without a database.

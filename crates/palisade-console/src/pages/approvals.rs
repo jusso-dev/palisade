@@ -286,6 +286,7 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
                                         path: &approve_path,
                                         body: &approve_body,
                                         reason_field: Some("comment"),
+                                        consequence: "",
                                         done: "Request approved",
                                     },
                                 )
@@ -305,6 +306,7 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
                                         path: &approve_path,
                                         body: &temporary_body,
                                         reason_field: Some("comment"),
+                                        consequence: "",
                                         done: "Request approved temporarily",
                                     },
                                 )
@@ -324,6 +326,7 @@ pub fn render_approvals_page(ctx: &ConsoleContext, view: &ApprovalsView) -> Html
                                         path: &deny_path,
                                         body: &deny_body,
                                         reason_field: Some("comment"),
+                                        consequence: "",
                                         done: "Request rejected",
                                     },
                                 )
@@ -475,6 +478,7 @@ fn render_revoke_button(ctx: &ConsoleContext, exc: &ExceptionOverrideRow) -> Opt
             path: &path,
             body: "",
             reason_field,
+            consequence: "",
             done: "Revoked",
         },
     )

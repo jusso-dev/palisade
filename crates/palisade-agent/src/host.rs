@@ -645,6 +645,7 @@ fn with_events(
                 resources.exclusions(),
             ),
     );
+    resources.attach_first_scan(inventory.baseline_complete());
     #[cfg(windows)]
     if let Some(dir) = &data_dir {
         let binding = crate::image::DeviceBinding::installed(dir);
@@ -787,6 +788,7 @@ fn with_events(
     } else {
         health
     });
+    let health_for_comms = Arc::clone(&health);
     let events_for_comms = Arc::clone(&events);
     #[cfg(windows)]
     let events_for_compliance = events.intake();
@@ -899,6 +901,7 @@ fn with_events(
                     loaded.config.policy,
                 )
                 .with_enrolling_cache(Arc::clone(&cache))
+                .with_health_checks(health_for_comms)
                 .with_event_uploader(live_uploader)
                 .with_device_identity(Arc::new(move |tenant, device, key| {
                     events_for_comms.attach_device_signer(tenant, device, key);

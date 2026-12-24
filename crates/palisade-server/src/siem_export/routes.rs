@@ -282,6 +282,9 @@ fn job_error(e: &ExportJobError) -> Response {
     }
 }
 
+/// The most events in one export.
+const MAX_EXPORT_EVENTS: usize = 50_000;
+
 async fn exports_create(
     State(state): State<MgmtState>,
     headers: HeaderMap,
@@ -303,12 +306,26 @@ async fn exports_create(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let rows = match state.events.search(
-        &principal.acting_tenant,
-        &req.query,
-        &principal.permissions,
-        state.now_secs(),
-    ) {
+    let rows = match state
+        .search_events_up_to(
+            &principal.acting_tenant,
+            &req.query,
+            &principal.permissions,
+            MAX_EXPORT_EVENTS,
+        )
+        .await
+    {
+        Ok(r) if r.truncated => {
+            return problem_resp(
+                StatusCode::BAD_REQUEST,
+                "validation",
+                "Validation failed",
+                format!(
+                    "more than {MAX_EXPORT_EVENTS} events match; narrow the query, for example \
+                     to a shorter time"
+                ),
+            );
+        }
         Ok(r) if r.stats.is_some() => {
             return problem_resp(
                 StatusCode::BAD_REQUEST,
