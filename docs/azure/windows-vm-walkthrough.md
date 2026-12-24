@@ -131,8 +131,8 @@ with Secure Boot on. Both ran the unsigned `main-snapshot` package of version 0.
 | From **Enforce** in the console to blocking | 26 s | 11 s |
 | Upgrade to a later build while enforcing | 13 s | 9 s |
 | Upgrade while the server cannot be reached | 10 s | Not tried |
-| Quarantine, and release | Not tried | 22 s, and 44 s |
-| Remove: without a token, and with one | Not tried | Refused, and 7 s |
+| Quarantine, and release | 21 to 59 s, and 53 to 60 s | 22 s, and 44 s |
+| Remove: without a token, and with one | Refused, and 5 s | Refused, and 7 s |
 
 What ran and what did not, on both unless it says otherwise:
 
@@ -147,11 +147,18 @@ What ran and what did not, on both unless it says otherwise:
 | Windows' own programs | Run | Run |
 
 On ARM64, blocking was active again right after a restart, and everything ran again after the agent was
-removed.
+removed. The console and the agents used separate server processes, so a change waited for the agent's next
+check-in, about a minute at most.
 
-The run found two faults, which are fixed. An upgrade could hang for four minutes and roll back, because
-Windows took a slow stop of the agent for a crash and restarted it. And the console did not say that a
-computer that enforces accepts a new installer only from the agent's `data\update` folder.
+The run found three faults, which are fixed:
+
+- An upgrade could hang for four minutes and roll back, because Windows took a slow stop of the agent for a
+  crash and restarted it.
+- The console did not say that a computer that enforces accepts a new installer only from the agent's
+  `data\update` folder.
+- With this database (`Standard_B2s`), the server could not store the x64 computer's first list of 29,000
+  files within the 30 seconds that a request may take. It started over for 90 minutes, and changes of policy
+  waited behind it. It now takes a few seconds.
 
 ## What this run does not show
 
