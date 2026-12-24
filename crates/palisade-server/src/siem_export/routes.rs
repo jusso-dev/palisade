@@ -38,6 +38,7 @@ use super::checkpoint::{
     CheckpointError, DEFAULT_PULL_LIMIT, ExportRecord, MAX_PULL_LIMIT, PullFilter, SiemStream,
 };
 use super::destination::gzip;
+use super::stored;
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use crate::mgmt::auth::Principal;
@@ -137,14 +138,21 @@ async fn pull(
         }
     };
     let filter = PullFilter::from_query(&query);
-    let result = state.siem_export.pull(
-        &principal.acting_tenant,
-        stream,
-        query.get("checkpoint").map(String::as_str),
-        limit,
-        &filter,
-        now_ms(&state),
-    );
+    let checkpoint = query.get("checkpoint").map(String::as_str);
+    let tenant = &principal.acting_tenant;
+    let result = match state.vault().filter(|_| stream != SiemStream::Events) {
+        Some(vault) => {
+            let page =
+                stored::pull_audit(&state, vault, tenant, stream, checkpoint, limit, &filter);
+            match page.await {
+                Ok(r) => r,
+                Err(e) => return crate::mgmt::persist::unavailable(&e),
+            }
+        }
+        None => state
+            .siem_export
+            .pull(tenant, stream, checkpoint, limit, &filter, now_ms(&state)),
+    };
     let mut resp = match result {
         Ok(r) => r,
         Err(CheckpointError::Invalid) => {
@@ -343,7 +351,9 @@ async fn exports_create(
         &req.query,
         state.now_secs(),
     );
-    state.siem_export.stash_export_input(&id, records);
+    if let Err(e) = stored::stash_input(&state, &job, records).await {
+        return crate::mgmt::persist::unavailable(&e);
+    }
     if let Err(r) = audit_action_required(
         &state,
         &principal,
@@ -367,8 +377,7 @@ async fn exports_create(
     let bg = state.clone();
     tokio::spawn(async move {
         tokio::task::yield_now().await;
-        let now = bg.now_secs();
-        let _ = tokio::task::spawn_blocking(move || bg.siem_export.run_ready_exports(now)).await;
+        super::run_exports(&bg).await;
     });
     (StatusCode::ACCEPTED, axum::Json(job)).into_response()
 }
@@ -521,14 +530,10 @@ async fn exports_download(
         };
     let query = parse_query_map(raw.as_deref());
     let token = query.get("token").map_or("", String::as_str);
-    let (job, body) = match state.siem_export.jobs.download(
-        &principal.acting_tenant,
-        &id,
-        token,
-        state.now_secs(),
-    ) {
-        Ok(v) => v,
-        Err(e) => return job_error(&e),
+    let (job, body) = match stored::download(&state, &principal.acting_tenant, &id, token).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return job_error(&e),
+        Err(e) => return crate::mgmt::persist::unavailable(&e),
     };
     if let Err(r) = audit_action_required(
         &state,

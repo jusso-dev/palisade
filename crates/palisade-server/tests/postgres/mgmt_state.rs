@@ -16,25 +16,25 @@ use tower::ServiceExt as _;
 
 const PASSWORD: &str = "strong-palisade-bootstrap-pass";
 
-struct World {
-    f: Fixture,
-    tenant: Uuid7,
-    keys: Arc<dyn KekProvider>,
-    tokens: Arc<MemoryTokenStore>,
-    bearer: String,
+pub(super) struct World {
+    pub(super) f: Fixture,
+    pub(super) tenant: Uuid7,
+    pub(super) keys: Arc<dyn KekProvider>,
+    pub(super) tokens: Arc<MemoryTokenStore>,
+    pub(super) bearer: String,
 }
 
 #[derive(Clone)]
-struct Node {
-    state: MgmtState,
+pub(super) struct Node {
+    pub(super) state: MgmtState,
     app: Router,
-    bearer: String,
+    pub(super) bearer: String,
 }
 
 impl World {
     /// A database with the tenant and first administrator that the setup
     /// commands make.
-    async fn new(tag: &str) -> Option<Self> {
+    pub(super) async fn new(tag: &str) -> Option<Self> {
         let f = Fixture::new(tag).await?;
         f.migrate().await;
         let tenant = uuid7(0xa);
@@ -76,7 +76,7 @@ impl World {
         })
     }
 
-    async fn try_start(&self) -> Result<Node, palisade_server::db::DbError> {
+    pub(super) async fn try_start(&self) -> Result<Node, palisade_server::db::DbError> {
         let db = Database::connect_runtime(&self.f.settings).unwrap();
         let tokens = Arc::clone(&self.tokens) as Arc<dyn TokenStore>;
         let mut state = MgmtState::production(tokens, Some(db), None);
@@ -88,24 +88,24 @@ impl World {
         })
     }
 
-    async fn start(&self) -> Node {
+    pub(super) async fn start(&self) -> Node {
         self.try_start().await.unwrap()
     }
 
     /// Runs SQL as the owner of the server's database cluster.
-    async fn sql(&self, statement: String) {
+    pub(super) async fn sql(&self, statement: String) {
         let mut conn = admin(&db_url(&self.f.admin_url, &self.f.database)).await;
         conn.execute(sqlx::AssertSqlSafe(statement)).await.unwrap();
         conn.close().await.unwrap();
     }
 }
 
-fn pg(id: Uuid7) -> Uuid {
+pub(super) fn pg(id: Uuid7) -> Uuid {
     Uuid::from_bytes(*id.as_bytes())
 }
 
 /// A valid UUIDv7 ending in `n`.
-fn uuid7(n: u8) -> Uuid7 {
+pub(super) fn uuid7(n: u8) -> Uuid7 {
     format!("01890a5d-ac96-774b-bcce-b302099a80{n:02x}")
         .parse()
         .unwrap()
@@ -131,7 +131,7 @@ impl Node {
         )
     }
 
-    async fn call(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn call(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
         let req = Request::builder()
             .method(method)
             .uri(path)
@@ -141,6 +141,21 @@ impl Node {
             .unwrap();
         let (status, _, body) = self.send(req).await;
         (status, body)
+    }
+
+    pub(super) async fn raw(&self, method: &str, path: &str) -> (StatusCode, Vec<u8>) {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, &self.bearer)
+            .body(Body::empty())
+            .unwrap();
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), 1 << 26)
+            .await
+            .unwrap();
+        (status, body.to_vec())
     }
 
     /// Signs in and returns the cookie header and the CSRF token.

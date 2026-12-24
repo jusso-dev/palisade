@@ -20,13 +20,13 @@
 //! explicitly enabled for the connection.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 use base64::Engine as _;
 
 use super::der::{self, CertKey};
 use super::dsig::{self, DSIG_NS};
 use super::xml::{self, Document};
+use crate::mgmt::tracked::{Part, TouchMap, Tracked, lock_tracked};
 
 /// SAML 2.0 assertion namespace.
 pub const SAML_NS: &str = "urn:oasis:names:tc:SAML:2.0:assertion";
@@ -657,21 +657,24 @@ fn read_assertion(
 /// Replay cache of consumed assertion IDs, each held until it expires.
 #[derive(Debug, Default)]
 pub struct ReplayCache {
-    seen: Mutex<BTreeMap<String, i64>>,
+    seen: Tracked<TouchMap<String, i64>>,
 }
 
 impl ReplayCache {
+    /// The stored state (ADR 0023): an assertion used on one server is used
+    /// on all of them.
+    pub(crate) fn part(&self) -> Part<'_> {
+        Part::touched("saml_assertion", &self.seen, |s| s, |s| s, |_, _| None)
+    }
+
     /// Records `id`, which can validate up to and including `valid_until`
     /// (see [`SamlAssertion::replay_until`]), and returns `false` if it was
     /// already used. Entries are kept while the assertion could still
     /// validate. When full, new entries are refused (fail closed) rather
     /// than evicting live ones.
     pub fn check_and_insert(&self, id: &str, valid_until: i64, now: i64) -> bool {
-        let mut seen = self
-            .seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        seen.retain(|_, &mut until| until >= now);
+        let mut seen = lock_tracked(&self.seen);
+        seen.retain(|_, until| *until >= now);
         if seen.contains_key(id) || seen.len() >= MAX_REPLAY_ENTRIES {
             return false;
         }

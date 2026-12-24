@@ -7,9 +7,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
-
 use axum::http::StatusCode;
 use palisade_proto::approvals::governance::{
     ApproverIdentity, DualControlContext, RecordedApproval, apply_dual_control_approval,
@@ -24,7 +21,7 @@ use palisade_proto::events::Uuid7;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{ChannelConfig, ChannelKind, lock};
+use super::{ChannelConfig, ChannelKind};
 use crate::mgmt::MgmtState;
 use crate::mgmt::approvals::ApprovalOpError;
 use crate::mgmt::audit::{
@@ -32,6 +29,7 @@ use crate::mgmt::audit::{
 };
 use crate::mgmt::auth::{AccountStatus, UserAccount};
 use crate::mgmt::rbac::{AuthzDecision, ResourceRef};
+use crate::mgmt::tracked::{Part, TouchMap, Tracked, lock_tracked};
 
 /// What a channel may decide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,9 +303,14 @@ pub struct QuickOffer {
 /// approval when it escalates a dual-control request; a channel may supply
 /// only the distinct second one.
 #[derive(Debug, Default)]
-pub struct DualControlLedger(Mutex<BTreeMap<String, DualControlState>>);
+pub struct DualControlLedger(Tracked<TouchMap<String, DualControlState>>);
 
 impl DualControlLedger {
+    /// The stored state (ADR 0023).
+    pub(crate) fn part(&self) -> Part<'_> {
+        Part::touched("dual_control", &self.0, |s| s, |s| s, |_, _| None)
+    }
+
     /// Records the first approval of a dual-control request.
     pub fn record_first(
         &self,
@@ -315,7 +318,7 @@ impl DualControlLedger {
         triggers: Vec<DualControlTrigger>,
         first: RecordedApproval,
     ) {
-        lock(&self.0).insert(
+        lock_tracked(&self.0).insert(
             request_id.to_owned(),
             DualControlState {
                 triggers,
@@ -328,11 +331,11 @@ impl DualControlLedger {
     /// The request's dual-control state.
     #[must_use]
     pub fn get(&self, request_id: &str) -> Option<DualControlState> {
-        lock(&self.0).get(request_id).cloned()
+        lock_tracked(&self.0).get(request_id).cloned()
     }
 
     fn put(&self, request_id: &str, state: DualControlState) {
-        lock(&self.0).insert(request_id.to_owned(), state);
+        lock_tracked(&self.0).insert(request_id.to_owned(), state);
     }
 }
 

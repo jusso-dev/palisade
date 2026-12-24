@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -30,6 +30,9 @@ use super::trust::{TrustRuleError, TrustRuleProposal, TrustRuleRequest, generate
 use super::tsa::{
     TimestampRequest, TimestampToken, TsaConfig, TsaError, issue_timestamp_token,
     verify_timestamp_token,
+};
+use crate::mgmt::tracked::{
+    Part, Tenants, TouchCell, TouchMap, Tracked, TrackedGuard, lock_tracked,
 };
 
 /// Maximum artefact upload size for full-upload signing mode (2 GiB).
@@ -617,27 +620,50 @@ impl From<KmsError> for SigningError {
 // Pending job payload cache (for two-person approval execution)
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingExecutionData {
     input: SigningInput,
     digest_algorithm: DigestAlgorithm,
     timestamp: bool,
     external_tsa_url: Option<String>,
     pre_sign_sha256: String,
+    /// Decoded from `input`, and again after a load.
+    #[serde(skip)]
     payload_bytes: Option<Vec<u8>>,
+}
+
+impl PendingExecutionData {
+    fn decode_payload(&mut self) -> Result<(), SigningError> {
+        if let (None, SigningInput::FullArtefact { payload_b64, .. }) =
+            (&self.payload_bytes, &self.input)
+        {
+            let raw = B64
+                .decode(payload_b64.trim())
+                .map_err(|_| SigningError::InvalidInput("invalid base64 payload_b64".to_owned()))?;
+            self.payload_bytes = Some(raw);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 struct TenantSigningState {
+    core: TouchCell<SigningCore>,
+    jobs: TouchMap<String, SigningJobRecord>,
+    pending_exec: TouchMap<String, PendingExecutionData>,
+    /// Artefacts indexed by BOTH pre-sign and post-sign SHA-256 hashes.
+    artefacts_by_hash: TouchMap<String, Vec<SignedArtefactRecord>>,
+    /// By sequence number.
+    audit_log: TouchMap<u64, SigningAuditEntry>,
+}
+
+/// The part of a tenant's signing state that stays small.
+#[derive(Default, Serialize, Deserialize)]
+struct SigningCore {
     ca: Option<TenantCaState>,
     tsa_config: TsaConfig,
     tsa_serial: u64,
     job_seq: u64,
-    jobs: BTreeMap<String, SigningJobRecord>,
-    pending_exec: BTreeMap<String, PendingExecutionData>,
-    /// Artefacts indexed by BOTH pre-sign and post-sign SHA-256 hashes.
-    artefacts_by_hash: BTreeMap<String, Vec<SignedArtefactRecord>>,
-    audit_log: Vec<SigningAuditEntry>,
     /// Per-requester sliding-window timestamps for rate limiting.
     requester_windows: BTreeMap<String, VecDeque<i64>>,
     /// Per-cert sliding-window timestamps for volume-spike detection.
@@ -650,8 +676,9 @@ struct TenantSigningState {
 pub struct SigningCaService {
     keystore: Arc<dyn KeyStore>,
     scanner: Arc<dyn MalwareScanner>,
+    /// Set by the program, not by administrators.
     rate_config: Mutex<SigningRateAndAnomalyConfig>,
-    tenants: Mutex<BTreeMap<String, TenantSigningState>>,
+    tenants: Tracked<BTreeMap<String, TenantSigningState>>,
     fast_kdf_for_tests: bool,
 }
 
@@ -679,7 +706,7 @@ impl SigningCaService {
             keystore,
             scanner: Arc::new(NoOpMalwareScanner),
             rate_config: Mutex::new(SigningRateAndAnomalyConfig::default()),
-            tenants: Mutex::new(BTreeMap::new()),
+            tenants: Tracked::default(),
             fast_kdf_for_tests: false,
         }
     }
@@ -698,7 +725,7 @@ impl SigningCaService {
             keystore,
             scanner: Arc::new(NoOpMalwareScanner),
             rate_config: Mutex::new(SigningRateAndAnomalyConfig::default()),
-            tenants: Mutex::new(BTreeMap::new()),
+            tenants: Tracked::default(),
             fast_kdf_for_tests: true,
         }
     }
@@ -724,8 +751,51 @@ impl SigningCaService {
         &self.keystore
     }
 
-    fn lock_tenants(&self) -> MutexGuard<'_, BTreeMap<String, TenantSigningState>> {
-        self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_tenants(&self) -> TrackedGuard<'_, BTreeMap<String, TenantSigningState>> {
+        lock_tracked(&self.tenants)
+    }
+
+    /// The stored state (ADR 0023). A CA and its keys are made by one request
+    /// and shared by every server.
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        let tenants = || Tenants {
+            store: &self.tenants,
+            make: Box::new(TenantSigningState::default),
+            loaded: |_| {},
+        };
+        let mut parts = vec![
+            Part::tenant_cell("signing_ca", tenants(), |t| &t.core, |t| &mut t.core),
+            Part::per_tenant("signing_job", tenants(), |t| &t.jobs, |t| &mut t.jobs),
+            Part::per_tenant(
+                "signing_pending",
+                tenants(),
+                |t| &t.pending_exec,
+                |t| &mut t.pending_exec,
+            ),
+            Part::per_tenant(
+                "signed_artefact",
+                tenants(),
+                |t| &t.artefacts_by_hash,
+                |t| &mut t.artefacts_by_hash,
+            ),
+            Part::per_tenant(
+                "signing_audit",
+                tenants(),
+                |t| &t.audit_log,
+                |t| &mut t.audit_log,
+            ),
+        ];
+        parts.extend(self.keystore.parts());
+        parts
+    }
+
+    /// Whether [`Self::get_or_refresh_crl`] would sign a new list.
+    #[must_use]
+    pub fn crl_due(&self, tenant_id: &str, now_secs: i64) -> bool {
+        self.lock_tenants()
+            .get(tenant_id)
+            .and_then(|t| t.core.ca.as_ref())
+            .is_some_and(|ca| ca.crl.as_ref().is_none_or(|c| c.is_refresh_due(now_secs)))
     }
 
     // ------------------------------------------------------------------ CA API
@@ -734,7 +804,7 @@ impl SigningCaService {
     #[must_use]
     pub fn ca_status(&self, tenant_id: &str, now_secs: i64) -> CaStatusSummary {
         let guard = self.lock_tenants();
-        let ca = guard.get(tenant_id).and_then(|t| t.ca.as_ref());
+        let ca = guard.get(tenant_id).and_then(|t| t.core.ca.as_ref());
         summarize_ca(ca, &self.keystore, now_secs)
     }
 
@@ -748,7 +818,7 @@ impl SigningCaService {
     ) -> Result<ManagedCaCreated, CaError> {
         let mut guard = self.lock_tenants();
         let t = guard.entry(tenant_id.to_owned()).or_default();
-        if t.ca.is_some() {
+        if t.core.ca.is_some() {
             return Err(CaError::CaAlreadyConfigured);
         }
         let (ca_state, created) = create_managed_ca(
@@ -758,7 +828,7 @@ impl SigningCaService {
             now_secs,
             self.fast_kdf_for_tests,
         )?;
-        t.ca = Some(ca_state);
+        t.core.ca = Some(ca_state);
         Ok(created)
     }
 
@@ -771,11 +841,11 @@ impl SigningCaService {
     ) -> Result<ExternalCaImported, CaError> {
         let mut guard = self.lock_tenants();
         let t = guard.entry(tenant_id.to_owned()).or_default();
-        if t.ca.is_some() {
+        if t.core.ca.is_some() {
             return Err(CaError::CaAlreadyConfigured);
         }
         let (ca_state, imported) = import_external_ca(tenant_id, &self.keystore, req, now_secs)?;
-        t.ca = Some(ca_state);
+        t.core.ca = Some(ca_state);
         Ok(imported)
     }
 
@@ -794,7 +864,7 @@ impl SigningCaService {
     ) -> Result<CertificateRecord, CaError> {
         let mut guard = self.lock_tenants();
         let t = guard.get_mut(tenant_id).ok_or(CaError::CaNotConfigured)?;
-        let ca = t.ca.as_mut().ok_or(CaError::CaNotConfigured)?;
+        let ca = t.core.ca.as_mut().ok_or(CaError::CaNotConfigured)?;
         complete_external_csr(
             ca,
             csr_id,
@@ -813,7 +883,7 @@ impl SigningCaService {
         let guard = self.lock_tenants();
         guard
             .get(tenant_id)
-            .and_then(|t| t.ca.as_ref())
+            .and_then(|t| t.core.ca.as_ref())
             .map(|ca| ca.certs.values().cloned().collect())
             .unwrap_or_default()
     }
@@ -824,7 +894,7 @@ impl SigningCaService {
         let guard = self.lock_tenants();
         guard
             .get(tenant_id)
-            .and_then(|t| t.ca.as_ref())
+            .and_then(|t| t.core.ca.as_ref())
             .and_then(|ca| ca.certs.get(cert_id).cloned())
     }
 
@@ -837,7 +907,7 @@ impl SigningCaService {
     ) -> Result<CertificateRecord, CaError> {
         let mut guard = self.lock_tenants();
         let t = guard.get_mut(tenant_id).ok_or(CaError::CaNotConfigured)?;
-        let ca = t.ca.as_mut().ok_or(CaError::CaNotConfigured)?;
+        let ca = t.core.ca.as_mut().ok_or(CaError::CaNotConfigured)?;
         issue_leaf_certificate(ca, &self.keystore, req, now_secs)
     }
 
@@ -851,7 +921,7 @@ impl SigningCaService {
     ) -> Result<CertificateRecord, CaError> {
         let mut guard = self.lock_tenants();
         let t = guard.get_mut(tenant_id).ok_or(CaError::CaNotConfigured)?;
-        let ca = t.ca.as_mut().ok_or(CaError::CaNotConfigured)?;
+        let ca = t.core.ca.as_mut().ok_or(CaError::CaNotConfigured)?;
         renew_leaf_certificate(ca, &self.keystore, cert_id, req, now_secs)
     }
 
@@ -867,7 +937,7 @@ impl SigningCaService {
     ) -> Result<(CertificateRecord, SignedCrl, PolicyRevocationEntry), CaError> {
         let mut guard = self.lock_tenants();
         let t = guard.get_mut(tenant_id).ok_or(CaError::CaNotConfigured)?;
-        let ca = t.ca.as_mut().ok_or(CaError::CaNotConfigured)?;
+        let ca = t.core.ca.as_mut().ok_or(CaError::CaNotConfigured)?;
         revoke_certificate(
             ca,
             &self.keystore,
@@ -883,7 +953,7 @@ impl SigningCaService {
     pub fn get_or_refresh_crl(&self, tenant_id: &str, now_secs: i64) -> Result<SignedCrl, CaError> {
         let mut guard = self.lock_tenants();
         let t = guard.get_mut(tenant_id).ok_or(CaError::CaNotConfigured)?;
-        let ca = t.ca.as_mut().ok_or(CaError::CaNotConfigured)?;
+        let ca = t.core.ca.as_mut().ok_or(CaError::CaNotConfigured)?;
         if let Some(crl) = &ca.crl
             && !crl.is_refresh_due(now_secs)
         {
@@ -898,7 +968,11 @@ impl SigningCaService {
     pub fn set_tsa_config(&self, tenant_id: &str, config: TsaConfig) -> Result<(), TsaError> {
         config.validate()?;
         let mut guard = self.lock_tenants();
-        guard.entry(tenant_id.to_owned()).or_default().tsa_config = config;
+        guard
+            .entry(tenant_id.to_owned())
+            .or_default()
+            .core
+            .tsa_config = config;
         Ok(())
     }
 
@@ -911,7 +985,7 @@ impl SigningCaService {
     ) -> Result<TimestampToken, TsaError> {
         let mut guard = self.lock_tenants();
         let t = guard.get_mut(tenant_id).ok_or(TsaError::TsaNotConfigured)?;
-        let ca = t.ca.as_ref().ok_or(TsaError::TsaNotConfigured)?;
+        let ca = t.core.ca.as_ref().ok_or(TsaError::TsaNotConfigured)?;
         let tsa_id = ca
             .tsa_cert_id
             .as_deref()
@@ -922,11 +996,11 @@ impl SigningCaService {
             .ok_or(TsaError::TsaNotConfigured)?
             .clone();
 
-        t.tsa_serial = t.tsa_serial.saturating_add(1);
-        let serial = t.tsa_serial;
+        t.core.tsa_serial = t.core.tsa_serial.saturating_add(1);
+        let serial = t.core.tsa_serial;
         let mut effective_req = req.clone();
         if effective_req.external_tsa_url.is_none()
-            && let TsaConfig::External { url, .. } = &t.tsa_config
+            && let TsaConfig::External { url, .. } = &t.core.tsa_config
         {
             effective_req.external_tsa_url = Some(url.clone());
         }
@@ -945,7 +1019,7 @@ impl SigningCaService {
         let guard = self.lock_tenants();
         let ca = guard
             .get(tenant_id)
-            .and_then(|t| t.ca.as_ref())
+            .and_then(|t| t.core.ca.as_ref())
             .ok_or(TsaError::TsaNotConfigured)?;
         let tsa_cert = ca
             .certs
@@ -972,7 +1046,7 @@ impl SigningCaService {
         let guard = self.lock_tenants();
         let ca = guard
             .get(tenant_id)
-            .and_then(|t| t.ca.as_ref())
+            .and_then(|t| t.core.ca.as_ref())
             .ok_or(CaError::CaNotConfigured)?;
         Ok(generate_trust_rule(ca, req)?)
     }
@@ -1002,6 +1076,7 @@ impl SigningCaService {
 
         // Check per-requester sliding-window rate limit first.
         let req_window = t
+            .core
             .requester_windows
             .entry(requester.id().to_owned())
             .or_default();
@@ -1039,7 +1114,7 @@ impl SigningCaService {
 
         // Locate CA and target certificate.
         let cert = {
-            let ca = t.ca.as_ref().ok_or(CaError::CaNotConfigured)?;
+            let ca = t.core.ca.as_ref().ok_or(CaError::CaNotConfigured)?;
             ca.certs
                 .get(&req.signing_cert_id)
                 .ok_or_else(|| CaError::CertificateNotFound(req.signing_cert_id.clone()))?
@@ -1086,8 +1161,8 @@ impl SigningCaService {
             self.scanner.as_ref(),
             now_secs,
         ) {
-            t.job_seq = t.job_seq.saturating_add(1);
-            let denied_id = format!("signjob-{:06}", t.job_seq);
+            t.core.job_seq = t.core.job_seq.saturating_add(1);
+            let denied_id = format!("signjob-{:06}", t.core.job_seq);
             let denied_record = SigningJobRecord {
                 id: denied_id.clone(),
                 tenant_id: tenant_id.to_owned(),
@@ -1125,8 +1200,8 @@ impl SigningCaService {
         }
 
         // Allocate job ID.
-        t.job_seq = t.job_seq.saturating_add(1);
-        let job_id = format!("signjob-{:06}", t.job_seq);
+        t.core.job_seq = t.core.job_seq.saturating_add(1);
+        let job_id = format!("signjob-{:06}", t.core.job_seq);
 
         // Release-tier two-person approval gate.
         if cert.signing_policy.require_two_person_approval {
@@ -1235,20 +1310,23 @@ impl SigningCaService {
             ));
         }
 
-        let cert =
-            t.ca.as_ref()
-                .and_then(|ca| ca.certs.get(&job.signing_cert_id))
-                .ok_or_else(|| CaError::CertificateNotFound(job.signing_cert_id.clone()))?
-                .clone();
+        let cert = t
+            .core
+            .ca
+            .as_ref()
+            .and_then(|ca| ca.certs.get(&job.signing_cert_id))
+            .ok_or_else(|| CaError::CertificateNotFound(job.signing_cert_id.clone()))?
+            .clone();
         if cert.status != CertificateStatus::Active || now_secs > cert.not_after_secs {
             return Err(SigningError::PolicyDenied(
                 "signing certificate is no longer active or valid".to_owned(),
             ));
         }
 
-        let exec = t.pending_exec.remove(job_id).ok_or_else(|| {
+        let mut exec = t.pending_exec.remove(job_id).ok_or_else(|| {
             SigningError::ApprovalError("pending job execution payload missing".to_owned())
         })?;
+        exec.decode_payload()?;
 
         execute_signing_job(
             t,
@@ -1355,7 +1433,7 @@ impl SigningCaService {
         let guard = self.lock_tenants();
         guard
             .get(tenant_id)
-            .map(|t| t.audit_log.clone())
+            .map(|t| t.audit_log.values().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -1371,7 +1449,7 @@ impl SigningCaService {
                 head_hash: SIGNING_AUDIT_GENESIS_HASH.to_owned(),
             };
         };
-        verify_audit_entries(&t.audit_log)
+        verify_audit_entries(t.audit_log.values())
     }
 }
 
@@ -1804,7 +1882,7 @@ fn detect_anomalies(
     let mut anomalies = Vec::new();
 
     // 1. Volume spike anomaly per certificate.
-    let cert_win = state.cert_windows.entry(cert.id.clone()).or_default();
+    let cert_win = state.core.cert_windows.entry(cert.id.clone()).or_default();
     while cert_win
         .front()
         .is_some_and(|&ts| now_secs.saturating_sub(ts) >= cfg.spike_window_secs)
@@ -1861,7 +1939,11 @@ fn detect_anomalies(
 
     // 3. New requester anomaly (first time this requester uses a cert that
     //    already has established requester history).
-    let known = state.known_requesters.entry(cert.id.clone()).or_default();
+    let known = state
+        .core
+        .known_requesters
+        .entry(cert.id.clone())
+        .or_default();
     if !known.is_empty() && !known.contains(requester.id()) {
         anomalies.push(SigningAnomaly {
             kind: SigningAnomalyKind::NewRequester,
@@ -1963,15 +2045,15 @@ fn execute_signing_job(
 
     // Optional RFC 3161 timestamping (enabled by default).
     let timestamp_token = if exec.timestamp {
-        if let Some(ca) = state.ca.as_ref()
+        if let Some(ca) = state.core.ca.as_ref()
             && let Some(tsa_id) = ca.tsa_cert_id.as_deref()
             && let Some(tsa_cert) = ca.certs.get(tsa_id).cloned()
         {
-            state.tsa_serial = state.tsa_serial.saturating_add(1);
-            let ts_serial = state.tsa_serial;
+            state.core.tsa_serial = state.core.tsa_serial.saturating_add(1);
+            let ts_serial = state.core.tsa_serial;
             let sig_imprint = hex_lower(&exec.digest_algorithm.hash(&signature_bytes));
             let ext_url = exec.external_tsa_url.clone().or_else(|| {
-                if let TsaConfig::External { url, .. } = &state.tsa_config {
+                if let TsaConfig::External { url, .. } = &state.core.tsa_config {
                     Some(url.clone())
                 } else {
                     None
@@ -2086,14 +2168,12 @@ fn execute_signing_job(
     };
     state
         .artefacts_by_hash
-        .entry(exec.pre_sign_sha256.clone())
-        .or_default()
+        .or_default(exec.pre_sign_sha256.clone())
         .push(artefact.clone());
     if post_sign_sha256 != exec.pre_sign_sha256 {
         state
             .artefacts_by_hash
-            .entry(post_sign_sha256.clone())
-            .or_default()
+            .or_default(post_sign_sha256.clone())
             .push(artefact);
     }
 
@@ -2303,10 +2383,9 @@ fn append_signing_audit(
     anomalies: Vec<SigningAnomaly>,
     occurred_at_secs: i64,
 ) {
-    let seq = u64::try_from(state.audit_log.len()).unwrap_or(0) + 1;
-    let prev_hash = state.audit_log.last().map_or_else(
-        || SIGNING_AUDIT_GENESIS_HASH.to_owned(),
-        |e| e.entry_hash.clone(),
+    let (seq, prev_hash) = state.audit_log.last_key_value().map_or_else(
+        || (1, SIGNING_AUDIT_GENESIS_HASH.to_owned()),
+        |(seq, e)| (seq + 1, e.entry_hash.clone()),
     );
 
     let mut entry = SigningAuditEntry {
@@ -2329,7 +2408,7 @@ fn append_signing_audit(
         entry_hash: String::new(),
     };
     entry.entry_hash = compute_audit_entry_hash(&entry);
-    state.audit_log.push(entry);
+    state.audit_log.insert(seq, entry);
 }
 
 fn compute_audit_entry_hash(entry: &SigningAuditEntry) -> String {
@@ -2357,11 +2436,15 @@ fn compute_audit_entry_hash(entry: &SigningAuditEntry) -> String {
     hex_lower(&hasher.finalize())
 }
 
-/// Verifies a slice of [`SigningAuditEntry`] records for hash-chain integrity.
+/// Verifies [`SigningAuditEntry`] records, oldest first, for hash-chain integrity.
 #[must_use]
-pub fn verify_audit_entries(entries: &[SigningAuditEntry]) -> SigningAuditVerification {
+pub fn verify_audit_entries<'a>(
+    entries: impl IntoIterator<Item = &'a SigningAuditEntry>,
+) -> SigningAuditVerification {
     let mut expected_prev = SIGNING_AUDIT_GENESIS_HASH.to_owned();
-    for (idx, entry) in entries.iter().enumerate() {
+    let mut checked = 0;
+    for (idx, entry) in entries.into_iter().enumerate() {
+        checked = idx + 1;
         let expected_seq = u64::try_from(idx).unwrap_or(0) + 1;
         if entry.seq != expected_seq || entry.prev_hash != expected_prev {
             return SigningAuditVerification {
@@ -2384,7 +2467,7 @@ pub fn verify_audit_entries(entries: &[SigningAuditEntry]) -> SigningAuditVerifi
     }
     SigningAuditVerification {
         valid: true,
-        entries_checked: entries.len(),
+        entries_checked: checked,
         broken_at_seq: None,
         head_hash: expected_prev,
     }

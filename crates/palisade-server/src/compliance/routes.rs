@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 
 use super::evidence::{
     Attestation, AttestationDocument, EvidenceInputs, MAX_ATTESTATION_BYTES, PackRequest,
-    build_pack, valid_document_name,
+    build_pack, load_pack, save_pack, valid_document_name,
 };
 use super::evidence_catalogue::{Evaluator, Outcome, control_by_id};
 use crate::mgmt::MgmtState;
@@ -154,16 +154,12 @@ async fn generate_pack(
         .await;
         match built {
             Ok(Ok(built)) => {
-                let info = bg.evidence.insert(
-                    pack_id,
-                    &tenant,
-                    &built,
-                    &params,
-                    &created_by,
-                    bg.now_secs(),
-                );
-                let result = serde_json::to_value(&info).unwrap_or(Value::Null);
-                bg.jobs.complete(&bg_job, result, bg.now_secs());
+                let saved = save_pack(&bg, pack_id, &tenant, &built, &params, &created_by, &bg_job);
+                if let Err(e) = saved.await {
+                    tracing::error!(error = %e, "an evidence pack was not saved");
+                    let why = "the pack could not be saved".to_owned();
+                    bg.jobs.fail(&bg_job, why, bg.now_secs());
+                }
             }
             Ok(Err(e)) => {
                 bg.jobs.fail(&bg_job, e.to_string(), bg.now_secs());
@@ -210,10 +206,11 @@ async fn download_pack(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let Some((info, zip)) = state
-        .evidence
-        .get(&principal.acting_tenant, &id, state.now_secs())
-    else {
+    let pack = match load_pack(&state, &principal.acting_tenant, &id).await {
+        Ok(pack) => pack,
+        Err(e) => return crate::mgmt::persist::unavailable(&e),
+    };
+    let Some((info, zip)) = pack else {
         return problem_resp(
             StatusCode::NOT_FOUND,
             "not-found",
@@ -225,7 +222,7 @@ async fn download_pack(
         "attachment; filename=\"evidence-pack-{}-{}.zip\"",
         info.target_level, info.id
     );
-    let mut res = (StatusCode::OK, Arc::unwrap_or_clone(zip)).into_response();
+    let mut res = (StatusCode::OK, zip).into_response();
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,

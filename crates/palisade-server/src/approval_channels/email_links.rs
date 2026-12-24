@@ -21,8 +21,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -30,7 +29,8 @@ use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 
 use super::gateway::ChannelOutcome;
-use super::{lock, sha256_hex};
+use super::sha256_hex;
+use crate::mgmt::tracked::{Part, TouchMap, Tracked, lock_tracked};
 
 /// Default link lifetime: 15 minutes.
 pub const DEFAULT_LINK_TTL_SECS: i64 = 15 * 60;
@@ -152,7 +152,7 @@ pub fn confirm_url(console_base_url: &str, token: &str) -> String {
     format!("{console_base_url}/approvals/email-confirm#t={token}")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct NonceEntry {
     request: String,
     exp: i64,
@@ -163,18 +163,37 @@ struct NonceEntry {
 #[derive(Default)]
 pub struct EmailLinkRegistry {
     key: OnceLock<Ed25519KeyPair>,
-    nonces: Mutex<BTreeMap<String, NonceEntry>>,
+    nonces: Tracked<TouchMap<String, NonceEntry>>,
 }
 
 impl std::fmt::Debug for EmailLinkRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EmailLinkRegistry")
-            .field("outstanding", &lock(&self.nonces).len())
+            .field("outstanding", &lock_tracked(&self.nonces).len())
             .finish_non_exhaustive()
     }
 }
 
 impl EmailLinkRegistry {
+    /// The stored state (ADR 0023). The signing key comes from
+    /// [`Self::set_seed`].
+    pub(crate) fn part(&self) -> Part<'_> {
+        Part::touched("approval_link", &self.nonces, |s| s, |s| s, |_, _| None)
+    }
+
+    /// Signs with the key made from the installation's `seed`, unless a key
+    /// was installed.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkError::Internal`] when the seed is refused.
+    pub(crate) fn set_seed(&self, seed: &[u8; 32]) -> Result<(), LinkError> {
+        let key = Ed25519KeyPair::from_seed_unchecked(seed)
+            .map_err(|_| LinkError::Internal("cannot load email link key".into()))?;
+        let _ = self.key.set(key);
+        Ok(())
+    }
+
     /// Installs a PKCS#8 Ed25519 signing key (the server key store). Returns
     /// `false` if a key is already installed.
     ///
@@ -252,7 +271,7 @@ impl EmailLinkRegistry {
             .key()?
             .sign(format!("{SIGNING_CONTEXT}{payload}").as_bytes());
         {
-            let mut nonces = lock(&self.nonces);
+            let mut nonces = lock_tracked(&self.nonces);
             if nonces.len() >= PURGE_THRESHOLD {
                 nonces.retain(|_, e| e.exp > now_secs);
             }
@@ -319,7 +338,7 @@ impl EmailLinkRegistry {
     ) -> Result<LinkClaims, LinkError> {
         let claims = self.verify(token, now_secs)?;
         check_binding(&claims, signed_in_user, signed_in_tenant)?;
-        match lock(&self.nonces).get(&sha256_hex(claims.nonce.as_bytes())) {
+        match lock_tracked(&self.nonces).get(&sha256_hex(claims.nonce.as_bytes())) {
             Some(e) if !e.used => Ok(claims),
             _ => Err(LinkError::AlreadyUsed),
         }
@@ -349,7 +368,7 @@ impl EmailLinkRegistry {
         if max_auth_age_secs.is_some_and(|max| auth_age_secs > max) {
             return Err(LinkError::MfaTooOld);
         }
-        let mut nonces = lock(&self.nonces);
+        let mut nonces = lock_tracked(&self.nonces);
         match nonces.get_mut(&sha256_hex(claims.nonce.as_bytes())) {
             Some(e) if !e.used => {
                 e.used = true;
@@ -363,27 +382,33 @@ impl EmailLinkRegistry {
     /// decided in the console). Links are also revision-bound, so this is
     /// defence in depth. Returns how many were revoked.
     pub fn revoke_request(&self, request_id: &str) -> usize {
-        let mut n = 0;
-        for e in lock(&self.nonces).values_mut() {
-            if e.request == request_id && !e.used {
+        let mut nonces = lock_tracked(&self.nonces);
+        let open: Vec<String> = nonces
+            .iter()
+            .filter(|(_, e)| e.request == request_id && !e.used)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &open {
+            if let Some(e) = nonces.get_mut(key) {
                 e.used = true;
-                n += 1;
             }
         }
-        n
+        open.len()
     }
 
     /// Number of stored nonce digests.
     #[must_use]
     pub fn outstanding(&self) -> usize {
-        lock(&self.nonces).len()
+        lock_tracked(&self.nonces).len()
     }
 
     /// Whether any stored value contains `needle` (used by tests to prove
     /// raw nonces are never stored).
     #[cfg(test)]
     pub(crate) fn stores_raw(&self, needle: &str) -> bool {
-        lock(&self.nonces).keys().any(|k| k.contains(needle))
+        lock_tracked(&self.nonces)
+            .keys()
+            .any(|k| k.contains(needle))
     }
 }
 

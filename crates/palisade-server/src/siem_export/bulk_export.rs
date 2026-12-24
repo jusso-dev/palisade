@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{PoisonError, RwLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -19,11 +19,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::checkpoint::ExportRecord;
+use crate::mgmt::tracked::{Part, TouchMap, Tracked, TrackedGuard, lock_tracked};
 
 /// Default number of jobs that may run at once per tenant.
 pub const DEFAULT_MAX_CONCURRENT_PER_TENANT: usize = 2;
 /// Default lifetime of a download token, in seconds.
 pub const DEFAULT_DOWNLOAD_TTL_SECS: i64 = 15 * 60;
+/// How long a finished job and its file are kept.
+pub const EXPORT_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+/// How long a server may take over one job before another starts it again.
+const RUN_LEASE_SECS: i64 = 15 * 60;
 
 /// The output format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,7 +89,7 @@ impl ExportJobStatus {
 }
 
 /// An export job as returned by the API.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportJob {
     /// Job ID.
     pub id: String,
@@ -114,6 +119,14 @@ pub struct ExportJob {
     pub finished_at_secs: Option<i64>,
 }
 
+impl ExportJob {
+    /// Whether there is a file to download.
+    #[must_use]
+    pub fn has_result(&self) -> bool {
+        self.status == ExportJobStatus::Succeeded
+    }
+}
+
 /// Why an export store call failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExportJobError {
@@ -125,17 +138,36 @@ pub enum ExportJobError {
     BadToken,
 }
 
+/// A server's claim on a running job.
+#[derive(Serialize, Deserialize)]
+struct Run {
+    id: String,
+    until: i64,
+}
+
+#[derive(Serialize, Deserialize)]
 struct JobEntry {
     job: ExportJob,
     cancel_requested: bool,
+    #[serde(default)]
+    run: Option<Run>,
+    /// The file, while there is no database to hold it.
+    #[serde(skip)]
     result: Option<Vec<u8>>,
+}
+
+impl JobEntry {
+    fn abandoned(&self, now_secs: i64) -> bool {
+        self.job.status == ExportJobStatus::Running
+            && self.run.as_ref().is_some_and(|r| r.until <= now_secs)
+    }
 }
 
 /// Queues, runs and stores bulk export jobs.
 pub struct ExportJobStore {
-    jobs: Mutex<BTreeMap<String, JobEntry>>,
+    jobs: Tracked<TouchMap<String, JobEntry>>,
     max_concurrent_per_tenant: usize,
-    signing_key: hmac::Key,
+    signing_key: RwLock<hmac::Key>,
 }
 
 impl std::fmt::Debug for ExportJobStore {
@@ -159,14 +191,45 @@ impl ExportJobStore {
     #[must_use]
     pub fn new(key: &[u8; 32], max_concurrent_per_tenant: usize) -> Self {
         Self {
-            jobs: Mutex::new(BTreeMap::new()),
+            jobs: Tracked::default(),
             max_concurrent_per_tenant: max_concurrent_per_tenant.max(1),
-            signing_key: hmac::Key::new(hmac::HMAC_SHA256, key),
+            signing_key: RwLock::new(hmac::Key::new(hmac::HMAC_SHA256, key)),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, JobEntry>> {
-        self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> TrackedGuard<'_, TouchMap<String, JobEntry>> {
+        lock_tracked(&self.jobs)
+    }
+
+    /// The stored state (ADR 0023). The files are `mgmt_blob` rows.
+    pub(crate) fn part(&self) -> Part<'_> {
+        Part::touched(
+            "siem_export_job",
+            &self.jobs,
+            |s| s,
+            |s| s,
+            |_, v| Some(v.job.tenant_id.clone()),
+        )
+    }
+
+    /// Signs download tokens with `key` from now on.
+    pub(crate) fn set_key(&self, key: &[u8; 32]) {
+        *self
+            .signing_key
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = hmac::Key::new(hmac::HMAC_SHA256, key);
+    }
+
+    fn signing_key(&self) -> hmac::Key {
+        self.signing_key
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The format of a job.
+    pub(crate) fn format(&self, id: &str) -> Option<ExportFormat> {
+        self.lock().get(id).map(|e| e.job.format)
     }
 
     /// Queues a job.
@@ -193,11 +256,18 @@ impl ExportJobStore {
             created_at_secs: now_secs,
             finished_at_secs: None,
         };
-        self.lock().insert(
+        let mut jobs = self.lock();
+        jobs.retain(|_, e| {
+            e.job
+                .finished_at_secs
+                .is_none_or(|t| now_secs - t < EXPORT_RETENTION_SECS)
+        });
+        jobs.insert(
             id,
             JobEntry {
                 job: job.clone(),
                 cancel_requested: false,
+                run: None,
                 result: None,
             },
         );
@@ -255,31 +325,82 @@ impl ExportJobStore {
     /// limit, oldest first, and returns the started job IDs.
     pub fn start_ready(&self) -> Vec<String> {
         let mut guard = self.lock();
-        let mut running: BTreeMap<String, usize> = BTreeMap::new();
-        for e in guard.values() {
-            if e.job.status == ExportJobStatus::Running {
-                *running.entry(e.job.tenant_id.clone()).or_default() += 1;
+        let ready = self.ready(&guard, i64::MIN);
+        for id in &ready {
+            if let Some(e) = guard.get_mut(id) {
+                e.job.status = ExportJobStatus::Running;
             }
         }
-        let mut queued: Vec<(i64, String)> = guard
-            .values()
-            .filter(|e| e.job.status == ExportJobStatus::Queued)
-            .map(|e| (e.job.created_at_secs, e.job.id.clone()))
-            .collect();
-        queued.sort();
-        let mut started = Vec::new();
-        for (_, id) in queued {
-            let Some(e) = guard.get_mut(&id) else {
-                continue;
-            };
-            let n = running.entry(e.job.tenant_id.clone()).or_default();
+        ready
+    }
+
+    /// The jobs that may start, oldest first: queued ones, and running ones
+    /// whose server went away.
+    fn ready(&self, jobs: &TouchMap<String, JobEntry>, now_secs: i64) -> Vec<String> {
+        let mut running: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut waiting = Vec::new();
+        for e in jobs.values() {
+            if e.job.status == ExportJobStatus::Queued || e.abandoned(now_secs) {
+                waiting.push((e.job.created_at_secs, &e.job));
+            } else if e.job.status == ExportJobStatus::Running {
+                *running.entry(&e.job.tenant_id).or_default() += 1;
+            }
+        }
+        waiting.sort_by_key(|(at, job)| (*at, &job.id));
+        let mut out = Vec::new();
+        for (_, job) in waiting {
+            let n = running.entry(&job.tenant_id).or_default();
             if *n < self.max_concurrent_per_tenant {
                 *n += 1;
-                e.job.status = ExportJobStatus::Running;
-                started.push(id);
+                out.push(job.id.clone());
             }
         }
-        started
+        out
+    }
+
+    /// Whether [`Self::claim_ready`] would find a job.
+    pub(crate) fn has_ready(&self, now_secs: i64) -> bool {
+        !self.ready(&self.lock(), now_secs).is_empty()
+    }
+
+    /// Starts the jobs that are ready, for the server doing `run`. Returns
+    /// their tenants and IDs. Call it in a change, so that only one server
+    /// starts them.
+    pub(crate) fn claim_ready(&self, run: &str, now_secs: i64) -> Vec<(String, String)> {
+        let mut guard = self.lock();
+        let ready = self.ready(&guard, now_secs);
+        let mut out = Vec::with_capacity(ready.len());
+        for id in ready {
+            if let Some(e) = guard.get_mut(&id) {
+                e.job.status = ExportJobStatus::Running;
+                e.run = Some(Run {
+                    id: run.to_owned(),
+                    until: now_secs + RUN_LEASE_SECS,
+                });
+                out.push((e.job.tenant_id.clone(), id));
+            }
+        }
+        out
+    }
+
+    /// Finishes a job claimed as `run`, with the size of its file and its
+    /// record count. `None` if the claim ran out and the job is not `run`'s
+    /// any more.
+    pub(crate) fn finish_run(
+        &self,
+        id: &str,
+        run: &str,
+        result: Result<(usize, usize), String>,
+        now_secs: i64,
+    ) -> Option<ExportJob> {
+        let mut guard = self.lock();
+        let ours = guard.get(id).is_some_and(|e| {
+            e.job.status == ExportJobStatus::Running && e.run.as_ref().is_some_and(|r| r.id == run)
+        });
+        let e = guard.get_mut(id).filter(|_| ours)?;
+        e.run = None;
+        e.finish(result, now_secs);
+        Some(e.job.clone())
     }
 
     /// Records progress; returns `false` when the job should stop.
@@ -310,23 +431,12 @@ impl ExportJobStore {
         if e.job.status != ExportJobStatus::Running {
             return Some(e.job.clone());
         }
-        e.job.finished_at_secs = Some(now_secs);
-        if e.cancel_requested {
-            e.job.status = ExportJobStatus::Cancelled;
-            return Some(e.job.clone());
-        }
         match result {
             Ok((bytes, records)) => {
-                e.job.status = ExportJobStatus::Succeeded;
-                e.job.progress = 100;
-                e.job.records = records;
-                e.job.bytes = bytes.len();
-                e.result = Some(bytes);
+                e.finish(Ok((bytes.len(), records)), now_secs);
+                e.result = e.job.has_result().then_some(bytes);
             }
-            Err(p) => {
-                e.job.status = ExportJobStatus::Failed;
-                e.job.problem = Some(p);
-            }
+            Err(p) => e.finish(Err(p), now_secs),
         }
         Some(e.job.clone())
     }
@@ -372,14 +482,46 @@ impl ExportJobStore {
         }
         let expires = now_secs + ttl_secs.max(1);
         let msg = token_message(tenant_id, id, expires);
-        let tag = hmac::sign(&self.signing_key, msg.as_bytes());
+        let tag = hmac::sign(&self.signing_key(), msg.as_bytes());
         Ok((
             format!("{expires}.{}", URL_SAFE_NO_PAD.encode(tag.as_ref())),
             expires,
         ))
     }
 
-    /// Verifies a download token and returns the job and its result.
+    /// Verifies a download token and returns the finished job.
+    ///
+    /// # Errors
+    ///
+    /// [`ExportJobError::BadToken`] for a forged, foreign or expired token.
+    pub(crate) fn check_download(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        token: &str,
+        now_secs: i64,
+    ) -> Result<ExportJob, ExportJobError> {
+        let (exp, sig) = token.split_once('.').ok_or(ExportJobError::BadToken)?;
+        let expires: i64 = exp.parse().map_err(|_| ExportJobError::BadToken)?;
+        let sig = URL_SAFE_NO_PAD
+            .decode(sig)
+            .map_err(|_| ExportJobError::BadToken)?;
+        hmac::verify(
+            &self.signing_key(),
+            token_message(tenant_id, id, expires).as_bytes(),
+            &sig,
+        )
+        .map_err(|_| ExportJobError::BadToken)?;
+        if now_secs > expires {
+            return Err(ExportJobError::BadToken);
+        }
+        self.get(tenant_id, id)
+            .filter(ExportJob::has_result)
+            .ok_or(ExportJobError::NotFound)
+    }
+
+    /// Verifies a download token and returns the job and its result, while
+    /// there is no database.
     ///
     /// # Errors
     ///
@@ -391,27 +533,36 @@ impl ExportJobStore {
         token: &str,
         now_secs: i64,
     ) -> Result<(ExportJob, Vec<u8>), ExportJobError> {
-        let (exp, sig) = token.split_once('.').ok_or(ExportJobError::BadToken)?;
-        let expires: i64 = exp.parse().map_err(|_| ExportJobError::BadToken)?;
-        let sig = URL_SAFE_NO_PAD
-            .decode(sig)
-            .map_err(|_| ExportJobError::BadToken)?;
-        hmac::verify(
-            &self.signing_key,
-            token_message(tenant_id, id, expires).as_bytes(),
-            &sig,
-        )
-        .map_err(|_| ExportJobError::BadToken)?;
-        if now_secs > expires {
-            return Err(ExportJobError::BadToken);
-        }
-        let guard = self.lock();
-        let e = guard
+        let job = self.check_download(tenant_id, id, token, now_secs)?;
+        let body = self
+            .lock()
             .get(id)
-            .filter(|e| e.job.tenant_id == tenant_id)
+            .and_then(|e| e.result.clone())
             .ok_or(ExportJobError::NotFound)?;
-        let body = e.result.clone().ok_or(ExportJobError::NotFound)?;
-        Ok((e.job.clone(), body))
+        Ok((job, body))
+    }
+}
+
+impl JobEntry {
+    fn finish(&mut self, result: Result<(usize, usize), String>, now_secs: i64) {
+        let job = &mut self.job;
+        job.finished_at_secs = Some(now_secs);
+        if self.cancel_requested {
+            job.status = ExportJobStatus::Cancelled;
+            return;
+        }
+        match result {
+            Ok((bytes, records)) => {
+                job.status = ExportJobStatus::Succeeded;
+                job.progress = 100;
+                job.records = records;
+                job.bytes = bytes;
+            }
+            Err(p) => {
+                job.status = ExportJobStatus::Failed;
+                job.problem = Some(p);
+            }
+        }
     }
 }
 

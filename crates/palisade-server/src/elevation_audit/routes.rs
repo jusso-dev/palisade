@@ -23,12 +23,14 @@ use axum::routing::{get, post, put};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::EventRange;
 use super::analytics::{self, Bucket, DEFAULT_TOP, Filter, InheritanceFilter, MAX_TOP};
 use super::reports::{self, DEFAULT_UNUSED_DAYS, Period, RuleInventoryItem};
 use super::store::{export_csv, parse_ts};
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use crate::mgmt::auth::Principal;
+use crate::mgmt::persist::unavailable;
 use crate::mgmt::routes::{
     RouteAccess, audit_action_required, authorize_request, decode_json_body, parse_query_map,
     problem_resp,
@@ -46,6 +48,8 @@ pub const MAX_DRAFT_SELECTION: usize = 500;
 pub const MAX_RULE_INVENTORY: usize = 50_000;
 
 const SECS_PER_DAY: i64 = 86_400;
+/// Events read at a time for a page of the log.
+const READ_BATCH: usize = 1000;
 
 const fn perm(p: &'static str, step_up: bool) -> RouteAccess {
     RouteAccess::Permission { perm: p, step_up }
@@ -141,6 +145,15 @@ async fn audit(
     .await
 }
 
+/// The part of the log that `f` can match.
+fn range_of(f: &Filter) -> EventRange {
+    EventRange {
+        from: f.from,
+        to: f.to,
+        ..EventRange::default()
+    }
+}
+
 /// Parses a time parameter: RFC 3339 or Unix seconds.
 fn time_param(q: &BTreeMap<String, String>, key: &str) -> Result<Option<i64>, Box<Response>> {
     let Some(v) = q.get(key) else {
@@ -223,28 +236,34 @@ async fn events_list(
     };
     let kind = q.get("kind").map(String::as_str);
     let outcome = q.get("outcome").map(String::as_str);
-    let (items, next) =
-        state
-            .elevation_audit
-            .store
-            .with_events(&principal.acting_tenant, |events| {
-                let mut it = f.apply(events).filter(|s| {
-                    s.seq > after
-                        && kind.is_none_or(|k| s.event.kind.as_str() == k)
-                        && outcome.is_none_or(|o| s.event.outcome.is_some_and(|x| x.as_str() == o))
-                });
-                let items: Vec<Value> = it.by_ref().take(limit).map(to_json).collect();
-                let more = it.next().is_some();
-                let next = if more {
-                    items
-                        .last()
-                        .and_then(|v| v.get("seq"))
-                        .and_then(Value::as_u64)
-                } else {
-                    None
-                };
-                (items, next)
-            });
+    let mut items: Vec<Value> = Vec::new();
+    let mut range = EventRange {
+        after_seq: after,
+        limit: Some(READ_BATCH),
+        ..range_of(&f)
+    };
+    let mut next = None;
+    'read: loop {
+        let events = match super::events(&state, &principal.acting_tenant, range).await {
+            Ok(e) => e,
+            Err(e) => return unavailable(&e),
+        };
+        let matching = f.apply(&events).filter(|s| {
+            kind.is_none_or(|k| s.event.kind.as_str() == k)
+                && outcome.is_none_or(|o| s.event.outcome.is_some_and(|x| x.as_str() == o))
+        });
+        for s in matching {
+            if items.len() == limit {
+                next = items.last().and_then(|v| v.get("seq")).cloned();
+                break 'read;
+            }
+            items.push(to_json(s));
+        }
+        match events.last() {
+            Some(last) if events.len() == READ_BATCH => range.after_seq = last.seq,
+            _ => break,
+        }
+    }
     ok(json!({ "items": items, "next_after_seq": next }))
 }
 
@@ -262,13 +281,14 @@ async fn events_export(
         Ok(f) => f,
         Err(r) => return *r,
     };
-    let (csv, rows) = state
-        .elevation_audit
-        .store
-        .with_events(&principal.acting_tenant, |events| {
-            let selected: Vec<_> = f.apply(events).take(MAX_EXPORT_EVENTS).collect();
-            (export_csv(selected.iter().copied()), selected.len())
-        });
+    let (csv, rows) = {
+        let events = match super::events(&state, &principal.acting_tenant, range_of(&f)).await {
+            Ok(e) => e,
+            Err(e) => return unavailable(&e),
+        };
+        let selected: Vec<_> = f.apply(&events).take(MAX_EXPORT_EVENTS).collect();
+        (export_csv(selected.iter().copied()), selected.len())
+    };
     if let Err(r) = audit(
         &state,
         &principal,
@@ -302,9 +322,10 @@ async fn verify(State(state): State<MgmtState>, headers: HeaderMap) -> Response 
         Ok(p) => p,
         Err(r) => return *r,
     };
-    ok(to_json(
-        &state.elevation_audit.store.verify(&principal.acting_tenant),
-    ))
+    match super::verify(&state, &principal.acting_tenant).await {
+        Ok(report) => ok(to_json(&report)),
+        Err(e) => unavailable(&e),
+    }
 }
 
 // ----- analytics -------------------------------------------------------------
@@ -332,12 +353,11 @@ async fn dashboard(
         Ok(n) => n,
         Err(r) => return *r,
     };
-    let d = state
-        .elevation_audit
-        .store
-        .with_events(&principal.acting_tenant, |events| {
-            analytics::dashboard(events, &f, bucket, n)
-        });
+    let events = match super::events(&state, &principal.acting_tenant, range_of(&f)).await {
+        Ok(e) => e,
+        Err(e) => return unavailable(&e),
+    };
+    let d = analytics::dashboard(&events, &f, bucket, n);
     ok(to_json(&d))
 }
 
@@ -367,12 +387,11 @@ async fn draft_rules(State(state): State<MgmtState>, headers: HeaderMap, body: B
     if req.seqs.is_empty() || req.seqs.len() > MAX_DRAFT_SELECTION {
         return invalid(format!("select between 1 and {MAX_DRAFT_SELECTION} events"));
     }
-    let result = state
-        .elevation_audit
-        .store
-        .with_events(&principal.acting_tenant, |events| {
-            analytics::draft_rules(events, &req.seqs)
-        });
+    let selected = match super::events_by_seq(&state, &principal.acting_tenant, &req.seqs).await {
+        Ok(e) => e,
+        Err(e) => return unavailable(&e),
+    };
+    let result = analytics::draft_rules(&selected, &req.seqs);
     if let Err(r) = audit(
         &state,
         &principal,
@@ -406,12 +425,12 @@ async fn report_summary(
         Ok(t) => t.unwrap_or_else(|| state.now_secs()),
         Err(r) => return *r,
     };
-    let r = state
-        .elevation_audit
-        .store
-        .with_events(&principal.acting_tenant, |events| {
-            reports::privileged_access_summary(events, now)
-        });
+    let events = match super::events(&state, &principal.acting_tenant, EventRange::default()).await
+    {
+        Ok(e) => e,
+        Err(e) => return unavailable(&e),
+    };
+    let r = reports::privileged_access_summary(&events, now);
     ok(to_json(&r))
 }
 
@@ -423,12 +442,12 @@ async fn report_inventory(State(state): State<MgmtState>, headers: HeaderMap) ->
     let preserve = state
         .elevation_audit
         .preserve_list(&principal.acting_tenant);
-    let r = state
-        .elevation_audit
-        .store
-        .with_events(&principal.acting_tenant, |events| {
-            reports::local_admin_inventory(events, &preserve)
-        });
+    let events = match super::events(&state, &principal.acting_tenant, EventRange::default()).await
+    {
+        Ok(e) => e,
+        Err(e) => return unavailable(&e),
+    };
+    let r = reports::local_admin_inventory(&events, &preserve);
     ok(to_json(&r))
 }
 
@@ -446,12 +465,21 @@ async fn report_non_compliant(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let r = state
-        .elevation_audit
-        .store
-        .with_events(&principal.acting_tenant, |events| {
-            reports::non_compliant_usage(events, period)
-        });
+    let events = match super::events(
+        &state,
+        &principal.acting_tenant,
+        EventRange {
+            from: Some(period.from),
+            to: Some(period.to),
+            ..EventRange::default()
+        },
+    )
+    .await
+    {
+        Ok(e) => e,
+        Err(e) => return unavailable(&e),
+    };
+    let r = reports::non_compliant_usage(&events, period);
     ok(to_json(&r))
 }
 
@@ -484,12 +512,12 @@ async fn report_unused(
         return invalid("`days` must be between 1 and 3650");
     }
     let now = state.now_secs();
-    let r = state
-        .elevation_audit
-        .store
-        .with_events(&principal.acting_tenant, |events| {
-            reports::unused_rules(events, &req.rules, days, now)
-        });
+    let events = match super::events(&state, &principal.acting_tenant, EventRange::default()).await
+    {
+        Ok(e) => e,
+        Err(e) => return unavailable(&e),
+    };
+    let r = reports::unused_rules(&events, &req.rules, days, now);
     ok(to_json(&r))
 }
 
@@ -511,12 +539,12 @@ async fn evidence_e17(
     let preserve = state
         .elevation_audit
         .preserve_list(&principal.acting_tenant);
-    let r = state
-        .elevation_audit
-        .store
-        .with_events(&principal.acting_tenant, |events| {
-            reports::e17_dataset(events, period, &preserve, now)
-        });
+    let events = match super::events(&state, &principal.acting_tenant, EventRange::default()).await
+    {
+        Ok(e) => e,
+        Err(e) => return unavailable(&e),
+    };
+    let r = reports::e17_dataset(&events, period, &preserve, now);
     ok(to_json(&r))
 }
 
@@ -528,12 +556,15 @@ async fn retention_get(State(state): State<MgmtState>, headers: HeaderMap) -> Re
         Err(r) => return *r,
     };
     let t = &principal.acting_tenant;
-    let store = &state.elevation_audit.store;
+    let retention = match super::retention(&state, t).await {
+        Ok(r) => r,
+        Err(e) => return unavailable(&e),
+    };
     ok(json!({
-        "retention_days": store.retention_days(t),
+        "retention_days": retention.days,
         "minimum_days": super::store::DEFAULT_RETENTION_DAYS,
-        "partitions": to_json(&store.partitions(t)),
-        "drops": to_json(&store.retention_log(t)),
+        "partitions": to_json(&retention.partitions),
+        "drops": to_json(&retention.drops),
     }))
 }
 
@@ -564,14 +595,13 @@ async fn retention_put(
         Ok(r) => r,
         Err(r) => return *r,
     };
-    let before = match state
-        .elevation_audit
-        .store
-        .set_retention_days(&principal.acting_tenant, req.retention_days)
-    {
-        Ok(b) => b,
-        Err(e) => return invalid(e.to_string()),
-    };
+    let before =
+        match super::set_retention_days(&state, &principal.acting_tenant, req.retention_days).await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => return invalid(e.to_string()),
+            Err(e) => return unavailable(&e),
+        };
     if let Err(r) = audit(
         &state,
         &principal,
@@ -603,8 +633,11 @@ async fn retention_run(State(state): State<MgmtState>, headers: HeaderMap) -> Re
         Err(r) => return *r,
     };
     let now = state.now_secs();
-    let drops =
-        super::run_retention_job(&state, std::slice::from_ref(&principal.acting_tenant), now).await;
+    let tenants = std::slice::from_ref(&principal.acting_tenant);
+    let drops = match super::run_retention_job(&state, tenants, now).await {
+        Ok(d) => d,
+        Err(e) => return unavailable(&e),
+    };
     if let Err(r) = audit(
         &state,
         &principal,

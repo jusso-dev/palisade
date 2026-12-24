@@ -37,9 +37,10 @@ pub mod hec;
 pub mod https_sink;
 pub mod object_store;
 pub mod routes;
+pub(crate) mod stored;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -50,7 +51,9 @@ use self::checkpoint::{
     paginate, resolve_after,
 };
 use self::destination::{DestinationKind, DestinationMetrics, MetricsSnapshot};
+pub(crate) use self::stored::run_exports;
 use crate::mgmt::audit::AuditEntry;
+use crate::mgmt::tracked::Part;
 
 /// Default retention of pullable records: 30 days.
 pub const DEFAULT_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -91,10 +94,49 @@ pub struct PullResponse {
     pub has_more: bool,
 }
 
+/// The record of an audit entry in `stream`, numbered like the audit log.
+fn audit_record(entry: &AuditEntry, stream: SiemStream) -> ExportRecord {
+    let body = if stream == SiemStream::PolicyChanges {
+        json!({
+            "audit_id": entry.id,
+            "audit_seq": entry.seq,
+            "occurred_at": entry.occurred_at,
+            "actor_id": entry.actor_id,
+            "actor_display": entry.actor_display,
+            "action": entry.action,
+            "target_type": entry.target_type,
+            "target_id": entry.target_id,
+            "target_display": entry.target_display,
+            "diff": entry.diff.clone().unwrap_or_else(|| Value::Array(Vec::new())),
+        })
+    } else {
+        serde_json::to_value(entry).unwrap_or(Value::Null)
+    };
+    ExportRecord {
+        seq: u64::try_from(entry.seq).unwrap_or(0),
+        time_ms: entry
+            .occurred_at
+            .parse::<jiff::Timestamp>()
+            .map_or(0, |t| t.as_millisecond()),
+        event_type: entry.action.clone(),
+        category: entry.category.clone(),
+        outcome: Some(entry.outcome.clone()),
+        host_group: None,
+        host: None,
+        body,
+    }
+}
+
+fn is_policy_change(entry: &AuditEntry) -> bool {
+    matches!(entry.category.as_str(), "policy" | "rule")
+}
+
 /// Shared SIEM export state: pullable logs, checkpoint codec, export jobs
 /// and destination metrics.
+///
+/// With a database, `logs` holds execution events only; see [`stored`].
 pub struct SiemExportStore {
-    codec: CheckpointCodec,
+    codec: RwLock<Arc<CheckpointCodec>>,
     logs: Mutex<BTreeMap<(String, SiemStream), SequencedLog>>,
     retention_ms: i64,
     /// Bulk export jobs.
@@ -118,7 +160,7 @@ impl SiemExportStore {
     #[must_use]
     pub fn new(codec: CheckpointCodec, retention_ms: i64, jobs: ExportJobStore) -> Self {
         Self {
-            codec,
+            codec: RwLock::new(Arc::new(codec)),
             logs: Mutex::new(BTreeMap::new()),
             retention_ms: retention_ms.max(1),
             jobs,
@@ -134,20 +176,28 @@ impl SiemExportStore {
     ///
     /// When the AEAD implementation refuses the derived key.
     pub fn with_key(key: &[u8; 32]) -> Result<Self, &'static str> {
-        let derive = |label: &[u8]| -> [u8; 32] {
-            let tag = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), label);
-            let mut out = [0_u8; 32];
-            out.copy_from_slice(tag.as_ref());
-            out
-        };
         Ok(Self::new(
-            CheckpointCodec::new(&derive(b"palisade-siem-checkpoint-v1"))?,
+            CheckpointCodec::new(&derive(key, CHECKPOINT_LABEL))?,
             DEFAULT_RETENTION_MS,
             ExportJobStore::new(
-                &derive(b"palisade-siem-download-v1"),
+                &derive(key, DOWNLOAD_LABEL),
                 bulk_export::DEFAULT_MAX_CONCURRENT_PER_TENANT,
             ),
         ))
+    }
+
+    /// Seals checkpoints and signs download links with the installation's
+    /// `key` from now on.
+    pub(crate) fn set_key(&self, key: &[u8; 32]) -> Result<(), &'static str> {
+        let codec = CheckpointCodec::new(&derive(key, CHECKPOINT_LABEL))?;
+        *self.codec.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(codec);
+        self.jobs.set_key(&derive(key, DOWNLOAD_LABEL));
+        Ok(())
+    }
+
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![self.jobs.part()]
     }
 
     fn logs(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, SiemStream), SequencedLog>> {
@@ -156,8 +206,8 @@ impl SiemExportStore {
 
     /// The checkpoint codec.
     #[must_use]
-    pub const fn codec(&self) -> &CheckpointCodec {
-        &self.codec
+    pub fn codec(&self) -> Arc<CheckpointCodec> {
+        Arc::clone(&self.codec.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Appends a record to `tenant`'s `stream`, returning its sequence.
@@ -183,48 +233,16 @@ impl SiemExportStore {
     /// and policy and rule changes into the `policy_changes` stream with
     /// their typed JSON Patch diff.
     pub fn ingest_audit(&self, entry: &AuditEntry, time_ms: i64) {
-        let body = serde_json::to_value(entry).unwrap_or(Value::Null);
-        self.append(
-            &entry.tenant_id,
-            SiemStream::AdminAudit,
-            ExportRecord {
-                seq: 0,
+        let mirror = |stream| {
+            let record = ExportRecord {
                 time_ms,
-                event_type: entry.action.clone(),
-                category: entry.category.clone(),
-                outcome: Some(entry.outcome.clone()),
-                host_group: None,
-                host: None,
-                body,
-            },
-        );
-        if matches!(entry.category.as_str(), "policy" | "rule") {
-            let change = json!({
-                "audit_id": entry.id,
-                "audit_seq": entry.seq,
-                "occurred_at": entry.occurred_at,
-                "actor_id": entry.actor_id,
-                "actor_display": entry.actor_display,
-                "action": entry.action,
-                "target_type": entry.target_type,
-                "target_id": entry.target_id,
-                "target_display": entry.target_display,
-                "diff": entry.diff.clone().unwrap_or_else(|| Value::Array(Vec::new())),
-            });
-            self.append(
-                &entry.tenant_id,
-                SiemStream::PolicyChanges,
-                ExportRecord {
-                    seq: 0,
-                    time_ms,
-                    event_type: entry.action.clone(),
-                    category: entry.category.clone(),
-                    outcome: Some(entry.outcome.clone()),
-                    host_group: None,
-                    host: None,
-                    body: change,
-                },
-            );
+                ..audit_record(entry, stream)
+            };
+            self.append(&entry.tenant_id, stream, record);
+        };
+        mirror(SiemStream::AdminAudit);
+        if is_policy_change(entry) {
+            mirror(SiemStream::PolicyChanges);
         }
     }
 
@@ -265,13 +283,15 @@ impl SiemExportStore {
         let guard = self.logs();
         let empty = SequencedLog::default();
         let log = guard.get(&(tenant.to_owned(), stream)).unwrap_or(&empty);
-        let after = resolve_after(
-            &self.codec,
-            tenant,
-            stream,
-            checkpoint,
-            log.pruned_through(),
-        )?;
+        let codec = self.codec();
+        let after = resolve_after(&codec, tenant, stream, checkpoint, log.pruned_through())?;
+        if after > log.high_water() {
+            // From before a restart, or from another server: this log never
+            // got that far, and waiting for it to do so would skip records.
+            return Err(CheckpointError::Expired {
+                oldest_checkpoint: codec.seal(tenant, stream, log.pruned_through()),
+            });
+        }
         let PullPage {
             records,
             next_seq,
@@ -279,7 +299,7 @@ impl SiemExportStore {
         } = paginate(log.after(after), after, limit, filter);
         Ok(PullResponse {
             events: records,
-            next_checkpoint: self.codec.seal(tenant, stream, next_seq),
+            next_checkpoint: codec.seal(tenant, stream, next_seq),
             has_more,
         })
     }
@@ -349,6 +369,16 @@ impl SiemExportStore {
         }
         finished
     }
+}
+
+const CHECKPOINT_LABEL: &[u8] = b"palisade-siem-checkpoint-v1";
+const DOWNLOAD_LABEL: &[u8] = b"palisade-siem-download-v1";
+
+fn derive(key: &[u8; 32], label: &[u8]) -> [u8; 32] {
+    let tag = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), label);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
 }
 
 #[cfg(test)]

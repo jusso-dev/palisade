@@ -24,6 +24,7 @@ use palisade_proto::otlp::{
 };
 use serde::Serialize;
 
+use crate::mgmt::tracked::{Part, Tracked, lock_tracked, part};
 use crate::siem_export::destination::gzip;
 
 /// Maximum pending canonical events buffered per tenant before oldest-drop protection triggers.
@@ -314,7 +315,6 @@ pub struct FlushReport {
 
 #[derive(Clone, Debug, Default)]
 struct TenantOtlpState {
-    config: Option<OtlpExporterConfig>,
     pending_events: VecDeque<Event>,
     pending_spans: VecDeque<Span>,
     pending_metrics: Option<ServerMetricsSnapshot>,
@@ -330,7 +330,11 @@ struct TenantOtlpState {
 }
 
 /// Tenant-isolated server OTLP export service (#200).
+///
+/// The configuration is stored. The queues and counters are this process's:
+/// they hold copies of events and measurements on their way out.
 pub struct OtlpExportService {
+    configs: Tracked<BTreeMap<String, OtlpExporterConfig>>,
     tenants: Mutex<BTreeMap<String, TenantOtlpState>>,
     transport: Arc<dyn OtlpTransport>,
     service_instance_id: String,
@@ -351,10 +355,24 @@ impl Default for OtlpExportService {
 }
 
 impl OtlpExportService {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(self.configs, "otlp_export", self, |k, _| Some(
+            k.clone()
+        ))]
+    }
+
+    fn sends_from_server(&self, tenant_id: &str) -> bool {
+        lock_tracked(&self.configs)
+            .get(tenant_id)
+            .is_some_and(|c| c.mode.includes_server())
+    }
+
     /// Creates a new service using `transport` for collector delivery.
     #[must_use]
     pub fn new(transport: Arc<dyn OtlpTransport>) -> Self {
         Self {
+            configs: Tracked::default(),
             tenants: Mutex::new(BTreeMap::new()),
             transport,
             service_instance_id: "palisade-server-01".to_owned(),
@@ -364,11 +382,7 @@ impl OtlpExportService {
     /// Returns the tenant's configured [`OtlpExporterConfig`], if set.
     #[must_use]
     pub fn get_config(&self, tenant_id: &str) -> Option<OtlpExporterConfig> {
-        let guard = self
-            .tenants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(tenant_id).and_then(|s| s.config.clone())
+        lock_tracked(&self.configs).get(tenant_id).cloned()
     }
 
     /// Validates and stores the tenant's [`OtlpExporterConfig`].
@@ -382,12 +396,12 @@ impl OtlpExportService {
         config: OtlpExporterConfig,
     ) -> Result<OtlpExporterConfig, OtlpExportError> {
         config.validate().map_err(OtlpExportError::InvalidConfig)?;
+        lock_tracked(&self.configs).insert(tenant_id.to_owned(), config.clone());
         let mut guard = self
             .tenants
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = guard.entry(tenant_id.to_owned()).or_default();
-        entry.config = Some(config.clone());
         entry.last_error = None;
         Ok(config)
     }
@@ -397,19 +411,14 @@ impl OtlpExportService {
     /// Returns `true` if queued, or `false` if the tenant has no server-mode OTLP
     /// configuration active.
     pub fn enqueue_event(&self, tenant_id: &str, event: Event) -> bool {
+        if !self.sends_from_server(tenant_id) {
+            return false;
+        }
         let mut guard = self
             .tenants
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(state) = guard.get_mut(tenant_id) else {
-            return false;
-        };
-        let Some(cfg) = &state.config else {
-            return false;
-        };
-        if !cfg.mode.includes_server() {
-            return false;
-        }
+        let state = guard.entry(tenant_id.to_owned()).or_default();
         if state.pending_events.len() >= MAX_PENDING_EVENTS_PER_TENANT {
             let _ = state.pending_events.pop_front();
             state.events_dropped = state.events_dropped.saturating_add(1);
@@ -420,19 +429,14 @@ impl OtlpExportService {
 
     /// Enqueues a server trace [`Span`] for `tenant_id`.
     pub fn enqueue_span(&self, tenant_id: &str, span: Span) -> bool {
+        if !self.sends_from_server(tenant_id) {
+            return false;
+        }
         let mut guard = self
             .tenants
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(state) = guard.get_mut(tenant_id) else {
-            return false;
-        };
-        let Some(cfg) = &state.config else {
-            return false;
-        };
-        if !cfg.mode.includes_server() {
-            return false;
-        }
+        let state = guard.entry(tenant_id.to_owned()).or_default();
         if state.pending_spans.len() >= MAX_PENDING_SPANS_PER_TENANT {
             let _ = state.pending_spans.pop_front();
         }
@@ -490,23 +494,19 @@ impl OtlpExportService {
     /// Returns the operational status summary for `tenant_id`.
     #[must_use]
     pub fn status(&self, tenant_id: &str) -> OtlpTenantStatus {
+        let config = self.get_config(tenant_id);
         let guard = self
             .tenants
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(state) = guard.get(tenant_id) else {
-            return OtlpTenantStatus {
-                tenant_id: tenant_id.to_owned(),
-                ..OtlpTenantStatus::default()
-            };
-        };
+        let state = guard.get(tenant_id).cloned().unwrap_or_default();
         OtlpTenantStatus {
             tenant_id: tenant_id.to_owned(),
-            configured: state.config.is_some(),
-            mode: state.config.as_ref().map(|c| c.mode),
-            protocol: state.config.as_ref().map(|c| c.protocol),
-            endpoint: state.config.as_ref().map(|c| c.endpoint.clone()),
-            compression: state.config.as_ref().map(|c| c.compression),
+            configured: config.is_some(),
+            mode: config.as_ref().map(|c| c.mode),
+            protocol: config.as_ref().map(|c| c.protocol),
+            endpoint: config.as_ref().map(|c| c.endpoint.clone()),
+            compression: config.as_ref().map(|c| c.compression),
             queue_depth: state.pending_events.len(),
             pending_span_count: state.pending_spans.len(),
             batches_sent: state.batches_sent,
@@ -587,22 +587,22 @@ impl OtlpExportService {
         tenant_id: &str,
         now_unix_micros: i64,
     ) -> Result<FlushReport, OtlpExportError> {
-        let (cfg, events_to_send, spans_to_send, metrics_to_send) = {
+        let cfg = self
+            .get_config(tenant_id)
+            .ok_or(OtlpExportError::NotConfigured)?;
+        if !cfg.mode.includes_server() {
+            return Err(OtlpExportError::ServerModeDisabled);
+        }
+        let (events_to_send, spans_to_send, metrics_to_send) = {
             let mut guard = self
                 .tenants
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let state = guard
-                .get_mut(tenant_id)
-                .ok_or(OtlpExportError::NotConfigured)?;
-            let cfg = state.config.clone().ok_or(OtlpExportError::NotConfigured)?;
-            if !cfg.mode.includes_server() {
-                return Err(OtlpExportError::ServerModeDisabled);
-            }
+            let state = guard.entry(tenant_id.to_owned()).or_default();
             let events: Vec<Event> = state.pending_events.drain(..).collect();
             let spans: Vec<Span> = state.pending_spans.drain(..).collect();
             let metrics = state.pending_metrics.take();
-            (cfg, events, spans, metrics)
+            (events, spans, metrics)
         };
 
         let now_ns = micros_to_nanos(now_unix_micros);

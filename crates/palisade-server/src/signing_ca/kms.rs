@@ -30,12 +30,14 @@ use ring::signature::{
     ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _, RSA_PKCS1_2048_8192_SHA256,
     RSA_PKCS1_2048_8192_SHA384, UnparsedPublicKey,
 };
-use rsa::Pkcs1v15Sign;
 use rsa::traits::PublicKeyParts as _;
+use rsa::{BoxedUint, Pkcs1v15Sign};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256, Sha384};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, lock_tracked, part, secret_bytes};
 
 /// Prominent warning banner emitted whenever [`SoftwareKeyStore`] is used.
 pub const SOFTWARE_KEYSTORE_WARNING_BANNER: &str = "WARNING: SoftwareKeyStore is for development and testing ONLY. \
@@ -435,6 +437,12 @@ pub trait KeyStore: Send + Sync {
 
     /// Returns active operational/security warnings for this backend.
     fn warnings(&self) -> Vec<KmsWarning>;
+
+    /// The keys to store with management state (ADR 0023), for a backend that
+    /// holds them itself. Nothing for a module or service that does.
+    fn parts(&self) -> Vec<Part<'_>> {
+        Vec::new()
+    }
 }
 
 // ============================================================================
@@ -530,49 +538,56 @@ impl RawKeyMaterial {
                 let mut rng = RingRng::new();
                 let private_key = rsa::PrivateKey::new(&mut rng, bits)
                     .map_err(|e| KmsError::Crypto(format!("RSA-{bits} keygen failed: {e}")))?;
-                let pkcs1_pub_der = encode_rsa_pkcs1_public_key(&private_key)?;
-                let spki_der = encode_rsa_spki(&pkcs1_pub_der)?;
-                Ok(Self::Rsa {
-                    private_key: Box::new(private_key),
-                    spki_der,
-                    pkcs1_pub_der,
-                })
+                Self::from_rsa(private_key)
             }
             SigningKeyAlgorithm::EcdsaP256 => {
                 let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &sys_rng)
                     .map_err(|_| KmsError::Crypto("ECDSA P-256 keygen failed".to_owned()))?;
-                let pair = EcdsaKeyPair::from_pkcs8(
-                    &ECDSA_P256_SHA256_ASN1_SIGNING,
-                    pkcs8.as_ref(),
-                    &sys_rng,
-                )
-                .map_err(|_| KmsError::Crypto("ECDSA P-256 parse failed".to_owned()))?;
-                let public_point = pair.public_key().as_ref().to_vec();
-                let spki_der = encode_ec_spki(OID_CURVE_P256, &public_point)?;
-                Ok(Self::EcdsaP256 {
-                    pkcs8_der: pkcs8.as_ref().to_vec(),
-                    spki_der,
-                    public_point,
-                })
+                Self::from_ec_pkcs8(algorithm, pkcs8.as_ref())
             }
             SigningKeyAlgorithm::EcdsaP384 => {
                 let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &sys_rng)
                     .map_err(|_| KmsError::Crypto("ECDSA P-384 keygen failed".to_owned()))?;
-                let pair = EcdsaKeyPair::from_pkcs8(
-                    &ECDSA_P384_SHA384_ASN1_SIGNING,
-                    pkcs8.as_ref(),
-                    &sys_rng,
-                )
-                .map_err(|_| KmsError::Crypto("ECDSA P-384 parse failed".to_owned()))?;
-                let public_point = pair.public_key().as_ref().to_vec();
-                let spki_der = encode_ec_spki(OID_CURVE_P384, &public_point)?;
-                Ok(Self::EcdsaP384 {
-                    pkcs8_der: pkcs8.as_ref().to_vec(),
-                    spki_der,
-                    public_point,
-                })
+                Self::from_ec_pkcs8(algorithm, pkcs8.as_ref())
             }
         }
+    }
+
+    fn from_rsa(private_key: rsa::PrivateKey) -> Result<Self, KmsError> {
+        let pkcs1_pub_der = encode_rsa_pkcs1_public_key(&private_key)?;
+        let spki_der = encode_rsa_spki(&pkcs1_pub_der)?;
+        Ok(Self::Rsa {
+            private_key: Box::new(private_key),
+            spki_der,
+            pkcs1_pub_der,
+        })
+    }
+
+    fn from_ec_pkcs8(algorithm: SigningKeyAlgorithm, pkcs8: &[u8]) -> Result<Self, KmsError> {
+        let p256 = algorithm == SigningKeyAlgorithm::EcdsaP256;
+        let (curve, signing) = if p256 {
+            (OID_CURVE_P256, &ECDSA_P256_SHA256_ASN1_SIGNING)
+        } else {
+            (OID_CURVE_P384, &ECDSA_P384_SHA384_ASN1_SIGNING)
+        };
+        let pair = EcdsaKeyPair::from_pkcs8(signing, pkcs8, &SystemRandom::new())
+            .map_err(|_| KmsError::Crypto(format!("{} parse failed", algorithm.as_str())))?;
+        let public_point = pair.public_key().as_ref().to_vec();
+        let spki_der = encode_ec_spki(curve, &public_point)?;
+        let pkcs8_der = pkcs8.to_vec();
+        Ok(if p256 {
+            Self::EcdsaP256 {
+                pkcs8_der,
+                spki_der,
+                public_point,
+            }
+        } else {
+            Self::EcdsaP384 {
+                pkcs8_der,
+                spki_der,
+                public_point,
+            }
+        })
     }
 
     fn spki_der(&self) -> &[u8] {
@@ -1070,9 +1085,77 @@ pub fn decrypt_key_backup(
 // 1. SoftwareKeyStore (dev/test only — emits warning banner)
 // ============================================================================
 
+#[derive(Serialize, Deserialize)]
 struct StoredSoftwareKey {
     info: ManagedKeyInfo,
     material: RawKeyMaterial,
+}
+
+/// A private key in the database. Its kind is encrypted, and it refuses to
+/// be serialised for anything else.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredKeyMaterial {
+    Rsa {
+        n: Vec<u8>,
+        e: Vec<u8>,
+        #[serde(with = "secret_bytes")]
+        d: Zeroizing<Vec<u8>>,
+        #[serde(with = "secret_bytes")]
+        p: Zeroizing<Vec<u8>>,
+        #[serde(with = "secret_bytes")]
+        q: Zeroizing<Vec<u8>>,
+    },
+    EcdsaP256(#[serde(with = "secret_bytes")] Zeroizing<Vec<u8>>),
+    EcdsaP384(#[serde(with = "secret_bytes")] Zeroizing<Vec<u8>>),
+}
+
+impl Serialize for RawKeyMaterial {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let stored = match self {
+            Self::Rsa { private_key, .. } => {
+                use rsa::traits::PrivateKeyParts as _;
+                let [p, q] = private_key.primes() else {
+                    return Err(serde::ser::Error::custom("an RSA key needs two primes"));
+                };
+                StoredKeyMaterial::Rsa {
+                    n: private_key.n_bytes().to_vec(),
+                    e: private_key.e_bytes().to_vec(),
+                    d: Zeroizing::new(private_key.d().to_be_bytes().to_vec()),
+                    p: Zeroizing::new(p.to_be_bytes().to_vec()),
+                    q: Zeroizing::new(q.to_be_bytes().to_vec()),
+                }
+            }
+            Self::EcdsaP256 { pkcs8_der, .. } => {
+                StoredKeyMaterial::EcdsaP256(Zeroizing::new(pkcs8_der.clone()))
+            }
+            Self::EcdsaP384 { pkcs8_der, .. } => {
+                StoredKeyMaterial::EcdsaP384(Zeroizing::new(pkcs8_der.clone()))
+            }
+        };
+        stored.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawKeyMaterial {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let loaded = match StoredKeyMaterial::deserialize(deserializer)? {
+            StoredKeyMaterial::Rsa { n, e, d, p, q } => {
+                let int = |bytes: &[u8]| BoxedUint::from_be_slice_vartime(bytes);
+                let primes = vec![int(&p), int(&q)];
+                rsa::PrivateKey::from_components(int(&n), int(&e), int(&d), primes)
+                    .map_err(|e| KmsError::Crypto(format!("invalid RSA key: {e}")))
+                    .and_then(Self::from_rsa)
+            }
+            StoredKeyMaterial::EcdsaP256(der) => {
+                Self::from_ec_pkcs8(SigningKeyAlgorithm::EcdsaP256, &der)
+            }
+            StoredKeyMaterial::EcdsaP384(der) => {
+                Self::from_ec_pkcs8(SigningKeyAlgorithm::EcdsaP384, &der)
+            }
+        };
+        loaded.map_err(serde::de::Error::custom)
+    }
 }
 
 /// Development and testing software [`KeyStore`].
@@ -1081,7 +1164,7 @@ struct StoredSoftwareKey {
 /// critical warning through [`KeyStore::warnings`]. Supports encrypted
 /// offline root export when a key is generated with `exportable: true`.
 pub struct SoftwareKeyStore {
-    keys: Mutex<BTreeMap<String, StoredSoftwareKey>>,
+    keys: Tracked<BTreeMap<String, StoredSoftwareKey>>,
     argon2_memory_kib: u32,
 }
 
@@ -1106,7 +1189,7 @@ impl SoftwareKeyStore {
     pub fn new() -> Self {
         tracing::warn!("{SOFTWARE_KEYSTORE_WARNING_BANNER}");
         Self {
-            keys: Mutex::new(BTreeMap::new()),
+            keys: Tracked::default(),
             argon2_memory_kib: 16_384,
         }
     }
@@ -1117,13 +1200,13 @@ impl SoftwareKeyStore {
     pub fn for_tests() -> Self {
         tracing::warn!("{SOFTWARE_KEYSTORE_WARNING_BANNER}");
         Self {
-            keys: Mutex::new(BTreeMap::new()),
+            keys: Tracked::default(),
             argon2_memory_kib: 1024,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, StoredSoftwareKey>> {
-        self.keys.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, StoredSoftwareKey>> {
+        lock_tracked(&self.keys)
     }
 }
 
@@ -1241,6 +1324,12 @@ impl KeyStore for SoftwareKeyStore {
             severity: WarningSeverity::Critical,
             message: SOFTWARE_KEYSTORE_WARNING_BANNER.to_owned(),
         }]
+    }
+
+    fn parts(&self) -> Vec<Part<'_>> {
+        vec![part!(self.keys, "signing_key", self, |_, v| Some(
+            v.info.tenant_id.clone()
+        ))]
     }
 }
 

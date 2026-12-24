@@ -32,6 +32,7 @@ pub mod model;
 pub mod routes;
 pub mod signer;
 pub mod ssrf;
+pub(crate) mod stored;
 pub mod template;
 
 pub use delivery::{WebhookEvent, WebhookService};

@@ -36,15 +36,20 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::tenants::{Tenant, TenantKind, TenantStatus};
 use super::tracked::{Part, RowChange};
+use super::vault::Vault;
 use super::{LiveEvent, MgmtState, audit};
 use crate::db::{Database, DbError, TENANT_SETTING, TenantScope, TenantTx};
 use crate::problem::Problem;
+use crate::webhooks::delivery::Delivery;
+use crate::webhooks::stored as webhooks;
 
 /// The document shape this server writes and the newest it can read.
 const FORMAT: i32 = 1;
 /// How often changes made outside requests (delivery queues, last-activity
 /// times) are saved.
 const BACKGROUND_INTERVAL: Duration = Duration::from_secs(5);
+/// Old files are deleted once in this many saves: every hour.
+const EXPIRY_TICKS: u32 = 720;
 /// Objects written in one statement.
 const WRITE_BATCH: usize = 1000;
 
@@ -157,6 +162,8 @@ pub struct Persistence {
     /// Counts the times changes in memory were discarded, so a request that
     /// runs without the lock learns that its own may be among them.
     discards: AtomicU64,
+    /// The tables besides `mgmt_object`.
+    pub(crate) vault: Vault,
 }
 
 impl std::fmt::Debug for Persistence {
@@ -170,10 +177,11 @@ impl std::fmt::Debug for Persistence {
 
 /// The transaction of the change request that is running.
 struct Change {
-    tx: Mutex<Option<TenantTx>>,
+    tx: Arc<Mutex<Option<TenantTx>>>,
     tenants: StdMutex<BTreeSet<Uuid>>,
     audits: StdMutex<Vec<audit::AuditEntry>>,
     events: StdMutex<Vec<LiveEvent>>,
+    deliveries: StdMutex<Vec<Delivery>>,
 }
 
 tokio::task_local! {
@@ -201,6 +209,76 @@ pub(super) fn defer_event(event: LiveEvent) -> Option<LiveEvent> {
     event
 }
 
+/// Holds back a webhook delivery until the running change writes it. Returns
+/// the delivery if there is no such change.
+pub(crate) fn defer_delivery(delivery: Delivery) -> Option<Delivery> {
+    let mut delivery = Some(delivery);
+    let _ = CHANGE.try_with(|c| locked(&c.deliveries).extend(delivery.take()));
+    delivery
+}
+
+/// A transaction for the tables besides `mgmt_object`: the one of the running
+/// change, so that both are kept or neither, or else one of its own.
+pub(crate) enum StateTx {
+    Shared(OwnedMutexGuard<Option<TenantTx>>),
+    Own(TenantTx),
+}
+
+impl StateTx {
+    /// Opens the transaction for rows of `tenant`. Drop it before the next
+    /// audit record: a change has only one transaction.
+    pub async fn open(state: &MgmtState, vault: &Vault, tenant: Uuid) -> Result<Self, DbError> {
+        let Ok(change) = CHANGE.try_with(Arc::clone) else {
+            let scope = TenantScope::one(tenant);
+            return Ok(Self::Own(vault.db.read_committed_tx(&scope).await?));
+        };
+        let mut slot = Arc::clone(&change.tx).lock_owned().await;
+        let tx = slot
+            .as_mut()
+            .ok_or_else(|| DbError("the change has already ended".to_owned()))?;
+        know_tenant(state, &change, tx, tenant).await?;
+        Ok(Self::Shared(slot))
+    }
+
+    pub fn conn(&mut self) -> Result<&mut sqlx::PgConnection, DbError> {
+        match self {
+            Self::Own(tx) => Ok(tx.conn()),
+            Self::Shared(slot) => slot
+                .as_mut()
+                .map(TenantTx::conn)
+                .ok_or_else(|| DbError("the change has already ended".to_owned())),
+        }
+    }
+
+    /// Commits its own transaction. A shared one commits with the change.
+    pub async fn done(self) -> Result<(), DbError> {
+        match self {
+            Self::Own(tx) => tx.commit().await,
+            Self::Shared(_) => Ok(()),
+        }
+    }
+}
+
+/// Makes sure rows of `tenant` can be written in `tx`: something about a
+/// tenant can come before the tenant itself is saved.
+async fn know_tenant(
+    state: &MgmtState,
+    change: &Change,
+    tx: &mut TenantTx,
+    tenant: Uuid,
+) -> Result<(), DbError> {
+    if !locked(&change.tenants).contains(&tenant) {
+        let scope = {
+            let mut known = locked(&change.tenants);
+            known.extend(state.tenants.list_all().iter().filter_map(|t| uuid(&t.id)));
+            known.clone()
+        };
+        set_scope(tx, &scope).await?;
+        write_tenants(tx, &state.tenants.list_all()).await?;
+    }
+    Ok(())
+}
+
 /// Appends an audit record in the transaction of the running change, or, with
 /// none running, together with every change not saved yet.
 pub(super) async fn record_audit(
@@ -221,17 +299,8 @@ pub(super) async fn record_audit(
     let tx = slot
         .as_mut()
         .ok_or_else(|| DbError("the change has already ended".to_owned()))?;
-    // The first record about a tenant can come before the tenant is saved.
     let tenant = Uuid::from_bytes(*record.tenant_id.as_bytes());
-    if !locked(&change.tenants).contains(&tenant) {
-        let scope = {
-            let mut known = locked(&change.tenants);
-            known.extend(state.tenants.list_all().iter().filter_map(|t| uuid(&t.id)));
-            known.clone()
-        };
-        set_scope(tx, &scope).await?;
-        write_tenants(tx, &state.tenants.list_all()).await?;
-    }
+    know_tenant(state, &change, tx, tenant).await?;
     let entry = audit::pg_append_audit(tx, record, id, occurred_at).await?;
     locked(&change.audits).push(entry.clone());
     Ok(entry)
@@ -287,6 +356,7 @@ struct Staged {
 impl Persistence {
     fn new(db: Database, keys: Arc<dyn KekProvider>) -> Self {
         Self {
+            vault: Vault::new(db.clone(), Arc::clone(&keys)),
             db,
             keys,
             saved: Arc::default(),
@@ -429,6 +499,15 @@ impl Persistence {
         saved: &Saved,
         changes: &[(Uuid, RowChange)],
     ) -> Result<bool, DbError> {
+        if let Some(since) = saved.compared.get(part.kind)
+            && let Some((_, delta)) = part.objects.export_since(*since).map_err(DbError)?
+        {
+            return Ok(delta.iter().any(|(key, row)| {
+                let was = saved.objects.get(&(part.kind, key.clone())).map(|o| o.1);
+                row.as_ref().map(|r| sha256(&r.body)) != was
+                    && changes.iter().any(|(_, (k, _))| k == key)
+            }));
+        }
         let (_, rows) = part.objects.export().map_err(DbError)?;
         let local: HashMap<&str, Hash> = rows
             .iter()
@@ -458,10 +537,27 @@ impl Persistence {
             if saved.compared.get(part.kind) == Some(&part.objects.changes()) {
                 continue;
             }
-            let (changes, rows) = part
-                .objects
-                .export()
-                .map_err(|e| DbError(format!("management state, kind `{}`: {e}", part.kind)))?;
+            let bad = |e| DbError(format!("management state, kind `{}`: {e}", part.kind));
+            // A store that knows what changed is asked for that only.
+            let delta = match saved.compared.get(part.kind) {
+                Some(since) => part.objects.export_since(*since).map_err(bad)?,
+                None => None,
+            };
+            let whole = delta.is_none();
+            let mut removed = Vec::new();
+            let (changes, rows) = match delta {
+                Some((changes, delta)) => {
+                    let mut rows = Vec::with_capacity(delta.len());
+                    for (key, row) in delta {
+                        match row {
+                            Some(row) => rows.push(row),
+                            None => removed.push(key),
+                        }
+                    }
+                    (changes, rows)
+                }
+                None => part.objects.export().map_err(bad)?,
+            };
             staged.compared.push((part.kind, changes));
             let mut present = BTreeSet::new();
             for row in rows {
@@ -488,13 +584,22 @@ impl Persistence {
                     body: Some(row.body),
                 });
             }
-            for ((kind, key), (tenant, _)) in &saved.objects {
-                if *kind == part.kind && !present.contains(key) {
+            if whole {
+                removed.extend(
+                    saved
+                        .objects
+                        .keys()
+                        .filter(|(kind, key)| *kind == part.kind && !present.contains(key))
+                        .map(|(_, key)| key.clone()),
+                );
+            }
+            for key in removed {
+                if let Some((tenant, _)) = saved.objects.get(&(part.kind, key.clone())) {
                     staged.writes.push(Write {
                         kind: part.kind,
                         readable: part.readable,
-                        key: key.clone(),
                         tenant: *tenant,
+                        key,
                         body: None,
                     });
                 }
@@ -617,6 +722,7 @@ impl Persistence {
         let mut saved = self.saved.lock().await;
         let lost = |p: &Self| since.is_some_and(|s| s != p.discards.load(Ordering::Acquire));
         let clean = !self.stale.load(Ordering::Acquire)
+            && !state.webhooks.has_unsaved()
             && state
                 .parts()
                 .iter()
@@ -633,8 +739,11 @@ impl Persistence {
         if lost(self) {
             return Err(SaveError::Conflict);
         }
+        let unsaved = state.webhooks.take_unsaved();
         let result = async {
             let staged = self.write(state, &saved, &mut tx).await?;
+            let deliveries = &unsaved.deliveries;
+            webhooks::insert_all(&self.vault, &mut tx, &staged.tenants, deliveries).await?;
             let entry = match record {
                 Some((record, id, at)) => {
                     Some(audit::pg_append_audit(&mut tx, record, id, at).await?)
@@ -647,6 +756,7 @@ impl Persistence {
         match result {
             Ok((staged, entry)) => {
                 self.commit(&mut saved, tx, staged).await?;
+                unsaved.saved();
                 Ok(entry)
             }
             Err(e) => {
@@ -869,9 +979,15 @@ impl MgmtState {
                 }
                 self.seed_tenant_defaults(&t.id);
             }
+            // Still under the lock: the first server makes the keys of the
+            // installation, and every later one has just loaded them.
+            self.create_missing_keys().map_err(DbError)?;
             let staged = persistence.write(self, &saved, &mut tx).await?;
             persistence.commit(&mut saved, tx, staged).await?;
+            let scope = TenantScope::new(saved.tenants.iter().copied())?;
+            persistence.vault.reseal(&scope).await?;
         }
+        self.webhooks.attach_storage(persistence.vault.clone());
         self.persistence = Some(persistence);
         Ok(())
     }
@@ -880,12 +996,63 @@ impl MgmtState {
     pub async fn run_background_saves(self) {
         let mut tick = tokio::time::interval(BACKGROUND_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticks = 0_u32;
         loop {
             tick.tick().await;
             if let Err(e) = self.save_now().await {
                 tracing::warn!(error = %e, "management state was not saved; retrying");
+                continue;
             }
+            self.resume_background_work().await;
+            if ticks.is_multiple_of(EXPIRY_TICKS)
+                && let Err(e) = self.expire_files().await
+            {
+                tracing::warn!(error = %e, "old files were not deleted; retrying");
+            }
+            ticks = ticks.wrapping_add(1);
         }
+    }
+
+    /// Runs `work` as a change of its own, like a request: under the lock that
+    /// orders changes, on state that is up to date, and saved with its audit
+    /// records when it ends. Background jobs use it to claim work that another
+    /// server must not do too. Inside a change it is part of that change.
+    ///
+    /// Nothing is kept if `work` returns an error.
+    pub(crate) async fn change<T>(
+        &self,
+        work: impl Future<Output = Result<T, DbError>>,
+    ) -> Result<T, DbError> {
+        let Some(persistence) = self.persistence.as_ref().filter(|_| !in_change()) else {
+            return work.await;
+        };
+        let saved = Arc::clone(&persistence.saved).lock_owned().await;
+        run_change(self, persistence, saved, work, Result::is_ok).await?
+    }
+
+    /// Catches up with other servers.
+    pub(crate) async fn catch_up(&self) -> Result<(), DbError> {
+        match &self.persistence {
+            Some(p) => p.refresh(self).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn expire_files(&self) -> Result<(), DbError> {
+        if let Some(vault) = self.vault() {
+            super::vault::expire_blobs(vault, &self.every_tenant()?, self.now_secs()).await?;
+        }
+        Ok(())
+    }
+
+    /// The encrypted tables, when there is a database.
+    pub(crate) fn vault(&self) -> Option<&Vault> {
+        self.persistence.as_ref().map(|p| &p.vault)
+    }
+
+    /// Every tenant, for work across tenants.
+    pub(crate) fn every_tenant(&self) -> Result<TenantScope, DbError> {
+        TenantScope::new(self.tenants.list_all().iter().filter_map(|t| uuid(&t.id)))
     }
 
     /// Saves changes made outside requests. Called once more at shutdown.
@@ -913,7 +1080,8 @@ fn runs_unlocked(path: &str) -> bool {
             .is_some_and(|last| OUTBOUND.contains(&last))
 }
 
-fn unavailable(error: &dyn std::fmt::Display) -> Response {
+/// The answer when management state cannot be read or saved.
+pub(crate) fn unavailable(error: &dyn std::fmt::Display) -> Response {
     tracing::error!(error = %error, "management state is unavailable");
     Problem::for_status(StatusCode::SERVICE_UNAVAILABLE)
         .with_detail("Management state cannot be read or saved right now. Nothing was changed.")
@@ -990,58 +1158,75 @@ pub async fn layer(State(state): State<MgmtState>, req: Request, next: Next) -> 
     }
 }
 
-async fn change(
+/// Marks the memory copy stale unless told that all went well, so a change
+/// that panics or is dropped half way is discarded.
+struct Unfinished<'a>(&'a Persistence, bool);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.stale.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Runs `work` between catching up and saving, in one transaction. If `keep`
+/// refuses its result, nothing is saved.
+async fn run_change<T>(
     state: &MgmtState,
     persistence: &Persistence,
     mut saved: OwnedMutexGuard<Saved>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let begun = async {
-        let (mut tx, version) = persistence.begin().await?;
-        persistence
-            .catch_up(state, &mut saved, &mut tx, version)
-            .await?;
-        Ok::<_, DbError>(tx)
-    }
-    .await;
-    let tx = match begun {
-        Ok(tx) => tx,
-        Err(e) => return unavailable(&e),
-    };
+    work: impl Future<Output = T>,
+    keep: impl FnOnce(&T) -> bool,
+) -> Result<T, DbError> {
+    let (mut tx, version) = persistence.begin().await?;
+    persistence
+        .catch_up(state, &mut saved, &mut tx, version)
+        .await?;
+    let mut unfinished = Unfinished(persistence, true);
     let running = Arc::new(Change {
-        tx: Mutex::new(Some(tx)),
+        tx: Arc::new(Mutex::new(Some(tx))),
         tenants: StdMutex::new(saved.tenants.clone()),
         audits: StdMutex::default(),
         events: StdMutex::default(),
+        deliveries: StdMutex::default(),
     });
-    let res = CHANGE.scope(Arc::clone(&running), next.run(req)).await;
+    let out = CHANGE.scope(Arc::clone(&running), work).await;
     let Some(mut tx) = running.tx.lock().await.take() else {
-        return unavailable(&"the change ended twice");
+        return Err(DbError("the change ended twice".to_owned()));
     };
-    // A handler that failed part way leaves nothing behind.
-    if matches!(
-        res.status(),
-        StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE
-    ) {
-        persistence.stale.store(true, Ordering::Release);
-        return res;
+    // Work that failed part way leaves nothing behind.
+    if !keep(&out) {
+        return Ok(out);
     }
-    let outcome = match persistence.write(state, &saved, &mut tx).await {
-        Ok(staged) => persistence.commit(&mut saved, tx, staged).await,
-        Err(e) => {
-            persistence.stale.store(true, Ordering::Release);
-            Err(e)
-        }
-    };
-    if let Err(e) = outcome {
-        return unavailable(&e);
-    }
+    let staged = persistence.write(state, &saved, &mut tx).await?;
+    let deliveries = std::mem::take(&mut *locked(&running.deliveries));
+    webhooks::insert_all(&persistence.vault, &mut tx, &staged.tenants, &deliveries).await?;
+    persistence.commit(&mut saved, tx, staged).await?;
+    unfinished.1 = false;
     for entry in std::mem::take(&mut *locked(&running.audits)) {
         state.audit_committed(&entry);
     }
     for event in std::mem::take(&mut *locked(&running.events)) {
         let _ = state.events_tx.send(event);
     }
-    res
+    Ok(out)
+}
+
+async fn change(
+    state: &MgmtState,
+    persistence: &Persistence,
+    saved: OwnedMutexGuard<Saved>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let keep = |res: &Response| {
+        !matches!(
+            res.status(),
+            StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE
+        )
+    };
+    run_change(state, persistence, saved, next.run(req), keep)
+        .await
+        .unwrap_or_else(|e| unavailable(&e))
 }

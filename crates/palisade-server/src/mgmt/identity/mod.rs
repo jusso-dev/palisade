@@ -1365,6 +1365,7 @@ impl IdentityStore {
             part!(self.inner, "identity_link", links, |_, _| None),
             part!(self.inner, "sign_in_attempt", pending, |_, _| None),
             part_value!(self.inner, "directory_generation", directory_generation),
+            self.replay.part(),
         ]
     }
 

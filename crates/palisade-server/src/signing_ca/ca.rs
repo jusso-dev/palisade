@@ -606,7 +606,7 @@ pub struct CaStatusSummary {
 }
 
 /// Tenant-scoped CA state stored inside the signing CA engine.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantCaState {
     /// Operating mode.
     pub mode: CaMode,

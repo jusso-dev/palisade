@@ -53,6 +53,8 @@ use actions::{
 use incidents::IdSource;
 use model::CompiledRule;
 
+use crate::mgmt::tracked::{Part, Tenants, TouchMap, Tracked};
+
 /// Most pending automation audit records kept before the oldest are
 /// dropped (they are normally flushed after every request).
 pub const MAX_PENDING_AUDITS: usize = 10_000;
@@ -75,7 +77,11 @@ pub struct IngestSummary {
 /// One tenant's partition.
 #[derive(Debug)]
 struct Tenant {
+    /// The rules in effect: the built-in ones with `changed` applied.
     rules: BTreeMap<String, AlertRule>,
+    /// What the tenant changed: its own rules, its versions of built-in ones,
+    /// and `None` for a built-in rule it deleted.
+    changed: TouchMap<String, Option<AlertRule>>,
     engine: Engine,
     book: AlertBook,
     guard: Guardrails,
@@ -84,10 +90,8 @@ struct Tenant {
 impl Tenant {
     fn new(engine_config: EngineConfig, guard: GuardrailConfig) -> Self {
         let mut t = Self {
-            rules: builtin::builtin_rules()
-                .into_iter()
-                .map(|r| (r.id.clone(), r))
-                .collect(),
+            rules: BTreeMap::new(),
+            changed: TouchMap::default(),
             engine: Engine::new(engine_config),
             book: AlertBook::new(IdSource::Uuid7),
             guard: Guardrails::new(guard),
@@ -96,13 +100,37 @@ impl Tenant {
         t
     }
 
-    fn recompile(&mut self) {
-        let compiled: Vec<CompiledRule> = self
-            .rules
+    fn put_rule(&mut self, rule: AlertRule) {
+        self.changed.insert(rule.id.clone(), Some(rule));
+    }
+
+    fn compile(&mut self) -> Vec<CompiledRule> {
+        self.rules = builtin::builtin_rules()
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        for (id, rule) in &self.changed {
+            match rule {
+                Some(r) => self.rules.insert(id.clone(), r.clone()),
+                None => self.rules.remove(id),
+            };
+        }
+        self.rules
             .values()
             .filter_map(|r| r.compile().ok())
-            .collect();
+            .collect()
+    }
+
+    fn recompile(&mut self) {
+        let compiled = self.compile();
         self.engine.set_rules(compiled);
+    }
+
+    /// Rebuilds what is derived after a load from the database.
+    fn loaded(&mut self) {
+        let compiled = self.compile();
+        self.engine.loaded(compiled);
+        self.book.loaded();
     }
 
     fn compiled(&self, rule_id: &str) -> Option<&CompiledRule> {
@@ -113,10 +141,11 @@ impl Tenant {
 /// The alerting service: per-tenant rules, engines, alerts and incidents.
 #[derive(Debug)]
 pub struct AlertingService {
-    tenants: Mutex<BTreeMap<String, Tenant>>,
+    tenants: Tracked<BTreeMap<String, Tenant>>,
     engine_config: EngineConfig,
     guard_config: GuardrailConfig,
     dispatcher: Arc<dyn ActionDispatcher>,
+    /// Written to the audit log before the request that made them ends.
     pending_audits: Mutex<Vec<AutomationAudit>>,
 }
 
@@ -139,12 +168,62 @@ impl AlertingService {
         dispatcher: Arc<dyn ActionDispatcher>,
     ) -> Self {
         Self {
-            tenants: Mutex::new(BTreeMap::new()),
+            tenants: Tracked::default(),
             engine_config,
             guard_config,
             dispatcher,
             pending_audits: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        let tenants = || Tenants {
+            store: &self.tenants,
+            make: Box::new(|| Tenant::new(self.engine_config, self.guard_config)),
+            loaded: Tenant::loaded,
+        };
+        let mut parts = vec![
+            Part::per_tenant("alert_rule", tenants(), |t| &t.changed, |t| &mut t.changed),
+            Part::per_tenant(
+                "alert",
+                tenants(),
+                |t| &t.book.alerts,
+                |t| &mut t.book.alerts,
+            ),
+            Part::per_tenant(
+                "incident",
+                tenants(),
+                |t| &t.book.incidents,
+                |t| &mut t.book.incidents,
+            ),
+            Part::per_tenant(
+                "alert_window",
+                tenants(),
+                |t| &t.engine.windows,
+                |t| &mut t.engine.windows,
+            ),
+            Part::per_tenant(
+                "alert_sequence",
+                tenants(),
+                |t| &t.engine.sequences,
+                |t| &mut t.engine.sequences,
+            ),
+            Part::per_tenant(
+                "threat_score",
+                tenants(),
+                |t| &t.engine.scores,
+                |t| &mut t.engine.scores,
+            ),
+            Part::per_tenant(
+                "alert_action_limit",
+                tenants(),
+                |t| &t.guard.counters,
+                |t| &mut t.guard.counters,
+            ),
+        ];
+        parts.extend(self.dispatcher.parts());
+        parts
     }
 
     fn with_tenant<R>(&self, tenant_id: &str, f: impl FnOnce(&mut Tenant) -> R) -> R {
@@ -204,7 +283,8 @@ impl AlertingService {
     ) -> Result<Option<AlertRule>, RuleError> {
         rule.compile()?;
         Ok(self.with_tenant(tenant_id, |t| {
-            let prev = t.rules.insert(rule.id.clone(), rule);
+            let prev = t.rules.get(&rule.id).cloned();
+            t.put_rule(rule);
             t.recompile();
             prev
         }))
@@ -213,9 +293,14 @@ impl AlertingService {
     /// Deletes a rule. Returns it.
     pub fn delete_rule(&self, tenant_id: &str, id: &str) -> Option<AlertRule> {
         self.with_tenant(tenant_id, |t| {
-            let r = t.rules.remove(id);
+            let rule = t.rules.get(id).cloned()?;
+            if builtin::builtin_rules().iter().any(|b| b.id == id) {
+                t.changed.insert(id.to_owned(), None);
+            } else {
+                t.changed.remove(id);
+            }
             t.recompile();
-            r
+            Some(rule)
         })
     }
 
@@ -230,7 +315,7 @@ impl AlertingService {
         Ok(self.with_tenant(tenant_id, |t| {
             let ids = rules.iter().map(|r| r.id.clone()).collect();
             for r in rules {
-                t.rules.insert(r.id.clone(), r);
+                t.put_rule(r);
             }
             t.recompile();
             ids
@@ -302,6 +387,22 @@ impl AlertingService {
         summary
     }
 
+    /// Whether [`Self::tick`] has anything to do that others would see.
+    #[must_use]
+    pub(crate) fn tick_due(&self, tenant_id: &str, now_secs: i64) -> bool {
+        self.with_tenant(tenant_id, |t| {
+            t.book.is_due(now_secs, REMINDER_INTERVAL_SECS)
+        })
+    }
+
+    /// Drops windows, sequences, scores and counters whose time is over.
+    pub fn sweep(&self, tenant_id: &str, now_secs: i64) {
+        self.with_tenant(tenant_id, |t| {
+            t.engine.sweep();
+            t.guard.sweep(now_secs);
+        });
+    }
+
     /// Periodic work: auto-resolve quiet alerts, retry failed actions, drop
     /// expired engine state, and return alerts due a reminder.
     pub fn tick(&self, tenant_id: &str, now_secs: i64) -> Vec<String> {
@@ -309,8 +410,14 @@ impl AlertingService {
         let (due, audits) = self.with_tenant(tenant_id, |t| {
             t.book.auto_resolve(now_secs);
             t.engine.sweep();
+            t.guard.sweep(now_secs);
             let mut audits = Vec::new();
-            let ids: Vec<String> = t.book.alerts().map(|a| a.id.clone()).collect();
+            let ids: Vec<String> = t
+                .book
+                .alerts()
+                .filter(|a| a.has_retry_due(now_secs))
+                .map(|a| a.id.clone())
+                .collect();
             for id in ids {
                 let Some(alert) = t.book.alert(&id) else {
                     continue;
@@ -321,9 +428,7 @@ impl AlertingService {
                     continue;
                 };
                 for rec in &mut alert.actions {
-                    if rec.status == ActionStatus::Failed
-                        && rec.next_attempt_secs.is_some_and(|n| n <= now_secs)
-                    {
+                    if rec.is_due(now_secs) {
                         let req = request(tenant_id, &id, &rule_id, rec, &detection);
                         actions::attempt(rec, &req, dispatcher.as_ref(), &t.guard, now_secs);
                         audits.push(AutomationAudit::for_action(tenant_id, &id, &rule_id, rec));

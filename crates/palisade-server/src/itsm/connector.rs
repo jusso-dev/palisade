@@ -948,6 +948,24 @@ pub struct CompiledConnector {
     cutoff_secs: Option<i64>,
 }
 
+/// Stored as its definition (ADR 0023).
+impl Serialize for CompiledConnector {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.def.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CompiledConnector {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        ItsmConnector::deserialize(deserializer)?
+            .compile(&SsrfPolicy::default())
+            .map_err(|issues| {
+                let what: Vec<&str> = issues.iter().map(|i| i.path.as_str()).collect();
+                serde::de::Error::custom(format!("invalid connector: {}", what.join(", ")))
+            })
+    }
+}
+
 /// The operations a connector performs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
