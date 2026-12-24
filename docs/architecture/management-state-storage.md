@@ -135,16 +135,11 @@ own. `every_lock_in_a_store_is_classified` names them all with the reason.
   into memory.
 - **One change at a time.** Changes across the whole installation run in order.
 
-## The console is not connected to the fleet
+## Enrolled devices
 
-A separate piece of work: in a production server nothing fills the console's list of computers or its
-execution events, and starting a deployment in the console only records it. Enrolled devices, their
-events and the policy bundles they receive are handled by the enrolment service, which the management
-code does not call.
-
-When that is connected, computers and events should be read from the enrolment service's tables and
-not copied into management state. A deployment ring should publish its bundle in the transaction of
-the change that advances it.
+Computers, their events and the bundles they receive stay in the enrolment service's tables. The console
+reads them there, and a change publishes its bundles in its own transaction:
+[the console and enrolled devices](console-fleet.md).
 
 ## Tests
 

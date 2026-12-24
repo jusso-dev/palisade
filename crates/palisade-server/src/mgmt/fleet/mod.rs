@@ -5,6 +5,7 @@
 //! - [`publish`]: a change to groups, policies or deployments publishes the
 //!   signed bundles it implies, in its own transaction.
 //! - [`events`]: the console searches the events that agents uploaded.
+//! - [`files`]: the console lists the files that agents found.
 //! - [`routes`]: enrolment codes and actions on devices.
 //! - [`controller`]: moves deployments along as devices report.
 
@@ -22,6 +23,7 @@ use crate::enrol::EnrolService;
 pub(super) mod computers;
 mod controller;
 pub mod events;
+pub(crate) mod files;
 pub(super) mod mirror;
 pub(crate) mod publish;
 pub mod routes;

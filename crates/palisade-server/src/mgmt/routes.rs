@@ -9514,6 +9514,24 @@ async fn privacy_delete(
         Err(r) => return *r,
     };
 
+    // Events that agents uploaded are hash-chained evidence, which this
+    // cannot remove. Saying it did would be worse than refusing.
+    match state
+        .fleet_events_match(&principal.acting_tenant, &req.subject_kind, &req.subject_id)
+        .await
+    {
+        Ok(false) => {}
+        Ok(true) => {
+            return problem_resp(
+                StatusCode::CONFLICT,
+                "evidence-retained",
+                "Events cannot be erased",
+                "Events uploaded by enrolled computers name this subject. They are hash-chained evidence and are not erased. Nothing was deleted.",
+            );
+        }
+        Err(e) => return search_err_response(super::fleet::events::SearchError::Db(e)),
+    }
+
     // Serialize legal-hold evaluation and erasure so a concurrently created
     // hold cannot be bypassed mid-delete.
     let deletion = {

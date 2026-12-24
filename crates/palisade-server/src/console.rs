@@ -1369,7 +1369,7 @@ async fn console_files(
         &pql_query,
         &principal.permissions,
         state.now_secs(),
-        pages::collect_files(&state, tid),
+        pages::collect_files(&state, tid, pages::exact_hash(&pql_query)).await,
         pages::file_record,
     );
     html_response(

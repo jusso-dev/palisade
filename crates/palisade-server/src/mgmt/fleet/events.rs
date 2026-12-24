@@ -488,6 +488,39 @@ impl MgmtState {
         }
     }
 
+    /// Whether any uploaded event names a user or device, by name or ID.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot answer.
+    #[doc(hidden)]
+    pub async fn fleet_events_match(
+        &self,
+        tenant: &str,
+        kind: &str,
+        subject: &str,
+    ) -> Result<bool, DbError> {
+        let (Some(db), Ok(tenant)) = (self.event_db(), tenant.parse()) else {
+            return Ok(false);
+        };
+        let filter = if kind == "device" {
+            "lower(computer_name) = lower($3) OR device_id::text = lower($3)"
+        } else {
+            "lower(user_name) = lower($3) OR lower(user_sid) = lower($3)"
+        };
+        let mut tx = begin(&db, tenant).await?;
+        let (found,): (bool,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM ({COLUMNS}) ev WHERE {filter})"
+        )))
+        .bind(tenant)
+        .bind(0_i64)
+        .bind(subject)
+        .fetch_one(tx.conn())
+        .await?;
+        tx.commit().await?;
+        Ok(found)
+    }
+
     /// One event by its ID.
     ///
     /// # Errors

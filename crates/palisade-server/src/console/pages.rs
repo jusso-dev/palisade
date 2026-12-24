@@ -394,7 +394,7 @@ pub(super) async fn console_search(
             }
         }
         if can("file.view") {
-            for f in collect_files(&state, tid) {
+            for f in collect_files(&state, tid, exact_hash(&query)).await {
                 if has(&f.name) || has(&f.sha256) || has(&f.publisher) {
                     hits.push(SearchHit {
                         kind: "File".to_owned(),
@@ -1381,10 +1381,56 @@ const fn trust_label(t: TrustState) -> &'static str {
     }
 }
 
-/// Files the server knows: fleet inventory first, then files seen only in
-/// approval requests, with explicit hash list decisions applied to both.
-pub(super) fn collect_files(state: &MgmtState, tid: &str) -> Vec<FileRow> {
+/// `query`, if it is a whole SHA-256.
+pub(super) fn exact_hash(query: &str) -> Option<&str> {
+    let q = query.trim();
+    (q.len() == 64 && q.bytes().all(|b| b.is_ascii_hexdigit())).then_some(q)
+}
+
+/// Files the server knows: those on enrolled computers, newest first and at
+/// most [`MAX_FILES`](crate::mgmt::fleet::files::MAX_FILES), then files seen
+/// only in imports and approval requests, with explicit hash list decisions
+/// applied to all. With `hash`, only that file.
+pub(super) async fn collect_files(
+    state: &MgmtState,
+    tid: &str,
+    hash: Option<&str>,
+) -> Vec<FileRow> {
     let mut seen: BTreeMap<String, FileRow> = BTreeMap::new();
+    let found = state.fleet_files(tid, hash).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "the files on enrolled computers could not be read");
+        Vec::new()
+    });
+    for f in found {
+        let name = f
+            .path
+            .as_deref()
+            .and_then(|p| p.rsplit(['\\', '/']).next())
+            .map(str::to_owned)
+            .or(f.facts.file_name)
+            .unwrap_or_else(|| "Unknown".to_owned());
+        seen.insert(
+            f.sha256.clone(),
+            FileRow {
+                sha256: f.sha256,
+                name,
+                signed: f.facts.publisher.is_some(),
+                publisher: f.facts.publisher.unwrap_or_else(|| {
+                    if f.facts.signature == crate::apps::evidence::SignaturePresence::Signed {
+                        "Signed, not trusted".to_owned()
+                    } else {
+                        "Unsigned".to_owned()
+                    }
+                }),
+                product: f.facts.product_name.unwrap_or_default(),
+                version: f.facts.file_version.unwrap_or_default(),
+                first_seen: f.first_seen,
+                prevalence: f.computers,
+                global_state: trust_label(TrustState::Neutral).to_owned(),
+                reputation: "Not checked".to_owned(),
+            },
+        );
+    }
     let (inventory, _) = state.api_catalogue.search_inventory(
         tid,
         None,
@@ -1497,7 +1543,8 @@ pub(super) async fn console_file_detail(
         };
     let tid = &principal.acting_tenant;
     let sha = sha.to_ascii_lowercase();
-    let Some(file) = collect_files(&state, tid)
+    let Some(file) = collect_files(&state, tid, Some(&sha))
+        .await
         .into_iter()
         .find(|f| f.sha256 == sha)
     else {
@@ -1596,7 +1643,7 @@ pub(super) async fn console_publishers(
         ],
         parse_query_map(raw_q.as_deref()),
     );
-    let files = collect_files(&state, tid);
+    let files = collect_files(&state, tid, None).await;
     let mut rule_counts: BTreeMap<String, u64> = BTreeMap::new();
     for p in state.policies.list_policies(tid, false) {
         for r in state

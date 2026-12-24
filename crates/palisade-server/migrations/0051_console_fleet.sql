@@ -89,3 +89,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON palisade.console_publication TO palisade
 
 -- The console searches events by time across groups.
 CREATE INDEX agent_event_time_idx ON palisade.agent_event (tenant_id, event_micros DESC);
+
+-- The console lists the files agents identified, newest first, and where each is.
+CREATE INDEX file_identity_first_stored_idx
+    ON palisade.file_identity (tenant_id, first_stored_micros DESC);
+CREATE INDEX device_inventory_file_live_content_idx
+    ON palisade.device_inventory_file (tenant_id, sha256) WHERE removed_at IS NULL;

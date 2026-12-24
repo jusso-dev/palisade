@@ -733,6 +733,17 @@ async fn uploaded_events_can_be_searched_and_rules_place_computers() {
     ] {
         assert_eq!(search(query).await["total"], n, "{query}");
     }
+    // Privacy deletion asks this, and refuses: evidence is not erased.
+    let tenant = site.keys.tenant.0.to_string();
+    for (kind, subject, named) in [
+        ("device", "srv-01", true),
+        ("device", &*device.id.0.to_string(), true),
+        ("device", "srv-02", false),
+        ("user", "srv-01", false),
+    ] {
+        let found = live.state.fleet_events_match(&tenant, kind, subject).await;
+        assert_eq!(found.unwrap(), named, "{kind} {subject}");
+    }
     let stats = search("| stats count by decision").await;
     assert_eq!(stats["stats"].as_array().unwrap().len(), 2);
 

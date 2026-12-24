@@ -477,8 +477,9 @@ every replica ([design](../../docs/architecture/management-state-storage.md)). W
 section nothing is saved. The one thing kept in memory only is the console's own copy of execution
 events, with the SIEM stream and telemetry made from it; `serve` lists it as `not_stored` at startup.
 
-**The console does not show the enrolled fleet.** Its list of computers and its execution events stay
-empty in production, and starting a deployment records it without sending a policy to agents.
+**The console and enrolled devices** share groups, computers, events and policy when the
+configuration has `[database]`, `[enrol]` and `enrol.policy_key_file`
+([design and limits](../../docs/architecture/console-fleet.md)).
 
 Tracked in [#126](https://github.com/jusso-dev/palisade/issues/126) unless noted:
 `create-admin`, `backup` and `restore` subcommands (also
