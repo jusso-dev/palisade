@@ -350,17 +350,17 @@ async fn a_first_inventory_looks_each_file_up_by_its_digest() {
         .await
         .unwrap();
     let (_, tls) = enroll_test_device(&keys, admin, &keys.operator_token, group, 1).await;
-    let identities: Vec<_> = (0..300)
+    let identities: Vec<_> = (0..FILES)
         .map(|n| {
             let hash = format!("{n:064x}");
             json!({"sha256":hash,"trigger":"inventory","content":{"schema":"fileid.v1","library_version":"1.0.0","content_sha256":hash,
                 "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}}}})
         })
         .collect();
-    for part in identities.chunks(50) {
+    for part in identities.chunks(100) {
         let body = json!({"identities":part});
         let stored = post_agent(&tls, agent, "/v1/repo/identities", body).await;
-        assert_eq!(stored["stored"], 50);
+        assert_eq!(stored["stored"], 100);
     }
     for seq in 0..FILES / 1000 {
         let entries: Vec<_> = (seq * 1000..(seq + 1) * 1000)
@@ -404,13 +404,23 @@ async fn a_first_inventory_looks_each_file_up_by_its_digest() {
         .map(|h| u64::from_str_radix(&h[48..], 16).unwrap())
         .collect();
     reported.sort_unstable();
-    let outside: Vec<_> = (0..300).filter(|n| n % 3 != 0).collect();
+    let outside: Vec<_> = (0..FILES).filter(|n| n % 3 != 0).collect();
     assert_eq!(reported, outside);
     let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM palisade.propagation_pending")
         .fetch_one(&mut su)
         .await
         .unwrap();
-    assert_eq!(pending, i64::try_from(FILES).unwrap() - 300);
+    assert_eq!(pending, 0);
+    // Each step reads the files a few times. Reading them all for each batch
+    // of files would be many times more.
+    let read: i64 = sqlx::query_scalar(
+        "SELECT sum(pg_stat_get_tuples_returned(indexrelid))::bigint FROM pg_index
+         WHERE indrelid IN ('palisade.device_inventory_file'::regclass,'palisade.propagation_presence'::regclass)",
+    )
+    .fetch_one(&mut su)
+    .await
+    .unwrap();
+    assert!(read < i64::try_from(FILES * 20).unwrap(), "{read}");
     running.shutdown().await;
     db.close().await;
     std::fs::remove_dir_all(keys.dir).unwrap();

@@ -276,8 +276,11 @@ async fn resolve(
     let Ok(eval) = Evaluator::with_library(&policy, &sets) else {
         return Ok(());
     };
+    let mut resolved: Vec<Vec<u8>> = Vec::new();
     // A first inventory can bring tens of thousands of files here at once, in
-    // one transaction, so nothing below asks the database per file.
+    // one transaction, so nothing below asks the database per file. The queries
+    // look each file up in the order of an index by hash, for the reason given
+    // in `committed`: a plain join may read every file for each batch.
     for chunk in hashes.chunks(128) {
         let mut files = Vec::new();
         for row in crossed(tx, tenant, group, chunk, now).await? {
@@ -298,7 +301,7 @@ async fn resolve(
             facts.sha256 = Some(digest);
             files.push((row, digest, facts));
         }
-        let resolved: Vec<Vec<u8>> = files.iter().map(|(row, ..)| row.sha256.clone()).collect();
+        resolved.extend(files.iter().map(|(row, ..)| row.sha256.clone()));
         let mut spread = Vec::new();
         for (row, digest, facts) in files {
             if row.devices.len() != row.cohort.len()
@@ -333,13 +336,20 @@ async fn resolve(
                 .map(|(i, (raw, ..))| (raw.clone(), i))
                 .collect();
             let mut paths = sqlx::query_as::<_, (Vec<u8>, String, Option<bool>, Option<bool>)>(
-                "SELECT DISTINCT f.sha256,f.path,f.fixed_volume,f.user_writable FROM palisade.propagation_presence p
-                 JOIN palisade.device d ON (p.tenant_id,p.device_id)=(d.tenant_id,d.id)
-                 JOIN palisade.device_inventory_state s ON (d.tenant_id,d.id)=(s.tenant_id,s.device_id)
-                 JOIN palisade.device_inventory_file f ON (s.tenant_id,s.device_id,s.active_generation,p.sha256)=
-                     (f.tenant_id,f.device_id,f.generation,f.sha256)
-                 WHERE p.tenant_id=$1 AND d.group_id=$2 AND NOT d.revoked AND s.complete AND p.sha256=ANY($3)
-                   AND f.directly_reported AND f.removed_at IS NULL",
+                "SELECT DISTINCT h.sha256,f.path,f.fixed_volume,f.user_writable FROM unnest($3::bytea[]) h(sha256)
+                 CROSS JOIN LATERAL (
+                    SELECT p.device_id FROM palisade.propagation_presence p
+                    WHERE p.tenant_id=$1 AND p.sha256=h.sha256 ORDER BY p.since_micros
+                 ) p
+                 JOIN palisade.device d ON d.tenant_id=$1 AND d.id=p.device_id
+                 JOIN palisade.device_inventory_state s ON s.tenant_id=$1 AND s.device_id=d.id
+                 CROSS JOIN LATERAL (
+                    SELECT i.path,i.fixed_volume,i.user_writable FROM palisade.device_inventory_file i
+                    WHERE i.tenant_id=$1 AND i.device_id=d.id AND i.generation=s.active_generation
+                      AND i.sha256>=h.sha256 AND i.sha256<=h.sha256
+                      AND i.directly_reported AND i.removed_at IS NULL ORDER BY i.sha256
+                 ) f
+                 WHERE d.group_id=$2 AND NOT d.revoked AND s.complete",
             )
             .bind(uuid(tenant.0))
             .bind(uuid(group))
@@ -378,16 +388,16 @@ async fn resolve(
             .execute(tx.conn())
             .await?;
         }
-        if !resolved.is_empty() {
-            sqlx::query(
-                "DELETE FROM palisade.propagation_pending WHERE tenant_id=$1 AND group_id=$2 AND sha256=ANY($3)",
-            )
-            .bind(uuid(tenant.0))
-            .bind(uuid(group))
-            .bind(resolved)
-            .execute(tx.conn())
-            .await?;
-        }
+    }
+    if !resolved.is_empty() {
+        sqlx::query(
+            "DELETE FROM palisade.propagation_pending WHERE tenant_id=$1 AND group_id=$2 AND sha256=ANY($3)",
+        )
+        .bind(uuid(tenant.0))
+        .bind(uuid(group))
+        .bind(resolved)
+        .execute(tx.conn())
+        .await?;
     }
     Ok(())
 }
@@ -411,17 +421,25 @@ async fn crossed(
     now: Timestamp,
 ) -> Result<Vec<Crossed>, DbError> {
     Ok(sqlx::query_as(
-        "SELECT p.sha256,p.cohort,i.content,m.since,m.devices FROM palisade.propagation_pending p
-         JOIN palisade.file_identity i USING (tenant_id,sha256)
+        "SELECT h.sha256,p.cohort,i.content,m.since,m.devices FROM unnest($3::bytea[]) h(sha256)
+         CROSS JOIN LATERAL (
+            SELECT n.cohort FROM palisade.propagation_pending n
+            WHERE n.tenant_id=$1 AND n.sha256=h.sha256 AND n.group_id=$2 LIMIT 1
+         ) p
+         CROSS JOIN LATERAL (
+            SELECT n.content FROM palisade.file_identity n
+            WHERE n.tenant_id=$1 AND n.sha256=h.sha256 LIMIT 1
+         ) i
          CROSS JOIN LATERAL (
             SELECT coalesce(array_agg(q.since_micros ORDER BY q.since_micros,q.device_id),'{}') AS since,
                    coalesce(array_agg(q.device_id ORDER BY q.since_micros,q.device_id),'{}') AS devices
-            FROM palisade.propagation_presence q JOIN palisade.device d
-              ON (q.tenant_id,q.device_id)=(d.tenant_id,d.id)
-            WHERE q.tenant_id=$1 AND q.sha256=p.sha256 AND q.device_id=ANY(p.cohort)
-              AND q.since_micros BETWEEN $4 AND $5 AND d.group_id=$2 AND NOT d.revoked
-         ) m
-         WHERE p.tenant_id=$1 AND p.group_id=$2 AND p.sha256=ANY($3)",
+            FROM (
+                SELECT o.since_micros,o.device_id FROM palisade.propagation_presence o
+                WHERE o.tenant_id=$1 AND o.sha256=h.sha256 AND o.since_micros BETWEEN $4 AND $5
+                ORDER BY o.since_micros
+            ) q JOIN palisade.device d ON d.tenant_id=$1 AND d.id=q.device_id
+            WHERE q.device_id=ANY(p.cohort) AND d.group_id=$2 AND NOT d.revoked
+         ) m",
     )
     .bind(uuid(tenant.0))
     .bind(uuid(group))
