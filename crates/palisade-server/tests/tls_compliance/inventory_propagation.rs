@@ -336,7 +336,10 @@ async fn a_first_inventory_looks_each_file_up_by_its_digest() {
     pg_fixture::seed(&f, pg_fixture::id(1), uid(tenant.0), uid(group), "target").await;
     let (running, stack, _) =
         start_with_db(&config, Arc::new(MutableClock::new(now)), Some(&db)).await;
-    let policy = json!({"schema_version":"1.0.0","policy":{"id":group,"name":"Pilot","revision":1,"mode":"audit","rule_sets":[]},"rule_sets":[]});
+    // A rule by folder leaves every file open until its paths are read.
+    let policy = json!({"schema_version":"1.0.0","policy":{"id":group,"name":"Pilot","revision":1,"mode":"audit","rule_sets":[id(90)]},
+        "rule_sets":[{"id":id(90),"name":"Allow","kind":"allowlist","rules":[{"id":id(92),"name":"Tools","action":{"type":"allow"},
+        "object_types":["executable"],"match":{"criterion":{"field":"path.directory","operator":"starts_with","values":["C:\\tools\\"]}}}]}]});
     PgEnrolStore::new(db.clone())
         .publish(
             tenant,
@@ -347,9 +350,25 @@ async fn a_first_inventory_looks_each_file_up_by_its_digest() {
         .await
         .unwrap();
     let (_, tls) = enroll_test_device(&keys, admin, &keys.operator_token, group, 1).await;
+    let identities: Vec<_> = (0..300)
+        .map(|n| {
+            let hash = format!("{n:064x}");
+            json!({"sha256":hash,"trigger":"inventory","content":{"schema":"fileid.v1","library_version":"1.0.0","content_sha256":hash,
+                "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}}}})
+        })
+        .collect();
+    for part in identities.chunks(50) {
+        let body = json!({"identities":part});
+        let stored = post_agent(&tls, agent, "/v1/repo/identities", body).await;
+        assert_eq!(stored["stored"], 50);
+    }
     for seq in 0..FILES / 1000 {
         let entries: Vec<_> = (seq * 1000..(seq + 1) * 1000)
-            .map(|n| json!({"op":"present","path":format!("C:\\files\\{n}.exe"),"sha256":format!("{n:064x}"),"observed_at":now}))
+            .map(|n| {
+                let folder = if n % 3 == 0 { "tools" } else { "files" };
+                json!({"op":"present","path":format!("C:\\{folder}\\{n}.exe"),"sha256":format!("{n:064x}"),"observed_at":now,
+                    "fixed_volume":true,"user_writable":false})
+            })
             .collect();
         let last = (seq + 1) * 1000 == FILES;
         let batch = json!({"generation":1,"seq":seq + 1,"kind":{"type":"snapshot","final_batch":last},"entries":entries});
@@ -371,6 +390,27 @@ async fn a_first_inventory_looks_each_file_up_by_its_digest() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(lookups >= i64::try_from(FILES).unwrap(), "{lookups}");
+
+    // One copy is enough to count as spreading in a group this small, so every
+    // file whose identity is known was judged when the inventory completed.
+    let reported: Vec<String> = sqlx::query_scalar(
+        "SELECT alert->>'sha256' FROM palisade.propagation_alert WHERE alert->>'blocked'='false'",
+    )
+    .fetch_all(&mut su)
+    .await
+    .unwrap();
+    let mut reported: Vec<_> = reported
+        .iter()
+        .map(|h| u64::from_str_radix(&h[48..], 16).unwrap())
+        .collect();
+    reported.sort_unstable();
+    let outside: Vec<_> = (0..300).filter(|n| n % 3 != 0).collect();
+    assert_eq!(reported, outside);
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM palisade.propagation_pending")
+        .fetch_one(&mut su)
+        .await
+        .unwrap();
+    assert_eq!(pending, i64::try_from(FILES).unwrap() - 300);
     running.shutdown().await;
     db.close().await;
     std::fs::remove_dir_all(keys.dir).unwrap();

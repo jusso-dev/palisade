@@ -27,6 +27,7 @@ use palisade_proto::{
     events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7},
 };
 use sqlx::types::{Json, Uuid};
+use std::collections::HashMap;
 use tokio_stream::StreamExt;
 
 fn uuid(id: Uuid7) -> Uuid {
@@ -275,26 +276,19 @@ async fn resolve(
     let Ok(eval) = Evaluator::with_library(&policy, &sets) else {
         return Ok(());
     };
+    // A first inventory can bring tens of thousands of files here at once, in
+    // one transaction, so nothing below asks the database per file.
     for chunk in hashes.chunks(128) {
-        let rows: Vec<(Vec<u8>, Vec<Uuid>, String)> = sqlx::query_as(
-            "SELECT p.sha256,p.cohort,i.content FROM palisade.propagation_pending p
-             JOIN palisade.file_identity i USING (tenant_id,sha256)
-             WHERE p.tenant_id=$1 AND p.group_id=$2 AND p.sha256=ANY($3)",
-        )
-        .bind(uuid(tenant.0))
-        .bind(uuid(group))
-        .bind(chunk)
-        .fetch_all(tx.conn())
-        .await?;
-        let mut resolved = Vec::new();
-        for (raw, cohort, identity) in rows {
+        let mut files = Vec::new();
+        for row in crossed(tx, tenant, group, chunk, now).await? {
             let digest = Sha256Hex::from_bytes(
-                raw.as_slice()
+                row.sha256
+                    .as_slice()
                     .try_into()
                     .map_err(|_| DbError("invalid inventory digest".into()))?,
             );
             let content: IdentityContent =
-                serde_json::from_str(&identity).map_err(|e| DbError(e.to_string()))?;
+                serde_json::from_str(&row.content).map_err(|e| DbError(e.to_string()))?;
             let mut facts = FileFacts::from_content(&content);
             if content.sha256() != Some(digest)
                 || crate::recommend::draft::object_type(&facts).is_none()
@@ -302,28 +296,20 @@ async fn resolve(
                 continue;
             }
             facts.sha256 = Some(digest);
-            resolved.push(raw.clone());
-            let members: Vec<(i64,Uuid)> = sqlx::query_as(
-                "SELECT p.since_micros,p.device_id FROM palisade.propagation_presence p JOIN palisade.device d
-                 ON (p.tenant_id,p.device_id)=(d.tenant_id,d.id) WHERE p.tenant_id=$1 AND d.group_id=$2
-                 AND NOT d.revoked AND p.sha256=$3 AND p.device_id=ANY($4) AND since_micros BETWEEN $5 AND $6
-                 ORDER BY p.since_micros,p.device_id",
-            )
-            .bind(uuid(tenant.0))
-            .bind(uuid(group))
-            .bind(&raw)
-            .bind(&cohort)
-            .bind(window_start(now))
-            .bind(now.unix_micros())
-            .fetch_all(tx.conn())
-            .await?;
-            if members.len() != cohort.len()
-                || members.len() < usize::try_from(needed).unwrap_or(usize::MAX)
+            files.push((row, digest, facts));
+        }
+        let resolved: Vec<Vec<u8>> = files.iter().map(|(row, ..)| row.sha256.clone()).collect();
+        let mut spread = Vec::new();
+        for (row, digest, facts) in files {
+            if row.devices.len() != row.cohort.len()
+                || row.devices.len() < usize::try_from(needed).unwrap_or(usize::MAX)
             {
                 continue;
             }
-            let timeline = members
+            let timeline = row
+                .since
                 .into_iter()
+                .zip(row.devices)
                 .map(|(at, d)| {
                     Ok((
                         Timestamp::from_unix_micros(at)
@@ -332,46 +318,65 @@ async fn resolve(
                     ))
                 })
                 .collect::<Result<Vec<_>, DbError>>()?;
-            let mut decision = SightingDecision::new(&eval, &facts);
-            if !decision.complete {
-                let mut paths = sqlx::query_as::<_, (String, Option<bool>, Option<bool>)>(
-                    "SELECT f.path,f.fixed_volume,f.user_writable FROM palisade.propagation_presence p
-                     JOIN palisade.device d ON (p.tenant_id,p.device_id)=(d.tenant_id,d.id)
-                     JOIN palisade.device_inventory_state s ON (d.tenant_id,d.id)=(s.tenant_id,s.device_id)
-                     JOIN palisade.device_inventory_file f ON (s.tenant_id,s.device_id,s.active_generation,p.sha256)=
-                         (f.tenant_id,f.device_id,f.generation,f.sha256)
-                     WHERE p.tenant_id=$1 AND d.group_id=$2 AND NOT d.revoked AND s.complete AND p.sha256=$3
-                       AND f.directly_reported AND f.removed_at IS NULL",
-                )
-                .bind(uuid(tenant.0))
-                .bind(uuid(group))
-                .bind(&raw)
-                .fetch(tx.conn());
-                while let Some((path, fixed, writable)) = paths.try_next().await? {
-                    decision.observe(&eval, &facts, Some(&path), fixed, writable);
-                    if decision.complete {
-                        break;
-                    }
+            let decision = SightingDecision::new(&eval, &facts);
+            spread.push((row.sha256, digest, facts, timeline, decision));
+        }
+        let open: Vec<Vec<u8>> = spread
+            .iter()
+            .filter(|(.., decision)| !decision.complete)
+            .map(|(raw, ..)| raw.clone())
+            .collect();
+        if !open.is_empty() {
+            let at: HashMap<Vec<u8>, usize> = spread
+                .iter()
+                .enumerate()
+                .map(|(i, (raw, ..))| (raw.clone(), i))
+                .collect();
+            let mut paths = sqlx::query_as::<_, (Vec<u8>, String, Option<bool>, Option<bool>)>(
+                "SELECT DISTINCT f.sha256,f.path,f.fixed_volume,f.user_writable FROM palisade.propagation_presence p
+                 JOIN palisade.device d ON (p.tenant_id,p.device_id)=(d.tenant_id,d.id)
+                 JOIN palisade.device_inventory_state s ON (d.tenant_id,d.id)=(s.tenant_id,s.device_id)
+                 JOIN palisade.device_inventory_file f ON (s.tenant_id,s.device_id,s.active_generation,p.sha256)=
+                     (f.tenant_id,f.device_id,f.generation,f.sha256)
+                 WHERE p.tenant_id=$1 AND d.group_id=$2 AND NOT d.revoked AND s.complete AND p.sha256=ANY($3)
+                   AND f.directly_reported AND f.removed_at IS NULL",
+            )
+            .bind(uuid(tenant.0))
+            .bind(uuid(group))
+            .bind(&open)
+            .fetch(tx.conn());
+            while let Some((raw, path, fixed, writable)) = paths.try_next().await? {
+                if let Some((.., facts, _, decision)) =
+                    at.get(&raw).and_then(|&i| spread.get_mut(i))
+                    && !decision.complete
+                {
+                    decision.observe(&eval, facts, Some(&path), fixed, writable);
                 }
             }
-            if let Some(blocked) = classification(&eval, decision.result()) {
-                let alert = PropagationAlert {
+        }
+        let alerts: Vec<Json<PropagationAlert>> = spread
+            .into_iter()
+            .filter_map(|(_, sha256, _, timeline, decision)| {
+                Some(Json(PropagationAlert {
                     source: PropagationSource::CurrentInventory,
                     group,
-                    sha256: digest,
+                    sha256,
                     emitted_at: now,
-                    blocked,
+                    blocked: classification(&eval, decision.result())?,
                     timeline,
-                };
-                sqlx::query(
-                    "INSERT INTO palisade.propagation_alert (tenant_id,group_id,alert) VALUES ($1,$2,$3)",
-                )
-                .bind(uuid(tenant.0))
-                .bind(uuid(group))
-                .bind(Json(alert))
-                .execute(tx.conn())
-                .await?;
-            }
+                }))
+            })
+            .collect();
+        if !alerts.is_empty() {
+            sqlx::query(
+                "INSERT INTO palisade.propagation_alert (tenant_id,group_id,alert)
+                 SELECT $1,$2,a.alert FROM unnest($3::jsonb[]) WITH ORDINALITY a(alert,n) ORDER BY a.n",
+            )
+            .bind(uuid(tenant.0))
+            .bind(uuid(group))
+            .bind(alerts)
+            .execute(tx.conn())
+            .await?;
         }
         if !resolved.is_empty() {
             sqlx::query(
@@ -385,6 +390,46 @@ async fn resolve(
         }
     }
     Ok(())
+}
+
+/// A pending file whose identity is known, and which of its cohort still have
+/// it, oldest first.
+#[derive(sqlx::FromRow)]
+struct Crossed {
+    sha256: Vec<u8>,
+    cohort: Vec<Uuid>,
+    content: String,
+    since: Vec<i64>,
+    devices: Vec<Uuid>,
+}
+
+async fn crossed(
+    tx: &mut TenantTx,
+    tenant: TenantId,
+    group: Uuid7,
+    hashes: &[Vec<u8>],
+    now: Timestamp,
+) -> Result<Vec<Crossed>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT p.sha256,p.cohort,i.content,m.since,m.devices FROM palisade.propagation_pending p
+         JOIN palisade.file_identity i USING (tenant_id,sha256)
+         CROSS JOIN LATERAL (
+            SELECT coalesce(array_agg(q.since_micros ORDER BY q.since_micros,q.device_id),'{}') AS since,
+                   coalesce(array_agg(q.device_id ORDER BY q.since_micros,q.device_id),'{}') AS devices
+            FROM palisade.propagation_presence q JOIN palisade.device d
+              ON (q.tenant_id,q.device_id)=(d.tenant_id,d.id)
+            WHERE q.tenant_id=$1 AND q.sha256=p.sha256 AND q.device_id=ANY(p.cohort)
+              AND q.since_micros BETWEEN $4 AND $5 AND d.group_id=$2 AND NOT d.revoked
+         ) m
+         WHERE p.tenant_id=$1 AND p.group_id=$2 AND p.sha256=ANY($3)",
+    )
+    .bind(uuid(tenant.0))
+    .bind(uuid(group))
+    .bind(hashes)
+    .bind(window_start(now))
+    .bind(now.unix_micros())
+    .fetch_all(tx.conn())
+    .await?)
 }
 
 pub(super) async fn latest(
