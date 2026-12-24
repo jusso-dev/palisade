@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-91f34986.js";
+            window.path_to_searchindex_js = "../searchindex-0a403cfb.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-5cd3f32c.js"></script>
@@ -424,9 +424,13 @@ post-install verification scripts, see <a href="deployment.html">deployment.md</
 (#220, #222). Neither an administrator (<code>sc stop</code>, the Services console) nor the installer can stop
 it, so an upgrade, repair or removal fails and rolls back unless it carries a break-glass unlock
 token: a signed, time-limited token for this device, issued by the server (<code>palisade_proto::pki::unlock</code>).</p>
-<pre><code class="language-bat">msiexec /x Palisade-0.1.0-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
-msiexec /i Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
+<pre><code class="language-bat">copy Palisade-0.1.1-x64.msi C:\ProgramData\Palisade\data\update\
+msiexec /i C:\ProgramData\Palisade\data\update\Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
+msiexec /x C:\ProgramData\Palisade\data\update\Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
 </code></pre>
+<p>A computer that enforces its policy refuses an installer that no rule allows, with error 1625. The agent's
+<code>data\update</code> folder is always allowed: only administrators can write it. An installer there needs no rule
+of its own. With <code>PALISADE_DATA_DIR</code> set, it is the <code>update</code> folder in that directory.</p>
 <p>Before the services are stopped, a custom action runs the installed agent with its target hidden
 from the log: <code>palisade-agent --unlock-uninstall=&lt;token&gt;</code> for removal, deferred, as SYSTEM, and
 <code>--unlock-stop=&lt;token&gt;</code> for an upgrade or repair. The upgrade's action is immediate and runs before

@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-91f34986.js";
+            window.path_to_searchindex_js = "searchindex-0a403cfb.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-5cd3f32c.js"></script>
@@ -2525,8 +2525,11 @@ directory automatically.</p>
 <p>Once enrolled, tamper protection prevents stopping or removing the agent without a signed,
 time-limited break-glass <code>UNLOCK_TOKEN</code> for that device:</p>
 <ul>
-<li><strong>Upgrade</strong> (run from an elevated context):
-<pre><code class="language-bat">msiexec /i Palisade-0.2.0-x64.msi /qn /norestart ^
+<li><strong>Upgrade</strong> (run from an elevated context). Run the package from the agent's own folder: a computer
+that enforces its policy refuses it anywhere else (error 1625) unless a rule allows it. With
+<code>PALISADE_DATA_DIR</code> set, use the <code>update</code> folder in that directory.
+<pre><code class="language-bat">copy Palisade-0.2.0-x64.msi C:\ProgramData\Palisade\data\update\
+msiexec /i C:\ProgramData\Palisade\data\update\Palisade-0.2.0-x64.msi /qn /norestart ^
   /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" ^
   UNLOCK_TOKEN=&lt;stop-or-upgrade-token&gt;
 </code></pre>
@@ -15423,8 +15426,9 @@ Palisade without translation ambiguity.</p>
 </div>
 <h3 id="known-gaps"><a class="header" href="#known-gaps">Known gaps</a></h3>
 <ul>
-<li><strong>Tested on one system.</strong> Enrolment and enforcement were tested on Windows Server 2025 (x64). Windows 11 and ARM64 build and pass their automated tests, but nobody has run enforcement on them.</li>
+<li><strong>Tested on few systems.</strong> Enrolment and enforcement were tested on virtual machines with Windows Server 2025 (x64) and Windows 11 Enterprise 25H2 (x64 and ARM64). Other versions, physical hardware and large fleets were not.</li>
 <li><strong>Some rules only audit.</strong> Windows enforces rules by hash, publisher and path. It cannot enforce rules about the parent process, the command line, the user or the time of day. The computer's page says how many rules are not enforced, and <code>palisade-agent --status</code> lists each one with the reason. The optional driver that would cover them is not part of the installer.</li>
+<li><strong>A folder rule only works for a folder that ordinary users cannot write.</strong> Windows ignores it otherwise, and Palisade does not tell you. On Windows 11, everybody signed in can write to a new folder under <code>C:\</code>. Use <code>C:\Program Files</code>, or remove that permission.</li>
 <li><strong>A program allowed only by its SHA-256 hash can be blocked the first time it runs</strong> on a computer that has never seen the file. It is allowed a few seconds later, once the agent has read it.</li>
 <li><strong>Programs from the Windows vendor run from any folder</strong>, because Windows itself needs them. Use the recommended block rules for the ones that can be misused.</li>
 <li><strong>The first file scan takes hours.</strong> Until it ends, publisher rules only know the files seen so far. The scan uses little CPU, and stops while somebody works at the computer.</li>
@@ -20849,6 +20853,9 @@ so the same ones go first every time.</li>
 (<code>POST /api/v1/computers/{id}/unlock-token</code>, permission <code>computer.uninstall_token</code>, with a reason that is
 audited). The server signs it with the policy key. It names one computer and what it allows, works once,
 and expires after 4 hours. The agent checks it without the server.</p>
+<p>Windows itself also has to accept the new installer, and a computer that enforces refuses files that no rule
+allows. The native policy always allows the agent's <code>data\update</code> folder, which only administrators can
+write, so the installer is copied there and run from there. No policy has to change for an upgrade.</p>
 <h2 id="deployments"><a class="header" href="#deployments">Deployments</a></h2>
 <p><code>run_fleet_controller</code> looks at every deployment in progress every 10 seconds. It evaluates the active
 ring once all of the ring's reachable computers report the bundle they should run, or after 4 check-in
@@ -34528,9 +34535,13 @@ post-install verification scripts, see <a href="#enterprise-deployment">deployme
 (#220, #222). Neither an administrator (<code>sc stop</code>, the Services console) nor the installer can stop
 it, so an upgrade, repair or removal fails and rolls back unless it carries a break-glass unlock
 token: a signed, time-limited token for this device, issued by the server (<code>palisade_proto::pki::unlock</code>).</p>
-<pre><code class="language-bat">msiexec /x Palisade-0.1.0-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
-msiexec /i Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
+<pre><code class="language-bat">copy Palisade-0.1.1-x64.msi C:\ProgramData\Palisade\data\update\
+msiexec /i C:\ProgramData\Palisade\data\update\Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
+msiexec /x C:\ProgramData\Palisade\data\update\Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
 </code></pre>
+<p>A computer that enforces its policy refuses an installer that no rule allows, with error 1625. The agent's
+<code>data\update</code> folder is always allowed: only administrators can write it. An installer there needs no rule
+of its own. With <code>PALISADE_DATA_DIR</code> set, it is the <code>update</code> folder in that directory.</p>
 <p>Before the services are stopped, a custom action runs the installed agent with its target hidden
 from the log: <code>palisade-agent --unlock-uninstall=&lt;token&gt;</code> for removal, deferred, as SYSTEM, and
 <code>--unlock-stop=&lt;token&gt;</code> for an upgrade or repair. The upgrade's action is immediate and runs before

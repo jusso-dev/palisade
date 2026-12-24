@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-91f34986.js";
+            window.path_to_searchindex_js = "../../searchindex-0a403cfb.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-5cd3f32c.js"></script>
@@ -252,6 +252,9 @@ so the same ones go first every time.</li>
 (<code>POST /api/v1/computers/{id}/unlock-token</code>, permission <code>computer.uninstall_token</code>, with a reason that is
 audited). The server signs it with the policy key. It names one computer and what it allows, works once,
 and expires after 4 hours. The agent checks it without the server.</p>
+<p>Windows itself also has to accept the new installer, and a computer that enforces refuses files that no rule
+allows. The native policy always allows the agent's <code>data\update</code> folder, which only administrators can
+write, so the installer is copied there and run from there. No policy has to change for an upgrade.</p>
 <h2 id="deployments"><a class="header" href="#deployments">Deployments</a></h2>
 <p><code>run_fleet_controller</code> looks at every deployment in progress every 10 seconds. It evaluates the active
 ring once all of the ring's reachable computers report the bundle they should run, or after 4 check-in

@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-91f34986.js";
+            window.path_to_searchindex_js = "../searchindex-0a403cfb.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-5cd3f32c.js"></script>
@@ -312,8 +312,11 @@ directory automatically.</p>
 <p>Once enrolled, tamper protection prevents stopping or removing the agent without a signed,
 time-limited break-glass <code>UNLOCK_TOKEN</code> for that device:</p>
 <ul>
-<li><strong>Upgrade</strong> (run from an elevated context):
-<pre><code class="language-bat">msiexec /i Palisade-0.2.0-x64.msi /qn /norestart ^
+<li><strong>Upgrade</strong> (run from an elevated context). Run the package from the agent's own folder: a computer
+that enforces its policy refuses it anywhere else (error 1625) unless a rule allows it. With
+<code>PALISADE_DATA_DIR</code> set, use the <code>update</code> folder in that directory.
+<pre><code class="language-bat">copy Palisade-0.2.0-x64.msi C:\ProgramData\Palisade\data\update\
+msiexec /i C:\ProgramData\Palisade\data\update\Palisade-0.2.0-x64.msi /qn /norestart ^
   /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" ^
   UNLOCK_TOKEN=&lt;stop-or-upgrade-token&gt;
 </code></pre>
