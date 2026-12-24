@@ -41,7 +41,7 @@ mod connectivity;
 mod diagnostics;
 mod event_load;
 mod initial_learning;
-mod inventory_signing;
+pub(crate) mod inventory_signing;
 mod log_level;
 mod renewal;
 mod rotation;
@@ -3300,8 +3300,8 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
 
 #[tokio::test]
 async fn deregister_best_effort_notifies_server_and_never_blocks_offline() {
-    use super::deregister::{DeregisterOutcome, deregister_best_effort};
-    use crate::tamper::state::{OpenSession, Redeemed, StateStore};
+    use super::deregister::{DeregisterOutcome, authorize_uninstall, deregister_best_effort};
+    use crate::tamper::state::{DeviceRelease, OpenSession, Redeemed, StateStore};
     use palisade_proto::pki::unlock::Operation;
     use std::time::Duration;
 
@@ -3321,6 +3321,9 @@ async fn deregister_best_effort_notifies_server_and_never_blocks_offline() {
     )
     .await;
     assert_eq!(outcome, DeregisterOutcome::NotEnrolled);
+    let tamper_store = StateStore::in_dir(&dir, Box::new(machine.clone())).unwrap();
+    let authorized = |at| authorize_uninstall(&dir, Box::new(machine.clone()), &tamper_store, at);
+    assert_eq!(authorized(now()), Ok(()), "nobody could authorise it");
 
     // Enrol the device.
     let cfg = CommsConfig {
@@ -3343,7 +3346,7 @@ async fn deregister_best_effort_notifies_server_and_never_blocks_offline() {
     .unwrap();
 
     // 2. Without an active authorised uninstall session, deregistration is refused.
-    let tamper_store = StateStore::in_dir(&dir, Box::new(machine.clone())).unwrap();
+    assert!(authorized(now()).is_err());
     let outcome = deregister_best_effort(
         &dir,
         Box::new(machine.clone()),
@@ -3357,8 +3360,29 @@ async fn deregister_best_effort_notifies_server_and_never_blocks_offline() {
     assert_eq!(outcome, DeregisterOutcome::Unauthorized);
     assert_eq!(env.server.state.lock().unwrap().deregistered, 0);
 
-    // 3. Record an authorised uninstall session; online deregistration succeeds.
+    // The server's release of the device needs no session, while it lasts.
     let t_now = now();
+    let later = Timestamp::from_unix_micros(t_now.unix_micros() + 2_000_000).unwrap();
+    let release = |allow_without_token| {
+        tamper_store
+            .update(|s| {
+                s.release = Some(DeviceRelease {
+                    nonce: [9u8; 16],
+                    issued_at: t_now.unix_micros(),
+                    expires: later.unix_micros(),
+                    allow_without_token,
+                });
+                Ok::<_, std::io::Error>(())
+            })
+            .unwrap();
+    };
+    release(false);
+    assert!(authorized(t_now).is_err());
+    release(true);
+    assert_eq!(authorized(t_now), Ok(()));
+    assert!(authorized(later).is_err());
+
+    // 3. Record an authorised uninstall session; online deregistration succeeds.
     tamper_store
         .update(|s| {
             s.session = Some(OpenSession {

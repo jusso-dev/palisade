@@ -195,7 +195,9 @@ impl LkgStore {
     }
 
     /// Saves a new LKG generation atomically (temp file + sync + rename),
-    /// computing SHA-256 digests and pruning generations beyond 3.
+    /// computing SHA-256 digests and pruning generations beyond 3. One with
+    /// no units records that Palisade had no policy, and rolling back to it
+    /// removes what was deployed since.
     pub fn save_generation(
         &self,
         created_at_unix: i64,

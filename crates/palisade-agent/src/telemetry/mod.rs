@@ -65,6 +65,7 @@ pub(crate) fn evaluating_monitor(
     cache: Arc<crate::policy_cache::PolicyCache>,
     mode: Arc<crate::mode::ModeController>,
     decision_feed: Arc<crate::eventlog::ingest::EngineDecisionFeed>,
+    native_rules: Arc<crate::native::events::NativeRules>,
     inventory: Arc<crate::inventory::subsystem::InventorySubsystem>,
     exclusions: Arc<std::sync::Mutex<crate::perf::exclusions::Exclusions>>,
 ) -> (windows::EtwProcessMonitor, Arc<eval::ExecutionEvaluator>) {
@@ -96,6 +97,7 @@ pub(crate) fn evaluating_monitor(
         .with_inventory_observer(Arc::clone(&inventory) as Arc<dyn eval::InventoryObserver>)
         .with_user_folders(Arc::new(crate::platform::windows::user_folder_resolver()))
         .with_decision_feed(decision_feed)
+        .with_native_rules(native_rules)
         // Enable built-in elevated-hijack & search-order DLL audit defaults on the
         // live ETW image-load path (#104). Operator-configured host-scoped DLL rules
         // and COM audit rules from policy bundles are deferred to a follow-up once

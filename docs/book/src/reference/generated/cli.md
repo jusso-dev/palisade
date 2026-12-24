@@ -223,6 +223,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token> | --unlock-downgrade=<token>
        palisade-agent --deregister-uninstall | --purge-data
+       palisade-agent --remove-native-policy
        palisade-agent --status [--json] | --show-config [--json] [--config <path>]
        palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config <path>]
@@ -273,6 +274,11 @@ Modes:
   --purge-data       Run by the installer, as SYSTEM, on uninstall when
                      KEEPDATA=1 is not set: remove %ProgramData%\Palisade
                      contents without traversing symlinks. Windows only.
+  --remove-native-policy
+                     Windows, as an administrator: remove every OS-native
+                     policy Palisade deployed, and no other. Works while
+                     the service is stopped; a running one deploys its
+                     policy again unless policy.native is off.
   --status           Print the agent's health from its last check (every
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).

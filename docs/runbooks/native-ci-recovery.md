@@ -68,7 +68,8 @@ Use this procedure when an unsigned code integrity policy stops Windows from boo
    - Inspect `<OSVOL>\Windows\System32\CodeIntegrity\CiPolicies\Active\` and move or delete only the offending Palisade `{<POLICY-GUID>}.cip` file(s).
    - If using the legacy single-policy format, delete `<OSVOL>\Windows\System32\CodeIntegrity\SiPolicy.p7b`.
    - **Do NOT delete OS inbox policy files** (such as the inbox vulnerable driver blocklist `{D2BDA982-CCF6-4344-AC5B-0B44427B6816}`).
-4. **Reboot** normally into Windows. Verify the Palisade agent records the recovery event and rolls forward to a verified Last-Known-Good (LKG) policy.
+4. **Keep the agent from deploying the policy again:** add `native = "off"` under `[policy]` in `<OSVOL>\ProgramData\Palisade\agent.toml`. Without it, a running agent puts a deleted policy back within a minute.
+5. **Reboot** normally into Windows. Publish a corrected policy, or the same one in `audit`, then remove the line and restart the agent. [If a policy locks you out](../dev/windows.md#if-a-policy-locks-you-out) lists the less drastic ways back.
 
 ---
 
@@ -190,7 +191,7 @@ After recovering the endpoint, capture diagnostics before re-enabling enforcemen
    reg export "HKLM\SYSTEM\CurrentControlSet\Control\CI" ci-registry.reg /y
    ```
 3. Run `pal native ci inspect <file.cip> --json` on the offending policy and attach the pre-deployment `pal native lint` output to the incident ticket.
-4. Check the agent's 3-generation LKG directory (`<agent-data>\native-lkg\lkg-index.json`) to confirm whether the dead-man rollback timer or Option 10 audit fallback fired.
+4. Check the agent's 3-generation LKG directory (`%ProgramData%\Palisade\data\native\lkg\lkg-index.json`) to confirm whether the dead-man rollback timer or Option 10 audit fallback fired.
 
 ---
 

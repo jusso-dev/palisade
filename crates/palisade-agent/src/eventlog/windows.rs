@@ -88,6 +88,7 @@ impl Collection {
         config: crate::config::EventLogConfig,
         uploader: Arc<dyn Uploader>,
         intake: Intake,
+        native_rules: Arc<crate::native::events::NativeRules>,
     ) -> io::Result<Self> {
         let state_path = path.with_file_name("channel-state.json");
         Self::apply_channel_config(&state_path, &config);
@@ -98,7 +99,8 @@ impl Collection {
         let tamper_sink = Arc::new(crate::pipeline::intake::TamperPipelineSink::new(intake));
         let mut ingest = Ingest::new()
             .map_err(io::Error::other)?
-            .with_tamper_sink(tamper_sink);
+            .with_tamper_sink(tamper_sink)
+            .with_native_rules(native_rules);
         ingest.set_keep_os_duplicates(config.keep_os_duplicates);
         Ok(Self {
             state_path,
@@ -236,6 +238,15 @@ impl Collection {
         self.next_scan = Instant::now();
     }
 
+    /// Whether the code integrity log is subscribed to, and the subscription
+    /// has not failed.
+    fn reads_code_integrity(&self) -> bool {
+        self.active.iter().any(|(name, live)| {
+            super::spec_for(name).is_some_and(|s| s.source == super::Source::CodeIntegrity)
+                && lock(&live.state).failed.is_none()
+        })
+    }
+
     fn refresh(&mut self) -> io::Result<Option<String>> {
         let now = Instant::now();
         if now < self.next_scan {
@@ -320,6 +331,7 @@ pub(crate) struct Runtime {
     process_tree:
         Arc<std::sync::OnceLock<Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>>>,
     decision_feed: Arc<EngineDecisionFeed>,
+    native_rules: Arc<crate::native::events::NativeRules>,
     inner: Option<Collection>,
     next: Instant,
     status: Option<String>,
@@ -334,6 +346,7 @@ impl Runtime {
             std::sync::OnceLock<Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>>,
         >,
         decision_feed: Arc<EngineDecisionFeed>,
+        native_rules: Arc<crate::native::events::NativeRules>,
     ) -> Self {
         Self {
             config,
@@ -342,6 +355,7 @@ impl Runtime {
             intake,
             process_tree,
             decision_feed,
+            native_rules,
             inner: None,
             next: Instant::now(),
             status: None,
@@ -356,7 +370,26 @@ impl Runtime {
         }
         Ok(())
     }
+    /// Moves records on, and says whether the log with the OS's own decisions
+    /// is read: only then does the evaluator leave those decisions to it.
     pub(crate) fn pump(
+        &mut self,
+        pipeline: &mut Pipeline,
+        utc: i64,
+        mono: u64,
+        stopping: impl Fn() -> bool,
+    ) -> io::Result<Option<String>> {
+        let result = self.pump_records(pipeline, utc, mono, stopping);
+        let reads = result.is_ok()
+            && self
+                .inner
+                .as_ref()
+                .is_some_and(Collection::reads_code_integrity);
+        self.native_rules.set_collecting(reads);
+        result
+    }
+
+    fn pump_records(
         &mut self,
         pipeline: &mut Pipeline,
         utc: i64,
@@ -375,6 +408,7 @@ impl Runtime {
                 settings,
                 Arc::clone(&self.uploader),
                 self.intake.clone(),
+                Arc::clone(&self.native_rules),
             )?);
         }
         let c = self
@@ -428,6 +462,12 @@ impl Runtime {
     }
 }
 
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.native_rules.set_collecting(false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,6 +492,7 @@ mod tests {
             },
             Arc::new(LiveEventUploader::new()),
             intake,
+            Arc::default(),
         )
         .unwrap();
         let prefix = format!("Palisade-{}-Missing", std::process::id());

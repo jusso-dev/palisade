@@ -152,6 +152,8 @@ pub struct EventPipeline<C> {
     process_tree: Arc<OnceLock<Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>>>,
     #[cfg(windows)]
     decision_feed: Arc<crate::eventlog::ingest::EngineDecisionFeed>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    native_rules: Arc<crate::native::events::NativeRules>,
     local_sink: Option<Arc<dyn LocalEventSink>>,
     spool_protector: Option<Arc<dyn Protector>>,
     first_seen_ever_full: bool,
@@ -199,6 +201,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             process_tree: Arc::new(OnceLock::new()),
             #[cfg(windows)]
             decision_feed: Arc::new(crate::eventlog::ingest::EngineDecisionFeed::default()),
+            native_rules: Arc::default(),
             local_sink: None,
             spool_protector: None,
             first_seen_ever_full: false,
@@ -353,6 +356,14 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
         tree: Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>,
     ) {
         let _ = self.process_tree.set(tree);
+    }
+
+    /// The attribution of OS decisions to the policy the agent deployed (#90).
+    /// The native policy subsystem fills it.
+    #[cfg(windows)]
+    #[must_use]
+    pub(crate) fn native_rules(&self) -> Arc<crate::native::events::NativeRules> {
+        Arc::clone(&self.native_rules)
     }
 
     /// Returns the bounded feed into which [`crate::telemetry::eval::ExecutionEvaluator`]
@@ -1257,6 +1268,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                             self.intake(),
                             Arc::clone(&self.process_tree),
                             Arc::clone(&self.decision_feed),
+                            Arc::clone(&self.native_rules),
                         )
                     });
             if !recovery.damaged.is_empty() {

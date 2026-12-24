@@ -215,9 +215,30 @@ impl Default for TamperConfig {
     }
 }
 
+/// Whether the agent deploys the policy to the operating system (ADR 0002).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeEnforcement {
+    /// It does, wherever the OS can load a policy without a restart.
+    #[default]
+    Auto,
+    /// It does not, and removes what it deployed: nothing is blocked.
+    Off,
+}
+
+/// Shortest trial of an enforcing OS-native policy.
+pub const MIN_NATIVE_SOAK_SECS: u32 = 120;
+/// Longest trial of an enforcing OS-native policy.
+pub const MAX_NATIVE_SOAK_SECS: u32 = 24 * 60 * 60;
+
 /// Boot-time policy-cache settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PolicyConfig {
+    /// Whether the policy is deployed to the operating system.
+    pub native: NativeEnforcement,
+    /// Seconds a new enforcing OS-native policy has to show that the device
+    /// still works before the previous one comes back.
+    pub native_soak_secs: u32,
     /// Installed enforcement strategy for emergency recovery.
     pub enforcement_strategy: crate::policy_cache::Enforcement,
     /// Requested signature policy. Release agents retain enforce without a signed group opt-in.
@@ -231,6 +252,8 @@ pub struct PolicyConfig {
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
+            native: NativeEnforcement::Auto,
+            native_soak_secs: 30 * 60,
             enforcement_strategy: Default::default(),
             signature_mode: Default::default(),
             reverify_interval_secs: 15 * 60,
@@ -559,6 +582,10 @@ pub struct InventoryLayer {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyLayer {
+    /// Whether the policy is deployed to the operating system.
+    pub native: Option<NativeEnforcement>,
+    /// Seconds a new enforcing OS-native policy has to prove itself.
+    pub native_soak_secs: Option<u32>,
     /// The pre-execution enforcement strategy installed on this device.
     pub enforcement_strategy: Option<crate::policy_cache::Enforcement>,
     /// Requested signature policy.
@@ -665,6 +692,14 @@ impl ConfigLayer {
             }
         }
         if let Some(policy) = &self.policy {
+            if let Some(native) = policy.native {
+                config.policy.native = native;
+                set("policy.native");
+            }
+            if let Some(secs) = policy.native_soak_secs {
+                config.policy.native_soak_secs = secs;
+                set("policy.native_soak_secs");
+            }
             if let Some(strategy) = policy.enforcement_strategy {
                 config.policy.enforcement_strategy = strategy;
                 set("policy.enforcement_strategy");
@@ -787,6 +822,15 @@ impl AgentConfig {
             return Err(ConfigError::new(ConfigErrorKind::Invalid {
                 field: "policy.stale_after_secs",
                 message: "must be positive".to_owned(),
+            }));
+        }
+        if !(MIN_NATIVE_SOAK_SECS..=MAX_NATIVE_SOAK_SECS).contains(&self.policy.native_soak_secs) {
+            return Err(ConfigError::new(ConfigErrorKind::Invalid {
+                field: "policy.native_soak_secs",
+                message: format!(
+                    "must be {MIN_NATIVE_SOAK_SECS} to {MAX_NATIVE_SOAK_SECS}, got {}",
+                    self.policy.native_soak_secs
+                ),
             }));
         }
         if self.policy.reverify_interval_secs == 0 {
@@ -1199,6 +1243,12 @@ mod tests {
             }
         );
         assert!(AgentConfig::from_toml("[policy]\nreverify_interval_secs = 0").is_err());
+        assert_eq!(cfg.policy.native, NativeEnforcement::Auto);
+        let off =
+            AgentConfig::from_toml("[policy]\nnative = 'off'\nnative_soak_secs = 300").unwrap();
+        assert_eq!(off.policy.native, NativeEnforcement::Off);
+        assert_eq!(off.policy.native_soak_secs, 300);
+        assert!(AgentConfig::from_toml("[policy]\nnative_soak_secs = 30").is_err());
     }
 
     #[test]

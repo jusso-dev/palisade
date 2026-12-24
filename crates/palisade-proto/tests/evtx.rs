@@ -140,7 +140,8 @@ fn native_companions_keep_both_reported_tbs_hashes_without_creating_a_discovery_
         assert_eq!(r.fields.get(k).unwrap(), v);
     }
     let result = evtx::import(bytes, &MappingSet::builtin().unwrap(), Limits::DEFAULT).unwrap();
-    assert!(result.items.is_empty() && result.skipped == 23 && result.rejected_total == 16);
+    // Each companion belongs to the 3033 before it, so only the 3085s are skipped.
+    assert!(result.items.is_empty() && result.skipped == 7 && result.rejected_total == 16);
     assert!(
         result
             .rejected

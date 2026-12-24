@@ -398,6 +398,11 @@ fn file_sources(base: &LoadedConfig) -> Vec<&'static str> {
     };
     check(c.offline != d.offline, "offline");
     check(c.telemetry_level != d.telemetry_level, "telemetry_level");
+    check(c.policy.native != d.policy.native, "policy.native");
+    check(
+        c.policy.native_soak_secs != d.policy.native_soak_secs,
+        "policy.native_soak_secs",
+    );
     check(
         c.policy.enforcement_strategy != d.policy.enforcement_strategy,
         "policy.enforcement_strategy",
@@ -535,6 +540,11 @@ impl Effective {
         let rows: Vec<(&'static str, String)> = vec![
             ("offline", c.offline.to_string()),
             ("telemetry_level", format!("{:?}", c.telemetry_level)),
+            ("policy.native", format!("{:?}", c.policy.native)),
+            (
+                "policy.native_soak_secs",
+                c.policy.native_soak_secs.to_string(),
+            ),
             (
                 "policy.enforcement_strategy",
                 format!("{:?}", c.policy.enforcement_strategy),

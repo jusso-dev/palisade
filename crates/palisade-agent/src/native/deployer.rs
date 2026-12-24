@@ -3,19 +3,22 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use palisade_core::Guid;
-use palisade_core::codeintegrity::{RuleOption, is_inbox_policy_guid, is_reserved_policy_guid};
+use palisade_core::codeintegrity::{
+    RuleOption, VersionEx, is_inbox_policy_guid, is_reserved_policy_guid,
+};
 use palisade_policy::native::ci::bin::{compile_cip, decompile_cip, inspect_cip};
 use palisade_policy::native::ci::multi::{LEGACY_POLICY_FILENAME, MultiPolicyPlan, PolicyUnit};
 use palisade_policy::native::lint::{LintContext, LintReport, lint_plan};
 use serde::{Deserialize, Serialize};
 
+use crate::native::compile::is_marked;
 use crate::native::reconcile::{
     ActivePolicySnapshot, ObservedPolicy, ReconciliationReport, reconcile_plan,
 };
@@ -93,6 +96,15 @@ pub struct ApplyOutcome {
     pub requires_reboot: bool,
 }
 
+/// A plan that passed every check and only has to be activated
+/// ([`NativeDeployer::prepare`]).
+#[derive(Clone, Debug)]
+pub struct PreparedPlan {
+    lint_report: LintReport,
+    before: ActivePolicySnapshot,
+    units: Vec<StagedBinaryUnit>,
+}
+
 /// Error returned by [`NativeDeployBackend`] or [`NativeDeployer`] (#89, #91).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeployError {
@@ -106,12 +118,20 @@ pub enum DeployError {
     },
     /// Attempted to remove a protected OS inbox/system policy (hard guard, #89).
     InboxPolicyRemovalForbidden(Guid),
+    /// Attempted to remove a policy Palisade did not create.
+    ForeignPolicyRemovalForbidden(Guid),
     /// Attempted to delete a signed base policy directly without the #85 retirement sequence.
     SignedDirectRemovalForbidden(Guid),
     /// Binary compilation of a unit failed.
     CompileFailed(String),
     /// Staging or OS activation failed (triggers automatic rollback to LKG).
     BackendFailed(String),
+    /// The OS may or may not apply the new policy: it could not be asked, or
+    /// neither the activation nor the rollback went through. The caller has to
+    /// treat the policy as deployed, and as unproven.
+    Unsettled(String),
+    /// The agent's own record of its deployments could not be written.
+    StateNotSaved(String),
     /// LKG store or rollback failed.
     Rollback(RollbackError),
 }
@@ -132,6 +152,11 @@ impl fmt::Display for DeployError {
                 "hard guard: refusing to remove inbox/system policy {}",
                 g.to_braced_upper()
             ),
+            Self::ForeignPolicyRemovalForbidden(g) => write!(
+                f,
+                "hard guard: refusing to remove policy {}, which Palisade did not create",
+                g.to_braced_upper()
+            ),
             Self::SignedDirectRemovalForbidden(g) => write!(
                 f,
                 "refusing direct deletion of signed base policy {}; use the signed retirement sequence first",
@@ -139,6 +164,12 @@ impl fmt::Display for DeployError {
             ),
             Self::CompileFailed(msg) => write!(f, "binary policy compilation failed: {msg}"),
             Self::BackendFailed(msg) => write!(f, "native deployment backend failed: {msg}"),
+            Self::Unsettled(msg) => {
+                write!(f, "it is not known which native policy the OS applies: {msg}")
+            }
+            Self::StateNotSaved(msg) => {
+                write!(f, "the native policy state cannot be saved: {msg}")
+            }
             Self::Rollback(e) => write!(f, "rollback failed: {e}"),
         }
     }
@@ -172,6 +203,27 @@ pub trait NativeDeployBackend {
 
     /// Reads the raw binary bytes currently staged on disk for `policy_id`, if any.
     fn read_staged_bytes(&self, policy_id: Guid) -> Result<Option<(String, Vec<u8>)>, DeployError>;
+}
+
+impl<B: NativeDeployBackend + ?Sized> NativeDeployBackend for Arc<B> {
+    fn capabilities(&self) -> DeployCaps {
+        (**self).capabilities()
+    }
+    fn stage_unit(&self, unit: &StagedBinaryUnit) -> Result<(), DeployError> {
+        (**self).stage_unit(unit)
+    }
+    fn remove_unit(&self, policy_id: Guid, allow_signed_direct: bool) -> Result<(), DeployError> {
+        (**self).remove_unit(policy_id, allow_signed_direct)
+    }
+    fn activate_refresh(&self) -> Result<(), DeployError> {
+        (**self).activate_refresh()
+    }
+    fn observe_active(&self, now_unix: i64) -> Result<ActivePolicySnapshot, DeployError> {
+        (**self).observe_active(now_unix)
+    }
+    fn read_staged_bytes(&self, policy_id: Guid) -> Result<Option<(String, Vec<u8>)>, DeployError> {
+        (**self).read_staged_bytes(policy_id)
+    }
 }
 
 /// Cross-platform filesystem staging backend writing atomically into
@@ -304,7 +356,7 @@ impl NativeDeployBackend for FilesystemDeployBackend {
             observed.push(ObservedPolicy {
                 policy_id: fp.policy_id,
                 base_policy_id: fp.base_policy_id,
-                friendly_name: pol.friendly_name,
+                friendly_name: pol.friendly_name.clone(),
                 version: fp.version,
                 is_system_policy: is_inbox_policy_guid(fp.policy_id),
                 is_signed: fp.is_signed_envelope,
@@ -314,6 +366,7 @@ impl NativeDeployBackend for FilesystemDeployBackend {
                 is_effective: true,
                 raw_sha256: fp.raw_sha256,
                 status: 0,
+                is_owned: is_marked(&pol),
             });
         };
 
@@ -523,6 +576,7 @@ impl NativeDeployBackend for InMemoryDeployBackend {
                 is_effective: true,
                 raw_sha256,
                 status: 0,
+                is_owned: true,
             });
         }
         Ok(ActivePolicySnapshot::from_observed(
@@ -554,6 +608,8 @@ pub struct NativeDeployer<B: NativeDeployBackend> {
     emergency_mode: bool,
     safe_mode_policy: SafeModePolicy,
     deadman_soak_secs: u64,
+    owned: BTreeSet<Guid>,
+    known_good: bool,
 }
 
 impl<B: NativeDeployBackend> NativeDeployer<B> {
@@ -566,7 +622,33 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
             emergency_mode: false,
             safe_mode_policy: SafeModePolicy::KeepNativePolicy,
             deadman_soak_secs: crate::native::rollback::DEFAULT_DEADMAN_SOAK_SECS,
+            owned: BTreeSet::new(),
+            known_good: true,
         }
+    }
+
+    /// Names policies Palisade deployed, by the agent's own record. A policy
+    /// whose file is gone can still be active until the next restart, and
+    /// then only this record says whose it is.
+    pub fn set_owned(&mut self, owned: BTreeSet<Guid>) {
+        self.owned = owned;
+    }
+
+    /// Whether what is deployed now is worth rolling back to. While it is
+    /// not (a deployment still in its soak), [`Self::apply_plan`] keeps the
+    /// last snapshot rather than taking one of an unproven policy.
+    pub fn set_known_good(&mut self, known_good: bool) {
+        self.known_good = known_good;
+    }
+
+    /// Whether Palisade made `policy`. Nothing else is ever snapshotted,
+    /// replaced or removed.
+    #[must_use]
+    pub fn owns(&self, policy: &ObservedPolicy) -> bool {
+        !policy.is_system_policy
+            && !is_inbox_policy_guid(policy.policy_id)
+            && !is_reserved_policy_guid(policy.policy_id)
+            && (policy.is_owned || self.owned.contains(&policy.policy_id))
     }
 
     /// Sets the ADR 0018 emergency-mode lock flag. When `true`, all mutations
@@ -603,17 +685,8 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
         &self.lkg
     }
 
-    /// Transactionally applies `plan` (#89, #91):
-    /// 1. Enforces the ADR 0018 emergency-mode invariant.
-    /// 2. Runs the `NAT001`–`NAT2xx` pre-deploy linter (blocking on `Error`
-    ///    unless a valid [`SignedLintOverride`] is supplied AND no non-overridable
-    ///    errors are present).
-    /// 3. Snapshots currently active Palisade units into the 3-gen LKG store.
-    /// 4. Compiles and stages all units (using `prebuilt_binaries` when signed
-    ///    artifacts are supplied by the server).
-    /// 5. Activates via `backend.activate_refresh()`; on any failure, rolls back
-    ///    immediately to the captured LKG snapshot.
-    /// 6. Reconciles observed state and arms the dead-man rollback timer.
+    /// Transactionally applies `plan` (#89, #91): [`Self::prepare`], then
+    /// [`Self::commit`].
     pub fn apply_plan(
         &self,
         plan: &MultiPolicyPlan,
@@ -622,6 +695,29 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
         lint_override: Option<&SignedLintOverride>,
         now_unix: i64,
     ) -> Result<ApplyOutcome, DeployError> {
+        let prepared = self.prepare(plan, lint_ctx, prebuilt_binaries, lint_override, now_unix)?;
+        self.commit(plan, prepared, now_unix)
+    }
+
+    /// Everything a deployment of `plan` needs before the OS changes, so the
+    /// caller can record it first:
+    /// 1. Enforces the ADR 0018 emergency-mode invariant.
+    /// 2. Runs the `NAT001`–`NAT2xx` pre-deploy linter (blocking on `Error`
+    ///    unless a valid [`SignedLintOverride`] is supplied AND no non-overridable
+    ///    errors are present).
+    /// 3. Snapshots currently active Palisade units into the 3-gen LKG store.
+    /// 4. Compiles all units (using `prebuilt_binaries` when signed artifacts
+    ///    are supplied by the server).
+    ///
+    /// An error leaves the OS as it was.
+    pub fn prepare(
+        &self,
+        plan: &MultiPolicyPlan,
+        lint_ctx: &LintContext,
+        prebuilt_binaries: &BTreeMap<Guid, Vec<u8>>,
+        lint_override: Option<&SignedLintOverride>,
+        now_unix: i64,
+    ) -> Result<PreparedPlan, DeployError> {
         if self.emergency_mode {
             return Err(DeployError::EmergencyModeLocked);
         }
@@ -638,34 +734,30 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
             }
         }
 
-        // 2. Snapshot current active non-system units into 3-gen LKG before touching anything
+        // 2. Snapshot Palisade's active units into the LKG store before
+        // touching anything. A snapshot with none is kept too: rolling back
+        // to it removes this deployment.
         let before_snap = self.backend.observe_active(now_unix)?;
-        let mut lkg_payloads = Vec::new();
-        for obs in &before_snap.policies {
-            if obs.is_system_policy || is_inbox_policy_guid(obs.policy_id) {
-                continue;
+        if self.known_good || self.lkg.list_generations()?.is_empty() {
+            let mut lkg_payloads = Vec::new();
+            for obs in before_snap.policies.iter().filter(|p| self.owns(p)) {
+                if let Some((filename, bytes)) = self.backend.read_staged_bytes(obs.policy_id)? {
+                    lkg_payloads.push((
+                        LkgUnitRecord {
+                            policy_id: obs.policy_id,
+                            base_policy_id: obs.base_policy_id,
+                            version: obs.version,
+                            filename,
+                            signed: obs.is_signed,
+                            sha256: sha256_lower(&bytes),
+                            roll_forward_filename: None,
+                        },
+                        bytes,
+                    ));
+                }
             }
-            if let Some((filename, bytes)) = self.backend.read_staged_bytes(obs.policy_id)? {
-                lkg_payloads.push((
-                    LkgUnitRecord {
-                        policy_id: obs.policy_id,
-                        base_policy_id: obs.base_policy_id,
-                        version: obs.version,
-                        filename,
-                        signed: obs.is_signed,
-                        sha256: sha256_lower(&bytes),
-                        roll_forward_filename: None,
-                    },
-                    bytes,
-                ));
-            }
-        }
-        let had_lkg = if !lkg_payloads.is_empty() {
             self.lkg.save_generation(now_unix, &lkg_payloads, None)?;
-            true
-        } else {
-            false
-        };
+        }
 
         // 3. Compile all units up front before mutating the host
         let mut staged_units = Vec::with_capacity(plan.units.len());
@@ -684,36 +776,61 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
             });
         }
 
-        // 4. Stage & activate; roll back automatically on any failure
-        let mut staged_ids = Vec::new();
+        Ok(PreparedPlan {
+            lint_report,
+            before: before_snap,
+            units: staged_units,
+        })
+    }
+
+    /// Stages and activates a [`PreparedPlan`], retires Palisade's units
+    /// `plan` no longer has, reconciles what the OS then reports and arms the
+    /// dead-man rollback timer. A failed activation is rolled back to the LKG
+    /// snapshot at once.
+    ///
+    /// # Errors
+    ///
+    /// [`DeployError::Unsettled`] if the policy may be active all the same.
+    /// After any other error the LKG snapshot is.
+    pub fn commit(
+        &self,
+        plan: &MultiPolicyPlan,
+        prepared: PreparedPlan,
+        now_unix: i64,
+    ) -> Result<ApplyOutcome, DeployError> {
+        if self.emergency_mode {
+            return Err(DeployError::EmergencyModeLocked);
+        }
+        let PreparedPlan {
+            lint_report,
+            before,
+            units,
+        } = prepared;
+        let wanted: BTreeSet<Guid> = units.iter().map(|u| u.policy_id).collect();
         let stage_res: Result<(), DeployError> = (|| {
-            for su in &staged_units {
+            for (su, unit) in units.iter().zip(&plan.units) {
+                self.make_way(&before, su.policy_id, unit.policy.version)?;
                 self.backend.stage_unit(su)?;
-                staged_ids.push(su.policy_id);
             }
             self.backend.activate_refresh()?;
-            Ok(())
+            self.retire(&before, &wanted)
         })();
 
         if let Err(err) = stage_res {
-            if had_lkg {
-                let _ = self.rollback_to_latest_lkg(
-                    RollbackTrigger::ActivationFailed {
-                        reason: err.to_string(),
-                    },
-                    now_unix,
-                );
-            } else {
-                // Clean up newly staged units if no prior LKG existed
-                for pid in staged_ids {
-                    let _ = self.backend.remove_unit(pid, true);
-                }
+            // A unit staged for the first time is not in the snapshot, so the
+            // rollback has to be told it is Palisade's.
+            if let Err(rollback) = self.restore_lkg(&wanted, now_unix) {
+                return Err(DeployError::Unsettled(format!(
+                    "{err}; rolling back failed too: {rollback}"
+                )));
             }
             return Err(err);
         }
 
-        // 5. Reconcile post-deploy observed state & arm dead-man switch
-        let after_snap = self.backend.observe_active(now_unix)?;
+        let after_snap = self
+            .backend
+            .observe_active(now_unix)
+            .map_err(|e| DeployError::Unsettled(e.to_string()))?;
         let reconciliation = reconcile_plan(plan, &after_snap);
         let any_enforce = plan
             .units
@@ -723,7 +840,7 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
             DeadManRollbackTimer::arm(now_unix, self.deadman_soak_secs, any_enforce);
 
         Ok(ApplyOutcome {
-            applied_units: staged_units.len(),
+            applied_units: units.len(),
             lint_report,
             reconciliation,
             deadman_timer,
@@ -746,10 +863,22 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
         Ok(decision)
     }
 
-    /// Restores the latest verified LKG generation and refreshes the OS (#91).
+    /// Restores the latest verified LKG generation, removes Palisade's units
+    /// that are not in it, and refreshes the OS (#91). Returns how many units
+    /// were restored.
     pub fn rollback_to_latest_lkg(
         &self,
         _trigger: RollbackTrigger,
+        now_unix: i64,
+    ) -> Result<usize, DeployError> {
+        self.restore_lkg(&BTreeSet::new(), now_unix)
+    }
+
+    /// [`Self::rollback_to_latest_lkg`], also treating `also_owned` as
+    /// Palisade's.
+    fn restore_lkg(
+        &self,
+        also_owned: &BTreeSet<Guid>,
         now_unix: i64,
     ) -> Result<usize, DeployError> {
         if self.emergency_mode {
@@ -768,24 +897,113 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
                 LkgStore::verify_signed_rollback_safety(&u.record, active_v)?;
             }
         }
-        for u in &units {
-            self.backend.stage_unit(&StagedBinaryUnit {
-                policy_id: u.record.policy_id,
-                base_policy_id: u.record.base_policy_id,
-                filename: u.record.filename.clone(),
-                signed: u.record.signed,
-                bytes: u.bytes.clone(),
-            })?;
+        // Remove first: a policy that blocks something keeps blocking it
+        // while another is added beside it.
+        let restored: BTreeSet<Guid> = units.iter().map(|u| u.record.policy_id).collect();
+        for p in &current.policies {
+            if !restored.contains(&p.policy_id)
+                && (self.owns(p) || (also_owned.contains(&p.policy_id) && !p.is_system_policy))
+            {
+                self.backend.remove_unit(p.policy_id, true)?;
+            }
         }
-        self.backend.activate_refresh()?;
+        for u in &units {
+            self.make_way(&current, u.record.policy_id, u.record.version)?;
+        }
+        let activate = || -> Result<(), DeployError> {
+            for u in &units {
+                self.backend.stage_unit(&StagedBinaryUnit {
+                    policy_id: u.record.policy_id,
+                    base_policy_id: u.record.base_policy_id,
+                    filename: u.record.filename.clone(),
+                    signed: u.record.signed,
+                    bytes: u.bytes.clone(),
+                })?;
+            }
+            self.backend.activate_refresh()
+        };
+        if activate().is_err() {
+            // Whatever keeps the snapshot from coming back, the policy that is
+            // being rolled back has to go. It may be gone already.
+            for u in &units {
+                let _ = self.backend.remove_unit(u.record.policy_id, false);
+            }
+            activate()?;
+        }
         Ok(units.len())
     }
 
-    /// Removes a non-inbox policy unit, enforcing ADR 0018 emergency lock and
-    /// the inbox-policy hard guard (#89).
+    /// Removes the policy `id` in `current` if it is newer than `version`,
+    /// which is about to be activated: the OS does not replace a policy by an
+    /// older version of itself.
+    pub(crate) fn make_way(
+        &self,
+        current: &ActivePolicySnapshot,
+        id: Guid,
+        version: VersionEx,
+    ) -> Result<(), DeployError> {
+        let newer = current
+            .policies
+            .iter()
+            .any(|p| p.policy_id == id && !p.is_system_policy && p.version > version);
+        if newer {
+            self.backend.remove_unit(id, false)?;
+        }
+        Ok(())
+    }
+
+    /// Removes Palisade's units in `before` that are not `wanted`.
+    fn retire(
+        &self,
+        before: &ActivePolicySnapshot,
+        wanted: &BTreeSet<Guid>,
+    ) -> Result<(), DeployError> {
+        for p in &before.policies {
+            if self.owns(p) && !wanted.contains(&p.policy_id) {
+                self.backend.remove_unit(p.policy_id, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes every policy Palisade deployed and nothing else. Returns the
+    /// ones removed.
+    pub fn remove_owned(&self, now_unix: i64) -> Result<Vec<Guid>, DeployError> {
+        if self.emergency_mode {
+            return Err(DeployError::EmergencyModeLocked);
+        }
+        let mut removed = Vec::new();
+        for p in &self.backend.observe_active(now_unix)?.policies {
+            if self.owns(p) {
+                self.backend.remove_unit(p.policy_id, false)?;
+                removed.push(p.policy_id);
+            }
+        }
+        if !removed.is_empty() {
+            self.backend.activate_refresh()?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes one policy unit, enforcing the ADR 0018 emergency lock and
+    /// the guards on inbox policies (#89) and on ones Palisade did not
+    /// create.
     pub fn remove_policy(&self, policy_id: Guid) -> Result<(), DeployError> {
         if self.emergency_mode {
             return Err(DeployError::EmergencyModeLocked);
+        }
+        if is_inbox_policy_guid(policy_id) || is_reserved_policy_guid(policy_id) {
+            return Err(DeployError::InboxPolicyRemovalForbidden(policy_id));
+        }
+        let observed = self.backend.observe_active(0)?;
+        if let Some(p) = observed.policies.iter().find(|p| p.policy_id == policy_id)
+            && !self.owns(p)
+        {
+            return Err(if p.is_system_policy {
+                DeployError::InboxPolicyRemovalForbidden(policy_id)
+            } else {
+                DeployError::ForeignPolicyRemovalForbidden(policy_id)
+            });
         }
         self.backend.remove_unit(policy_id, false)?;
         self.backend.activate_refresh()?;
@@ -841,6 +1059,7 @@ mod tests {
     fn healthy_plan(ver: VersionEx, mode: Mode) -> MultiPolicyPlan {
         let gid = deterministic_guid("dep-base");
         let mut pol = CiPolicy::new_base(gid, "Deploy Base");
+        crate::native::compile::mark(&mut pol);
         pol.version = ver;
         pol.options.insert(RuleOption::EnabledUmci);
         pol.options.insert(RuleOption::EnabledUnsignedPolicy);
@@ -973,6 +1192,7 @@ mod tests {
             is_effective: true,
             raw_sha256: String::new(),
             status: 0,
+            is_owned: false,
         });
         let mut deployer = NativeDeployer::new(backend, LkgStore::new(&dir));
 

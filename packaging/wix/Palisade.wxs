@@ -427,10 +427,13 @@
 
     <!-- Stop, downgrade and uninstall protection (#220, #222, #57).
          - UnlockForUninstall: deferred as SYSTEM, Return="check", HideTarget.
-         - DeregisterOnUninstall: deferred as SYSTEM, Return="ignore", runs
-           right after UnlockForUninstall and before StopServices to send a
-           best-effort authenticated deregistration notice when online; never
-           blocks an authorised offline uninstall.
+         - DeregisterOnUninstall: deferred as SYSTEM, Return="check", runs
+           right after UnlockForUninstall and before StopServices. It fails if
+           the uninstall is not authorised (a token, or the server's release)
+           or the OS-native policy cannot be removed: an enforcing policy must
+           not outlive the agent that manages it. The deregistration notice it
+           then sends is best effort and never blocks an authorised offline
+           uninstall.
          - PurgeDataOnUninstall: deferred as SYSTEM, Return="ignore", runs
            after StopServices and before RemoveFiles when KEEPDATA is not "1".
          - AuthorizeDowngrade: immediate, before InstallInitialize, Return="check",
@@ -441,7 +444,7 @@
     <SetProperty Action="UnlockTokenFromAllowUninstall" Id="UNLOCK_TOKEN" Value="[ALLOW_UNINSTALL]" After="AppSearch" Sequence="execute" Condition="NOT UNLOCK_TOKEN AND ALLOW_UNINSTALL" />
     <CustomAction Id="UnlockForUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-uninstall=[UNLOCK_TOKEN]" />
-    <CustomAction Id="DeregisterOnUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="ignore"
+    <CustomAction Id="DeregisterOnUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --deregister-uninstall" />
     <CustomAction Id="PurgeDataOnUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="ignore"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --purge-data" />

@@ -1,12 +1,25 @@
-//! Agent-side OS-native policy deployment, 3-generation Last-Known-Good (LKG)
-//! store, dead-man switch rollback, ADR 0018 emergency invariant, and endpoint
-//! drift reconciliation (#88, #89, #91).
+//! Agent-side OS-native policy enforcement: compiling the active policy for the
+//! device, deployment, 3-generation Last-Known-Good (LKG) store, dead-man
+//! switch rollback, ADR 0018 emergency invariant, drift repair and event
+//! attribution (#88, #89, #90, #91).
+//!
+//! [`subsystem`] drives it; [`enforcer`] decides what to do next.
 
 #![forbid(unsafe_code)]
 
+pub mod compile;
 pub mod deployer;
+pub mod enforcer;
+pub mod events;
+mod lock;
 pub mod reconcile;
+mod relax;
+pub mod resolve;
 pub mod rollback;
+pub mod subsystem;
+pub mod tool;
+#[cfg(windows)]
+pub mod windows;
 
 pub use deployer::{
     ApplyOutcome, DeployCaps, DeployError, FilesystemDeployBackend, InMemoryDeployBackend,

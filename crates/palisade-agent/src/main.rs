@@ -67,6 +67,13 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         #[cfg(windows)]
+        Mode::RemoveNativePolicy => palisade_agent::native::windows::run_remove(),
+        #[cfg(not(windows))]
+        Mode::RemoveNativePolicy => {
+            eprintln!("palisade-agent: --remove-native-policy is only available on Windows");
+            ExitCode::FAILURE
+        }
+        #[cfg(windows)]
         Mode::PurgeData => palisade_agent::bootstrap::run_purge_data(),
         #[cfg(not(windows))]
         Mode::PurgeData => {
@@ -352,9 +359,11 @@ fn enrol_cmd(args: &cli::Args) -> ExitCode {
 
 /// `--status`: prints the health snapshot.
 fn status(json: bool) -> ExitCode {
-    use palisade_agent::{admin, health};
-    let snapshot = match health::data_dir(|k| std::env::var(k).ok()) {
-        Some(dir) => match health::read_snapshot(&dir) {
+    use palisade_agent::{admin, health, native::subsystem};
+    let dir = health::data_dir(|k| std::env::var(k).ok());
+    let native = dir.as_deref().and_then(subsystem::read_status);
+    let snapshot = match &dir {
+        Some(dir) => match health::read_snapshot(dir) {
             Ok(s) => s,
             Err(e) => {
                 // A JSON decoding error can quote the rejected field verbatim.
@@ -369,12 +378,16 @@ fn status(json: bool) -> ExitCode {
     };
     let (text, code) = admin::status_text(snapshot.as_ref(), admin::now_micros());
     if json {
-        println!(
-            "{}",
-            serde_json::json!({ "exit_code": code, "snapshot": snapshot })
-        );
+        let mut out = serde_json::json!({ "exit_code": code, "snapshot": snapshot });
+        if let Some(native) = native {
+            out["native_policy"] = serde_json::json!(native);
+        }
+        println!("{out}");
     } else {
         print!("{text}");
+        if let Some(native) = &native {
+            print!("{}", subsystem::status_text(native));
+        }
     }
     ExitCode::from(code)
 }
