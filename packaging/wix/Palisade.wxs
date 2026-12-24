@@ -428,11 +428,12 @@
     <!-- Stop, downgrade and uninstall protection (#220, #222, #57).
          - UnlockForUninstall: deferred as SYSTEM, Return="check", HideTarget.
          - DeregisterOnUninstall: deferred as SYSTEM, Return="check", runs
-           right after UnlockForUninstall and before StopServices. It removes
-           the OS-native policy, and fails only if that fails: an enforcing
-           policy must not outlive the agent that manages it. The
-           deregistration notice it then sends is best effort and never blocks
-           an authorised offline uninstall.
+           right after UnlockForUninstall and before StopServices. It fails if
+           the uninstall is not authorised (a token, or the server's release)
+           or the OS-native policy cannot be removed: an enforcing policy must
+           not outlive the agent that manages it. The deregistration notice it
+           then sends is best effort and never blocks an authorised offline
+           uninstall.
          - PurgeDataOnUninstall: deferred as SYSTEM, Return="ignore", runs
            after StopServices and before RemoveFiles when KEEPDATA is not "1".
          - AuthorizeDowngrade: immediate, before InstallInitialize, Return="check",

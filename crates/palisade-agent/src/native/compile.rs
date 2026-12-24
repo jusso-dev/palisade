@@ -12,8 +12,14 @@
 //!   content or its publisher's name. The kernel knows a program by the hash
 //!   of its signed image or by a certificate. [`FileResolver`] looks at the
 //!   files on this device to turn the one into the other.
-//! - **What happens to everything else.** `unknown` decides whether the policy
-//!   is an allowlist, or lets unknown files run.
+//! - **Where a rule's folders are.** The kernel knows `%OSDRIVE%`, `%WINDIR%`
+//!   and `%SYSTEM32%`. Any other folder variable that is the same for every
+//!   user, such as `%PROGRAMFILES%`, is replaced by the folders it stands for
+//!   on this device. One that differs by user is reported.
+//! - **What happens to everything else.** A catch-all rule or `unknown` decides
+//!   whether the policy is an allowlist, or lets unknown files run. The kernel
+//!   has one default for every user-mode file, so a catch-all for only some
+//!   files is reported and never widened.
 //!
 //! Nothing is dropped silently: every rule the native policy does not hold is
 //! in [`NativePolicy::unenforced`] with the reason, and every setting it can
@@ -25,6 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_core::codeintegrity::RuleOption;
 use palisade_core::{Mode, ObjectType, RuleId, ScriptKind};
+use palisade_policy::decision::RuleRef;
+use palisade_policy::facts::{PathVariable, PathVariables};
 use palisade_policy::mode::{DeviceState, object_mode};
 use palisade_policy::model::{
     Action, ActionKind, Criterion, DriverBootPolicy, EnforcementOverride, Field, FieldClass,
@@ -41,10 +49,12 @@ use palisade_policy::native::ci::multi::{
     RULE_NOT_ENFORCED, map_palisade_version,
 };
 use palisade_policy::native::ci::translate::{
-    EmptyFileIdentityStore, FileIdentityRecord, InMemoryFileIdentityStore, NativeLevel,
-    SpecificFileNameLevel, TargetProfile, TranslateOptions, TranslationProfile, translate_policy,
+    EmptyFileIdentityStore, FileIdentityRecord, FileIdentityStore as _, InMemoryFileIdentityStore,
+    NativeLevel, SpecificFileNameLevel, TargetProfile, TranslateOptions, TranslationProfile,
+    translate_policy,
 };
 use palisade_policy::native::simulate::{SimulatedFile, simulate_single_policy};
+use palisade_policy::precedence::{Candidate, Precedence as _, Resolver, Spec, Verdict};
 use palisade_policy::scope::ScopeLibrary;
 use palisade_policy::unknown::baseline::is_system_baseline;
 use serde::{Deserialize, Serialize};
@@ -59,6 +69,9 @@ const MARK_KEY: &str = "Policy";
 const MARK_NAME: &str = "Owner";
 /// Its value.
 const MARK_VALUE: &str = "palisade-agent";
+
+/// Starts the ID of each rule for one of Palisade's own programs.
+pub(crate) const OWN_HASH_PREFIX: &str = "ID_ALLOW_PALISADE_HASH_";
 
 /// Most rules one rule with nested `any` groups is split into.
 const MAX_BRANCHES: usize = 256;
@@ -126,9 +139,18 @@ impl Unenforced {
 pub struct MatchedFile {
     /// Its identity, for hash rules.
     pub record: FileIdentityRecord,
-    /// TBS hash of the certificate a signer rule for it is anchored to, if
-    /// the OS supports one for its signature.
-    pub signer_root: Option<String>,
+    /// For each signature the rule matches, the TBS hash of the certificate a
+    /// signer rule is anchored to. Empty if the OS supports none for them.
+    pub signer_roots: Vec<String>,
+}
+
+/// The files on the device that a rule matches, as far as they are known.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Matches {
+    /// The files.
+    pub files: Vec<MatchedFile>,
+    /// There are more than the native policy takes for one rule.
+    pub capped: bool,
 }
 
 /// Finds the files a rule names among those the device has.
@@ -138,7 +160,13 @@ pub trait FileResolver {
 
     /// The files `tree` matches, evaluated as the agent's own engine does, so
     /// a signature counts only if the policy trusts it.
-    fn matching(&self, action: ActionKind, tree: &Match) -> Vec<MatchedFile>;
+    fn matching(&self, action: ActionKind, tree: &Match) -> Matches;
+
+    /// Whether every file asked about was looked at. If not, the same
+    /// questions have more complete answers later.
+    fn is_complete(&self) -> bool {
+        true
+    }
 }
 
 /// Knows no files.
@@ -149,8 +177,8 @@ impl FileResolver for NoFiles {
     fn by_content(&self, _: &str) -> Option<FileIdentityRecord> {
         None
     }
-    fn matching(&self, _: ActionKind, _: &Match) -> Vec<MatchedFile> {
-        Vec::new()
+    fn matching(&self, _: ActionKind, _: &Match) -> Matches {
+        Matches::default()
     }
 }
 
@@ -181,6 +209,8 @@ pub struct Inputs<'a> {
     pub essential: &'a [SimulatedFile],
     /// The device's files.
     pub files: &'a dyn FileResolver,
+    /// The device's folders.
+    pub variables: &'a PathVariables,
 }
 
 impl std::fmt::Debug for Inputs<'_> {
@@ -203,6 +233,14 @@ pub struct NativePolicy {
     pub unenforced: Vec<Unenforced>,
     /// Settings it can only approximate.
     pub notes: Vec<String>,
+    /// The kinds of file it stops when no rule allows them.
+    pub default_deny: Vec<ObjectType>,
+    /// Some files its rules may mean were not looked at yet.
+    pub incomplete: bool,
+    /// Content hashes that rules name and the policy leaves out, because it
+    /// has the hash of the program's image instead. The kernel never compares
+    /// a program with the hash of its content.
+    pub as_images: BTreeSet<String>,
     /// Digest of what it says. Two compilations that say the same have the
     /// same digest, whenever they ran.
     pub digest: String,
@@ -245,10 +283,19 @@ pub fn compile(inputs: &Inputs<'_>) -> Result<NativePolicy, PlanError> {
     let mut unenforced = Vec::new();
 
     let mut prepared = prepare(inputs, &mut unenforced);
-    let unknown = unknown_files(policy, prepared.default_allow, &mut notes);
-    let drivers = mode_of(ObjectType::Driver) == Mode::Enforce
-        && policy.unknown.driver_boot_policy == DriverBootPolicy::Enforce
-        && unknown == Unknown::Block;
+    let scripts = script_types().all(|t| mode_of(t) == Mode::Enforce) || !enforcing;
+    let packaged = mode_of(ObjectType::PackagedApp) == Mode::Enforce || !enforcing;
+    let boot_drivers = mode_of(ObjectType::Driver) == Mode::Enforce
+        && policy.unknown.driver_boot_policy == DriverBootPolicy::Enforce;
+    // The kinds of file the one default of the native policy decides on.
+    let mut kinds = vec![ObjectType::Executable, ObjectType::Library];
+    kinds.extend(script_types().filter(|_| scripts));
+    kinds.extend(packaged.then_some(ObjectType::PackagedApp));
+    kinds.extend(boot_drivers.then_some(ObjectType::Driver));
+    let default = catch_all(inputs.document, &kinds);
+    let unknown = unknown_files(policy, default.verdict, &kinds, &mut notes);
+    unenforced.extend(default.unheld(unknown));
+    let drivers = boot_drivers && unknown == Unknown::Block;
     if enforcing && !drivers {
         notes.push(
             "drivers no rule denies are not blocked: the policy audits unknown drivers at boot \
@@ -269,8 +316,8 @@ pub fn compile(inputs: &Inputs<'_>) -> Result<NativePolicy, PlanError> {
                 &FinishOptions {
                     unknown,
                     drivers,
-                    scripts: script_types().all(|t| mode_of(t) == Mode::Enforce) || !enforcing,
-                    packaged: mode_of(ObjectType::PackagedApp) == Mode::Enforce || !enforcing,
+                    scripts,
+                    packaged,
                     own: inputs.own,
                 },
             );
@@ -309,6 +356,14 @@ pub fn compile(inputs: &Inputs<'_>) -> Result<NativePolicy, PlanError> {
         unenforced.sort_by(|a, b| (&a.rule_id, &a.reason).cmp(&(&b.rule_id, &b.reason)));
         unenforced.dedup();
 
+        let incomplete = !inputs.files.is_complete();
+        if incomplete {
+            notes.push(
+                "not every file its rules may mean was looked at yet; the policy grows until \
+                 all were"
+                    .to_owned(),
+            );
+        }
         let mut digest = Vec::new();
         for unit in &plan.units {
             digest.extend(
@@ -320,6 +375,13 @@ pub fn compile(inputs: &Inputs<'_>) -> Result<NativePolicy, PlanError> {
             enforcing,
             unenforced,
             notes,
+            default_deny: if unknown == Unknown::Block {
+                kinds
+            } else {
+                Vec::new()
+            },
+            incomplete,
+            as_images: std::mem::take(&mut prepared.as_images),
             digest: sha256_lower(&digest),
         });
     }
@@ -338,6 +400,17 @@ fn unenforced_rule(rule: &Rule, reason: String) -> Unenforced {
 /// Why a rule waits for a file.
 const NOT_SEEN: &str = "no file it matches has been seen on this device yet, and the native \
      policy needs the file's certificate or hash; it is added when one is seen";
+
+/// Why some files of a rule are left out.
+const TOO_MANY: &str = "it matches more files on this device than the native policy takes for one \
+     rule, and holds only for the first; name their publisher alone, or a folder";
+
+/// A rule in the kernel's terms.
+struct Resolved {
+    rules: Vec<Rule>,
+    /// Some files it matches are left out.
+    capped: bool,
+}
 
 /// Why a rule could not be put in the kernel's terms.
 enum Unresolved {
@@ -361,8 +434,7 @@ struct Prepared {
     document: PolicyDocument,
     /// Files known by the hash of their content.
     store: InMemoryFileIdentityStore,
-    /// A catch-all rule lets unknown files run.
-    default_allow: bool,
+    as_images: BTreeSet<String>,
 }
 
 impl Prepared {
@@ -385,7 +457,6 @@ impl Prepared {
 fn prepare(inputs: &Inputs<'_>, unenforced: &mut Vec<Unenforced>) -> Prepared {
     let mut document = inputs.document.clone();
     let mut store = InMemoryFileIdentityStore::default();
-    let mut default_allow = false;
     let mut set_hashes = 0;
     // The agent adds the OS publishers as a rule set of its own; the native
     // policy trusts the OS through its signers instead.
@@ -394,20 +465,19 @@ fn prepare(inputs: &Inputs<'_>, unenforced: &mut Vec<Unenforced>) -> Prepared {
     for set in &mut document.rule_sets {
         let mut rules = Vec::with_capacity(set.rules.len());
         for rule in std::mem::take(&mut set.rules) {
-            if !rule.enabled {
-                continue;
-            }
-            if rule.catch_all {
-                match rule.action {
-                    Action::Allow {} | Action::Audit {} => default_allow = true,
-                    // Unknown files are blocked without a rule for it.
-                    _ => {}
-                }
+            // A catch-all is the policy's default, not a rule beside others
+            // ([`catch_all`]).
+            if !rule.enabled || rule.catch_all {
                 continue;
             }
             for branch in branches(&rule) {
                 match resolve_rule(inputs, &settings, set, branch, &mut set_hashes, &mut store) {
-                    Ok(resolved) => rules.extend(resolved),
+                    Ok(resolved) => {
+                        rules.extend(resolved.rules);
+                        if resolved.capped {
+                            unenforced.push(unenforced_rule(&rule, TOO_MANY.to_owned()));
+                        }
+                    }
                     Err(Unresolved::Never(why)) => unenforced.push(unenforced_rule(&rule, why)),
                     Err(Unresolved::NotSeen) => unenforced.push(Unenforced {
                         waiting: true,
@@ -418,11 +488,106 @@ fn prepare(inputs: &Inputs<'_>, unenforced: &mut Vec<Unenforced>) -> Prepared {
         }
         set.rules = rules;
     }
+    let as_images = document
+        .rule_sets
+        .iter()
+        .flat_map(|s| &s.rules)
+        .flat_map(|r| content_hashes(&r.match_))
+        .filter(|sha256| {
+            store
+                .lookup_by_sha256(sha256)
+                .is_some_and(|r| r.authenticode_sha256.is_some())
+        })
+        .map(|sha256| sha256.to_ascii_uppercase())
+        .collect();
     Prepared {
         document,
         store,
-        default_allow,
+        as_images,
     }
+}
+
+/// What the catch-all rules decide for a file no other rule matches.
+struct CatchAll {
+    /// For every file. `None` leaves it to `unknown`.
+    verdict: Option<Verdict>,
+    /// Catch-all rules for only some files, which the native policy has no
+    /// default for, with the reason.
+    partial: Vec<(Rule, &'static str)>,
+}
+
+impl CatchAll {
+    /// The partial rules the native default does not happen to carry out.
+    fn unheld(&self, unknown: Unknown) -> impl Iterator<Item = Unenforced> {
+        self.partial.iter().filter_map(move |(rule, why)| {
+            let carried_out = match &rule.action {
+                Action::Deny(_) => {
+                    unknown == Unknown::Block
+                        && rule.enforcement_override != EnforcementOverride::NeverEnforce
+                }
+                Action::Allow {} => unknown == Unknown::Allow,
+                _ => false,
+            };
+            (!carried_out).then(|| unenforced_rule(rule, (*why).to_owned()))
+        })
+    }
+}
+
+/// The catch-all rule that decides, as the engine picks it: by the precedence
+/// model, before `unknown` has a say. Only a rule for every file of `kinds`,
+/// without any condition, can be the native policy's default.
+fn catch_all(document: &PolicyDocument, kinds: &[ObjectType]) -> CatchAll {
+    let policy = &document.policy;
+    let mut partial = Vec::new();
+    let mut candidates = Vec::new();
+    let sets = document
+        .rule_sets
+        .iter()
+        .filter(|s| policy.rule_sets.contains(&s.id) && !is_system_baseline(s));
+    for set in sets {
+        let scoped =
+            policy.scope.is_some() || policy.rule_set_scopes.iter().any(|a| a.rule_set == set.id);
+        for rule in set.rules.iter().filter(|r| r.enabled && r.catch_all) {
+            let everything = matches!(&rule.match_, Match::All(c) if c.is_empty());
+            let every_kind =
+                rule.object_types.is_empty() || kinds.iter().all(|k| rule.object_types.contains(k));
+            let why = if !matches!(rule.action, Action::Allow {} | Action::Deny(_)) {
+                Some("the native policy's default is to allow or to block, nothing else")
+            } else if !everything {
+                Some("the native policy's default has no conditions, and this rule has")
+            } else if !every_kind {
+                Some(
+                    "the native policy has one default for programs, libraries, scripts and \
+                     installers together, and this rule is for only some object types",
+                )
+            } else if scoped || rule.scope.is_some() {
+                Some("the native policy's default applies to everyone, and this rule has a scope")
+            } else if rule.activates_at.is_some() || rule.expires_at.is_some() {
+                Some("the native policy's default applies always, and this rule has a time limit")
+            } else if rule.enforcement_override == EnforcementOverride::NeverEnforce {
+                Some("the native policy's default cannot only report")
+            } else {
+                None
+            };
+            match (why, Verdict::of(&rule.action)) {
+                (None, Some(verdict)) => candidates.push(Candidate {
+                    rule: RuleRef::new(policy, set, rule),
+                    verdict,
+                    spec: Spec::of(&rule.match_),
+                    order: rule.order,
+                    priority: rule.priority,
+                    curated: set.read_only,
+                    band: set.band,
+                }),
+                (why, _) => partial.push((rule.clone(), why.unwrap_or_default())),
+            }
+        }
+    }
+    let verdict = Resolver::new(policy.precedence_model, &policy.precedence_options)
+        .pick(&candidates)
+        .and_then(|i| candidates.get(i))
+        .map(|c| c.verdict);
+    CatchAll { verdict, partial }
 }
 
 /// `rule` as rules without `any` groups, which one native rule cannot hold.
@@ -480,8 +645,9 @@ fn resolve_rule(
     mut rule: Rule,
     set_hashes: &mut usize,
     store: &mut InMemoryFileIdentityStore,
-) -> Result<Vec<Rule>, Unresolved> {
+) -> Result<Resolved, Unresolved> {
     expand_sets(inputs, &mut rule.match_, set_hashes).map_err(Unresolved::Never)?;
+    expand_folders(inputs.variables, &mut rule.match_);
     for sha256 in content_hashes(&rule.match_) {
         if let Some(record) = inputs.files.by_content(&sha256) {
             store.insert(record);
@@ -492,18 +658,27 @@ fn resolve_rule(
         || translates(inputs, policy, set, &rule)
         || !only_content(&rule.match_)
     {
-        return Ok(vec![rule]);
+        return Ok(Resolved {
+            rules: vec![rule],
+            capped: false,
+        });
     }
 
     // The rule says what a file is, but not in the kernel's terms: a
     // publisher's name, or a condition with no native form. The files it
     // matches here can be named exactly.
-    let found = inputs.files.matching(kind, &rule.match_);
+    let Matches {
+        files: found,
+        capped,
+    } = inputs.files.matching(kind, &rule.match_);
     if found.is_empty() {
         return Err(Unresolved::NotSeen);
     }
     let mut out = Vec::new();
-    let roots: BTreeSet<String> = found.iter().filter_map(|f| f.signer_root.clone()).collect();
+    let roots: BTreeSet<String> = found
+        .iter()
+        .flat_map(|f| f.signer_roots.iter().cloned())
+        .collect();
     let mut signed = rule.clone();
     signed.match_ = Match::All(vec![
         rule.match_.clone(),
@@ -522,7 +697,7 @@ fn resolve_rule(
     for field in [Field::HashAuthenticodeSha256, Field::HashSha256] {
         let hashes: BTreeSet<String> = found
             .iter()
-            .filter(|f| !by_signer || f.signer_root.is_none())
+            .filter(|f| !by_signer || f.signer_roots.is_empty())
             .filter_map(|f| {
                 let image = f.record.authenticode_sha256.clone();
                 match field {
@@ -538,7 +713,7 @@ fn resolve_rule(
             out.push(by_hash);
         }
     }
-    Ok(out)
+    Ok(Resolved { rules: out, capped })
 }
 
 /// Whether the native format holds `rule` as it is.
@@ -590,10 +765,83 @@ fn expand_sets(inputs: &Inputs<'_>, node: &mut Match, used: &mut usize) -> Resul
             }
             c.values = digests.iter().map(hex).collect();
             c.set = None;
+            c.operator = match c.operator {
+                Operator::MemberOf => Operator::Equals,
+                Operator::NotMemberOf => Operator::NotEquals,
+                other => other,
+            };
         }
         Match::Ref(_) => {}
     }
     Ok(())
+}
+
+/// Folder variables that mean the same for every user, and either have no name
+/// in the native format or mean more than that name does: there `%SYSTEM32%`
+/// leaves out the folder of the 32-bit programs.
+const SHARED_FOLDERS: [PathVariable; 4] = [
+    PathVariable::ProgramFiles,
+    PathVariable::ProgramData,
+    PathVariable::Public,
+    PathVariable::System32,
+];
+
+/// Writes each path value that starts with one of [`SHARED_FOLDERS`] once for
+/// every folder the variable stands for, as the engine reads it. A variable
+/// this device has no folder for stays, and the rule is reported.
+fn expand_folders(variables: &PathVariables, node: &mut Match) {
+    match node {
+        Match::All(children) | Match::Any(children) => {
+            for c in children {
+                expand_folders(variables, c);
+            }
+        }
+        Match::Not(child) => expand_folders(variables, child),
+        Match::Criterion(c)
+            if c.field.class() == FieldClass::Path
+                && !matches!(c.operator, Operator::Regex | Operator::NotRegex) =>
+        {
+            let mut values = Vec::with_capacity(c.values.len());
+            for value in std::mem::take(&mut c.values) {
+                let folders = folders_of(variables, &value);
+                if folders.is_empty() {
+                    values.push(value);
+                }
+                values.extend(folders);
+            }
+            c.values = values;
+        }
+        Match::Criterion(_) | Match::Ref(_) => {}
+    }
+}
+
+fn folders_of(variables: &PathVariables, value: &str) -> BTreeSet<String> {
+    let Some((name, rest)) = value.strip_prefix('%').and_then(|v| v.split_once('%')) else {
+        return BTreeSet::new();
+    };
+    let Some(variable) = PathVariable::from_name(name).filter(|v| SHARED_FOLDERS.contains(v))
+    else {
+        return BTreeSet::new();
+    };
+    let drive = variables.get(PathVariable::OsDrive).first();
+    variables
+        .get(variable)
+        .iter()
+        .map(|folder| folder.as_str().trim_end_matches('\\'))
+        // The value may be a pattern, where these would mean something else.
+        .filter(|folder| !folder.contains(['*', '?', '[', '%']))
+        .map(|folder| {
+            let on_os_drive = drive.and_then(|d| {
+                let (d, len) = (d.as_str().trim_end_matches('\\'), folder.len());
+                let (head, tail) = folder.split_at_checked(d.len().min(len))?;
+                head.eq_ignore_ascii_case(d).then_some(tail)
+            });
+            on_os_drive.map_or_else(
+                || format!("{folder}{rest}"),
+                |tail| format!("%OSDRIVE%{tail}{rest}"),
+            )
+        })
+        .collect()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -737,7 +985,7 @@ fn finish(policy: &mut CiPolicy, options: &FinishOptions<'_>) {
         .flatten()
         {
             n += 1;
-            let mut r = rule(format!("ID_ALLOW_PALISADE_HASH_{n}"), "Palisade, by hash");
+            let mut r = rule(format!("{OWN_HASH_PREFIX}{n}"), "Palisade, by hash");
             r.hash = Some(hash.to_ascii_uppercase());
             allow(SCENARIO_USER, r);
         }
@@ -826,9 +1074,20 @@ pub fn simulated(record: &FileIdentityRecord) -> SimulatedFile {
     }
 }
 
-fn unknown_files(policy: &Policy, default_allow: bool, notes: &mut Vec<String>) -> Unknown {
+fn unknown_files(
+    policy: &Policy,
+    catch_all: Option<Verdict>,
+    kinds: &[ObjectType],
+    notes: &mut Vec<String>,
+) -> Unknown {
+    match catch_all {
+        Some(Verdict::Deny) => return Unknown::Block,
+        Some(_) => return Unknown::Allow,
+        None => {}
+    }
     let unknown = &policy.unknown;
     let level = |l: Level| l.floor(unknown.prompt.fallback);
+    let stops = |l: Level| level(l) > Level::Detect;
     if !unknown.by_origin.is_empty() {
         notes.push(
             "unknown.by_origin is not in the native policy, which does not know where a file \
@@ -836,22 +1095,22 @@ fn unknown_files(policy: &Policy, default_allow: bool, notes: &mut Vec<String>) 
                 .to_owned(),
         );
     }
-    let default = unknown
-        .by_type
-        .get(&ObjectType::Executable)
-        .copied()
-        .unwrap_or(unknown.default);
+    let for_kind = |t: &ObjectType| unknown.by_type.get(t).copied().unwrap_or(unknown.default);
+    let default = for_kind(&ObjectType::Executable);
+    if kinds.iter().any(|t| stops(for_kind(t)) != stops(default)) {
+        notes.push(
+            "unknown files of every type are treated as programs are: the native policy cannot \
+             tell their types apart (unknown.by_type)"
+                .to_owned(),
+        );
+    }
     if matches!(default, Level::Prompt | Level::Restrict) {
         notes.push(format!(
             "unknown files are blocked before they start: the native policy cannot apply `{default}`"
         ));
     }
-    if !default_allow && level(default) > Level::Detect {
-        if unknown
-            .by_location
-            .values()
-            .any(|l| level(*l) <= Level::Detect)
-        {
+    if stops(default) {
+        if unknown.by_location.values().any(|l| !stops(*l)) {
             notes.push(
                 "unknown files are blocked everywhere: the native policy cannot relax one \
                  location (unknown.by_location)"
@@ -865,13 +1124,8 @@ fn unknown_files(policy: &Policy, default_allow: bool, notes: &mut Vec<String>) 
         LocationClass::Temp,
         LocationClass::UserWritableOther,
     ];
-    let blocked = |c: &LocationClass| {
-        unknown
-            .by_location
-            .get(c)
-            .is_some_and(|l| level(*l) > Level::Detect)
-    };
-    if !default_allow && user_folders.iter().any(blocked) {
+    let blocked = |c: &LocationClass| unknown.by_location.get(c).is_some_and(|l| stops(*l));
+    if user_folders.iter().any(blocked) {
         Unknown::AllowProtected
     } else {
         Unknown::Allow

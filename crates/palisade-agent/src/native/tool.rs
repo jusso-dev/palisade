@@ -386,6 +386,12 @@ pub(crate) mod tests {
         pub(crate) refuse: Vec<i64>,
         /// Enforcing policies the OS put in audit mode at start.
         pub(crate) audits: bool,
+        /// Runs once while a policy is activated.
+        pub(crate) during_activation: Option<Box<dyn FnOnce() + Send>>,
+        /// How many times the OS cannot say what is active after the next
+        /// activation.
+        pub(crate) silent_after_activation: u32,
+        silent: u32,
         pub(crate) runs: Vec<String>,
     }
 
@@ -424,6 +430,10 @@ pub(crate) mod tests {
             st.runs.push(args.join(" "));
             let answer = |code: i64| Ok(format!("{{\"OperationResult\":{code}}}").into_bytes());
             match args {
+                ["-lp", "-json"] if st.silent > 0 => {
+                    st.silent -= 1;
+                    Err(io::Error::other("no answer"))
+                }
                 ["-lp", "-json"] => {
                     let audits = st.audits;
                     let policies: Vec<_> = st
@@ -457,7 +467,18 @@ pub(crate) mod tests {
                         return answer(code);
                     }
                     let bytes = fs::read(path)?;
+                    // As Windows Server 2025 answers an older version.
+                    let new = inspect_cip(&bytes).unwrap();
+                    let old = st.active.get(&new.policy_id);
+                    if old.is_some_and(|b| inspect_cip(b).unwrap().version > new.version) {
+                        return answer(-2_147_020_345);
+                    }
+                    st.silent = std::mem::take(&mut st.silent_after_activation);
+                    let during = st.during_activation.take();
                     drop(st);
+                    if let Some(during) = during {
+                        during();
+                    }
                     self.install(&bytes);
                     answer(0)
                 }

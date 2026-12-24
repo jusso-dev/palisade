@@ -11,7 +11,13 @@
 //! of those fails, or none of it happens within the soak time, the previous
 //! policy comes back ([`DeadManRollbackTimer`]). A policy that was rolled back
 //! is not tried again until it changes; one that only ran out of time (the
-//! server was away) is tried again later, less often each time.
+//! server was away) is tried again later, less often each time. Meanwhile the
+//! policy that stayed is looked after as before. The same bundle needs a new
+//! trial whenever its native form becomes stricter ([`only_relaxes`]).
+//!
+//! **Interruptions.** The state names a deployment, its trial and the way back
+//! before the OS has it. If the agent stops in between, the next start does
+//! the activation again, still on trial.
 //!
 //! **What removes enforcement.** Only [`Desired::Remove`], which the caller
 //! gives when the device is not enrolled, the policy turns enforcement off or
@@ -25,7 +31,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use palisade_core::{Guid, PolicyId};
+use palisade_core::{Guid, ObjectType, PolicyId};
 use palisade_policy::native::ci::bin::compile_cip;
 use palisade_policy::native::ci::ir::CiPolicy;
 use palisade_policy::native::ci::multi::MultiPolicyPlan;
@@ -36,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use crate::native::compile::{NativePolicy, Unenforced};
 use crate::native::deployer::{DeployError, NativeDeployBackend, NativeDeployer};
 use crate::native::reconcile::ActivePolicySnapshot;
+use crate::native::relax::only_relaxes;
 use crate::native::rollback::{
     DeadManRollbackTimer, LkgStore, PostDeployHealth, RollbackDecision, RollbackTrigger,
     atomic_write, sha256_lower,
@@ -57,8 +64,11 @@ const CHECK_SECS: i64 = 60;
 /// What should be deployed.
 #[derive(Debug)]
 pub enum Desired {
-    /// Not known now: change nothing.
+    /// Not known now: change nothing (ADR 0018).
     Hold(String),
+    /// There is no other policy to deploy: keep the deployed one as it is,
+    /// which includes putting it back and ending its trial.
+    Keep(String),
     /// Nothing: remove Palisade's policies.
     Remove(String),
     /// This policy.
@@ -72,6 +82,8 @@ pub struct Wanted {
     pub policy: PolicyRefs,
     /// Its native form.
     pub native: Arc<NativePolicy>,
+    /// It is what the policy asks for while the server is out of reach.
+    pub offline: bool,
 }
 
 /// Which Palisade policy a native one came from.
@@ -100,6 +112,10 @@ pub struct Signals {
 
 /// Checks that new processes of Palisade can start. `Err` is why not.
 pub type StartProbe<'a> = &'a dyn Fn() -> Result<(), String>;
+
+/// The time, in seconds since the epoch. A deployment takes long enough that
+/// one reading does not do for all of it.
+pub type Now<'a> = &'a dyn Fn() -> i64;
 
 /// What the enforcer did, for the event log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,7 +211,10 @@ pub struct Deployed {
     pub unenforced: Vec<Unenforced>,
     /// Settings it only approximates.
     pub notes: Vec<String>,
-    /// When it was deployed.
+    /// The kinds of file it stops when no rule allows them.
+    #[serde(default)]
+    pub default_deny: Vec<ObjectType>,
+    /// When the OS had it, or when it last became stricter since.
     pub at: i64,
 }
 
@@ -241,6 +260,14 @@ struct State {
     trial: Option<DeadManRollbackTimer>,
     /// Agent starts since the trial began.
     starts: u32,
+    /// Set from before `deployed` is activated until the OS has it. Found at
+    /// a start, the activation was interrupted, and is done again.
+    #[serde(default)]
+    activating: bool,
+    /// The device had no server before this trial began, so not reaching it
+    /// says nothing about the policy.
+    #[serde(default)]
+    offline: bool,
     failed: Option<Failed>,
 }
 
@@ -252,6 +279,8 @@ pub struct Enforcer<B: NativeDeployBackend> {
     soak_secs: u64,
     essential: Option<SimulatedFile>,
     last_check: Option<i64>,
+    /// The state changed and could not be written.
+    unsaved: bool,
     status: Status,
     reports: Vec<Report>,
 }
@@ -287,18 +316,28 @@ impl<B: NativeDeployBackend> Enforcer<B> {
         let mut deployer = NativeDeployer::new(backend, LkgStore::new(dir.join("lkg")));
         deployer.set_deadman_soak_secs(soak_secs);
         deployer.set_owned(state.owned.clone());
-        let this = Self {
+        let mut this = Self {
             deployer,
             path,
             state,
             soak_secs,
             essential: None,
             last_check: None,
+            unsaved: false,
             status: Status::default(),
             reports: Vec::new(),
         };
-        this.save();
+        if let Err(error) = this.save() {
+            tracing::error!(%error, "a start of the agent is not counted");
+        }
         this
+    }
+
+    /// How long a new enforcing policy has to show that the device works. A
+    /// trial that has begun keeps the time it was given.
+    pub fn set_soak_secs(&mut self, soak_secs: u64) {
+        self.soak_secs = soak_secs;
+        self.deployer.set_deadman_soak_secs(soak_secs);
     }
 
     /// The agent's own program, which a policy that would block it is refused
@@ -317,6 +356,11 @@ impl<B: NativeDeployBackend> Enforcer<B> {
         self.state.deployed.as_ref()
     }
 
+    /// Whether it is known that the OS has [`Self::deployed`].
+    pub const fn is_settled(&self) -> bool {
+        !self.state.activating
+    }
+
     /// Whether a deployment is on trial.
     pub const fn on_trial(&self) -> bool {
         self.state.trial.is_some()
@@ -327,34 +371,60 @@ impl<B: NativeDeployBackend> Enforcer<B> {
         std::mem::take(&mut self.reports)
     }
 
-    /// Brings the device one step closer to `desired` at `now` (seconds since
-    /// the epoch).
-    pub fn tick(&mut self, now: i64, desired: Desired, signals: &Signals, probe: StartProbe<'_>) {
+    /// Brings the device one step closer to `desired`.
+    pub fn tick(
+        &mut self,
+        clock: Now<'_>,
+        desired: Desired,
+        signals: &Signals,
+        probe: StartProbe<'_>,
+    ) {
         self.deployer
             .set_emergency_mode(matches!(desired, Desired::Hold(_)));
-        if matches!(desired, Desired::Policy(_))
-            && let Err(error) = self.judge_trial(now, signals, probe)
-        {
+        let result = self.step(clock, desired, signals, probe);
+        // A restart goes by what is saved. A write that failed is tried again,
+        // and does not keep a policy from being rolled back.
+        let saved = if self.unsaved { self.save() } else { Ok(()) };
+        if let Err(error) = result.and(saved) {
             self.fail(&error);
-            return;
         }
-        let result = match desired {
+    }
+
+    fn step(
+        &mut self,
+        clock: Now<'_>,
+        desired: Desired,
+        signals: &Signals,
+        probe: StartProbe<'_>,
+    ) -> Result<(), DeployError> {
+        let now = clock();
+        if matches!(desired, Desired::Policy(_) | Desired::Keep(_)) {
+            self.judge_trial(now, signals, probe)?;
+        }
+        match desired {
             Desired::Hold(why) => {
                 self.show();
                 self.status.detail = why;
                 Ok(())
             }
+            Desired::Keep(why) => {
+                let kept = self.maintain(now);
+                self.show();
+                self.status.detail = why;
+                kept
+            }
             Desired::Remove(why) => self.remove(now, why),
-            Desired::Policy(wanted) => self.converge(now, *wanted, signals, probe),
-        };
-        if let Err(error) = result {
-            self.fail(&error);
+            Desired::Policy(wanted) => self.converge(clock, *wanted, signals, probe),
         }
     }
 
     fn fail(&mut self, error: &DeployError) {
+        let detail = error.to_string();
+        if self.status.detail != detail {
+            tracing::error!(%error, "the native policy needs attention");
+        }
         self.show();
-        self.status.detail = format!("{error}");
+        self.status.detail = detail;
         if self.status.phase != Phase::Proving {
             self.status.phase = Phase::Failed;
         }
@@ -385,7 +455,11 @@ impl<B: NativeDeployBackend> Enforcer<B> {
         // before it, so only a later one counts.
         let settled = at.saturating_add(MIN_SOAK_SECS);
         let reached = if signals.has_server {
+            // Without a server before the trial there is no contact to lose.
+            // Then the whole trial has to pass with no other fault.
+            let soak = i64::try_from(trial.soak_timeout_secs).unwrap_or(i64::MAX);
             signals.last_contact.is_some_and(|t| t >= settled)
+                || (self.state.offline && now >= at.saturating_add(soak))
         } else {
             now >= settled
         };
@@ -405,10 +479,10 @@ impl<B: NativeDeployBackend> Enforcer<B> {
             RollbackDecision::HealthyConfirmed => {
                 self.state.trial = None;
                 self.state.starts = 0;
+                self.state.offline = false;
                 self.state.failed = None;
                 self.reports.push(Report::Proven);
-                self.save();
-                Ok(())
+                self.save()
             }
             RollbackDecision::TriggerRollback(trigger) => self.roll_back(now, trigger),
         }
@@ -434,16 +508,13 @@ impl<B: NativeDeployBackend> Enforcer<B> {
         // An error leaves the trial running, so the next tick tries again.
         self.deployer.rollback_to_latest_lkg(trigger, now)?;
         let bad = self.state.deployed.take();
-        self.state.deployed = self.state.previous.take();
-        self.state.trial = None;
-        self.state.starts = 0;
+        self.state.back_to_previous();
         if let Some(bad) = bad {
             self.set_failed(bad.policy.bundle, bad.enforcing, reason.clone(), now, retry);
         }
         self.last_check = None;
         self.reports.push(Report::RolledBack { reason });
-        self.save();
-        Ok(())
+        self.save()
     }
 
     fn set_failed(
@@ -472,25 +543,25 @@ impl<B: NativeDeployBackend> Enforcer<B> {
 
     fn remove(&mut self, now: i64, why: String) -> Result<(), DeployError> {
         // Asking the OS costs a process, so an idle device is asked rarely.
-        let known = self.state.deployed.is_some() || self.state.trial.is_some();
+        let known =
+            self.state.deployed.is_some() || self.state.trial.is_some() || self.state.activating;
+        let mut saved = Ok(());
         if known || self.is_check_due(now) {
             let removed = self.deployer.remove_owned(now)?;
             self.last_check = Some(now);
             if known || !removed.is_empty() {
-                self.state.deployed = None;
                 self.state.previous = None;
-                self.state.trial = None;
-                self.state.starts = 0;
+                self.state.back_to_previous();
                 self.state.failed = None;
                 self.reports.push(Report::Removed {
                     reason: why.clone(),
                 });
-                self.save();
+                saved = self.save();
             }
         }
         self.show();
         self.status.detail = why;
-        Ok(())
+        saved
     }
 
     fn is_check_due(&self, now: i64) -> bool {
@@ -506,12 +577,35 @@ impl<B: NativeDeployBackend> Enforcer<B> {
 
     fn converge(
         &mut self,
-        now: i64,
+        clock: Now<'_>,
         wanted: Wanted,
         signals: &Signals,
         probe: StartProbe<'_>,
     ) -> Result<(), DeployError> {
+        let now = clock();
+        let settled = self.is_settled();
+        if let Some(deployed) = &mut self.state.deployed
+            && settled
+            && deployed.digest == wanted.native.digest
+        {
+            // The same policy in a newer bundle needs no deployment.
+            let mut saved = Ok(());
+            if deployed.policy != wanted.policy
+                || deployed.unenforced != wanted.native.unenforced
+                || deployed.notes != wanted.native.notes
+            {
+                deployed.policy = wanted.policy;
+                deployed.unenforced.clone_from(&wanted.native.unenforced);
+                deployed.notes.clone_from(&wanted.native.notes);
+                saved = self.save();
+            }
+            self.maintain(now)?;
+            self.show();
+            return saved;
+        }
+
         if let Some(failed) = &self.state.failed
+            && settled
             && failed.holds_back(&wanted, now)
         {
             let detail = if failed.retry {
@@ -526,33 +620,23 @@ impl<B: NativeDeployBackend> Enforcer<B> {
                     failed.reason
                 )
             };
+            // The policy that stayed is what protects the device meanwhile.
+            let kept = self.maintain(now);
             self.show();
             self.status.phase = Phase::Failed;
             self.status.detail = detail;
-            return Ok(());
+            return kept;
         }
-
-        if let Some(deployed) = &mut self.state.deployed
-            && deployed.digest == wanted.native.digest
-        {
-            // The same policy in a newer bundle needs no deployment.
-            if deployed.policy != wanted.policy
-                || deployed.unenforced != wanted.native.unenforced
-                || deployed.notes != wanted.native.notes
-            {
-                deployed.policy = wanted.policy;
-                deployed.unenforced.clone_from(&wanted.native.unenforced);
-                deployed.notes.clone_from(&wanted.native.notes);
-                self.save();
-            }
-            if self.is_check_due(now) {
-                self.repair(now)?;
-            }
-            self.show();
-            return Ok(());
-        }
-        self.deploy(now, wanted, signals, probe)?;
+        self.deploy(clock, wanted, signals, probe)?;
         self.show();
+        Ok(())
+    }
+
+    /// Checks now and then that the OS still has the deployed policy.
+    fn maintain(&mut self, now: i64) -> Result<(), DeployError> {
+        if self.is_settled() && self.is_check_due(now) {
+            self.repair(now)?;
+        }
         Ok(())
     }
 
@@ -579,6 +663,8 @@ impl<B: NativeDeployBackend> Enforcer<B> {
             "its file was changed, or the OS stopped applying it"
         };
         for unit in &deployed.units {
+            self.deployer
+                .make_way(&observed, unit.policy_id, unit.version)?;
             let bytes = compile_cip(unit).map_err(|e| DeployError::CompileFailed(e.to_string()))?;
             self.deployer
                 .backend()
@@ -597,84 +683,118 @@ impl<B: NativeDeployBackend> Enforcer<B> {
         Ok(())
     }
 
+    /// Deploys `wanted`. The state says so before the OS has it: whatever
+    /// happens in between, the next start finds a deployment on trial, and
+    /// what to go back to.
     fn deploy(
         &mut self,
-        now: i64,
+        clock: Now<'_>,
         wanted: Wanted,
         signals: &Signals,
         probe: StartProbe<'_>,
     ) -> Result<(), DeployError> {
+        let now = clock();
         self.state.counter = self.state.counter.saturating_add(1);
         let plan = wanted.native.numbered(self.state.counter);
         self.state
             .owned
             .extend(plan.units.iter().map(|u| u.policy.policy_id));
-        self.save();
         self.deployer.set_owned(self.state.owned.clone());
-        let known_good = self.state.trial.is_none();
+        // An unproven policy, or one left half way, is not worth going back
+        // to. The one from before it stays the way back.
+        let resumed = self.state.activating;
+        let known_good = self.state.trial.is_none() && !resumed;
         self.deployer.set_known_good(known_good);
-
         let context = LintContext {
             agent_identity: self.essential.clone(),
             ..LintContext::default()
         };
-        let outcome = self
+        let prepared = match self
             .deployer
-            .apply_plan(&plan, &context, &BTreeMap::new(), None, now);
-        self.last_check = None;
-        if let Err(error) = outcome {
-            let (reason, retry) = match &error {
-                DeployError::PreDeployLintBlocked { report } => {
-                    let found: Vec<_> = report
-                        .findings
-                        .iter()
-                        .filter(|f| f.severity == LintSeverity::Error)
-                        .map(|f| format!("{} {}", f.code, f.message))
-                        .collect();
-                    (format!("the policy is unsafe: {}", found.join("; ")), false)
-                }
-                other => (other.to_string(), true),
-            };
-            self.set_failed(
-                wanted.policy.bundle.clone(),
-                wanted.native.enforcing,
-                reason.clone(),
-                now,
-                retry,
-            );
-            self.reports.push(Report::Refused { reason });
-            self.save();
-            return Err(error);
-        }
+            .prepare(&plan, &context, &BTreeMap::new(), None, now)
+        {
+            Ok(prepared) => prepared,
+            // Nothing changed. An interrupted activation goes on at once.
+            Err(error) if resumed => return Err(error),
+            Err(error) => {
+                let (reason, retry) = reason_of(&error);
+                self.set_failed(
+                    wanted.policy.bundle.clone(),
+                    wanted.native.enforcing,
+                    reason.clone(),
+                    now,
+                    retry,
+                );
+                self.reports.push(Report::Refused { reason });
+                let _ = self.save();
+                return Err(error);
+            }
+        };
 
-        // The files a rule means can change without the policy changing. That
-        // only adds hashes and certificates, so it needs no new trial.
-        let same_policy = self.state.deployed.as_ref().is_some_and(|d| {
-            d.policy.bundle == wanted.policy.bundle && d.enforcing == wanted.native.enforcing
-        });
+        let units = units(&plan);
+        // The files a rule means can change without the policy changing. If
+        // that only adds what may run, it needs no new trial.
+        let relaxed_since = self
+            .state
+            .deployed
+            .as_ref()
+            .filter(|d| {
+                !resumed
+                    && d.policy.bundle == wanted.policy.bundle
+                    && d.enforcing == wanted.native.enforcing
+                    && only_relaxes(&d.units, &units, &wanted.native.as_images)
+            })
+            .map(|d| d.at);
+        let before = self.state.clone();
+        self.state.activating = true;
         let replaced = self.state.deployed.replace(Deployed {
             policy: wanted.policy.clone(),
             enforcing: wanted.native.enforcing,
             digest: wanted.native.digest.clone(),
-            units: units(&plan),
+            units,
             unenforced: wanted.native.unenforced.clone(),
             notes: wanted.native.notes.clone(),
-            at: now,
+            default_deny: wanted.native.default_deny.clone(),
+            at: relaxed_since.unwrap_or(now),
         });
         if known_good {
             self.state.previous = replaced;
         }
         if !wanted.native.enforcing {
             self.state.trial = None;
-            self.state.failed = None;
-        } else if !same_policy {
-            let mut trial = DeadManRollbackTimer::arm(now, self.soak_secs, true);
-            trial.max_boot_loops = MAX_STARTS;
-            self.state.trial = Some(trial);
+        } else if relaxed_since.is_none() && !(resumed && self.state.trial.is_some()) {
+            self.begin_trial(now);
             self.state.starts = 0;
+            self.state.offline = known_good && wanted.offline;
         }
-        self.save();
-        if !same_policy {
+        if let Err(error) = self.save() {
+            self.state = before;
+            return Err(error);
+        }
+
+        let outcome = self.deployer.commit(&plan, prepared, now);
+        self.last_check = None;
+        match outcome {
+            Ok(_) => {}
+            // It may be active: the state is right to say so, and the trial
+            // or the next tick settles it.
+            Err(error @ DeployError::Unsettled(_)) => return Err(error),
+            Err(error) => {
+                self.state = before;
+                self.not_activated(&wanted, &error, known_good, now);
+                return Err(error);
+            }
+        }
+        let done = clock();
+        self.state.activating = false;
+        if relaxed_since.is_none() {
+            // Only now can the policy show whether the device works under it.
+            if let Some(deployed) = &mut self.state.deployed {
+                deployed.at = done;
+            }
+            if wanted.native.enforcing {
+                self.begin_trial(done);
+            }
             self.reports.push(Report::Deployed {
                 policy: wanted.policy,
                 enforcing: wanted.native.enforcing,
@@ -687,14 +807,46 @@ impl<B: NativeDeployBackend> Enforcer<B> {
                 "OS-native policy updated with the files its rules mean"
             );
         }
+        if !wanted.native.enforcing {
+            self.state.failed = None;
+        }
+        let saved = self.save();
         // Whatever else it does, the policy must let Palisade start, or no one
         // is left to roll it back after a restart.
         if wanted.native.enforcing
             && let Err(detail) = probe()
         {
-            return self.roll_back(now, RollbackTrigger::CriticalServiceOrBootLoop { detail });
+            return self.roll_back(done, RollbackTrigger::CriticalServiceOrBootLoop { detail });
         }
-        self.judge_trial(now, signals, probe)
+        self.judge_trial(clock(), signals, probe)?;
+        saved
+    }
+
+    fn begin_trial(&mut self, at: i64) {
+        let mut trial = DeadManRollbackTimer::arm(at, self.soak_secs, true);
+        trial.max_boot_loops = MAX_STARTS;
+        self.state.trial = Some(trial);
+    }
+
+    /// Records that `wanted` could not be activated and the last snapshot is
+    /// back.
+    fn not_activated(&mut self, wanted: &Wanted, error: &DeployError, known_good: bool, now: i64) {
+        let (reason, retry) = reason_of(error);
+        self.set_failed(
+            wanted.policy.bundle.clone(),
+            wanted.native.enforcing,
+            reason.clone(),
+            now,
+            retry,
+        );
+        self.reports.push(if known_good {
+            Report::Refused { reason }
+        } else {
+            // The snapshot is from before the policy that was on trial.
+            self.state.back_to_previous();
+            Report::RolledBack { reason }
+        });
+        let _ = self.save();
     }
 
     /// Sets the status from the state.
@@ -723,13 +875,40 @@ impl<B: NativeDeployBackend> Enforcer<B> {
         };
     }
 
-    fn save(&self) {
+    /// Writes the state. [`Self::tick`] tries again if that fails.
+    fn save(&mut self) -> Result<(), DeployError> {
         let result = serde_json::to_vec(&self.state)
             .map_err(|e| e.to_string())
             .and_then(|raw| atomic_write(&self.path, &raw).map_err(|e| e.to_string()));
-        if let Err(error) = result {
-            tracing::error!(%error, "cannot save the native policy state");
+        self.unsaved = result.is_err();
+        result.map_err(DeployError::StateNotSaved)
+    }
+}
+
+impl State {
+    /// The policy from before the deployed one is on the device again.
+    fn back_to_previous(&mut self) {
+        self.deployed = self.previous.take();
+        self.trial = None;
+        self.starts = 0;
+        self.activating = false;
+        self.offline = false;
+    }
+}
+
+/// Why a deployment failed, and whether it may work later without a change.
+fn reason_of(error: &DeployError) -> (String, bool) {
+    match error {
+        DeployError::PreDeployLintBlocked { report } => {
+            let found: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.severity == LintSeverity::Error)
+                .map(|f| format!("{} {}", f.code, f.message))
+                .collect();
+            (format!("the policy is unsafe: {}", found.join("; ")), false)
         }
+        other => (other.to_string(), true),
     }
 }
 

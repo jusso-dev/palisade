@@ -17,10 +17,12 @@ use palisade_policy::native::simulate::SimulatedFile;
 
 use crate::native::compile::{OwnFiles, simulated};
 use crate::native::deployer::NativeDeployer;
+use crate::native::lock::DeployLock;
 use crate::native::resolve::record_of;
 use crate::native::rollback::LkgStore;
 use crate::native::subsystem::{
-    Device, FILES_FILE, NativePolicySubsystem, STATE_DIR, Sources, UnsupportedSubsystem,
+    COMMAND_WAIT, Device, FILES_FILE, NativePolicySubsystem, STATE_DIR, Sources,
+    UnsupportedSubsystem,
 };
 use crate::native::tool::{InstalledTool, ToolBackend};
 use crate::platform::SystemClock;
@@ -247,6 +249,7 @@ pub(crate) fn subsystem(sources: Sources) -> io::Result<Arc<dyn Subsystem>> {
     if !places.tool.is_file() {
         return Ok(Arc::new(UnsupportedSubsystem::new(
             Arc::clone(&sources.cache),
+            sources.config.clone(),
             &sources.data_dir,
             format!(
                 "this OS build ({build}) has no {OS_POLICY_TOOL_EXE}, so a policy could not be \
@@ -294,6 +297,7 @@ pub(crate) fn subsystem(sources: Sources) -> io::Result<Arc<dyn Subsystem>> {
         probe: Box::new(move || probe(&agent)),
         volumes: crate::telemetry::windows::volume_map(),
         system: places.system,
+        variables: crate::telemetry::windows::learning_path_variables(),
     };
     Ok(Arc::new(NativePolicySubsystem::new(device, sources)))
 }
@@ -304,7 +308,7 @@ pub(crate) fn subsystem(sources: Sources) -> io::Result<Arc<dyn Subsystem>> {
 /// # Errors
 ///
 /// The OS tool is missing or refuses.
-pub(crate) fn remove_all(data_dir: &Path) -> Result<usize, String> {
+fn remove_all(data_dir: &Path) -> Result<usize, String> {
     let places = places(data_dir).map_err(|e| e.to_string())?;
     // A state file that says a policy is deployed would have the next agent
     // put it back.
@@ -337,28 +341,43 @@ fn delete(state: &Path, name: &str) {
     }
 }
 
-/// Removes Palisade's policies for good, with what the agent learned about
-/// the files on this device.
-///
-/// # Errors
-///
-/// As [`remove_all`].
-pub(crate) fn remove_and_forget(data_dir: &Path) -> Result<usize, String> {
+/// Runs `change` while the service does not change the policies itself.
+fn alone<T>(data_dir: &Path, change: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let lock =
+        DeployLock::acquire(&data_dir.join(STATE_DIR), COMMAND_WAIT).map_err(|e| e.to_string())?;
+    let result = change();
+    drop(lock);
+    result
+}
+
+fn forget(data_dir: &Path) -> Result<usize, String> {
     let removed = remove_all(data_dir)?;
     delete(&data_dir.join(STATE_DIR), FILES_FILE);
     Ok(removed)
 }
 
-/// Removes Palisade's policies because it is being uninstalled. The service
-/// still runs then, so it is told first, and does not deploy them again.
+/// Removes Palisade's policies for good, with what the agent learned about
+/// the files on this device.
 ///
 /// # Errors
 ///
-/// As [`remove_all`].
+/// As [`remove_all`], or the service does not finish what it is doing.
+pub(crate) fn remove_and_forget(data_dir: &Path) -> Result<usize, String> {
+    alone(data_dir, || forget(data_dir))
+}
+
+/// Removes Palisade's policies because it is being uninstalled.
+///
+/// # Errors
+///
+/// As [`remove_and_forget`].
 pub(crate) fn remove_for_uninstall(data_dir: &Path) -> Result<usize, String> {
-    crate::native::subsystem::announce_uninstall(data_dir, SystemClock.now_utc())
-        .map_err(|e| format!("cannot tell the service: {e}"))?;
-    remove_and_forget(data_dir)
+    crate::native::subsystem::remove_for_uninstall(
+        data_dir,
+        SystemClock.now_utc(),
+        COMMAND_WAIT,
+        || forget(data_dir),
+    )
 }
 
 /// `palisade-agent --remove-native-policy`.
@@ -370,7 +389,7 @@ pub fn run_remove() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match remove_all(&data_dir) {
+    match alone(&data_dir, || remove_all(&data_dir)) {
         Ok(n) => {
             println!("palisade-agent: removed {n} OS-native policy(ies) of Palisade's");
             println!(

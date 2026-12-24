@@ -320,10 +320,11 @@ Restart-Service PalisadeAgent
 ```
 
 An upgrade or repair keeps a stored token not used yet. During an authorised removal, the installer
-runs `palisade-agent --deregister-uninstall`, which removes the OS-native policy the agent deployed and
-then sends a best-effort authenticated deregistration notice to the server when online. The removal
-stops only if the policy cannot be removed, since nothing would be left to manage it; being offline
-never blocks it. The installer then purges `%ProgramData%\Palisade` contents unless `KEEPDATA=1` is
+runs `palisade-agent --deregister-uninstall`. It checks the authorisation again (an unlock token, or the
+server's release of the device), removes the OS-native policy the agent deployed, and then sends a
+best-effort authenticated deregistration notice to the server when online. The removal stops if it is
+not authorised, or if the policy cannot be removed, since nothing would be left to manage it; the
+device then stays registered. Being offline never blocks it. The installer then purges `%ProgramData%\Palisade` contents unless `KEEPDATA=1` is
 passed. CI checks that a random token is in none of the verbose logs, is
 stored, opens with the machine's data protection to the same value, and has the folder's ACL.
 

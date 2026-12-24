@@ -26,6 +26,9 @@ impl Clock for Hands {
     }
 }
 
+/// Something to run once.
+type Hook = Option<Box<dyn FnOnce() + Send>>;
+
 struct Rig {
     dir: TempDir,
     os: FakeOs,
@@ -35,6 +38,8 @@ struct Rig {
     config: watch::Sender<LoadedConfig>,
     comms: Arc<Mutex<CommsStatusSnapshot>>,
     starts: Arc<AtomicBool>,
+    /// Runs once while the policy is compiled.
+    during_compilation: Arc<Mutex<Hook>>,
     subsystem: NativePolicySubsystem<Arc<ToolBackend>>,
     events: crate::pipeline::intake::Outlet,
 }
@@ -55,11 +60,18 @@ impl Rig {
         let starts = Arc::new(AtomicBool::new(true));
         let (intake, events) = crate::pipeline::intake::channel(64, 64);
         let probe = Arc::clone(&starts);
+        let during_compilation = Arc::<Mutex<Hook>>::default();
+        let compiling = Arc::clone(&during_compilation);
         let subsystem = NativePolicySubsystem::new(
             Device {
                 backend: Arc::new(os.backend()),
                 target: TargetProfile::server_2025(),
-                own: Box::new(|| (OwnFiles::default(), "own".to_owned())),
+                own: Box::new(move || {
+                    if let Some(run) = compiling.lock().unwrap().take() {
+                        run();
+                    }
+                    (OwnFiles::default(), "own".to_owned())
+                }),
                 essential: Box::new(Vec::new),
                 probe: Box::new(move || {
                     if probe.load(Ordering::Relaxed) {
@@ -70,6 +82,7 @@ impl Rig {
                 }),
                 volumes: VolumeMap::default(),
                 system: PathBuf::from(r"C:\Windows\System32"),
+                variables: PathVariables::new(),
             },
             Sources {
                 cache: Arc::clone(&cache),
@@ -93,8 +106,22 @@ impl Rig {
             config,
             comms,
             starts,
+            during_compilation,
             subsystem,
             events,
+        }
+    }
+
+    /// What `--deregister-uninstall` does to the policies, in its own process.
+    fn uninstall(&self) -> impl FnOnce() -> Result<usize, String> + Send + 'static {
+        let (os, data, now) = (self.os.clone(), self.data(), self.clock.now_utc());
+        move || {
+            remove_for_uninstall(&data, now, Duration::from_secs(20), || {
+                let lkg = crate::native::rollback::LkgStore::new(data.join("no lkg"));
+                let deployer = crate::native::deployer::NativeDeployer::new(os.backend(), lkg);
+                let removed = deployer.remove_owned(0).map_err(|e| e.to_string())?;
+                Ok(removed.len())
+            })
         }
     }
 
@@ -182,6 +209,84 @@ fn enforcement_ends_when_the_administrator_or_an_uninstall_says_so() {
     rig.at(UNINSTALL_SECS);
     assert_eq!(rig.tick(), Phase::Proving);
     assert!(!rig.data().join(STATE_DIR).join(UNINSTALL_FILE).exists());
+}
+
+#[test]
+fn a_tick_under_way_deploys_nothing_after_an_uninstall() {
+    // The uninstall begins while the service activates the policy, and waits.
+    let rig = Rig::new("native-uninstall-late");
+    rig.publish(1, PolicyMode::Enforce);
+    let (done, removed) = std::sync::mpsc::channel();
+    let uninstall = rig.uninstall();
+    rig.os.state.lock().unwrap().during_activation = Some(Box::new(move || {
+        std::thread::spawn(move || done.send(uninstall()));
+        std::thread::sleep(Duration::from_millis(200));
+    }));
+    rig.tick();
+    let removed = removed.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(removed, Ok(1));
+    assert_eq!(rig.active(), 0);
+    assert_eq!(rig.tick(), Phase::Off);
+    assert_eq!(rig.active(), 0);
+
+    // It is over before the service, which compiles the policy, activates it.
+    let rig = Rig::new("native-uninstall-early");
+    rig.publish(1, PolicyMode::Enforce);
+    let uninstall = rig.uninstall();
+    *rig.during_compilation.lock().unwrap() = Some(Box::new(move || {
+        assert_eq!(uninstall(), Ok(0));
+    }));
+    assert_eq!(rig.tick(), Phase::Off);
+    assert_eq!(rig.active(), 0);
+}
+
+#[test]
+fn an_uninstall_that_cannot_remove_the_policy_is_called_off() {
+    let rig = Rig::new("native-uninstall-failed");
+    rig.publish(1, PolicyMode::Enforce);
+    rig.tick();
+    let (now, wait) = (rig.clock.now_utc(), Duration::from_millis(50));
+    let refused = remove_for_uninstall(&rig.data(), now, wait, || Err("no answer".to_owned()));
+    assert_eq!(refused, Err("no answer".to_owned()));
+    assert_eq!(rig.tick(), Phase::Proving);
+    assert_eq!(rig.active(), 1);
+
+    // The service does not finish what it is doing.
+    let held = DeployLock::acquire(&rig.data().join(STATE_DIR), wait).unwrap();
+    let blocked = remove_for_uninstall(&rig.data(), now, wait, || panic!("not its turn"));
+    assert!(blocked.is_err());
+    drop(held);
+    assert_eq!(rig.tick(), Phase::Proving);
+}
+
+#[test]
+fn a_changed_trial_time_applies_to_the_next_policy() {
+    let rig = Rig::new("native-soak");
+    rig.config
+        .send_modify(|c| c.config.policy.native_soak_secs = 120);
+    rig.publish(1, PolicyMode::Enforce);
+    assert_eq!(rig.tick(), Phase::Proving);
+    rig.at(119);
+    assert_eq!(rig.tick(), Phase::Proving);
+    rig.at(120);
+    assert_eq!(rig.tick(), Phase::Failed);
+    assert_eq!(rig.active(), 0);
+}
+
+#[test]
+fn a_device_that_cannot_enforce_is_healthy_when_nobody_wants_it_to() {
+    let rig = Rig::new("native-unsupported");
+    rig.publish(1, PolicyMode::Enforce);
+    let subsystem = UnsupportedSubsystem::new(
+        Arc::clone(&rig.cache),
+        rig.config.subscribe(),
+        &rig.data(),
+        "this OS build has no policy tool".to_owned(),
+    );
+    assert!(matches!(subsystem.health(), Health::Unhealthy(_)));
+    rig.config
+        .send_modify(|c| c.config.policy.native = NativeEnforcement::Off);
+    assert_eq!(subsystem.health(), Health::Healthy);
 }
 
 #[test]

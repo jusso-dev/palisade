@@ -13,6 +13,7 @@
 //! | a policy in `disabled` | is removed |
 //! | no policy, on a device that is not enrolled | is removed |
 //! | `policy.native = "off"` in `agent.toml` | is removed |
+//! | a policy that cannot be deployed | stays the last one that could, and is put back if it goes |
 //! | the emergency policy, or a policy still to be loaded | stays as it is (ADR 0018) |
 //!
 //! A device the server revoked keeps its policy: ADR 0018 never relaxes one
@@ -29,7 +30,8 @@ use std::time::{Duration, Instant};
 use palisade_core::path::VolumeMap;
 use palisade_core::platform::Clock;
 use palisade_core::{Mode, ObjectType, RuleId};
-use palisade_policy::mode::{DeviceState, object_mode};
+use palisade_policy::facts::PathVariables;
+use palisade_policy::mode::{Connectivity, DeviceState, object_mode};
 use palisade_policy::model::{Field, PolicyDocument};
 use palisade_policy::native::ci::translate::TargetProfile;
 use palisade_policy::native::simulate::SimulatedFile;
@@ -47,7 +49,8 @@ use crate::native::deployer::NativeDeployBackend;
 use crate::native::enforcer::{
     Desired, Enforcer, Phase, PolicyRefs, Report, Signals, Status, Wanted,
 };
-use crate::native::events::NativeRules;
+use crate::native::events::{Coverage, NativeRules};
+use crate::native::lock::DeployLock;
 use crate::native::resolve::{DeviceFiles, FileCache};
 use crate::pipeline::core::new_event;
 use crate::pipeline::intake::Intake;
@@ -78,9 +81,18 @@ pub(crate) const FILES_FILE: &str = "files.json";
 /// Written by an uninstall, which removes the policy while the service still
 /// runs: the time it began, in seconds since the epoch.
 const UNINSTALL_FILE: &str = "uninstalling";
+/// Why the policy goes then.
+const UNINSTALLING: &str = "Palisade is being uninstalled";
 /// How long an uninstall is waited for. One that was cancelled leaves the
 /// service running, and the policy comes back after this.
 const UNINSTALL_SECS: i64 = 15 * 60;
+/// How long the service waits while an administrator's command or an uninstall
+/// changes the native policy. It looks again on the next tick.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// How long such a command waits for the service, which can be in the middle
+/// of a deployment.
+#[cfg(windows)]
+pub(crate) const COMMAND_WAIT: Duration = Duration::from_secs(180);
 /// The largest status file read.
 const MAX_STATUS: u64 = 4 * 1024 * 1024;
 
@@ -100,6 +112,9 @@ pub struct Device<B> {
     pub volumes: VolumeMap,
     /// The system folder.
     pub system: PathBuf,
+    /// The folders path variables stand for, where that is the same for every
+    /// user.
+    pub variables: PathVariables,
 }
 
 /// What the subsystem reads from the agent.
@@ -217,7 +232,30 @@ impl<B: NativeDeployBackend + Clone + Send + 'static> NativePolicySubsystem<B> {
         let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
         self.look_at_stopped(&mut worker);
         let desired = self.desired(&mut worker);
-        let now = self.sources.clock.now_utc().0.div_euclid(1_000_000);
+        // Compiling can take a while. An uninstall that began since removes
+        // the policies when it has this lock, and nothing may follow that.
+        let dir = self.sources.data_dir.join(STATE_DIR);
+        let _lock = match DeployLock::acquire(&dir, LOCK_WAIT) {
+            Ok(lock) => Some(lock),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                tracing::warn!(%error, "the native policy is looked at again later");
+                return;
+            }
+            Err(error) => {
+                // A disk fault must not keep a bad policy from going away.
+                tracing::warn!(%error, "cannot lock the native policy");
+                None
+            }
+        };
+        let desired = if self.is_uninstalling() {
+            Desired::Remove(UNINSTALLING.to_owned())
+        } else {
+            desired
+        };
+        let clock = || self.sources.clock.now_utc().0.div_euclid(1_000_000);
+        worker.enforcer.set_soak_secs(u64::from(
+            self.sources.config.borrow().config.policy.native_soak_secs,
+        ));
         let contact = self.sources.comms.as_ref().map(|c| {
             c.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -232,7 +270,7 @@ impl<B: NativeDeployBackend + Clone + Send + 'static> NativePolicySubsystem<B> {
         let Worker {
             enforcer, device, ..
         } = &mut *worker;
-        enforcer.tick(now, desired, &signals, &*device.probe);
+        enforcer.tick(&clock, desired, &signals, &*device.probe);
         if !enforcer.on_trial() {
             worker.blocked_essential = None;
         }
@@ -265,8 +303,8 @@ impl<B: NativeDeployBackend + Clone + Send + 'static> NativePolicySubsystem<B> {
         if config.native == NativeEnforcement::Off {
             return Desired::Remove("turned off by policy.native in agent.toml".to_owned());
         }
-        if is_uninstalling(&self.sources.data_dir, self.sources.clock.now_utc()) {
-            return Desired::Remove("Palisade is being uninstalled".to_owned());
+        if self.is_uninstalling() {
+            return Desired::Remove(UNINSTALLING.to_owned());
         }
         let active = self.sources.cache.current();
         match active.load() {
@@ -283,7 +321,7 @@ impl<B: NativeDeployBackend + Clone + Send + 'static> NativePolicySubsystem<B> {
                 return Desired::Remove("the device is not enrolled and has no policy".to_owned());
             }
             Load::Active { signed: false, .. } => {
-                return Desired::Hold(
+                return Desired::Keep(
                     "the policy's signature is not verified, so it is not deployed".to_owned(),
                 );
             }
@@ -313,11 +351,12 @@ impl<B: NativeDeployBackend + Clone + Send + 'static> NativePolicySubsystem<B> {
                 .deployed()
                 .is_some_and(|d| !d.enforcing && d.policy.bundle == bundle)
         {
-            return Desired::Hold(
+            return Desired::Keep(
                 "waiting for the server's time, which says whether a learning window is over"
                     .to_owned(),
             );
         }
+        let offline = state.connectivity == Connectivity::Disconnected;
         match self.compiled(worker, &active, document, state, bundle.clone()) {
             Ok(native) => Desired::Policy(Box::new(Wanted {
                 policy: PolicyRefs {
@@ -327,9 +366,14 @@ impl<B: NativeDeployBackend + Clone + Send + 'static> NativePolicySubsystem<B> {
                     bundle,
                 },
                 native,
+                offline,
             })),
-            Err(error) => Desired::Hold(format!("the policy has no native form: {error}")),
+            Err(error) => Desired::Keep(format!("the policy has no native form: {error}")),
         }
+    }
+
+    fn is_uninstalling(&self) -> bool {
+        is_uninstalling(&self.sources.data_dir, self.sources.clock.now_utc())
     }
 
     fn is_enrolled(&self) -> bool {
@@ -359,6 +403,7 @@ impl<B: NativeDeployBackend + Clone + Send + 'static> NativePolicySubsystem<B> {
         if let Some(c) = &worker.compiled
             && c.key == key
             && !worker.stale
+            && !c.native.incomplete
             && (c.at.elapsed() < RESOLVE || !names_files(document))
         {
             return Ok(Arc::clone(&c.native));
@@ -384,6 +429,7 @@ impl<B: NativeDeployBackend + Clone + Send + 'static> NativePolicySubsystem<B> {
             own: &own,
             essential: &(worker.device.essential)(),
             files: &files,
+            variables: &worker.device.variables,
         })
         .map_err(|e| e.to_string())?;
         worker.files.save();
@@ -421,7 +467,13 @@ impl<B: NativeDeployBackend + Clone + Send + 'static> NativePolicySubsystem<B> {
             worker
                 .enforcer
                 .deployed()
-                .map(|d| d.unenforced.iter().map(|u| u.rule_id).collect()),
+                .filter(|_| worker.enforcer.is_settled())
+                .map(|d| Coverage {
+                    version: d.policy.version,
+                    bundle: d.policy.bundle.clone(),
+                    unheld: d.unenforced.iter().map(|u| u.rule_id).collect(),
+                    default_deny: d.default_deny.clone(),
+                }),
         );
         let at = crate::policy_cache::clamp_now(self.sources.clock.as_ref());
         for report in worker.enforcer.take_reports() {
@@ -595,6 +647,33 @@ pub(crate) fn announce_uninstall(
     .map_err(std::io::Error::other)
 }
 
+/// Removes the policies with `remove` because Palisade is being uninstalled.
+/// The service still runs then. It is told first, so it deploys none again,
+/// and what it is doing is waited for. If the policies cannot be removed the
+/// uninstall ends, and the service is told to go on.
+#[cfg(any(windows, test))]
+pub(crate) fn remove_for_uninstall(
+    data_dir: &Path,
+    now: palisade_core::platform::UtcTime,
+    wait: Duration,
+    remove: impl FnOnce() -> Result<usize, String>,
+) -> Result<usize, String> {
+    announce_uninstall(data_dir, now).map_err(|e| format!("cannot tell the service: {e}"))?;
+    let removed = DeployLock::acquire(&data_dir.join(STATE_DIR), wait)
+        .map_err(|e| e.to_string())
+        .and_then(|lock| {
+            let removed = remove();
+            drop(lock);
+            removed
+        });
+    if removed.is_err()
+        && let Err(e) = std::fs::remove_file(data_dir.join(STATE_DIR).join(UNINSTALL_FILE))
+    {
+        tracing::warn!(error = %e, "the service still expects an uninstall");
+    }
+    removed
+}
+
 fn is_uninstalling(data_dir: &Path, now: palisade_core::platform::UtcTime) -> bool {
     let path = data_dir.join(STATE_DIR).join(UNINSTALL_FILE);
     let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -763,12 +842,18 @@ impl<B: NativeDeployBackend + Clone + Send + 'static> Subsystem for NativePolicy
 pub struct UnsupportedSubsystem {
     status: Status,
     cache: Arc<PolicyCache>,
+    config: watch::Receiver<LoadedConfig>,
 }
 
 impl UnsupportedSubsystem {
     /// Reports `why`, and records it in `data_dir`.
     #[must_use]
-    pub fn new(cache: Arc<PolicyCache>, data_dir: &Path, why: String) -> Self {
+    pub fn new(
+        cache: Arc<PolicyCache>,
+        config: watch::Receiver<LoadedConfig>,
+        data_dir: &Path,
+        why: String,
+    ) -> Self {
         let status = Status {
             phase: Phase::Unsupported,
             detail: why,
@@ -777,7 +862,11 @@ impl UnsupportedSubsystem {
         if let Err(error) = write_status(data_dir, &status) {
             tracing::warn!(%error, "cannot write the native policy status");
         }
-        Self { status, cache }
+        Self {
+            status,
+            cache,
+            config,
+        }
     }
 }
 
@@ -799,6 +888,10 @@ impl Subsystem for UnsupportedSubsystem {
     }
 
     fn health(&self) -> Health {
+        // An administrator who turned it off does not miss it.
+        if self.config.borrow().config.policy.native == NativeEnforcement::Off {
+            return Health::Healthy;
+        }
         let active = self.cache.current();
         let enforce = active.policy().policy().document().policy.mode == Mode::Enforce
             && active.bundle_sha256().is_some();

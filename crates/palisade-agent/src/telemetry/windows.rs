@@ -112,7 +112,7 @@ impl TraceSession for etw::Session {
 /// Machine roots shared by policy evaluation and installer scope matching.
 /// Per-user roots are resolved separately for the observed process token.
 #[must_use]
-pub(super) fn learning_path_variables() -> palisade_policy::facts::PathVariables {
+pub(crate) fn learning_path_variables() -> palisade_policy::facts::PathVariables {
     use palisade_policy::facts::{PathVariable, PathVariables};
     let mut variables = PathVariables::new();
     if let Ok(system) = crate::ffi::eventlog::system_directory()

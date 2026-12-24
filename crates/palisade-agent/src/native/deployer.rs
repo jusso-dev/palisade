@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use palisade_core::Guid;
-use palisade_core::codeintegrity::{RuleOption, is_inbox_policy_guid, is_reserved_policy_guid};
+use palisade_core::codeintegrity::{
+    RuleOption, VersionEx, is_inbox_policy_guid, is_reserved_policy_guid,
+};
 use palisade_policy::native::ci::bin::{compile_cip, decompile_cip, inspect_cip};
 use palisade_policy::native::ci::multi::{LEGACY_POLICY_FILENAME, MultiPolicyPlan, PolicyUnit};
 use palisade_policy::native::lint::{LintContext, LintReport, lint_plan};
@@ -94,6 +96,15 @@ pub struct ApplyOutcome {
     pub requires_reboot: bool,
 }
 
+/// A plan that passed every check and only has to be activated
+/// ([`NativeDeployer::prepare`]).
+#[derive(Clone, Debug)]
+pub struct PreparedPlan {
+    lint_report: LintReport,
+    before: ActivePolicySnapshot,
+    units: Vec<StagedBinaryUnit>,
+}
+
 /// Error returned by [`NativeDeployBackend`] or [`NativeDeployer`] (#89, #91).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeployError {
@@ -115,6 +126,12 @@ pub enum DeployError {
     CompileFailed(String),
     /// Staging or OS activation failed (triggers automatic rollback to LKG).
     BackendFailed(String),
+    /// The OS may or may not apply the new policy: it could not be asked, or
+    /// neither the activation nor the rollback went through. The caller has to
+    /// treat the policy as deployed, and as unproven.
+    Unsettled(String),
+    /// The agent's own record of its deployments could not be written.
+    StateNotSaved(String),
     /// LKG store or rollback failed.
     Rollback(RollbackError),
 }
@@ -147,6 +164,12 @@ impl fmt::Display for DeployError {
             ),
             Self::CompileFailed(msg) => write!(f, "binary policy compilation failed: {msg}"),
             Self::BackendFailed(msg) => write!(f, "native deployment backend failed: {msg}"),
+            Self::Unsettled(msg) => {
+                write!(f, "it is not known which native policy the OS applies: {msg}")
+            }
+            Self::StateNotSaved(msg) => {
+                write!(f, "the native policy state cannot be saved: {msg}")
+            }
             Self::Rollback(e) => write!(f, "rollback failed: {e}"),
         }
     }
@@ -662,17 +685,8 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
         &self.lkg
     }
 
-    /// Transactionally applies `plan` (#89, #91):
-    /// 1. Enforces the ADR 0018 emergency-mode invariant.
-    /// 2. Runs the `NAT001`–`NAT2xx` pre-deploy linter (blocking on `Error`
-    ///    unless a valid [`SignedLintOverride`] is supplied AND no non-overridable
-    ///    errors are present).
-    /// 3. Snapshots currently active Palisade units into the 3-gen LKG store.
-    /// 4. Compiles and stages all units (using `prebuilt_binaries` when signed
-    ///    artifacts are supplied by the server).
-    /// 5. Activates via `backend.activate_refresh()`; on any failure, rolls back
-    ///    immediately to the captured LKG snapshot.
-    /// 6. Reconciles observed state and arms the dead-man rollback timer.
+    /// Transactionally applies `plan` (#89, #91): [`Self::prepare`], then
+    /// [`Self::commit`].
     pub fn apply_plan(
         &self,
         plan: &MultiPolicyPlan,
@@ -681,6 +695,29 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
         lint_override: Option<&SignedLintOverride>,
         now_unix: i64,
     ) -> Result<ApplyOutcome, DeployError> {
+        let prepared = self.prepare(plan, lint_ctx, prebuilt_binaries, lint_override, now_unix)?;
+        self.commit(plan, prepared, now_unix)
+    }
+
+    /// Everything a deployment of `plan` needs before the OS changes, so the
+    /// caller can record it first:
+    /// 1. Enforces the ADR 0018 emergency-mode invariant.
+    /// 2. Runs the `NAT001`–`NAT2xx` pre-deploy linter (blocking on `Error`
+    ///    unless a valid [`SignedLintOverride`] is supplied AND no non-overridable
+    ///    errors are present).
+    /// 3. Snapshots currently active Palisade units into the 3-gen LKG store.
+    /// 4. Compiles all units (using `prebuilt_binaries` when signed artifacts
+    ///    are supplied by the server).
+    ///
+    /// An error leaves the OS as it was.
+    pub fn prepare(
+        &self,
+        plan: &MultiPolicyPlan,
+        lint_ctx: &LintContext,
+        prebuilt_binaries: &BTreeMap<Guid, Vec<u8>>,
+        lint_override: Option<&SignedLintOverride>,
+        now_unix: i64,
+    ) -> Result<PreparedPlan, DeployError> {
         if self.emergency_mode {
             return Err(DeployError::EmergencyModeLocked);
         }
@@ -739,30 +776,61 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
             });
         }
 
-        // 4. Stage & activate, then retire Palisade's units the plan no longer
-        // has; roll back automatically on any failure
-        let wanted: BTreeSet<Guid> = staged_units.iter().map(|u| u.policy_id).collect();
+        Ok(PreparedPlan {
+            lint_report,
+            before: before_snap,
+            units: staged_units,
+        })
+    }
+
+    /// Stages and activates a [`PreparedPlan`], retires Palisade's units
+    /// `plan` no longer has, reconciles what the OS then reports and arms the
+    /// dead-man rollback timer. A failed activation is rolled back to the LKG
+    /// snapshot at once.
+    ///
+    /// # Errors
+    ///
+    /// [`DeployError::Unsettled`] if the policy may be active all the same.
+    /// After any other error the LKG snapshot is.
+    pub fn commit(
+        &self,
+        plan: &MultiPolicyPlan,
+        prepared: PreparedPlan,
+        now_unix: i64,
+    ) -> Result<ApplyOutcome, DeployError> {
+        if self.emergency_mode {
+            return Err(DeployError::EmergencyModeLocked);
+        }
+        let PreparedPlan {
+            lint_report,
+            before,
+            units,
+        } = prepared;
+        let wanted: BTreeSet<Guid> = units.iter().map(|u| u.policy_id).collect();
         let stage_res: Result<(), DeployError> = (|| {
-            for su in &staged_units {
+            for (su, unit) in units.iter().zip(&plan.units) {
+                self.make_way(&before, su.policy_id, unit.policy.version)?;
                 self.backend.stage_unit(su)?;
             }
             self.backend.activate_refresh()?;
-            self.retire(&before_snap, &wanted)
+            self.retire(&before, &wanted)
         })();
 
         if let Err(err) = stage_res {
             // A unit staged for the first time is not in the snapshot, so the
             // rollback has to be told it is Palisade's.
             if let Err(rollback) = self.restore_lkg(&wanted, now_unix) {
-                return Err(DeployError::BackendFailed(format!(
+                return Err(DeployError::Unsettled(format!(
                     "{err}; rolling back failed too: {rollback}"
                 )));
             }
             return Err(err);
         }
 
-        // 5. Reconcile post-deploy observed state & arm dead-man switch
-        let after_snap = self.backend.observe_active(now_unix)?;
+        let after_snap = self
+            .backend
+            .observe_active(now_unix)
+            .map_err(|e| DeployError::Unsettled(e.to_string()))?;
         let reconciliation = reconcile_plan(plan, &after_snap);
         let any_enforce = plan
             .units
@@ -772,7 +840,7 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
             DeadManRollbackTimer::arm(now_unix, self.deadman_soak_secs, any_enforce);
 
         Ok(ApplyOutcome {
-            applied_units: staged_units.len(),
+            applied_units: units.len(),
             lint_report,
             reconciliation,
             deadman_timer,
@@ -840,16 +908,48 @@ impl<B: NativeDeployBackend> NativeDeployer<B> {
             }
         }
         for u in &units {
-            self.backend.stage_unit(&StagedBinaryUnit {
-                policy_id: u.record.policy_id,
-                base_policy_id: u.record.base_policy_id,
-                filename: u.record.filename.clone(),
-                signed: u.record.signed,
-                bytes: u.bytes.clone(),
-            })?;
+            self.make_way(&current, u.record.policy_id, u.record.version)?;
         }
-        self.backend.activate_refresh()?;
+        let activate = || -> Result<(), DeployError> {
+            for u in &units {
+                self.backend.stage_unit(&StagedBinaryUnit {
+                    policy_id: u.record.policy_id,
+                    base_policy_id: u.record.base_policy_id,
+                    filename: u.record.filename.clone(),
+                    signed: u.record.signed,
+                    bytes: u.bytes.clone(),
+                })?;
+            }
+            self.backend.activate_refresh()
+        };
+        if activate().is_err() {
+            // Whatever keeps the snapshot from coming back, the policy that is
+            // being rolled back has to go. It may be gone already.
+            for u in &units {
+                let _ = self.backend.remove_unit(u.record.policy_id, false);
+            }
+            activate()?;
+        }
         Ok(units.len())
+    }
+
+    /// Removes the policy `id` in `current` if it is newer than `version`,
+    /// which is about to be activated: the OS does not replace a policy by an
+    /// older version of itself.
+    pub(crate) fn make_way(
+        &self,
+        current: &ActivePolicySnapshot,
+        id: Guid,
+        version: VersionEx,
+    ) -> Result<(), DeployError> {
+        let newer = current
+            .policies
+            .iter()
+            .any(|p| p.policy_id == id && !p.is_system_policy && p.version > version);
+        if newer {
+            self.backend.remove_unit(id, false)?;
+        }
+        Ok(())
     }
 
     /// Removes Palisade's units in `before` that are not `wanted`.

@@ -854,18 +854,18 @@ impl ExecutionEvaluator {
         self
     }
 
-    /// Whether `decision` would stop a file and the OS says so itself.
-    fn os_reports(&self, decision: &Decision) -> bool {
+    /// Whether `decision`, made under the policy `active`, would stop a file
+    /// of this kind and the OS says so itself.
+    fn os_reports(&self, active: &Active, kind: ObjectType, decision: &Decision) -> bool {
         let stops = matches!(
             decision.outcome(),
             PolicyOutcome::Blocked | PolicyOutcome::AllowedAudit
         ) && decision.would_have_been() != PolicyOutcome::PendingUser;
         let rule = decision.matched_rule().map(|r| r.rule_id);
         stops
-            && self
-                .native_rules
-                .as_ref()
-                .is_some_and(|n| n.os_decides(rule))
+            && self.native_rules.as_ref().is_some_and(|n| {
+                n.os_decides(active.policy_version(), active.bundle_sha256(), kind, rule)
+            })
     }
 
     /// Forwards Palisade execution/library/driver decisions `(pid, sha256, ts)`
@@ -1293,7 +1293,7 @@ impl ExecutionEvaluator {
             }
         }
 
-        if let Some(dec) = decision.filter(|d| !self.os_reports(d))
+        if let Some(dec) = decision.filter(|d| !self.os_reports(&active, ObjectType::Executable, d))
             && let Some(mut ev) = build_decision_event(
                 EventType::ExecDecision,
                 ObjectType::Executable,
@@ -1619,7 +1619,7 @@ impl ExecutionEvaluator {
 
         if emit_decision
             && let Some(ref dec) = decision
-            && !self.os_reports(dec)
+            && !self.os_reports(&active, object_type, dec)
             && let Some(mut ev) = build_decision_event(
                 event_type,
                 object_type,

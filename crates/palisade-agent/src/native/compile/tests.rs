@@ -1,8 +1,10 @@
 use palisade_core::codeintegrity::VersionEx;
 use palisade_policy::bundle::BundleSets;
+use palisade_policy::hashset::Digests;
 use palisade_policy::mode::Connectivity;
 use palisade_policy::native::simulate::NativeVerdict;
 use palisade_policy::native::simulate::simulate_plan;
+use palisade_policy::scope::{Schedule, SetRef};
 use serde_json::{Value, json};
 
 use super::*;
@@ -38,24 +40,28 @@ impl FileResolver for Device {
     fn by_content(&self, sha256: &str) -> Option<FileIdentityRecord> {
         (sha256 == sha(TOOL)).then(|| program(r"C:\Tools\tool.exe", TOOL))
     }
-    fn matching(&self, _: ActionKind, tree: &Match) -> Vec<MatchedFile> {
+    fn matching(&self, _: ActionKind, tree: &Match) -> Matches {
         let named = |field, value: &str| {
             criteria(tree)
                 .iter()
                 .any(|c| c.field == field && c.values.iter().any(|v| v == value))
         };
-        if named(Field::SignerPublisher, "Example Ltd") {
-            vec![MatchedFile {
-                record: program(r"C:\Apps\signed.exe", SIGNED),
-                signer_root: Some("5a".repeat(32)),
-            }]
-        } else if named(Field::SignerPublisher, "Curve Ltd") {
-            vec![MatchedFile {
-                record: program(r"C:\Apps\curve.exe", SIGNED),
-                signer_root: None,
-            }]
+        let file = |path, signer_roots| MatchedFile {
+            record: program(path, SIGNED),
+            signer_roots,
+        };
+        let files = if named(Field::SignerPublisher, "Example Ltd") {
+            vec![file(r"C:\Apps\signed.exe", vec!["5a".repeat(32)])]
+        } else if named(Field::SignerPublisher, "Curve Ltd")
+            || named(Field::SignerPublisher, "Huge Ltd")
+        {
+            vec![file(r"C:\Apps\curve.exe", Vec::new())]
         } else {
             Vec::new()
+        };
+        Matches {
+            files,
+            capped: named(Field::SignerPublisher, "Huge Ltd"),
         }
     }
 }
@@ -102,6 +108,30 @@ fn policy(rules: Vec<Value>, extra: Value) -> PolicyDocument {
 }
 
 fn build(document: &PolicyDocument, mode: Mode) -> NativePolicy {
+    build_with(
+        document,
+        mode,
+        &BundleSets::default(),
+        &PathVariables::new(),
+    )
+}
+
+fn build_with(
+    document: &PolicyDocument,
+    mode: Mode,
+    sets: &dyn ScopeLibrary,
+    variables: &PathVariables,
+) -> NativePolicy {
+    build_on(document, mode, sets, variables, &Device)
+}
+
+fn build_on(
+    document: &PolicyDocument,
+    mode: Mode,
+    sets: &dyn ScopeLibrary,
+    variables: &PathVariables,
+    files: &dyn FileResolver,
+) -> NativePolicy {
     let own = OwnFiles {
         files: vec![program(
             r"C:\Program Files\Palisade\palisade-agent.exe",
@@ -122,13 +152,14 @@ fn build(document: &PolicyDocument, mode: Mode) -> NativePolicy {
     };
     compile(&Inputs {
         document,
-        sets: &BundleSets::default(),
+        sets,
         state: &state(mode),
         target: TargetProfile::server_2025(),
         tenant: "tenant".to_owned(),
         own: &own,
         essential: &[services],
-        files: &Device,
+        files,
+        variables,
     })
     .unwrap()
 }
@@ -396,4 +427,241 @@ fn the_digest_follows_the_content_and_not_the_deployment() {
         VersionEx::new(10, NATIVE_MAJOR, 1, 4_464)
     );
     assert!(compile_cip(&numbered.units[0].policy).is_ok());
+}
+
+fn default_rule(n: u32, action: &str, extra: Value) -> Value {
+    let mut rule = rule(n, action, json!({"all": []}));
+    let more = json!({"name": format!("Default {n}"), "catch_all": true});
+    for fields in [&more, &extra] {
+        let fields = fields.as_object().unwrap().clone();
+        rule.as_object_mut().unwrap().extend(fields);
+    }
+    rule
+}
+
+/// What a policy with these default rules does with an unknown program, and
+/// the rules it does not hold.
+fn defaults(rules: Vec<Value>, extra: Value) -> (NativeVerdict, Vec<String>) {
+    let native = build(&policy(rules, extra), Mode::Enforce);
+    let unknown = SimulatedFile {
+        path: r"C:\Apps\unknown.exe".to_owned(),
+        ..SimulatedFile::default()
+    };
+    let blocks = simulate_plan(&native.plan, &unknown).verdict;
+    assert_eq!(
+        native.default_deny.contains(&ObjectType::Executable),
+        blocks == NativeVerdict::Blocked
+    );
+    let unheld = native.unenforced.into_iter().map(|u| u.name).collect();
+    (blocks, unheld)
+}
+
+#[test]
+fn only_a_default_for_every_file_becomes_the_native_one() {
+    use NativeVerdict::{Allowed, Blocked};
+    let detect = || json!({"unknown": {"default": "detect"}});
+    let everything = json!({});
+    let one = |action, rule, extra| defaults(vec![default_rule(1, action, rule)], extra);
+
+    assert_eq!(
+        one("allow", everything.clone(), json!({})),
+        (Allowed, vec![])
+    );
+    // It blocks although unknown files would otherwise run.
+    assert_eq!(one("deny", everything.clone(), detect()), (Blocked, vec![]));
+
+    let partial = [
+        json!({"object_types": ["script.powershell"]}),
+        json!({"object_types": ["executable"]}),
+        json!({"match": is("path.file_name", "a.exe")}),
+        json!({"scope": {}}),
+        json!({"expires_at": "2090-01-01T00:00:00Z"}),
+    ];
+    for rule in partial {
+        let said = vec!["Default 1".to_owned()];
+        assert_eq!(
+            one("allow", rule.clone(), json!({})),
+            (Blocked, said.clone()),
+            "{rule}"
+        );
+        assert_eq!(
+            one("deny", rule.clone(), detect()),
+            (Allowed, said),
+            "{rule}"
+        );
+        // What the native default does anyway needs no saying.
+        assert_eq!(one("allow", rule.clone(), detect()), (Allowed, vec![]));
+        assert_eq!(one("deny", rule, json!({})), (Blocked, vec![]));
+    }
+    let reports = json!({"enforcement_override": "never_enforce"});
+    assert_eq!(one("deny", reports, json!({})).1, ["Default 1"]);
+    // A rule for every kind of file the native policy decides on is for all.
+    let every: Vec<_> = ObjectType::ALL.iter().map(ToString::to_string).collect();
+    let every = json!({"object_types": every});
+    assert_eq!(one("allow", every, json!({})), (Allowed, vec![]));
+}
+
+#[test]
+fn of_two_defaults_the_engines_choice_counts() {
+    let pick = |model: &str| {
+        let mut document = policy(
+            vec![default_rule(1, "allow", json!({}))],
+            json!({"precedence_model": model, "rule_sets": [uuid(2), uuid(3)]}),
+        );
+        let mut second = document.rule_sets[0].clone();
+        let more = policy(vec![default_rule(2, "deny", json!({}))], json!({}));
+        second.id = serde_json::from_value(json!(uuid(3))).unwrap();
+        second.rules.clone_from(&more.rule_sets[0].rules);
+        document.rule_sets.push(second);
+        build(&document, Mode::Enforce).default_deny.is_empty()
+    };
+    assert!(!pick("deny_wins"));
+    assert!(pick("allow_wins"));
+}
+
+#[test]
+fn types_the_native_default_cannot_tell_apart_are_named() {
+    let library = json!({"unknown": {"default": "detect", "by_type": {"library": "block"}}});
+    let native = build(&policy(vec![], library), Mode::Enforce);
+    assert!(native.default_deny.is_empty(), "an unknown library runs");
+    assert!(native.notes.iter().any(|n| n.contains("unknown.by_type")));
+}
+
+/// One set with the content hash of the tool.
+#[derive(Debug)]
+struct Approved;
+
+impl ScopeLibrary for Approved {
+    fn principal_set(&self, _: &SetRef) -> Option<Vec<String>> {
+        None
+    }
+    fn network_set(&self, _: &SetRef) -> Option<Vec<String>> {
+        None
+    }
+    fn schedule_set(&self, _: &SetRef) -> Option<Schedule> {
+        None
+    }
+    fn hash_set(&self, _: &SetRef, field: Field) -> Option<Digests> {
+        (field == Field::HashSha256).then(|| Digests::from_digests([[0xbb; 32]]))
+    }
+}
+
+#[test]
+fn a_library_hash_set_approves_the_files_in_it() {
+    let member = json!({"criterion": {
+        "field": "hash.sha256", "operator": "member_of",
+        "set": {"id": uuid(9), "pin": 1}}});
+    let document = policy(vec![rule(1, "allow", member)], json!({}));
+    let native = build_with(&document, Mode::Enforce, &Approved, &PathVariables::new());
+    assert_eq!(native.unenforced, []);
+    let tool = program(r"C:\Tools\tool.exe", TOOL);
+    assert_eq!(verdict(&native, &tool), NativeVerdict::Allowed);
+    let other = program(r"C:\Tools\other.exe", SIGNED);
+    assert_eq!(verdict(&native, &other), NativeVerdict::Blocked);
+}
+
+#[test]
+fn a_rule_with_more_files_than_fit_says_so() {
+    let document = policy(
+        vec![rule(1, "allow", is("signer.publisher", "Huge Ltd"))],
+        json!({}),
+    );
+    let native = build(&document, Mode::Enforce);
+    let curve = program(r"C:\Apps\curve.exe", SIGNED);
+    assert_eq!(verdict(&native, &curve), NativeVerdict::Allowed);
+    assert!(native.unenforced[0].reason.contains("more files"));
+    assert!(!native.unenforced[0].waiting);
+}
+
+#[test]
+fn folder_variables_become_this_devices_folders() {
+    let folders = PathVariables::new()
+        .with(PathVariable::OsDrive, &["C:\\"])
+        .with(
+            PathVariable::ProgramFiles,
+            &[
+                r"C:\Program Files",
+                r"C:\Program Files",
+                r"D:\Program Files (x86)",
+            ],
+        )
+        .with(PathVariable::ProgramData, &[r"C:\ProgramData"])
+        .with(PathVariable::UserProfile, &[r"C:\Users\a"]);
+    let under = |operator: &str, value: &str| json!({"criterion": {"field": "path.full", "operator": operator, "values": [value]}});
+    let document = policy(
+        vec![
+            rule(1, "allow", under("wildcard", r"%PROGRAMFILES%\**")),
+            rule(2, "allow", under("starts_with", r"%ProgramData%\Vendor")),
+            rule(3, "allow", under("equals", r"%PROGRAMDATA%\one.exe")),
+            rule(4, "allow", under("starts_with", r"%USERPROFILE%\Tools")),
+            rule(5, "allow", under("starts_with", r"%PUBLIC%\Tools")),
+        ],
+        json!({}),
+    );
+    let native = build_with(&document, Mode::Enforce, &BundleSets::default(), &folders);
+    let mut paths: Vec<_> = native.plan.units[0]
+        .policy
+        .file_rules
+        .iter()
+        .filter(|r| !r.id.starts_with("ID_ALLOW_PALISADE"))
+        .filter_map(|r| r.file_path.as_deref())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            r"%OSDRIVE%\Program Files\*",
+            r"%OSDRIVE%\ProgramData\Vendor",
+            r"%OSDRIVE%\ProgramData\Vendor\*",
+            r"%OSDRIVE%\ProgramData\one.exe",
+            r"D:\Program Files (x86)\*",
+        ]
+    );
+    // One that differs by user, and one this device has no folder for.
+    let unheld: Vec<_> = native.unenforced.iter().map(|u| u.name.as_str()).collect();
+    assert_eq!(unheld, ["Rule 4", "Rule 5"]);
+    assert!(native.unenforced[0].reason.contains("%USERPROFILE%"));
+
+    // The OS ignores an allow by path for what a user could have put there.
+    let run = |path: &str, writable| {
+        let file = SimulatedFile {
+            path: path.to_owned(),
+            user_writable_path: writable,
+            on_os_volume: true,
+            ..SimulatedFile::default()
+        };
+        simulate_plan(&native.plan, &file).verdict
+    };
+    let app = r"C:\Program Files\App\app.exe";
+    assert_eq!(run(app, false), NativeVerdict::Allowed);
+    assert_eq!(run(app, true), NativeVerdict::Blocked);
+    let drop = r"C:\ProgramData\Vendor\drop.exe";
+    assert_eq!(run(drop, false), NativeVerdict::Allowed);
+    assert_eq!(run(drop, true), NativeVerdict::Blocked);
+    assert_eq!(run(r"C:\Apps\app.exe", false), NativeVerdict::Blocked);
+}
+
+#[test]
+fn a_file_seen_for_the_first_time_only_relaxes_the_policy() {
+    let relaxes = |action: &str, tree: Value| {
+        let document = policy(vec![rule(1, action, tree)], json!({}));
+        let on = |files: &dyn FileResolver| {
+            let (sets, folders) = (BundleSets::default(), PathVariables::new());
+            build_on(&document, Mode::Enforce, &sets, &folders, files)
+        };
+        let (before, after) = (on(&NoFiles), on(&Device));
+        assert_ne!(before.digest, after.digest);
+        let units = |n: &NativePolicy| -> Vec<_> {
+            n.plan.units.iter().map(|u| u.policy.clone()).collect()
+        };
+        crate::native::relax::only_relaxes(&units(&before), &units(&after), &after.as_images)
+    };
+    let hash = || is("hash.sha256", &sha(TOOL));
+    let publisher = |name| is("signer.publisher", name);
+    assert!(relaxes("allow", hash()));
+    assert!(relaxes("allow", publisher("Example Ltd")));
+    assert!(relaxes("allow", publisher("Curve Ltd")));
+    // Now a program is stopped that ran before.
+    assert!(!relaxes("deny", hash()));
+    assert!(!relaxes("deny", publisher("Example Ltd")));
 }

@@ -238,6 +238,15 @@ impl Collection {
         self.next_scan = Instant::now();
     }
 
+    /// Whether the code integrity log is subscribed to, and the subscription
+    /// has not failed.
+    fn reads_code_integrity(&self) -> bool {
+        self.active.iter().any(|(name, live)| {
+            super::spec_for(name).is_some_and(|s| s.source == super::Source::CodeIntegrity)
+                && lock(&live.state).failed.is_none()
+        })
+    }
+
     fn refresh(&mut self) -> io::Result<Option<String>> {
         let now = Instant::now();
         if now < self.next_scan {
@@ -361,7 +370,26 @@ impl Runtime {
         }
         Ok(())
     }
+    /// Moves records on, and says whether the log with the OS's own decisions
+    /// is read: only then does the evaluator leave those decisions to it.
     pub(crate) fn pump(
+        &mut self,
+        pipeline: &mut Pipeline,
+        utc: i64,
+        mono: u64,
+        stopping: impl Fn() -> bool,
+    ) -> io::Result<Option<String>> {
+        let result = self.pump_records(pipeline, utc, mono, stopping);
+        let reads = result.is_ok()
+            && self
+                .inner
+                .as_ref()
+                .is_some_and(Collection::reads_code_integrity);
+        self.native_rules.set_collecting(reads);
+        result
+    }
+
+    fn pump_records(
         &mut self,
         pipeline: &mut Pipeline,
         utc: i64,
@@ -431,6 +459,12 @@ impl Runtime {
         }
         self.next = Instant::now() + Duration::from_millis(100);
         Ok(self.status.clone())
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.native_rules.set_collecting(false);
     }
 }
 

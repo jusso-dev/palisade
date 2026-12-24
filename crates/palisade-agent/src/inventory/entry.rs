@@ -120,6 +120,10 @@ pub struct IdentitySummary {
     /// The trusted signer's publisher name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signer: Option<String>,
+    /// Every other publisher a signature inside the file names, trusted or
+    /// not: a file can have several, and the policy can trust them later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publishers: Vec<String>,
     /// The product name from the version resource.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub product: Option<String>,
@@ -140,6 +144,24 @@ pub struct IdentitySummary {
     pub alternate_streams: Vec<StreamSummary>,
 }
 
+/// The publishers the signatures inside the file name, without `signer`.
+fn publishers_besides(id: &FileIdentity, signer: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = id
+        .signatures
+        .computed()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let leaf = s.chain.as_ref()?.leaf.as_ref()?;
+            leaf.subject_cn.clone().or_else(|| leaf.subject_o.clone())
+        })
+        .filter(|name| Some(name.as_str()) != signer)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 impl IdentitySummary {
     /// The summary of a computed identity. Fields its tiers did not compute
     /// stay `None`.
@@ -148,6 +170,7 @@ impl IdentitySummary {
         let kind = id.kind.computed();
         let hashes = id.hashes.computed();
         let version = id.version();
+        let signer = id.trusted_signer().and_then(|s| s.publisher_name.clone());
         Self {
             kind: kind.map(|k| k.content_kind.clone()),
             executable_content: kind.map(|k| k.executable_content),
@@ -161,7 +184,8 @@ impl IdentitySummary {
                 .signing_state
                 .computed()
                 .map(|s| format!("{:?}", s.state).to_ascii_lowercase()),
-            signer: id.trusted_signer().and_then(|s| s.publisher_name.clone()),
+            publishers: publishers_besides(id, signer.as_deref()),
+            signer,
             product: version.and_then(|v| v.product_name.clone()),
             version: version.and_then(|v| v.file_version.clone()),
             original_name: version.and_then(|v| v.original_file_name.clone()),

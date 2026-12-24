@@ -957,6 +957,9 @@ impl Pipeline {
             .pending(record.class, record.seq.checked_sub(1), 1, usize::MAX)
             .map_err(std::io::Error::other)?;
         Ok(if stored.first() == Some(record) {
+            // The journal forgets the record next, and a failed sync may be
+            // why it is still there.
+            self.spool.sync().map_err(std::io::Error::other)?;
             NativeHandoff::Stored
         } else {
             NativeHandoff::Superseded

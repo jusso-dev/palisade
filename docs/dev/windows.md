@@ -145,10 +145,11 @@ machine:
 
 A new enforcing policy is on trial. The agent brings the previous one back at once if the policy
 blocks Palisade's own programs, blocks a file in the system folder, makes the OS start in audit mode
-because a boot driver was blocked, or if the machine or agent starts three times without settling. It
-also does so if it cannot reach the server within the trial (30 minutes, `native_soak_secs`). A policy
-that would stop the machine or the agent is not deployed at all. `pal agent health` says what
-happened, and which rules the OS cannot enforce.
+because a boot driver was blocked, or if the machine or agent starts three times without settling.
+It also does so if it cannot reach the server within the trial (30 minutes, `native_soak_secs`). A
+policy that would stop the machine or the agent is not deployed at all. A service that could not
+start under the bad policy stays stopped after the rollback: start it, or restart the computer.
+`pal agent health` says what happened, and which rules the OS cannot enforce.
 
 What stays blocked is what the policy says: often a tool nobody wrote a rule for. PowerShell runs in
 Constrained Language Mode, so scripts that use .NET directly fail in an administrator's shell too.
@@ -187,8 +188,9 @@ From least to most drastic. All but the first need an elevated terminal.
 5. **If no terminal starts**, restart into the Windows Recovery Environment (hold Shift while
    choosing Restart, or let the machine fail to start twice), open a command prompt and find the
    Windows drive, which is often not `C:` there. Do step 4 on that drive with `findstr` and `del`. A
-   cloud VM has no recovery console: attach its disk to another VM and do the same there. The
-   [recovery runbook](../runbooks/native-ci-recovery.md) has the details.
+   cloud VM has no recovery console. If the provider offers a serial console, log in there and do
+   steps 2 to 4 in its command prompt, which the policy allows; otherwise attach the VM's disk to
+   another VM. The [recovery runbook](../runbooks/native-ci-recovery.md) has the details.
 6. **Roll back the VM**, if this happened in one.
 
 Uninstalling removes the policy first, and stops if it cannot. A device the server revoked keeps its

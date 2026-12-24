@@ -1450,6 +1450,12 @@ fn signed_release_command_enables_unmanaged_uninstall_only_when_policy_allows() 
     )
     .unwrap();
     assert_eq!(cli_outcome, Outcome::Released);
+    // The uninstall steps that follow accept the release as well, for this
+    // operation only.
+    let allowed = |op, at| super::unlock_cli::has_authorized_session(&rig.store(), op, at).unwrap();
+    assert!(allowed(Operation::Uninstall, ts(NOW)));
+    assert!(!allowed(Operation::Stop, ts(NOW)));
+    assert!(!allowed(Operation::Uninstall, ts(NOW + 2 * DAY)));
 
     // Once the release command expires, unmanaged uninstall is refused again.
     rig.clock.advance(2 * DAY);
