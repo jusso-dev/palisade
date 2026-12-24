@@ -52,7 +52,7 @@ AzureDiagnostics
 
 ## 2. Private PostgreSQL maintenance via Azure Bastion
 
-PostgreSQL 16 has `publicNetworkAccess: Disabled`. All administrative operations (`bootstrap-postgres.sh`, `migrate up`, `migrate verify`, `create-admin`, `audit verify`) run from a VNet jump host reached via **Azure Bastion** (protected by Entra PIM JIT):
+`deploy.sh` applies migrations through its setup job, so an upgrade needs no jump host. For anything else (`migrate verify`, `audit verify`, `psql`), use a jump host in the VNet reached via **Azure Bastion** (protected by Entra PIM JIT), after [admitting it to the database subnet](first-run-admin-bootstrap.md#when-another-team-runs-the-database):
 
 ```bash
 # 1. Confirm pending migrations (exits 0 if up to date, 3 if pending)

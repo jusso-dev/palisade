@@ -35,8 +35,9 @@ Every console or API change runs in one transaction
    its inherited policies into one document, in the strictest mode of the group and its ancestors.
 3. **Sign and store** the bundle, with the next version, in `published_policy`.
 
-After the commit, connected agents are told to fetch it, including a computer that was moved or
-quarantined. The rest get it at their next check-in.
+After the commit, the server tells the agents connected to it to fetch the bundle, including a computer that
+was moved or quarantined. The rest get it at their next check-in, about once a minute. With several server
+processes, that includes every agent connected to another process, so a quarantine can take over a minute.
 
 If a policy cannot be compiled, or may not be enforced yet, the whole change is refused with the reason,
 and nothing is saved. When the server itself retries, for example at startup, it logs the problem and the

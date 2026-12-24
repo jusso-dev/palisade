@@ -43,10 +43,8 @@ resource acr 'Microsoft.ContainerRegistry/registries@2023-11-01-preview' = {
     publicNetworkAccess: 'Enabled'
     networkRuleBypassOptions: 'AzureServices'
     zoneRedundancy: (skuName == 'Premium' && zoneRedundancy) ? 'Enabled' : 'Disabled'
+    // Exports can only be turned off together with public network access, which the build needs.
     policies: {
-      exportPolicy: {
-        status: 'disabled'
-      }
       quarantinePolicy: {
         status: 'disabled'
       }

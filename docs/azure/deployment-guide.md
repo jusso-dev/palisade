@@ -65,36 +65,20 @@ See [Threat Model & Least Privilege](threat-model.md#3-least-privilege-azure-rba
 
 ![Palisade on Microsoft Azure build, Bicep IaC and safe upgrade pipeline](diagrams/export/05-deployment-pipeline.png)
 
-Use `deploy/azure/acr-build.yaml` with **`az acr run`** (Docker BuildKit) to compile `palisade-server` natively on `linux/amd64` inside Azure—no local Docker daemon or QEMU emulation is needed:
+`deploy.sh` packages a server that is already built, and pins the image by its digest. Build it on Linux x64
+(8 GB of memory or more), or take `palisade-server-<version>-linux-x64` from a release:
 
 ```bash
-# 1. Provision the private ACR (admin user disabled)
-ACR_NAME=$(az deployment group create \
-  -g rg-palisade-prod \
-  -n palisade-prod-acr \
-  -f deploy/azure/acr.bicep \
-  -p environmentName=prod location=australiaeast skuName=Premium \
-  --query properties.outputs.acrName.value -o tsv)
-
-# 2. Build linux/amd64 distroless image in ACR using BuildKit
-COMMIT_SHA=$(git rev-parse --short=7 HEAD)
-TAG="0.1.0-${COMMIT_SHA}"
-
-az acr run \
-  --registry "$ACR_NAME" \
-  --resource-group rg-palisade-prod \
-  --file deploy/azure/acr-build.yaml \
-  --platform linux/amd64 \
-  --set "TAG=${TAG}" \
-  --set "TARGET=distroless" \
-  .
-
-# 3. Resolve and pin the immutable @sha256 digest (never deploy :latest)
-ACR_SERVER=$(az acr show -g rg-palisade-prod -n "$ACR_NAME" --query loginServer -o tsv)
-DIGEST=$(az acr repository show --name "$ACR_NAME" --image "palisade-server:${TAG}" --query digest -o tsv)
-export PALISADE_AZURE_IMAGE="${ACR_SERVER}/palisade-server@${DIGEST}"
-echo "Pinned image: $PALISADE_AZURE_IMAGE"
+cargo xtask dist --target x86_64-unknown-linux-gnu --out target/dist/linux-x64
 ```
+
+Pass it as `--server-binary target/dist/linux-x64/palisade-server`. The script creates a private registry
+(admin user disabled), builds the image there from `packaging/server/Containerfile`, and uses its
+`@sha256` digest. The registry cannot compile the server itself: its build machine has too little memory.
+
+To use an image you built another way, for example with `deploy/container/Containerfile`, pass
+`--image <registry>/palisade-server@sha256:<digest>`, and `--acr <name>` if it is in a registry of the same
+resource group. Floating tags such as `:latest` are refused.
 
 ---
 
@@ -128,7 +112,7 @@ For production, issue `tls/server.crt` and `tls/server.key` from your enterprise
   --admin-host palisade-admin.corp.example \
   --agent-host palisade-agent.corp.example \
   --secrets-dir ./palisade-secrets \
-  --build-image \
+  --server-binary target/dist/linux-x64/palisade-server \
   --what-if
 
 # Apply and run 14-point post-deployment verification
@@ -139,7 +123,7 @@ For production, issue `tls/server.crt` and `tls/server.key` from your enterprise
   --admin-host palisade-admin.corp.example \
   --agent-host palisade-agent.corp.example \
   --secrets-dir ./palisade-secrets \
-  --build-image
+  --server-binary target/dist/linux-x64/palisade-server
 ```
 
 ### Standard production deployment (PowerShell 7)
@@ -152,7 +136,7 @@ For production, issue `tls/server.crt` and `tls/server.key` from your enterprise
   -AdminHost palisade-admin.corp.example `
   -AgentHost palisade-agent.corp.example `
   -SecretsDir ./palisade-secrets `
-  -BuildImage
+  -ServerBinary target/dist/linux-x64/palisade-server
 ```
 
 ### High-assurance / PROTECTED deployment
@@ -167,13 +151,26 @@ Pass `--protected` (Bash) or `-Protected` (PowerShell) to activate all IRAP / IS
 - `logRetentionInDays = 365`
 - Auto-provisions purge-protected Key Vault Premium (`deploy/azure/key-vault.bicep`) and Premium ACR.
 
-### Post-deploy PostgreSQL two-role bootstrap and first admin
+### How the database is set up
 
-Because PostgreSQL has `publicNetworkAccess: Disabled`, connect from a VNet jump host via **Azure Bastion** (see [First-Run Admin Bootstrap](first-run-admin-bootstrap.md)):
+PostgreSQL has no public address, and `pg-nsg` lets only the apps subnet reach it. So `deploy.sh` deploys
+in three steps:
 
-1. Run `deploy/scripts/bootstrap-postgres.sh` once as `pgbootstrapadmin` to create `palisade_runtime`, `palisade_owner`, `palisade_app`, and the `palisade` database.
-2. Run `palisade-server migrate up --config <path>` as `palisade_owner`, then `palisade-server migrate verify --config <path>`.
-3. Create the break-glass Super Admin with `palisade-server create-admin --config <path> --tenant <uuid7> --username breakglass-admin --email secops@corp.example --password-file <0600-file>`.
+1. The network, the database, the identities and the Container Apps environment.
+2. The job `palisade-<env>-setup`, in the apps subnet. It creates the database and its two logins
+   (`palisade-server create-database`), applies the migrations (`migrate up`), and creates the first
+   administrator (`create-admin --if-new`). The script waits for it and then deletes it, because its
+   secrets include the database administrator's password.
+3. The two apps.
+
+Every step can run again. An upgrade applies its migrations before the apps change, and an installation
+that has an administrator keeps the one it has. If the job fails, the apps are not touched, and the script
+prints the query that shows the job's log.
+
+The first administrator is `breakglass-admin`. Its password is in
+`secrets/breakglass-admin.password` ([what to do first](first-run-admin-bootstrap.md)). If another team
+runs the database, give them [these steps](first-run-admin-bootstrap.md#when-another-team-runs-the-database)
+and pass `--skip-setup`.
 
 ---
 
@@ -213,11 +210,10 @@ openssl s_client -connect palisade-agent.corp.example:8444 -servername palisade-
 
 ## 8. Upgrades and rollbacks
 
-1. Build and push the new release to ACR via `az acr run --file deploy/azure/acr-build.yaml` and record the new `@sha256` digest.
-2. Preview schema delta from the Bastion jump host: `palisade-server migrate status --config <path>` (exits `3` if pending).
-3. Take an on-demand PostgreSQL backup or verify PITR timestamp, then run `palisade-server migrate up --config <path>` and `palisade-server migrate verify --config <path>`.
-4. Re-run `deploy.sh --image <new-digest>` (first with `--what-if`, then live). Container Apps keeps the old revision live until the new revision passes Startup and Readiness probes.
-5. **Rollback:** Because all Palisade migrations are forward-only expand/contract, rolling back compute simply requires re-running `deploy.sh --image <previous-sha256-digest>` (or reactivating the prior Container Apps revision).
+1. Build the new server, or take it from the release ([section 4](#4-building-and-pinning-the-container-image)).
+2. Take an on-demand PostgreSQL backup or verify the PITR timestamp.
+3. Re-run `deploy.sh --server-binary <path>` with the other options of the first deployment (first with `--what-if`, then live). The setup job applies new migrations first. Container Apps then keeps the old revision live until the new revision passes its Startup and Readiness probes.
+4. **Rollback:** Because all Palisade migrations are forward-only expand/contract, rolling back compute simply requires re-running `deploy.sh --image <previous-sha256-digest>` (or reactivating the prior Container Apps revision).
 
 ---
 
@@ -237,6 +233,10 @@ openssl s_client -connect palisade-agent.corp.example:8444 -servername palisade-
 | `postgresRuntimeUser` | `string` | `'palisade_app'` | Non-owner `NOBYPASSRLS` runtime login |
 | `postgresOwnerUser` | `string` | `'palisade_owner'` | Schema owner login (migrations only) |
 | `autoMigrate` | `bool` | `false` | Apply migrations on startup (`false` recommended in prod) |
+| `deploySetupJob` | `bool` | `false` | Deploy the setup job. `deploy.sh` sets it for its second step |
+| `deployApps` | `bool` | `true` | Deploy the two apps. `deploy.sh` turns it off until the database is ready |
+| `firstAdminUsername` | `string` | `'breakglass-admin'` | First administrator, created by the setup job |
+| `firstAdminPassword` | `secure string` | `''` | Its password, 14 characters or more |
 | `internalIngressOnly` | `bool` | `false` | Internal VNet ILB only (set `true` for PROTECTED/WAF) |
 | `zoneRedundantContainerApps` | `bool` | `false` | Spread Container Apps across 3 AZs |
 | `enablePrivateEndpoints` | `bool` | `false` | Private Endpoints for Blob + Key Vault; disables public storage |
@@ -258,6 +258,7 @@ openssl s_client -connect palisade-agent.corp.example:8444 -servername palisade-
 | Container exits with code `2`: `host of ... is not in the subject alternative names` | `tlsServerCertPem` does not list both `adminPublicHostname` and `agentPublicHostname` as DNS SANs | Re-issue leaf certificate with both SANs and re-run `deploy.sh` |
 | Container exits with code `2`: `secret file ... has mode 0644` | Secret file mounted directly without `0600` mode | Verify `secret-mode-init` initContainer completed cleanly in `ContainerAppConsoleLogs` |
 | `/readyz` returns `503` with `database_role_unsafe` | Runtime user `palisade_app` is superuser, has `BYPASSRLS`, owns a schema object, or is not in `palisade_runtime` | Re-run `deploy/scripts/bootstrap-postgres.sh` and `palisade-server migrate verify` |
-| `/readyz` returns `503` with `database_schema:behind` | Pending embedded `sqlx` migrations while `autoMigrate = false` | Run `palisade-server migrate up` from Bastion jump host using `palisade_owner` |
+| `/readyz` returns `503` with `database_schema:behind` | Pending embedded `sqlx` migrations while `autoMigrate = false` | Re-run `deploy.sh` with the same image: its setup job applies them |
 | Windows agent mTLS handshake rejected on `:8444` | Agent client cert not chained to `agentClientCaCertPem`, or an L7 proxy terminated TLS in front of `:8444` | Confirm `transport: tcp` on `palisade-<env>-agent` and verify CA bundle matches issuing CA |
 | `clock_offset` / `clock_unknown` in metrics `/readyz` | Egress firewall blocking UDP `123` to configured `ntpServers` | Allow UDP `123` to internal NTP / `time.windows.com` in Azure Firewall UDR |
+| The agent app logs `device.duplicate_suspected` with `concurrent_ip` for healthy machines | Container Apps ingress shows the server two addresses of its own, never the machine's | Ignore it, and leave `enrol.auto_quarantine_duplicates` off: it would quarantine real machines. IP allow-lists in tenant settings do not work behind this ingress either; use `adminAllowedIpCidrs` |

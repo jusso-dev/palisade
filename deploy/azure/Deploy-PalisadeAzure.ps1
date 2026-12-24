@@ -4,9 +4,11 @@
     Idempotent PowerShell 7.3+ deployment script for Palisade on Microsoft Azure.
 .DESCRIPTION
     Mirrors deploy/azure/deploy.sh for Windows, macOS, and Linux operators.
-    Registers required providers, optionally builds linux/amd64 in ACR via BuildKit,
-    enforces immutable @sha256 digest pinning, deploys deploy/azure/main.bicep,
-    and runs Test-PalisadeAzure.ps1.
+    Registers required providers, optionally packages a built palisade-server in ACR (-ServerBinary),
+    enforces immutable @sha256 digest pinning, deploys the network and database from
+    deploy/azure/main.bicep, runs the setup job in it (database logins, migrations, first
+    administrator), deploys the apps, and runs Test-PalisadeAzure.ps1.
+    -SkipSetup leaves the database alone.
 #>
 [CmdletBinding()]
 param(
@@ -20,9 +22,10 @@ param(
     [string]$AcrName = $env:PALISADE_ACR_NAME,
     [string]$KeyVaultName = $env:PALISADE_KEY_VAULT_NAME,
     [ValidateSet("default", "asd-strict")][string]$TlsProfile = "default",
-    [switch]$BuildImage,
+    [string]$ServerBinary,
     [switch]$Protected,
     [switch]$WhatIf,
+    [switch]$SkipSetup,
     [switch]$SkipVerify
 )
 
@@ -87,7 +90,13 @@ foreach ($ns in "Microsoft.App", "Microsoft.DBforPostgreSQL", "Microsoft.Storage
 
 Invoke-Az group create --name $ResourceGroupName --location $Location --tags application=palisade environment=$EnvironmentName | Out-Null
 
-if ($BuildImage) {
+if ($ServerBinary) {
+    $head = [byte[]]::new(20)
+    $stream = [System.IO.File]::OpenRead((Resolve-Path $ServerBinary))
+    try { $null = $stream.Read($head, 0, 20) } finally { $stream.Dispose() }
+    if ([System.BitConverter]::ToString($head) -notmatch "^7F-45-4C-46-02-.*-3E-00$") {
+        throw "$ServerBinary is not a Linux x64 program."
+    }
     $acrSku = if ($Protected) { "Premium" } else { "Basic" }
     if (-not $AcrName) {
         $AcrName = Invoke-Az deployment group create `
@@ -97,16 +106,16 @@ if ($BuildImage) {
             --parameters environmentName=$EnvironmentName location=$Location skuName=$acrSku `
             --query properties.outputs.acrName.value -o tsv
     }
-    $sha = (git -C $RepoRoot rev-parse --short=7 HEAD 2>$null)
-    if (-not $sha) { $sha = "local" }
-    $tag = "0.1.0-$sha"
-    Push-Location $RepoRoot
+    $tag = (Get-FileHash -Algorithm SHA256 $ServerBinary).Hash.ToLower().Substring(0, 16)
+    $context = Join-Path ([System.IO.Path]::GetTempPath()) "palisade-image-$([guid]::NewGuid())"
+    New-Item -ItemType Directory $context | Out-Null
     try {
-        Invoke-Az acr run --registry $AcrName --resource-group $ResourceGroupName `
-            --file deploy/azure/acr-build.yaml --platform linux/amd64 `
-            --set "TAG=$tag" --set "TARGET=distroless" .
+        Copy-Item $ServerBinary (Join-Path $context "palisade-server")
+        Copy-Item (Join-Path $RepoRoot "packaging/server/Containerfile"), (Join-Path $Here "acr-build.yaml") $context
+        Invoke-Az acr run --registry $AcrName --resource-group $ResourceGroupName --platform linux/amd64 `
+            --file acr-build.yaml --set "TAG=$tag" $context
     } finally {
-        Pop-Location
+        Remove-Item -Recurse -Force $context
     }
     $acrServer = Invoke-Az acr show -g $ResourceGroupName -n $AcrName --query loginServer -o tsv
     $digest = Invoke-Az acr repository show --name $AcrName --image "palisade-server:$tag" --query digest -o tsv
@@ -127,11 +136,15 @@ if ($Protected -and -not $KeyVaultName) {
         --query properties.outputs.keyVaultName.value -o tsv
 }
 
+# Passwords that do not exist yet are generated.
 $pgAdminFile = Join-Path $SecretsDir "secrets/pg-bootstrap-admin.password"
-if (-not (Test-Path $pgAdminFile)) {
+$firstAdminFile = Join-Path $SecretsDir "secrets/breakglass-admin.password"
+foreach ($file in $pgAdminFile, $firstAdminFile) {
+    if (Test-Path $file) { continue }
     $bytes = New-Object byte[] 32
     [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
-    Set-PrivateContent $pgAdminFile ([Convert]::ToBase64String($bytes))
+    Set-PrivateContent $file ([Convert]::ToBase64String($bytes))
+    Write-Host "wrote $file"
 }
 
 function Get-Secret([string]$Path) { (Get-Content -Raw $Path).Trim() }
@@ -140,6 +153,7 @@ $secretParams = [ordered]@{
     contentVersion = "1.0.0.0"
     parameters     = [ordered]@{
         postgresAdminPassword   = @{ value = Get-Secret $pgAdminFile }
+        firstAdminPassword      = @{ value = Get-Secret $firstAdminFile }
         postgresRuntimePassword = @{ value = Get-Secret (Join-Path $SecretsDir "secrets/db-runtime.password") }
         managementKek           = @{ value = Get-Secret (Join-Path $SecretsDir "secrets/management-kek.key") }
         postgresOwnerPassword   = @{ value = Get-Secret (Join-Path $SecretsDir "secrets/db-owner.password") }
@@ -185,18 +199,61 @@ if ($Protected) {
     )
 }
 
-$subCmd = if ($WhatIf) { "what-if" } else { "create" }
+function Invoke-Stack([string]$Action, [string[]]$Extra) {
+    Invoke-Az deployment group $Action `
+        --resource-group $ResourceGroupName `
+        --name "palisade-$EnvironmentName-stack" `
+        --template-file (Join-Path $Here "main.bicep") `
+        --parameters "@$secretFile" `
+        --parameters @params @Extra
+}
+
+# Creates the database logins, the schema and the first administrator, from inside the network.
+function Invoke-SetupJob([string]$job) {
+    $api = "api-version=2024-03-01"
+    $body = [System.IO.Path]::GetTempFileName()
+    Set-Content -NoNewline -Path $body -Value "{}"
+    try {
+        $run = Invoke-Az rest --method post --url "https://management.azure.com$job/start?$api" --headers "Content-Type=application/json" --body "@$body" --query name -o tsv
+    } finally {
+        Remove-Item -Force $body
+    }
+    Write-Host "Setting up the database (job execution $run)..."
+    $state = "Unknown"
+    foreach ($try in 1..180) {
+        $state = az rest --method get --url "https://management.azure.com$job/executions/${run}?$api" --query properties.status -o tsv 2>$null
+        if ($state -in "Succeeded", "Failed", "Stopped", "Degraded") { break }
+        Start-Sleep -Seconds 10
+    }
+    if ($state -ne "Succeeded") {
+        throw "The setup job did not succeed ($state). The apps were not changed. Its log is in the workspace palisade-$EnvironmentName-logs, table ContainerAppConsoleLogs_CL, under $run."
+    }
+    Write-Host "The database is ready."
+}
+
 # Secrets go to az in a private file. On the command line, every local user
 # could read them in the process list.
 $secretFile = Join-Path ([System.IO.Path]::GetTempPath()) "palisade-params-$([guid]::NewGuid()).json"
 try {
     Set-PrivateContent $secretFile ($secretParams | ConvertTo-Json -Depth 5)
-    Invoke-Az deployment group $subCmd `
-        --resource-group $ResourceGroupName `
-        --name "palisade-$EnvironmentName-stack" `
-        --template-file (Join-Path $Here "main.bicep") `
-        --parameters "@$secretFile" `
-        --parameters @params
+    if ($WhatIf) {
+        Invoke-Stack what-if @()
+    } else {
+        if (-not $SkipSetup) {
+            # The apps cannot start before the setup job made their logins, so they come second.
+            $group = Invoke-Az group show --name $ResourceGroupName --query id -o tsv
+            $job = "$group/providers/Microsoft.App/jobs/palisade-$EnvironmentName-setup"
+            try {
+                Invoke-Stack create @("deploySetupJob=true", "deployApps=false") | Out-Null
+                Invoke-SetupJob $job
+            } finally {
+                # The job's secrets include the database administrator's password, so it never stays.
+                az resource delete --ids $job --api-version 2024-03-01 *> $null
+                if ($LASTEXITCODE -ne 0) { Write-Warning "Delete the setup job yourself, it holds secrets: $job" }
+            }
+        }
+        Invoke-Stack create @("--query", "properties.outputs")
+    }
 } finally {
     Remove-Item -Force -ErrorAction SilentlyContinue $secretFile
 }

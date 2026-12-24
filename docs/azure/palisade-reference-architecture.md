@@ -94,7 +94,7 @@ For Australian Government **PROTECTED** (ISM / Essential Eight ML3) or APRA CPS 
 
 ![Palisade on Microsoft Azure build, Bicep IaC and safe upgrade pipeline](diagrams/export/05-deployment-pipeline.png)
 
-- **Native BuildKit in Azure:** `az acr run --file deploy/azure/acr-build.yaml` compiles `palisade-server` (`cargo build --locked --release`) into the `distroless` target (`UID 65532:65532`) natively on `linux/amd64` without a local Docker daemon.
+- **Image from a built server:** `deploy.sh --server-binary` packages the Linux x64 `palisade-server` with `packaging/server/Containerfile` in the private registry, and deploys it by `@sha256` digest.
 - **Immutable `@sha256` digest gate:** Both `deploy.sh` and `Deploy-PalisadeAzure.ps1` resolve and pin the exact `@sha256:<64-hex>` digest and fail closed if `:latest` or a mutable tag is supplied.
 - **Controlled forward-only migrations:** `autoMigrate` defaults to `false`. During release windows, operators run `palisade-server migrate up` using `palisade_owner` (verified by SHA-384 checksums in `palisade._sqlx_migrations`), then roll out the new immutable Container Apps revision.
 

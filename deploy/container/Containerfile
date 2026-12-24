@@ -7,6 +7,8 @@
 #   - ubi9: Red Hat Universal Base Image 9 Minimal (UID 65532:65532),
 #     recommended for RHEL 9 rootless Podman Quadlet, OpenShift, and FIPS hosts.
 #
+# Compiling the server takes about 8 GB of memory.
+#
 # Build examples:
 #   docker buildx build --platform linux/amd64 --target distroless \
 #     -f deploy/container/Containerfile -t palisade-server:0.1.0 .
@@ -31,6 +33,7 @@ COPY .cargo ./.cargo
 COPY crates ./crates
 COPY xtask ./xtask
 COPY schemas ./schemas
+COPY compliance ./compliance
 COPY testdata ./testdata
 
 ARG TARGETARCH

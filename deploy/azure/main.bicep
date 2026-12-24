@@ -75,6 +75,22 @@ param postgresOwnerPassword string = ''
 @description('Enable automatic forward-only migrations on Admin container startup (set false for controlled change windows).')
 param autoMigrate bool = false
 
+@description('Deploy the job that creates the database, its logins, the schema and the first administrator. deploy.sh deploys and runs it before the apps, and then deletes it.')
+param deploySetupJob bool = false
+
+@description('Deploy the Admin and Agent apps. They only start once the setup job has run.')
+param deployApps bool = true
+
+@secure()
+@description('Password of the first administrator, for the setup job. 14 characters or more.')
+param firstAdminPassword string = ''
+
+@description('Username of the first administrator, for the setup job.')
+param firstAdminUsername string = 'breakglass-admin'
+
+@description('Email address of the first administrator, for the setup job.')
+param firstAdminEmail string = 'breakglass-admin@${adminPublicHostname}'
+
 @description('PEM-encoded server certificate chain (leaf first) covering adminPublicHostname and agentPublicHostname.')
 param tlsServerCertPem string
 
@@ -231,6 +247,7 @@ var storageName = toLower('pal${take(envCompact, 8)}st${suffix}')
 var appsEnvName = 'palisade-${env}-apps'
 var adminAppName = 'palisade-${env}-admin'
 var agentAppName = 'palisade-${env}-agent'
+var setupJobName = 'palisade-${env}-setup'
 
 // Built-in Azure RBAC role definition IDs (least-privilege data plane only)
 var acrPullRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7f951dda-4ed3-4680-a7ca-43fe172d538d')
@@ -263,9 +280,11 @@ install -m 0644 /mnt/secrets/server-cert /run/palisade/tls/server.crt
 install -m 0644 /mnt/secrets/agent-ca /run/palisade/tls/agent-ca.crt
 install -m 0600 /mnt/secrets/db-runtime-pw /run/palisade/secrets/db-runtime.password
 install -m 0600 /mnt/secrets/management-kek /run/palisade/secrets/management-kek.key
-if [ -s /mnt/secrets/db-owner-pw ]; then
-  install -m 0600 /mnt/secrets/db-owner-pw /run/palisade/secrets/db-owner.password
-fi
+for name in db-owner-pw:db-owner pg-admin-pw:pg-admin first-admin-pw:first-admin; do
+  if [ -s "/mnt/secrets/${name%%:*}" ]; then
+    install -m 0600 "/mnt/secrets/${name%%:*}" "/run/palisade/secrets/${name##*:}.password"
+  fi
+done
 cat > /run/palisade/config/server.toml <<EOF
 [deployment]
 profile = "standard"
@@ -345,6 +364,8 @@ unlock_key_file = "/run/palisade/secrets/unlock-signing.key"
 escrow_kek_file = "/run/palisade/secrets/escrow-kek.key"
 EOF
 fi
+# This runs as root, and palisade-server as 65532, which must own its secrets.
+chown -R 65532:65532 /run/palisade/secrets /run/palisade/tls /run/palisade/config
 '''
 
 // ---------------------------------------------------------------------------
@@ -665,6 +686,7 @@ resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2023-12-01-preview'
   ]
 }
 
+// One after the other: the server refuses a setting while it applies another.
 resource pgRequireSsl 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@2023-12-01-preview' = {
   parent: postgres
   name: 'require_secure_transport'
@@ -681,6 +703,9 @@ resource pgMinTls 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@2023
     value: 'TLSv1.2'
     source: 'user-override'
   }
+  dependsOn: [
+    pgRequireSsl
+  ]
 }
 
 resource pgLogConnections 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@2023-12-01-preview' = {
@@ -690,6 +715,9 @@ resource pgLogConnections 'Microsoft.DBforPostgreSQL/flexibleServers/configurati
     value: 'ON'
     source: 'user-override'
   }
+  dependsOn: [
+    pgMinTls
+  ]
 }
 
 resource pgLogDisconnections 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@2023-12-01-preview' = {
@@ -699,6 +727,9 @@ resource pgLogDisconnections 'Microsoft.DBforPostgreSQL/flexibleServers/configur
     value: 'ON'
     source: 'user-override'
   }
+  dependsOn: [
+    pgLogConnections
+  ]
 }
 
 resource pgDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
@@ -997,9 +1028,24 @@ var sharedSecrets = concat(enrolSecrets, [
     name: 'management-kek'
     value: managementKek
   }
+])
+
+// Only what runs migrations gets the password of the schema's owner.
+var ownerSecrets = [
   {
     name: 'db-owner-pw'
     value: empty(postgresOwnerPassword) ? 'unused' : postgresOwnerPassword
+  }
+]
+var adminSecrets = hasOwnerMigration ? concat(sharedSecrets, ownerSecrets) : sharedSecrets
+var setupSecrets = concat(sharedSecrets, ownerSecrets, [
+  {
+    name: 'pg-admin-pw'
+    value: postgresAdminPassword
+  }
+  {
+    name: 'first-admin-pw'
+    value: empty(firstAdminPassword) ? 'unused' : firstAdminPassword
   }
 ])
 
@@ -1045,10 +1091,121 @@ var commonEnv = [
 ]
 
 // ---------------------------------------------------------------------------
-// 7. Container App: Admin Surface (Console, REST API, Enrolment — :8443 TLS)
+// 7. Setup job: database, logins, schema and first administrator
 // ---------------------------------------------------------------------------
 
-resource adminApp 'Microsoft.App/containerApps@2024-03-01' = {
+// PostgreSQL has no public address and accepts only the apps subnet, so this runs there. Every step
+// can run again: an upgrade uses it to apply new migrations before the apps change.
+var setupVolumeMounts = [
+  { volumeName: 'runtime-state', mountPath: '/run/palisade' }
+]
+var setupResources = {
+  cpu: json('0.5')
+  memory: '1Gi'
+}
+
+resource setupJob 'Microsoft.App/jobs@2024-03-01' = if (deploySetupJob) {
+  name: setupJobName
+  location: location
+  tags: tags
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: sharedUserIdentities
+  }
+  properties: {
+    environmentId: appsEnv.id
+    workloadProfileName: 'Consumption'
+    configuration: {
+      triggerType: 'Manual'
+      manualTriggerConfig: {
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      replicaTimeout: 900
+      replicaRetryLimit: 1
+      registries: sharedRegistries
+      secrets: setupSecrets
+    }
+    template: {
+      initContainers: [
+        {
+          name: 'secret-mode-init'
+          image: initContainerImage
+          command: ['/bin/sh', '-c', initScriptCommon]
+          env: concat(commonEnv, [
+            { name: 'PALISADE_AUTO_MIGRATE', value: 'true' }
+          ])
+          resources: setupResources
+          volumeMounts: concat(setupVolumeMounts, [
+            { volumeName: 'aca-secrets', mountPath: '/mnt/secrets' }
+          ])
+        }
+        {
+          name: 'create-database'
+          image: image
+          args: [
+            'create-database'
+            '--admin-user'
+            postgresAdminUser
+            '--admin-password-file'
+            '/run/palisade/secrets/pg-admin.password'
+          ]
+          env: commonEnv
+          resources: setupResources
+          volumeMounts: setupVolumeMounts
+        }
+        {
+          name: 'migrate'
+          image: image
+          args: ['migrate', 'up']
+          env: commonEnv
+          resources: setupResources
+          volumeMounts: setupVolumeMounts
+        }
+      ]
+      containers: [
+        {
+          name: 'first-admin'
+          image: image
+          args: [
+            'create-admin'
+            '--if-new'
+            '--username'
+            firstAdminUsername
+            '--email'
+            firstAdminEmail
+            '--display-name'
+            'Break-Glass Super Admin'
+            '--password-file'
+            '/run/palisade/secrets/first-admin.password'
+          ]
+          env: commonEnv
+          resources: setupResources
+          volumeMounts: setupVolumeMounts
+        }
+      ]
+      volumes: [
+        {
+          name: 'aca-secrets'
+          storageType: 'Secret'
+        }
+        {
+          name: 'runtime-state'
+          storageType: 'EmptyDir'
+        }
+      ]
+    }
+  }
+  dependsOn: [
+    pgLogDisconnections
+  ]
+}
+
+// ---------------------------------------------------------------------------
+// 8. Container App: Admin Surface (Console, REST API, Enrolment — :8443 TLS)
+// ---------------------------------------------------------------------------
+
+resource adminApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApps) {
   name: adminAppName
   location: location
   tags: tags
@@ -1062,7 +1219,7 @@ resource adminApp 'Microsoft.App/containerApps@2024-03-01' = {
     configuration: {
       activeRevisionsMode: 'Single'
       registries: sharedRegistries
-      secrets: sharedSecrets
+      secrets: adminSecrets
       ingress: {
         external: true
         targetPort: 8443
@@ -1155,16 +1312,15 @@ resource adminApp 'Microsoft.App/containerApps@2024-03-01' = {
     }
   }
   dependsOn: [
-    pgRequireSsl
-    pgMinTls
+    pgLogDisconnections
   ]
 }
 
 // ---------------------------------------------------------------------------
-// 8. Container App: Agent mTLS Surface (Check-in, Policy, Events — :8444 mTLS)
+// 9. Container App: Agent mTLS Surface (Check-in, Policy, Events — :8444 mTLS)
 // ---------------------------------------------------------------------------
 
-resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
+resource agentApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApps) {
   name: agentAppName
   location: location
   tags: tags
@@ -1271,8 +1427,7 @@ resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
     }
   }
   dependsOn: [
-    pgRequireSsl
-    pgMinTls
+    pgLogDisconnections
   ]
 }
 
@@ -1280,8 +1435,8 @@ resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
 // Outputs
 // ---------------------------------------------------------------------------
 
-output adminFqdn string = adminApp.properties.configuration.ingress.fqdn
-output agentFqdn string = agentApp.properties.configuration.ingress.fqdn
+output adminFqdn string = deployApps ? adminApp!.properties.configuration.ingress.fqdn : ''
+output agentFqdn string = deployApps ? agentApp!.properties.configuration.ingress.fqdn : ''
 output postgresFqdn string = postgres.properties.fullyQualifiedDomainName
 output storageAccountName string = storage.name
 output logAnalyticsWorkspaceId string = logAnalytics.id

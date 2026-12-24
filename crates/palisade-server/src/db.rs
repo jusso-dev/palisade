@@ -24,6 +24,8 @@
 //! Every query is a fixed SQL string with typed bind parameters. Nothing
 //! here builds SQL from values.
 
+mod setup;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
@@ -39,6 +41,8 @@ use crate::config::{DatabaseSettings, DbLogin, DbTls};
 use crate::health::{DatabaseHealth, Health};
 use crate::secret::{Secret, read_secret_file};
 use crate::tls::read_certs;
+
+pub use setup::create_database;
 
 /// The schema that holds every Palisade object, the migration history
 /// included.
@@ -165,6 +169,12 @@ pub fn check_pg_env() -> Result<(), DbError> {
 #[derive(Clone)]
 pub struct ConnectOptions(PgConnectOptions);
 
+impl ConnectOptions {
+    fn for_database(&self, name: &str) -> Self {
+        Self(self.0.clone().database(name))
+    }
+}
+
 impl fmt::Debug for ConnectOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectOptions")
@@ -177,14 +187,7 @@ impl fmt::Debug for ConnectOptions {
     }
 }
 
-/// Connection options for one login. The password is read from its secret
-/// file here and handed to the driver; it is never logged or returned. The
-/// driver keeps its own copy for reconnecting, which is not zeroised (#227).
-pub fn connect_options(
-    settings: &DatabaseSettings,
-    login: &DbLogin,
-) -> Result<ConnectOptions, DbError> {
-    check_pg_env()?;
+fn login_password(login: &DbLogin) -> Result<Secret<String>, DbError> {
     let password = read_secret_file(&login.password_file, MAX_PASSWORD_BYTES).map_err(DbError)?;
     let password = Secret::new(
         std::str::from_utf8(password.expose())
@@ -205,6 +208,18 @@ pub fn connect_options(
             login.password_file.display()
         )));
     }
+    Ok(password)
+}
+
+/// Connection options for one login. The password is read from its secret
+/// file here and handed to the driver; it is never logged or returned. The
+/// driver keeps its own copy for reconnecting, which is not zeroised (#227).
+pub fn connect_options(
+    settings: &DatabaseSettings,
+    login: &DbLogin,
+) -> Result<ConnectOptions, DbError> {
+    check_pg_env()?;
+    let password = login_password(login)?;
     let mut options = PgConnectOptions::new_without_pgpass()
         .host(&settings.host)
         .port(settings.port)
@@ -898,7 +913,9 @@ pub async fn verify_structure(conn: &mut PgConnection) -> Result<Vec<String>, Db
     // membership, with or without INHERIT. None of those may own anything
     // in the schema or be a superuser or BYPASSRLS. The walk follows
     // pg_auth_members rather than pg_has_role, which is always true for a
-    // superuser and would count every superuser as a member.
+    // superuser and would count every superuser as a member. The role that
+    // created another is its member with neither option: it can hand out the
+    // membership, and cannot act as the role.
     let (exists, owned, privileged): (bool, i64, bool) = sqlx::query_as(
         "WITH RECURSIVE
          g AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $2),
@@ -907,12 +924,14 @@ pub async fn verify_structure(conn: &mut PgConnection) -> Result<Vec<String>, Db
              UNION
              SELECT am.member FROM pg_catalog.pg_auth_members am
              JOIN members m ON am.roleid = m.oid
+             WHERE am.inherit_option OR am.set_option
          ),
          reach(oid) AS (
              SELECT oid FROM members
              UNION
              SELECT am.roleid FROM pg_catalog.pg_auth_members am
              JOIN reach r ON am.member = r.oid
+             WHERE am.inherit_option OR am.set_option
          ),
          owners AS (
              SELECT n.nspowner AS owner FROM pg_catalog.pg_namespace n WHERE n.nspname = $1

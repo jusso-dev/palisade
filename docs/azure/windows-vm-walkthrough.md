@@ -118,12 +118,54 @@ Requests from `pal-client`, one after another over one connection, in millisecon
 | `GET /api/v1/groups` | 200 | 1.4 | 5.2 |
 | `POST /api/v1/groups`, saved with its audit record | 50 | 4.8 | 9.3 |
 
+## Windows 11 on x64 and ARM64
+
+A run on 24 December 2026, with the server deployed by [`deploy.sh`](deployment-guide.md) and two clients
+with Secure Boot on. Both ran the unsigned `main-snapshot` package of version 0.1.0 at first.
+
+| | x64 | ARM64 |
+|---|---|---|
+| System | Windows 11 Enterprise 25H2 | The same |
+| Size | `Standard_D4s_v6` | `Standard_D4ps_v7` |
+| Install and enrol | 7 s | 5 s |
+| From **Enforce** in the console to blocking | 26 s | 11 s |
+| Upgrade to a later build while enforcing | 13 s | 9 s |
+| Upgrade while the server cannot be reached | 10 s | Not tried |
+| Quarantine, and release | 21 to 59 s, and 53 to 60 s | 22 s, and 44 s |
+| Remove: without a token, and with one | Refused, and 5 s | Refused, and 7 s |
+
+What ran and what did not, on both unless it says otherwise:
+
+| Program | Audit | Enforce |
+|---|---|---|
+| Allowed by its SHA-256 hash | Runs | Runs |
+| Allowed by its folder | Runs | Runs, once ordinary users could no longer write to the folder |
+| Not allowed, unsigned | Runs, reported | Blocked |
+| Not allowed, an x64 program on ARM64 | Runs, reported | Blocked |
+| Not allowed, a .NET library | Loads, reported | Blocked |
+| Not allowed, a PowerShell script | Full language, reported | Constrained language |
+| Windows' own programs | Run | Run |
+
+On ARM64, blocking was active again right after a restart, and everything ran again after the agent was
+removed. The console and the agents used separate server processes, so a change waited for the agent's next
+check-in, about a minute at most.
+
+The run found three faults, which are fixed:
+
+- An upgrade could hang for four minutes and roll back, because Windows took a slow stop of the agent for a
+  crash and restarted it.
+- The console did not say that a computer that enforces accepts a new installer only from the agent's
+  `data\update` folder.
+- With this database (`Standard_B2s`), the server could not store the x64 computer's first list of 29,000
+  files within the 30 seconds that a request may take. It started over for 90 minutes, and changes of policy
+  waited behind it. It now takes a few seconds.
+
 ## What this run does not show
 
-- **Agents.** No agent was enrolled in this run, so its fleet figures are zero. A later run enrolled two
+- **Agents.** No agent was enrolled in the first run, so its fleet figures are zero. A later run enrolled two
   Windows Server 2025 machines with the installer, blocked programs on them, and moved, quarantined,
   upgraded and removed them from the console
-  ([how it works](../architecture/console-fleet.md)).
+  ([how it works](../architecture/console-fleet.md)). Windows 11 is [above](#windows-11-on-x64-and-arm64).
 - **A release build.** The server was built for this run from the source of this change with the GNU
   Windows toolchain. Releases do not include a Windows server yet.
 - **Production database security.** PostgreSQL ran on the same machine without TLS. Across machines,

@@ -22,6 +22,7 @@ Commands:
   inventory-top    Show the most prevalent files in completed inventories using the configured runtime database login
   migrate          Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
   create-admin     Create a break-glass local Super Admin user in the configured database (#130)
+  create-database  Create the configured database and its two logins, with the passwords in their files. Connects once as a database administrator. Running it again sets the passwords again and changes nothing else
   audit            Verify tamper-evident admin audit hash chains (#132, #229)
   init             Set up a new installation: make the certificates, keys, secrets and `server.toml` in a directory. Files that exist are kept
   dev-server       Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
