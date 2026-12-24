@@ -90,7 +90,7 @@ SELECT format(
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'owner') \gexec
 
 SELECT format(
-  'ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L',
+  'ALTER ROLE %I WITH LOGIN PASSWORD %L',
   :'owner', :'owner_pw'
 ) \gexec
 
@@ -101,7 +101,7 @@ SELECT format(
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'runtime_user') \gexec
 
 SELECT format(
-  'ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L',
+  'ALTER ROLE %I WITH LOGIN PASSWORD %L',
   :'runtime_user', :'runtime_pw'
 ) \gexec
 
@@ -123,6 +123,8 @@ GRANT CONNECT ON DATABASE :"database" TO palisade_runtime;
 
 \connect :"database"
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
+-- Nobody who can act for the server may own its tables.
+REVOKE :"owner" FROM CURRENT_USER;
 SQL
 } | "${PSQL[@]}" -q -v ON_ERROR_STOP=1 \
   -v owner="$OWNER_USER" \

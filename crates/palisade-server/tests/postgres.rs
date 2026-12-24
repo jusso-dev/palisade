@@ -4490,3 +4490,6 @@ mod prod_discovery_learning_apps_catalogue;
 
 #[path = "postgres/mgmt_core.rs"]
 mod mgmt_core;
+
+#[path = "postgres/create_database.rs"]
+mod create_database;

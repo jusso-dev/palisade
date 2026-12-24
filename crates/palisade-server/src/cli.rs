@@ -97,6 +97,21 @@ enum Command {
         /// Path to a restricted file containing the >=14-character password.
         #[arg(long, value_name = "PATH")]
         password_file: PathBuf,
+        /// Do nothing if the installation already has an administrator, so a
+        /// setup script can run again.
+        #[arg(long)]
+        if_new: bool,
+    },
+    /// Create the configured database and its two logins, with the passwords
+    /// in their files. Connects once as a database administrator. Running it
+    /// again sets the passwords again and changes nothing else.
+    CreateDatabase {
+        /// Login of the database administrator.
+        #[arg(long, value_name = "NAME")]
+        admin_user: String,
+        /// Restricted file with the administrator's password.
+        #[arg(long, value_name = "PATH")]
+        admin_password_file: PathBuf,
     },
     /// Verify tamper-evident admin audit hash chains (#132, #229).
     Audit {
@@ -344,6 +359,7 @@ pub fn run() -> ExitCode {
             email,
             display_name,
             password_file,
+            if_new,
         } => database_command(cli.config.as_deref(), async |settings| {
             use palisade_proto::pki::Clock as _;
             let raw = crate::secret::read_secret_file(&password_file, 4096).map_err(DbError)?;
@@ -357,9 +373,13 @@ pub fn run() -> ExitCode {
             let now_secs = palisade_proto::pki::SystemClock.now().unix_micros() / 1_000_000;
             let display = display_name.as_deref().unwrap_or(&username);
             let res = async {
+                let root = crate::mgmt::pg_root_tenant(&db).await?;
+                if if_new && root.is_some() {
+                    return Ok(None);
+                }
                 let tenant = match tenant {
                     Some(t) => t,
-                    None => crate::mgmt::pg_root_tenant(&db).await?.unwrap_or_else(|| {
+                    None => root.unwrap_or_else(|| {
                         crate::mgmt::api::new_uuid7(
                             u64::try_from(now_secs).unwrap_or(0).saturating_mul(1000),
                         )
@@ -369,11 +389,14 @@ pub fn run() -> ExitCode {
                     &db, tenant, &username, &email, display, &password, now_secs,
                 )
                 .await
-                .map(|(user, audit)| (tenant, user, audit))
+                .map(|(user, audit)| Some((tenant, user, audit)))
             }
             .await;
             db.close().await;
-            let (tenant, user_id, audit) = res?;
+            let Some((tenant, user_id, audit)) = res? else {
+                eprintln!("this installation already has an administrator; nothing was changed");
+                return Ok(ExitCode::SUCCESS);
+            };
             print_json(&serde_json::json!({
                 "user_id": user_id.to_string(),
                 "tenant_id": tenant.to_string(),
@@ -381,6 +404,21 @@ pub fn run() -> ExitCode {
                 "audit_seq": audit.seq,
                 "audit_hash": audit.entry_hash,
             }));
+            Ok(ExitCode::SUCCESS)
+        }),
+        Command::CreateDatabase {
+            admin_user,
+            admin_password_file,
+        } => database_command(cli.config.as_deref(), async |settings| {
+            let admin = crate::config::DbLogin {
+                user: admin_user,
+                password_file: admin_password_file,
+            };
+            db::create_database(settings, &admin).await?;
+            eprintln!(
+                "database {} and its logins are ready; next: palisade-server migrate up",
+                settings.name
+            );
             Ok(ExitCode::SUCCESS)
         }),
         Command::Audit {

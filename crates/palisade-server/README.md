@@ -11,7 +11,8 @@ delivery and event upload, with everything stored in Postgres. See [Not here yet
 # 1. Certificates, keys, secrets and server.toml. Prints the CA pin for agents.
 palisade-server init --out-dir /etc/palisade \
   --admin-host palisade.example.com --agent-host palisade.example.com
-# 2. The database and its two roles, with the generated passwords (as root).
+# 2. The database and its two roles, with the generated passwords (as root). For a server elsewhere,
+#    use `palisade-server create-database --admin-user <name> --admin-password-file <path>` instead.
 ./deploy/scripts/bootstrap-postgres.sh --local \
   --owner-password-file /etc/palisade/secrets/db-owner.password \
   --runtime-password-file /etc/palisade/secrets/db-runtime.password

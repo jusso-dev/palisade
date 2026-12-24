@@ -2,9 +2,10 @@
 # Idempotent deployment script for Palisade on Microsoft Azure.
 #
 # Performs preflight checks, registers required resource providers, optionally
-# provisions ACR + builds linux/amd64 via ACR BuildKit (`az acr run`), enforces
-# immutable @sha256 image digest pinning (rejects :latest), runs Bicep deployment
-# (with optional --what-if preview), and invokes verify.sh.
+# provisions ACR and packages a built palisade-server there (--server-binary), enforces
+# immutable @sha256 image digest pinning (rejects :latest), deploys the network and database,
+# runs the setup job in it (database logins, migrations, first administrator), deploys the apps,
+# and invokes verify.sh. With --what-if it only previews. --skip-setup leaves the database alone.
 #
 # Usage:
 #   ./deploy/azure/deploy.sh \
@@ -14,7 +15,8 @@
 #     --admin-host palisade-admin.corp.example \
 #     --agent-host palisade-agent.corp.example \
 #     --secrets-dir ./palisade-secrets \
-#     [--build-image] [--protected] [--what-if] [--skip-verify]
+#     [--server-binary target/dist/linux-x64/palisade-server | --image <registry/repo@sha256:...>] \
+#     [--protected] [--what-if] [--skip-setup] [--skip-verify]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -29,10 +31,11 @@ SECRETS_DIR=""
 IMAGE="${PALISADE_AZURE_IMAGE:-}"
 ACR_NAME="${PALISADE_ACR_NAME:-}"
 KV_NAME="${PALISADE_KEY_VAULT_NAME:-}"
-BUILD_IMAGE="false"
+SERVER_BINARY=""
 PROTECTED="false"
 WHAT_IF="false"
 SKIP_VERIFY="false"
+SKIP_SETUP="false"
 TLS_PROFILE="default"
 
 while [[ $# -gt 0 ]]; do
@@ -47,10 +50,16 @@ while [[ $# -gt 0 ]]; do
     --acr) ACR_NAME="$2"; shift 2 ;;
     --key-vault) KV_NAME="$2"; shift 2 ;;
     --tls-profile) TLS_PROFILE="$2"; shift 2 ;;
-    --build-image) BUILD_IMAGE="true"; shift ;;
+    --server-binary) SERVER_BINARY="$2"; shift 2 ;;
+    --build-image)
+      echo "--build-image is gone: the registry's build machine has too little memory to compile the server." >&2
+      echo "Build it on Linux x64 with 'cargo xtask dist --target x86_64-unknown-linux-gnu --out target/dist/linux-x64'," >&2
+      echo "or take it from a release, and pass --server-binary <path>." >&2
+      exit 2 ;;
     --protected) PROTECTED="true"; TLS_PROFILE="asd-strict"; shift ;;
     --what-if) WHAT_IF="true"; shift ;;
     --skip-verify) SKIP_VERIFY="true"; shift ;;
+    --skip-setup) SKIP_SETUP="true"; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -87,8 +96,11 @@ done
 # 3. Ensure resource group exists
 az group create --name "$RG" --location "$LOCATION" --tags application=palisade environment="$ENV_NAME" >/dev/null
 
-# 4. Provision private ACR & build linux/amd64 image natively if --build-image
-if [[ "$BUILD_IMAGE" == "true" ]]; then
+# 4. Provision a private ACR and package the server there, if --server-binary
+if [[ -n "$SERVER_BINARY" ]]; then
+  # ELF, 64-bit, x86-64: anything else would only fail once it is deployed.
+  [[ "$(od -An -tx1 -N20 "$SERVER_BINARY" | tr -d ' \n')" =~ ^7f454c4602.{26}3e00$ ]] || {
+    echo "$SERVER_BINARY is not a Linux x64 program" >&2; exit 2; }
   ACR_SKU="Basic"
   [[ "$PROTECTED" == "true" ]] && ACR_SKU="Premium"
   if [[ -z "$ACR_NAME" ]]; then
@@ -100,17 +112,21 @@ if [[ "$BUILD_IMAGE" == "true" ]]; then
       --parameters environmentName="$ENV_NAME" location="$LOCATION" skuName="$ACR_SKU" \
       --query properties.outputs.acrName.value -o tsv)"
   fi
-  COMMIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo 'local')"
-  TAG="0.1.0-${COMMIT_SHA}"
-  echo "Building linux/amd64 image in ACR '$ACR_NAME' (tag: $TAG)..."
-  (cd "$REPO_ROOT" && az acr run \
+  TAG="$(openssl dgst -sha256 -r "$SERVER_BINARY" | cut -c1-16)"
+  echo "Building the image in ACR '$ACR_NAME' (tag: $TAG)..."
+  CONTEXT="$(mktemp -d "${TMPDIR:-/tmp}/palisade-image.XXXXXX")"
+  cp "$SERVER_BINARY" "$CONTEXT/palisade-server"
+  cp "$REPO_ROOT/packaging/server/Containerfile" "$HERE/acr-build.yaml" "$CONTEXT/"
+  built=0
+  az acr run \
     --registry "$ACR_NAME" \
     --resource-group "$RG" \
-    --file deploy/azure/acr-build.yaml \
     --platform linux/amd64 \
+    --file acr-build.yaml \
     --set "TAG=${TAG}" \
-    --set "TARGET=distroless" \
-    .)
+    "$CONTEXT" || built=$?
+  rm -rf "$CONTEXT"
+  [[ "$built" -eq 0 ]] || { echo "The image could not be built" >&2; exit "$built"; }
   ACR_SERVER="$(az acr show -g "$RG" -n "$ACR_NAME" --query loginServer -o tsv)"
   DIGEST="$(az acr repository show --name "$ACR_NAME" --image "palisade-server:${TAG}" --query digest -o tsv)"
   IMAGE="${ACR_SERVER}/palisade-server@${DIGEST}"
@@ -118,7 +134,7 @@ if [[ "$BUILD_IMAGE" == "true" ]]; then
 fi
 
 # 5. Enforce immutable digest pinning (reject :latest)
-[[ -n "$IMAGE" ]] || { echo "Provide --image <registry/repo@sha256:...> or pass --build-image" >&2; exit 2; }
+[[ -n "$IMAGE" ]] || { echo "Provide --image <registry/repo@sha256:...> or --server-binary <path>" >&2; exit 2; }
 if [[ "$IMAGE" == *":latest" ]] || [[ "$IMAGE" != *"@sha256:"* ]]; then
   echo "Refusing unpinned image '$IMAGE': production Azure deploys require an immutable @sha256:<64-hex> digest." >&2
   exit 1
@@ -135,13 +151,17 @@ if [[ "$PROTECTED" == "true" && -z "$KV_NAME" ]]; then
     --query properties.outputs.keyVaultName.value -o tsv)"
 fi
 
-# 7. Prepare parameters (PostgreSQL bootstrap admin password generated if absent)
+# 7. Prepare parameters. Passwords that do not exist yet are generated.
+new_password() {
+  if [[ ! -f "$1" ]]; then
+    (umask 077 && openssl rand -base64 32 | tr -d '\n' > "$1")
+    echo "wrote $1"
+  fi
+}
 PG_ADMIN_PW_FILE="$SECRETS_DIR/secrets/pg-bootstrap-admin.password"
-if [[ ! -f "$PG_ADMIN_PW_FILE" ]]; then
-  umask 077
-  openssl rand -base64 32 | tr -d '\n' > "$PG_ADMIN_PW_FILE"
-  chmod 0600 "$PG_ADMIN_PW_FILE"
-fi
+FIRST_ADMIN_PW_FILE="$SECRETS_DIR/secrets/breakglass-admin.password"
+new_password "$PG_ADMIN_PW_FILE"
+new_password "$FIRST_ADMIN_PW_FILE"
 
 EXTRA_ARGS=()
 if [[ "$PROTECTED" == "true" ]]; then
@@ -162,9 +182,19 @@ fi
 # Secrets go to az in a private file. On the command line, every local user
 # could read them in the process list.
 SECRET_PARAMS="$(umask 077; mktemp "${TMPDIR:-/tmp}/palisade-params.XXXXXX")"
-trap 'rm -f "$SECRET_PARAMS"' EXIT
+SETUP_JOB=""
+cleanup() {
+  rm -f "$SECRET_PARAMS"
+  # The job's secrets include the database administrator's password, so it never stays.
+  if [[ -n "$SETUP_JOB" ]]; then
+    az resource delete --ids "$SETUP_JOB" --api-version 2024-03-01 >/dev/null ||
+      echo "Delete the setup job yourself, it holds secrets: $SETUP_JOB" >&2
+  fi
+}
+trap cleanup EXIT
 jq -n \
   --rawfile pgAdmin "$PG_ADMIN_PW_FILE" \
+  --rawfile firstAdmin "$FIRST_ADMIN_PW_FILE" \
   --rawfile pgRuntime "$SECRETS_DIR/secrets/db-runtime.password" \
   --rawfile managementKek "$SECRETS_DIR/secrets/management-kek.key" \
   --rawfile pgOwner "$SECRETS_DIR/secrets/db-owner.password" \
@@ -184,6 +214,7 @@ jq -n \
     contentVersion: "1.0.0.0",
     parameters: ({
       postgresAdminPassword: ($pgAdmin | line),
+      firstAdminPassword: ($firstAdmin | line),
       postgresRuntimePassword: ($pgRuntime | line),
       managementKek: ($managementKek | line),
       postgresOwnerPassword: ($pgOwner | line),
@@ -202,29 +233,63 @@ jq -n \
     } | map_values({value: .}))
   }' > "$SECRET_PARAMS"
 
-CMD=(az deployment group)
+# deploy_stack <create|what-if> [parameter=value ...]
+deploy_stack() {
+  local action="$1"; shift
+  az deployment group "$action" \
+    --resource-group "$RG" \
+    --name "palisade-${ENV_NAME}-stack" \
+    --template-file "$HERE/main.bicep" \
+    --parameters "@$SECRET_PARAMS" \
+    --parameters \
+      location="$LOCATION" \
+      environmentName="$ENV_NAME" \
+      image="$IMAGE" \
+      adminPublicHostname="$ADMIN_HOST" \
+      agentPublicHostname="$AGENT_HOST" \
+      tlsProfile="$TLS_PROFILE" \
+      acrName="$ACR_NAME" \
+      keyVaultName="$KV_NAME" \
+      "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}" \
+      "$@"
+}
+
+run_setup_job() {
+  local run state="Unknown"
+  run="$(az rest --method post --url "https://management.azure.com$SETUP_JOB/start?api-version=2024-03-01" \
+    --headers Content-Type=application/json --body '{}' --query name -o tsv)"
+  echo "Setting up the database (job execution $run)..."
+  for _ in $(seq 1 180); do
+    state="$(az rest --method get --url "https://management.azure.com$SETUP_JOB/executions/$run?api-version=2024-03-01" --query properties.status -o tsv 2>/dev/null || echo Unknown)"
+    case "$state" in
+      Succeeded) echo "The database is ready."; return 0 ;;
+      Failed|Stopped|Degraded) break ;;
+    esac
+    sleep 10
+  done
+  cat >&2 <<EOF
+The setup job did not succeed ($state). The apps were not changed. Its log, after a few minutes:
+  az monitor log-analytics query -w "\$(az monitor log-analytics workspace show -g $RG -n palisade-${ENV_NAME}-logs --query customerId -o tsv)" \\
+    --analytics-query "ContainerAppConsoleLogs_CL | where ContainerGroupName_s startswith '$run' | order by TimeGenerated asc | project ContainerName_s, Log_s" -o table
+EOF
+  return 1
+}
+
+# 8. Deploy
 if [[ "$WHAT_IF" == "true" ]]; then
-  CMD+=(what-if)
-else
-  CMD+=(create)
+  deploy_stack what-if
+  exit 0
 fi
+if [[ "$SKIP_SETUP" == "false" ]]; then
+  # The apps cannot start before the setup job made their logins, so they come second.
+  SETUP_JOB="$(az group show --name "$RG" --query id -o tsv)/providers/Microsoft.App/jobs/palisade-${ENV_NAME}-setup"
+  deploy_stack create deploySetupJob=true deployApps=false -o none
+  run_setup_job
+  az resource delete --ids "$SETUP_JOB" --api-version 2024-03-01 >/dev/null
+  SETUP_JOB=""
+fi
+deploy_stack create --query properties.outputs
 
-"${CMD[@]}" \
-  --resource-group "$RG" \
-  --name "palisade-${ENV_NAME}-stack" \
-  --template-file "$HERE/main.bicep" \
-  --parameters "@$SECRET_PARAMS" \
-  --parameters \
-    location="$LOCATION" \
-    environmentName="$ENV_NAME" \
-    image="$IMAGE" \
-    adminPublicHostname="$ADMIN_HOST" \
-    agentPublicHostname="$AGENT_HOST" \
-    tlsProfile="$TLS_PROFILE" \
-    acrName="$ACR_NAME" \
-    keyVaultName="$KV_NAME" \
-    "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
-
-if [[ "$WHAT_IF" == "false" && "$SKIP_VERIFY" == "false" ]]; then
+if [[ "$SKIP_VERIFY" == "false" ]]; then
   "$HERE/verify.sh" --resource-group "$RG" --environment "$ENV_NAME"
 fi
