@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, part};
+use crate::policy_sim::{PolicySimServerError, compile_managed_policy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::PoisonError;
 
@@ -1478,6 +1479,17 @@ impl PolicyStore {
             tenant_id,
             &draft.document.rule_group_ids,
         )?;
+        // A published revision cannot be edited, so one that no computer could
+        // be sent must not become one.
+        let extra: Vec<PolicyRule> = resolved_rule_groups
+            .values()
+            .flat_map(|g| g.entries.iter().cloned())
+            .collect();
+        compile_managed_policy(&policy, 1, &draft.document, &extra).map_err(|e| match e {
+            PolicySimServerError::Validation(m) | PolicySimServerError::NotFound(m) => {
+                PolicyError::Validation(m)
+            }
+        })?;
         let content_sha256 = compute_revision_digest(&draft.document, &resolved_rule_groups);
 
         let revs = guard.revisions.entry(policy_id.to_owned()).or_default();

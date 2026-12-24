@@ -99,7 +99,7 @@ All planned milestones (M0 to M6) have core Rust implementations and automated t
 ### Known gaps
 
 - **Tested on one system.** Enrolment and enforcement were tested on Windows Server 2025 (x64). Windows 11 and ARM64 build and pass their automated tests, but nobody has run enforcement on them.
-- **Some rules only audit.** Windows enforces rules by hash, publisher and path. It cannot enforce rules about the parent process, the command line, the user or the time of day. `palisade-agent --status` and the computer's page list every rule that is not enforced, and why. The optional driver that would cover them is not part of the installer.
+- **Some rules only audit.** Windows enforces rules by hash, publisher and path. It cannot enforce rules about the parent process, the command line, the user or the time of day. The computer's page says how many rules are not enforced, and `palisade-agent --status` lists each one with the reason. The optional driver that would cover them is not part of the installer.
 - **Programs from the Windows vendor run from any folder**, because Windows itself needs them. Use the recommended block rules for the ones that can be misused.
 - **The first file scan takes hours.** Until it ends, publisher rules only know the files seen so far. The scan uses little CPU, and stops while somebody works at the computer.
 - **There is no signed release.** `main-snapshot` is an unsigned pre-release with the Windows agent packages. The server is built from source or as a container image.

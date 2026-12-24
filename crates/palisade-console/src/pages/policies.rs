@@ -1,4 +1,4 @@
-//! Policies list, tabbed Policy Editor, Rule Creation Wizard, side-by-side
+//! Policies list, tabbed Policy Editor, form for new rules, side-by-side
 //! Policy Tester, Revision History & Semantic Diff Viewer, Rule Groups,
 //! Blocklists, Staged Deployments & Lockdown, and Message & Dialog Designer
 //! (#133, #134, #135, #137, #147).
@@ -512,7 +512,7 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
         lint_card = lint_card.elem(block);
     }
 
-    // Rule Creation Wizard (hidden for read-only callers)
+    // The form for a new rule (hidden for read-only callers)
     let wizard_card = ctx.can("policy.edit_draft").then(|| {
         el("section")
             .class("card")

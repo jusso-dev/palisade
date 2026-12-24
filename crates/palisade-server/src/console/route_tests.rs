@@ -674,6 +674,43 @@ async fn the_dashboard_reports_what_the_stores_hold() {
     assert!(list.contains("No events in 30 days"));
 }
 
+/// A revision that no computer could be sent would block every later change of
+/// its groups.
+#[test]
+fn a_draft_that_does_not_compile_is_not_published() {
+    let state = MgmtState::for_tests();
+    let tid = state.root_tenant_id.to_string();
+    let policy = seed_policy(&state, &tid, "alice");
+    let active = state.policies.active_revision(&tid, &policy).unwrap();
+    let mut document = active.document.clone();
+    let publish = |document: PolicyDocument| {
+        let now = state.now_secs();
+        let id = state.next_id();
+        state
+            .policies
+            .upsert_draft(id, &tid, &policy, "alice", document, false, now)
+            .unwrap();
+        state.policies.publish_draft(
+            state.next_id(),
+            &tid,
+            &policy,
+            "alice",
+            "test".to_owned(),
+            None,
+            "api".to_owned(),
+            now,
+        )
+    };
+    document.rules[0].rule_type = "path".to_owned();
+    document.rules[0].match_value = r"%PROGRAMFILES(X86)%\*".to_owned();
+    let refused = publish(document.clone()).unwrap_err().to_string();
+    assert!(refused.contains("a path variable such as"), "{refused}");
+    let still = state.policies.active_revision(&tid, &policy).unwrap();
+    assert_eq!(still.revision_no, active.revision_no);
+    document.rules[0].match_value = r"%PROGRAMFILES%\*".to_owned();
+    publish(document).unwrap();
+}
+
 /// Agents know a rule by the ID it was compiled to, not by the one it has in
 /// the policy.
 #[tokio::test]
