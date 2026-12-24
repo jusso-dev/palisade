@@ -415,6 +415,18 @@ impl std::fmt::Debug for Pipeline {
     }
 }
 
+/// What is left to do for a native record that was prepared earlier.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeHandoff {
+    /// It follows the chain head, or is the head: commit it.
+    Due,
+    /// The spool holds it, and other events follow it.
+    Stored,
+    /// Its number belongs to another event: it needs a new one.
+    Superseded,
+}
+
 impl Pipeline {
     /// A pipeline over `spool`, which was opened with `recovery`. Damage
     /// the spool found is reported as a loss (and a tamper finding when
@@ -925,6 +937,32 @@ impl Pipeline {
         }))
     }
 
+    /// Where the spool stands with a record prepared earlier. Another event can
+    /// follow it, or take its number, when the journal could not be updated
+    /// after the append or the spool was started again.
+    #[cfg(any(windows, test))]
+    pub(crate) fn native_handoff(
+        &mut self,
+        record: &StoredRecord,
+        event: &Event,
+    ) -> std::io::Result<NativeHandoff> {
+        let head = self.spool.head();
+        if head == Some((record.seq, record.chain))
+            || super::chain::verify(head, std::slice::from_ref(event))
+        {
+            return Ok(NativeHandoff::Due);
+        }
+        let stored = self
+            .spool
+            .pending(record.class, record.seq.checked_sub(1), 1, usize::MAX)
+            .map_err(std::io::Error::other)?;
+        Ok(if stored.first() == Some(record) {
+            NativeHandoff::Stored
+        } else {
+            NativeHandoff::Superseded
+        })
+    }
+
     /// Complete the exact prepared record, including a restart between file
     /// sync and journal acknowledgement. The worker serializes other appends
     /// and uploads until this handoff completes.
@@ -953,7 +991,11 @@ impl Pipeline {
                 "native journal and canonical spool chain disagree",
             ));
         }
+        let payload = self.local_sink.is_some().then(|| record.payload.clone());
         let appended = self.spool.append(record).map_err(err)?;
+        if let Some(payload) = payload {
+            self.mirror_locally(&payload);
+        }
         self.chainer = Chainer::resume(self.spool.head());
         for d in &appended.dropped {
             self.spool_dropped(d);
@@ -963,6 +1005,22 @@ impl Pipeline {
             self.stats.spooled = self.stats.spooled.saturating_add(1);
         }
         Ok(appended.stored)
+    }
+
+    /// Writes one event to the local sink, if there is one. Events from the OS
+    /// logs go there too: with an OS-native policy, a block is one of them.
+    fn mirror_locally(&mut self, payload: &[u8]) {
+        if let Some(sink) = &self.local_sink
+            && !self.mirror.as_ref().is_some_and(|m| m.offer(sink, payload))
+        {
+            self.stats.mirror_skipped = self.stats.mirror_skipped.saturating_add(1);
+            if self.stats.mirror_skipped.is_power_of_two() {
+                tracing::warn!(
+                    skipped = self.stats.mirror_skipped,
+                    "local event mirror skipped records"
+                );
+            }
+        }
     }
 
     /// Numbers, chains and spools one event.
@@ -983,20 +1041,7 @@ impl Pipeline {
             chain: stamped.chain,
             payload: stamped.canonical,
         };
-        if let Some(sink) = &self.local_sink
-            && !self
-                .mirror
-                .as_ref()
-                .is_some_and(|m| m.offer(sink, &record.payload))
-        {
-            self.stats.mirror_skipped = self.stats.mirror_skipped.saturating_add(1);
-            if self.stats.mirror_skipped.is_power_of_two() {
-                tracing::warn!(
-                    skipped = self.stats.mirror_skipped,
-                    "local event mirror skipped records"
-                );
-            }
-        }
+        self.mirror_locally(&record.payload);
         match self.spool.append(record) {
             Ok(appended) => {
                 // The number is issued even when the record was refused.

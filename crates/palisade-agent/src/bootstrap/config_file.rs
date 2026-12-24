@@ -672,12 +672,24 @@ fn render_clean_config_toml(layer: &ConfigLayer) -> String {
         let _ = writeln!(out, "\n[eventlog]\nbackfill_days = {days}");
     }
     if let Some(policy) = &layer.policy
-        && (policy.enforcement_strategy.is_some()
+        && (policy.native.is_some()
+            || policy.native_soak_secs.is_some()
+            || policy.enforcement_strategy.is_some()
             || policy.signature_mode.is_some()
             || policy.reverify_interval_secs.is_some()
             || policy.stale_after_secs.is_some())
     {
         out.push_str("\n[policy]\n");
+        if let Some(native) = policy.native {
+            let name = match native {
+                crate::config::NativeEnforcement::Auto => "auto",
+                crate::config::NativeEnforcement::Off => "off",
+            };
+            let _ = writeln!(out, "native = \"{name}\"");
+        }
+        if let Some(secs) = policy.native_soak_secs {
+            let _ = writeln!(out, "native_soak_secs = {secs}");
+        }
         if let Some(strategy) = policy.enforcement_strategy {
             let name = match strategy {
                 crate::policy_cache::Enforcement::Palisade => "palisade",

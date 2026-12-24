@@ -41,7 +41,7 @@ mod connectivity;
 mod diagnostics;
 mod event_load;
 mod initial_learning;
-mod inventory_signing;
+pub(crate) mod inventory_signing;
 mod log_level;
 mod renewal;
 mod rotation;

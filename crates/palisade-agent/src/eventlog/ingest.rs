@@ -163,6 +163,7 @@ pub struct Ingest {
     dedup_retain_micros: i64,
     keep_os_duplicates: bool,
     tamper_sink: Option<Arc<dyn crate::tamper::TamperSink>>,
+    native_rules: Option<Arc<crate::native::events::NativeRules>>,
     dynamic_code_3114: crate::enforce::dotnet::DynamicCode3114Deduplicator,
     stage_3114_commits: bool,
     staged_3114: Vec<Pending3114>,
@@ -222,11 +223,20 @@ impl Ingest {
             dedup_retain_micros,
             keep_os_duplicates: false,
             tamper_sink: None,
+            native_rules: None,
             dynamic_code_3114: crate::enforce::dotnet::DynamicCode3114Deduplicator::new(),
             stage_3114_commits: false,
             staged_3114: Vec::new(),
             stats: IngestStats::default(),
         }
+    }
+
+    /// Attributes decisions of the OS-native policies the agent deployed to
+    /// the Palisade policy and rule they came from (#90).
+    #[must_use]
+    pub fn with_native_rules(mut self, rules: Arc<crate::native::events::NativeRules>) -> Self {
+        self.native_rules = Some(rules);
+        self
     }
 
     /// Attaches a tamper sink so Security 1102 and System / Palisade-Agent 104
@@ -587,6 +597,9 @@ impl Ingest {
         }
         if let Some(tree) = ctx.tree {
             enrich(&mut event, tree);
+        }
+        if let Some(rules) = &self.native_rules {
+            rules.attribute(&mut event);
         }
         // Classify OS Code Integrity dynamic-code event 3114 before publishing a
         // blocked outcome (#109): an isolated 3114 is downgraded to Info (likely false

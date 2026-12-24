@@ -533,6 +533,12 @@ pub fn run_seal() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    // A clone would otherwise start under the template's policy, with no
+    // identity to receive another.
+    if let Err(e) = crate::native::windows::remove_and_forget(&data) {
+        eprintln!("palisade-agent: cannot remove the OS-native policy: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
     match seal_with_template(
         &crate::platform::windows::WindowsRegistry,
         &dir,

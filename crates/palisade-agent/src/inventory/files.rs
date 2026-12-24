@@ -232,6 +232,62 @@ impl InventoryFiles {
         }
     }
 
+    /// Path and content hash of the present files whose summary passes
+    /// `wanted`, at most `max`, one for each content.
+    pub(crate) fn candidates(
+        &self,
+        max: usize,
+        wanted: impl Fn(&super::entry::IdentitySummary) -> bool,
+    ) -> Vec<(String, String)> {
+        let mut out = std::collections::BTreeMap::new();
+        self.each_present(|path, id| {
+            if let Some(sha256) = &id.sha256
+                && wanted(id)
+            {
+                out.entry(sha256.to_ascii_lowercase())
+                    .or_insert_with(|| path.to_owned());
+            }
+            out.len() < max
+        });
+        out.into_iter()
+            .map(|(sha256, path)| (path, sha256))
+            .collect()
+    }
+
+    /// Where each present executable content is, by its hash.
+    pub(crate) fn content_paths(&self) -> std::collections::BTreeMap<String, String> {
+        self.candidates(usize::MAX, |s| s.executable_content != Some(false))
+            .into_iter()
+            .map(|(path, sha256)| (sha256, path))
+            .collect()
+    }
+
+    /// Calls `f` with each present, identified file until it returns `false`.
+    /// The store is free between pages, so a long inventory does not hold up
+    /// the scan that fills it.
+    fn each_present(&self, mut f: impl FnMut(&str, &super::entry::IdentitySummary) -> bool) {
+        let mut after = None;
+        loop {
+            let page = {
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                store.entries_after(after.as_ref(), PAGE)
+            };
+            let Ok(page) = page else { return };
+            let Some(last) = page.last().map(|e| e.key) else {
+                return;
+            };
+            for e in &page {
+                if e.state == EntryState::Present
+                    && let Some(id) = e.current_identity()
+                    && !f(&e.path, id)
+                {
+                    return;
+                }
+            }
+            after = Some(last);
+        }
+    }
+
     /// Searches the live inventory store by path, file name, SHA-256 prefix,
     /// publisher, or product name (case-insensitive, bounded by `limit`, #67).
     #[must_use]

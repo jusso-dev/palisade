@@ -249,6 +249,17 @@ fn signers(id: &FileIdentity, out: &mut Bridged) {
     out.facts.signers = list;
 }
 
+/// The signers of the signatures inside the file. [`from_identity`] leaves the
+/// signers unknown when no catalog was looked at, since one could name more.
+/// These are certain all the same: enough to say that a signer is there, never
+/// that one is not. `None` if there are none, or one is itself unknown.
+#[must_use]
+pub fn embedded_signers(id: &FileIdentity) -> Option<Vec<SignerFact>> {
+    let list = id.signatures.computed()?;
+    let signers: Option<Vec<_>> = list.iter().map(embedded_signer).collect();
+    signers.filter(|s| !s.is_empty())
+}
+
 /// Whether both digests of a signature are SHA-2.
 fn sha2(s: &SignatureSummary) -> bool {
     s.digest_alg.is_some_and(FileidDigest::is_sha2)
