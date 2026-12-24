@@ -58,7 +58,8 @@ const COLUMNS: &str = "
     LEFT JOIN palisade.computer_group g ON g.tenant_id = a.tenant_id AND g.id = a.group_id
     CROSS JOIN LATERAL (SELECT a.envelope::jsonb AS j) e
     CROSS JOIN LATERAL (SELECT COALESCE(j #>> '{file,path_normalised}', j #>> '{file,path}',
-        j #>> '{script,path}') AS path) f
+        j #>> '{script,path}', CASE j ->> 'event_type' WHEN 'process.created' THEN
+            COALESCE(j #>> '{process,image_path_normalised}', j #>> '{process,image_path}') END) AS path) f
     WHERE a.tenant_id = $1 AND a.event_micros >= $2";
 
 /// Why a search failed.
@@ -166,7 +167,13 @@ pub(crate) fn record(
     put(&["description"], text("/description"));
     let path = str_at(event, "/file/path_normalised")
         .or_else(|| str_at(event, "/file/path"))
-        .or_else(|| str_at(event, "/script/path"));
+        .or_else(|| str_at(event, "/script/path"))
+        // Without a policy nothing is decided about the file, but it did start.
+        .or_else(|| {
+            (str_at(event, "/event_type") == Some("process.created")).then_some(())?;
+            str_at(event, "/process/image_path_normalised")
+                .or_else(|| str_at(event, "/process/image_path"))
+        });
     put(&["file", "file.path", "file_path"], path.map(|p| json!(p)));
     put(
         &["file.name", "file_name"],
@@ -629,5 +636,26 @@ mod tests {
         assert_eq!(r["rule"], "r1");
         assert_eq!(r["computer_group"], "Finance");
         assert!(!r.contains_key("publisher"));
+
+        // The process an OS block names is the one that tried to start the file.
+        let block = json!({
+            "event_type": "exec.decision", "source": {"kind": "os_code_integrity"},
+            "file": {"path": r"\Device\HarddiskVolume3\Lab\tool.exe",
+                     "path_normalised": r"C:\Lab\tool.exe"},
+            "process": {"image_path_normalised": r"C:\Windows\explorer.exe"},
+        });
+        let r = record(&block, "d1", "WS-01", None);
+        assert_eq!(r["file.path"], r"C:\Lab\tool.exe");
+        assert_eq!(r["parent"], r"C:\Windows\explorer.exe");
+
+        // Without a policy a start has no file of its own.
+        let started = json!({
+            "event_type": "process.created",
+            "process": {"image_path_normalised": r"C:\Lab\tool.exe",
+                        "parent": {"image_path_normalised": r"C:\Windows\explorer.exe"}},
+        });
+        let r = record(&started, "d1", "WS-01", None);
+        assert_eq!(r["file.name"], "tool.exe");
+        assert_eq!(r["parent"], r"C:\Windows\explorer.exe");
     }
 }
