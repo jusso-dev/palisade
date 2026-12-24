@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-0a403cfb.js";
+            window.path_to_searchindex_js = "../../searchindex-66f80d1f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-5cd3f32c.js"></script>
@@ -280,7 +280,7 @@
 <h2 id="5-build-bicep-iac-and-safe-upgrade-pipeline"><a class="header" href="#5-build-bicep-iac-and-safe-upgrade-pipeline">5. Build, Bicep IaC, and safe upgrade pipeline</a></h2>
 <p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/azure/diagrams/export/05-deployment-pipeline.png" alt="Palisade on Microsoft Azure build, Bicep IaC and safe upgrade pipeline"></p>
 <ul>
-<li><strong>Native BuildKit in Azure:</strong> <code>az acr run --file deploy/azure/acr-build.yaml</code> compiles <code>palisade-server</code> (<code>cargo build --locked --release</code>) into the <code>distroless</code> target (<code>UID 65532:65532</code>) natively on <code>linux/amd64</code> without a local Docker daemon.</li>
+<li><strong>Image from a built server:</strong> <code>deploy.sh --server-binary</code> packages the Linux x64 <code>palisade-server</code> with <code>packaging/server/Containerfile</code> in the private registry, and deploys it by <code>@sha256</code> digest.</li>
 <li><strong>Immutable <code>@sha256</code> digest gate:</strong> Both <code>deploy.sh</code> and <code>Deploy-PalisadeAzure.ps1</code> resolve and pin the exact <code>@sha256:&lt;64-hex&gt;</code> digest and fail closed if <code>:latest</code> or a mutable tag is supplied.</li>
 <li><strong>Controlled forward-only migrations:</strong> <code>autoMigrate</code> defaults to <code>false</code>. During release windows, operators run <code>palisade-server migrate up</code> using <code>palisade_owner</code> (verified by SHA-384 checksums in <code>palisade._sqlx_migrations</code>), then roll out the new immutable Container Apps revision.</li>
 </ul>

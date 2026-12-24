@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-0a403cfb.js";
+            window.path_to_searchindex_js = "../../searchindex-66f80d1f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-5cd3f32c.js"></script>
@@ -193,7 +193,8 @@ delivery and event upload, with everything stored in Postgres. See <a href="#not
 <pre><code class="language-sh"># 1. Certificates, keys, secrets and server.toml. Prints the CA pin for agents.
 palisade-server init --out-dir /etc/palisade \
   --admin-host palisade.example.com --agent-host palisade.example.com
-# 2. The database and its two roles, with the generated passwords (as root).
+# 2. The database and its two roles, with the generated passwords (as root). For a server elsewhere,
+#    use `palisade-server create-database --admin-user &lt;name&gt; --admin-password-file &lt;path&gt;` instead.
 ./deploy/scripts/bootstrap-postgres.sh --local \
   --owner-password-file /etc/palisade/secrets/db-owner.password \
   --runtime-password-file /etc/palisade/secrets/db-runtime.password

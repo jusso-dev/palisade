@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-0a403cfb.js";
+            window.path_to_searchindex_js = "../../searchindex-66f80d1f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-5cd3f32c.js"></script>
@@ -186,49 +186,15 @@
                 <div id="mdbook-content" class="content">
                     <main>
                         <h1 id="first-run-admin-bootstrap-azure"><a class="header" href="#first-run-admin-bootstrap-azure">First-Run Admin Bootstrap (Azure)</a></h1>
-<p>Palisade intentionally ships with <strong>zero default credentials</strong> and <strong>no public self-signup endpoint</strong>. Bootstrapping a brand-new Azure deployment requires authenticated access to the private PostgreSQL 16 server via <strong>Azure Bastion</strong> (or a peered management VNet).</p>
-<h2 id="step-1-bootstrap-the-two-postgresql-roles-palisade_owner--palisade_app"><a class="header" href="#step-1-bootstrap-the-two-postgresql-roles-palisade_owner--palisade_app">Step 1: Bootstrap the two PostgreSQL roles (<code>palisade_owner</code> &amp; <code>palisade_app</code>)</a></h2>
-<p>From your VNet jump host (with <code>psql</code> and <code>deploy/scripts/bootstrap-postgres.sh</code> available):</p>
-<pre><code class="language-bash">export PGHOST="palisade-prod-pg-&lt;hash&gt;.postgres.database.azure.com"
-export PGUSER="pgbootstrapadmin"
-export PGSSLMODE="verify-full"
-
-./deploy/scripts/bootstrap-postgres.sh \
-  --database palisade \
-  --owner palisade_owner \
-  --runtime-user palisade_app \
-  --owner-password-file ./palisade-secrets/secrets/db-owner.password \
-  --runtime-password-file ./palisade-secrets/secrets/db-runtime.password
-</code></pre>
-<p>This creates:</p>
-<ul>
-<li><code>palisade_runtime</code> (<code>NOLOGIN NOSUPERUSER NOBYPASSRLS</code>)</li>
-<li><code>palisade_owner</code> (owns the <code>palisade</code> database and schema; used only by <code>migrate up</code>)</li>
-<li><code>palisade_app</code> (member of <code>palisade_runtime</code>, owns zero objects; used by running <code>admin</code> and <code>agent</code> containers)</li>
-</ul>
-<h2 id="step-2-apply-and-verify-all-embedded-migrations"><a class="header" href="#step-2-apply-and-verify-all-embedded-migrations">Step 2: Apply and verify all embedded migrations</a></h2>
-<pre><code class="language-bash">palisade-server migrate up --config /etc/palisade/jump-owner.toml
-palisade-server migrate verify --config /etc/palisade/jump-owner.toml
-</code></pre>
-<p><code>migrate verify</code> checks every migration SHA-384 checksum, verifies <code>FORCE ROW LEVEL SECURITY</code> and <code>tenant_id</code> foreign keys on every tenant-owned table, and confirms <code>palisade_app</code> cannot bypass RLS.</p>
-<h2 id="step-3-create-the-initial-break-glass-super-admin"><a class="header" href="#step-3-create-the-initial-break-glass-super-admin">Step 3: Create the initial break-glass Super Admin</a></h2>
-<p>On a new installation, <code>create-admin</code> also creates the root tenant. The account goes into the root tenant
-unless <code>--tenant</code> names another.</p>
-<p>Write a 24+ character password to a <code>0600</code> temporary file (never pass passwords on command-line arguments) and run <code>create-admin</code>:</p>
-<pre><code class="language-bash">umask 077
-openssl rand -base64 24 &gt; /tmp/breakglass-admin.pw
-chmod 0600 /tmp/breakglass-admin.pw
-
-palisade-server create-admin \
-  --config /etc/palisade/jump-runtime.toml \
-  --username breakglass-admin \
-  --email secops-breakglass@corp.example \
-  --display-name "Break-Glass Super Admin" \
-  --password-file /tmp/breakglass-admin.pw
-
-shred -u /tmp/breakglass-admin.pw 2&gt;/dev/null || rm -f /tmp/breakglass-admin.pw
-</code></pre>
-<h2 id="step-4-verify-console-login-and-lock-down"><a class="header" href="#step-4-verify-console-login-and-lock-down">Step 4: Verify console login and lock down</a></h2>
+<p>Palisade has no default credentials and no sign-up page. <code>deploy.sh</code> creates the first administrator from
+inside the private network, together with the database
+(<a href="deployment-guide.html#how-the-database-is-set-up">how</a>).</p>
+<h2 id="step-1-take-the-password"><a class="header" href="#step-1-take-the-password">Step 1: Take the password</a></h2>
+<p><code>deploy.sh</code> writes a random password to <code>secrets/breakglass-admin.password</code> in the secrets directory. Move
+it to your password vault, and delete the file. Do the same with <code>secrets/pg-bootstrap-admin.password</code>, but
+put that file back before you run <code>deploy.sh</code> again: without it, the script makes a new password and sets it
+on the database server.</p>
+<h2 id="step-2-verify-console-login-and-lock-down"><a class="header" href="#step-2-verify-console-login-and-lock-down">Step 2: Verify console login and lock down</a></h2>
 <ol>
 <li>Browse to <code>https://&lt;adminPublicHostname&gt;:8443/login</code> (port 443 behind Front Door or Application Gateway) and sign in as <code>breakglass-admin</code>.</li>
 <li>Immediately enrol TOTP MFA for the break-glass account and store the recovery seed in your privileged vault.</li>
@@ -236,6 +202,20 @@ shred -u /tmp/breakglass-admin.pw 2&gt;/dev/null || rm -f /tmp/breakglass-admin.
 <li>Create initial computer groups (<code>pilot-workstations</code>, <code>production-workstations</code>, <code>servers</code>) in <strong>Audit</strong> mode. Then make an enrolment code in the console and install your first Windows agents with the command it shows, or with MSI/GPO/MDM (<code>docs/deployment.md</code>).</li>
 <li>Run <code>./deploy/azure/verify.sh --resource-group rg-palisade-prod --environment prod</code> and archive the 14/14 pass output as part of your system accreditation evidence.</li>
 </ol>
+<h2 id="when-another-team-runs-the-database"><a class="header" href="#when-another-team-runs-the-database">When another team runs the database</a></h2>
+<p>Pass <code>--skip-setup</code> to <code>deploy.sh</code>, and have these commands run where the database can be reached, before
+the apps are deployed. <code>pg-nsg</code> admits only the apps subnet, so a jump host needs a rule of its own:</p>
+<pre><code class="language-bash">az network nsg rule create -g rg-palisade-prod --nsg-name palisade-prod-pg-nsg -n AllowJumpHost \
+  --priority 200 --access Allow --protocol Tcp --source-address-prefixes &lt;jump-host-ip&gt;/32 \
+  --destination-address-prefixes 10.70.2.0/24 --destination-port-ranges 5432
+</code></pre>
+<p>With a <code>server.toml</code> that has <code>[database]</code> and <code>[database.migration]</code>:</p>
+<pre><code class="language-bash">palisade-server create-database --admin-user pgbootstrapadmin --admin-password-file &lt;path&gt; --config server.toml
+palisade-server migrate up --config server.toml
+palisade-server create-admin --if-new --username breakglass-admin --email secops@corp.example \
+  --password-file &lt;path&gt; --config server.toml
+</code></pre>
+<p><code>deploy/scripts/bootstrap-postgres.sh</code> does the same as <code>create-database</code> with <code>psql</code>.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/azure/first-run-admin-bootstrap.md"><code>docs/azure/first-run-admin-bootstrap.md</code></a> on GitHub.</small></p>
 

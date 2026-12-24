@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-0a403cfb.js";
+            window.path_to_searchindex_js = "../../searchindex-66f80d1f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-5cd3f32c.js"></script>
@@ -222,8 +222,9 @@ group had before.</li>
 its inherited policies into one document, in the strictest mode of the group and its ancestors.</li>
 <li><strong>Sign and store</strong> the bundle, with the next version, in <code>published_policy</code>.</li>
 </ol>
-<p>After the commit, connected agents are told to fetch it, including a computer that was moved or
-quarantined. The rest get it at their next check-in.</p>
+<p>After the commit, the server tells the agents connected to it to fetch the bundle, including a computer that
+was moved or quarantined. The rest get it at their next check-in, about once a minute. With several server
+processes, that includes every agent connected to another process, so a quarantine can take over a minute.</p>
 <p>If a policy cannot be compiled, or may not be enforced yet, the whole change is refused with the reason,
 and nothing is saved. When the server itself retries, for example at startup, it logs the problem and the
 group keeps its last bundle.</p>

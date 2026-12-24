@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-0a403cfb.js";
+            window.path_to_searchindex_js = "../../searchindex-66f80d1f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-5cd3f32c.js"></script>
@@ -293,12 +293,62 @@ first page in a new Edge profile.</p>
 </tbody>
 </table>
 </div>
+<h2 id="windows-11-on-x64-and-arm64"><a class="header" href="#windows-11-on-x64-and-arm64">Windows 11 on x64 and ARM64</a></h2>
+<p>A run on 24 December 2026, with the server deployed by <a href="deployment-guide.html"><code>deploy.sh</code></a> and two clients
+with Secure Boot on. Both ran the unsigned <code>main-snapshot</code> package of version 0.1.0 at first.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th>x64</th><th>ARM64</th></tr>
+</thead>
+<tbody>
+<tr><td>System</td><td>Windows 11 Enterprise 25H2</td><td>The same</td></tr>
+<tr><td>Size</td><td><code>Standard_D4s_v6</code></td><td><code>Standard_D4ps_v7</code></td></tr>
+<tr><td>Install and enrol</td><td>7 s</td><td>5 s</td></tr>
+<tr><td>From <strong>Enforce</strong> in the console to blocking</td><td>26 s</td><td>11 s</td></tr>
+<tr><td>Upgrade to a later build while enforcing</td><td>13 s</td><td>9 s</td></tr>
+<tr><td>Upgrade while the server cannot be reached</td><td>10 s</td><td>Not tried</td></tr>
+<tr><td>Quarantine, and release</td><td>21 to 59 s, and 53 to 60 s</td><td>22 s, and 44 s</td></tr>
+<tr><td>Remove: without a token, and with one</td><td>Refused, and 5 s</td><td>Refused, and 7 s</td></tr>
+</tbody>
+</table>
+</div>
+<p>What ran and what did not, on both unless it says otherwise:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Program</th><th>Audit</th><th>Enforce</th></tr>
+</thead>
+<tbody>
+<tr><td>Allowed by its SHA-256 hash</td><td>Runs</td><td>Runs</td></tr>
+<tr><td>Allowed by its folder</td><td>Runs</td><td>Runs, once ordinary users could no longer write to the folder</td></tr>
+<tr><td>Not allowed, unsigned</td><td>Runs, reported</td><td>Blocked</td></tr>
+<tr><td>Not allowed, an x64 program on ARM64</td><td>Runs, reported</td><td>Blocked</td></tr>
+<tr><td>Not allowed, a .NET library</td><td>Loads, reported</td><td>Blocked</td></tr>
+<tr><td>Not allowed, a PowerShell script</td><td>Full language, reported</td><td>Constrained language</td></tr>
+<tr><td>Windows' own programs</td><td>Run</td><td>Run</td></tr>
+</tbody>
+</table>
+</div>
+<p>On ARM64, blocking was active again right after a restart, and everything ran again after the agent was
+removed. The console and the agents used separate server processes, so a change waited for the agent's next
+check-in, about a minute at most.</p>
+<p>The run found three faults, which are fixed:</p>
+<ul>
+<li>An upgrade could hang for four minutes and roll back, because Windows took a slow stop of the agent for a
+crash and restarted it.</li>
+<li>The console did not say that a computer that enforces accepts a new installer only from the agent's
+<code>data\update</code> folder.</li>
+<li>With this database (<code>Standard_B2s</code>), the server could not store the x64 computer's first list of 29,000
+files within the 30 seconds that a request may take. It started over for 90 minutes, and changes of policy
+waited behind it. It now takes a few seconds.</li>
+</ul>
 <h2 id="what-this-run-does-not-show"><a class="header" href="#what-this-run-does-not-show">What this run does not show</a></h2>
 <ul>
-<li><strong>Agents.</strong> No agent was enrolled in this run, so its fleet figures are zero. A later run enrolled two
+<li><strong>Agents.</strong> No agent was enrolled in the first run, so its fleet figures are zero. A later run enrolled two
 Windows Server 2025 machines with the installer, blocked programs on them, and moved, quarantined,
 upgraded and removed them from the console
-(<a href="../architecture/console-fleet.html">how it works</a>).</li>
+(<a href="../architecture/console-fleet.html">how it works</a>). Windows 11 is <a href="#windows-11-on-x64-and-arm64">above</a>.</li>
 <li><strong>A release build.</strong> The server was built for this run from the source of this change with the GNU
 Windows toolchain. Releases do not include a Windows server yet.</li>
 <li><strong>Production database security.</strong> PostgreSQL ran on the same machine without TLS. Across machines,

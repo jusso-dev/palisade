@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-0a403cfb.js";
+            window.path_to_searchindex_js = "searchindex-66f80d1f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-5cd3f32c.js"></script>
@@ -10449,6 +10449,7 @@ Commands:
   inventory-top    Show the most prevalent files in completed inventories using the configured runtime database login
   migrate          Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
   create-admin     Create a break-glass local Super Admin user in the configured database (#130)
+  create-database  Create the configured database and its two logins, with the passwords in their files. Connects once as a database administrator. Running it again sets the passwords again and changes nothing else
   audit            Verify tamper-evident admin audit hash chains (#132, #229)
   init             Set up a new installation: make the certificates, keys, secrets and `server.toml` in a directory. Files that exist are kept
   dev-server       Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
@@ -17835,7 +17836,8 @@ delivery and event upload, with everything stored in Postgres. See <a href="#not
 <pre><code class="language-sh"># 1. Certificates, keys, secrets and server.toml. Prints the CA pin for agents.
 palisade-server init --out-dir /etc/palisade \
   --admin-host palisade.example.com --agent-host palisade.example.com
-# 2. The database and its two roles, with the generated passwords (as root).
+# 2. The database and its two roles, with the generated passwords (as root). For a server elsewhere,
+#    use `palisade-server create-database --admin-user &lt;name&gt; --admin-password-file &lt;path&gt;` instead.
 ./deploy/scripts/bootstrap-postgres.sh --local \
   --owner-password-file /etc/palisade/secrets/db-owner.password \
   --runtime-password-file /etc/palisade/secrets/db-runtime.password
@@ -20823,8 +20825,9 @@ group had before.</li>
 its inherited policies into one document, in the strictest mode of the group and its ancestors.</li>
 <li><strong>Sign and store</strong> the bundle, with the next version, in <code>published_policy</code>.</li>
 </ol>
-<p>After the commit, connected agents are told to fetch it, including a computer that was moved or
-quarantined. The rest get it at their next check-in.</p>
+<p>After the commit, the server tells the agents connected to it to fetch the bundle, including a computer that
+was moved or quarantined. The rest get it at their next check-in, about once a minute. With several server
+processes, that includes every agent connected to another process, so a quarantine can take over a minute.</p>
 <p>If a policy cannot be compiled, or may not be enforced yet, the whole change is refused with the reason,
 and nothing is saved. When the server itself retries, for example at startup, it logs the problem and the
 group keeps its last bundle.</p>
@@ -28852,7 +28855,7 @@ addressed. Wording is summarised; the ISM itself is authoritative.</p>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/compliance/ism.md"><code>docs/book/src/compliance/ism.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="palisade-on-microsoft-azure"><a class="header" href="#palisade-on-microsoft-azure">Palisade on Microsoft Azure</a></h1>
-<p>Complete reference architecture, Bicep and Terraform Infrastructure as Code, ACR BuildKit automation, editable official-Azure-icon architecture diagrams (Kelpie brand palette), STRIDE threat model, and day-2 operations documentation for self-hosting Palisade inside a customer-owned Microsoft Azure subscription.</p>
+<p>Complete reference architecture, Bicep and Terraform Infrastructure as Code, editable official-Azure-icon architecture diagrams (Kelpie brand palette), STRIDE threat model, and day-2 operations documentation for self-hosting Palisade inside a customer-owned Microsoft Azure subscription.</p>
 <h2 id="documentation-index"><a class="header" href="#documentation-index">Documentation index</a></h2>
 <div class="table-wrapper">
 <table>
@@ -28861,7 +28864,7 @@ addressed. Wording is summarised; the ISM itself is authoritative.</p>
 </thead>
 <tbody>
 <tr><td><a href="#palisade-azure-reference-architecture">Reference Architecture</a></td><td>Logical, VNet isolation, identity &amp; RLS, PROTECTED hub-and-spoke, deployment pipeline, and cryptographic security control architectures with official Microsoft Azure icon diagrams, sizing tiers, and AUD cost estimates</td></tr>
-<tr><td><a href="#palisade-on-microsoft-azure--deployment-guide">Deployment Guide</a></td><td>End-to-end administrator guide: prerequisites, Azure RBAC roles, ACR BuildKit <code>linux/amd64</code> builds, PKI &amp; PostgreSQL two-role bootstrap, Bicep deployment, PROTECTED switches, 14-point verification, upgrades, full parameter reference, and troubleshooting</td></tr>
+<tr><td><a href="#palisade-on-microsoft-azure--deployment-guide">Deployment Guide</a></td><td>End-to-end administrator guide: prerequisites, Azure RBAC roles, the container image, PKI &amp; PostgreSQL two-role bootstrap, Bicep deployment, PROTECTED switches, 14-point verification, upgrades, full parameter reference, and troubleshooting</td></tr>
 <tr><td><a href="#palisade-on-microsoft-azure--threat-model-and-least-privilege-analysis">Threat Model &amp; Least Privilege</a></td><td>STRIDE threat register (<code>T1</code>–<code>T11</code>), trust boundaries (<code>TB-1</code>–<code>TB-8</code>), real-icon threat model diagram, plane-separated Managed Identity RBAC matrix, network matrix, and IRAP / PROTECTED hardening checklist</td></tr>
 <tr><td><a href="#palisade-on-microsoft-azure--operations-runbook">Operations Runbook</a></td><td>Day-2 operations: Log Analytics KQL queries, TLS / Issuing CA / DB password rotation, private PostgreSQL maintenance via Azure Bastion, <code>migrate verify</code> &amp; <code>audit verify</code> hash-chain checks, scaling, restore drills, and teardown</td></tr>
 <tr><td><a href="#microsoft-entra-id-authentication-and-break-glass-governance">Microsoft Entra ID Authentication</a></td><td>Enterprise SSO (OIDC / SAML 2.0) integration blueprint, Conditional Access, phishing-resistant MFA, break-glass local Super Admin (<code>create-admin</code>), and group-to-RBAC role mapping</td></tr>
@@ -28887,10 +28890,10 @@ addressed. Wording is summarised; the ISM itself is authoritative.</p>
 <tr><td><code>deploy/azure/main.bicep</code></td><td><strong>Primary hardened Bicep template:</strong> VNet <code>10.70.0.0/16</code>, NSGs (<code>pg-nsg</code>, <code>pe-nsg</code>), dual Container Apps (<code>palisade-&lt;env&gt;-admin :8443</code> + <code>palisade-&lt;env&gt;-agent :8444</code> TCP mTLS passthrough) with <code>0600</code> secret-mode initContainers, private PostgreSQL 16 Flexible Server, private Storage Account (<code>allowSharedKeyAccess: false</code>), optional Private Endpoints, 3 plane-separated Managed Identities, Log Analytics + App Insights + diagnostics</td></tr>
 <tr><td><code>deploy/azure/acr.bicep</code></td><td>Companion private Azure Container Registry (<code>adminUserEnabled: false</code>)</td></tr>
 <tr><td><code>deploy/azure/key-vault.bicep</code></td><td>Companion RBAC-only, purge-protected Azure Key Vault Premium with <code>AuditEvent</code> diagnostics</td></tr>
-<tr><td><code>deploy/azure/acr-build.yaml</code></td><td>ACR Tasks BuildKit definition for native <code>linux/amd64</code> Rust builds in Azure</td></tr>
+<tr><td><code>deploy/azure/acr-build.yaml</code></td><td>ACR task that packages a built Linux x64 <code>palisade-server</code> into the image</td></tr>
 <tr><td><code>deploy/azure/main.bicepparam</code></td><td>Environment-driven Bicep parameter file</td></tr>
 <tr><td><code>deploy/azure/main.parameters.json</code></td><td>ARM / Bicep JSON parameter template (PROTECTED baseline)</td></tr>
-<tr><td><code>deploy/azure/deploy.sh</code></td><td>Idempotent Bash deployment script (preflight, provider registration, ACR BuildKit build, <code>@sha256</code> digest gate, <code>--protected</code>, <code>--what-if</code>, Bicep deploy, 14-point verification)</td></tr>
+<tr><td><code>deploy/azure/deploy.sh</code></td><td>Idempotent Bash deployment script (preflight, provider registration, image build in ACR from a built server, <code>@sha256</code> digest gate, <code>--protected</code>, <code>--what-if</code>, Bicep deploy with the database setup job, 14-point verification)</td></tr>
 <tr><td><code>deploy/azure/verify.sh</code></td><td>14-point post-deployment posture verification script</td></tr>
 <tr><td><code>deploy/azure/destroy.sh</code></td><td>Safe resource group teardown script with purge-protection warnings</td></tr>
 <tr><td><code>deploy/azure/Deploy-PalisadeAzure.ps1</code></td><td>PowerShell 7.3+ equivalent of <code>deploy.sh</code></td></tr>
@@ -28912,7 +28915,10 @@ az account set --subscription &lt;subscription-guid&gt;
   --admin-host palisade-admin.corp.example \
   --agent-host palisade-agent.corp.example
 
-# 3. Build the linux/amd64 image in ACR, deploy the VNet-isolated stack, and verify
+# 3. Build the server on Linux x64, or take it from a release
+cargo xtask dist --target x86_64-unknown-linux-gnu --out target/dist/linux-x64
+
+# 4. Package it in a private registry, set up the database, deploy the VNet-isolated stack, and verify
 ./deploy/azure/deploy.sh \
   --resource-group rg-palisade-prod \
   --location australiaeast \
@@ -28920,7 +28926,7 @@ az account set --subscription &lt;subscription-guid&gt;
   --admin-host palisade-admin.corp.example \
   --agent-host palisade-agent.corp.example \
   --secrets-dir ./palisade-secrets \
-  --build-image
+  --server-binary target/dist/linux-x64/palisade-server
 </code></pre>
 <p>For Australian Government <strong>PROTECTED</strong> / IRAP deployments, add <code>--protected</code> (enables <code>internalIngressOnly</code>, <code>zoneRedundantContainerApps</code>, <code>enablePrivateEndpoints</code>, <code>tlsProfile=asd-strict</code>, <code>Standard_D2ds_v4</code> <code>ZoneRedundant</code> PostgreSQL 16 with 35-day geo-redundant backups, Key Vault Premium, and 365-day Log Analytics retention).</p>
 <hr>
@@ -29021,7 +29027,7 @@ az account set --subscription &lt;subscription-guid&gt;
 <h2 id="5-build-bicep-iac-and-safe-upgrade-pipeline"><a class="header" href="#5-build-bicep-iac-and-safe-upgrade-pipeline">5. Build, Bicep IaC, and safe upgrade pipeline</a></h2>
 <p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/azure/diagrams/export/05-deployment-pipeline.png" alt="Palisade on Microsoft Azure build, Bicep IaC and safe upgrade pipeline"></p>
 <ul>
-<li><strong>Native BuildKit in Azure:</strong> <code>az acr run --file deploy/azure/acr-build.yaml</code> compiles <code>palisade-server</code> (<code>cargo build --locked --release</code>) into the <code>distroless</code> target (<code>UID 65532:65532</code>) natively on <code>linux/amd64</code> without a local Docker daemon.</li>
+<li><strong>Image from a built server:</strong> <code>deploy.sh --server-binary</code> packages the Linux x64 <code>palisade-server</code> with <code>packaging/server/Containerfile</code> in the private registry, and deploys it by <code>@sha256</code> digest.</li>
 <li><strong>Immutable <code>@sha256</code> digest gate:</strong> Both <code>deploy.sh</code> and <code>Deploy-PalisadeAzure.ps1</code> resolve and pin the exact <code>@sha256:&lt;64-hex&gt;</code> digest and fail closed if <code>:latest</code> or a mutable tag is supplied.</li>
 <li><strong>Controlled forward-only migrations:</strong> <code>autoMigrate</code> defaults to <code>false</code>. During release windows, operators run <code>palisade-server migrate up</code> using <code>palisade_owner</code> (verified by SHA-384 checksums in <code>palisade._sqlx_migrations</code>), then roll out the new immutable Container Apps revision.</li>
 </ul>
@@ -29121,34 +29127,16 @@ az account show --query "{name:name, id:id, tenantId:tenantId, user:user.name}" 
 <hr>
 <h2 id="4-building-and-pinning-the-container-image"><a class="header" href="#4-building-and-pinning-the-container-image">4. Building and pinning the container image</a></h2>
 <p><img src="https://github.com/jusso-dev/palisade/blob/main/docs/azure/diagrams/export/05-deployment-pipeline.png" alt="Palisade on Microsoft Azure build, Bicep IaC and safe upgrade pipeline"></p>
-<p>Use <code>deploy/azure/acr-build.yaml</code> with <strong><code>az acr run</code></strong> (Docker BuildKit) to compile <code>palisade-server</code> natively on <code>linux/amd64</code> inside Azure—no local Docker daemon or QEMU emulation is needed:</p>
-<pre><code class="language-bash"># 1. Provision the private ACR (admin user disabled)
-ACR_NAME=$(az deployment group create \
-  -g rg-palisade-prod \
-  -n palisade-prod-acr \
-  -f deploy/azure/acr.bicep \
-  -p environmentName=prod location=australiaeast skuName=Premium \
-  --query properties.outputs.acrName.value -o tsv)
-
-# 2. Build linux/amd64 distroless image in ACR using BuildKit
-COMMIT_SHA=$(git rev-parse --short=7 HEAD)
-TAG="0.1.0-${COMMIT_SHA}"
-
-az acr run \
-  --registry "$ACR_NAME" \
-  --resource-group rg-palisade-prod \
-  --file deploy/azure/acr-build.yaml \
-  --platform linux/amd64 \
-  --set "TAG=${TAG}" \
-  --set "TARGET=distroless" \
-  .
-
-# 3. Resolve and pin the immutable @sha256 digest (never deploy :latest)
-ACR_SERVER=$(az acr show -g rg-palisade-prod -n "$ACR_NAME" --query loginServer -o tsv)
-DIGEST=$(az acr repository show --name "$ACR_NAME" --image "palisade-server:${TAG}" --query digest -o tsv)
-export PALISADE_AZURE_IMAGE="${ACR_SERVER}/palisade-server@${DIGEST}"
-echo "Pinned image: $PALISADE_AZURE_IMAGE"
+<p><code>deploy.sh</code> packages a server that is already built, and pins the image by its digest. Build it on Linux x64
+(8 GB of memory or more), or take <code>palisade-server-&lt;version&gt;-linux-x64</code> from a release:</p>
+<pre><code class="language-bash">cargo xtask dist --target x86_64-unknown-linux-gnu --out target/dist/linux-x64
 </code></pre>
+<p>Pass it as <code>--server-binary target/dist/linux-x64/palisade-server</code>. The script creates a private registry
+(admin user disabled), builds the image there from <code>packaging/server/Containerfile</code>, and uses its
+<code>@sha256</code> digest. The registry cannot compile the server itself: its build machine has too little memory.</p>
+<p>To use an image you built another way, for example with <code>deploy/container/Containerfile</code>, pass
+<code>--image &lt;registry&gt;/palisade-server@sha256:&lt;digest&gt;</code>, and <code>--acr &lt;name&gt;</code> if it is in a registry of the same
+resource group. Floating tags such as <code>:latest</code> are refused.</p>
 <hr>
 <h2 id="5-preparing-pki-certificates-and-secret-files"><a class="header" href="#5-preparing-pki-certificates-and-secret-files">5. Preparing PKI certificates and secret files</a></h2>
 <p><code>palisade-server check-config</code> verifies that <code>tls.cert_file</code> contains Subject Alternative Names (SANs) matching <strong>both</strong> <code>adminPublicHostname</code> and <code>agentPublicHostname</code>.</p>
@@ -29170,7 +29158,7 @@ echo "Pinned image: $PALISADE_AZURE_IMAGE"
   --admin-host palisade-admin.corp.example \
   --agent-host palisade-agent.corp.example \
   --secrets-dir ./palisade-secrets \
-  --build-image \
+  --server-binary target/dist/linux-x64/palisade-server \
   --what-if
 
 # Apply and run 14-point post-deployment verification
@@ -29181,7 +29169,7 @@ echo "Pinned image: $PALISADE_AZURE_IMAGE"
   --admin-host palisade-admin.corp.example \
   --agent-host palisade-agent.corp.example \
   --secrets-dir ./palisade-secrets \
-  --build-image
+  --server-binary target/dist/linux-x64/palisade-server
 </code></pre>
 <h3 id="standard-production-deployment-powershell-7"><a class="header" href="#standard-production-deployment-powershell-7">Standard production deployment (PowerShell 7)</a></h3>
 <pre><code class="language-powershell">./deploy/azure/Deploy-PalisadeAzure.ps1 `
@@ -29191,7 +29179,7 @@ echo "Pinned image: $PALISADE_AZURE_IMAGE"
   -AdminHost palisade-admin.corp.example `
   -AgentHost palisade-agent.corp.example `
   -SecretsDir ./palisade-secrets `
-  -BuildImage
+  -ServerBinary target/dist/linux-x64/palisade-server
 </code></pre>
 <h3 id="high-assurance--protected-deployment"><a class="header" href="#high-assurance--protected-deployment">High-assurance / PROTECTED deployment</a></h3>
 <p>Pass <code>--protected</code> (Bash) or <code>-Protected</code> (PowerShell) to activate all IRAP / ISM hardening switches in one command:</p>
@@ -29204,13 +29192,24 @@ echo "Pinned image: $PALISADE_AZURE_IMAGE"
 <li><code>logRetentionInDays = 365</code></li>
 <li>Auto-provisions purge-protected Key Vault Premium (<code>deploy/azure/key-vault.bicep</code>) and Premium ACR.</li>
 </ul>
-<h3 id="post-deploy-postgresql-two-role-bootstrap-and-first-admin"><a class="header" href="#post-deploy-postgresql-two-role-bootstrap-and-first-admin">Post-deploy PostgreSQL two-role bootstrap and first admin</a></h3>
-<p>Because PostgreSQL has <code>publicNetworkAccess: Disabled</code>, connect from a VNet jump host via <strong>Azure Bastion</strong> (see <a href="#first-run-admin-bootstrap-azure">First-Run Admin Bootstrap</a>):</p>
+<h3 id="how-the-database-is-set-up"><a class="header" href="#how-the-database-is-set-up">How the database is set up</a></h3>
+<p>PostgreSQL has no public address, and <code>pg-nsg</code> lets only the apps subnet reach it. So <code>deploy.sh</code> deploys
+in three steps:</p>
 <ol>
-<li>Run <code>deploy/scripts/bootstrap-postgres.sh</code> once as <code>pgbootstrapadmin</code> to create <code>palisade_runtime</code>, <code>palisade_owner</code>, <code>palisade_app</code>, and the <code>palisade</code> database.</li>
-<li>Run <code>palisade-server migrate up --config &lt;path&gt;</code> as <code>palisade_owner</code>, then <code>palisade-server migrate verify --config &lt;path&gt;</code>.</li>
-<li>Create the break-glass Super Admin with <code>palisade-server create-admin --config &lt;path&gt; --tenant &lt;uuid7&gt; --username breakglass-admin --email secops@corp.example --password-file &lt;0600-file&gt;</code>.</li>
+<li>The network, the database, the identities and the Container Apps environment.</li>
+<li>The job <code>palisade-&lt;env&gt;-setup</code>, in the apps subnet. It creates the database and its two logins
+(<code>palisade-server create-database</code>), applies the migrations (<code>migrate up</code>), and creates the first
+administrator (<code>create-admin --if-new</code>). The script waits for it and then deletes it, because its
+secrets include the database administrator's password.</li>
+<li>The two apps.</li>
 </ol>
+<p>Every step can run again. An upgrade applies its migrations before the apps change, and an installation
+that has an administrator keeps the one it has. If the job fails, the apps are not touched, and the script
+prints the query that shows the job's log.</p>
+<p>The first administrator is <code>breakglass-admin</code>. Its password is in
+<code>secrets/breakglass-admin.password</code> (<a href="#first-run-admin-bootstrap-azure">what to do first</a>). If another team
+runs the database, give them <a href="#when-another-team-runs-the-database">these steps</a>
+and pass <code>--skip-setup</code>.</p>
 <hr>
 <h2 id="7-post-deployment-verification-14-point-check"><a class="header" href="#7-post-deployment-verification-14-point-check">7. Post-deployment verification (14-point check)</a></h2>
 <p>Run <code>verify.sh</code> (or <code>Test-PalisadeAzure.ps1</code>) after every initial deployment and upgrade:</p>
@@ -29240,10 +29239,9 @@ echo "Pinned image: $PALISADE_AZURE_IMAGE"
 <hr>
 <h2 id="8-upgrades-and-rollbacks"><a class="header" href="#8-upgrades-and-rollbacks">8. Upgrades and rollbacks</a></h2>
 <ol>
-<li>Build and push the new release to ACR via <code>az acr run --file deploy/azure/acr-build.yaml</code> and record the new <code>@sha256</code> digest.</li>
-<li>Preview schema delta from the Bastion jump host: <code>palisade-server migrate status --config &lt;path&gt;</code> (exits <code>3</code> if pending).</li>
-<li>Take an on-demand PostgreSQL backup or verify PITR timestamp, then run <code>palisade-server migrate up --config &lt;path&gt;</code> and <code>palisade-server migrate verify --config &lt;path&gt;</code>.</li>
-<li>Re-run <code>deploy.sh --image &lt;new-digest&gt;</code> (first with <code>--what-if</code>, then live). Container Apps keeps the old revision live until the new revision passes Startup and Readiness probes.</li>
+<li>Build the new server, or take it from the release (<a href="#4-building-and-pinning-the-container-image">section 4</a>).</li>
+<li>Take an on-demand PostgreSQL backup or verify the PITR timestamp.</li>
+<li>Re-run <code>deploy.sh --server-binary &lt;path&gt;</code> with the other options of the first deployment (first with <code>--what-if</code>, then live). The setup job applies new migrations first. Container Apps then keeps the old revision live until the new revision passes its Startup and Readiness probes.</li>
 <li><strong>Rollback:</strong> Because all Palisade migrations are forward-only expand/contract, rolling back compute simply requires re-running <code>deploy.sh --image &lt;previous-sha256-digest&gt;</code> (or reactivating the prior Container Apps revision).</li>
 </ol>
 <hr>
@@ -29266,6 +29264,10 @@ echo "Pinned image: $PALISADE_AZURE_IMAGE"
 <tr><td><code>postgresRuntimeUser</code></td><td><code>string</code></td><td><code>'palisade_app'</code></td><td>Non-owner <code>NOBYPASSRLS</code> runtime login</td></tr>
 <tr><td><code>postgresOwnerUser</code></td><td><code>string</code></td><td><code>'palisade_owner'</code></td><td>Schema owner login (migrations only)</td></tr>
 <tr><td><code>autoMigrate</code></td><td><code>bool</code></td><td><code>false</code></td><td>Apply migrations on startup (<code>false</code> recommended in prod)</td></tr>
+<tr><td><code>deploySetupJob</code></td><td><code>bool</code></td><td><code>false</code></td><td>Deploy the setup job. <code>deploy.sh</code> sets it for its second step</td></tr>
+<tr><td><code>deployApps</code></td><td><code>bool</code></td><td><code>true</code></td><td>Deploy the two apps. <code>deploy.sh</code> turns it off until the database is ready</td></tr>
+<tr><td><code>firstAdminUsername</code></td><td><code>string</code></td><td><code>'breakglass-admin'</code></td><td>First administrator, created by the setup job</td></tr>
+<tr><td><code>firstAdminPassword</code></td><td><code>secure string</code></td><td><code>''</code></td><td>Its password, 14 characters or more</td></tr>
 <tr><td><code>internalIngressOnly</code></td><td><code>bool</code></td><td><code>false</code></td><td>Internal VNet ILB only (set <code>true</code> for PROTECTED/WAF)</td></tr>
 <tr><td><code>zoneRedundantContainerApps</code></td><td><code>bool</code></td><td><code>false</code></td><td>Spread Container Apps across 3 AZs</td></tr>
 <tr><td><code>enablePrivateEndpoints</code></td><td><code>bool</code></td><td><code>false</code></td><td>Private Endpoints for Blob + Key Vault; disables public storage</td></tr>
@@ -29289,9 +29291,10 @@ echo "Pinned image: $PALISADE_AZURE_IMAGE"
 <tr><td>Container exits with code <code>2</code>: <code>host of ... is not in the subject alternative names</code></td><td><code>tlsServerCertPem</code> does not list both <code>adminPublicHostname</code> and <code>agentPublicHostname</code> as DNS SANs</td><td>Re-issue leaf certificate with both SANs and re-run <code>deploy.sh</code></td></tr>
 <tr><td>Container exits with code <code>2</code>: <code>secret file ... has mode 0644</code></td><td>Secret file mounted directly without <code>0600</code> mode</td><td>Verify <code>secret-mode-init</code> initContainer completed cleanly in <code>ContainerAppConsoleLogs</code></td></tr>
 <tr><td><code>/readyz</code> returns <code>503</code> with <code>database_role_unsafe</code></td><td>Runtime user <code>palisade_app</code> is superuser, has <code>BYPASSRLS</code>, owns a schema object, or is not in <code>palisade_runtime</code></td><td>Re-run <code>deploy/scripts/bootstrap-postgres.sh</code> and <code>palisade-server migrate verify</code></td></tr>
-<tr><td><code>/readyz</code> returns <code>503</code> with <code>database_schema:behind</code></td><td>Pending embedded <code>sqlx</code> migrations while <code>autoMigrate = false</code></td><td>Run <code>palisade-server migrate up</code> from Bastion jump host using <code>palisade_owner</code></td></tr>
+<tr><td><code>/readyz</code> returns <code>503</code> with <code>database_schema:behind</code></td><td>Pending embedded <code>sqlx</code> migrations while <code>autoMigrate = false</code></td><td>Re-run <code>deploy.sh</code> with the same image: its setup job applies them</td></tr>
 <tr><td>Windows agent mTLS handshake rejected on <code>:8444</code></td><td>Agent client cert not chained to <code>agentClientCaCertPem</code>, or an L7 proxy terminated TLS in front of <code>:8444</code></td><td>Confirm <code>transport: tcp</code> on <code>palisade-&lt;env&gt;-agent</code> and verify CA bundle matches issuing CA</td></tr>
 <tr><td><code>clock_offset</code> / <code>clock_unknown</code> in metrics <code>/readyz</code></td><td>Egress firewall blocking UDP <code>123</code> to configured <code>ntpServers</code></td><td>Allow UDP <code>123</code> to internal NTP / <code>time.windows.com</code> in Azure Firewall UDR</td></tr>
+<tr><td>The agent app logs <code>device.duplicate_suspected</code> with <code>concurrent_ip</code> for healthy machines</td><td>Container Apps ingress shows the server two addresses of its own, never the machine's</td><td>Ignore it, and leave <code>enrol.auto_quarantine_duplicates</code> off: it would quarantine real machines. IP allow-lists in tenant settings do not work behind this ingress either; use <code>adminAllowedIpCidrs</code></td></tr>
 </tbody>
 </table>
 </div>
@@ -29340,7 +29343,7 @@ echo "Pinned image: $PALISADE_AZURE_IMAGE"
 <tr><td><strong>T8</strong></td><td><strong>R</strong></td><td>Attacker or insider deletes local logs or alters administrative history to hide policy weakening.</td><td>Append-only admin audit records chained by SHA-256 (<code>palisade-server audit verify</code>); out-of-band JSON logs, PostgreSQL logs, Blob R/W/D logs, and Key Vault <code>AuditEvent</code> streamed continuously to Log Analytics (<code>90</code>–<code>730</code> days hot + 7-year ISM archive) and Microsoft Sentinel.</td><td><strong>Low</strong> when <code>logRetentionInDays &gt;= 365</code>, <code>CanNotDelete</code> locks are placed on Log Analytics, and <code>audit verify</code> runs on a schedule.</td><td><code>palisade-server audit verify</code>; Log Analytics diagnostic settings.</td></tr>
 <tr><td><strong>T9</strong></td><td><strong>T, E</strong></td><td>Floating <code>:latest</code> or poisoned container image deployed, or ACR admin credentials leaked.</td><td><code>deploy.sh</code> and <code>Deploy-PalisadeAzure.ps1</code> fail closed unless image ends with <code>@sha256:&lt;64-hex&gt;</code>; <code>acr.bicep</code> enforces <code>adminUserEnabled: false</code> and <code>anonymousPullEnabled: false</code>; dedicated <code>acr-pull</code> MI holds <code>AcrPull</code> only; Rust builds run with <code>cargo build --locked</code>.</td><td><strong>Low</strong> (pair with Defender for Containers image scanning and ACR manifest lock).</td><td><code>verify.sh</code> checks #9–#10.</td></tr>
 <tr><td><strong>T10</strong></td><td><strong>I, E</strong></td><td>Secret leaked into TOML config, environment variables, error responses, or container stdout logs.</td><td><code>palisade-server</code> rejects secret literals in TOML; <code>Secret&lt;T&gt;</code> formats as <code>[REDACTED]</code>; <code>redact.rs</code> strips <code>password</code>, <code>token</code>, <code>secret</code>, <code>authorization</code>, <code>Bearer</code>, <code>Basic</code>, <code>pal_*</code>, and PEM blocks on every log line; RFC 9457 error handler strips internal bodies on 4xx/5xx.</td><td><strong>Low</strong>.</td><td><code>crates/palisade-server/src/redact.rs</code> &amp; <code>http.rs</code> test suites.</td></tr>
-<tr><td><strong>T11</strong></td><td><strong>E</strong></td><td>Unauthorized actor hijacks initial admin setup on a freshly deployed instance.</td><td>Palisade has <strong>no public self-registration endpoint</strong>; initial break-glass Super Admin must be provisioned out-of-band via <code>palisade-server create-admin</code> against the private PostgreSQL database from a VNet jump host (<code>Azure Bastion</code>).</td><td><strong>Low</strong> (protected by private DB + Bastion PIM JIT).</td><td><a href="#first-run-admin-bootstrap-azure">first-run-admin-bootstrap.md</a>.</td></tr>
+<tr><td><strong>T11</strong></td><td><strong>E</strong></td><td>Unauthorized actor hijacks initial admin setup on a freshly deployed instance.</td><td>Palisade has <strong>no public self-registration endpoint</strong>; the first break-glass Super Admin is created by the setup job inside the private network, before the console is reachable, with a random password that <code>deploy.sh</code> writes to a <code>0600</code> file. The job is deleted when it ends.</td><td><strong>Low</strong> (needs rights to deploy to the resource group).</td><td><a href="#first-run-admin-bootstrap-azure">first-run-admin-bootstrap.md</a>.</td></tr>
 </tbody>
 </table>
 </div>
@@ -29386,7 +29389,7 @@ echo "Pinned image: $PALISADE_AZURE_IMAGE"
 <li>Deploy with <code>--protected</code> (<code>internalIngressOnly = true</code>, <code>zoneRedundantContainerApps = true</code>, <code>enablePrivateEndpoints = true</code>, <code>tlsProfile = 'asd-strict'</code>, <code>Standard_D2ds_v4</code> <code>ZoneRedundant</code> PostgreSQL 16 with 35-day geo-redundant backups).</li>
 <li>Front <code>palisade-&lt;env&gt;-admin</code> with <strong>Azure Front Door Premium (Private Link)</strong> or <strong>Application Gateway WAF v2 (OWASP DRS 2.1 Prevention)</strong> and front <code>palisade-&lt;env&gt;-agent</code> with an <strong>Azure Standard Load Balancer</strong> doing L4 TCP <code>8444</code> passthrough.</li>
 <li>Route <code>0.0.0.0/0</code> egress from <code>apps-subnet</code> through <strong>Azure Firewall Premium</strong> allowing only Entra ID metadata, corporate NTP, and OCSP/CRL endpoints.</li>
-<li>Keep <code>autoMigrate = false</code> and omit <code>postgresOwnerPassword</code> from steady-state Container Apps; run <code>palisade-server migrate up</code> exclusively from an Azure Bastion + Entra PIM JIT jump host during approved change windows.</li>
+<li>Keep <code>autoMigrate = false</code>. The apps then never hold the schema owner's password: only the setup job gets it, and <code>deploy.sh</code> deletes the job when it ends. Run <code>deploy.sh</code> during approved change windows.</li>
 <li>Enable <strong>7-year ISM log retention</strong> (<code>logRetentionInDays = 365</code> + Log Analytics <code>totalRetentionInDays = 2555</code> archive), apply <code>CanNotDelete</code> resource locks to Log Analytics, Key Vault, and PostgreSQL, and onboard <strong>Microsoft Sentinel</strong> analytics rules.</li>
 <li>Enable <strong>Storage Container Immutability (time-based WORM)</strong> on <code>palisade-audit-archive</code> and schedule monthly <code>palisade-server audit verify</code> + PostgreSQL PITR restore drills.</li>
 </ol>
@@ -29429,7 +29432,7 @@ echo "Pinned image: $PALISADE_AZURE_IMAGE"
 </code></pre>
 <hr>
 <h2 id="2-private-postgresql-maintenance-via-azure-bastion"><a class="header" href="#2-private-postgresql-maintenance-via-azure-bastion">2. Private PostgreSQL maintenance via Azure Bastion</a></h2>
-<p>PostgreSQL 16 has <code>publicNetworkAccess: Disabled</code>. All administrative operations (<code>bootstrap-postgres.sh</code>, <code>migrate up</code>, <code>migrate verify</code>, <code>create-admin</code>, <code>audit verify</code>) run from a VNet jump host reached via <strong>Azure Bastion</strong> (protected by Entra PIM JIT):</p>
+<p><code>deploy.sh</code> applies migrations through its setup job, so an upgrade needs no jump host. For anything else (<code>migrate verify</code>, <code>audit verify</code>, <code>psql</code>), use a jump host in the VNet reached via <strong>Azure Bastion</strong> (protected by Entra PIM JIT), after <a href="#when-another-team-runs-the-database">admitting it to the database subnet</a>:</p>
 <pre><code class="language-bash"># 1. Confirm pending migrations (exits 0 if up to date, 3 if pending)
 palisade-server migrate status --config /etc/palisade/jump-owner.toml
 
@@ -29561,49 +29564,15 @@ az postgres flexible-server delete -g rg-palisade-prod -n palisade-prod-pg-drill
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/azure/entra-authentication.md"><code>docs/azure/entra-authentication.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="first-run-admin-bootstrap-azure"><a class="header" href="#first-run-admin-bootstrap-azure">First-Run Admin Bootstrap (Azure)</a></h1>
-<p>Palisade intentionally ships with <strong>zero default credentials</strong> and <strong>no public self-signup endpoint</strong>. Bootstrapping a brand-new Azure deployment requires authenticated access to the private PostgreSQL 16 server via <strong>Azure Bastion</strong> (or a peered management VNet).</p>
-<h2 id="step-1-bootstrap-the-two-postgresql-roles-palisade_owner--palisade_app"><a class="header" href="#step-1-bootstrap-the-two-postgresql-roles-palisade_owner--palisade_app">Step 1: Bootstrap the two PostgreSQL roles (<code>palisade_owner</code> &amp; <code>palisade_app</code>)</a></h2>
-<p>From your VNet jump host (with <code>psql</code> and <code>deploy/scripts/bootstrap-postgres.sh</code> available):</p>
-<pre><code class="language-bash">export PGHOST="palisade-prod-pg-&lt;hash&gt;.postgres.database.azure.com"
-export PGUSER="pgbootstrapadmin"
-export PGSSLMODE="verify-full"
-
-./deploy/scripts/bootstrap-postgres.sh \
-  --database palisade \
-  --owner palisade_owner \
-  --runtime-user palisade_app \
-  --owner-password-file ./palisade-secrets/secrets/db-owner.password \
-  --runtime-password-file ./palisade-secrets/secrets/db-runtime.password
-</code></pre>
-<p>This creates:</p>
-<ul>
-<li><code>palisade_runtime</code> (<code>NOLOGIN NOSUPERUSER NOBYPASSRLS</code>)</li>
-<li><code>palisade_owner</code> (owns the <code>palisade</code> database and schema; used only by <code>migrate up</code>)</li>
-<li><code>palisade_app</code> (member of <code>palisade_runtime</code>, owns zero objects; used by running <code>admin</code> and <code>agent</code> containers)</li>
-</ul>
-<h2 id="step-2-apply-and-verify-all-embedded-migrations"><a class="header" href="#step-2-apply-and-verify-all-embedded-migrations">Step 2: Apply and verify all embedded migrations</a></h2>
-<pre><code class="language-bash">palisade-server migrate up --config /etc/palisade/jump-owner.toml
-palisade-server migrate verify --config /etc/palisade/jump-owner.toml
-</code></pre>
-<p><code>migrate verify</code> checks every migration SHA-384 checksum, verifies <code>FORCE ROW LEVEL SECURITY</code> and <code>tenant_id</code> foreign keys on every tenant-owned table, and confirms <code>palisade_app</code> cannot bypass RLS.</p>
-<h2 id="step-3-create-the-initial-break-glass-super-admin"><a class="header" href="#step-3-create-the-initial-break-glass-super-admin">Step 3: Create the initial break-glass Super Admin</a></h2>
-<p>On a new installation, <code>create-admin</code> also creates the root tenant. The account goes into the root tenant
-unless <code>--tenant</code> names another.</p>
-<p>Write a 24+ character password to a <code>0600</code> temporary file (never pass passwords on command-line arguments) and run <code>create-admin</code>:</p>
-<pre><code class="language-bash">umask 077
-openssl rand -base64 24 &gt; /tmp/breakglass-admin.pw
-chmod 0600 /tmp/breakglass-admin.pw
-
-palisade-server create-admin \
-  --config /etc/palisade/jump-runtime.toml \
-  --username breakglass-admin \
-  --email secops-breakglass@corp.example \
-  --display-name "Break-Glass Super Admin" \
-  --password-file /tmp/breakglass-admin.pw
-
-shred -u /tmp/breakglass-admin.pw 2&gt;/dev/null || rm -f /tmp/breakglass-admin.pw
-</code></pre>
-<h2 id="step-4-verify-console-login-and-lock-down"><a class="header" href="#step-4-verify-console-login-and-lock-down">Step 4: Verify console login and lock down</a></h2>
+<p>Palisade has no default credentials and no sign-up page. <code>deploy.sh</code> creates the first administrator from
+inside the private network, together with the database
+(<a href="#how-the-database-is-set-up">how</a>).</p>
+<h2 id="step-1-take-the-password"><a class="header" href="#step-1-take-the-password">Step 1: Take the password</a></h2>
+<p><code>deploy.sh</code> writes a random password to <code>secrets/breakglass-admin.password</code> in the secrets directory. Move
+it to your password vault, and delete the file. Do the same with <code>secrets/pg-bootstrap-admin.password</code>, but
+put that file back before you run <code>deploy.sh</code> again: without it, the script makes a new password and sets it
+on the database server.</p>
+<h2 id="step-2-verify-console-login-and-lock-down"><a class="header" href="#step-2-verify-console-login-and-lock-down">Step 2: Verify console login and lock down</a></h2>
 <ol>
 <li>Browse to <code>https://&lt;adminPublicHostname&gt;:8443/login</code> (port 443 behind Front Door or Application Gateway) and sign in as <code>breakglass-admin</code>.</li>
 <li>Immediately enrol TOTP MFA for the break-glass account and store the recovery seed in your privileged vault.</li>
@@ -29611,6 +29580,20 @@ shred -u /tmp/breakglass-admin.pw 2&gt;/dev/null || rm -f /tmp/breakglass-admin.
 <li>Create initial computer groups (<code>pilot-workstations</code>, <code>production-workstations</code>, <code>servers</code>) in <strong>Audit</strong> mode. Then make an enrolment code in the console and install your first Windows agents with the command it shows, or with MSI/GPO/MDM (<code>docs/deployment.md</code>).</li>
 <li>Run <code>./deploy/azure/verify.sh --resource-group rg-palisade-prod --environment prod</code> and archive the 14/14 pass output as part of your system accreditation evidence.</li>
 </ol>
+<h2 id="when-another-team-runs-the-database"><a class="header" href="#when-another-team-runs-the-database">When another team runs the database</a></h2>
+<p>Pass <code>--skip-setup</code> to <code>deploy.sh</code>, and have these commands run where the database can be reached, before
+the apps are deployed. <code>pg-nsg</code> admits only the apps subnet, so a jump host needs a rule of its own:</p>
+<pre><code class="language-bash">az network nsg rule create -g rg-palisade-prod --nsg-name palisade-prod-pg-nsg -n AllowJumpHost \
+  --priority 200 --access Allow --protocol Tcp --source-address-prefixes &lt;jump-host-ip&gt;/32 \
+  --destination-address-prefixes 10.70.2.0/24 --destination-port-ranges 5432
+</code></pre>
+<p>With a <code>server.toml</code> that has <code>[database]</code> and <code>[database.migration]</code>:</p>
+<pre><code class="language-bash">palisade-server create-database --admin-user pgbootstrapadmin --admin-password-file &lt;path&gt; --config server.toml
+palisade-server migrate up --config server.toml
+palisade-server create-admin --if-new --username breakglass-admin --email secops@corp.example \
+  --password-file &lt;path&gt; --config server.toml
+</code></pre>
+<p><code>deploy/scripts/bootstrap-postgres.sh</code> does the same as <code>create-database</code> with <code>psql</code>.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/azure/first-run-admin-bootstrap.md"><code>docs/azure/first-run-admin-bootstrap.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
@@ -29722,12 +29705,62 @@ first page in a new Edge profile.</p>
 </tbody>
 </table>
 </div>
+<h2 id="windows-11-on-x64-and-arm64"><a class="header" href="#windows-11-on-x64-and-arm64">Windows 11 on x64 and ARM64</a></h2>
+<p>A run on 24 December 2026, with the server deployed by <a href="#palisade-on-microsoft-azure--deployment-guide"><code>deploy.sh</code></a> and two clients
+with Secure Boot on. Both ran the unsigned <code>main-snapshot</code> package of version 0.1.0 at first.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th>x64</th><th>ARM64</th></tr>
+</thead>
+<tbody>
+<tr><td>System</td><td>Windows 11 Enterprise 25H2</td><td>The same</td></tr>
+<tr><td>Size</td><td><code>Standard_D4s_v6</code></td><td><code>Standard_D4ps_v7</code></td></tr>
+<tr><td>Install and enrol</td><td>7 s</td><td>5 s</td></tr>
+<tr><td>From <strong>Enforce</strong> in the console to blocking</td><td>26 s</td><td>11 s</td></tr>
+<tr><td>Upgrade to a later build while enforcing</td><td>13 s</td><td>9 s</td></tr>
+<tr><td>Upgrade while the server cannot be reached</td><td>10 s</td><td>Not tried</td></tr>
+<tr><td>Quarantine, and release</td><td>21 to 59 s, and 53 to 60 s</td><td>22 s, and 44 s</td></tr>
+<tr><td>Remove: without a token, and with one</td><td>Refused, and 5 s</td><td>Refused, and 7 s</td></tr>
+</tbody>
+</table>
+</div>
+<p>What ran and what did not, on both unless it says otherwise:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Program</th><th>Audit</th><th>Enforce</th></tr>
+</thead>
+<tbody>
+<tr><td>Allowed by its SHA-256 hash</td><td>Runs</td><td>Runs</td></tr>
+<tr><td>Allowed by its folder</td><td>Runs</td><td>Runs, once ordinary users could no longer write to the folder</td></tr>
+<tr><td>Not allowed, unsigned</td><td>Runs, reported</td><td>Blocked</td></tr>
+<tr><td>Not allowed, an x64 program on ARM64</td><td>Runs, reported</td><td>Blocked</td></tr>
+<tr><td>Not allowed, a .NET library</td><td>Loads, reported</td><td>Blocked</td></tr>
+<tr><td>Not allowed, a PowerShell script</td><td>Full language, reported</td><td>Constrained language</td></tr>
+<tr><td>Windows' own programs</td><td>Run</td><td>Run</td></tr>
+</tbody>
+</table>
+</div>
+<p>On ARM64, blocking was active again right after a restart, and everything ran again after the agent was
+removed. The console and the agents used separate server processes, so a change waited for the agent's next
+check-in, about a minute at most.</p>
+<p>The run found three faults, which are fixed:</p>
+<ul>
+<li>An upgrade could hang for four minutes and roll back, because Windows took a slow stop of the agent for a
+crash and restarted it.</li>
+<li>The console did not say that a computer that enforces accepts a new installer only from the agent's
+<code>data\update</code> folder.</li>
+<li>With this database (<code>Standard_B2s</code>), the server could not store the x64 computer's first list of 29,000
+files within the 30 seconds that a request may take. It started over for 90 minutes, and changes of policy
+waited behind it. It now takes a few seconds.</li>
+</ul>
 <h2 id="what-this-run-does-not-show"><a class="header" href="#what-this-run-does-not-show">What this run does not show</a></h2>
 <ul>
-<li><strong>Agents.</strong> No agent was enrolled in this run, so its fleet figures are zero. A later run enrolled two
+<li><strong>Agents.</strong> No agent was enrolled in the first run, so its fleet figures are zero. A later run enrolled two
 Windows Server 2025 machines with the installer, blocked programs on them, and moved, quarantined,
 upgraded and removed them from the console
-(<a href="#the-console-and-enrolled-devices">how it works</a>).</li>
+(<a href="#the-console-and-enrolled-devices">how it works</a>). Windows 11 is <a href="#windows-11-on-x64-and-arm64">above</a>.</li>
 <li><strong>A release build.</strong> The server was built for this run from the source of this change with the GNU
 Windows toolchain. Releases do not include a Windows server yet.</li>
 <li><strong>Production database security.</strong> PostgreSQL ran on the same machine without TLS. Across machines,

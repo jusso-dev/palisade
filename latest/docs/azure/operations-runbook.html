@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-0a403cfb.js";
+            window.path_to_searchindex_js = "../../searchindex-66f80d1f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-5cd3f32c.js"></script>
@@ -221,7 +221,7 @@
 </code></pre>
 <hr>
 <h2 id="2-private-postgresql-maintenance-via-azure-bastion"><a class="header" href="#2-private-postgresql-maintenance-via-azure-bastion">2. Private PostgreSQL maintenance via Azure Bastion</a></h2>
-<p>PostgreSQL 16 has <code>publicNetworkAccess: Disabled</code>. All administrative operations (<code>bootstrap-postgres.sh</code>, <code>migrate up</code>, <code>migrate verify</code>, <code>create-admin</code>, <code>audit verify</code>) run from a VNet jump host reached via <strong>Azure Bastion</strong> (protected by Entra PIM JIT):</p>
+<p><code>deploy.sh</code> applies migrations through its setup job, so an upgrade needs no jump host. For anything else (<code>migrate verify</code>, <code>audit verify</code>, <code>psql</code>), use a jump host in the VNet reached via <strong>Azure Bastion</strong> (protected by Entra PIM JIT), after <a href="first-run-admin-bootstrap.html#when-another-team-runs-the-database">admitting it to the database subnet</a>:</p>
 <pre><code class="language-bash"># 1. Confirm pending migrations (exits 0 if up to date, 3 if pending)
 palisade-server migrate status --config /etc/palisade/jump-owner.toml
 
