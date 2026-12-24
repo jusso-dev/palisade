@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-05f60405.js";
+            window.path_to_searchindex_js = "../../searchindex-91f34986.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-5cd3f32c.js"></script>
@@ -638,8 +638,6 @@ configuration has <code>[database]</code>, <code>[enrol]</code> and <code>enrol.
 (<a href="../../docs/architecture/console-fleet.html">design and limits</a>).</p>
 <p>The server does not have these yet:</p>
 <ul>
-<li><strong>Removing old events.</strong> Events that agents upload stay in <code>palisade.agent_event</code> until you delete
-them, so watch the size of the database.</li>
 <li><strong>Backup and restore commands.</strong> Use PostgreSQL's own tools, and back up the configuration folder with
 <code>secrets/management-kek.key</code>: the stored secrets cannot be read without it.</li>
 <li><strong>Metrics.</strong> The metrics listener serves <code>/healthz</code> and a detailed <code>/readyz</code>, not a metrics format.
@@ -647,6 +645,16 @@ them, so watch the size of the database.</li>
 <li><strong>Certificate reload.</strong> Restart the server after you replace a certificate.</li>
 <li><strong>The relay role</strong>, runtime changes of the log level, and one port for both listeners.</li>
 </ul>
+<h2 id="how-long-events-are-kept"><a class="header" href="#how-long-events-are-kept">How long events are kept</a></h2>
+<p>Every hour the server deletes the events that agents uploaded more than <code>retention_days_events</code> days ago
+(default 400). Set it per tenant, from 90 to 3650 days, with <code>PATCH /api/v1/tenants/{id}</code> or as
+<code>events_days</code> in <code>PUT /api/v1/settings/retention</code>. The console shows it under <strong>Settings</strong>. The database
+itself refuses to delete anything received in the last 90 days, which is as far back as the checks before
+enforcement look. Every run that deleted something is in the audit log (<code>event.retention.delete</code>).</p>
+<p>An active legal hold on a group or a computer keeps its events. A hold on the tenant, on a user, or on a
+name that no longer exists keeps every event of the tenant, because which ones it means is not certain.</p>
+<p>Deleting frees space inside the database for new events. The files on disk shrink only after
+<code>VACUUM FULL</code>. The other periods in <code>/api/v1/settings/retention</code> are stored and not applied yet.</p>
 <h2 id="applications"><a class="header" href="#applications">Applications</a></h2>
 <p>The <code>apps</code> module (<a href="https://github.com/jusso-dev/palisade/issues/72">#72</a>) groups the file
 repository's identities (#64) and the files seen in decision events into <strong>applications</strong>, the

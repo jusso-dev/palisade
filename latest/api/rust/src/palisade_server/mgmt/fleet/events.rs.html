@@ -495,7 +495,7 @@
 <a href=#495 id=495 data-nosnippet>495</a>}
 <a href=#496 id=496 data-nosnippet>496</a>
 <a href=#497 id=497 data-nosnippet>497</a><span class="kw">impl </span>MgmtState {
-<a href=#498 id=498 data-nosnippet>498</a>    <span class="kw">fn </span>event_db(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;Database&gt; {
+<a href=#498 id=498 data-nosnippet>498</a>    <span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>event_db(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;Database&gt; {
 <a href=#499 id=499 data-nosnippet>499</a>        <span class="prelude-val">Some</span>(<span class="self">self</span>.fleet.get()<span class="question-mark">?</span>.service.postgres()<span class="question-mark">?</span>.db().clone())
 <a href=#500 id=500 data-nosnippet>500</a>    }
 <a href=#501 id=501 data-nosnippet>501</a>
