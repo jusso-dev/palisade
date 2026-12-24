@@ -67,6 +67,12 @@ pub enum SupportAccessLevel {
     Full,
 }
 
+/// The shortest time events can be kept, in days: the longest period that a
+/// check before enforcement replays.
+pub const MIN_EVENT_RETENTION_DAYS: u32 = crate::lookback::MAX_PERIOD_DAYS;
+/// The longest time events can be kept, in days.
+pub const MAX_EVENT_RETENTION_DAYS: u32 = 3650;
+
 /// Tenant security, retention, and workflow settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TenantSettings {
@@ -105,7 +111,8 @@ pub struct TenantSettings {
     pub data_label: String,
     /// Tenant type hint.
     pub tenant_type: TenantTypeHint,
-    /// Event retention days (default 400; ISM-1988 warns below 365).
+    /// Days that uploaded events are kept (90 to 3650, default 400; ISM-1988
+    /// warns below 365). Older ones are deleted.
     pub retention_days_events: u32,
     /// Audit retention days (minimum 2555 = 7 years).
     pub retention_days_audit: u32,
@@ -275,6 +282,14 @@ pub fn validate_tenant_settings(settings: &TenantSettings) -> Result<(), TenantE
             "absolute_timeout_mins must be between idle_timeout_mins and 43200 (30 days)"
                 .to_owned(),
         ));
+    }
+    if !(MIN_EVENT_RETENTION_DAYS..=MAX_EVENT_RETENTION_DAYS)
+        .contains(&settings.retention_days_events)
+    {
+        return Err(TenantError::Validation(format!(
+            "retention_days_events must be between {MIN_EVENT_RETENTION_DAYS} and \
+             {MAX_EVENT_RETENTION_DAYS}"
+        )));
     }
     Ok(())
 }

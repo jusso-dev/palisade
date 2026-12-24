@@ -159,9 +159,12 @@ directory automatically.
 Once enrolled, tamper protection prevents stopping or removing the agent without a signed,
 time-limited break-glass `UNLOCK_TOKEN` for that device:
 
-- **Upgrade** (run from an elevated context):
+- **Upgrade** (run from an elevated context). Run the package from the agent's own folder: a computer
+  that enforces its policy refuses it anywhere else (error 1625) unless a rule allows it. With
+  `PALISADE_DATA_DIR` set, use the `update` folder in that directory.
   ```bat
-  msiexec /i Palisade-0.2.0-x64.msi /qn /norestart ^
+  copy Palisade-0.2.0-x64.msi C:\ProgramData\Palisade\data\update\
+  msiexec /i C:\ProgramData\Palisade\data\update\Palisade-0.2.0-x64.msi /qn /norestart ^
     /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" ^
     UNLOCK_TOKEN=<stop-or-upgrade-token>
   ```

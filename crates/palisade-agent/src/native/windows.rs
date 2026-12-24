@@ -264,6 +264,11 @@ pub(crate) fn subsystem(sources: Sources) -> io::Result<Arc<dyn Subsystem>> {
         .to_owned();
     let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
     let data_dir = sources.data_dir.clone();
+    // Where an administrator puts a new installer: the one folder outside the
+    // program folder that an enforced policy lets it run from.
+    if let Err(error) = std::fs::create_dir_all(data_dir.join("update")) {
+        tracing::warn!(%error, "cannot make the folder for new installers");
+    }
     let files = Arc::new(FsFileIdentifier::new(Arc::new(SystemClock)));
     let (own_reader, essential_reader) = (Arc::clone(&files), files);
     let system = places.system.clone();

@@ -73,6 +73,10 @@ An enrolled agent refuses to stop, upgrade or uninstall without a token. The com
 audited). The server signs it with the policy key. It names one computer and what it allows, works once,
 and expires after 4 hours. The agent checks it without the server.
 
+Windows itself also has to accept the new installer, and a computer that enforces refuses files that no rule
+allows. The native policy always allows the agent's `data\update` folder, which only administrators can
+write, so the installer is copied there and run from there. No policy has to change for an upgrade.
+
 ## Deployments
 
 `run_fleet_controller` looks at every deployment in progress every 10 seconds. It evaluates the active
@@ -99,6 +103,13 @@ events and says when there are more.
 
 Dashboards and reports use a window of recent events in memory: 30 days, and at most 40,000 events
 across all tenants. On a busy fleet the window is shorter, so their figures cover less than 30 days.
+
+`retention` deletes events that are older than the tenant keeps them, once an hour, in batches of 1,000
+for one device at a time. Each batch is a change of its own, so a legal hold applies from the next batch
+on. It takes the lock that the device's uploads take, and leaves a device that is uploading for the next
+run. `retired_event_sequence` remembers the deleted sequence numbers, so an event that is sent again does
+not come back. The daily counts per file stay
+([how to set it](../../crates/palisade-server/README.md#how-long-events-are-kept)).
 
 Alerting, SIEM streams and OTLP export get each event once, from the server that received it
 ([what a restart loses](management-state-storage.md#what-is-not-stored)).

@@ -55,6 +55,8 @@ pub enum StopReason {
     Requested,
     /// The machine is shutting down.
     SystemShutdown,
+    /// An administrator asked the agent to restart itself.
+    Restart,
     /// Whoever could request a stop has gone away.
     ChannelClosed,
 }
@@ -65,11 +67,30 @@ impl StopRequest {
         reason: StopReason::Requested,
         budget: STOP_BUDGET,
     };
+    /// A [`StopReason::Restart`] stop with [`STOP_BUDGET`].
+    pub const RESTART: Self = Self {
+        reason: StopReason::Restart,
+        budget: STOP_BUDGET,
+    };
     /// A [`StopReason::SystemShutdown`] stop with [`SHUTDOWN_BUDGET`].
     pub const SYSTEM_SHUTDOWN: Self = Self {
         reason: StopReason::SystemShutdown,
         budget: SHUTDOWN_BUDGET,
     };
+}
+
+/// Whether the service ended the way it should. The service control manager
+/// takes an error exit for a crash and restarts the service a second later,
+/// which must not follow a stop it was asked for: an installer that stopped
+/// the agent to replace it would find it running, and protected, again. A
+/// subsystem that was too slow to stop is in the log.
+#[must_use]
+pub fn stopped_as_asked(request: StopRequest, report: &ShutdownReport) -> bool {
+    match request.reason {
+        StopReason::Requested | StopReason::SystemShutdown => true,
+        // Being started again is what a restart is for.
+        StopReason::Restart | StopReason::ChannelClosed => report.is_clean(),
+    }
 }
 
 /// Builds the multi-threaded runtime: `min(4, cores)` workers unless
@@ -1374,6 +1395,31 @@ pub fn run_console(args: &Args) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use crate::supervisor::StopOutcome;
+
+    #[test]
+    fn a_requested_stop_is_no_crash_even_if_a_subsystem_was_slow() {
+        let slow = ShutdownReport {
+            outcomes: vec![("comms", StopOutcome::Aborted)],
+        };
+        assert!(stopped_as_asked(StopRequest::REQUESTED, &slow));
+        assert!(stopped_as_asked(StopRequest::SYSTEM_SHUTDOWN, &slow));
+        assert!(!stopped_as_asked(StopRequest::RESTART, &slow));
+        let lost = StopRequest {
+            reason: StopReason::ChannelClosed,
+            budget: STOP_BUDGET,
+        };
+        assert!(!stopped_as_asked(lost, &slow));
+        let clean = ShutdownReport {
+            outcomes: vec![("comms", StopOutcome::Clean)],
+        };
+        assert!(stopped_as_asked(lost, &clean));
     }
 }
 

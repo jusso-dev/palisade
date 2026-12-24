@@ -98,8 +98,9 @@ All planned milestones (M0 to M6) have core Rust implementations and automated t
 
 ### Known gaps
 
-- **Tested on one system.** Enrolment and enforcement were tested on Windows Server 2025 (x64). Windows 11 and ARM64 build and pass their automated tests, but nobody has run enforcement on them.
+- **Tested on few systems.** Enrolment and enforcement were tested on virtual machines with Windows Server 2025 (x64) and Windows 11 Enterprise 25H2 (x64 and ARM64). Other versions, physical hardware and large fleets were not.
 - **Some rules only audit.** Windows enforces rules by hash, publisher and path. It cannot enforce rules about the parent process, the command line, the user or the time of day. The computer's page says how many rules are not enforced, and `palisade-agent --status` lists each one with the reason. The optional driver that would cover them is not part of the installer.
+- **A folder rule only works for a folder that ordinary users cannot write.** Windows ignores it otherwise, and Palisade does not tell you. On Windows 11, everybody signed in can write to a new folder under `C:\`. Use `C:\Program Files`, or remove that permission.
 - **A program allowed only by its SHA-256 hash can be blocked the first time it runs** on a computer that has never seen the file. It is allowed a few seconds later, once the agent has read it.
 - **Programs from the Windows vendor run from any folder**, because Windows itself needs them. Use the recommended block rules for the ones that can be misused.
 - **The first file scan takes hours.** Until it ends, publisher rules only know the files seen so far. The scan uses little CPU, and stops while somebody works at the computer.
