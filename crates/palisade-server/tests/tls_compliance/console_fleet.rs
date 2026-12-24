@@ -903,3 +903,155 @@ async fn uploaded_events_can_be_searched_and_rules_place_computers() {
     assert_eq!(placed["primary_group_id"], default);
     live.stop().await;
 }
+
+/// Uploads one decision per sequence number.
+async fn send_events(site: &Site, device: &Device, seqs: std::ops::RangeInclusive<u64>) {
+    let now = SystemClock.now().unix_micros();
+    let events: Vec<Value> = seqs
+        .map(|seq| decision(site.keys.tenant, device.id, seq, now, Some("ab".repeat(32))))
+        .collect();
+    let sent = send(Arc::clone(&device.tls), site.agent, &upload(&events))
+        .await
+        .unwrap();
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    let ack: Value = serde_json::from_str(&sent.body).unwrap();
+    assert_eq!(ack.get("rejected"), None, "{ack}");
+}
+
+#[tokio::test]
+async fn events_are_deleted_when_their_tenant_no_longer_keeps_them() {
+    let Some(f) = pg_fixture::Fixture::new("event_retention").await else {
+        return;
+    };
+    let site = Site::new(&f, "event-retention").await;
+    let live = site.start().await;
+    let mut devices = Vec::new();
+    for (serial, name) in [(1, "Finance"), (2, "Legal")] {
+        let group = site
+            .ok(&live, "POST", "/api/v1/groups", json!({"name": name}))
+            .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let device = site
+            .enrol(&live, &group, &format!("WS-0{serial}"), serial)
+            .await;
+        send_events(&site, &device, 1..=4).await;
+        devices.push(device);
+    }
+    // Received 500 days ago (1 and 2), 100 days ago (3), and now (4).
+    let mut su = f.superuser_db_conn().await;
+    for (days, seqs) in [(500_i64, [1_i64, 2]), (100, [3, 3])] {
+        sqlx::query(
+            "UPDATE palisade.agent_event SET received_micros = received_micros - $1 * 86400000000
+             WHERE seq = ANY ($2::bigint[])",
+        )
+        .bind(days)
+        .bind(seqs.to_vec())
+        .execute(&mut su)
+        .await
+        .unwrap();
+    }
+    let kept = async |device: &Device| -> Vec<i64> {
+        let mut su = f.superuser_db_conn().await;
+        sqlx::query_scalar(
+            "SELECT seq::bigint FROM palisade.agent_event WHERE device_id = $1 ORDER BY seq",
+        )
+        .bind(sqlx::types::Uuid::from_bytes(*device.id.0.as_bytes()))
+        .fetch_all(&mut su)
+        .await
+        .unwrap()
+    };
+    let hold = async |kind: &str, target: &str| -> String {
+        site.ok(
+            &live,
+            "POST",
+            "/api/v1/privacy/legal-holds",
+            json!({"target_kind": kind, "target_id": target, "reason": "Case 1"}),
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let release = async |id: String| {
+        site.ok(
+            &live,
+            "DELETE",
+            &format!("/api/v1/privacy/legal-holds/{id}"),
+            json!({}),
+        )
+        .await;
+    };
+
+    // A hold on a person, or on something that no longer goes by that name,
+    // keeps everything: which events it is about is not certain.
+    for (kind, target) in [("user", "alice"), ("device", "WS-99"), ("tenant", "all")] {
+        let id = hold(kind, target).await;
+        assert_eq!(
+            live.state.delete_expired_events().await.unwrap(),
+            0,
+            "{kind}"
+        );
+        release(id).await;
+    }
+    // A hold on a group keeps its events, and the default is 400 days.
+    let id = hold("group", "legal").await;
+    assert_eq!(live.state.delete_expired_events().await.unwrap(), 2);
+    assert_eq!(kept(&devices[0]).await, [3, 4]);
+    assert_eq!(kept(&devices[1]).await, [1, 2, 3, 4]);
+    release(id).await;
+    let id = hold("device", "ws-02").await;
+    assert_eq!(live.state.delete_expired_events().await.unwrap(), 0);
+    release(id).await;
+    assert_eq!(live.state.delete_expired_events().await.unwrap(), 2);
+    assert_eq!(kept(&devices[1]).await, [3, 4]);
+
+    // An agent that sends them again does not bring them back.
+    send_events(&site, &devices[0], 1..=2).await;
+    assert_eq!(kept(&devices[0]).await, [3, 4]);
+
+    // Both settings are one, and neither goes below what checks look back on.
+    let section = "/api/v1/settings/retention";
+    let mut settings = site.ok(&live, "GET", section, Value::Null).await["settings"].clone();
+    assert_eq!(settings["events_days"], 400);
+    settings["events_days"] = json!(89);
+    let (status, _) = site.console(&live, "PUT", section, settings.clone()).await;
+    assert_eq!(status, 400);
+    settings["events_days"] = json!(90);
+    site.ok(&live, "PUT", section, settings).await;
+    let tenant = format!("/api/v1/tenants/{}", site.keys.tenant.0);
+    let shown = site.ok(&live, "GET", &tenant, Value::Null).await;
+    assert_eq!(shown["settings"]["retention_days_events"], 90);
+    let short = json!({"settings": {"retention_days_events": 1}});
+    assert_eq!(site.console(&live, "PATCH", &tenant, short).await.0, 400);
+    assert_eq!(live.state.delete_expired_events().await.unwrap(), 2);
+    assert_eq!(kept(&devices[0]).await, [4]);
+    assert_eq!(kept(&devices[1]).await, [4]);
+
+    // The database keeps recent events, whatever the server asks for.
+    let scope = palisade_server::db::TenantScope::one(sqlx::types::Uuid::from_bytes(
+        *site.keys.tenant.0.as_bytes(),
+    ));
+    let mut tx = site.db.tenant_tx(&scope).await.unwrap();
+    let gone = sqlx::query("DELETE FROM palisade.agent_event")
+        .execute(tx.conn())
+        .await
+        .unwrap()
+        .rows_affected();
+    tx.commit().await.unwrap();
+    assert_eq!(gone, 0);
+
+    let audit = site
+        .ok(
+            &live,
+            "GET",
+            "/api/v1/audit?filter=action%20%3D%20event.retention.delete",
+            Value::Null,
+        )
+        .await;
+    let runs = audit["items"].as_array().unwrap();
+    assert_eq!(runs.len(), 3, "{audit}");
+    assert_eq!(runs[0]["after"]["events_deleted"], 2, "{audit}");
+    live.stop().await;
+}

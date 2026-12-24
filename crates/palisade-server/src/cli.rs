@@ -1254,6 +1254,7 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
 
     let background_saves = tokio::spawn(mgmt_state.clone().run_background_saves());
     let fleet_controller = tokio::spawn(mgmt_state.clone().run_fleet_controller());
+    let event_retention = tokio::spawn(mgmt_state.clone().run_event_retention());
 
     // Ruleset governance sweep (#211): exception expiry, scheduled review
     // campaigns and campaign notifications.
@@ -1314,6 +1315,7 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     tracing::info!("shutdown signal received");
     governance_sweeper.abort();
     fleet_controller.abort();
+    event_retention.abort();
     if let Some(w) = itsm_worker {
         w.abort();
     }

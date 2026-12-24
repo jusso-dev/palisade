@@ -495,7 +495,7 @@ impl FleetLink {
 }
 
 impl MgmtState {
-    fn event_db(&self) -> Option<Database> {
+    pub(super) fn event_db(&self) -> Option<Database> {
         Some(self.fleet.get()?.service.postgres()?.db().clone())
     }
 
