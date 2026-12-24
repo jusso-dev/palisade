@@ -13,7 +13,7 @@
 //! is not tried again until it changes; one that only ran out of time (the
 //! server was away) is tried again later, less often each time. Meanwhile the
 //! policy that stayed is looked after as before. The same bundle needs a new
-//! trial whenever its native form becomes stricter ([`only_relaxes`]).
+//! trial whenever its native form becomes stricter (`only_relaxes`).
 //!
 //! **Interruptions.** The state names a deployment, its trial and the way back
 //! before the OS has it. If the agent stops in between, the next start does
