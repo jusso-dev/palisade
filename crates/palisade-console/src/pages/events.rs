@@ -5,7 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{Html, bidi_ltr_code, el, url_encode};
+use crate::html::{Element, Html, bidi_ltr_code, el, url_encode};
+use crate::i18n::format_timestamp;
 use crate::shell::{
     ApiAction, ConsoleContext, api_form, form_field, render_api_button, render_app_shell,
     render_badge, render_empty_row, render_pql_bar, render_query_error, render_redacted_lock,
@@ -72,6 +73,17 @@ impl Default for EventsSearchView {
     }
 }
 
+/// A path in a table: the file's name, with the whole path as the tooltip.
+fn file_cell(path: &str) -> Element {
+    match path.rsplit(['\\', '/']).next() {
+        Some(name) if !name.is_empty() && name != path => {
+            el("td").elem(el("span").attr("title", path).child(bidi_ltr_code(name)))
+        }
+        _ if path == "—" => el("td").text(path),
+        _ => el("td").child(bidi_ltr_code(path)),
+    }
+}
+
 /// Renders the Execution Events PQL search page (#137).
 ///
 /// **Security invariant (#131, #136):** If the active caller lacks
@@ -82,7 +94,18 @@ pub fn render_events_page(ctx: &ConsoleContext, view: &EventsSearchView) -> Html
     let can_view_cmdline = ctx.can("event.view_command_line");
     let header = el("div")
         .class("page-header")
-        .elem(el("h1").class("page-title").text(&ctx.t("events-title")))
+        .elem(
+            el("div")
+                .elem(el("h1").class("page-title").text(&ctx.t("events-title")))
+                .opt_child(view.pql_query.is_empty().then(|| {
+                    el("p")
+                        .class("page-subtitle")
+                        .text("When programs ended is left out. Filter on ")
+                        .child(bidi_ltr_code("event_type = \"process.exited\""))
+                        .text(" to see it.")
+                        .build()
+                })),
+        )
         .elem(
             el("div")
                 .class("btn-group")
@@ -137,12 +160,14 @@ pub fn render_events_page(ctx: &ConsoleContext, view: &EventsSearchView) -> Html
             "would_block" => ("Audit (Would Block)", "warn"),
             "simulated_block" => ("Simulated Block", "info"),
             "allow" => ("Allowed", "ok"),
+            "started" => ("Started", "neutral"),
+            "ended" => ("Ended", "neutral"),
             other => (other, "neutral"),
         };
 
         let cmdline_cell = if can_view_cmdline {
             match &ev.command_line {
-                Some(cmd) => el("td").child(bidi_ltr_code(cmd)),
+                Some(cmd) => el("td").class("wide-code").child(bidi_ltr_code(cmd)),
                 None => el("td").text("—"),
             }
         } else {
@@ -155,16 +180,16 @@ pub fn render_events_page(ctx: &ConsoleContext, view: &EventsSearchView) -> Html
                     el("td").class("nowrap").elem(
                         el("a")
                             .attr("href", &format!("/events/{}", ev.id))
-                            .text(&ev.timestamp),
+                            .text(&format_timestamp(&ev.timestamp, true)),
                     ),
                 )
                 .elem(el("td").class("nowrap").text(&ev.computer))
                 .elem(el("td").text(&ev.user))
                 .elem(el("td").child(render_badge(badge_label, badge_tone)))
                 .elem(el("td").text(&ev.mode))
-                .elem(el("td").child(bidi_ltr_code(&ev.file)))
+                .elem(file_cell(&ev.file))
                 .elem(el("td").text(&ev.publisher))
-                .elem(el("td").text(&ev.parent))
+                .elem(file_cell(&ev.parent))
                 .elem(el("td").text(&ev.rule))
                 .elem(el("td").text(&ev.policy_revision))
                 .elem(cmdline_cell),
@@ -284,7 +309,9 @@ pub fn render_event_detail_page(ctx: &ConsoleContext, view: &EventDetailView) ->
             )
             .elem(el("p").class("page-subtitle").text(&format!(
                 "{} · {} · {}",
-                view.event.computer, view.event.user, view.event.timestamp
+                view.event.computer,
+                view.event.user,
+                format_timestamp(&view.event.timestamp, true)
             ))),
     );
 
@@ -319,7 +346,7 @@ pub fn render_event_detail_page(ctx: &ConsoleContext, view: &EventDetailView) ->
     for (ts, proc_name, dec) in &view.context_window_events {
         ctx_rows = ctx_rows.elem(
             el("tr")
-                .elem(el("td").text(ts))
+                .elem(el("td").class("nowrap").text(&format_timestamp(ts, true)))
                 .elem(el("td").text(proc_name))
                 .elem(el("td").child(render_badge(dec, "neutral"))),
         );
@@ -590,11 +617,12 @@ pub fn render_saved_searches_page(
                     "event.saved_search_manage",
                     &ApiAction {
                         label: "Delete",
-                        class: "btn btn-danger",
+                        class: "btn btn-danger-quiet",
                         method: "DELETE",
                         path: &format!("/api/v1/saved-searches/{}", url_encode(id)),
                         body: "",
                         reason_field: None,
+                        consequence: "This cannot be undone.",
                         done: "Saved search deleted",
                     },
                 ))),

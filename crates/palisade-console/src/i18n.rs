@@ -595,6 +595,25 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// An RFC 3339 UTC time for people: `24 Dec 2026, 03:17 UTC`, with seconds
+/// where the order of events matters. Text that is no such time stays as it is.
+#[must_use]
+pub fn format_timestamp(at: &str, seconds: bool) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let parts = || {
+        let (date, time) = at.strip_suffix('Z')?.split_once('T')?;
+        let mut date = date.split('-');
+        let (year, month, day) = (date.next()?, date.next()?, date.next()?);
+        let month = MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)?;
+        let day: u8 = day.parse().ok()?;
+        let time = time.get(..if seconds { 8 } else { 5 })?;
+        Some(format!("{day} {month} {year}, {time} UTC"))
+    };
+    parts().unwrap_or_else(|| at.to_owned())
+}
+
 /// Formats a signed offset in seconds as a concise relative time string
 /// (e.g. `"in 5 minutes"`, `"2 hours ago"`).
 #[must_use]

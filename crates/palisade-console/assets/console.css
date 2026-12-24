@@ -725,6 +725,29 @@ dd {
   filter: brightness(1.12);
 }
 
+/* On a page. The dialog that follows has the solid one. */
+.btn-danger-quiet,
+.btn-danger-quiet:hover {
+  color: var(--status-danger-fg);
+  border-color: currentcolor;
+}
+
+.problem + .problem {
+  margin-block-start: 12px;
+  padding-block-start: 12px;
+  border-block-start: 1px solid var(--border-subtle);
+}
+
+.card pre + .btn {
+  margin-block-start: 12px;
+}
+
+.card dl + .table-wrap,
+.card dl + table,
+.card dl + form {
+  margin-block-start: 20px;
+}
+
 .btn[disabled],
 .btn.is-disabled {
   opacity: 0.5;

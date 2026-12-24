@@ -444,7 +444,7 @@ async fn what_the_console_says_reaches_enrolled_devices() {
             assert!(r.body.contains(text), "{path} does not say {text:?}");
         }
     };
-    page("/computers".into(), &["WS-01", "in-sync", "Finance"]).await;
+    page("/computers".into(), &["WS-01", "Up to date", "Finance"]).await;
     page(
         format!("/computers/{}", device.id.0),
         &["Check in now", "3, up to date", "registration code"],
@@ -452,7 +452,7 @@ async fn what_the_console_says_reaches_enrolled_devices() {
     .await;
     page(
         format!("/computers/groups/{finance}"),
-        &["Blocklist", "Up to date", "1 (1 run the policy", "Pilot"],
+        &["Blocklist", "Up to date", "1 of 1 up to date", "Pilot"],
     )
     .await;
     let pin = live.stack.authority.root_key().spki_sha256().to_string();

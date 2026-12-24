@@ -32,6 +32,7 @@ use crate::mgmt::groups::{EnforcementMode, ManagedComputer};
 use crate::mgmt::m2_controls::{OverrideCodeStatus, PolicyExceptionRecord};
 use crate::mgmt::pql::parse_timestamp_secs;
 use crate::mgmt::routes::parse_query_map;
+use crate::policy_sim::{compiled_rule_id, copied_rule_id};
 
 const DAY: i64 = 86_400;
 /// Accepted risks expiring or due for review within this horizon are flagged.
@@ -176,7 +177,51 @@ pub(super) fn host_activity(
     out
 }
 
-/// Events matched per rule in the last 7 days.
+/// A rule as administrators know it.
+#[derive(Clone, Debug)]
+pub(super) struct KnownRule {
+    /// The policy it is in.
+    pub(super) policy: String,
+    /// Its ID there.
+    pub(super) id: String,
+    /// Its name.
+    pub(super) name: String,
+}
+
+/// The rules of the tenant's policies, by the ID that agents report.
+///
+/// A rule's ID on the agent comes from its place in the revision, so earlier
+/// revisions count too.
+pub(super) fn known_rules(state: &MgmtState, tid: &str) -> BTreeMap<String, KnownRule> {
+    const REVISIONS: usize = 20;
+    let mut out = BTreeMap::new();
+    for policy in state.policies.list_policies(tid, true) {
+        let mut revisions = state.policies.list_revisions(&policy.tenant_id, &policy.id);
+        revisions.sort_by_key(|r| std::cmp::Reverse(r.revision_no));
+        for revision in revisions.iter().take(REVISIONS) {
+            let rules = revision.document.rules.iter().chain(
+                revision
+                    .resolved_rule_groups
+                    .values()
+                    .flat_map(|g| &g.entries),
+            );
+            for (idx, rule) in rules.enumerate() {
+                let id = compiled_rule_id(&policy.id, idx, rule);
+                for id in [id, copied_rule_id(&policy.id, id)] {
+                    out.entry(id.to_string()).or_insert_with(|| KnownRule {
+                        policy: policy.id.clone(),
+                        id: rule.id.clone(),
+                        name: rule.name.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Events matched per rule in the last 7 days: by what the event says, and as
+/// `policy ID:rule ID` for the rules of the tenant's policies.
 pub(super) fn rule_hit_counts(state: &MgmtState, principal: &Principal) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
     for item in recent_items(state, principal, 7) {
@@ -184,6 +229,17 @@ pub(super) fn rule_hit_counts(state: &MgmtState, principal: &Principal) -> BTree
         if !rule.is_empty() {
             *out.entry(rule.to_owned()).or_insert(0) += 1;
         }
+    }
+    let known = known_rules(state, &principal.acting_tenant);
+    let ours: Vec<(String, u64)> = out
+        .iter()
+        .filter_map(|(id, n)| {
+            let rule = known.get(id)?;
+            Some((format!("{}:{}", rule.policy, rule.id), *n))
+        })
+        .collect();
+    for (rule, n) in ours {
+        *out.entry(rule).or_insert(0) += n;
     }
     out
 }
@@ -207,6 +263,26 @@ fn top_five(map: BTreeMap<String, u64>) -> Vec<(String, u64)> {
     rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     rows.truncate(5);
     rows
+}
+
+/// The most used rules. A rule has another ID on the agent when its place in
+/// the policy changed; each is counted once, under the ID used most.
+fn merge_revisions(
+    counts: BTreeMap<String, u64>,
+    known: &BTreeMap<String, KnownRule>,
+) -> Vec<(String, u64)> {
+    let mut merged: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
+    for (id, n) in counts {
+        let rule = known
+            .get(&id)
+            .map_or_else(|| id.clone(), |r| format!("{}:{}", r.policy, r.id));
+        let entry = merged.entry(rule).or_insert_with(|| (id.clone(), 0, 0));
+        if n > entry.1 {
+            (entry.0, entry.1) = (id, n);
+        }
+        entry.2 += n;
+    }
+    top_five(merged.into_values().map(|(id, _, n)| (id, n)).collect())
 }
 
 /// Summarises the last 24 hours. A file is new when none of the last 30
@@ -264,7 +340,7 @@ pub(super) fn day_activity(
     out.new_unsigned_servers = count(unsigned.values().filter(|on_server| **on_server));
     out.active_hosts = count(active.iter());
     out.files = top_five(files);
-    out.rules = top_five(rules);
+    out.rules = merge_revisions(rules, &known_rules(state, &principal.acting_tenant));
     out.hosts = top_five(hosts);
     out
 }
@@ -494,11 +570,7 @@ fn build_agent_health(state: &MgmtState, tid: &str) -> AgentHealthView {
         modes: ranked(modes, "mode"),
         policy_lag: CountRow {
             label: "Policy revision behind".to_owned(),
-            count: count(
-                computers
-                    .iter()
-                    .filter(|c| c.desired_revisions != c.applied_revisions),
-            ),
+            count: count(computers.iter().filter(|c| c.policy_outdated())),
             href: "/computers".to_owned(),
         },
         disabled: CountRow {
@@ -793,11 +865,7 @@ fn build_executive(state: &MgmtState, principal: &Principal) -> ExecutiveView {
             href: acceptances.href.clone(),
         });
     }
-    let lagging = count(
-        computers
-            .iter()
-            .filter(|c| c.desired_revisions != c.applied_revisions),
-    );
+    let lagging = count(computers.iter().filter(|c| c.policy_outdated()));
     if lagging > 0 {
         risks.push(RiskItem {
             severity: RiskSeverity::Low,

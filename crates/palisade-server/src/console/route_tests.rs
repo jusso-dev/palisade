@@ -674,6 +674,44 @@ async fn the_dashboard_reports_what_the_stores_hold() {
     assert!(list.contains("No events in 30 days"));
 }
 
+/// Agents know a rule by the ID it was compiled to, not by the one it has in
+/// the policy.
+#[tokio::test]
+async fn events_are_traced_back_to_the_rule_that_decided() {
+    let state = MgmtState::for_tests();
+    let tid = state.root_tenant_id.to_string();
+    let admin = seed_user_with_role(&state, &tid, "admin", PASSWORD, "builtin:super_admin");
+    let policy = seed_policy(&state, &tid, &admin);
+    let rules = &state
+        .policies
+        .active_revision(&tid, &policy)
+        .unwrap()
+        .document
+        .rules;
+    let id = crate::policy_sim::compiled_rule_id(&policy, 0, &rules[0]).to_string();
+    for n in 0..3 {
+        let event = json!({
+            "id": format!("evt-{n}"), "occurred_at": state.now_rfc3339(), "computer": "WS-ONE",
+            "decision": "block", "mode": "enforce", "file": "C:\\Tools\\setup.exe",
+            "rule": id, "rule.id": id,
+        });
+        if let Value::Object(m) = event {
+            state.events.ingest(&tid, m);
+        }
+    }
+    let app = full_admin_router(state);
+    let (cookie, _) = login_cookie_header(&app, "admin", PASSWORD).await;
+    for (path, shown) in [
+        ("/events", "<td>Allow example</td>"),
+        ("/dashboard", ">Allow example<"),
+        (&*format!("/policies/{policy}"), "3 (7 days)"),
+    ] {
+        let (status, html, _) = get(&app, path, &cookie).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(html.contains(shown), "{path} does not show {shown}");
+    }
+}
+
 #[tokio::test]
 async fn exports_need_permission_and_carry_the_filter() {
     let state = MgmtState::for_tests();

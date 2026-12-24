@@ -206,6 +206,9 @@ fn split_pipes(query: &str) -> (&str, &str) {
     (query.trim(), "")
 }
 
+/// Without a filter, the ends of processes only repeat their starts.
+const ENDS_LEFT_OUT: &str = r#"NOT event_type = "process.exited""#;
+
 /// Combines the filter bar's query, time range and grouping. A time predicate
 /// or `|` stage typed by the operator wins over the drop-downs.
 pub(super) fn compose_event_query(
@@ -221,7 +224,7 @@ pub(super) fn compose_event_query(
     let mut out = if typed_time {
         filter.to_owned()
     } else if filter.is_empty() {
-        format!("time >= -{range}")
+        format!("time >= -{range} AND {ENDS_LEFT_OUT}")
     } else {
         format!("time >= -{range} AND ({filter})")
     };
@@ -529,7 +532,7 @@ pub(super) async fn console_computer_detail(
     match active_tab {
         ComputerDetailTab::Events if can("event.view") => {
             for item in reports::events_for_host(&state, &principal, &host) {
-                let row = event_row(&item);
+                let row = event_row(&item, &BTreeMap::new());
                 records.push((
                     row.timestamp,
                     row.file,
@@ -582,17 +585,25 @@ pub(super) async fn console_computer_detail(
     let device = computer.device.as_ref().map(|d| {
         let version = |v: Option<i64>| v.map_or_else(|| "none".to_owned(), |v| v.to_string());
         DeviceFacts {
+            name: computer.hostname.clone(),
+            mode: mode_name(computer.mode).to_owned(),
+            last_seen: d
+                .last_checkin
+                .clone()
+                .unwrap_or_else(|| "Not checked in yet".to_owned()),
             enrolled_at: d.enrolled_at.clone(),
             health: d
                 .health
                 .clone()
                 .unwrap_or_else(|| "Not reported".to_owned()),
             health_reasons: d.health_reasons.clone(),
-            policy_versions: if d.policy_current {
-                format!("{}, up to date", version(d.policy_version))
+            policy_versions: if d.desired_policy_version.is_none() {
+                "None assigned".to_owned()
+            } else if d.policy_current {
+                format!("Version {}, up to date", version(d.policy_version))
             } else {
                 format!(
-                    "{}, should be {}",
+                    "Version {}, waiting for {}",
                     version(d.policy_version),
                     version(d.desired_policy_version)
                 )
@@ -607,7 +618,7 @@ pub(super) async fn console_computer_detail(
         device,
         computer: computer_row(&ctx.active_tenant_name, computer, &groups, &activity),
         active_tab,
-        clock_skew: "Not reported".to_owned(),
+        clock_skew: String::new(),
         maintenance_state: if windows + overrides == 0 {
             "None active".to_owned()
         } else {
@@ -621,14 +632,14 @@ pub(super) async fn console_computer_detail(
     html_response(StatusCode::OK, render_computer_detail_page(&ctx, &view))
 }
 
-/// Groups that can hold computers: `(ID, name)`, by name.
-fn movable_groups(state: &MgmtState, tid: &str) -> Vec<(String, String)> {
-    let mut groups: Vec<(String, String)> = state
+/// Groups that can hold computers: `(ID, name, mode)`, by name.
+fn movable_groups(state: &MgmtState, tid: &str) -> Vec<(String, String, String)> {
+    let mut groups: Vec<(String, String, String)> = state
         .groups
         .list_groups(tid)
         .into_iter()
         .filter(|g| !g.staging_only)
-        .map(|g| (g.id, g.name))
+        .map(|g| (g.id, g.name, mode_name(g.mode).to_owned()))
         .collect();
     groups.sort_by(|a, b| a.1.cmp(&b.1));
     groups
@@ -1029,11 +1040,12 @@ pub(super) async fn console_policy_detail(
             owner: r.owner.clone(),
             review_by: r.review_by.clone(),
             hit_count: hits
-                .get(&r.id)
+                .get(&format!("{}:{}", policy.id, r.id))
+                .or_else(|| hits.get(&r.id))
                 .or_else(|| hits.get(&r.name))
                 .copied()
                 .unwrap_or(0),
-            last_match: "last 7 days".to_owned(),
+            last_match: "7 days".to_owned(),
             inherited_from: None,
             shadowed_marker: None,
         })
@@ -1049,7 +1061,19 @@ pub(super) async fn console_policy_detail(
     let mut lint_ctx = LintContext::at(PolicyTimestamp(state.now_secs()));
     lint_ctx.fleet = Some(fleet);
     let report = lint_policy(&canonical, &LintConfig::default(), &lint_ctx);
-    let lint_messages = super::lint_lines(&report);
+    let problems = super::policy_problems(&report);
+    let rule_counts = RULE_TABS
+        .iter()
+        .chain(&["deny"])
+        .map(|tab| {
+            let n = document
+                .rules
+                .iter()
+                .filter(|r| rule_in_tab(r, tab))
+                .count();
+            ((*tab).to_owned(), n)
+        })
+        .collect();
 
     let mut revisions = state.policies.list_revisions(tid, &id);
     revisions.sort_by_key(|r| std::cmp::Reverse(r.revision_no));
@@ -1079,7 +1103,8 @@ pub(super) async fn console_policy_detail(
         policy: policy_row(&state, policy),
         active_tab,
         rules,
-        lint_messages,
+        problems,
+        rule_counts,
         tester_result: None,
         revisions: if principal.permissions.contains("policy.view_history") {
             revisions
@@ -1753,12 +1778,13 @@ pub(super) async fn console_event_detail(
             );
         }
     };
-    let event = event_row(&Value::Object(item));
+    let rules = reports::known_rules(&state, tid);
+    let event = event_row(&Value::Object(item), &rules);
     let host = event.computer.to_ascii_lowercase();
     let at = pql::parse_timestamp_secs(&event.timestamp);
     let context_window_events = reports::events_for_host(&state, &principal, &host)
         .iter()
-        .map(event_row)
+        .map(|i| event_row(i, &rules))
         .filter(|e| {
             e.id != event.id
                 && at
@@ -1849,8 +1875,9 @@ pub(super) async fn console_events_export(
         out.push_str(
             "time,computer,user,decision,mode,file,sha256,publisher,parent,rule,policy_revision,command_line\r\n",
         );
+        let rules = reports::known_rules(&state, &principal.acting_tenant);
         for item in &rows {
-            let r = event_row(item);
+            let r = event_row(item, &rules);
             let line: Vec<String> = [
                 r.timestamp.as_str(),
                 &r.computer,
@@ -2175,7 +2202,10 @@ mod tests {
     #[test]
     fn event_query_applies_range_and_grouping_unless_typed() {
         let p = PermSet::all();
-        assert_eq!(compose_event_query("", "24h", "none", &p), "time >= -24h");
+        assert_eq!(
+            compose_event_query("", "24h", "none", &p),
+            r#"time >= -24h AND NOT event_type = "process.exited""#
+        );
         assert_eq!(
             compose_event_query(r#"decision = "block" OR mode = "audit""#, "1h", "file", &p),
             r#"time >= -1h AND (decision = "block" OR mode = "audit") | stats count by file.name"#

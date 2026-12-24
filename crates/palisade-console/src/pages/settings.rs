@@ -247,11 +247,12 @@ pub fn render_settings_page(ctx: &ConsoleContext, view: &SettingsView) -> Html {
                     "tenant.view",
                     &ApiAction {
                         label: "Revoke",
-                        class: "btn btn-danger",
+                        class: "btn btn-danger-quiet",
                         method: "DELETE",
                         path: &format!("/api/v1/auth/sessions/{}", s.id),
                         body: "",
                         reason_field: None,
+                        consequence: "Whoever uses this session is signed out at once.",
                         done: "Session revoked",
                     },
                 ))),

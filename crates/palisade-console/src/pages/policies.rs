@@ -6,14 +6,18 @@
 use serde::{Deserialize, Serialize};
 
 use crate::branding::contrast_ratio;
+use std::collections::BTreeMap;
+
 use crate::html::{Html, bidi_ltr_code, el, url_encode};
+use crate::i18n::format_timestamp;
 use crate::messages::{
     BannerConfig, LintSeverity, MessageTemplate, PreviewScenario, VARIABLE_CATALOGUE,
     VariableContext, lint_template, render_message,
 };
 use crate::shell::{
-    ApiAction, ConsoleContext, ConsoleTheme, api_form, form_field, form_select, render_api_button,
-    render_app_shell, render_badge, render_can_button, render_confirm_modal, render_empty_row,
+    ApiAction, ConsoleContext, ConsoleTheme, action_tone, api_form, form_field, form_select,
+    render_api_button, render_app_shell, render_badge, render_can_button, render_confirm_modal,
+    render_empty_row,
 };
 
 /// Row in the Policies list table (#137).
@@ -257,6 +261,19 @@ pub struct PolicyRevisionEntry {
     pub source: String,
 }
 
+/// One kind of mistake in a policy, and where it was found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyProblem {
+    /// Stable code, such as `PAL1001`.
+    pub code: String,
+    /// `error`, `warning`, `info` or `hint`.
+    pub severity: String,
+    /// What was found, once for each rule.
+    pub messages: Vec<String>,
+    /// How to correct it.
+    pub fix: String,
+}
+
 /// View model for the tabbed Policy Editor + Wizard + Tester + History/Diff (#133, #137).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyEditorView {
@@ -268,8 +285,10 @@ pub struct PolicyEditorView {
     pub requires_review: bool,
     /// Rules in the active tab (including inherited read-only rows).
     pub rules: Vec<PolicyRuleRow>,
-    /// Inline lint warnings/errors for the current draft.
-    pub lint_messages: Vec<String>,
+    /// What is wrong with the rules, worst first.
+    pub problems: Vec<PolicyProblem>,
+    /// How many rules each tab has.
+    pub rule_counts: BTreeMap<String, usize>,
     /// Optional side-by-side policy tester comparison.
     pub tester_result: Option<PolicyTesterResult>,
     /// Revision history rows.
@@ -282,7 +301,7 @@ const RULE_TABS: &[(&str, &str)] = &[
     ("hash", "Hash"),
     ("publisher", "Publisher"),
     ("path", "Path"),
-    ("process", "Process / Parent"),
+    ("process", "Program"),
     ("script", "Script"),
     ("driver", "DLL / Driver"),
     ("deny", "Deny"),
@@ -340,6 +359,7 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                                             ),
                                             body: "",
                                             reason_field: None,
+                                            consequence: "",
                                             done: "Draft submitted for review",
                                         },
                                     )
@@ -362,6 +382,7 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                                             ),
                                             body: "{\"decision\":\"approved\"}",
                                             reason_field: Some("comment"),
+                                            consequence: "",
                                             done: "Draft approved",
                                         },
                                     )
@@ -392,7 +413,10 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
             .class("tab-link")
             .attr("role", "tab")
             .attr("href", &format!("{base}?tab={slug}"))
-            .text(label);
+            .text(&match view.rule_counts.get(slug) {
+                Some(n) if *n > 0 => format!("{label} ({n})"),
+                _ => label.to_owned(),
+            });
         if slug == view.active_tab {
             a = a.attr("aria-selected", "true");
         }
@@ -421,7 +445,7 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                 if r.enabled { "Enabled" } else { "Disabled" },
                 if r.enabled { "ok" } else { "neutral" },
             )))
-            .elem(el("td").child(render_badge(&r.action, "info")))
+            .elem(el("td").child(render_badge(&r.action, action_tone(&r.action))))
             .elem(markers)
             .elem(el("td").child(bidi_ltr_code(&r.conditions)))
             .elem(el("td").text(&r.owner))
@@ -443,36 +467,56 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                         el("tr")
                             .elem(el("th").text("State"))
                             .elem(el("th").text("Action"))
-                            .elem(el("th").text("Criteria & Inheritance"))
-                            .elem(el("th").text("Conditions"))
+                            .elem(el("th").text("Rule"))
+                            .elem(el("th").text("Matches"))
                             .elem(el("th").text("Owner"))
                             .elem(el("th").text("Review By"))
-                            .elem(el("th").text("Hits (Last Match)")),
+                            .elem(el("th").text("Used")),
                     ),
                 )
                 .elem(r_rows),
         ),
     );
 
-    // Inline lint panel
-    let mut lint_list = el("ul");
-    if view.lint_messages.is_empty() {
-        lint_list = lint_list.elem(el("li").text("No lint findings in current draft."));
-    } else {
-        for msg in &view.lint_messages {
-            lint_list = lint_list.elem(el("li").text(msg));
-        }
-    }
-    let lint_card = el("section")
+    let mut lint_card = el("section")
         .class("card")
-        .elem(el("h2").class("card-title").text("Inline Policy Lint"))
-        .elem(lint_list);
+        .elem(el("h2").class("card-title").text("Problems in this policy"));
+    if view.problems.is_empty() {
+        lint_card = lint_card.elem(el("p").text("None found."));
+    }
+    for p in &view.problems {
+        let tone = match p.severity.as_str() {
+            "error" => "danger",
+            "warning" => "warn",
+            _ => "neutral",
+        };
+        let mut block = el("div")
+            .class("problem")
+            .child(render_badge(&p.severity, tone))
+            .text(" ")
+            .child(bidi_ltr_code(&p.code));
+        if let [only] = p.messages.as_slice() {
+            block = block.text(&format!(" {only}"));
+        } else {
+            let mut list = el("ul");
+            for message in &p.messages {
+                list = list.elem(el("li").text(message));
+            }
+            block = block
+                .text(&format!(" {} rules", p.messages.len()))
+                .elem(list);
+        }
+        if !p.fix.is_empty() {
+            block = block.elem(el("p").class("page-subtitle").text(&p.fix));
+        }
+        lint_card = lint_card.elem(block);
+    }
 
     // Rule Creation Wizard (hidden for read-only callers)
     let wizard_card = ctx.can("policy.edit_draft").then(|| {
         el("section")
             .class("card")
-            .elem(el("h2").class("card-title").text("Rule Creation Wizard"))
+            .elem(el("h2").class("card-title").text("Add a rule"))
             .elem(el("p").class("page-subtitle").text(
                 "The rule is added to the draft. It takes effect after the draft is published and deployed. Prefer publisher or hash rules: a path rule trusts anything placed at that path.",
             ))
@@ -490,7 +534,7 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                         ("publisher", "Publisher"),
                         ("hash", "SHA-256 hash"),
                         ("path", "Path"),
-                        ("process", "Parent process"),
+                        ("process", "Program (path or hash)"),
                         ("script", "Script"),
                         ("dll", "DLL"),
                         ("driver", "Driver"),
@@ -575,6 +619,7 @@ pub fn render_policy_editor_page(ctx: &ConsoleContext, view: &PolicyEditorView) 
                                         ),
                                         body: &format!("{{\"target_revision\":{}}}", rev.revision),
                                         reason_field: Some("reason"),
+                                        consequence: "",
                                         done: "Rolled back",
                                     },
                                 )
@@ -781,6 +826,7 @@ fn deploy_button(
                 item.policy_id, item.revision_no
             ),
             reason_field: Some("reason"),
+            consequence: "",
             done: "Deployment started",
         },
     )
@@ -850,6 +896,7 @@ pub fn render_deployments_and_feeds_page(
                                                 ),
                                                 body: "",
                                                 reason_field: None,
+                                                consequence: "",
                                                 done: "Deployment paused",
                                             },
                                         )
@@ -872,6 +919,7 @@ pub fn render_deployments_and_feeds_page(
                                                 ),
                                                 body: "",
                                                 reason_field: None,
+                                                consequence: "",
                                                 done: "Deployment resumed",
                                             },
                                         )
@@ -894,6 +942,7 @@ pub fn render_deployments_and_feeds_page(
                                                 ),
                                                 body: "",
                                                 reason_field: None,
+                                                consequence: "Skips the checks and the waiting time of this ring. More computers get the revision within a minute.",
                                                 done: "Deployment moved on",
                                             },
                                         )
@@ -908,7 +957,7 @@ pub fn render_deployments_and_feeds_page(
                                             "deploy.pause_resume",
                                             &ApiAction {
                                                 label: "Abort",
-                                                class: "btn btn-danger",
+                                                class: "btn btn-danger-quiet",
                                                 method: "POST",
                                                 path: &format!(
                                                     "/api/v1/deployments/{}/abort",
@@ -916,6 +965,7 @@ pub fn render_deployments_and_feeds_page(
                                                 ),
                                                 body: "",
                                                 reason_field: None,
+                                                consequence: "No more computers get this revision. Groups that already have it keep it. A partly reached group goes back to the revision before.",
                                                 done: "Deployment aborted",
                                             },
                                         )
@@ -945,7 +995,11 @@ pub fn render_deployments_and_feeds_page(
         pending_rows = pending_rows.elem(
             el("tr")
                 .elem(el("td").text(&format!("{} r{}", item.policy, item.revision_no)))
-                .elem(el("td").text(&item.published_at))
+                .elem(
+                    el("td")
+                        .class("nowrap")
+                        .text(&format_timestamp(&item.published_at, false)),
+                )
                 .elem(
                     el("td").elem(
                         el("div")
@@ -1020,6 +1074,7 @@ pub fn render_deployments_and_feeds_page(
                                         path: "/api/v1/emergency-lockdown/restore",
                                         body: "",
                                         reason_field: None,
+                                        consequence: "",
                                         done: "Lockdown lifted",
                                     },
                                 )

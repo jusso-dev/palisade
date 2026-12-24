@@ -233,6 +233,15 @@ pub struct ManagedComputer {
 }
 
 impl ManagedComputer {
+    /// Whether it still runs an older policy than it should.
+    #[must_use]
+    pub fn policy_outdated(&self) -> bool {
+        self.device.as_ref().map_or_else(
+            || self.desired_revisions != self.applied_revisions,
+            |d| d.desired_policy_version.is_some() && !d.policy_current,
+        )
+    }
+
     /// Converts this computer's attributes into a JSON map for PQL evaluation.
     #[must_use]
     pub fn to_pql_map(&self) -> Map<String, Value> {

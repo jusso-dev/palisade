@@ -41,7 +41,8 @@ use palisade_console::pages::osquery::{
     TargetOption, render_osquery_page,
 };
 use palisade_console::pages::policies::{
-    MessageDesignerView, PolicySummaryRow, render_message_designer_page, render_policies_list_page,
+    MessageDesignerView, PolicyProblem, PolicySummaryRow, render_message_designer_page,
+    render_policies_list_page,
 };
 use palisade_console::pages::settings::{
     HealthCheckRow, SessionTokenRow, SettingsView, UserRoleRow, render_settings_page,
@@ -922,24 +923,35 @@ async fn console_dashboard(
     } else {
         reports::DayActivity::default()
     };
+    let known_rules = if day.rules.is_empty() {
+        BTreeMap::new()
+    } else {
+        reports::known_rules(&state, tid)
+    };
     let ranked = |rows: Vec<(String, u64)>, field: &str| -> Vec<RankedCount> {
         rows.into_iter()
             .map(|(label, count)| RankedCount {
                 href: format!(
                     "/events?pql={}",
-                    palisade_console::html::url_encode(&if field == "computer" {
-                        format!("computer = {}", pql_string(&label))
-                    } else {
-                        r#"decision = "block""#.to_owned()
-                    })
+                    palisade_console::html::url_encode(&format!(
+                        r#"decision = "block" AND {} = {}"#,
+                        match field {
+                            "file" => "file.path",
+                            "rule" => "rule.id",
+                            other => other,
+                        },
+                        pql_string(&label)
+                    ))
                 ),
                 detail: label.clone(),
                 // Paths show their file name; the full path is the tooltip.
-                label: label
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .filter(|n| field == "file" && !n.is_empty())
-                    .map_or_else(|| label.clone(), str::to_owned),
+                label: match field {
+                    "file" => label.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()),
+                    "rule" => known_rules.get(&label).map(|r| r.name.as_str()),
+                    _ => None,
+                }
+                .unwrap_or(&label)
+                .to_owned(),
                 count,
             })
             .collect()
@@ -988,12 +1000,7 @@ async fn console_dashboard(
                 .filter(|c| default_groups.contains(c.primary_group_id.as_str()))
                 .count(),
         ),
-        gap_outdated_policy: count(
-            computers
-                .iter()
-                .filter(|c| c.desired_revisions != c.applied_revisions)
-                .count(),
-        ),
+        gap_outdated_policy: count(computers.iter().filter(|c| c.policy_outdated()).count()),
         gap_self_approval_enabled: count(
             computers
                 .iter()
@@ -1070,6 +1077,7 @@ fn computer_row(
             EnforcementMode::PassThrough => "pass_through",
         }
     };
+    let outdated = c.policy_outdated();
     let seen = activity.get(&c.hostname.to_ascii_lowercase());
     let mut health_flags = Vec::new();
     if let Some(d) = &c.device {
@@ -1116,24 +1124,26 @@ fn computer_row(
                 |a| unix_rfc3339(a.last_seen_secs),
             ),
         },
-        policy_sync: if let Some(d) = &c.device {
-            match (d.desired_policy_version, d.policy_current) {
-                (None, _) => "no policy",
-                (_, true) => "in-sync",
-                _ => "pending",
-            }
-        } else if c.desired_revisions.is_empty() && c.applied_revisions.is_empty() {
-            "no policy"
-        } else if c.desired_revisions == c.applied_revisions {
-            "in-sync"
+        policy_sync: if outdated {
+            "Update pending"
+        } else if c.device.as_ref().map_or_else(
+            || c.applied_revisions.is_empty(),
+            |d| d.desired_policy_version.is_none(),
+        ) {
+            "No policy"
         } else {
-            "pending"
+            "Up to date"
         }
         .to_owned(),
         health_flags,
         tags: c.tags,
         ip_address: c.ip_address,
-        domain_ou: format!("{}/{}", c.domain, c.ou),
+        domain_ou: [c.domain, c.ou]
+            .iter()
+            .filter(|s| !s.is_empty() && s.as_str() != "none")
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("/"),
         blocks_24h: seen.map_or(0, |a| a.blocks_24h),
     }
 }
@@ -1213,13 +1223,24 @@ async fn console_computers(
 }
 
 /// Lint findings as display lines, worst first.
-fn lint_lines(report: &LintReport) -> Vec<String> {
+/// Lint findings of one kind together, worst first.
+fn policy_problems(report: &LintReport) -> Vec<PolicyProblem> {
     let mut found: Vec<_> = report.diagnostics.iter().collect();
     found.sort_by_key(|d| std::cmp::Reverse(d.severity));
-    found
-        .into_iter()
-        .map(|d| format!("{} {:?}: {}", d.id, d.severity, d.message))
-        .collect()
+    let mut out: Vec<PolicyProblem> = Vec::new();
+    for d in found {
+        if let Some(p) = out.iter_mut().find(|p| p.code == d.id) {
+            p.messages.push(d.message.clone());
+        } else {
+            out.push(PolicyProblem {
+                code: d.id.clone(),
+                severity: format!("{:?}", d.severity).to_lowercase(),
+                messages: vec![d.message.clone()],
+                fix: d.fix_hint.clone(),
+            });
+        }
+    }
+    out
 }
 
 fn policy_row(state: &MgmtState, p: ManagedPolicy) -> PolicySummaryRow {
@@ -1622,7 +1643,21 @@ fn event_range(q: &BTreeMap<String, String>) -> &'static str {
     }
 }
 
-fn event_row(item: &serde_json::Value) -> ExecutionEventRow {
+/// The name of a built-in Windows account, or the SID itself.
+fn account_name(sid: &str) -> &str {
+    match sid {
+        "S-1-5-18" => "SYSTEM",
+        "S-1-5-19" => "LOCAL SERVICE",
+        "S-1-5-20" => "NETWORK SERVICE",
+        other => other,
+    }
+}
+
+fn event_row(
+    item: &serde_json::Value,
+    rules: &BTreeMap<String, reports::KnownRule>,
+) -> ExecutionEventRow {
+    let rule = reports::str_field(item, &["rule", "rule.id", "rule_id"]);
     let field = |keys: &[&str]| or_dash(reports::str_field(item, keys).to_owned());
     let revision = ["policy_revision", "policy.revision"]
         .iter()
@@ -1631,14 +1666,25 @@ fn event_row(item: &serde_json::Value) -> ExecutionEventRow {
         id: reports::str_field(item, &["id"]).to_owned(),
         timestamp: field(&["occurred_at", "time"]),
         computer: field(&["computer", "hostname"]),
-        user: field(&["user", "user_name"]),
-        decision: field(&["decision", "outcome"]),
+        user: match reports::str_field(item, &["user", "user_name"]) {
+            "" => or_dash(account_name(reports::str_field(item, &["user_sid"])).to_owned()),
+            name => name.to_owned(),
+        },
+        decision: match reports::str_field(item, &["decision", "outcome"]) {
+            // Nothing was decided, so say what happened.
+            "" | "info" => match reports::str_field(item, &["event_type"]) {
+                "process.created" => "started".to_owned(),
+                "process.exited" => "ended".to_owned(),
+                other => or_dash(other.to_owned()),
+            },
+            decision => decision.to_owned(),
+        },
         mode: field(&["mode"]),
         file: field(&["file", "file.path", "file.name", "file_path", "file_name"]),
         sha256: field(&["sha256", "file.sha256", "file_sha256"]),
         publisher: field(&["publisher", "file.publisher", "file_publisher"]),
         parent: field(&["parent", "parent.path", "parent_path"]),
-        rule: field(&["rule", "rule.id", "rule_id"]),
+        rule: or_dash(rules.get(rule).map_or(rule, |r| r.name.as_str()).to_owned()),
         policy_revision: match revision {
             Some(serde_json::Value::Number(n)) => format!("r{n}"),
             Some(serde_json::Value::String(v)) => v.clone(),
@@ -1717,7 +1763,9 @@ async fn console_events(
                 .stats_field
                 .zip(resp.stats)
                 .map(|(field, buckets)| pages::stats_rows(field, buckets));
-            let mut rows: Vec<ExecutionEventRow> = resp.items.iter().map(event_row).collect();
+            let rules = reports::known_rules(&state, tid);
+            let mut rows: Vec<ExecutionEventRow> =
+                resp.items.iter().map(|i| event_row(i, &rules)).collect();
             if !view.pql_query.contains('|') {
                 rows.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
             }

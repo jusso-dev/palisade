@@ -105,8 +105,20 @@
 
     return window.fetch(url, opts).then(function (resp) {
       if (resp.status === 409) {
-        openModal("palisade-conflict-modal");
-        return resp;
+        return resp
+          .clone()
+          .json()
+          .catch(function () {
+            return null;
+          })
+          .then(function (body) {
+            var why = document.getElementById("conflict-modal-text");
+            if (why && body && body.detail) {
+              why.textContent = body.detail;
+            }
+            openModal("palisade-conflict-modal");
+            return resp;
+          });
       }
       if (resp.status !== 403) {
         return resp;
@@ -165,17 +177,28 @@
     }
   }
 
-  function promptReason(label) {
+  /* Asks for a reason, or only for confirmation of `consequence`, or both. */
+  function promptReason(label, consequence, needsReason, isDanger) {
     var modal = document.getElementById("palisade-reason-modal");
     if (!modal) {
       return Promise.resolve(null);
     }
     settleReason(null);
     document.getElementById("reason-modal-title").textContent = label;
+    var text = document.getElementById("reason-modal-text");
+    text.textContent = consequence || "";
+    text.hidden = !consequence;
     var input = document.getElementById("reason-modal-input");
     input.value = "";
+    input.required = needsReason;
+    document.getElementById("reason-modal-label").hidden = !needsReason;
+    var submit = document.getElementById("reason-modal-submit");
+    submit.textContent = label;
+    submit.className = isDanger ? "btn btn-danger" : "btn btn-primary";
     openModal("palisade-reason-modal");
-    input.focus();
+    if (needsReason) {
+      input.focus();
+    }
     return new Promise(function (resolve) {
       reasonResolve = resolve;
     });
@@ -229,6 +252,28 @@
     return out;
   }
 
+  /* Puts a new code or token into the commands that need it. */
+  function fillFrom(id, value) {
+    var targets = document.querySelectorAll('[data-fill-from="' + id + '"]');
+    for (var i = 0; i < targets.length; i++) {
+      var el = targets[i];
+      if (!el.dataset.template) {
+        el.dataset.template = el.textContent;
+      }
+      el.textContent = el.dataset.template.split(el.dataset.fillText).join(value);
+    }
+  }
+
+  function copyText(btn) {
+    var source = document.getElementById(btn.getAttribute("data-copy"));
+    if (!source || !navigator.clipboard) {
+      return;
+    }
+    navigator.clipboard.writeText(source.textContent).then(function () {
+      showToast("Copied", "ok");
+    });
+  }
+
   /* Calls the REST endpoint named by an element's data-api-* attributes. */
   function callApi(el, body) {
     var path = el.getAttribute("data-api-path") || "";
@@ -252,6 +297,9 @@
             } catch (_err) {
               data = null;
             }
+            if (resp.status === 409) {
+              return;
+            }
             if (!resp.ok) {
               showToast((data && (data.detail || data.title)) || "Request failed (" + resp.status + ")", "danger");
               return;
@@ -261,6 +309,7 @@
             if (result) {
               result.textContent = (data && data[el.getAttribute("data-api-result-field")]) || "";
               result.parentNode.hidden = false;
+              fillFrom(resultId, result.textContent);
               return;
             }
             var next = el.getAttribute("data-api-next");
@@ -323,6 +372,11 @@
 
   function bindApiActions() {
     document.addEventListener("click", function (ev) {
+      var copy = ev.target.closest("button[data-copy]");
+      if (copy) {
+        copyText(copy);
+        return;
+      }
       var btn = ev.target.closest("button[data-api-path]");
       if (!btn) {
         return;
@@ -330,15 +384,20 @@
       ev.preventDefault();
       var body = parseBody(btn);
       var reasonField = btn.getAttribute("data-api-reason");
-      if (!reasonField) {
+      var consequence = btn.getAttribute("data-api-confirm");
+      if (!reasonField && !consequence) {
         callApi(btn, body);
         return;
       }
-      promptReason(btn.textContent).then(function (reason) {
-        if (reason !== null) {
-          setPath(body, reasonField, reason);
-          callApi(btn, body);
+      var danger = /btn-danger/.test(btn.className);
+      promptReason(btn.textContent, consequence, Boolean(reasonField), danger).then(function (reason) {
+        if (reason === null) {
+          return;
         }
+        if (reasonField) {
+          setPath(body, reasonField, reason);
+        }
+        callApi(btn, body);
       });
     });
 
@@ -349,14 +408,27 @@
         submitStepUp(form);
       } else if (form.id === "reason-form") {
         ev.preventDefault();
-        var reason = document.getElementById("reason-modal-input").value.trim();
-        if (reason) {
+        var input = document.getElementById("reason-modal-input");
+        var reason = input.value.trim();
+        if (reason || !input.required) {
           document.getElementById("palisade-reason-modal").hidden = true;
           settleReason(reason);
         }
       } else if (form.hasAttribute("data-api-path")) {
         ev.preventDefault();
-        callApi(form, formToJson(form));
+        var body = formToJson(form);
+        var chosen = form.querySelector("option[data-confirm]:checked");
+        if (!chosen || chosen.defaultSelected) {
+          callApi(form, body);
+          return;
+        }
+        promptReason(chosen.getAttribute("data-confirm-label"), chosen.getAttribute("data-confirm"), false, true).then(
+          function (reason) {
+            if (reason !== null) {
+              callApi(form, body);
+            }
+          }
+        );
       }
     });
   }

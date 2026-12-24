@@ -1311,6 +1311,9 @@ pub struct ApiAction<'a> {
     pub body: &'a str,
     /// Body field filled from the reason dialog, when the action needs one.
     pub reason_field: Option<&'a str>,
+    /// What happens to people or computers, asked for confirmation before the
+    /// action runs. `""` when it is harmless or easily undone.
+    pub consequence: &'a str,
     /// Message shown once the call succeeds.
     pub done: &'a str,
 }
@@ -1352,7 +1355,20 @@ pub fn render_api_button_to(
     if let Some(field) = action.reason_field {
         btn = btn.attr("data-api-reason", field);
     }
+    if !action.consequence.is_empty() {
+        btn = btn.attr("data-api-confirm", action.consequence);
+    }
     Some(btn.text(action.label).build())
+}
+
+/// The tone of a rule's action: a deny stands out from an allow.
+#[must_use]
+pub fn action_tone(action: &str) -> &'static str {
+    match action {
+        "deny" | "block" => "danger",
+        "allow" => "ok",
+        _ => "info",
+    }
 }
 
 /// Starts a form the client script submits as JSON to a management endpoint.
@@ -1394,6 +1410,43 @@ pub fn form_select(label: &str, name: &str, options: &[(&str, &str)], selected: 
                 .bool_attr("selected", *value == selected)
                 .text(text),
         );
+    }
+    el("label").text(label).elem(sel).build()
+}
+
+/// A choice in [`form_select_confirming`].
+#[derive(Clone, Debug)]
+pub struct Choice<'a> {
+    /// The value to submit.
+    pub value: &'a str,
+    /// What it is called.
+    pub label: &'a str,
+    /// What choosing it does to people, asked for confirmation when the form is
+    /// sent. `""` when nothing.
+    pub consequence: &'a str,
+    /// The button that confirms it.
+    pub confirm: &'a str,
+}
+
+/// As [`form_select`], for choices that can stop people working.
+#[must_use]
+pub fn form_select_confirming(
+    label: &str,
+    name: &str,
+    options: &[Choice<'_>],
+    selected: &str,
+) -> Html {
+    let mut sel = el("select").class("select").attr("name", name);
+    for c in options {
+        let mut option = el("option")
+            .attr("value", c.value)
+            .bool_attr("selected", c.value == selected);
+        if !c.consequence.is_empty() {
+            option = option
+                .attr("data-confirm", c.consequence)
+                .attr("data-confirm-label", c.confirm);
+        }
+        sel = sel.elem(option.text(c.label));
     }
     el("label").text(label).elem(sel).build()
 }
@@ -1683,19 +1736,28 @@ fn render_reason_modal(ctx: &ConsoleContext) -> Html {
                 .class("modal-dialog")
                 .elem(el("h2").id("reason-modal-title").text("Confirm"))
                 .elem(
+                    el("p")
+                        .id("reason-modal-text")
+                        .bool_attr("hidden", true)
+                        .text(""),
+                )
+                .elem(
                     el("form")
                         .id("reason-form")
                         .class("form-grid")
                         .attr("method", "post")
                         .elem(
-                            el("label").text("Reason (recorded in the audit log)").elem(
-                                el("textarea")
-                                    .id("reason-modal-input")
-                                    .class("textarea")
-                                    .attr("rows", "3")
-                                    .attr("maxlength", "1000")
-                                    .bool_attr("required", true),
-                            ),
+                            el("label")
+                                .id("reason-modal-label")
+                                .text("Reason (recorded in the audit log)")
+                                .elem(
+                                    el("textarea")
+                                        .id("reason-modal-input")
+                                        .class("textarea")
+                                        .attr("rows", "3")
+                                        .attr("maxlength", "1000")
+                                        .bool_attr("required", true),
+                                ),
                         )
                         .elem(
                             el("div")
@@ -1709,6 +1771,7 @@ fn render_reason_modal(ctx: &ConsoleContext) -> Html {
                                 )
                                 .elem(
                                     el("button")
+                                        .id("reason-modal-submit")
                                         .class("btn btn-primary")
                                         .attr("type", "submit")
                                         .text(&ctx.t("action-confirm")),
@@ -1733,9 +1796,9 @@ fn render_conflict_modal() -> Html {
                 .elem(
                     el("h2")
                         .id("conflict-modal-title")
-                        .text("This item has changed"),
+                        .text("That was not done"),
                 )
-                .elem(el("p").text(
+                .elem(el("p").id("conflict-modal-text").text(
                     "This item changed since the page was loaded, or is no longer in a state that allows this action. Reload to see the latest version.",
                 ))
                 .elem(

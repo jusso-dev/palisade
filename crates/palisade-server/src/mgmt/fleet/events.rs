@@ -45,8 +45,9 @@ const COLUMNS: &str = "
         j #>> '{file,signers,0,publisher}' AS file_publisher,
         CASE WHEN jsonb_array_length(j #> '{file,signers}') > 0 THEN true END AS file_signed,
         (j #>> '{file,size}')::bigint AS file_size,
-        COALESCE(j #>> '{process,parent,image_path}', j #>> '{process,parent,image_path_normalised}')
-            AS parent_path,
+        CASE WHEN j #>> '{source,kind}' = 'os_code_integrity' THEN j #>> '{process,image_path}'
+            ELSE COALESCE(j #>> '{process,parent,image_path_normalised}',
+                j #>> '{process,parent,image_path}') END AS parent_path,
         j #>> '{process,cmdline}' AS command_line,
         j #>> '{policy,rule_id}' AS rule_id, j #>> '{policy,id}' AS policy_id,
         (j #>> '{policy,version}')::bigint AS policy_revision,
@@ -186,11 +187,14 @@ pub(crate) fn record(
         .is_some_and(|s| !s.is_empty());
     put(&["file.signed"], signed.then_some(json!(true)));
     put(&["file.size"], event.pointer("/file/size").cloned());
-    put(
-        &["parent", "parent.path"],
-        text("/process/parent/image_path")
-            .or_else(|| text("/process/parent/image_path_normalised")),
-    );
+    // When the OS stops a program, the process it names is the one that tried
+    // to start it.
+    let parent = if str_at(event, "/source/kind") == Some("os_code_integrity") {
+        text("/process/image_path")
+    } else {
+        text("/process/parent/image_path_normalised").or_else(|| text("/process/parent/image_path"))
+    };
+    put(&["parent", "parent.path"], parent);
     put(&["command_line"], text("/process/cmdline"));
     put(&["rule.id", "rule_id"], text("/policy/rule_id"));
     put(
