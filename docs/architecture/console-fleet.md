@@ -35,7 +35,8 @@ Every console or API change runs in one transaction
    its inherited policies into one document, in the strictest mode of the group and its ancestors.
 3. **Sign and store** the bundle, with the next version, in `published_policy`.
 
-After the commit, connected agents are told to fetch it. The rest get it at their next check-in.
+After the commit, connected agents are told to fetch it, including a computer that was moved or
+quarantined. The rest get it at their next check-in.
 
 If a policy cannot be compiled, or may not be enforced yet, the whole change is refused with the reason,
 and nothing is saved. When the server itself retries, for example at startup, it logs the problem and the
@@ -65,6 +66,13 @@ into, with a version above both their last one and the group's.
 
 When the next bundle of the group they enrolled into has a higher version, they return to it.
 
+## Stopping or removing an agent
+
+An enrolled agent refuses to stop, upgrade or uninstall without a token. The computer's page makes one
+(`POST /api/v1/computers/{id}/unlock-token`, permission `computer.uninstall_token`, with a reason that is
+audited). The server signs it with the policy key. It names one computer and what it allows, works once,
+and expires after 4 hours. The agent checks it without the server.
+
 ## Deployments
 
 `run_fleet_controller` looks at every deployment in progress every 10 seconds. It evaluates the active
@@ -74,10 +82,17 @@ programs were blocked. Figures sent to the API are ignored, except a manual appr
 
 A ring with no reachable computers waits, unless its gate allows an empty ring.
 
+A deployment of a newer revision replaces one of the same policy that is still running. Aborting stops
+it: groups that a ring finished keep the revision, and the computers of a percentage go back to the one
+before. Automatic deployment gives a group each published revision once, so it does not undo a rollback.
+
 The same task applies assignment rules. "All others" takes only computers that a rule placed and that no
 longer match: a computer stays in the group it enrolled into, or was moved to by hand.
 
 ## Events
+
+Agents name a rule by the ID it was compiled to, which depends on its place in the revision. The console
+finds the rule's name in the last 20 revisions of each policy (`known_rules` in `console/reports.rs`).
 
 A search is compiled to SQL with bound parameters and runs over `agent_event`. It returns at most 10,000
 events and says when there are more.

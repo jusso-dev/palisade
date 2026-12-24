@@ -366,7 +366,7 @@ fn group_select(
 }
 
 /// Makes the token without which an enrolled agent cannot be stopped.
-fn unlock_section(id: &str) -> Html {
+fn unlock_section(id: &str, enforces: bool) -> Html {
     let operation = |label: &str, value: &str, checked: bool| {
         el("label")
             .class("check")
@@ -431,6 +431,15 @@ fn unlock_section(id: &str) -> Html {
                 .text("Token: ")
                 .elem(el("code").id("unlock-token").attr("dir", "ltr")),
         )
+        .opt_child(enforces.then(|| {
+            el("p")
+                .text(
+                    "This computer enforces its policy, so it also refuses an installer that no \
+                     rule allows. Before an upgrade, allow the new Palisade-x64.msi by its SHA-256 \
+                     hash, or move the computer to a group in audit mode until it is done.",
+                )
+                .build()
+        }))
         .elem(el("p").text("Then run one of these as an administrator on the computer:"))
         .elem(
             el("pre").elem(
@@ -797,7 +806,8 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
         && view.device.is_some()
         && ctx.can("computer.uninstall_token")
     {
-        parts.push(unlock_section(&view.computer.id));
+        let enforces = view.device.as_ref().is_some_and(|d| d.mode == "enforce");
+        parts.push(unlock_section(&view.computer.id, enforces));
     }
     render_app_shell(ctx, &view.computer.name, Html::join(&parts))
 }

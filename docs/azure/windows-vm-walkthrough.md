@@ -120,9 +120,10 @@ Requests from `pal-client`, one after another over one connection, in millisecon
 
 ## What this run does not show
 
-- **Agents.** No agent was enrolled. The console does not show enrolled devices or their events yet,
-  so its fleet figures are zero
-  ([known limits](../../crates/palisade-server/README.md#not-here-yet)).
+- **Agents.** No agent was enrolled in this run, so its fleet figures are zero. A later run enrolled two
+  Windows Server 2025 machines with the installer, blocked programs on them, and moved, quarantined,
+  upgraded and removed them from the console
+  ([how it works](../architecture/console-fleet.md)).
 - **A release build.** The server was built for this run from the source of this change with the GNU
   Windows toolchain. Releases do not include a Windows server yet.
 - **Production database security.** PostgreSQL ran on the same machine without TLS. Across machines,

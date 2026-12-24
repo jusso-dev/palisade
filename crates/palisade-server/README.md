@@ -504,20 +504,16 @@ events and telemetry waiting to be sent; `serve` lists them as `not_stored` at s
 configuration has `[database]`, `[enrol]` and `enrol.policy_key_file`
 ([design and limits](../../docs/architecture/console-fleet.md)).
 
-Tracked in [#126](https://github.com/jusso-dev/palisade/issues/126) unless noted:
-`create-admin`, `backup` and `restore` subcommands (also
-[#138](https://github.com/jusso-dev/palisade/issues/138)); `/version` with git SHA and schema
-version; single-port mode; compression, CORS, rate-limit, auth and tenant layers;
-the metrics exposition and OTLP; runtime log-level changes; the job runner
-and scheduler; relay role. Elsewhere: the rest of the schema, secrets at rest, soft delete, retention and
-partitioning ([#127](https://github.com/jusso-dev/palisade/issues/127) and the issues that own
-each table), the audit log ([#132](https://github.com/jusso-dev/palisade/issues/132)), enrolment and device certificate
-checks ([#223](https://github.com/jusso-dev/palisade/issues/223)), agent RPCs
-([#62](https://github.com/jusso-dev/palisade/issues/62)), REST conventions
-([#185](https://github.com/jusso-dev/palisade/issues/185)), certificate hot reload
-([#224](https://github.com/jusso-dev/palisade/issues/224)), secrets hardening
-([#227](https://github.com/jusso-dev/palisade/issues/227)), server hardening
-([#229](https://github.com/jusso-dev/palisade/issues/229)).
+The server does not have these yet:
+
+- **Removing old events.** Events that agents upload stay in `palisade.agent_event` until you delete
+  them, so watch the size of the database.
+- **Backup and restore commands.** Use PostgreSQL's own tools, and back up the configuration folder with
+  `secrets/management-kek.key`: the stored secrets cannot be read without it.
+- **Metrics.** The metrics listener serves `/healthz` and a detailed `/readyz`, not a metrics format.
+  `/version` does not exist; `palisade-server version` prints it.
+- **Certificate reload.** Restart the server after you replace a certificate.
+- **The relay role**, runtime changes of the log level, and one port for both listeners.
 
 ## Applications
 
