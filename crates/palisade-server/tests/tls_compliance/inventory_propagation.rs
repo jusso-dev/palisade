@@ -374,17 +374,18 @@ async fn a_first_inventory_looks_each_file_up_by_its_digest() {
         let batch = json!({"generation":1,"seq":seq + 1,"kind":{"type":"snapshot","final_batch":last},"entries":entries});
         crate::inventory::upload(&tls, agent, &batch).await;
     }
-    // A session reports what it used a moment after its transaction.
+    // A session reports what it used some time after its transaction: at once,
+    // or up to ten seconds later if it reported just before.
     let mut su = f.superuser_db_conn().await;
     let mut lookups = 0;
-    for _ in 0..100 {
+    for _ in 0..200 {
         lookups = sqlx::query_scalar::<_, i64>(
             "SELECT pg_stat_get_numscans('palisade.propagation_digest'::regclass)",
         )
         .fetch_one(&mut su)
         .await
         .unwrap();
-        if lookups > 0 {
+        if lookups >= i64::try_from(FILES).unwrap() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -414,8 +415,10 @@ async fn a_first_inventory_looks_each_file_up_by_its_digest() {
     // Each step reads the files a few times. Reading them all for each batch
     // of files would be many times more.
     let read: i64 = sqlx::query_scalar(
-        "SELECT sum(pg_stat_get_tuples_returned(indexrelid))::bigint FROM pg_index
-         WHERE indrelid IN ('palisade.device_inventory_file'::regclass,'palisade.propagation_presence'::regclass)",
+        "SELECT sum(pg_stat_get_tuples_returned(oid))::bigint FROM (
+            SELECT unnest(ARRAY[indexrelid,indrelid]) AS oid FROM pg_index
+            WHERE indrelid IN ('palisade.device_inventory_file'::regclass,'palisade.propagation_presence'::regclass)
+            GROUP BY 1) counted",
     )
     .fetch_one(&mut su)
     .await
