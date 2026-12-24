@@ -341,7 +341,7 @@ fn run(
         |cache, config_rx, mut admin_runtime| {
             let tx = restart_tx.clone();
             admin_runtime.on_service_restart = Some(Arc::new(move || {
-                tx.send(Control::Stop(StopRequest::REQUESTED)).is_ok()
+                tx.send(Control::Stop(StopRequest::RESTART)).is_ok()
             }));
             let mut extra: Vec<Arc<dyn crate::subsystem::Subsystem>> = tamper
                 .into_iter()

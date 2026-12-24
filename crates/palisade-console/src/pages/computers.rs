@@ -434,7 +434,8 @@ fn unlock_section(id: &str) -> Html {
         .elem(el("p").text(
             "Then, as an administrator on the computer, copy the installer to the agent's own folder \
              and run it from there. A computer that enforces its policy refuses an installer \
-             anywhere else, unless a rule allows it. On an ARM64 computer, use Palisade-arm64.msi.",
+             anywhere else, unless a rule allows it. If the agent keeps its data somewhere else, use \
+             the update folder there. On an ARM64 computer, use Palisade-arm64.msi.",
         ))
         .elem(
             el("pre").elem(

@@ -55,6 +55,8 @@ pub enum StopReason {
     Requested,
     /// The machine is shutting down.
     SystemShutdown,
+    /// An administrator asked the agent to restart itself.
+    Restart,
     /// Whoever could request a stop has gone away.
     ChannelClosed,
 }
@@ -63,6 +65,11 @@ impl StopRequest {
     /// A [`StopReason::Requested`] stop with [`STOP_BUDGET`].
     pub const REQUESTED: Self = Self {
         reason: StopReason::Requested,
+        budget: STOP_BUDGET,
+    };
+    /// A [`StopReason::Restart`] stop with [`STOP_BUDGET`].
+    pub const RESTART: Self = Self {
+        reason: StopReason::Restart,
         budget: STOP_BUDGET,
     };
     /// A [`StopReason::SystemShutdown`] stop with [`SHUTDOWN_BUDGET`].
@@ -81,7 +88,8 @@ impl StopRequest {
 pub fn stopped_as_asked(request: StopRequest, report: &ShutdownReport) -> bool {
     match request.reason {
         StopReason::Requested | StopReason::SystemShutdown => true,
-        StopReason::ChannelClosed => report.is_clean(),
+        // Being started again is what a restart is for.
+        StopReason::Restart | StopReason::ChannelClosed => report.is_clean(),
     }
 }
 
@@ -1402,6 +1410,7 @@ mod stop_tests {
         };
         assert!(stopped_as_asked(StopRequest::REQUESTED, &slow));
         assert!(stopped_as_asked(StopRequest::SYSTEM_SHUTDOWN, &slow));
+        assert!(!stopped_as_asked(StopRequest::RESTART, &slow));
         let lost = StopRequest {
             reason: StopReason::ChannelClosed,
             budget: STOP_BUDGET,

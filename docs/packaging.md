@@ -267,7 +267,7 @@ msiexec /x C:\ProgramData\Palisade\data\update\Palisade-0.1.1-x64.msi /qn UNLOCK
 
 A computer that enforces its policy refuses an installer that no rule allows, with error 1625. The agent's
 `data\update` folder is always allowed: only administrators can write it. An installer there needs no rule
-of its own.
+of its own. With `PALISADE_DATA_DIR` set, it is the `update` folder in that directory.
 
 Before the services are stopped, a custom action runs the installed agent with its target hidden
 from the log: `palisade-agent --unlock-uninstall=<token>` for removal, deferred, as SYSTEM, and
