@@ -506,14 +506,26 @@ configuration has `[database]`, `[enrol]` and `enrol.policy_key_file`
 
 The server does not have these yet:
 
-- **Removing old events.** Events that agents upload stay in `palisade.agent_event` until you delete
-  them, so watch the size of the database.
 - **Backup and restore commands.** Use PostgreSQL's own tools, and back up the configuration folder with
   `secrets/management-kek.key`: the stored secrets cannot be read without it.
 - **Metrics.** The metrics listener serves `/healthz` and a detailed `/readyz`, not a metrics format.
   `/version` does not exist; `palisade-server version` prints it.
 - **Certificate reload.** Restart the server after you replace a certificate.
 - **The relay role**, runtime changes of the log level, and one port for both listeners.
+
+## How long events are kept
+
+Every hour the server deletes the events that agents uploaded more than `retention_days_events` days ago
+(default 400). Set it per tenant, from 90 to 3650 days, with `PATCH /api/v1/tenants/{id}` or as
+`events_days` in `PUT /api/v1/settings/retention`. The console shows it under **Settings**. The database
+itself refuses to delete anything received in the last 90 days, which is as far back as the checks before
+enforcement look. Every run that deleted something is in the audit log (`event.retention.delete`).
+
+An active legal hold on a group or a computer keeps its events. A hold on the tenant, on a user, or on a
+name that no longer exists keeps every event of the tenant, because which ones it means is not certain.
+
+Deleting frees space inside the database for new events. The files on disk shrink only after
+`VACUUM FULL`. The other periods in `/api/v1/settings/retention` are stored and not applied yet.
 
 ## Applications
 

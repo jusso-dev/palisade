@@ -445,7 +445,8 @@ impl Default for PasswordPolicySettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionSettings {
-    /// Execution event retention period in days.
+    /// Execution event retention period in days. The same setting as the
+    /// tenant's `retention_days_events`.
     pub events_days: u32,
     /// Admin audit log retention period in days.
     pub audit_days: u32,
@@ -460,7 +461,7 @@ pub struct RetentionSettings {
 impl Default for RetentionSettings {
     fn default() -> Self {
         Self {
-            events_days: 90,
+            events_days: 400,
             audit_days: 365,
             approvals_days: 365,
             inventory_days: 180,
@@ -1714,6 +1715,15 @@ fn validate_retention(s: &RetentionSettings) -> Result<(), CatalogueError> {
         return Err(CatalogueError::Validation(
             "retention periods must each be at least 1 day".to_owned(),
         ));
+    }
+    let events = crate::mgmt::tenants::MIN_EVENT_RETENTION_DAYS
+        ..=crate::mgmt::tenants::MAX_EVENT_RETENTION_DAYS;
+    if !events.contains(&s.events_days) {
+        return Err(CatalogueError::Validation(format!(
+            "retention.events_days must be between {} and {}",
+            events.start(),
+            events.end()
+        )));
     }
     Ok(())
 }
