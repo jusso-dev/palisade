@@ -15,7 +15,7 @@ use super::script_block::{
     DEFAULT_SCRIPT_WAIT_MICROS, EVENT_SCRIPT_BLOCK, MAX_PARTS, ScriptBlockAssembler,
 };
 use super::{Source, decode, spec_for};
-use crate::pipeline::core::{EventOwner, Pipeline};
+use crate::pipeline::core::{EventOwner, NativeHandoff, Pipeline};
 use crate::pipeline::segment::StoredRecord;
 use crate::policy_cache::Protector;
 
@@ -375,7 +375,7 @@ impl Journal {
                                     )
                                 })
                         }
-                        3076 | 3077 | 3089 | 8028 | 8029 | 8038 => {
+                        3033 | 3034 | 3076 | 3077 | 3089 | 8028 | 8029 | 8038 => {
                             record.activity_id.map(|v| v.to_string())
                         }
                         _ => None,
@@ -743,12 +743,26 @@ impl Journal {
         let record = if let Some(prepared) = prepared {
             let e = event(&prepared, PREPARED)?;
             let payload = e.to_canonical_json().map_err(err)?.into_bytes();
-            StoredRecord {
+            let record = StoredRecord {
                 seq: e.seq,
                 class: crate::pipeline::aggregate::classify(&e),
                 time: e.ts.unix_micros(),
                 chain: crate::pipeline::chain::chain_value(&payload),
                 payload,
+            };
+            match pipeline.native_handoff(&record, &e)? {
+                NativeHandoff::Due => record,
+                NativeHandoff::Stored => {
+                    Self::remove(self.db.transaction().map_err(err)?, id, None)?;
+                    return Ok(true);
+                }
+                // Numbered again by the next delivery. The event keeps its ID.
+                NativeHandoff::Superseded => {
+                    self.db
+                        .execute("UPDATE outbox SET prepared=NULL WHERE id=?1", [id])
+                        .map_err(err)?;
+                    return Ok(true);
+                }
             }
         } else {
             let mut mapped = event(&body, MAPPED)?;

@@ -720,6 +720,7 @@ pub struct ExecutionEvaluator {
     variables: PathVariables,
     user_folders: Option<Arc<dyn UserFolderResolver>>,
     decision_feed: Option<Arc<crate::eventlog::ingest::EngineDecisionFeed>>,
+    native_rules: Option<Arc<crate::native::events::NativeRules>>,
     dll_evaluator: Arc<crate::enforce::dll::DllEvaluator>,
     com_audit: Option<(
         Arc<crate::enforce::com::ComIndex>,
@@ -765,6 +766,7 @@ impl ExecutionEvaluator {
             variables,
             user_folders: None,
             decision_feed: None,
+            native_rules: None,
             dll_evaluator: Arc::new(crate::enforce::dll::DllEvaluator::default()),
             com_audit: None,
             cwd_probe: None,
@@ -842,6 +844,28 @@ impl ExecutionEvaluator {
     pub fn with_cwd_probe(mut self, probe: Arc<dyn ProcessCwdProbe>) -> Self {
         self.cwd_probe = Some(probe);
         self
+    }
+
+    /// Leaves out decisions the deployed OS-native policy makes: the OS log
+    /// has them, with whether the file ran.
+    #[must_use]
+    pub fn with_native_rules(mut self, rules: Arc<crate::native::events::NativeRules>) -> Self {
+        self.native_rules = Some(rules);
+        self
+    }
+
+    /// Whether `decision` would stop a file and the OS says so itself.
+    fn os_reports(&self, decision: &Decision) -> bool {
+        let stops = matches!(
+            decision.outcome(),
+            PolicyOutcome::Blocked | PolicyOutcome::AllowedAudit
+        ) && decision.would_have_been() != PolicyOutcome::PendingUser;
+        let rule = decision.matched_rule().map(|r| r.rule_id);
+        stops
+            && self
+                .native_rules
+                .as_ref()
+                .is_some_and(|n| n.os_decides(rule))
     }
 
     /// Forwards Palisade execution/library/driver decisions `(pid, sha256, ts)`
@@ -1269,7 +1293,7 @@ impl ExecutionEvaluator {
             }
         }
 
-        if let Some(dec) = decision
+        if let Some(dec) = decision.filter(|d| !self.os_reports(d))
             && let Some(mut ev) = build_decision_event(
                 EventType::ExecDecision,
                 ObjectType::Executable,
@@ -1598,6 +1622,7 @@ impl ExecutionEvaluator {
 
         if emit_decision
             && let Some(ref dec) = decision
+            && !self.os_reports(dec)
             && let Some(mut ev) = build_decision_event(
                 event_type,
                 object_type,

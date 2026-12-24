@@ -19,15 +19,21 @@ pub const DEFAULT_RATE: u32 = 2000;
 pub struct Pairing {
     /// The decision event IDs.
     pub decisions: &'static [u32],
+    /// Event IDs the OS writes before a decision, about the same file in the
+    /// same activity. One is held, and dropped if the decision arrives.
+    pub preliminary: &'static [u32],
     /// The signature record's event ID.
     pub signature: u32,
     /// The signature-count field on a companion or, for some inputs, the decision.
     pub count_field: &'static str,
 }
 
-/// The code integrity pairing: 3076 and 3077 with 3089.
+/// The code integrity pairing: 3076 and 3077 with 3089. The OS precedes a
+/// policy's block with a 3033, or 3034 when it audits, for the signing level
+/// the file missed.
 pub const CODE_INTEGRITY: Pairing = Pairing {
     decisions: &[3076, 3077],
+    preliminary: &[3033, 3034],
     signature: 3089,
     count_field: "TotalSignatureCount",
 };
@@ -35,6 +41,7 @@ pub const CODE_INTEGRITY: Pairing = Pairing {
 /// The script host pairing in the rule-collection log: 8028 and 8029 with 8038.
 pub const SCRIPT_HOSTS: Pairing = Pairing {
     decisions: &[8028, 8029],
+    preliminary: &[],
     signature: 8038,
     count_field: "TotalSignatureCount",
 };
@@ -80,6 +87,8 @@ impl Group {
 
 struct Pending {
     decision: Option<Record>,
+    /// Stands in for the decision if none arrives.
+    preliminary: Option<Record>,
     signatures: BTreeMap<u32, Record>,
     companion_count: Option<u32>,
     deadline: u64,
@@ -133,7 +142,8 @@ impl Correlator {
         let mut out = self.expire(now);
         let is_decision = self.pairing.decisions.contains(&record.event_id);
         let is_signature = record.event_id == self.pairing.signature;
-        if !is_decision && !is_signature {
+        let is_preliminary = self.pairing.preliminary.contains(&record.event_id);
+        if !is_decision && !is_signature && !is_preliminary {
             out.push(Group::alone(record));
             return out;
         }
@@ -145,6 +155,8 @@ impl Correlator {
                 // A signature record with no activity ID can never be
                 // matched.
                 self.stats.orphan_signatures += 1;
+            } else if is_preliminary {
+                out.push(Group::alone(record));
             } else {
                 // Nor can a decision's signatures: release it as it is.
                 let incomplete = number(&record, self.pairing.count_field) != Some(0);
@@ -176,6 +188,7 @@ impl Correlator {
                 activity,
                 Pending {
                     decision: None,
+                    preliminary: None,
                     signatures: BTreeMap::new(),
                     companion_count: None,
                     deadline,
@@ -197,6 +210,10 @@ impl Correlator {
             } else {
                 self.stats.duplicate_signatures += 1;
             }
+        } else if is_preliminary {
+            if let Some(previous) = p.preliminary.replace(record) {
+                out.push(Group::alone(previous));
+            }
         } else if let Some(previous) = p.decision.replace(record) {
             // A second decision cannot own signatures already attributed to the first.
             out.push(Group {
@@ -204,6 +221,11 @@ impl Correlator {
                 signatures: std::mem::take(&mut p.signatures).into_values().collect(),
                 incomplete: true,
             });
+            p.companion_count = None;
+        } else if p.preliminary.take().is_some() {
+            // The signatures so far came with the preliminary record. The
+            // decision repeats them.
+            p.signatures.clear();
             p.companion_count = None;
         }
         if let Some(decision) = p.decision.as_ref() {
@@ -228,7 +250,8 @@ impl Correlator {
                 break;
             }
             if let Some(g) = self.release(activity) {
-                self.stats.timed_out += 1;
+                // A preliminary record that stands alone is complete.
+                self.stats.timed_out += u64::from(g.incomplete);
                 out.push(g);
             }
         }
@@ -251,13 +274,20 @@ impl Correlator {
     fn release(&mut self, activity: Guid) -> Option<Group> {
         let p = self.pending.remove(&activity)?;
         self.order.remove(&(p.deadline, activity));
-        match p.decision {
-            Some(record) => Some(Group {
+        match (p.decision, p.preliminary) {
+            (Some(record), _) => Some(Group {
                 record,
                 signatures: p.signatures.into_values().collect(),
                 incomplete: true,
             }),
-            None => {
+            // No decision came: the record stands for itself, with its own
+            // signatures.
+            (None, Some(record)) => Some(Group {
+                record,
+                signatures: p.signatures.into_values().collect(),
+                incomplete: false,
+            }),
+            (None, None) => {
                 self.stats.orphan_signatures = self
                     .stats
                     .orphan_signatures
@@ -407,6 +437,28 @@ mod tests {
                 && c.pending() == 0
         );
         assert!(format!("{c:?}").contains("Correlator"));
+    }
+
+    /// The order a Windows Server 2025 machine wrote a block in.
+    #[test]
+    fn the_record_before_a_block_is_not_a_second_block() {
+        let mut c = c();
+        assert!(c.push(rec(3033, Some(1), &[]), 0).is_empty());
+        assert!(c.push(sig(1, "0", "0"), 1).is_empty());
+        assert!(c.push(rec(3077, Some(1), &[]), 2).is_empty());
+        let out = c.push(sig(1, "0", "0"), 3);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].record.event_id == 3077 && !out[0].incomplete);
+        assert_eq!((c.pending(), c.stats()), (0, CorrelatorStats::default()));
+
+        // Without a decision it is reported itself, after the wait.
+        c.push(rec(3033, Some(2), &[]), 10);
+        c.push(sig(2, "0", "0"), 11);
+        let out = c.expire(10 + DEFAULT_WAIT);
+        assert!(out.len() == 1 && out[0].record.event_id == 3033 && !out[0].incomplete);
+        // With no activity nothing can follow it.
+        assert_eq!(c.push(rec(3033, None, &[]), 20 + DEFAULT_WAIT).len(), 1);
+        assert_eq!(c.stats(), CorrelatorStats::default());
     }
 
     #[test]

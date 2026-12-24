@@ -679,6 +679,18 @@ fn with_events(
     );
     selftest_probe.spool_dir = spool_dir;
     #[cfg(windows)]
+    let native_parts = monitor_os.then(|| {
+        (
+            events.native_rules(),
+            events.intake(),
+            Arc::clone(&cache),
+            Arc::clone(&mode_controller),
+            config.subscribe(),
+        )
+    });
+    #[cfg(windows)]
+    let mut comms_status = None;
+    #[cfg(windows)]
     let mut on_cache_flush = None;
     #[cfg(windows)]
     let monitor = monitor_os.then(|| {
@@ -687,6 +699,7 @@ fn with_events(
             Arc::clone(&cache),
             Arc::clone(&mode_controller),
             events.engine_decision_feed(),
+            events.native_rules(),
             Arc::clone(&inventory),
             resources.exclusions(),
         );
@@ -907,11 +920,41 @@ fn with_events(
             {
                 admin_comms_status = Some(comms.status_handle());
             }
+            #[cfg(windows)]
+            {
+                comms_status = Some(comms.status_handle());
+            }
             subsystems.push(Arc::new(comms));
         }
         Ok(None) => {}
         Err(e) => {
             tracing::error!(error = %e, "server communication is misconfigured; it stays off")
+        }
+    }
+    // Enforcement by the OS's own code integrity policy (ADR 0002).
+    #[cfg(windows)]
+    if let (Some((rules, intake, cache, mode, config)), Some(dir)) = (native_parts, &data_dir) {
+        let clock = Arc::new(SystemClock);
+        let sources = crate::native::subsystem::Sources {
+            identifier: Arc::new(
+                crate::telemetry::eval::FsFileIdentifier::new(clock.clone())
+                    .with_policy_cache(Arc::clone(&cache)),
+            ),
+            cache,
+            mode,
+            files: inventory.files(),
+            config,
+            rules,
+            comms: comms_status,
+            intake,
+            clock,
+            data_dir: dir.clone(),
+        };
+        match crate::native::windows::subsystem(sources) {
+            Ok(subsystem) => subsystems.push(subsystem),
+            Err(e) => {
+                tracing::error!(error = %e, "the OS-native policy cannot be managed; nothing is enforced")
+            }
         }
     }
     #[cfg(any(windows, test))]

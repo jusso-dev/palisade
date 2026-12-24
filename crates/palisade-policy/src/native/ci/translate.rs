@@ -1640,6 +1640,12 @@ fn attach_signer_to_scenarios(
                     });
             }
         }
+        // For user-mode code the kernel accepts a certificate of the OS vendor
+        // or one listed here. Without this it refuses the file before it looks
+        // at the scenario (3089 with verification error 18).
+        if !is_deny && sc == SCENARIO_USER && !policy.ci_signers.iter().any(|id| id == signer_id) {
+            policy.ci_signers.push(signer_id.to_owned());
+        }
     }
 }
 
@@ -4600,6 +4606,9 @@ mod tests {
             .collect();
         refs.sort_unstable();
         assert_eq!(refs, [1, 2]);
+        // The kernel has to know the allowed one as a user-mode code signer.
+        let allowed = ci.signers.iter().find(|s| s.file_attrib_refs.len() == 2);
+        assert_eq!(ci.ci_signers, [allowed.unwrap().id.clone()]);
     }
 
     #[test]

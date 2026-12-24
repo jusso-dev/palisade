@@ -84,6 +84,18 @@ pub const OS_WINDOWS_SIGNER_CN: &str = "Microsoft Windows";
 /// Common Name substring identifying OS vendor corporate signing certificates (#91).
 pub const OS_VENDOR_SIGNER_CN: &str = "Microsoft Corporation";
 
+/// TBS hash of the certificate authority that signs OS store applications.
+pub const OS_STORE_PCA_TBS: &str =
+    "FC9EDE3DCCA09186B2D3BF9B738A2050CB1A554DA2DCADB55F3F72EE17721378";
+
+/// The separate tool that activates a policy on OS builds without
+/// [`OS_POLICY_TOOL_EXE`].
+pub const OS_POLICY_REFRESH_EXE: &str = "RefreshPolicy.exe";
+
+/// TBS hash of the certificate authority that signs [`OS_POLICY_REFRESH_EXE`].
+pub const OS_POLICY_REFRESH_PCA_TBS: &str =
+    "F6F717A43AD9ABDDC8CEFDDE1C505462535E7D1307E630F9544A2D14FE8BF26E";
+
 /// Per-user and per-machine office suite policy root, relative to the hive (#101).
 pub const OFFICE_POLICY_ROOT: &str = r"Software\Policies\Microsoft\Office";
 

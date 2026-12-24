@@ -159,6 +159,26 @@ mod mirror {
     }
 
     #[test]
+    fn a_decision_from_the_os_log_is_mirrored_once() {
+        let (tx, sequences) = mpsc::channel();
+        let mut pipeline = pipeline(&MemoryStorage::default()).with_local_sink(Arc::new(Sink {
+            sequences: tx,
+            flush_gate: None,
+        }));
+        let record = pipeline
+            .prepare_native(exec(Outcome::Blocked, 1, r"C:\Apps\a.exe"), 0)
+            .unwrap()
+            .unwrap();
+        assert!(pipeline.commit_native(record.clone()).unwrap());
+        let written = sequences.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(written, record.seq);
+        // The journal commits again after a crash; the record is already there.
+        assert!(pipeline.commit_native(record).unwrap());
+        drop(pipeline);
+        assert!(sequences.recv_timeout(Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
     fn queued_records_follow_original_sink_and_overflow_only_affects_mirror() {
         let Stalled {
             mut pipeline,

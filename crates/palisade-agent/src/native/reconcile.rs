@@ -40,6 +40,11 @@ pub struct ObservedPolicy {
     pub raw_sha256: String,
     /// OS activation status code (`0` = OK).
     pub status: u32,
+    /// True if the policy file says Palisade made it ([`is_marked`]).
+    ///
+    /// [`is_marked`]: crate::native::compile::is_marked
+    #[serde(default)]
+    pub is_owned: bool,
 }
 
 /// Complete endpoint snapshot of active OS-native policies (#89).
@@ -286,6 +291,7 @@ mod tests {
                     is_effective: true,
                     raw_sha256: raw_sha.clone(),
                     status: 0,
+                    is_owned: false,
                 },
                 ObservedPolicy {
                     policy_id: inbox,
@@ -300,6 +306,7 @@ mod tests {
                     is_effective: true,
                     raw_sha256: String::new(),
                     status: 0,
+                    is_owned: false,
                 },
                 ObservedPolicy {
                     policy_id: foreign,
@@ -314,6 +321,7 @@ mod tests {
                     is_effective: true,
                     raw_sha256: String::new(),
                     status: 0,
+                    is_owned: false,
                 },
             ],
             vec![],

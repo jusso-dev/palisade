@@ -60,6 +60,7 @@ proptest! {
     ) {
         let pairing = Pairing {
             decisions: &[3077],
+            preliminary: &[],
             signature: 3089,
             count_field: "TotalSignatureCount",
         };

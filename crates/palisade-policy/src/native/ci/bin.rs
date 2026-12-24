@@ -2,7 +2,7 @@
 //! and policy fingerprint inspector (#84).
 //!
 //! Implements the little-endian reverse-engineered binary layout for format
-//! versions 1 through 8, including optional ASN.1 DER PKCS#7 SignedData
+//! versions 1 through 9, including optional ASN.1 DER PKCS#7 SignedData
 //! unwrapping (pure Rust, `#![forbid(unsafe_code)]`, bounded allocations).
 
 #![forbid(unsafe_code)]
@@ -42,7 +42,7 @@ pub const MAX_FIELD_BYTES: usize = 4 * 1024 * 1024;
 const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 const TICKS_PER_SECOND: u64 = 10_000_000;
 
-/// Supported `.cip` binary format versions (`1..=8`).
+/// Supported `.cip` binary format versions (`1..=9`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum FormatVersion {
@@ -62,6 +62,9 @@ pub enum FormatVersion {
     V7 = 7,
     /// Version 8 (adds AppSettings).
     V8 = 8,
+    /// Version 9, which current OS converters write. It adds a counted
+    /// section that is empty in every policy without AppID tags.
+    V9 = 9,
 }
 
 impl FormatVersion {
@@ -77,11 +80,12 @@ impl FormatVersion {
             6 => Some(Self::V6),
             7 => Some(Self::V7),
             8 => Some(Self::V8),
+            9 => Some(Self::V9),
             _ => None,
         }
     }
 
-    /// Returns the numeric format version (`1..=8`).
+    /// Returns the numeric format version (`1..=9`).
     #[must_use]
     pub const fn as_i32(self) -> i32 {
         self as i32
@@ -163,7 +167,7 @@ impl std::error::Error for BinaryError {}
 /// `pal native ci inspect` and agent drift detection (#84).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyFingerprint {
-    /// Binary format version (`1..=8`).
+    /// Binary format version (`1..=9`).
     pub format_version: i32,
     /// `PolicyID` (multi-policy format) or `PolicyTypeID` (legacy single format).
     pub policy_id: Guid,
@@ -298,8 +302,9 @@ pub fn compile_cip_with_version(
         .enumerate()
         .map(|(i, e)| (e.id.as_str(), u32::try_from(i).unwrap_or(u32::MAX)))
         .collect();
-    let rule_idx: BTreeMap<&str, u32> = policy
-        .file_rules
+    let mut file_rules: Vec<&FileRule> = policy.file_rules.iter().collect();
+    file_rules.sort_by(|a, b| os_rule_order(a, b));
+    let rule_idx: BTreeMap<&str, u32> = file_rules
         .iter()
         .enumerate()
         .map(|(i, r)| (r.id.as_str(), u32::try_from(i).unwrap_or(u32::MAX)))
@@ -345,10 +350,10 @@ pub fn compile_cip_with_version(
     }
 
     // FileRules
-    for fr in &policy.file_rules {
+    for fr in &file_rules {
         w.write_i32(fr.kind.binary_type());
         w.write_string_utf16_padded(fr.file_name.as_deref().unwrap_or(""))?;
-        w.write_version_ex(fr.minimum_file_version.unwrap_or(VersionEx::ZERO));
+        w.write_version_ex(binary_minimum_version(fr));
         let hash_bytes = match &fr.hash {
             Some(h) if !h.is_empty() => hex_decode(h).map_err(|e| {
                 BinaryError::InvalidValue(format!("FileRule `{}` Hash: {e}", fr.id))
@@ -378,7 +383,7 @@ pub fn compile_cip_with_version(
         w.write_string_utf16_padded(s.cert_issuer.as_deref().unwrap_or(""))?;
         w.write_string_utf16_padded(s.cert_publisher.as_deref().unwrap_or(""))?;
         w.write_string_utf16_padded(s.cert_oem_id.as_deref().unwrap_or(""))?;
-        let fa_indices = resolve_indices(&s.file_attrib_refs, &rule_idx, "FileAttribRef")?;
+        let fa_indices = resolve_rule_indices(&s.file_attrib_refs, &rule_idx, "FileAttribRef")?;
         w.write_index_list(&fa_indices)?;
     }
 
@@ -442,7 +447,7 @@ pub fn compile_cip_with_version(
     // Tagged extension sections 3..=version
     if version >= FormatVersion::V3 {
         w.write_u32(3);
-        for fr in &policy.file_rules {
+        for fr in &file_rules {
             w.write_version_ex(fr.maximum_file_version.unwrap_or(VersionEx::ZERO));
             let expanded_ids = expand_app_ids(fr.app_ids.as_deref(), &macros_map);
             w.write_u32(to_u32_len(expanded_ids.len())?);
@@ -466,7 +471,7 @@ pub fn compile_cip_with_version(
 
     if version >= FormatVersion::V4 {
         w.write_u32(4);
-        for fr in &policy.file_rules {
+        for fr in &file_rules {
             w.write_string_utf16_padded(fr.internal_name.as_deref().unwrap_or(""))?;
             w.write_string_utf16_padded(fr.file_description.as_deref().unwrap_or(""))?;
             w.write_string_utf16_padded(fr.product_name.as_deref().unwrap_or(""))?;
@@ -475,7 +480,7 @@ pub fn compile_cip_with_version(
 
     if version >= FormatVersion::V5 {
         w.write_u32(5);
-        for fr in &policy.file_rules {
+        for fr in &file_rules {
             w.write_string_utf16_padded(fr.package_family_name.as_deref().unwrap_or(""))?;
             w.write_version_ex(fr.package_version.unwrap_or(VersionEx::ZERO));
         }
@@ -495,7 +500,7 @@ pub fn compile_cip_with_version(
 
     if version >= FormatVersion::V7 {
         w.write_u32(7);
-        for fr in &policy.file_rules {
+        for fr in &file_rules {
             w.write_string_utf16_padded(fr.file_path.as_deref().unwrap_or(""))?;
         }
     }
@@ -524,9 +529,57 @@ pub fn compile_cip_with_version(
         }
     }
 
+    if version >= FormatVersion::V9 {
+        w.write_u32(9);
+        w.write_u32(0);
+    }
+
     // Terminator tag = FormatVersion + 1
     w.write_u32(version.as_u32() + 1);
     Ok(w.buf)
+}
+
+/// The order the OS converter writes file rules in: denies, allows, then file
+/// attributes, and within each the hash rules first, sorted by hash. Code
+/// integrity looks rules up in this order, so a policy written in another may
+/// load and still miss some of its rules.
+fn os_rule_order(a: &FileRule, b: &FileRule) -> std::cmp::Ordering {
+    /// Rules with the attribute first, sorted by it.
+    fn present_first(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+        let key = |v: Option<&str>| {
+            let v = v.unwrap_or("").to_lowercase();
+            (v.is_empty(), v)
+        };
+        key(a).cmp(&key(b))
+    }
+    let name = |r: &FileRule| r.file_name.as_deref().unwrap_or("").to_lowercase();
+    a.kind
+        .binary_type()
+        .cmp(&b.kind.binary_type())
+        .then_with(|| name(a).cmp(&name(b)))
+        .then_with(|| present_first(a.hash.as_deref(), b.hash.as_deref()))
+        .then_with(|| present_first(a.file_path.as_deref(), b.file_path.as_deref()))
+        .then_with(|| {
+            present_first(
+                a.package_family_name.as_deref(),
+                b.package_family_name.as_deref(),
+            )
+        })
+        .then_with(|| present_first(a.product_name.as_deref(), b.product_name.as_deref()))
+        .then_with(|| present_first(a.file_description.as_deref(), b.file_description.as_deref()))
+        .then_with(|| present_first(a.internal_name.as_deref(), b.internal_name.as_deref()))
+}
+
+/// The minimum version written for `rule`. A deny with only a minimum covers
+/// versions up to it, so one with no version at all covers every version only
+/// if it is written as the highest.
+fn binary_minimum_version(rule: &FileRule) -> VersionEx {
+    let open_deny = rule.kind == FileRuleKind::Deny && rule.maximum_file_version.is_none();
+    rule.minimum_file_version.unwrap_or(if open_deny {
+        VersionEx::MAX
+    } else {
+        VersionEx::ZERO
+    })
 }
 
 /// Decompiles a raw `.cip` or PKCS#7-signed `.p7b` / `.cip` binary into a
@@ -913,9 +966,30 @@ fn decompile_with_fingerprint(bytes: &[u8]) -> Result<(CiPolicy, PolicyFingerpri
         }
     }
 
+    // Version 9's section is only understood while it is empty. One with
+    // entries is kept, unread, with what follows it.
+    let mut read_to_end = false;
+    if version >= FormatVersion::V9 {
+        let tag = r.read_u32()?;
+        if tag != 9 {
+            return Err(BinaryError::InvalidTag {
+                expected: 9,
+                found: tag,
+            });
+        }
+        let rest = r.rest();
+        if r.read_count("Version9Entries")? > 0 {
+            opaque_bin_sections.push(OpaqueBinarySection {
+                tag,
+                bytes: rest.to_vec(),
+            });
+            read_to_end = true;
+        }
+    }
+
     // Terminator tag or opaque trailing section preservation
     let expected_end = version.as_u32() + 1;
-    if r.remaining() >= 4 {
+    if !read_to_end && r.remaining() >= 4 {
         let end_tag = r.read_u32()?;
         if end_tag != expected_end {
             // Preserve unknown trailing section as opaque bytes rather than crashing.
@@ -1041,7 +1115,10 @@ impl ByteWriter {
     }
 
     fn write_string_utf16_padded(&mut self, s: &str) -> Result<(), BinaryError> {
+        // The terminator follows an empty string too: the OS refuses a policy
+        // without it.
         if s.is_empty() {
+            self.write_u32(0);
             self.write_u32(0);
             return Ok(());
         }
@@ -1156,6 +1233,7 @@ impl<'a> ByteReader<'a> {
     fn read_string_utf16_padded(&mut self) -> Result<String, BinaryError> {
         let byte_len = self.read_u32()? as usize;
         if byte_len == 0 {
+            let _ = self.read_u32()?;
             return Ok(String::new());
         }
         if byte_len > MAX_FIELD_BYTES {
@@ -1227,6 +1305,17 @@ fn resolve_indices(
     Ok(out)
 }
 
+/// The indices of file rules, ascending, as the OS converter writes them.
+fn resolve_rule_indices(
+    ids: &[String],
+    table: &BTreeMap<&str, u32>,
+    kind: &str,
+) -> Result<Vec<u32>, BinaryError> {
+    let mut out = resolve_indices(ids, table, kind)?;
+    out.sort_unstable();
+    Ok(out)
+}
+
 fn map_signer_indices(
     indices: &[u32],
     signers: &[Signer],
@@ -1254,7 +1343,7 @@ fn write_signer_set_bin(
             BinaryError::IndexOutOfRange(format!("AllowedSigner `{}`", a.signer_id))
         })?;
         w.write_u32(sid);
-        let exs = resolve_indices(&a.except_deny_rules, rule_idx, "ExceptDenyRule")?;
+        let exs = resolve_rule_indices(&a.except_deny_rules, rule_idx, "ExceptDenyRule")?;
         w.write_index_list(&exs)?;
     }
 
@@ -1264,11 +1353,11 @@ fn write_signer_set_bin(
             BinaryError::IndexOutOfRange(format!("DeniedSigner `{}`", d.signer_id))
         })?;
         w.write_u32(sid);
-        let exs = resolve_indices(&d.except_allow_rules, rule_idx, "ExceptAllowRule")?;
+        let exs = resolve_rule_indices(&d.except_allow_rules, rule_idx, "ExceptAllowRule")?;
         w.write_index_list(&exs)?;
     }
 
-    let frs = resolve_indices(&set.file_rules_ref, rule_idx, "FileRuleRef")?;
+    let frs = resolve_rule_indices(&set.file_rules_ref, rule_idx, "FileRuleRef")?;
     w.write_index_list(&frs)?;
     Ok(())
 }
@@ -1643,15 +1732,15 @@ mod tests {
         assert_eq!(dec.ekus.len(), p.ekus.len());
         assert_eq!(dec.file_rules.len(), p.file_rules.len());
         assert_eq!(dec.signers.len(), p.signers.len());
-        assert_eq!(dec.file_rules[0].app_ids.as_deref(), Some("host.exe"));
+        // The binary holds them in the OS's order, not the policy's.
+        let app_ids = dec.file_rules.iter().find_map(|r| r.app_ids.as_deref());
+        assert_eq!(app_ids, Some("host.exe"));
         assert_eq!(
             dec.signers[0].sign_time_after.as_deref(),
             Some("2025-06-15T12:30:45Z")
         );
-        assert_eq!(
-            dec.file_rules[1].file_path.as_deref(),
-            Some("%PROGRAMFILES%\\Acme\\*")
-        );
+        let path = dec.file_rules.iter().find_map(|r| r.file_path.as_deref());
+        assert_eq!(path, Some("%PROGRAMFILES%\\Acme\\*"));
         assert_eq!(dec.app_settings, p.app_settings);
 
         // Wrapped in PKCS#7 SignedData
@@ -1703,13 +1792,13 @@ mod tests {
     #[test]
     fn bin_covers_format_versions_legacy_features_errors_and_display() {
         // FormatVersion conversions
-        for v in 1..=8 {
+        for v in 1..=9 {
             let fv = FormatVersion::from_i32(v).unwrap();
             assert_eq!(fv.as_i32(), v);
             assert_eq!(fv.as_u32(), u32::try_from(v).unwrap());
         }
         assert_eq!(FormatVersion::from_i32(0), None);
-        assert_eq!(FormatVersion::from_i32(9), None);
+        assert_eq!(FormatVersion::from_i32(10), None);
 
         // select_format_version across V2..=V8
         let mut p = CiPolicy::new_single_legacy("SelTest");

@@ -14,11 +14,11 @@ mod pe;
 #[path = "../../../tests/support/mod.rs"]
 mod support;
 
-fn fixture(name: &str) -> Vec<u8> {
+pub(crate) fn fixture(name: &str) -> Vec<u8> {
     support::fileid_fixture(&format!("timestamp/{name}"))
 }
 
-fn timestamped_pe() -> Vec<u8> {
+pub(crate) fn timestamped_pe() -> Vec<u8> {
     let cms = fixture("leaf-rfc3161.p7");
     let length = cms.len() + 8;
     let mut entry = u32::try_from(length).unwrap().to_le_bytes().to_vec();

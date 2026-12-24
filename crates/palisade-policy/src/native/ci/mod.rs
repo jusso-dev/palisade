@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod baseline;
 pub mod bin;
 pub mod blocklist;
 pub mod build_host;

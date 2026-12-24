@@ -187,6 +187,16 @@ pub fn run_deregister_uninstall() -> std::process::ExitCode {
         now,
         DEREGISTER_TIMEOUT,
     ));
+    // An enforcing policy must not outlive the agent that manages it. If it
+    // cannot be removed the uninstall stops, while the agent is still there.
+    if outcome != DeregisterOutcome::Unauthorized
+        && let Err(e) = crate::native::windows::remove_for_uninstall(&data_dir)
+    {
+        eprintln!(
+            "palisade-agent: cannot remove the OS-native policy, so the uninstall stops: {e}"
+        );
+        return ExitCode::FAILURE;
+    }
     match outcome {
         DeregisterOutcome::NotEnrolled => {
             restore_eventlog_channels(&data_dir);

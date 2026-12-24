@@ -1,10 +1,11 @@
-//! Enforcement bridge seam for M2+ kernel/minifilter integration (#56).
+//! Enforcement bridge seam for the kernel driver (#8, #56).
 //!
-//! In M1 (Audit & Inventory), the agent operates in audit-only mode: execution
-//! telemetry is evaluated against the cached policy for logging and learning
-//! without blocking processes in kernel mode. [`EnforcementBridge`] defines the
-//! stable trait boundary where M2's kernel driver / native enforcement backend
-//! plugs in without changing the service host or subsystem supervision model.
+//! The OS-native code integrity policy enforces today ([`crate::native`]): the
+//! kernel applies it, and the agent only deploys it. [`EnforcementBridge`] is
+//! where a driver of Palisade's own would ask the agent about what that policy
+//! cannot express, such as the parent process or the command line, without
+//! changes to the service host or the supervision model. Until then the
+//! bridge only audits.
 
 #![forbid(unsafe_code)]
 
@@ -55,7 +56,7 @@ pub trait EnforcementBridge: Send + Sync + std::fmt::Debug {
     fn on_policy_activated(&self, version: u64, mode: Mode);
 }
 
-/// Default M1 audit-only [`EnforcementBridge`]: records policy activations and
+/// Default audit-only [`EnforcementBridge`]: records policy activations and
 /// never blocks execution.
 #[derive(Debug, Default)]
 pub struct AuditOnlyEnforcementBridge {

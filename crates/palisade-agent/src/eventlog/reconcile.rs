@@ -20,7 +20,6 @@ pub(super) fn guid(value: &str) -> io::Result<Guid> {
         .parse()
         .map_err(io::Error::other)
 }
-const TOOL_LIMIT: usize = 1 << 20;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -37,27 +36,8 @@ struct ToolPolicy {
     name: Option<String>,
 }
 fn active_list(raw: &[u8]) -> io::Result<Listing> {
-    if raw.len() > TOOL_LIMIT {
-        return Err(io::Error::other("native policy list exceeds size limit"));
-    }
-    let decoded;
-    let text = if raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(b"{\0") {
-        let raw = raw.strip_prefix(&[0xff, 0xfe]).unwrap_or(raw);
-        let (pairs, tail) = raw.as_chunks::<2>();
-        if !tail.is_empty() {
-            return Err(io::Error::other("incomplete policy list encoding"));
-        }
-        let words = pairs
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect::<Vec<_>>();
-        decoded = String::from_utf16(&words).map_err(io::Error::other)?;
-        decoded.as_bytes()
-    } else {
-        raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw)
-    };
-    let list: ToolListing = serde_json::from_slice(text).map_err(io::Error::other)?;
+    let text = crate::native::tool::decode_output(raw)?;
+    let list: ToolListing = serde_json::from_str(&text).map_err(io::Error::other)?;
     if list.policies.len() > MAX_POLICIES {
         return Err(io::Error::other("excess native policy list entries"));
     }
@@ -134,6 +114,7 @@ pub(crate) mod windows {
     use super::*;
     use crate::comms::events::LiveEventUploader;
     use crate::eventlog::journal::Journal;
+    use crate::native::tool::TOOL_OUTPUT_LIMIT as TOOL_LIMIT;
     use crate::pipeline::{core::EventOwner, upload::Uploader};
     use std::path::PathBuf;
     use std::process::Stdio;

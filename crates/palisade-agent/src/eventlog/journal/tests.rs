@@ -6,7 +6,7 @@ use crate::pipeline::{
     intake,
     segment::Class,
     spool::{SegmentSpool, SpoolLimits},
-    storage::FileStorage,
+    storage::{FileStorage, MemoryStorage},
 };
 use crate::policy_cache::MemoryProtector;
 
@@ -201,6 +201,64 @@ fn restart_after_segment_sync_replays_one_copy_of_each_original_owner_and_chain(
     assert_eq!(j.bookmark(CHANNEL).unwrap().as_deref(), Some("m100"));
 }
 
+/// The pipeline adds events of its own, such as the chain reset at enrolment,
+/// so one can follow a record the journal could not yet forget.
+#[test]
+fn an_event_after_a_stored_record_does_not_block_the_journal() {
+    let files = Files::new();
+    let mut j = files.journal();
+    let mut pipe = files.pipeline();
+    let stored = |pipe: &mut Pipeline| {
+        let mut events = Class::ALL
+            .iter()
+            .flat_map(|c| pipe.spool_mut().pending(*c, None, 200, usize::MAX).unwrap())
+            .map(|r| Event::from_json(std::str::from_utf8(&r.payload).unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        events.sort_by_key(|e| e.seq);
+        assert!(chain::verify(None, &events));
+        events
+            .iter()
+            .filter_map(|e| e.source.as_ref()?.record_id)
+            .collect::<Vec<_>>()
+    };
+    let other = || {
+        crate::pipeline::testing::event(
+            palisade_proto::events::EventType::AgentStarted,
+            palisade_proto::events::Outcome::Info,
+            1,
+        )
+    };
+
+    // Stored, but the journal could not remove its row.
+    j.capture(&frame(&xml(1), "m1", owner(1))).unwrap();
+    j.db.execute_batch("CREATE TRIGGER busy BEFORE DELETE ON outbox BEGIN SELECT RAISE(ABORT,'injected busy journal'); END;").unwrap();
+    assert!(run(&mut j, &mut pipe).is_err());
+    j.db.execute_batch("DROP TRIGGER busy").unwrap();
+    pipe.submit_captured(other(), 300);
+    run(&mut j, &mut pipe).unwrap();
+    assert_eq!(rows(&j, "outbox"), 0);
+    assert_eq!(stored(&mut pipe), [1]);
+
+    // Prepared for a spool that was lost: its number belongs to another event.
+    j.capture(&frame(&xml(2), "m2", owner(1))).unwrap();
+    j.db.execute_batch("CREATE TRIGGER busy BEFORE DELETE ON outbox BEGIN SELECT RAISE(ABORT,'injected busy journal'); END;").unwrap();
+    let (spool, recovery) =
+        SegmentSpool::open(MemoryStorage::default(), SpoolLimits::default()).unwrap();
+    let mut lost = Pipeline::new(
+        Identity::unenrolled(),
+        PipelineSettings::default(),
+        Box::new(spool),
+        &recovery,
+        [1; 4],
+    );
+    assert!(run(&mut j, &mut lost).is_err());
+    j.db.execute_batch("DROP TRIGGER busy").unwrap();
+    pipe.submit_captured(other(), 400);
+    run(&mut j, &mut pipe).unwrap();
+    assert_eq!(rows(&j, "outbox"), 0);
+    assert_eq!(stored(&mut pipe), [1, 2]);
+}
+
 #[test]
 fn a_decision_survives_restart_until_its_zero_signature_companion_arrives() {
     const CI: &str = "X-Windows-CodeIntegrity/Operational";
@@ -210,24 +268,36 @@ fn a_decision_survives_restart_until_its_zero_signature_companion_arrives() {
         )
     };
     let sha = "1".repeat(64);
+    // As the OS writes a decision: the signing level the file missed comes
+    // first, with the same signature record. It is not a second decision.
+    let level = make(
+        3033,
+        1,
+        r#"<Data Name="FileNameBuffer">C:\sample.exe</Data>"#,
+    );
+    let unsigned = r#"<Data Name="TotalSignatureCount">0</Data><Data Name="Signature">0</Data>"#;
+    let level_signature = make(3089, 2, unsigned);
     let decision = make(
         3076,
-        1,
+        3,
         &format!(
             r#"<Data Name="File Name">C:\sample.exe</Data><Data Name="SI Signing Scenario">1</Data><Data Name="SHA256 Flat Hash">{sha}</Data>"#
         ),
     );
-    let signature = make(
-        3089,
-        2,
-        r#"<Data Name="TotalSignatureCount">0</Data><Data Name="Signature">0</Data>"#,
-    );
+    let signature = make(3089, 4, unsigned);
     let files = Files::new();
     let mut journal = files.journal();
-    let mut first = frame(&decision, "first", owner(1));
+    let mut first = frame(&level, "level", owner(1));
     first.channel = CI;
-    journal.capture(&first).unwrap();
-    assert!(journal.next_group(first.received + 1).unwrap().is_none());
+    for (xml, mark) in [
+        (&level, "level"),
+        (&level_signature, "level signature"),
+        (&decision, "first"),
+    ] {
+        (first.xml, first.bookmark) = (Ok(xml.as_str()), mark);
+        journal.capture(&first).unwrap();
+        assert!(journal.next_group(first.received + 1).unwrap().is_none());
+    }
     drop(journal);
     let mut journal = files.journal();
     let mut next = frame(&signature, "next", owner(1));
@@ -251,6 +321,7 @@ fn a_decision_survives_restart_until_its_zero_signature_companion_arrives() {
         .pending(Class::Audit, None, 2, usize::MAX)
         .unwrap();
     assert_eq!(audit.len(), 1);
+    assert_eq!(pipe.spool_mut().head().map(|h| h.0), Some(0), "one event");
     let event = Event::from_json(std::str::from_utf8(&audit[0].payload).unwrap()).unwrap();
     assert_eq!(event.file.unwrap().hashes.sha256.unwrap().to_string(), sha);
     assert!(

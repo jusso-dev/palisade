@@ -22,6 +22,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --seal-image
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token> | --unlock-downgrade=<token>
        palisade-agent --deregister-uninstall | --purge-data
+       palisade-agent --remove-native-policy
        palisade-agent --status [--json] | --show-config [--json] [--config <path>]
        palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config <path>]
@@ -72,6 +73,11 @@ Modes:
   --purge-data       Run by the installer, as SYSTEM, on uninstall when
                      KEEPDATA=1 is not set: remove %ProgramData%\\Palisade
                      contents without traversing symlinks. Windows only.
+  --remove-native-policy
+                     Windows, as an administrator: remove every OS-native
+                     policy Palisade deployed, and no other. Works while
+                     the service is stopped; a running one deploys its
+                     policy again unless policy.native is off.
   --status           Print the agent's health from its last check (every
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
@@ -143,6 +149,8 @@ pub enum Mode {
     DeregisterUninstall,
     /// Purge `%ProgramData%\Palisade` on uninstall when `KEEPDATA` is not `1` (Windows).
     PurgeData,
+    /// Remove the OS-native policies Palisade deployed (Windows).
+    RemoveNativePolicy,
     /// Print the health snapshot (#67).
     Status,
     /// Read aggregate inventory counts without opening the service writer.
@@ -403,6 +411,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--seal-image") => set_mode(&mut mode, Mode::SealImage)?,
             Some("--deregister-uninstall") => set_mode(&mut mode, Mode::DeregisterUninstall)?,
             Some("--purge-data") => set_mode(&mut mode, Mode::PurgeData)?,
+            Some("--remove-native-policy") => set_mode(&mut mode, Mode::RemoveNativePolicy)?,
             Some("--import-config") => {
                 set_mode(&mut mode, Mode::ImportConfig)?;
                 set_path(&mut bundle, "--import-config", args.next())?;
@@ -630,6 +639,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
                 | Mode::ImportConfig
                 | Mode::DeregisterUninstall
                 | Mode::PurgeData
+                | Mode::RemoveNativePolicy
         )
     {
         return Err(CliError::WrongMode("--config"));
@@ -1165,12 +1175,17 @@ mod tests {
             parse_strs(&["--purge-data"]).unwrap(),
             only(Mode::PurgeData)
         );
+        assert_eq!(
+            parse_strs(&["--remove-native-policy"]).unwrap(),
+            only(Mode::RemoveNativePolicy)
+        );
         for flag in [
             "--stash-proxy-auth",
             "--unlock-downgrade",
             "--import-config",
             "--deregister-uninstall",
             "--purge-data",
+            "--remove-native-policy",
             "--relay",
         ] {
             assert!(USAGE.contains(flag), "USAGE missing {flag}");

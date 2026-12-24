@@ -88,6 +88,7 @@ impl Collection {
         config: crate::config::EventLogConfig,
         uploader: Arc<dyn Uploader>,
         intake: Intake,
+        native_rules: Arc<crate::native::events::NativeRules>,
     ) -> io::Result<Self> {
         let state_path = path.with_file_name("channel-state.json");
         Self::apply_channel_config(&state_path, &config);
@@ -98,7 +99,8 @@ impl Collection {
         let tamper_sink = Arc::new(crate::pipeline::intake::TamperPipelineSink::new(intake));
         let mut ingest = Ingest::new()
             .map_err(io::Error::other)?
-            .with_tamper_sink(tamper_sink);
+            .with_tamper_sink(tamper_sink)
+            .with_native_rules(native_rules);
         ingest.set_keep_os_duplicates(config.keep_os_duplicates);
         Ok(Self {
             state_path,
@@ -320,6 +322,7 @@ pub(crate) struct Runtime {
     process_tree:
         Arc<std::sync::OnceLock<Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>>>,
     decision_feed: Arc<EngineDecisionFeed>,
+    native_rules: Arc<crate::native::events::NativeRules>,
     inner: Option<Collection>,
     next: Instant,
     status: Option<String>,
@@ -334,6 +337,7 @@ impl Runtime {
             std::sync::OnceLock<Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>>,
         >,
         decision_feed: Arc<EngineDecisionFeed>,
+        native_rules: Arc<crate::native::events::NativeRules>,
     ) -> Self {
         Self {
             config,
@@ -342,6 +346,7 @@ impl Runtime {
             intake,
             process_tree,
             decision_feed,
+            native_rules,
             inner: None,
             next: Instant::now(),
             status: None,
@@ -375,6 +380,7 @@ impl Runtime {
                 settings,
                 Arc::clone(&self.uploader),
                 self.intake.clone(),
+                Arc::clone(&self.native_rules),
             )?);
         }
         let c = self
@@ -452,6 +458,7 @@ mod tests {
             },
             Arc::new(LiveEventUploader::new()),
             intake,
+            Arc::default(),
         )
         .unwrap();
         let prefix = format!("Palisade-{}-Missing", std::process::id());
