@@ -789,6 +789,8 @@ impl Probe for WindowsProbe {
             battery_pct: r.battery_pct,
             interactive_idle: r.interactive_idle,
             presentation: r.presentation,
+            // The resource subsystem knows; the OS does not.
+            first_scan: false,
         }
     }
 }
