@@ -12,8 +12,10 @@ use axum::response::{IntoResponse, Redirect, Response};
 use palisade_console::html::url_encode;
 use palisade_console::pages::approvals::ApprovalsSection;
 use palisade_console::pages::computers::{
-    AssignmentRuleRow, ComputerDetailTab, ComputerDetailView, EffectiveRuleEntry, GroupTreeNode,
-    render_computer_detail_page, render_groups_and_assignment_page,
+    AssignmentRuleRow, ComputerDetailTab, ComputerDetailView, DeviceFacts, EffectiveRuleEntry,
+    EnrolmentCodeRow, EnrolmentView, GroupDetailView, GroupPolicyRow, GroupTreeNode,
+    render_computer_detail_page, render_enrolment_page, render_group_detail_page,
+    render_groups_and_assignment_page,
 };
 use palisade_console::pages::events::{
     AdminAuditRow, EventDetailView, SavedSearchRow, render_admin_audit_page,
@@ -32,6 +34,7 @@ use palisade_console::pages::search::{SearchHit, render_catalogue_page, render_s
 use palisade_console::shell::Breadcrumb;
 use palisade_policy::model::Timestamp as PolicyTimestamp;
 use palisade_policy::static_lint::{LintConfig, LintContext, lint_policy};
+use palisade_proto::events::TenantId;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -46,7 +49,7 @@ use crate::mgmt::audit::{
 };
 use crate::mgmt::auth::{CSRF_HEADER_NAME, Principal};
 use crate::mgmt::deploy::{DeploymentState, PolicyDeployment, RingState};
-use crate::mgmt::groups::ComputerGroup;
+use crate::mgmt::groups::{ComputerGroup, EnforcementMode};
 use crate::mgmt::policy_lifecycle::{PolicyRule, RuleGroup};
 use crate::mgmt::pql::{self, PqlDomain, StatsBucket};
 use crate::mgmt::rbac::{PermSet, ResourceRef};
@@ -576,7 +579,32 @@ pub(super) async fn console_computer_detail(
         .count();
     let groups = group_names(&state, tid);
     let activity = reports::host_activity(&state, &principal);
+    let device = computer.device.as_ref().map(|d| {
+        let version = |v: Option<i64>| v.map_or_else(|| "none".to_owned(), |v| v.to_string());
+        DeviceFacts {
+            enrolled_at: d.enrolled_at.clone(),
+            health: d
+                .health
+                .clone()
+                .unwrap_or_else(|| "Not reported".to_owned()),
+            health_reasons: d.health_reasons.clone(),
+            policy_versions: if d.policy_current {
+                format!("{}, up to date", version(d.policy_version))
+            } else {
+                format!(
+                    "{}, should be {}",
+                    version(d.policy_version),
+                    version(d.desired_policy_version)
+                )
+            },
+            placement: computer.assignment_reason.clone(),
+            quarantined: d.quarantined,
+            groups: movable_groups(&state, tid),
+            group_id: computer.primary_group_id.clone(),
+        }
+    });
     let view = ComputerDetailView {
+        device,
         computer: computer_row(&ctx.active_tenant_name, computer, &groups, &activity),
         active_tab,
         clock_skew: "Not reported".to_owned(),
@@ -591,6 +619,205 @@ pub(super) async fn console_computer_detail(
         records,
     };
     html_response(StatusCode::OK, render_computer_detail_page(&ctx, &view))
+}
+
+/// Groups that can hold computers: `(ID, name)`, by name.
+fn movable_groups(state: &MgmtState, tid: &str) -> Vec<(String, String)> {
+    let mut groups: Vec<(String, String)> = state
+        .groups
+        .list_groups(tid)
+        .into_iter()
+        .filter(|g| !g.staging_only)
+        .map(|g| (g.id, g.name))
+        .collect();
+    groups.sort_by(|a, b| a.1.cmp(&b.1));
+    groups
+}
+
+const fn mode_name(mode: EnforcementMode) -> &'static str {
+    match mode {
+        EnforcementMode::PassThrough => "pass_through",
+        EnforcementMode::Audit => "audit",
+        EnforcementMode::Enforce => "enforce",
+    }
+}
+
+pub(super) async fn console_group_detail(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    RawQuery(raw_q): RawQuery,
+) -> Response {
+    let path = format!("/computers/groups/{}", url_encode(&id));
+    let principal =
+        match require_console_page(&state, &headers, &path, raw_q.as_deref(), "group.view").await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+    let tid = &principal.acting_tenant;
+    let Some(group) = state.groups.get_group(tid, &id) else {
+        return not_found(&state, &headers, "group");
+    };
+    let ctx = build_console_context(
+        &state,
+        &principal,
+        &headers,
+        &path,
+        vec![
+            Breadcrumb::link("Computers", "/computers"),
+            Breadcrumb::link("Groups", "/computers/groups"),
+            Breadcrumb::current(group.name.clone()),
+        ],
+        parse_query_map(raw_q.as_deref()),
+    );
+    let (effective, applies) = crate::mgmt::fleet::publish::applies_to(&state, tid, &group);
+    let rollout = state.deploy.rollout(&group.id);
+    let names = group_names(&state, tid);
+    let mut policies: Vec<GroupPolicyRow> = applies
+        .into_iter()
+        .filter_map(|(policy, owner, from)| {
+            let p = state
+                .policies
+                .get_policy(&owner, &policy)
+                .filter(|p| p.deleted_at_secs.is_none())?;
+            let global = owner != *tid;
+            Some(GroupPolicyRow {
+                assigned: from.is_none(),
+                inherited_from: from.map(|g| {
+                    names
+                        .get(&g)
+                        .cloned()
+                        .unwrap_or_else(|| "A tenant above this one".to_owned())
+                }),
+                // A policy from above is sent as soon as it is published.
+                given: if global {
+                    p.active_revision_no
+                } else {
+                    rollout.revisions.get(&policy).copied()
+                },
+                published: p.active_revision_no,
+                canary: rollout
+                    .canary
+                    .as_ref()
+                    .and_then(|c| Some((*c.revisions.get(&policy)?, c.percent))),
+                id: policy,
+                name: p.name,
+            })
+        })
+        .collect();
+    for p in state.policies.list_policies(tid, false) {
+        if !policies.iter().any(|row| row.id == p.id) {
+            policies.push(GroupPolicyRow {
+                published: p.active_revision_no,
+                id: p.id,
+                name: p.name,
+                ..GroupPolicyRow::default()
+            });
+        }
+    }
+    let members: Vec<_> = state
+        .groups
+        .list_computers(tid)
+        .into_iter()
+        .filter(|c| c.primary_group_id == group.id)
+        .collect();
+    let view = GroupDetailView {
+        mode: mode_name(group.mode).to_owned(),
+        effective_mode: mode_name(effective).to_owned(),
+        member_count: members.len() as u64,
+        current_count: members
+            .iter()
+            .filter(|c| c.device.as_ref().is_some_and(|d| d.policy_current))
+            .count() as u64,
+        built_in: group.built_in,
+        readiness_override: group.readiness_override.map(|o| o.reason),
+        policies,
+        id: group.id,
+        name: group.name,
+        description: group.description,
+    };
+    html_response(StatusCode::OK, render_group_detail_page(&ctx, &view))
+}
+
+pub(super) async fn console_enrolment(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    RawQuery(raw_q): RawQuery,
+) -> Response {
+    let path = "/computers/enrolment";
+    let principal = match require_console_page(
+        &state,
+        &headers,
+        path,
+        raw_q.as_deref(),
+        "group.manage_enrolment_key",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let q = parse_query_map(raw_q.as_deref());
+    let selected_group = q.get("group").cloned().unwrap_or_default();
+    let ctx = build_console_context(
+        &state,
+        &principal,
+        &headers,
+        path,
+        vec![
+            Breadcrumb::link("Computers", "/computers"),
+            Breadcrumb::current("Enrol Computers"),
+        ],
+        q,
+    );
+    let tid = &principal.acting_tenant;
+    let names = group_names(&state, tid);
+    let mut view = EnrolmentView {
+        groups: movable_groups(&state, tid),
+        selected_group,
+        ..EnrolmentView::default()
+    };
+    match (state.fleet.get(), tid.parse()) {
+        (Some(link), Ok(tenant)) => {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("this-server");
+            view.server_url = format!("https://{host}");
+            view.ca_pin = link.ca_pin();
+            match crate::mgmt::fleet::routes::codes(link, TenantId(tenant)).await {
+                Ok(codes) => {
+                    view.codes = codes
+                        .into_iter()
+                        .take(MAX_LIST_ROWS)
+                        .map(|c| EnrolmentCodeRow {
+                            group: names.get(&c.group_id).cloned().unwrap_or(c.group_id),
+                            status: c.status.to_owned(),
+                            uses: c.max_uses.map_or_else(
+                                || c.uses.to_string(),
+                                |m| format!("{} of {m}", c.uses),
+                            ),
+                            expires_at: c.expires_at.unwrap_or_else(|| "Never".to_owned()),
+                            hash: c.hash,
+                        })
+                        .collect();
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "enrolment codes could not be read");
+                    view.unavailable =
+                        Some("The enrolment codes cannot be read right now. Try again.".to_owned());
+                }
+            }
+        }
+        _ => {
+            view.unavailable = Some(
+                "Computers cannot enrol with this server: its configuration has no [enrol] section \
+                 or no [database] section."
+                    .to_owned(),
+            );
+        }
+    }
+    html_response(StatusCode::OK, render_enrolment_page(&ctx, &view))
 }
 
 pub(super) fn group_names(state: &MgmtState, tid: &str) -> BTreeMap<String, String> {
@@ -676,6 +903,7 @@ pub(super) async fn console_groups(
         .map(|(depth, g)| GroupTreeNode {
             id: g.id.clone(),
             name: g.name.clone(),
+            mode: mode_name(g.mode).replace('_', " "),
             depth,
             member_count: computers
                 .iter()
@@ -1020,6 +1248,17 @@ fn deployment_row(d: &PolicyDeployment, names: &BTreeMap<String, String>) -> Dep
             .map_or_else(|| "All targets".to_owned(), |r| r.name.clone()),
         gate_state: state.replace('_', " "),
         progress_pct: u8::try_from(progress.min(100)).unwrap_or(100),
+        applied: d
+            .rings
+            .get(d.current_ring)
+            .filter(|r| r.metrics.online_targets > 0)
+            .map(|r| {
+                format!(
+                    " · {} of {} computers",
+                    r.metrics.applied_targets, r.metrics.online_targets
+                )
+            })
+            .unwrap_or_default(),
         state,
     }
 }

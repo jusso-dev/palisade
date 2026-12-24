@@ -46,6 +46,9 @@
          NO_TRAY, SKIP_ENROLL, ADD_TO_PATH are preserved per 2026-11-29 owner
          decision (#57). -->
     <Property Id="SERVER_URL" Secure="yes" />
+    <!-- Not a secret: the SHA-256 of the root CA's public key. The agent
+         does not enrol with a server it cannot check. -->
+    <Property Id="CA_PIN" Secure="yes" />
     <Property Id="ENROLL_TOKEN" Secure="yes" Hidden="yes" />
     <Property Id="GROUP_KEY" Secure="yes" />
     <Property Id="PROXY" Secure="yes" />
@@ -100,6 +103,9 @@
     <Property Id="R_SERVER_URL" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="ServerUrl" Type="raw" Bitness="always64" />
     </Property>
+    <Property Id="R_CA_PIN" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="CaPin" Type="raw" Bitness="always64" />
+    </Property>
     <Property Id="R_GROUP_KEY" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="GroupKey" Type="raw" Bitness="always64" />
     </Property>
@@ -146,6 +152,7 @@
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="InstallDir" Type="raw" Bitness="always64" />
     </Property>
     <SetProperty Id="SERVER_URL" Value="[R_SERVER_URL]" After="AppSearch" Sequence="execute" Condition="NOT SERVER_URL AND R_SERVER_URL" />
+    <SetProperty Id="CA_PIN" Value="[R_CA_PIN]" After="AppSearch" Sequence="execute" Condition="NOT CA_PIN AND R_CA_PIN" />
     <SetProperty Id="GROUP_KEY" Value="[R_GROUP_KEY]" After="AppSearch" Sequence="execute" Condition="NOT GROUP_KEY AND R_GROUP_KEY" />
     <SetProperty Id="PROXY" Value="[R_PROXY]" After="AppSearch" Sequence="execute" Condition="NOT PROXY AND R_PROXY" />
     <SetProperty Id="INITIALMODE" Value="[R_INITIALMODE]" After="AppSearch" Sequence="execute" Condition="NOT INITIALMODE AND R_INITIALMODE" />
@@ -185,6 +192,8 @@
          it always is, after the kept or default value is applied. -->
     <Launch Condition="Installed OR NOT SERVER_URL OR SERVER_URL &lt;&lt; &quot;https://&quot;"
             Message="SERVER_URL must be an https:// URL." />
+    <Launch Condition="Installed OR NOT CA_PIN OR CA_PIN &lt;&lt; &quot;sha256/&quot;"
+            Message="CA_PIN must be sha256/ followed by 64 lowercase hexadecimal digits." />
     <Launch Condition="Installed OR NOT MODE OR MODE = &quot;audit&quot; OR MODE = &quot;monitor&quot; OR MODE = &quot;learning&quot; OR MODE = &quot;enforce&quot; OR MODE = &quot;disabled&quot;"
             Message="MODE must be one of: audit, monitor, learning, enforce, disabled." />
     <Launch Condition="Installed OR NOT INITIALMODE OR INITIALMODE = &quot;audit&quot; OR INITIALMODE = &quot;inherit&quot;"
@@ -203,6 +212,7 @@
     <CustomAction Id="PreventDowngrade" Error="A newer version of [ProductName] is already installed. Remove it first to install this version." />
     <CustomAction Id="CheckMode" Error="MODE must be one of: audit, monitor, learning, enforce, disabled." />
     <CustomAction Id="CheckServerUrl" Error="SERVER_URL must be an https:// URL." />
+    <CustomAction Id="CheckCaPin" Error="CA_PIN must be sha256/ followed by 64 lowercase hexadecimal digits." />
     <CustomAction Id="CheckInitialMode" Error="INITIALMODE must be one of: audit, inherit." />
     <CustomAction Id="CheckTelemetryLevel" Error="TELEMETRYLEVEL must be one of: full, standard, minimal." />
     <CustomAction Id="CheckLogLevel" Error="LOGLEVEL must be one of: error, warn, info, debug, trace." />
@@ -215,7 +225,8 @@
            removal. -->
       <Custom Action="CheckMode" After="DefaultMode" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND NOT (MODE = &quot;audit&quot; OR MODE = &quot;monitor&quot; OR MODE = &quot;learning&quot; OR MODE = &quot;enforce&quot; OR MODE = &quot;disabled&quot;)" />
       <Custom Action="CheckServerUrl" After="CheckMode" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND SERVER_URL AND NOT (SERVER_URL &lt;&lt; &quot;https://&quot;)" />
-      <Custom Action="CheckInitialMode" After="CheckServerUrl" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND INITIALMODE AND NOT (INITIALMODE = &quot;audit&quot; OR INITIALMODE = &quot;inherit&quot;)" />
+      <Custom Action="CheckCaPin" After="CheckServerUrl" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND CA_PIN AND NOT (CA_PIN &lt;&lt; &quot;sha256/&quot;)" />
+      <Custom Action="CheckInitialMode" After="CheckCaPin" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND INITIALMODE AND NOT (INITIALMODE = &quot;audit&quot; OR INITIALMODE = &quot;inherit&quot;)" />
       <Custom Action="CheckTelemetryLevel" After="CheckInitialMode" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND TELEMETRYLEVEL AND NOT (TELEMETRYLEVEL = &quot;full&quot; OR TELEMETRYLEVEL = &quot;standard&quot; OR TELEMETRYLEVEL = &quot;minimal&quot;)" />
       <Custom Action="CheckLogLevel" After="CheckTelemetryLevel" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND LOGLEVEL AND NOT (LOGLEVEL = &quot;error&quot; OR LOGLEVEL = &quot;warn&quot; OR LOGLEVEL = &quot;info&quot; OR LOGLEVEL = &quot;debug&quot; OR LOGLEVEL = &quot;trace&quot;)" />
       <Custom Action="CheckCustomDir" After="CheckLogLevel" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND INSTALLDIR AND NOT (ALLOWCUSTOMDIR = &quot;1&quot;)" />
@@ -252,6 +263,7 @@
       <ComponentRef Id="Data" />
       <ComponentRef Id="Settings" />
       <ComponentRef Id="SettingServerUrl" />
+      <ComponentRef Id="SettingCaPin" />
       <ComponentRef Id="SettingGroupKey" />
       <ComponentRef Id="SettingProxy" />
       <ComponentRef Id="SettingMode" />
@@ -538,6 +550,9 @@
     </Component>
     <Component Id="SettingServerUrl" Directory="INSTALLFOLDER" Transitive="yes" Condition="SERVER_URL">
       <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="ServerUrl" Type="string" Value="[SERVER_URL]" KeyPath="yes" />
+    </Component>
+    <Component Id="SettingCaPin" Directory="INSTALLFOLDER" Transitive="yes" Condition="CA_PIN">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="CaPin" Type="string" Value="[CA_PIN]" KeyPath="yes" />
     </Component>
     <Component Id="SettingGroupKey" Directory="INSTALLFOLDER" Transitive="yes" Condition="GROUP_KEY">
       <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="GroupKey" Type="string" Value="[GROUP_KEY]" KeyPath="yes" />

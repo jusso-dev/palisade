@@ -107,6 +107,8 @@ pub fn router(state: MgmtState) -> Router {
         .route("/computers", get(console_computers))
         .route("/computers/groups", get(pages::console_groups))
         .route("/computers/assignment-rules", get(pages::console_groups))
+        .route("/computers/groups/{id}", get(pages::console_group_detail))
+        .route("/computers/enrolment", get(pages::console_enrolment))
         .route("/computers/{id}", get(pages::console_computer_detail))
         .route("/policies", get(console_policies))
         .route("/policies/rule-groups", get(pages::console_policy_feeds))
@@ -1069,6 +1071,16 @@ fn computer_row(
         }
     };
     let seen = activity.get(&c.hostname.to_ascii_lowercase());
+    let mut health_flags = Vec::new();
+    if let Some(d) = &c.device {
+        if d.quarantined {
+            health_flags.push("quarantined".to_owned());
+        }
+        if d.duplicate_suspected {
+            health_flags.push("possible duplicate".to_owned());
+        }
+        health_flags.extend(d.health.clone().filter(|h| h != "healthy"));
+    }
     ComputerRow {
         group: group_names
             .get(&c.primary_group_id)
@@ -1089,12 +1101,28 @@ fn computer_row(
         } else {
             c.agent_version
         },
-        connectivity: if c.disabled { "disabled" } else { "enrolled" }.to_owned(),
-        last_checkin: seen.map_or_else(
-            || "No events in 30 days".to_owned(),
-            |a| unix_rfc3339(a.last_seen_secs),
-        ),
-        policy_sync: if c.desired_revisions.is_empty() && c.applied_revisions.is_empty() {
+        connectivity: match &c.device {
+            Some(d) => d.connectivity.clone(),
+            None if c.disabled => "disabled".to_owned(),
+            None => "enrolled".to_owned(),
+        },
+        last_checkin: match &c.device {
+            Some(d) => d
+                .last_checkin
+                .clone()
+                .unwrap_or_else(|| "Not checked in yet".to_owned()),
+            None => seen.map_or_else(
+                || "No events in 30 days".to_owned(),
+                |a| unix_rfc3339(a.last_seen_secs),
+            ),
+        },
+        policy_sync: if let Some(d) = &c.device {
+            match (d.desired_policy_version, d.policy_current) {
+                (None, _) => "no policy",
+                (_, true) => "in-sync",
+                _ => "pending",
+            }
+        } else if c.desired_revisions.is_empty() && c.applied_revisions.is_empty() {
             "no policy"
         } else if c.desired_revisions == c.applied_revisions {
             "in-sync"
@@ -1102,7 +1130,7 @@ fn computer_row(
             "pending"
         }
         .to_owned(),
-        health_flags: Vec::new(),
+        health_flags,
         tags: c.tags,
         ip_address: c.ip_address,
         domain_ou: format!("{}/{}", c.domain, c.ou),

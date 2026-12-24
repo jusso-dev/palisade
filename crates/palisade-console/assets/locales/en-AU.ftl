@@ -10,6 +10,7 @@ nav-computers-group = Computers
 nav-computers = All Computers
 nav-groups = Groups
 nav-assignment-rules = Assignment Rules
+nav-enrolment = Enrol Computers
 nav-policies-group = Policies
 nav-policies = All Policies
 nav-rule-groups = Rule Groups

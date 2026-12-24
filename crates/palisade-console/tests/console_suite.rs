@@ -517,6 +517,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
         let detail_html = render_computer_detail_page(
             &ctx,
             &ComputerDetailView {
+                device: None,
                 computer: sample_computer.clone(),
                 active_tab: ComputerDetailTab::EffectivePolicy,
                 clock_skew: "+15 ms".to_owned(),
@@ -545,6 +546,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                 id: "grp-1".to_owned(),
                 name: "Workstations".to_owned(),
                 depth: 0,
+                mode: "audit".into(),
                 member_count: 80,
                 assigned_policy: "Workstations — E8 L2".to_owned(),
             }],
@@ -641,6 +643,7 @@ fn render_all_pages_across_roles_permissions_xss_redaction_and_rtl() {
                     ring: "Canary 5%".to_owned(),
                     gate_state: "passing".to_owned(),
                     progress_pct: 40,
+                    applied: " · 3 of 4 computers".into(),
                     state: "in_progress".to_owned(),
                 }],
             )

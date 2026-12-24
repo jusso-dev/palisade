@@ -198,12 +198,22 @@
     return raw ? JSON.parse(raw) : {};
   }
 
-  /* Reads named fields into JSON; data-type picks int or bool, blank fields are left out. */
+  /* Reads named fields into JSON; data-type picks int, or list for checkboxes that fill one
+     array. Blank fields are left out. */
   function formToJson(form) {
     var out = parseBody(form);
     for (var i = 0; i < form.elements.length; i++) {
       var field = form.elements[i];
       if (!field.name || field.disabled) {
+        continue;
+      }
+      if (field.type === "checkbox" && field.getAttribute("data-type") === "list") {
+        if (!Array.isArray(out[field.name])) {
+          out[field.name] = [];
+        }
+        if (field.checked) {
+          out[field.name].push(field.value);
+        }
         continue;
       }
       if (field.type === "checkbox") {

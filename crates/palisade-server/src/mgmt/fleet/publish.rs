@@ -159,6 +159,33 @@ pub(in crate::mgmt) fn rollout_groups(state: &MgmtState, tenant: &str) -> Vec<Ro
         .collect()
 }
 
+/// The strictest mode of a group and its ancestors, and the policies that
+/// apply to it: the policy's ID, its owner, and the ID of the ancestor group it
+/// is inherited from. A policy from a tenant above names that tenant.
+pub(crate) fn applies_to(
+    state: &MgmtState,
+    tenant: &str,
+    group: &ComputerGroup,
+) -> (EnforcementMode, Vec<(String, String, Option<String>)>) {
+    let tenant = Tenant::load(state, tenant);
+    let mut policies: Vec<(String, String, Option<String>)> = tenant
+        .global_for(group)
+        .map(|(owner, policy)| (policy.to_owned(), owner.to_owned(), Some(owner.to_owned())))
+        .collect();
+    for g in tenant.chain(group) {
+        for policy in &g.assigned_policy_ids {
+            if !policies.iter().any(|(id, ..)| id == policy) {
+                policies.push((
+                    policy.clone(),
+                    tenant.id.clone(),
+                    (g.id != group.id).then(|| g.id.clone()),
+                ));
+            }
+        }
+    }
+    (tenant.mode(group), policies)
+}
+
 /// Records which policy revisions each group has been given.
 pub(in crate::mgmt) fn settle(state: &MgmtState) {
     for tenant in state.tenants.list_all() {

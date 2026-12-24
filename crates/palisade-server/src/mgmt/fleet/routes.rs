@@ -333,7 +333,6 @@ async fn codes_create(State(state): State<MgmtState>, headers: HeaderMap, body: 
         None,
     )
     .await;
-    let root = link.service.authority().root_key().spki_sha256();
     (
         StatusCode::CREATED,
         [(header::CACHE_CONTROL, "no-store")],
@@ -344,7 +343,7 @@ async fn codes_create(State(state): State<MgmtState>, headers: HeaderMap, body: 
             "group_name": group.name,
             "expires_at": expires_at,
             "max_uses": req.max_uses,
-            "ca_pin": format!("sha256/{root}"),
+            "ca_pin": link.ca_pin(),
         })),
     )
         .into_response()

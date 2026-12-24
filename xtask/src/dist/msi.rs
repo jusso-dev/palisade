@@ -47,6 +47,10 @@ pub const LICENSE_RTF: &str = "packaging/wix/License.rtf";
 pub const PUBLIC_PROPERTIES: &[(&str, &str)] = &[
     ("SERVER_URL", "HTTPS base URL of the management server"),
     (
+        "CA_PIN",
+        "pin of the server's root CA, sha256/ and 64 hex digits; needed to enrol",
+    ),
+    (
         "ENROLL_TOKEN",
         "enrolment token; hidden from installer logs",
     ),

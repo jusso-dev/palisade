@@ -429,6 +429,35 @@ async fn what_the_console_says_reaches_enrolled_devices() {
     assert_eq!(done["state"], "completed", "{done}");
     assert_eq!(done["rings"][0]["metrics"]["applied_targets"], 1);
 
+    // The pages show what the server knows.
+    let page = async |path: String, wanted: &[&str]| {
+        let tls = default_client(&site.keys.root_der, None);
+        let req = http_req("GET", &path, Some(&live.bearer), None);
+        let r = send(tls, site.admin, &req).await.unwrap();
+        assert_eq!(r.status, 200, "{path}");
+        for text in wanted {
+            assert!(r.body.contains(text), "{path} does not say {text:?}");
+        }
+    };
+    page("/computers".into(), &["WS-01", "in-sync", "Finance"]).await;
+    page(
+        format!("/computers/{}", device.id.0),
+        &["Check in now", "3, up to date", "registration code"],
+    )
+    .await;
+    page(
+        format!("/computers/groups/{finance}"),
+        &["Blocklist", "Up to date", "1 (1 run the policy", "Pilot"],
+    )
+    .await;
+    let pin = live.stack.authority.root_key().spki_sha256().to_string();
+    page(
+        "/computers/enrolment".into(),
+        &[&pin, "1 of 1", "used up", "CA_PIN="],
+    )
+    .await;
+    page("/policies/deployments".into(), &["1 of 1 computers"]).await;
+
     // A device that moves runs its new group's policy, still addressed to
     // the group its agent enrolled into.
     let groups = site.ok(&live, "GET", "/api/v1/groups", Value::Null).await;

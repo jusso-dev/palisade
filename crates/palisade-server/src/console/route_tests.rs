@@ -356,6 +356,7 @@ async fn every_console_link_form_and_button_leads_somewhere() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     for expected in [
         "/computers/groups",
+        "/computers/enrolment",
         "/events/evt-1",
         "/approvals/REQ-000001",
         "/search",

@@ -23,7 +23,7 @@ pub(super) mod computers;
 mod controller;
 pub mod events;
 pub(super) mod mirror;
-pub(super) mod publish;
+pub(crate) mod publish;
 pub mod routes;
 
 /// How old the console's copy of the devices may be.
@@ -93,6 +93,12 @@ impl FleetLink {
         for (tenant, group) in groups {
             self.service.nudge_policy(tenant, group);
         }
+    }
+
+    /// The pin of the root CA that agents check.
+    pub(crate) fn ca_pin(&self) -> String {
+        let root = self.service.authority().root_key().spki_sha256();
+        format!("sha256/{root}")
     }
 
     /// Whether a policy signing key is loaded, without which no policy

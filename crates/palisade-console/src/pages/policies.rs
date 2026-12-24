@@ -723,6 +723,8 @@ pub struct DeploymentRow {
     pub gate_state: String,
     /// Progress percentage (`0..=100`).
     pub progress_pct: u8,
+    /// What the current ring's computers report, such as ` · 3 of 4 computers`.
+    pub applied: String,
     /// Deployment state (`in_progress`, `paused`, `completed`, `aborted`, ...).
     pub state: String,
 }
@@ -752,6 +754,36 @@ pub enum FeedSection {
     Blocklists,
     /// Staged deployments and emergency lockdown.
     Deployments,
+}
+
+/// A button that deploys a waiting revision with `strategy`, a JSON object.
+fn deploy_button(
+    ctx: &ConsoleContext,
+    item: &PendingDeployRow,
+    label: &str,
+    class: &str,
+    strategy: &str,
+) -> Option<Html> {
+    let previous = item
+        .active_revision
+        .map_or_else(|| "null".to_owned(), |r| r.to_string());
+    render_api_button(
+        ctx,
+        "deploy.execute",
+        &ApiAction {
+            label,
+            class,
+            method: "POST",
+            path: "/api/v1/deployments",
+            body: &format!(
+                "{{\"items\":[{{\"policy_id\":\"{}\",\"revision_no\":{},\
+                 \"previous_revision_no\":{previous}}}],\"strategy\":{strategy}}}",
+                item.policy_id, item.revision_no
+            ),
+            reason_field: Some("reason"),
+            done: "Deployment started",
+        },
+    )
 }
 
 /// Renders Rule Groups, Blocklists, and Staged Deployments / Emergency Lockdown (#134, #135, #137).
@@ -797,7 +829,7 @@ pub fn render_deployments_and_feeds_page(
                 .elem(el("td").text(&d.policy_revision))
                 .elem(el("td").text(&d.ring))
                 .elem(el("td").child(render_badge(&d.gate_state, "info")))
-                .elem(el("td").text(&format!("{}%", d.progress_pct)))
+                .elem(el("td").text(&format!("{}%{}", d.progress_pct, d.applied)))
                 .elem(
                     el("td").elem(
                         el("div")
@@ -853,6 +885,28 @@ pub fn render_deployments_and_feeds_page(
                                             ctx,
                                             "deploy.pause_resume",
                                             &ApiAction {
+                                                label: "Next ring now",
+                                                class: "btn",
+                                                method: "POST",
+                                                path: &format!(
+                                                    "/api/v1/deployments/{}/advance",
+                                                    d.id
+                                                ),
+                                                body: "",
+                                                reason_field: None,
+                                                done: "Deployment moved on",
+                                            },
+                                        )
+                                    })
+                                    .flatten(),
+                            )
+                            .opt_child(
+                                (matches!(d.state.as_str(), "in_progress" | "paused"))
+                                    .then(|| {
+                                        render_api_button(
+                                            ctx,
+                                            "deploy.pause_resume",
+                                            &ApiAction {
                                                 label: "Abort",
                                                 class: "btn btn-danger",
                                                 method: "POST",
@@ -892,25 +946,26 @@ pub fn render_deployments_and_feeds_page(
             el("tr")
                 .elem(el("td").text(&format!("{} r{}", item.policy, item.revision_no)))
                 .elem(el("td").text(&item.published_at))
-                .elem(el("td").opt_child(render_api_button(
-                    ctx,
-                    "deploy.execute",
-                    &ApiAction {
-                        label: "Deploy now",
-                        class: "btn btn-primary",
-                        method: "POST",
-                        path: "/api/v1/deployments",
-                        body: &format!(
-                            "{{\"items\":[{{\"policy_id\":\"{}\",\"revision_no\":{},\"previous_revision_no\":{}}}],\"strategy\":{{\"type\":\"immediate\"}}}}",
-                            item.policy_id,
-                            item.revision_no,
-                            item.active_revision
-                                .map_or_else(|| "null".to_owned(), |r| r.to_string())
-                        ),
-                        reason_field: Some("reason"),
-                        done: "Deployment started",
-                    },
-                ))),
+                .elem(
+                    el("td").elem(
+                        el("div")
+                            .class("btn-group")
+                            .opt_child(deploy_button(
+                                ctx,
+                                item,
+                                "Deploy now",
+                                "btn btn-primary",
+                                "{\"type\":\"immediate\"}",
+                            ))
+                            .opt_child(deploy_button(
+                                ctx,
+                                item,
+                                "Deploy to 10% first",
+                                "btn",
+                                "{\"type\":\"canary_percent\",\"percentages\":[10,50,100],\"soak_secs\":3600}",
+                            )),
+                    ),
+                ),
         );
     }
     if pending.is_empty() {

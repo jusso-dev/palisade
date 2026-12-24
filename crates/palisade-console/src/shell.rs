@@ -545,6 +545,13 @@ pub fn visible_nav_groups(ctx: &ConsoleContext) -> Vec<NavGroup> {
             badge: None,
         });
     }
+    if ctx.can("group.manage_enrolment_key") {
+        comp_items.push(NavItem {
+            href: "/computers/enrolment",
+            label: ctx.t("nav-enrolment"),
+            badge: None,
+        });
+    }
     if !comp_items.is_empty() {
         groups.push(NavGroup {
             title: ctx.t("nav-computers-group"),
