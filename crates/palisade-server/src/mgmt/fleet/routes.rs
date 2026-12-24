@@ -1,5 +1,7 @@
 //! Enrolment codes, and what an administrator does to enrolled computers.
 
+use std::collections::BTreeSet;
+
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -22,8 +24,9 @@ use crate::mgmt::persist::change_tx;
 use crate::mgmt::pql::{self, PqlDomain, PqlExecResult};
 use crate::mgmt::rbac::ResourceRef;
 use crate::mgmt::routes::{
-    audit_action, authorize_object_request, authorize_request, decode_json_body, parse_query_map,
-    perm, pql_err_response, problem_resp,
+    audit_action, authenticate_request_context, authorize_object_request, authorize_request,
+    decode_json_body, forbidden_missing_perm, parse_query_map, perm, pql_err_response,
+    principal_can_on_resource, problem_resp,
 };
 
 /// The longest an enrolment code can be valid.
@@ -354,17 +357,42 @@ async fn codes_create(State(state): State<MgmtState>, headers: HeaderMap, body: 
         .into_response()
 }
 
+/// The group that the code with `hash` lets computers join.
+async fn code_group(
+    state: &MgmtState,
+    tenant: &str,
+    hash: &str,
+) -> Result<Option<String>, DbError> {
+    let (Some(link), Ok(tenant)) = (state.fleet.get(), tenant.parse()) else {
+        return Ok(None);
+    };
+    let codes = codes(link, TenantId(tenant)).await?;
+    Ok(codes
+        .into_iter()
+        .find(|c| c.hash == hash)
+        .map(|c| c.group_id))
+}
+
 async fn codes_revoke(
     State(state): State<MgmtState>,
     headers: HeaderMap,
     Path(hash): Path<String>,
 ) -> Response {
-    let principal = match authorize_request(
+    // Whoever manages one group's codes can revoke those, so the code's group
+    // is needed to decide.
+    let group = match authenticate_request_context(&state, &headers, &Method::DELETE) {
+        Ok(ctx) => match code_group(&state, &ctx.principal.acting_tenant, &hash).await {
+            Ok(group) => group.unwrap_or_default(),
+            Err(e) => return unavailable(&e),
+        },
+        Err(r) => return *r,
+    };
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::DELETE,
         perm("group.manage_enrolment_key"),
-        None,
+        |tenant| group_ref(tenant, &group),
     )
     .await
     {
@@ -597,6 +625,25 @@ async fn computers_move(
     };
     if group.staging_only {
         return invalid("the Staging group cannot hold computers");
+    }
+    // Moving a computer takes it away from its group too.
+    let sources: BTreeSet<String> = req
+        .computer_ids
+        .iter()
+        .filter_map(|id| state.groups.get_computer(&principal.acting_tenant, id))
+        .map(|c| c.primary_group_id)
+        .collect();
+    let may_take_from = |group: &String| {
+        principal_can_on_resource(
+            &state,
+            &principal,
+            "computer.move_group",
+            &group_ref(&principal.acting_tenant, group),
+            state.now_secs(),
+        )
+    };
+    if !sources.iter().all(may_take_from) {
+        return forbidden_missing_perm("computer.move_group");
     }
     let mut devices = Vec::new();
     let mut before = Vec::new();

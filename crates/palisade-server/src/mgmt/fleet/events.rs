@@ -55,7 +55,7 @@ const COLUMNS: &str = "
     JOIN palisade.device d ON d.tenant_id = a.tenant_id AND d.id = a.device_id
     LEFT JOIN palisade.computer_group g ON g.tenant_id = a.tenant_id AND g.id = a.group_id
     CROSS JOIN LATERAL (SELECT a.envelope::jsonb AS j) e
-    CROSS JOIN LATERAL (SELECT COALESCE(j #>> '{file,path}', j #>> '{file,path_normalised}',
+    CROSS JOIN LATERAL (SELECT COALESCE(j #>> '{file,path_normalised}', j #>> '{file,path}',
         j #>> '{script,path}') AS path) f
     WHERE a.tenant_id = $1 AND a.event_micros >= $2";
 
@@ -162,8 +162,8 @@ pub(crate) fn record(
     put(&["mode"], text("/mode"));
     put(&["event_type"], text("/event_type"));
     put(&["description"], text("/description"));
-    let path = str_at(event, "/file/path")
-        .or_else(|| str_at(event, "/file/path_normalised"))
+    let path = str_at(event, "/file/path_normalised")
+        .or_else(|| str_at(event, "/file/path"))
         .or_else(|| str_at(event, "/script/path"));
     put(&["file", "file.path", "file_path"], path.map(|p| json!(p)));
     put(
@@ -184,7 +184,7 @@ pub(crate) fn record(
         .pointer("/file/signers")
         .and_then(Value::as_array)
         .is_some_and(|s| !s.is_empty());
-    put(&["file.signed"], signed.then(|| json!(true)));
+    put(&["file.signed"], signed.then_some(json!(true)));
     put(&["file.size"], event.pointer("/file/size").cloned());
     put(
         &["parent", "parent.path"],
@@ -259,6 +259,7 @@ async fn search(
     text: &str,
     perms: &PermSet,
     now: i64,
+    max_rows: usize,
 ) -> Result<EventSearchResponse, SearchError> {
     let parsed = pql::parse_and_validate(text, PqlDomain::Event, perms)?;
     let compiled = pql::compile_sql(&parsed, PqlDomain::Event, now, 3)?;
@@ -268,15 +269,32 @@ async fn search(
         .and_then(|f| earliest(f, now))
         .unwrap_or(0)
         .saturating_mul(1_000_000);
-    let limit = compiled.limit.unwrap_or(MAX_ROWS).min(MAX_ROWS);
-    let bound = i64::try_from(limit).unwrap_or(i64::MAX);
+    let limit = compiled.limit.unwrap_or(max_rows).min(max_rows);
     let mut tx = begin(db, tenant).await?;
     let response = if let Some(column) = compiled.group_by_column {
+        // The stages after the count apply to its buckets.
+        let (mut field, mut top, mut stages) = (None, None, Vec::new());
+        for stage in &parsed.pipes {
+            match stage {
+                PipeStage::StatsCountBy { field: f } => {
+                    (field, top) = (Some(f.clone()), None);
+                    stages.clear();
+                }
+                PipeStage::Top { field: f, limit } => {
+                    (field, top) = (Some(f.clone()), Some(*limit));
+                    stages.clear();
+                }
+                other if field.is_some() => stages.push(other),
+                _ => {}
+            }
+        }
+        let keep = top.unwrap_or(max_rows).min(max_rows);
         // Column names come from the static field table, never from the query.
         let sql = format!(
             "SELECT COALESCE({column}::text, '') AS key, count(*) AS n FROM ({COLUMNS}) ev
-             WHERE {} GROUP BY 1 ORDER BY n DESC, key LIMIT {bound}",
-            compiled.where_clause
+             WHERE {} GROUP BY 1 ORDER BY n DESC, key LIMIT {}",
+            compiled.where_clause,
+            keep.saturating_add(1)
         );
         let query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql))
             .bind(tenant)
@@ -284,24 +302,25 @@ async fn search(
         let rows = bind_all!(query, compiled.params)
             .fetch_all(tx.conn())
             .await?;
-        let field = parsed.pipes.iter().find_map(|p| match p {
-            PipeStage::StatsCountBy { field } | PipeStage::Top { field, .. } => Some(field.clone()),
-            _ => None,
-        });
-        let buckets: Vec<StatsBucket> = rows
+        let truncated = top.is_none() && rows.len() > keep;
+        let mut buckets: Vec<StatsBucket> = rows
             .into_iter()
+            .take(keep)
             .map(|(key, n)| StatsBucket {
                 key,
                 count: u64::try_from(n).unwrap_or(0),
             })
             .collect();
+        for stage in stages {
+            pql::apply_to_buckets(stage, &mut buckets);
+        }
         EventSearchResponse {
             items: Vec::new(),
             total: buckets.len(),
             stats: Some(buckets),
             stats_field: field,
             default_time_bound_applied: compiled.default_time_bound_applied,
-            truncated: false,
+            truncated,
         }
     } else {
         let (column, desc) = compiled.order_by.unwrap_or(("occurred_at", true));
@@ -310,7 +329,7 @@ async fn search(
             "SELECT device_id, group_id, computer_name, computer_group, envelope
              FROM ({COLUMNS}) ev WHERE {} ORDER BY {column} {direction} NULLS LAST LIMIT {}",
             compiled.where_clause,
-            bound.saturating_add(1)
+            limit.saturating_add(1)
         );
         let query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql))
             .bind(tenant)
@@ -480,10 +499,32 @@ impl MgmtState {
         query: &str,
         perms: &PermSet,
     ) -> Result<EventSearchResponse, SearchError> {
+        self.search_events_up_to(tenant, query, perms, MAX_ROWS)
+            .await
+    }
+
+    /// As [`Self::search_events`], for an export that takes up to `max_rows`
+    /// events. The answer says if there are more.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::search_events`].
+    pub async fn search_events_up_to(
+        &self,
+        tenant: &str,
+        query: &str,
+        perms: &PermSet,
+        max_rows: usize,
+    ) -> Result<EventSearchResponse, SearchError> {
         let now = self.now_secs();
         match (self.event_db(), tenant.parse()) {
-            (Some(db), Ok(tenant)) => search(&db, tenant, query, perms, now).await,
-            _ => Ok(self.events.search(tenant, query, perms, now)?),
+            (Some(db), Ok(tenant)) => search(&db, tenant, query, perms, now, max_rows).await,
+            _ => {
+                let mut found = self.events.search(tenant, query, perms, now)?;
+                found.truncated |= found.items.len() > max_rows;
+                found.items.truncate(max_rows);
+                Ok(found)
+            }
         }
     }
 

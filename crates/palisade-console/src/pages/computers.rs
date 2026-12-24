@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::html::{Element, Html, bidi_ltr_code, el};
 use crate::shell::{
     ApiAction, ConsoleContext, api_form, form_field, form_select, render_api_button,
-    render_app_shell, render_badge, render_empty_row, render_pql_bar, render_query_error,
+    render_api_button_to, render_app_shell, render_badge, render_empty_row, render_pql_bar,
+    render_query_error,
 };
 
 /// Single computer row in the fleet table (#137, #239).
@@ -421,7 +422,7 @@ fn device_section(ctx: &ConsoleContext, id: &str, d: &DeviceFacts) -> Html {
                 done,
             },
         ))
-        .opt_child(render_api_button(
+        .opt_child(render_api_button_to(
             ctx,
             "computer.archive",
             &ApiAction {
@@ -433,6 +434,7 @@ fn device_section(ctx: &ConsoleContext, id: &str, d: &DeviceFacts) -> Html {
                 reason_field: Some("reason"),
                 done: "Computer retired",
             },
+            "/computers",
         ));
     let groups: Vec<(&str, &str)> = d
         .groups
@@ -986,7 +988,7 @@ pub fn render_group_detail_page(ctx: &ConsoleContext, view: &GroupDetailView) ->
                 .opt_child(
                     (!view.built_in)
                         .then(|| {
-                            render_api_button(
+                            render_api_button_to(
                                 ctx,
                                 "group.delete",
                                 &ApiAction {
@@ -998,6 +1000,7 @@ pub fn render_group_detail_page(ctx: &ConsoleContext, view: &GroupDetailView) ->
                                     reason_field: None,
                                     done: "Group deleted",
                                 },
+                                "/computers/groups",
                             )
                         })
                         .flatten(),
@@ -1023,17 +1026,16 @@ pub fn render_group_detail_page(ctx: &ConsoleContext, view: &GroupDetailView) ->
         .elem(group_policy_table(view));
 
     let settings = ctx.can("group.update").then(|| {
+        let mut modes = vec![
+            ("audit", "Audit: report, block nothing"),
+            ("enforce", "Enforce: block what no rule allows"),
+            ("pass_through", "Pass-through: do not evaluate"),
+        ];
+        if view.mode != "enforce" && !ctx.can("policy.set_mode_enforce") {
+            modes.retain(|(mode, _)| *mode != "enforce");
+        }
         let mut form = api_form("PATCH", &path, "Group saved")
-            .child(form_select(
-                "Mode",
-                "mode",
-                &[
-                    ("audit", "Audit: report, block nothing"),
-                    ("enforce", "Enforce: block what no rule allows"),
-                    ("pass_through", "Pass-through: do not evaluate"),
-                ],
-                &view.mode,
-            ))
+            .child(form_select("Mode", "mode", &modes, &view.mode))
             .child(form_field(
                 "Reason, to enforce without a readiness report",
                 "readiness_override_reason",

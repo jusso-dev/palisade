@@ -629,6 +629,11 @@ async fn a_canary_reaches_some_computers_first_and_can_be_taken_back() {
         )
         .await;
     assert_eq!(status, 409, "enforcing without a readiness report");
+    let some = json!({"type": "canary_percent", "percentages": [50, 100], "soak_secs": 60});
+    let (status, _) = site
+        .console(&live, "POST", "/api/v1/deployments", start(one, some))
+        .await;
+    assert_eq!(status, 409, "enforcing on some computers needs it too");
     site.ok(
         &live,
         "PATCH",
@@ -701,6 +706,67 @@ async fn a_canary_reaches_some_computers_first_and_can_be_taken_back() {
 }
 
 #[tokio::test]
+async fn an_older_revision_stays_deployed_until_a_newer_one_is_published() {
+    let Some(f) = pg_fixture::Fixture::new("console_older").await else {
+        return;
+    };
+    let site = Site::new(&f, "console-older").await;
+    let live = site.start().await;
+    let create = async |path: &str, body: Value| {
+        site.ok(&live, "POST", path, body).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let group = create("/api/v1/groups", json!({"name": "Finance"})).await;
+    let policy = create("/api/v1/policies", json!({"name": "Blocklist"})).await;
+    let mut device = site.enrol(&live, &group, "WS-01", 1).await;
+    let path = format!("/api/v1/groups/{group}");
+    let one = publish(&site, &live, &policy, &[1]).await;
+    let assign = json!({"assigned_policy_ids": [policy]});
+    site.ok(&live, "PATCH", &path, assign).await;
+    assert_eq!(rules(&site.apply(&live, &mut device).await), 1);
+    // A group in audit takes a new revision by itself.
+    let two = publish(&site, &live, &policy, &[1, 2]).await;
+    assert_eq!(rules(&site.apply(&live, &mut device).await), 2);
+
+    let deployment = create(
+        "/api/v1/deployments",
+        json!({
+            "items": [{"policy_id": policy, "revision_no": one, "previous_revision_no": two}],
+            "strategy": {"type": "immediate"}, "reason": "The new rules are wrong",
+        }),
+    )
+    .await;
+    assert_eq!(rules(&site.apply(&live, &mut device).await), 1);
+    for _ in 0..2 {
+        live.state.fleet_tick_for_tests().await.unwrap();
+    }
+    let deployment = format!("/api/v1/deployments/{deployment}");
+    let done = site.ok(&live, "GET", &deployment, Value::Null).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(site.checkin(&device).await, (200, device.running));
+    publish(&site, &live, &policy, &[1, 2, 3]).await;
+    assert_eq!(rules(&site.apply(&live, &mut device).await), 3);
+
+    // A group that cannot be deleted keeps its computers.
+    create(
+        "/api/v1/groups",
+        json!({"name": "Branch", "parent_id": group}),
+    )
+    .await;
+    let (status, _) = site
+        .console(&live, "DELETE", &format!("{path}?force=true"), Value::Null)
+        .await;
+    assert_eq!(status, 409);
+    assert_eq!(
+        site.computer(&live, &device).await["primary_group_id"],
+        group
+    );
+    live.stop().await;
+}
+
+#[tokio::test]
 async fn uploaded_events_can_be_searched_and_rules_place_computers() {
     let Some(f) = pg_fixture::Fixture::new("console_events").await else {
         return;
@@ -769,10 +835,17 @@ async fn uploaded_events_can_be_searched_and_rules_place_computers() {
         (r#"computer = "SRV-01" AND NOT decision = block"#, 1),
         (r#"computer = "' OR 1=1 --""#, 0),
         ("time >= -10s", 0),
-        ("file.signed = false", 2),
+        // The events do not say whether the files are signed.
+        ("file.signed = false", 0),
+        // Case and the kind of path separator do not matter, as in memory.
+        (r#"computer = "srv-01""#, 2),
+        (r#"file.path ENDSWITH "/100%_real.exe""#, 1),
     ] {
         assert_eq!(search(query).await["total"], n, "{query}");
     }
+    let counted = search("| stats count by decision | sort -decision | limit 1").await;
+    assert_eq!(counted["stats"][0]["key"], "would_block", "{counted}");
+    assert_eq!(counted["total"], 1);
     // Privacy deletion asks this, and refuses: evidence is not erased.
     let tenant = site.keys.tenant.0.to_string();
     for (kind, subject, named) in [

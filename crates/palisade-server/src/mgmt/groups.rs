@@ -394,6 +394,46 @@ struct GroupInner {
     computers: BTreeMap<String, ManagedComputer>,
 }
 
+impl GroupInner {
+    fn check_deletable(&self, tenant_id: &str, group_id: &str) -> Result<(), GroupError> {
+        let Some(g) = self
+            .groups
+            .get(group_id)
+            .filter(|g| g.tenant_id == tenant_id)
+        else {
+            return Err(GroupError::NotFound(format!(
+                "group '{group_id}' not found"
+            )));
+        };
+        if g.built_in {
+            return Err(GroupError::Conflict(format!(
+                "built-in group '{}' cannot be deleted",
+                g.name
+            )));
+        }
+        let has_children = self
+            .groups
+            .values()
+            .any(|c| c.tenant_id == tenant_id && c.parent_id.as_deref() == Some(group_id));
+        if has_children {
+            return Err(GroupError::Conflict(
+                "group has child groups; delete or re-parent children first".to_owned(),
+            ));
+        }
+        let referenced_by_rule = self
+            .assignment_rules
+            .get(tenant_id)
+            .is_some_and(|rules| rules.iter().any(|r| r.target_group_id == group_id));
+        if referenced_by_rule {
+            return Err(GroupError::Conflict(
+                "group is targeted by an assignment rule; remove or retarget the rule first"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Thread-safe in-memory store for computer groups, assignment rules, and
 /// managed computers.
 #[derive(Debug, Default)]
@@ -911,6 +951,15 @@ impl GroupStore {
         }
     }
 
+    /// Whether the group may be deleted once it has no computers.
+    ///
+    /// # Errors
+    ///
+    /// The reason it may not.
+    pub fn check_deletable(&self, tenant_id: &str, group_id: &str) -> Result<(), GroupError> {
+        self.lock().check_deletable(tenant_id, group_id)
+    }
+
     /// Deletes a group; refuses built-in groups or groups with members unless
     /// `force` is true (which moves members to `Default`).
     pub fn delete_group(
@@ -920,40 +969,7 @@ impl GroupStore {
         force: bool,
     ) -> Result<(), GroupError> {
         let mut guard = self.lock();
-        let Some(g) = guard
-            .groups
-            .get(group_id)
-            .filter(|g| g.tenant_id == tenant_id)
-        else {
-            return Err(GroupError::NotFound(format!(
-                "group '{group_id}' not found"
-            )));
-        };
-        if g.built_in {
-            return Err(GroupError::Conflict(format!(
-                "built-in group '{}' cannot be deleted",
-                g.name
-            )));
-        }
-        let has_children = guard
-            .groups
-            .values()
-            .any(|c| c.tenant_id == tenant_id && c.parent_id.as_deref() == Some(group_id));
-        if has_children {
-            return Err(GroupError::Conflict(
-                "group has child groups; delete or re-parent children first".to_owned(),
-            ));
-        }
-        let referenced_by_rule = guard
-            .assignment_rules
-            .get(tenant_id)
-            .is_some_and(|rules| rules.iter().any(|r| r.target_group_id == group_id));
-        if referenced_by_rule {
-            return Err(GroupError::Conflict(
-                "group is targeted by an assignment rule; remove or retarget the rule first"
-                    .to_owned(),
-            ));
-        }
+        guard.check_deletable(tenant_id, group_id)?;
         let enrolled = self
             .enrolled()
             .values()

@@ -122,18 +122,23 @@ kubectl -n palisade create configmap palisade-ca-bundles \
 ```
 
 > **Agents check the server against a pinned root CA**, the one in `root-ca.crt`. A server certificate from
-> another CA, such as the cert-manager issuer below, works for browsers, but agents refuse it. For a
-> cluster that agents connect to, create `palisade-server-tls` from `tls/server.crt` and
-> `tls/server.key` instead of applying the certificate resource, and replace it before its 397 days end
-> ([how](../../crates/palisade-server/README.md#setting-up)).
+> another CA works for browsers, but agents refuse it. So create `palisade-server-tls` from the
+> generated files, and replace it before its 397 days end
+> ([how](../../crates/palisade-server/README.md#setting-up)):
+>
+> ```bash
+> kubectl -n palisade create secret tls palisade-server-tls \
+>   --cert=./palisade-secrets/tls/server.crt --key=./palisade-secrets/tls/server.key
+> ```
+>
+> For a console that no agent uses, cert-manager can issue it: add `cert-manager-certificates.yaml` to
+> the overlay's resources.
 
 ### Step 3: Apply the Tanzu Kustomize overlay
 
 ```bash
 kubectl apply -k deploy/on-prem/vmware-tanzu/
-
-# Verify cert-manager issued the P-384 TLS certificate
-kubectl -n palisade wait --for=condition=Ready certificate/palisade-server-tls --timeout=120s
+kubectl -n palisade rollout status deployment/palisade-server --timeout=180s
 ```
 
 ### Step 4: Bootstrap two-role PostgreSQL, run migration Job, and create first admin

@@ -1410,7 +1410,7 @@ pub(super) async fn collect_files(
             FileRow {
                 sha256: f.sha256,
                 name,
-                signed: f.facts.publisher.is_some(),
+                signed: f.facts.signature == crate::apps::evidence::SignaturePresence::Signed,
                 publisher: f.facts.publisher.unwrap_or_else(|| {
                     if f.facts.signature == crate::apps::evidence::SignaturePresence::Signed {
                         "Signed, not trusted".to_owned()
@@ -1452,6 +1452,9 @@ pub(super) async fn collect_files(
             reputation: "Not checked".to_owned(),
         });
         entry.prevalence = entry.prevalence.max(rec.computer_count);
+        if rec.trust_state != TrustState::Neutral {
+            entry.global_state = trust_label(rec.trust_state).to_owned();
+        }
     }
     let listed: BTreeMap<String, TrustState> = state
         .api_catalogue
@@ -1504,6 +1507,12 @@ pub(super) async fn collect_files(
     for (sha, set) in hosts {
         if let Some(row) = seen.get_mut(&sha) {
             row.prevalence = row.prevalence.max(set.len() as u64);
+        }
+    }
+    // An explicit decision about a file wins, wherever the file was seen.
+    for (sha, trust) in listed {
+        if let Some(row) = seen.get_mut(&sha.to_ascii_lowercase()) {
+            row.global_state = trust_label(trust).to_owned();
         }
     }
     let mut rows: Vec<FileRow> = seen.into_values().collect();
@@ -1814,11 +1823,16 @@ pub(super) async fn console_events_export(
         "none",
         &principal.permissions,
     );
-    let found = match state
-        .search_events(&principal.acting_tenant, &query, &principal.permissions)
+    let (rows, truncated) = match state
+        .search_events_up_to(
+            &principal.acting_tenant,
+            &query,
+            &principal.permissions,
+            MAX_EXPORT_ROWS,
+        )
         .await
     {
-        Ok(r) => r.items,
+        Ok(r) => (r.items, r.truncated),
         Err(e) => {
             return super::console_error(
                 &state,
@@ -1829,15 +1843,13 @@ pub(super) async fn console_events_export(
             );
         }
     };
-    let truncated = found.len() > MAX_EXPORT_ROWS;
-    let rows = &found[..found.len().min(MAX_EXPORT_ROWS)];
     let csv = q.get("format").is_none_or(|f| f != "ndjson");
     let mut out = String::new();
     if csv {
         out.push_str(
             "time,computer,user,decision,mode,file,sha256,publisher,parent,rule,policy_revision,command_line\r\n",
         );
-        for item in rows {
+        for item in &rows {
             let r = event_row(item);
             let line: Vec<String> = [
                 r.timestamp.as_str(),
@@ -1860,7 +1872,7 @@ pub(super) async fn console_events_export(
             out.push_str("\r\n");
         }
     } else {
-        for item in rows {
+        for item in &rows {
             out.push_str(&item.to_string());
             out.push('\n');
         }

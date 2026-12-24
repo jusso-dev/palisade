@@ -1017,13 +1017,6 @@ impl MgmtState {
                     self.tenants.upsert_hydrated(t);
                 }
             }
-            let adopted = super::fleet::mirror::adopt_groups(&mut tx, &self.groups).await?;
-            if adopted > 0 {
-                tracing::info!(
-                    adopted,
-                    "groups made before the console managed them were taken over"
-                );
-            }
             for t in self.tenants.list_all() {
                 if t.kind == TenantKind::Root
                     && let Some(id) = t.id.parse().ok()
@@ -1031,6 +1024,14 @@ impl MgmtState {
                     self.root_tenant_id = id;
                 }
                 self.seed_tenant_defaults(&t.id);
+            }
+            // After the defaults, which only a tenant without groups gets.
+            let adopted = super::fleet::mirror::adopt_groups(&mut tx, &self.groups).await?;
+            if adopted > 0 {
+                tracing::info!(
+                    adopted,
+                    "groups made before the console managed them were taken over"
+                );
             }
             // Still under the lock: the first server makes the keys of the
             // installation, and every later one has just loaded them.

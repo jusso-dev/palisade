@@ -46,7 +46,8 @@ pub(in crate::mgmt) async fn write_groups(
     };
 
     // Names are unique among siblings, so first give up every name that
-    // changes hands.
+    // changes hands. What stands in for it is longer than a name may be, so
+    // nobody can have it.
     let gone: Vec<Uuid> = existing
         .values()
         .filter(|r| !r.4 && !wanted.contains_key(&r.0))
@@ -63,7 +64,7 @@ pub(in crate::mgmt) async fn write_groups(
         .collect();
     if !gone.is_empty() || !renamed.is_empty() {
         sqlx::query(
-            "UPDATE palisade.computer_group SET name = id::text, parent_id = NULL,
+            "UPDATE palisade.computer_group SET name = repeat('.', 150) || id::text, parent_id = NULL,
                  retired_at = CASE WHEN id = ANY ($1) THEN now() END
              WHERE id = ANY ($1) OR id = ANY ($2)",
         )

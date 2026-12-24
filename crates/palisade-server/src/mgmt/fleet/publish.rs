@@ -504,6 +504,18 @@ pub(super) async fn publish(
                 let mut revisions = rollout.revisions.clone();
                 revisions.extend(c.revisions);
                 let desired = Desired::new(state, &tenant, group, &revisions);
+                // Some of the group's computers would start to block.
+                if desired.mode == EnforcementMode::Enforce
+                    && head.mode.as_deref() != Some("enforce")
+                    && let Err(e) = require_readiness(&tenant, group, head, locked_down)
+                {
+                    if strict {
+                        return Err(e);
+                    }
+                    tracing::error!(group = %group.id,
+                        "the group's canary needs a readiness report before it enforces");
+                    continue;
+                }
                 match desired.compile(tenant_id, id, 1, now) {
                     Ok((compiled, _)) => {
                         canaries.insert(

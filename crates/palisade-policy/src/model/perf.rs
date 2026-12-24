@@ -274,7 +274,8 @@ impl PerfDeviceClass {
 #[serde(deny_unknown_fields)]
 pub struct PerfBudgets {
     /// Steady-state average CPU target over 5 minutes, in percent (`0.01`
-    /// to `100`).
+    /// to `100`). It applies once the first scan of the files is complete;
+    /// until then background work keeps to `cpu_burst_pct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_avg_pct: Option<CpuPercent>,
     /// Maximum CPU share background work may use while running, in percent
@@ -329,7 +330,8 @@ impl PerfBudgets {
 #[serde(deny_unknown_fields)]
 pub struct PerfSettings {
     /// Steady-state average CPU target over 5 minutes, in percent (`0.01`
-    /// to `100`).
+    /// to `100`). It applies once the first scan of the files is complete;
+    /// until then background work keeps to `cpu_burst_pct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_avg_pct: Option<CpuPercent>,
     /// Maximum CPU share background work may use while running, in percent

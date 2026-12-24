@@ -123,13 +123,21 @@ impl Dir<'_> {
     }
 
     /// Loads the P-384 key in `name`, made first if missing, into `signer`.
+    /// A new key would not fit `listed_in`, if that is already there.
     fn key(
         &mut self,
         signer: &mut SoftwareSigner,
         name: &'static str,
         purpose: KeyPurpose,
+        listed_in: &str,
     ) -> Result<PublicKey, String> {
         if self.missing(name)? {
+            if self.path(listed_in).exists() {
+                return Err(format!(
+                    "{name} is missing, but agents trust the one that {listed_in} was made for; \
+                     put it back from a backup"
+                ));
+            }
             let key = generate_pkcs8(P384).map_err(|e| format!("cannot make a key: {e}"))?;
             let pem = Zeroizing::new(pem("PRIVATE KEY", key.expose()));
             self.write(name, pem.as_bytes(), true)?;
@@ -239,7 +247,7 @@ pub fn run(args: &InitArgs, now: Timestamp) -> Result<Made, String> {
                 "{ROOT_KEY} is needed to make what is missing; put it back while this runs"
             ));
         }
-        let public = dir.key(&mut signer, ROOT_KEY, KeyPurpose::RootCa)?;
+        let public = dir.key(&mut signer, ROOT_KEY, KeyPurpose::RootCa, ROOT_CERT)?;
         if dir.missing(ROOT_CERT)? {
             let kid = Kid::of_spki(public.spki_der());
             let cert = CaCertificate::self_signed_root(
@@ -256,7 +264,12 @@ pub fn run(args: &InitArgs, now: Timestamp) -> Result<Made, String> {
     }
     let root = dir.ca(ROOT_CERT, KeyPurpose::RootCa)?;
 
-    let issuing_key = dir.key(&mut signer, ISSUING_KEY, KeyPurpose::IssuingCa)?;
+    let issuing_key = dir.key(
+        &mut signer,
+        ISSUING_KEY,
+        KeyPurpose::IssuingCa,
+        ISSUING_CERT,
+    )?;
     if dir.missing(ISSUING_CERT)? {
         let cert = CaCertificate::issuing_ca(
             &signer,
@@ -284,14 +297,15 @@ pub fn run(args: &InitArgs, now: Timestamp) -> Result<Made, String> {
             }
         }
         let (key, pkcs8) = LeafKey::generate().map_err(|e| format!("cannot make a key: {e}"))?;
-        let cert = LeafCertificate::server(
-            &signer,
-            &issuing,
-            key.public_key(),
-            &names,
-            validity(now, SERVER_DAYS)?,
+        // The issuing CA cannot vouch for longer than it is valid itself.
+        let wanted = validity(now, SERVER_DAYS)?;
+        let valid = Validity::new(
+            wanted.not_before(),
+            wanted.not_after().min(issuing.validity().not_after()),
         )
-        .map_err(|e| format!("cannot make the server certificate: {e}"))?;
+        .map_err(|_| format!("{ISSUING_CERT} has expired; make a new installation's keys"))?;
+        let cert = LeafCertificate::server(&signer, &issuing, key.public_key(), &names, valid)
+            .map_err(|e| format!("cannot make the server certificate: {e}"))?;
         // Agents find the pinned root in the chain the server sends.
         let chain = [cert.der(), issuing.der(), root.der()]
             .map(|der| pem("CERTIFICATE", der))
@@ -303,8 +317,13 @@ pub fn run(args: &InitArgs, now: Timestamp) -> Result<Made, String> {
         dir.made.kept.extend([SERVER_CERT, SERVER_KEY]);
     }
 
-    let policy = dir.key(&mut signer, POLICY_KEY, KeyPurpose::PolicySigning)?;
-    let unlock = dir.key(&mut signer, UNLOCK_KEY, KeyPurpose::UnlockToken)?;
+    let policy = dir.key(
+        &mut signer,
+        POLICY_KEY,
+        KeyPurpose::PolicySigning,
+        TRUST_SET,
+    )?;
+    let unlock = dir.key(&mut signer, UNLOCK_KEY, KeyPurpose::UnlockToken, TRUST_SET)?;
     if dir.missing(TRUST_SET)? {
         let set = trust_set(&root, policy, unlock, now)?;
         let signed = SignedTrustSet::sign(&set, &signer, &[root.kid()])
@@ -444,6 +463,15 @@ mod tests {
         dir
     }
 
+    fn restore(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     #[test]
     fn what_it_writes_passes_the_servers_own_checks() {
         let dir = temp("checks");
@@ -481,6 +509,27 @@ mod tests {
             run(&args(&dir), now).unwrap().written,
             [SERVER_KEY, SERVER_CERT]
         );
+        // Late in the issuing CA's life, the certificate is valid for less.
+        for name in [SERVER_CERT, SERVER_KEY] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        let late = now.unix_micros() + (ISSUING_DAYS - 30) * DAY_MICROS;
+        run(&args(&dir), Timestamp::from_unix_micros(late).unwrap()).unwrap();
+
+        // Agents trust the keys in the trust set; others would not do.
+        for (key, listed_in) in [
+            (POLICY_KEY, TRUST_SET),
+            (UNLOCK_KEY, TRUST_SET),
+            (ISSUING_KEY, ISSUING_CERT),
+        ] {
+            let kept = std::fs::read(dir.join(key)).unwrap();
+            std::fs::remove_file(dir.join(key)).unwrap();
+            let refused = run(&args(&dir), now).unwrap_err();
+            assert!(refused.contains(key) && refused.contains(listed_in));
+            assert!(!dir.join(key).exists());
+            restore(&dir.join(key), &kept);
+        }
+
         // What the root signs needs its key.
         std::fs::remove_file(dir.join(TRUST_SET)).unwrap();
         assert!(run(&args(&dir), now).unwrap_err().contains(ROOT_KEY));

@@ -1160,8 +1160,8 @@ impl EventSearchStore {
             .push(event);
     }
 
-    /// Adds events read from the enrolment tables, oldest first, and keeps the
-    /// newest `cap`.
+    /// Adds events read from the enrolment tables, and keeps the newest `cap`
+    /// by the time they happened.
     pub(crate) fn extend_window(
         &self,
         tenant_id: &str,
@@ -1174,6 +1174,10 @@ impl EventSearchStore {
         let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
         let rows = events.entry(tenant_id.to_owned()).or_default();
         rows.extend(fresh);
+        // Events can arrive long after they happened. The times are all in the
+        // same RFC 3339 form, whose text sorts by time.
+        let at = |r: &Map<String, Value>| r.get("occurred_at").map(ToString::to_string);
+        rows.sort_by_cached_key(at);
         let excess = rows.len().saturating_sub(cap);
         rows.drain(..excess);
     }

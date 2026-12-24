@@ -123,6 +123,11 @@ podman run --rm --network palisade-net --user 65532:65532 \
   --secret palisade_db_runtime_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-runtime.password \
   --secret palisade_db_owner_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-owner.password \
   --secret palisade_management_kek,mode=0400,uid=65532,gid=65532,target=/run/secrets/management-kek.key \
+  --secret palisade_issuing_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/agent-ca.key \
+  --secret palisade_enrol_pepper,mode=0400,uid=65532,gid=65532,target=/run/secrets/enrol-pepper.key \
+  --secret palisade_policy_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/policy-signing.key \
+  --secret palisade_unlock_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/unlock-signing.key \
+  --secret palisade_escrow_kek,mode=0400,uid=65532,gid=65532,target=/run/secrets/escrow-kek.key \
   "${DIGEST}" check-config --config /etc/palisade/server.toml
 
 podman run --rm --network palisade-net --user 65532:65532 \

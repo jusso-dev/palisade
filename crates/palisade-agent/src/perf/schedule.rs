@@ -52,6 +52,8 @@ pub struct Signals {
     pub user_active: bool,
     /// A full-screen or presentation app runs (from the session helper).
     pub presentation: bool,
+    /// The first scan of the files is not finished.
+    pub first_scan: bool,
 }
 
 /// Why background work is paused.
@@ -132,7 +134,9 @@ pub fn decide(budgets: &Budgets, s: &Signals) -> Decision {
     if s.user_active {
         return Decision::Pause(PauseReason::UserActive);
     }
-    let over_average = s.cpu_avg_bp.is_some_and(|c| c > budgets.cpu_avg_bp);
+    // The average is for the steady state. The first scan is what leads there:
+    // held to the average, it takes days on a small server.
+    let over_average = !s.first_scan && s.cpu_avg_bp.is_some_and(|c| c > budgets.cpu_avg_bp);
     let mut cpu = if over_average {
         budgets.cpu_avg_bp
     } else {
@@ -168,6 +172,21 @@ mod tests {
     }
 
     #[test]
+    fn the_first_scan_may_use_the_burst_budget_until_it_ends() {
+        let busy = |first_scan| Signals {
+            cpu_avg_bp: Some(5_000),
+            first_scan,
+            ..Signals::default()
+        };
+        let run = |cpu_bp| Decision::Run {
+            cpu_bp,
+            shrink_caches: false,
+        };
+        assert_eq!(decide(&ws(), &busy(true)), run(2_500));
+        assert_eq!(decide(&ws(), &busy(false)), run(100));
+    }
+
+    #[test]
     fn each_pause_reason_in_order() {
         let all = Signals {
             memory_mb: Some(500),
@@ -177,6 +196,7 @@ mod tests {
             battery_pct: Some(10),
             user_active: true,
             presentation: true,
+            first_scan: false,
         };
         let mut s = all;
         let order = [

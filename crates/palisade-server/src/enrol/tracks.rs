@@ -61,6 +61,13 @@ struct DeviceState {
     content: Option<Vec<u8>>,
 }
 
+/// Reads [`DeviceState`].
+const STATE: &str = "
+    SELECT d.id, d.group_id, COALESCE(d.enrolled_group_id, d.group_id) AS enrolled,
+        d.quarantined, t.version, t.content_sha256 AS content
+    FROM palisade.device d
+    LEFT JOIN palisade.device_policy t ON t.tenant_id = d.tenant_id AND t.device_id = d.id";
+
 fn digest(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();
     for p in parts {
@@ -86,20 +93,21 @@ pub(crate) async fn sync(
     now: Timestamp,
 ) -> Result<BTreeSet<Uuid7>, DbError> {
     let canary_groups: Vec<Uuid> = canaries.keys().map(|g| uuid(*g)).collect();
-    let devices: Vec<DeviceState> = sqlx::query_as(
-        "SELECT d.id, d.group_id, COALESCE(d.enrolled_group_id, d.group_id) AS enrolled,
-                d.quarantined, t.version, t.content_sha256 AS content
-         FROM palisade.device d
-         LEFT JOIN palisade.device_policy t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
-         WHERE d.tenant_id = $1 AND NOT d.revoked
-           AND (d.quarantined OR t.device_id IS NOT NULL OR d.group_id = ANY ($2)
-                OR d.group_id <> COALESCE(d.enrolled_group_id, d.group_id))
-         ORDER BY d.id FOR UPDATE OF d",
-    )
-    .bind(uuid(tenant))
-    .bind(&canary_groups)
-    .fetch_all(tx.conn())
-    .await?;
+    // Lock first, then read. A statement that had to wait for the lock still
+    // sees the joined row as it was before, and with it an old version.
+    let mut devices: Vec<DeviceState> = Vec::new();
+    for lock in ["FOR UPDATE OF d", ""] {
+        devices = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{STATE} WHERE d.tenant_id = $1 AND NOT d.revoked
+               AND (d.quarantined OR t.device_id IS NOT NULL OR d.group_id = ANY ($2)
+                    OR d.group_id <> COALESCE(d.enrolled_group_id, d.group_id))
+             ORDER BY d.id {lock}"
+        )))
+        .bind(uuid(tenant))
+        .bind(&canary_groups)
+        .fetch_all(tx.conn())
+        .await?;
+    }
     let mut changed = BTreeSet::new();
     if devices.is_empty() {
         return Ok(changed);
@@ -376,8 +384,9 @@ impl super::EnrolService {
             let Some(row) = row else {
                 return Ok(None);
             };
-            let ready = !row.quarantined
-                || row.own_content.as_deref() == Some(digest(&[b"quarantine"]).as_slice());
+            // Entering and leaving quarantine both take a new bundle.
+            let locked = row.own_content.as_deref() == Some(digest(&[b"quarantine"]).as_slice());
+            let ready = row.quarantined == locked;
             if let (true, Some(version), Some(hash), Some(envelope)) =
                 (ready, row.own_version, row.own_hash, row.own_envelope)
             {
@@ -414,17 +423,17 @@ async fn sync_one(
     device: &super::DeviceRecord,
     now: Timestamp,
 ) -> Result<(), DbError> {
-    let state: Option<DeviceState> = sqlx::query_as(
-        "SELECT d.id, d.group_id, COALESCE(d.enrolled_group_id, d.group_id) AS enrolled,
-                d.quarantined, t.version, t.content_sha256 AS content
-         FROM palisade.device d
-         LEFT JOIN palisade.device_policy t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
-         WHERE d.tenant_id = $1 AND d.id = $2 FOR UPDATE OF d",
-    )
-    .bind(uuid(device.tenant.0))
-    .bind(uuid(device.device.0))
-    .fetch_optional(tx.conn())
-    .await?;
+    let mut state: Option<DeviceState> = None;
+    // Lock first, then read, as in `sync`.
+    for lock in ["FOR UPDATE OF d", ""] {
+        state = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{STATE} WHERE d.tenant_id = $1 AND d.id = $2 {lock}"
+        )))
+        .bind(uuid(device.tenant.0))
+        .bind(uuid(device.device.0))
+        .fetch_optional(tx.conn())
+        .await?;
+    }
     let Some(d) = state else {
         return Ok(());
     };

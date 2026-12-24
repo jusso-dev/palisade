@@ -15,7 +15,7 @@ Appears at: `/policy/perf`.
 | Field | Type | Required | Default | Constraints | Since | Description |
 |---|---|---|---|---|---|---|
 | `by_device_class` | map of [`PerfBudgets`](perf-budgets.md) | no |  | keys: one of `workstation`, `server`, `multi_session` | 1.0.0 | Per-device-class overrides, applied on top of the policy-wide fields above. |
-| `cpu_avg_pct` | [`CpuPercent`](types.md#cpupercent) | no |  |  | 1.0.0 | Steady-state average CPU target over 5 minutes, in percent (`0.01` to `100`). |
+| `cpu_avg_pct` | [`CpuPercent`](types.md#cpupercent) | no |  |  | 1.0.0 | Steady-state average CPU target over 5 minutes, in percent (`0.01` to `100`). It applies once the first scan of the files is complete; until then background work keeps to `cpu_burst_pct`. |
 | `cpu_burst_pct` | [`CpuPercent`](types.md#cpupercent) | no |  |  | 1.0.0 | Maximum CPU share background work may use while running, in percent (`0.01` to `100`, at least `cpu_avg_pct`). |
 | `cpu_hard_cap_pct` | [`CpuPercent`](types.md#cpupercent) | no |  |  | 1.0.0 | Optional OS-enforced hard CPU ceiling for the agent process tree (Windows Job Object `JOB_OBJECT_CPU_RATE_CONTROL`), in percent (`0.01` to `100`, at least `cpu_avg_pct`). Acts as a coarse backstop alongside cooperative pacing; unset disables the hard ceiling. |
 | `disk_space_min_free_mb` | integer | no |  | 0 to 1048576; format `uint32` | 1.0.0 | Minimum free space on the agent's data volume before background work pauses, in MB (`0` to `1048576`). |

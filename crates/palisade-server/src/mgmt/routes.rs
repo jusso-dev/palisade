@@ -3767,7 +3767,7 @@ async fn authorize_tenant_request(
 /// Checks whether `principal` holds `perm` for the concrete `resource`
 /// (enforcing object-scoped `group_ids` / `policy_ids` / `rule_group_ids`
 /// bindings for session principals).
-fn principal_can_on_resource(
+pub(crate) fn principal_can_on_resource(
     state: &MgmtState,
     principal: &Principal,
     perm: &'static str,
@@ -6910,7 +6910,14 @@ async fn groups_patch(
     {
         return forbidden_missing_perm("group.assign_policy");
     }
+    // Saving another setting of a group that already enforces is no change of
+    // mode.
+    let enforces = state
+        .groups
+        .get_group(&principal.acting_tenant, &group_id)
+        .is_some_and(|g| g.mode == EnforcementMode::Enforce);
     if req.mode == Some(EnforcementMode::Enforce)
+        && !enforces
         && !principal_can_on_resource(
             &state,
             &principal,
@@ -7038,6 +7045,13 @@ async fn groups_delete(
         .groups
         .get_group(&principal.acting_tenant, &group_id)
         .and_then(|g| serde_json::to_value(g).ok());
+    // Nothing is moved out of a group that then stays.
+    if let Err(e) = state
+        .groups
+        .check_deletable(&principal.acting_tenant, &group_id)
+    {
+        return group_err_response(e);
+    }
     if force
         && let Err(e) =
             super::fleet::routes::empty_group(&state, &principal.acting_tenant, &group_id).await

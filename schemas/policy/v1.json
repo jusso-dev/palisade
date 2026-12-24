@@ -4714,7 +4714,7 @@
               "type": "null"
             }
           ],
-          "description": "Steady-state average CPU target over 5 minutes, in percent (`0.01`\nto `100`)."
+          "description": "Steady-state average CPU target over 5 minutes, in percent (`0.01`\nto `100`). It applies once the first scan of the files is complete;\nuntil then background work keeps to `cpu_burst_pct`."
         },
         "cpu_burst_pct": {
           "anyOf": [
@@ -4892,7 +4892,7 @@
               "type": "null"
             }
           ],
-          "description": "Steady-state average CPU target over 5 minutes, in percent (`0.01`\nto `100`)."
+          "description": "Steady-state average CPU target over 5 minutes, in percent (`0.01`\nto `100`). It applies once the first scan of the files is complete;\nuntil then background work keeps to `cpu_burst_pct`."
         },
         "cpu_burst_pct": {
           "anyOf": [

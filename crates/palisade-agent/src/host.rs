@@ -645,6 +645,7 @@ fn with_events(
                 resources.exclusions(),
             ),
     );
+    resources.attach_first_scan(inventory.baseline_complete());
     #[cfg(windows)]
     if let Some(dir) = &data_dir {
         let binding = crate::image::DeviceBinding::installed(dir);

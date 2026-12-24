@@ -62,6 +62,8 @@ pub struct Sample {
     pub interactive_idle: Option<Duration>,
     /// Whether a fullscreen or presentation app is active. `None` when unknown.
     pub presentation: Option<bool>,
+    /// The first scan of the files is not finished.
+    pub first_scan: bool,
 }
 
 /// Reads the resources. Called off the async workers.
@@ -169,6 +171,7 @@ impl Governor {
                 .interactive_idle
                 .is_some_and(|idle| idle < schedule::USER_IDLE_GRACE),
             presentation: s.presentation.unwrap_or(false),
+            first_scan: s.first_scan,
         };
         (schedule::decide(&self.budgets, &signals), signals)
     }
@@ -262,6 +265,8 @@ pub struct ResourceGovernor {
     last_sample: Mutex<Option<Sample>>,
     policy_state: Mutex<PolicyState>,
     health: Mutex<Health>,
+    /// Set once the first scan of the files has finished.
+    scanned: std::sync::OnceLock<Arc<AtomicBool>>,
 }
 
 /// Per-subsystem resource metrics snapshot exposed by [`ResourceGovernor`] (#65).
@@ -328,7 +333,14 @@ impl ResourceGovernor {
                 ..PolicyState::default()
             }),
             health: Mutex::new(Health::Healthy),
+            scanned: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Lets background work use the burst budget until `scanned` is set, which
+    /// the inventory does when its first scan ends.
+    pub fn attach_first_scan(&self, scanned: Arc<AtomicBool>) {
+        let _ = self.scanned.set(scanned);
     }
 
     /// The governor for this platform, with the budgets of `class`.
@@ -638,6 +650,10 @@ impl ResourceGovernor {
         self.sync_policy();
         let mut s = self.probe.sample();
         self.signal_probes.apply_to(&mut s);
+        s.first_scan = self
+            .scanned
+            .get()
+            .is_some_and(|done| !done.load(Ordering::Acquire));
         *self
             .last_sample
             .lock()

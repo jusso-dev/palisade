@@ -933,6 +933,21 @@ pub fn run_stash(token: &EnrollToken) -> std::process::ExitCode {
         eprintln!("palisade-agent: cannot find the data folder (ProgramData)");
         return std::process::ExitCode::FAILURE;
     };
+    // The installer cannot check a pin itself. With a wrong one the agent would
+    // never enrol, so the installation fails here instead.
+    let pin = palisade_core::platform::Registry::value(
+        &crate::platform::windows::WindowsRegistry,
+        Hive::LocalMachine,
+        SETTINGS_KEY,
+        "CaPin",
+    );
+    if let Ok(Some(RegistryValue::String(pin))) = pin
+        && !pin.is_empty()
+        && let Err(e) = crate::comms::enrol::parse_pin(&pin)
+    {
+        eprintln!("palisade-agent: CA_PIN is wrong: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
     let protector = crate::policy_cache::protect::Dpapi;
     match stash_token(
         &crate::platform::windows::WindowsFileSystem,

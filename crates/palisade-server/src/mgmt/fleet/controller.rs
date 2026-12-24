@@ -24,6 +24,8 @@ struct Ring {
     metrics: RingMetrics,
     /// Every computer that is reachable runs what it should.
     settled: bool,
+    /// Every computer it is for has a later deployment's revisions.
+    taken_over: bool,
 }
 
 fn blocks_per_hour(
@@ -62,7 +64,20 @@ impl MgmtState {
         let ring = dep.rings.get(dep.current_ring)?;
         let groups = super::publish::rollout_groups(self, &dep.tenant_id);
         let all = self.groups.list_computers(&dep.tenant_id);
-        let targets: Vec<&ManagedComputer> = all
+        // The revisions of this deployment that a computer should have.
+        let wanted = |c: &ManagedComputer| -> Vec<(&str, i64)> {
+            let group = groups.iter().find(|g| g.id == c.primary_group_id);
+            dep.items
+                .iter()
+                .filter(|i| group.is_some_and(|g| g.policies.contains(&i.policy_id)))
+                .map(|i| (i.policy_id.as_str(), i.revision_no))
+                .collect()
+        };
+        // A later deployment of the same policy may have taken a computer over.
+        let has = |given: &BTreeMap<String, i64>, c: &ManagedComputer| {
+            wanted(c).iter().all(|(p, n)| given.get(*p) == Some(n))
+        };
+        let (targets, taken_over): (Vec<&ManagedComputer>, Vec<&ManagedComputer>) = all
             .iter()
             .filter(|c| c.device.as_ref().is_some_and(|d| !d.quarantined))
             .filter(|c| {
@@ -74,7 +89,7 @@ impl MgmtState {
                     p >= 100 || canary_bucket(&c.id, &dep.tenant_id) < u16::from(p) * 100
                 })
             })
-            .collect();
+            .partition(|c| has(&c.desired_revisions, c));
         let online: Vec<&ManagedComputer> = targets
             .iter()
             .copied()
@@ -86,7 +101,9 @@ impl MgmtState {
             .collect();
         let applied = online
             .iter()
-            .filter(|c| c.device.as_ref().is_some_and(|d| d.policy_current))
+            .filter(|c| {
+                c.device.as_ref().is_some_and(|d| d.policy_current) && has(&c.applied_revisions, c)
+            })
             .count();
         let unhealthy = online
             .iter()
@@ -100,6 +117,7 @@ impl MgmtState {
         let since = ring.activated_at_secs.unwrap_or(dep.started_at_secs);
         Some(Ring {
             settled: applied == online.len(),
+            taken_over: targets.is_empty() && !taken_over.is_empty(),
             metrics: RingMetrics {
                 online_targets: count(online.len()),
                 applied_targets: count(applied),
@@ -135,6 +153,14 @@ impl MgmtState {
             };
             let waited =
                 now.saturating_sub(active.activated_at_secs.unwrap_or(dep.started_at_secs));
+            if ring.taken_over {
+                // The list of computers can be older than the deployment.
+                if waited >= grace && self.deploy.abort(&dep.tenant_id, &dep.id, now).is_ok() {
+                    tracing::info!(event = "deployment.superseded", deployment = %dep.id,
+                        "a later deployment replaced this one on every computer");
+                }
+                continue;
+            }
             // An empty ring waits for somebody to say it may be.
             let nobody = ring.metrics.online_targets == 0
                 && !(ring.metrics.cohort_known_empty && active.gate.allow_empty_cohort);

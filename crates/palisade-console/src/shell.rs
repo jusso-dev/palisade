@@ -1322,6 +1322,18 @@ pub fn render_api_button(
     required_perm: &str,
     action: &ApiAction<'_>,
 ) -> Option<Html> {
+    render_api_button_to(ctx, required_perm, action, "")
+}
+
+/// As [`render_api_button`], for an action after which the current page is
+/// gone: `next` is the page to go to instead, or `""`.
+#[must_use]
+pub fn render_api_button_to(
+    ctx: &ConsoleContext,
+    required_perm: &str,
+    action: &ApiAction<'_>,
+    next: &str,
+) -> Option<Html> {
     if !ctx.can(required_perm) {
         return None;
     }
@@ -1331,6 +1343,9 @@ pub fn render_api_button(
         .attr("data-api-method", action.method)
         .attr("data-api-path", action.path)
         .attr("data-api-done", action.done);
+    if !next.is_empty() {
+        btn = btn.attr("data-api-next", next);
+    }
     if !action.body.is_empty() {
         btn = btn.attr("data-api-body", action.body);
     }

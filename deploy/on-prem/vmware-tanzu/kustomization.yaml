@@ -5,7 +5,9 @@ namespace: palisade
 resources:
   - ../../kubernetes/base
   - contour-httpproxy.yaml
-  - cert-manager-certificates.yaml
+  # Agents trust the root CA that `palisade-server init` makes, and no other. Create the
+  # palisade-server-tls secret from its tls/server.crt and tls/server.key. For a console that no
+  # agent uses, add cert-manager-certificates.yaml here instead.
   - vsphere-postgres-statefulset.yaml
   - antrea-networkpolicy.yaml
   - velero-backup-schedule.yaml

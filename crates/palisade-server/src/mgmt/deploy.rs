@@ -397,6 +397,10 @@ pub struct GroupRollout {
     /// Policy ID to revision number.
     #[serde(default)]
     pub revisions: BTreeMap<String, i64>,
+    /// The published revisions that automatic deployment already gave the
+    /// group. It gives each one once, so that somebody can deploy an older one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub automatic: BTreeMap<String, i64>,
     /// Revisions that only some of the group's computers have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanaryRollout>,
@@ -907,7 +911,9 @@ impl DeployStore {
                 if !rolling.contains(policy.as_str()) {
                     let entry = rollouts.entry(group.id.clone()).or_default();
                     tenant_id.clone_into(&mut entry.tenant_id);
-                    entry.revisions.insert(policy.clone(), *revision);
+                    if entry.automatic.insert(policy.clone(), *revision) != Some(*revision) {
+                        entry.revisions.insert(policy.clone(), *revision);
+                    }
                 }
             }
         }

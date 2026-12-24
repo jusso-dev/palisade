@@ -69,11 +69,12 @@ impl Row {
         let class = flag(&platform, "class")
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let machine_type = if class.contains("server") {
-            "server"
-        } else {
-            "workstation"
-        };
+        // A session host is a server, unless the client edition for many
+        // sessions runs on it.
+        let is_server = class.contains("server")
+            || (flag(&platform, "session_host") == Some("true")
+                && flag(&platform, "multi_session") == Some("false"));
+        let machine_type = if is_server { "server" } else { "workstation" };
         // `10.0.26100.1234`, or the build alone.
         let os_build = self
             .os_build
@@ -171,8 +172,10 @@ pub(super) async fn read(
               AND d.group_id = COALESCE(d.enrolled_group_id, d.group_id)
          LEFT JOIN palisade.console_publication applied ON applied.tenant_id = d.tenant_id
               AND applied.bundle_hash = d.reported_bundle_hash
+              AND COALESCE(applied.device_id, d.id) = d.id
          LEFT JOIN palisade.console_publication wanted ON wanted.tenant_id = d.tenant_id
               AND wanted.bundle_hash = COALESCE(t.bundle_hash, p.bundle_hash)
+              AND COALESCE(wanted.device_id, d.id) = d.id
          WHERE NOT d.revoked",
     )
     .fetch_all(tx.conn())
