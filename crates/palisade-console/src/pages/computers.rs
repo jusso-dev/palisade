@@ -366,7 +366,7 @@ fn group_select(
 }
 
 /// Makes the token without which an enrolled agent cannot be stopped.
-fn unlock_section(id: &str, enforces: bool) -> Html {
+fn unlock_section(id: &str) -> Html {
     let operation = |label: &str, value: &str, checked: bool| {
         el("label")
             .class("check")
@@ -431,16 +431,11 @@ fn unlock_section(id: &str, enforces: bool) -> Html {
                 .text("Token: ")
                 .elem(el("code").id("unlock-token").attr("dir", "ltr")),
         )
-        .opt_child(enforces.then(|| {
-            el("p")
-                .text(
-                    "This computer enforces its policy, so it also refuses an installer that no \
-                     rule allows. Before an upgrade, allow the new Palisade-x64.msi by its SHA-256 \
-                     hash, or move the computer to a group in audit mode until it is done.",
-                )
-                .build()
-        }))
-        .elem(el("p").text("Then run one of these as an administrator on the computer:"))
+        .elem(el("p").text(
+            "Then, as an administrator on the computer, copy the installer to the agent's own folder \
+             and run it from there. A computer that enforces its policy refuses an installer \
+             anywhere else, unless a rule allows it. On an ARM64 computer, use Palisade-arm64.msi.",
+        ))
         .elem(
             el("pre").elem(
                 el("code")
@@ -448,8 +443,13 @@ fn unlock_section(id: &str, enforces: bool) -> Html {
                     .attr("data-fill-from", "unlock-token")
                     .attr("data-fill-text", "<token>")
                     .text(
-                        "msiexec /i Palisade-x64.msi /qn UNLOCK_TOKEN=<token>\n\
-                         msiexec /x Palisade-x64.msi /qn UNLOCK_TOKEN=<token>",
+                        "copy Palisade-x64.msi C:\\ProgramData\\Palisade\\data\\update\\\n\
+                         \n\
+                         To upgrade:\n\
+                         msiexec /i C:\\ProgramData\\Palisade\\data\\update\\Palisade-x64.msi /qn UNLOCK_TOKEN=<token>\n\
+                         \n\
+                         To remove:\n\
+                         msiexec /x C:\\ProgramData\\Palisade\\data\\update\\Palisade-x64.msi /qn UNLOCK_TOKEN=<token>",
                     ),
             ),
         )
@@ -806,8 +806,7 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
         && view.device.is_some()
         && ctx.can("computer.uninstall_token")
     {
-        let enforces = view.device.as_ref().is_some_and(|d| d.mode == "enforce");
-        parts.push(unlock_section(&view.computer.id, enforces));
+        parts.push(unlock_section(&view.computer.id));
     }
     render_app_shell(ctx, &view.computer.name, Html::join(&parts))
 }
@@ -1330,7 +1329,8 @@ pub fn render_enrolment_page(ctx: &ConsoleContext, view: &EnrolmentView) -> Html
         .elem(el("h2").class("card-title").text("2. Install the agent"))
         .elem(el("p").text(
             "Copy Palisade-x64.msi from the release you run to the computer. Then run this there \
-             as an administrator. The code you create is filled in for you.",
+             as an administrator. The code you create is filled in for you. On an ARM64 computer, \
+             use Palisade-arm64.msi.",
         ))
         .elem(
             el("pre").elem(

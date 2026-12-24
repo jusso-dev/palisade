@@ -72,6 +72,19 @@ impl StopRequest {
     };
 }
 
+/// Whether the service ended the way it should. The service control manager
+/// takes an error exit for a crash and restarts the service a second later,
+/// which must not follow a stop it was asked for: an installer that stopped
+/// the agent to replace it would find it running, and protected, again. A
+/// subsystem that was too slow to stop is in the log.
+#[must_use]
+pub fn stopped_as_asked(request: StopRequest, report: &ShutdownReport) -> bool {
+    match request.reason {
+        StopReason::Requested | StopReason::SystemShutdown => true,
+        StopReason::ChannelClosed => report.is_clean(),
+    }
+}
+
 /// Builds the multi-threaded runtime: `min(4, cores)` workers unless
 /// configured, and a bounded blocking pool for file I/O and hashing.
 ///
@@ -1374,6 +1387,30 @@ pub fn run_console(args: &Args) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use crate::supervisor::StopOutcome;
+
+    #[test]
+    fn a_requested_stop_is_no_crash_even_if_a_subsystem_was_slow() {
+        let slow = ShutdownReport {
+            outcomes: vec![("comms", StopOutcome::Aborted)],
+        };
+        assert!(stopped_as_asked(StopRequest::REQUESTED, &slow));
+        assert!(stopped_as_asked(StopRequest::SYSTEM_SHUTDOWN, &slow));
+        let lost = StopRequest {
+            reason: StopReason::ChannelClosed,
+            budget: STOP_BUDGET,
+        };
+        assert!(!stopped_as_asked(lost, &slow));
+        let clean = ShutdownReport {
+            outcomes: vec![("comms", StopOutcome::Clean)],
+        };
+        assert!(stopped_as_asked(lost, &clean));
     }
 }
 

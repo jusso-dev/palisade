@@ -54,7 +54,8 @@ pub const SERVICE_NAME: &str = "PalisadeAgent";
 const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
 /// Service-specific exit code: configuration or start-up failed.
 const EXIT_START_FAILED: u32 = 1;
-/// Service-specific exit code: a subsystem did not stop cleanly.
+/// Service-specific exit code: nobody asked for the stop, and a subsystem did
+/// not stop cleanly.
 const EXIT_UNCLEAN_STOP: u32 = 2;
 /// Service-specific exit code: the service thread panicked.
 const EXIT_PANICKED: u32 = 3;
@@ -375,9 +376,10 @@ fn run(
     let stop = host::serve_controls(rx, events, guard, |allowed| {
         gate.set_stop_allowed(allowed, running);
     });
-    let (_, report) = runtime.block_on(host::run_until(supervisor, || gate.running(running), stop));
+    let (request, report) =
+        runtime.block_on(host::run_until(supervisor, || gate.running(running), stop));
     host::finish_runtime(runtime);
-    if report.is_clean() {
+    if host::stopped_as_asked(request, &report) {
         0
     } else {
         EXIT_UNCLEAN_STOP
