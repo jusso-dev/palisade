@@ -196,6 +196,9 @@ pub(crate) async fn committed(
     let needed = threshold(tx, tenant, group, now).await?;
     // Exactly the first crossing, including the newly present device. A pending
     // cohort keeps its original members if more copies arrive before classification.
+    // The order makes the planner use `propagation_digest`. The rows of a first
+    // inventory are new, so it has no statistics about them, and would otherwise
+    // read all of the tenant's rows in the primary key for every file.
     let crossings: Vec<Vec<u8>> = sqlx::query_scalar(
         "INSERT INTO palisade.propagation_pending (tenant_id,group_id,sha256,cohort)
          SELECT $1,$2,h.sha256,array_agg(c.device_id) FROM unnest($3::bytea[]) h(sha256)
@@ -203,7 +206,7 @@ pub(crate) async fn committed(
            SELECT p.device_id FROM palisade.propagation_presence p JOIN palisade.device d
             ON (p.tenant_id,p.device_id)=(d.tenant_id,d.id)
            WHERE p.tenant_id=$1 AND p.sha256=h.sha256 AND d.group_id=$2 AND NOT d.revoked
-             AND p.since_micros BETWEEN $4 AND $5 LIMIT ($6::bigint+1)
+             AND p.since_micros BETWEEN $4 AND $5 ORDER BY p.since_micros LIMIT ($6::bigint+1)
          ) c GROUP BY h.sha256 HAVING count(*)=$6 AND bool_or(c.device_id=$7)
          ON CONFLICT (tenant_id,sha256,group_id) DO UPDATE SET cohort=EXCLUDED.cohort RETURNING sha256",
     )

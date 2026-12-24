@@ -316,3 +316,62 @@ async fn committed_inventory_crosses_once_and_pending_identity_survives_restart(
     db.close().await;
     std::fs::remove_dir_all(keys.dir).unwrap();
 }
+
+/// The first inventory of the first device is stored in one transaction, so
+/// the planner knows nothing about its rows. Looking each file up in the
+/// primary key then reads all of them every time: 29,000 files took so long
+/// that the upload timed out, and started over.
+#[tokio::test]
+async fn a_first_inventory_looks_each_file_up_by_its_digest() {
+    const FILES: u64 = 3000;
+    let Some(f) = pg_fixture::Fixture::new("first_inventory").await else {
+        return;
+    };
+    f.migrate().await;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let now = SystemClock.now();
+    let [admin, agent] = free_ports();
+    let (keys, config) = write_ceremony_fixture("first-inv", now, "asd-strict", "", admin, agent);
+    let (tenant, group) = (keys.tenant, keys.group);
+    pg_fixture::seed(&f, pg_fixture::id(1), uid(tenant.0), uid(group), "target").await;
+    let (running, stack, _) =
+        start_with_db(&config, Arc::new(MutableClock::new(now)), Some(&db)).await;
+    let policy = json!({"schema_version":"1.0.0","policy":{"id":group,"name":"Pilot","revision":1,"mode":"audit","rule_sets":[]},"rule_sets":[]});
+    PgEnrolStore::new(db.clone())
+        .publish(
+            tenant,
+            group,
+            &signed_document(&stack, tenant, group, 1, now, &policy),
+            now,
+        )
+        .await
+        .unwrap();
+    let (_, tls) = enroll_test_device(&keys, admin, &keys.operator_token, group, 1).await;
+    for seq in 0..FILES / 1000 {
+        let entries: Vec<_> = (seq * 1000..(seq + 1) * 1000)
+            .map(|n| json!({"op":"present","path":format!("C:\\files\\{n}.exe"),"sha256":format!("{n:064x}"),"observed_at":now}))
+            .collect();
+        let last = (seq + 1) * 1000 == FILES;
+        let batch = json!({"generation":1,"seq":seq + 1,"kind":{"type":"snapshot","final_batch":last},"entries":entries});
+        crate::inventory::upload(&tls, agent, &batch).await;
+    }
+    // A session reports what it used a moment after its transaction.
+    let mut su = f.superuser_db_conn().await;
+    let mut lookups = 0;
+    for _ in 0..100 {
+        lookups = sqlx::query_scalar::<_, i64>(
+            "SELECT pg_stat_get_numscans('palisade.propagation_digest'::regclass)",
+        )
+        .fetch_one(&mut su)
+        .await
+        .unwrap();
+        if lookups > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(lookups >= i64::try_from(FILES).unwrap(), "{lookups}");
+    running.shutdown().await;
+    db.close().await;
+    std::fs::remove_dir_all(keys.dir).unwrap();
+}
