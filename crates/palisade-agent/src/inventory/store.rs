@@ -10,8 +10,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use palisade_core::platform::UtcTime;
+use palisade_fileid::fsctx::fold_case;
 
 use super::entry::{EntryKey, EntryState, InvEntry};
 
@@ -69,6 +71,23 @@ pub trait InventoryStore: Send {
         after: Option<&EntryKey>,
         max: usize,
     ) -> Result<Vec<InvEntry>, StoreError>;
+    /// The entries whose path is `path`, ignoring case. The monitor asks this
+    /// for every program that runs and every file that is written, so a store
+    /// of any size needs an index for it.
+    fn entries_at(&self, path: &str) -> Result<Vec<InvEntry>, StoreError> {
+        const PAGE: usize = 1_000;
+        let wanted = fold_case(path.trim());
+        let mut found = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self.entries_after(after.as_ref(), PAGE)?;
+            let Some(last) = page.last().map(|e| e.key) else {
+                return Ok(found);
+            };
+            found.extend(page.into_iter().filter(|e| fold_case(&e.path) == wanted));
+            after = Some(last);
+        }
+    }
     /// The number of entries.
     fn len(&self) -> Result<usize, StoreError>;
     /// Whether there are no entries.
@@ -101,6 +120,92 @@ pub trait InventoryStore: Send {
     /// across all volumes (for example under `clone_mode = "full_rescan"`, #68).
     /// Returns the number of entries removed.
     fn reset(&mut self) -> Result<usize, StoreError>;
+}
+
+/// A store that several threads use, locked for one operation at a time.
+///
+/// A scan reads and hashes files for hours, and waits in between so as not to
+/// slow the computer down. It must not keep the lock meanwhile: the process
+/// monitor needs the store for every program that runs.
+#[derive(Clone)]
+pub(crate) struct SharedStore(pub(crate) Arc<Mutex<dyn InventoryStore>>);
+
+impl SharedStore {
+    fn lock(&self) -> MutexGuard<'_, dyn InventoryStore + 'static> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl InventoryStore for SharedStore {
+    fn get(&self, key: &EntryKey) -> Result<Option<InvEntry>, StoreError> {
+        self.lock().get(key)
+    }
+
+    /// Keeps what the monitor recorded about the entry since the caller read
+    /// it, such as an execution while the scan was hashing the file.
+    fn put(&mut self, mut entry: InvEntry) -> Result<(), StoreError> {
+        let mut store = self.lock();
+        if let Some(current) = store.get(&entry.key)? {
+            entry.keep_observations(current);
+        }
+        store.put(entry)
+    }
+
+    fn remove(&mut self, key: &EntryKey) -> Result<(), StoreError> {
+        self.lock().remove(key)
+    }
+
+    fn keys_on(&self, volume_serial: u64) -> Result<Vec<EntryKey>, StoreError> {
+        self.lock().keys_on(volume_serial)
+    }
+
+    fn entries_after(
+        &self,
+        after: Option<&EntryKey>,
+        max: usize,
+    ) -> Result<Vec<InvEntry>, StoreError> {
+        self.lock().entries_after(after, max)
+    }
+
+    fn entries_at(&self, path: &str) -> Result<Vec<InvEntry>, StoreError> {
+        self.lock().entries_at(path)
+    }
+
+    fn len(&self) -> Result<usize, StoreError> {
+        self.lock().len()
+    }
+
+    fn cursor(&self, volume_serial: u64) -> Result<Option<JournalCursor>, StoreError> {
+        self.lock().cursor(volume_serial)
+    }
+
+    fn set_cursor(&mut self, volume_serial: u64, cursor: JournalCursor) -> Result<(), StoreError> {
+        self.lock().set_cursor(volume_serial, cursor)
+    }
+
+    fn clear_cursor(&mut self, volume_serial: u64) -> Result<(), StoreError> {
+        self.lock().clear_cursor(volume_serial)
+    }
+
+    fn checkpoint(&self, volume_serial: u64) -> Result<Option<ScanCheckpoint>, StoreError> {
+        self.lock().checkpoint(volume_serial)
+    }
+
+    fn set_checkpoint(
+        &mut self,
+        volume_serial: u64,
+        checkpoint: Option<ScanCheckpoint>,
+    ) -> Result<(), StoreError> {
+        self.lock().set_checkpoint(volume_serial, checkpoint)
+    }
+
+    fn purge_deleted(&mut self, before: UtcTime) -> Result<usize, StoreError> {
+        self.lock().purge_deleted(before)
+    }
+
+    fn reset(&mut self) -> Result<usize, StoreError> {
+        self.lock().reset()
+    }
 }
 
 /// The in-memory store.

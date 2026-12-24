@@ -80,6 +80,7 @@ pub struct CommsStatusSnapshot {
 pub struct CommsSubsystem {
     #[cfg(windows)]
     native: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
+    checks: Option<Arc<crate::health::subsystem::HealthSubsystem>>,
     config: CommsConfig,
     diagnostics_config: crate::config::LoadedConfig,
     protector: Arc<dyn Fn() -> std::io::Result<Box<dyn Protector>> + Send + Sync>,
@@ -142,6 +143,7 @@ impl CommsSubsystem {
         Self {
             #[cfg(windows)]
             native: None,
+            checks: None,
             config,
             diagnostics_config: Default::default(),
             protector: protector.into(),
@@ -405,6 +407,17 @@ impl CommsSubsystem {
         self
     }
 
+    /// Reports `checks`' own findings (self-test, audit settings, platform)
+    /// with every check-in.
+    #[must_use]
+    pub(crate) fn with_health_checks(
+        mut self,
+        checks: Arc<crate::health::subsystem::HealthSubsystem>,
+    ) -> Self {
+        self.checks = Some(checks);
+        self
+    }
+
     /// The health detail source for check-ins run under `ctx`.
     fn health_source(self: &Arc<Self>, ctx: &SubsystemContext) -> crate::health::HealthSource {
         let this = Arc::clone(self);
@@ -418,6 +431,10 @@ impl CommsSubsystem {
                 .or(this.reported.as_ref());
             let facts = cache.map(|c| crate::health::policy_facts(c, this.now()));
             let detail = crate::health::detail(&report, facts.as_ref());
+            let detail = match &this.checks {
+                Some(checks) => checks.supplement(detail),
+                None => detail,
+            };
             #[cfg(windows)]
             let detail = palisade_proto::comms::health::HealthDetail {
                 native_policies: this.native.as_ref().and_then(|p| p.current()),

@@ -18,6 +18,7 @@
     "tlsServerCertPem": { "value": "<pem-chain>" },
     "tlsServerKeyPem": { "value": "<pem-private-key>" },
     "agentClientCaCertPem": { "value": "<agent-ca-pem>" },
+    "enrolment": { "value": {} },
     "acrName": { "value": "" },
     "keyVaultName": { "value": "" },
     "internalIngressOnly": { "value": true },

@@ -152,7 +152,11 @@ pub(super) async fn read(
                 (extract(epoch FROM d.last_seen) * 1000000)::bigint AS seen_us,
                 d.last_ip, d.agent_version, d.os_build, d.quarantined, d.duplicate_suspected,
                 d.stale_at IS NOT NULL AS stale, d.placement, d.placement_locked, d.smbios_uuid,
-                h.summary #>> '{}' AS health, h.detail -> 'degraded_reasons' AS reasons,
+                h.summary #>> '{}' AS health,
+                COALESCE(h.detail -> 'degraded_reasons', '[]')
+                || COALESCE((SELECT jsonb_agg((s ->> 'name') || COALESCE(': ' || (s ->> 'message'), ''))
+                             FROM jsonb_path_query(h.detail,
+                                 '$.subsystems[*] ? (@.status != \"ok\")') s), '[]') AS reasons,
                 jsonb_path_query_first(h.detail,
                     '$.subsystems[*] ? (@.name == \"platform_flags\").message') #>> '{}' AS platform,
                 h.mode ->> 'mode' AS mode,

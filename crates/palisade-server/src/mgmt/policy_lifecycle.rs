@@ -53,6 +53,7 @@ pub enum OverridePermission {
 
 /// A single rule inside a managed policy document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyRule {
     /// Stable rule UUID preserved across revisions, imports, and diffs.
     pub id: String,
@@ -104,6 +105,7 @@ impl PolicyRule {
 
 /// Canonical policy document stored in drafts and immutable revisions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyDocument {
     /// Enforcement mode.
     #[serde(default)]
@@ -2063,6 +2065,18 @@ mod tests {
             review_by: None,
             tags: vec![],
         }
+    }
+
+    #[test]
+    fn a_document_in_another_format_is_refused_not_emptied() {
+        // The policy file format keeps its rules in `rule_sets`.
+        let file = json!({ "mode": "audit", "rule_sets": [{ "rules": [] }] });
+        assert!(serde_json::from_value::<PolicyDocument>(file).is_err());
+        let misspelt = json!({ "rules": [{
+            "id": "r1", "name": "Tool", "rule_type": "path", "action": "allow",
+            "match_value": "C:\\Tools\\*", "enable": false,
+        }] });
+        assert!(serde_json::from_value::<PolicyDocument>(misspelt).is_err());
     }
 
     #[test]

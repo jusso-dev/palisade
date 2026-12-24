@@ -190,6 +190,7 @@ fn expired_snapshot_is_resolved_once_for_each_reply() {
             Ok(Ack::WithRejections {
                 seq: 0,
                 rejected: 1,
+                unowned: 0,
             }),
             vec![1],
         ),
@@ -374,6 +375,7 @@ fn a_locally_rejected_prefix_cannot_establish_online_delivery() {
         Ok(Ack::WithRejections {
             seq: 1,
             rejected: 2,
+            unowned: 0,
         }),
         0,
         &mut out,
@@ -397,6 +399,7 @@ fn a_locally_rejected_prefix_cannot_establish_online_delivery() {
         Ok(Ack::WithRejections {
             seq: 3,
             rejected: 2,
+            unowned: 0,
         }),
         SEC,
         &mut out,

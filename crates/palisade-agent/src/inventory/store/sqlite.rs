@@ -8,8 +8,9 @@ use std::{
 };
 
 use palisade_core::platform::UtcTime;
-use palisade_fileid::fsctx::volume::LocationClass;
+use palisade_fileid::fsctx::{fold_case, volume::LocationClass};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use sha2::{Digest as _, Sha256};
 
 use super::{InventoryStore, JournalCursor, ScanCheckpoint, StoreError};
 use crate::inventory::entry::{Discovery, EntryKey, EntryState, InvEntry};
@@ -40,17 +41,19 @@ const SCHEMA: &str = "
         exec_count_7d INTEGER NOT NULL DEFAULT 0, writer BLOB, software_id TEXT,
         location_class INTEGER, suppressed_upload INTEGER NOT NULL DEFAULT 0,
         aged_out INTEGER NOT NULL DEFAULT 0, policy_eval BLOB,
+        path_key INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(volume, file_id)
     ) WITHOUT ROWID;
     CREATE INDEX retention ON files(deleted_at) WHERE deleted_at IS NOT NULL;
+    CREATE INDEX by_path ON files(path_key);
     CREATE VIEW inventory AS SELECT volume, file_id, prefix || name AS path,
         history, identity, first_seen, modified, executed, discovery, existing_install,
         fixed, writable, state, deleted_at, stale,
-        exec_count_7d, writer, software_id, location_class, suppressed_upload, aged_out, policy_eval
+        exec_count_7d, writer, software_id, location_class, suppressed_upload, aged_out, policy_eval, path_key
         FROM files JOIN directories ON directories.id = files.directory;
     CREATE TABLE positions(volume BLOB PRIMARY KEY, cursor BLOB, checkpoint BLOB) WITHOUT ROWID;
     PRAGMA application_id=0x50494e56;
-    PRAGMA user_version=3;";
+    PRAGMA user_version=4;";
 
 const MIGRATE_V1_TO_V2: &str = "
     ALTER TABLE files ADD COLUMN exec_count_7d INTEGER NOT NULL DEFAULT 0;
@@ -77,7 +80,17 @@ const MIGRATE_V2_TO_V3: &str = "
         FROM files JOIN directories ON directories.id = files.directory;
     PRAGMA user_version=3;";
 
-pub(super) const SCHEMA_VERSION: u32 = 3;
+const MIGRATE_V3_TO_V4: &str = "
+    ALTER TABLE files ADD COLUMN path_key INTEGER NOT NULL DEFAULT 0;
+    DROP VIEW inventory;
+    CREATE VIEW inventory AS SELECT volume, file_id, prefix || name AS path,
+        history, identity, first_seen, modified, executed, discovery, existing_install,
+        fixed, writable, state, deleted_at, stale,
+        exec_count_7d, writer, software_id, location_class, suppressed_upload, aged_out, policy_eval, path_key
+        FROM files JOIN directories ON directories.id = files.directory;
+    PRAGMA user_version=4;";
+
+pub(super) const SCHEMA_VERSION: u32 = 4;
 const APPLICATION_ID: u32 = 0x5049_4e56;
 
 /// Locate the current inventory or an earlier installation's root-level store.
@@ -142,7 +155,7 @@ pub(crate) fn stats_at(path: &Path) -> std::io::Result<InventoryStats> {
     let version: u32 = tx
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sqlite_error)?;
-    if app != APPLICATION_ID || !matches!(version, 1 | 2 | SCHEMA_VERSION) {
+    if app != APPLICATION_ID || !matches!(version, 1..=SCHEMA_VERSION) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "unsupported inventory database",
@@ -194,7 +207,7 @@ pub(crate) fn search_at(
     let version: u32 = tx
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sqlite_error)?;
-    if app != APPLICATION_ID || !matches!(version, 1 | SCHEMA_VERSION) {
+    if app != APPLICATION_ID || !matches!(version, 1 | 3..=SCHEMA_VERSION) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "unsupported inventory database",
@@ -316,6 +329,32 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<InvEntry> {
     })
 }
 
+/// What `path` is looked up by: 64 bits of a hash of the path with its case
+/// folded. SQLite itself only folds ASCII. Readers compare the path as well.
+fn path_key(path: &str) -> i64 {
+    let [a, b, c, d, e, f, g, h, ..] = <[u8; 32]>::from(Sha256::digest(fold_case(path.trim())));
+    i64::from_be_bytes([a, b, c, d, e, f, g, h])
+}
+
+/// Fills in `path_key` for the entries of an older database.
+fn index_paths(db: &Connection) -> rusqlite::Result<()> {
+    let mut read = db.prepare("SELECT volume, file_id, path FROM inventory")?;
+    let keys = read
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                path_key(&r.get::<_, String>(2)?),
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut write = db.prepare("UPDATE files SET path_key=?3 WHERE volume=?1 AND file_id=?2")?;
+    for (volume, file_id, key) in keys {
+        write.execute(params![volume, file_id, key])?;
+    }
+    db.execute_batch("CREATE INDEX by_path ON files(path_key)")
+}
+
 impl SqliteStore {
     /// Opens or creates a file inventory in an agent-owned directory.
     ///
@@ -353,7 +392,7 @@ impl SqliteStore {
                     return Err(err("the file contains another database"));
                 }
             }
-            1 | 2 | SCHEMA_VERSION if id == APPLICATION_ID => {}
+            1..=SCHEMA_VERSION if id == APPLICATION_ID => {}
             _ => return Err(err(format!("unsupported schema version {version}"))),
         }
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
@@ -362,14 +401,16 @@ impl SqliteStore {
             db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
             db.execute_batch(SCHEMA).map_err(err)?;
             db.execute_batch("COMMIT").map_err(err)?;
-        } else if version == 1 {
+        } else if version < SCHEMA_VERSION {
             db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
-            db.execute_batch(MIGRATE_V1_TO_V2).map_err(err)?;
-            db.execute_batch(MIGRATE_V2_TO_V3).map_err(err)?;
-            db.execute_batch("COMMIT").map_err(err)?;
-        } else if version == 2 {
-            db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
-            db.execute_batch(MIGRATE_V2_TO_V3).map_err(err)?;
+            if version == 1 {
+                db.execute_batch(MIGRATE_V1_TO_V2).map_err(err)?;
+            }
+            if version <= 2 {
+                db.execute_batch(MIGRATE_V2_TO_V3).map_err(err)?;
+            }
+            db.execute_batch(MIGRATE_V3_TO_V4).map_err(err)?;
+            index_paths(&db).map_err(err)?;
             db.execute_batch("COMMIT").map_err(err)?;
         }
         db.execute_batch("BEGIN").map_err(err)?;
@@ -463,12 +504,12 @@ impl InventoryStore for SqliteStore {
             .execute("INSERT OR IGNORE INTO directories(prefix) VALUES(?)", [dir])
             .map_err(err)?;
         self.db.execute(
-            "INSERT OR REPLACE INTO files VALUES(?1,?2,(SELECT id FROM directories WHERE prefix=?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+            "INSERT OR REPLACE INTO files VALUES(?1,?2,(SELECT id FROM directories WHERE prefix=?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
             params![e.key.volume_serial.to_be_bytes(), e.key.file_id, dir, name, history, identity,
                 e.first_seen.0, e.last_modified.map(|t|t.0), e.last_executed.map(|t|t.0),
                 discovery, e.existing_at_install, e.fixed_volume, e.user_writable_location, state,
                 e.deleted_at.map(|t|t.0), e.stale, e.exec_count_7d, writer, e.software_id,
-                location_class, e.suppressed_from_upload, e.aged_out, policy_eval]).map_err(err)?;
+                location_class, e.suppressed_from_upload, e.aged_out, policy_eval, path_key(&e.path)]).map_err(err)?;
         Ok(())
     }
 
@@ -523,6 +564,18 @@ impl InventoryStore for SqliteStore {
             .map_err(err)?
             .query_map(rusqlite::params_from_iter(params), entry)
             .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)
+    }
+
+    fn entries_at(&self, path: &str) -> Result<Vec<InvEntry>, StoreError> {
+        let wanted = fold_case(path.trim());
+        self.db
+            .prepare("SELECT * FROM inventory WHERE path_key=?")
+            .map_err(err)?
+            .query_map([path_key(path)], entry)
+            .map_err(err)?
+            .filter(|e| e.as_ref().map_or(true, |e| fold_case(&e.path) == wanted))
             .collect::<Result<_, _>>()
             .map_err(err)
     }

@@ -229,6 +229,30 @@ impl HealthSubsystem {
         self.check_with_selftest(report, self.last_selftest())
     }
 
+    /// `detail` with this subsystem's own findings: the latest audit
+    /// settings, the supplemental rows and the latest self-test. Check-ins use
+    /// it so the server sees what the local snapshot says. It runs no checks.
+    pub(crate) fn supplement(&self, detail: HealthDetail) -> HealthDetail {
+        HealthDetail {
+            selftest: self.last_selftest(),
+            ..self.with_rows(detail)
+        }
+    }
+
+    fn with_rows(&self, detail: HealthDetail) -> HealthDetail {
+        let mut rows: Vec<_> = detail.subsystems.iter().cloned().collect();
+        rows.extend(
+            self.last_audit_config()
+                .and_then(|report| report.to_subsystem_health()),
+        );
+        rows.extend(self.extra_rows.iter().flat_map(|provider| provider()));
+        rows.truncate(palisade_proto::comms::health::MAX_HEALTH_ITEMS);
+        HealthDetail {
+            subsystems: palisade_proto::events::BoundedVec::new(rows).unwrap_or_default(),
+            ..detail
+        }
+    }
+
     fn check_with_selftest(
         &self,
         report: &crate::supervisor::HealthReport,
@@ -236,34 +260,14 @@ impl HealthSubsystem {
     ) -> HealthDetail {
         let now = crate::policy_cache::clamp_now(self.clock.as_ref());
         let facts = self.cache.as_ref().map(|c| policy_facts(c, now));
-        let mut next = detail(report, facts.as_ref());
         if let Some(checker) = &self.audit_checker {
             let audit_report = checker();
-            let row = audit_report.to_subsystem_health();
             *self
                 .last_audit_config
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(audit_report);
-            if let Some(row) = row {
-                let mut rows: Vec<_> = next.subsystems.iter().cloned().collect();
-                if rows.len() < palisade_proto::comms::health::MAX_HEALTH_ITEMS {
-                    rows.push(row);
-                }
-                next.subsystems = palisade_proto::events::BoundedVec::new(rows).unwrap_or_default();
-            }
         }
-        if !self.extra_rows.is_empty() {
-            let mut rows: Vec<_> = next.subsystems.iter().cloned().collect();
-            for provider in &self.extra_rows {
-                for row in provider() {
-                    if rows.len() >= palisade_proto::comms::health::MAX_HEALTH_ITEMS {
-                        break;
-                    }
-                    rows.push(row);
-                }
-            }
-            next.subsystems = palisade_proto::events::BoundedVec::new(rows).unwrap_or_default();
-        }
+        let next = self.with_rows(detail(report, facts.as_ref()));
         #[cfg(windows)]
         let next = HealthDetail {
             native_policies: self.native.as_ref().and_then(|p| p.current()),

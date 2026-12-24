@@ -341,3 +341,39 @@ async fn stored_policy_lint_summary_override_and_e17_evidence() {
     assert_eq!(st_p, StatusCode::OK);
     assert_eq!(body_p["exit_code"], 10);
 }
+
+#[test]
+fn the_checked_rules_are_the_rules_that_computers_get() {
+    let hash = "a".repeat(64);
+    let kinds = [
+        ("path", r"C:\Tools\*", "allow"),
+        ("path", r"C:\Tools\tool.exe", "audit"),
+        ("process", "tool.exe", "block"),
+        ("dll", hash.as_str(), "deny"),
+        ("script", r"C:\Scripts\*", "allow"),
+        ("publisher", "Example Software Ltd", "allow"),
+    ];
+    let policy = "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f";
+    for (rule_type, match_value, action) in kinds {
+        let doc: PolicyDocument = serde_json::from_value(json!({ "rules": [{
+            "id": "r1", "name": "Rule", "rule_type": rule_type,
+            "action": action, "match_value": match_value,
+        }] }))
+        .unwrap();
+        let (checked, _) = convert_managed_policy(policy, "Tools", 1, &doc);
+        let meta = serde_json::from_value(json!({
+            "id": policy, "tenant_id": "t", "name": "Tools", "description": "",
+            "platform": "windows", "scope_level": "group", "overridable": "none",
+            "require_review": false, "required_reviewers": 1, "revision": 1,
+        }))
+        .unwrap();
+        let sent = crate::policy_sim::compile_managed_policy(&meta, 1, &doc, &[]).unwrap();
+        let [checked] = checked.rule_sets[0].rules.as_slice() else {
+            panic!("one rule");
+        };
+        let sent = &sent.document().rule_sets[0].rules[0];
+        assert_eq!(checked.match_, sent.match_, "{rule_type}");
+        assert_eq!(checked.object_types, sent.object_types, "{rule_type}");
+        assert_eq!(checked.action, sent.action, "{rule_type}");
+    }
+}

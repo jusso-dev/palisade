@@ -58,10 +58,17 @@ if ($LASTEXITCODE -ne 0) { throw "Not signed in to Azure CLI. Run 'az login'." }
 $RequiredFiles = @(
     "tls/server.crt",
     "tls/server.key",
+    "tls/root-ca.crt",
     "tls/agent-ca.crt",
+    "tls/agent-ca.key",
+    "tls/trust-set.bin",
     "secrets/db-runtime.password",
     "secrets/db-owner.password",
-    "secrets/management-kek.key"
+    "secrets/management-kek.key",
+    "secrets/enrol-pepper.key",
+    "secrets/escrow-kek.key",
+    "secrets/policy-signing.key",
+    "secrets/unlock-signing.key"
 )
 foreach ($rel in $RequiredFiles) {
     $full = Join-Path $SecretsDir $rel
@@ -139,6 +146,16 @@ $secretParams = [ordered]@{
         tlsServerCertPem        = @{ value = Get-Secret (Join-Path $SecretsDir "tls/server.crt") }
         tlsServerKeyPem         = @{ value = Get-Secret (Join-Path $SecretsDir "tls/server.key") }
         agentClientCaCertPem    = @{ value = Get-Secret (Join-Path $SecretsDir "tls/agent-ca.crt") }
+        enrolment               = @{ value = [ordered]@{
+                rootCaCertPem       = Get-Secret (Join-Path $SecretsDir "tls/root-ca.crt")
+                issuingCaKeyPem     = Get-Secret (Join-Path $SecretsDir "tls/agent-ca.key")
+                trustSetBase64      = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes((Resolve-Path (Join-Path $SecretsDir "tls/trust-set.bin"))))
+                pepper              = Get-Secret (Join-Path $SecretsDir "secrets/enrol-pepper.key")
+                escrowKek           = Get-Secret (Join-Path $SecretsDir "secrets/escrow-kek.key")
+                policySigningKeyPem = Get-Secret (Join-Path $SecretsDir "secrets/policy-signing.key")
+                unlockSigningKeyPem = Get-Secret (Join-Path $SecretsDir "secrets/unlock-signing.key")
+            }
+        }
     }
 }
 

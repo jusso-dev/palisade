@@ -57,8 +57,8 @@ shred -u /tmp/breakglass-admin.pw 2>/dev/null || rm -f /tmp/breakglass-admin.pw
 
 ## Step 4: Verify console login and lock down
 
-1. Browse to `https://<adminPublicHostname>/login` and sign in as `breakglass-admin`.
+1. Browse to `https://<adminPublicHostname>:8443/login` (port 443 behind Front Door or Application Gateway) and sign in as `breakglass-admin`.
 2. Immediately enrol TOTP MFA for the break-glass account and store the recovery seed in your privileged vault.
 3. Configure Microsoft Entra ID SSO and group-to-RBAC mappings ([entra-authentication.md](entra-authentication.md)), verify an Entra SSO login, then enable `sso_only = true` on the tenant.
-4. Create initial computer groups (`pilot-workstations`, `production-workstations`, `servers`) in **Audit** mode before enrolling your first Windows agents via MSI/GPO/MDM (`docs/deployment.md`).
+4. Create initial computer groups (`pilot-workstations`, `production-workstations`, `servers`) in **Audit** mode. Then make an enrolment code in the console and install your first Windows agents with the command it shows, or with MSI/GPO/MDM (`docs/deployment.md`).
 5. Run `./deploy/azure/verify.sh --resource-group rg-palisade-prod --environment prod` and archive the 14/14 pass output as part of your system accreditation evidence.

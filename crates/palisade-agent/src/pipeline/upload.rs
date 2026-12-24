@@ -60,6 +60,10 @@ pub enum Ack {
         seq: u64,
         /// Number of rejected records in the handled prefix.
         rejected: u64,
+        /// Number of records in the handled prefix that were written while
+        /// the computer had no identity. They name no tenant or device, so no
+        /// server can store them; that is expected and not a fault.
+        unowned: u64,
     },
     /// None of the batch's events was stored; it is sent again later.
     Nothing,
@@ -173,6 +177,8 @@ pub struct Pumped {
     pub acked: BTreeMap<Class, u64>,
     /// Handled records rejected locally or by the server, per class.
     pub rejected: BTreeMap<Class, u64>,
+    /// Records retired because they predate enrolment, over all classes.
+    pub unowned: u64,
     /// Concurrent evictions still unacknowledged after the transport replied.
     pub dropped: Vec<Dropped>,
     /// Batches attempted.
@@ -356,14 +362,20 @@ impl Delivery {
                     return false;
                 }
                 let n = u64::try_from(acked).unwrap_or(u64::MAX);
-                let rejected = match answer {
-                    Ack::WithRejections { rejected, .. } => rejected.min(n),
-                    _ => 0,
+                let (rejected, unowned) = match answer {
+                    Ack::WithRejections {
+                        rejected, unowned, ..
+                    } => {
+                        let rejected = rejected.min(n);
+                        (rejected, unowned.min(n - rejected))
+                    }
+                    _ => (0, 0),
                 };
+                out.unowned += unowned;
                 if rejected > 0 {
                     *out.rejected.entry(batch.class).or_default() += rejected;
                 }
-                *out.acked.entry(batch.class).or_default() += n - rejected;
+                *out.acked.entry(batch.class).or_default() += n - rejected - unowned;
                 if !batch.class.is_priority() && self.settings.replay_per_sec > 0 {
                     #[expect(
                         clippy::cast_precision_loss,

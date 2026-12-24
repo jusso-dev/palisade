@@ -227,7 +227,7 @@ fn sqlite_persists_enriched_m1_fields() {
 }
 
 #[test]
-fn sqlite_migrates_v2_database_to_v3_with_policy_eval() {
+fn a_v2_database_gains_policy_results_and_the_path_index() {
     use crate::inventory::entry::PolicyEvalSummary;
 
     let temp = TestDb::new("migrate-v2-v3");
@@ -279,6 +279,11 @@ fn sqlite_migrates_v2_database_to_v3_with_policy_eval() {
         assert_eq!(existing.path, r"C:\Apps\legacy.exe");
         assert_eq!(existing.exec_count_7d, 2);
         assert_eq!(existing.policy_eval, None);
+        assert_eq!(
+            store.entries_at(r"c:\apps\LEGACY.exe").unwrap(),
+            [existing.clone()]
+        );
+        assert_eq!(store.entries_at(r"C:\Apps\other.exe").unwrap(), []);
         existing.set_policy_eval(PolicyEvalSummary {
             policy_version: 3,
             outcome: "allowed_audit".into(),
@@ -297,6 +302,15 @@ fn sqlite_migrates_v2_database_to_v3_with_policy_eval() {
             .unwrap();
     }
     let reopened = SqliteStore::open(&path).unwrap();
+    let plan: String = reopened
+        .db
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT * FROM inventory WHERE path_key=1",
+            [],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("by_path"), "{plan}");
     let migrated = reopened.get(&key).unwrap().unwrap();
     assert_eq!(
         migrated.policy_eval.as_ref().map(|e| e.outcome.as_str()),

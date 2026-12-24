@@ -24,7 +24,7 @@ use palisade_fileid::identity::{IdentityContext, Tier, Tiers, identify};
 use palisade_proto::events::Sha256Hex;
 
 use super::entry::{EntryKey, EntryState, InvEntry};
-use super::store::{InventoryStore, MemoryStore};
+use super::store::{InventoryStore, MemoryStore, SharedStore};
 use crate::comms::repo::{FileAccess, Located};
 use crate::platform::{StdFileSystem, SystemClock};
 
@@ -161,7 +161,7 @@ impl InventoryFiles {
     /// The first entry for `sha256`, or the one at `hint` if there is one;
     /// stops at the first match without a hint, or at the hinted match.
     fn find(&self, sha256: &Sha256Hex, hint: Option<&str>) -> Option<InvEntry> {
-        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = SharedStore(Arc::clone(&self.store));
         let mut first = None;
         let mut after = None;
         loop {
@@ -199,7 +199,7 @@ impl InventoryFiles {
     pub fn existing_at_install_candidates(
         &self,
     ) -> Vec<palisade_policy::mode::implicit_baseline::BaselineCandidate> {
-        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = SharedStore(Arc::clone(&self.store));
         let mut out = Vec::new();
         let mut after = None;
         loop {
@@ -238,7 +238,7 @@ impl InventoryFiles {
     pub fn search(&self, query: &str, limit: usize) -> Vec<InventoryMatch> {
         let cap = limit.clamp(1, 500);
         let needle = query.trim();
-        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = SharedStore(Arc::clone(&self.store));
         let mut out = Vec::new();
         let mut after = None;
         loop {
@@ -262,7 +262,7 @@ impl InventoryFiles {
 
     #[cfg(test)]
     fn entries(&self, f: impl Fn(&InvEntry) -> bool, max: usize) -> Vec<InvEntry> {
-        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = SharedStore(Arc::clone(&self.store));
         let mut out = Vec::new();
         let mut after = None;
         loop {
@@ -404,7 +404,7 @@ impl crate::comms::inventory::InventorySource for InventoryFiles {
     }
 
     fn snapshot(&self) -> Result<crate::comms::inventory::InventoryListing, String> {
-        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = SharedStore(Arc::clone(&self.store));
         let mut listing = crate::comms::inventory::InventoryListing::default();
         let mut after = None;
         loop {

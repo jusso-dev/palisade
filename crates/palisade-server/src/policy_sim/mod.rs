@@ -226,7 +226,9 @@ pub(crate) fn map_enforcement_mode(mode: EnforcementMode) -> Mode {
     }
 }
 
-fn criterion_for_managed_rule(rule: &PolicyRule) -> Result<(Vec<ObjectType>, Match), String> {
+pub(crate) fn criterion_for_managed_rule(
+    rule: &PolicyRule,
+) -> Result<(Vec<ObjectType>, Match), String> {
     let rt = rule.rule_type.trim().to_ascii_lowercase();
     let val = rule.match_value.trim();
     if val.is_empty() {

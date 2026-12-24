@@ -1586,9 +1586,19 @@ pub(crate) fn battery_state() -> Option<(bool, Option<u8>)> {
 
 /// Queries the interactive shell notification state via
 /// `SHQueryUserNotificationState` (#65).
+///
+/// The shell answers for the caller's own session. Session 0, where services
+/// run, has no shell, and Windows answers `QUNS_BUSY` there all the time. That
+/// says nothing about any user, so a service gets `None`.
 pub(crate) fn user_notification_state() -> Option<i32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
 
+    let mut session = 0_u32;
+    // SAFETY: `session` is a live, writable `u32`.
+    if unsafe { ProcessIdToSessionId(std::process::id(), &raw mut session) } == 0 || session == 0 {
+        return None;
+    }
     let mut state = 0_i32;
     // SAFETY: `state` is a live, writable `QUERY_USER_NOTIFICATION_STATE` (`i32`).
     let hr = unsafe { SHQueryUserNotificationState(&raw mut state) };
