@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use palisade_core::codeintegrity::{LEGACY_ENTERPRISE_POLICY_TYPE_ID, RuleOption, VersionEx};
-use palisade_core::{Guid, Mode};
+use palisade_core::{Guid, Mode, RuleId};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Action, PolicyDocument, Rule, RuleSet};
@@ -36,6 +36,9 @@ use crate::native::ci::xml::merge_policies;
 /// Default maximum number of active code integrity policies on OS builds that
 /// have not lifted the active policy limit (#83, #91).
 pub const DEFAULT_ACTIVE_POLICY_CAP: usize = 32;
+
+/// Code of the [`PlanDiagnostic`] for a rule the native policy leaves out.
+pub const RULE_NOT_ENFORCED: &str = "rule_not_enforced_natively";
 
 /// Canonical filename for legacy single-policy format (`SiPolicy.p7b`).
 pub const LEGACY_POLICY_FILENAME: &str = "SiPolicy.p7b";
@@ -118,6 +121,9 @@ pub struct PlanDiagnostic {
     /// Related policy unit name, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_name: Option<String>,
+    /// The Palisade rule it is about, if it is about one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<RuleId>,
     /// Human-readable diagnostic explanation.
     pub message: String,
 }
@@ -128,6 +134,7 @@ impl PlanDiagnostic {
             severity: DiagnosticSeverity::Error,
             code: code.to_owned(),
             unit_name,
+            rule_id: None,
             message: message.into(),
         }
     }
@@ -137,6 +144,7 @@ impl PlanDiagnostic {
             severity: DiagnosticSeverity::Warning,
             code: code.to_owned(),
             unit_name,
+            rule_id: None,
             message: message.into(),
         }
     }
@@ -146,6 +154,7 @@ impl PlanDiagnostic {
             severity: DiagnosticSeverity::Info,
             code: code.to_owned(),
             unit_name,
+            rule_id: None,
             message: message.into(),
         }
     }
@@ -1184,14 +1193,16 @@ impl MultiPolicyPlanner {
             .map_err(|e| PlanError::CompileFailed(e.to_string()))?;
         // A rule the native policy leaves out must show in the plan (ADR 0002).
         diagnostics.extend(report.untranslatable.iter().map(|r| {
-            PlanDiagnostic::warning(
-                "rule_not_enforced_natively",
+            let mut diagnostic = PlanDiagnostic::warning(
+                RULE_NOT_ENFORCED,
                 Some(doc.policy.name.clone()),
                 format!(
                     "rule {} is not in the native policy: {}; {}",
                     r.palisade_rule_id, r.reason, r.suggestion
                 ),
-            )
+            );
+            diagnostic.rule_id = Some(r.palisade_rule_id);
+            diagnostic
         }));
         ci.version = version;
         Ok(ci)

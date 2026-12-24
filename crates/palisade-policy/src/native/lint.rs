@@ -499,9 +499,23 @@ pub fn lint_plan(plan: &MultiPolicyPlan, ctx: &LintContext) -> LintReport {
             }
         }
 
-        // NAT009: Allowlist base contains allow-all rules
+        // NAT009: Allowlist base contains allow-all rules. One that only the
+        // kernel scenario uses leaves drivers to the OS and is deliberate.
+        let drivers_only = |id: &String| {
+            let uses = |s: &crate::native::ci::ir::SigningScenario| {
+                s.product_signers.file_rules_ref.contains(id)
+            };
+            pol.scenarios.iter().any(uses)
+                && pol
+                    .scenarios
+                    .iter()
+                    .all(|s| s.value == SCENARIO_KERNEL || !uses(s))
+        };
         if unit.role == PolicyUnitRole::AllowlistBase
-            && pol.file_rules.iter().any(is_allow_all_rule)
+            && pol
+                .file_rules
+                .iter()
+                .any(|r| is_allow_all_rule(r) && !drivers_only(&r.id))
         {
             findings.push(LintFinding::error(
                 "NAT009",
