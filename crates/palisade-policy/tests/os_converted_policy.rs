@@ -11,6 +11,8 @@
 //! converter, and replace the fixture with the result.
 
 use palisade_core::codeintegrity::{RuleOption, VersionEx};
+use palisade_policy::interop::ci_xml::{Source, import_set};
+use palisade_policy::interop::{ImportOptions, SourceFormat, detect_format};
 use palisade_policy::native::ci::baseline::apply_os_baseline;
 use palisade_policy::native::ci::bin::{
     FormatVersion, compile_cip, compile_cip_with_version, decompile_cip, inspect_cip,
@@ -158,4 +160,18 @@ fn a_policy_the_os_converted_reads_back() {
     let deployed = decompile_cip(&compile_cip(&policy).unwrap()).unwrap();
     assert_eq!(deployed.file_rules, read.file_rules);
     assert_eq!(deployed.signers, read.signers);
+}
+
+#[test]
+fn a_policy_the_os_converted_can_be_imported() {
+    assert_eq!(detect_format(CONVERTED), Some(SourceFormat::CiBinary));
+    let options = ImportOptions {
+        allow_experimental_binary: true,
+        ..ImportOptions::default()
+    };
+    let source = Source {
+        label: "converted.cip",
+        bytes: CONVERTED,
+    };
+    import_set(&[source], &options).unwrap();
 }

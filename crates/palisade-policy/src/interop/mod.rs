@@ -61,6 +61,7 @@ use crate::model::{
     RuleSetKind, RuleSource, Timestamp, UnknownPolicy,
 };
 use crate::model::{GovernanceSettings, Os};
+use crate::native::ci::bin::FormatVersion;
 use crate::validate::{Severity, ValidationError};
 
 /// How exactly one source construct was carried into the draft.
@@ -495,7 +496,10 @@ pub fn detect_format(bytes: &[u8]) -> Option<SourceFormat> {
         return Some(SourceFormat::CiBinary);
     }
     // A raw compiled policy starts with its little-endian format version.
-    if body.len() >= 0x44 && matches!(body[..4], [1..=8, 0, 0, 0]) {
+    if body.len() >= 0x44
+        && let Some(version) = body.first_chunk::<4>()
+        && FormatVersion::from_i32(i32::from_le_bytes(*version)).is_some()
+    {
         return Some(SourceFormat::CiBinary);
     }
     let text = std::str::from_utf8(body).ok()?;
