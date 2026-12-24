@@ -82,7 +82,7 @@ fn id7(id: Uuid) -> Result<Uuid7, DbError> {
 }
 
 /// Gives every device of `tenant` that needs its own bundle the right one, and
-/// returns the devices' groups that have something new to fetch.
+/// returns the devices that have something new to fetch.
 ///
 /// `tx` must have the tenant in scope. `canaries` is by current group.
 pub(crate) async fn sync(
@@ -186,7 +186,7 @@ pub(crate) async fn sync(
                 .bind(d.id)
                 .execute(tx.conn())
                 .await?;
-                changed.insert(id7(d.group_id)?);
+                changed.insert(device);
             }
             continue;
         }
@@ -202,7 +202,7 @@ pub(crate) async fn sync(
             tx, authority, tenant, device, d.enrolled, &track, version, now,
         )
         .await?;
-        changed.insert(id7(d.group_id)?);
+        changed.insert(device);
     }
     Ok(changed)
 }

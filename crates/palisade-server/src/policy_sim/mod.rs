@@ -178,6 +178,19 @@ impl SimulationStore {
     }
 }
 
+/// The ID that agents know a managed rule by. `idx` is its place among the
+/// revision's own rules, followed by those of its rule groups.
+pub(crate) fn compiled_rule_id(policy: &str, idx: usize, rule: &PolicyRule) -> Uuid7 {
+    rule.id
+        .parse::<Uuid7>()
+        .unwrap_or_else(|_| deterministic_uuid7("rule", &format!("{policy}:{}:{idx}", rule.id)))
+}
+
+/// The ID a rule gets when another policy of the group has the same one.
+pub(crate) fn copied_rule_id(policy: &str, rule: impl std::fmt::Display) -> Uuid7 {
+    deterministic_uuid7("rule-copy", &format!("{policy}:{rule}"))
+}
+
 /// Generates a deterministic valid UUIDv7 from a namespace and seed string so
 /// managed policy/rule string identifiers compile into canonical policy IDs.
 pub(crate) fn deterministic_uuid7(namespace: &str, seed: &str) -> Uuid7 {
@@ -347,9 +360,7 @@ pub fn compile_managed_policy(
     for (idx, pr) in doc.rules.iter().chain(extra_rules.iter()).enumerate() {
         let (object_types, match_tree) =
             criterion_for_managed_rule(pr).map_err(PolicySimServerError::Validation)?;
-        let rule_uuid = pr.id.parse::<Uuid7>().unwrap_or_else(|_| {
-            deterministic_uuid7("rule", &format!("{}:{}:{idx}", meta.id, pr.id))
-        });
+        let rule_uuid = compiled_rule_id(&meta.id, idx, pr);
         let action_lower = pr.action.trim().to_ascii_lowercase();
         let action = match action_lower.as_str() {
             "allow" => Action::Allow {},

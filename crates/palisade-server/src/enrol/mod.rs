@@ -371,9 +371,10 @@ impl EnrolService {
         Ok((code, hash))
     }
 
-    /// Tells the connected devices of a group to fetch their policy.
-    pub(crate) fn nudge_policy(&self, tenant: TenantId, group: Uuid7) {
-        let _ = self.policy_nudges.send((tenant, group));
+    /// Tells a device, or the connected devices of a group, to fetch their
+    /// policy.
+    pub(crate) fn nudge_policy(&self, tenant: TenantId, device_or_group: Uuid7) {
+        let _ = self.policy_nudges.send((tenant, device_or_group));
     }
 
     fn health(&self) -> &health::Store {

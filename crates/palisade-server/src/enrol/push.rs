@@ -146,7 +146,7 @@ impl AgentService for Service {
     ) -> Result<Response<Self::StreamPushStream>, Status> {
         let svc = Arc::clone(&self.0);
         let cert = request.extensions().get::<ClientCert>().cloned();
-        let device = svc
+        let mut device = svc
             .device(cert.as_ref())
             .await
             .map_err(|e| grpc_refusal(e, Status::unauthenticated("device certificate required")))?;
@@ -183,7 +183,7 @@ impl AgentService for Service {
                 let kind = tokio::select! {
                     () = tx.closed() => return,
                     change = publications.recv() => match change {
-                        Ok((tenant, group)) if tenant == device.tenant && group == device.group => Kind::PolicyAvailable,
+                        Ok((tenant, id)) if tenant == device.tenant && (id == device.group || id == device.device.0) => Kind::PolicyAvailable,
                         Err(broadcast::error::RecvError::Lagged(_)) => Kind::PolicyAvailable,
                         Err(broadcast::error::RecvError::Closed) => return,
                         _ => continue,
@@ -195,12 +195,10 @@ impl AgentService for Service {
                         _ => continue,
                     }
                 };
-                if !svc
-                    .device(cert.as_ref())
-                    .await
-                    .is_ok_and(|d| d.group == device.group && d.tenant == device.tenant)
-                {
-                    return;
+                // It may be in another group by now, or not enrolled any more.
+                match svc.device(cert.as_ref()).await {
+                    Ok(d) if d.tenant == device.tenant => device.group = d.group,
+                    _ => return,
                 }
                 // A full slot already tells the agent to do the same check-in.
                 let _ = tx.try_send(Ok(Nudge { kind: kind as i32 }));

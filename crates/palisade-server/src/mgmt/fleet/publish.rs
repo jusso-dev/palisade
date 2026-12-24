@@ -28,7 +28,7 @@ use crate::mgmt::deploy::RolloutGroup;
 use crate::mgmt::groups::{ComputerGroup, EnforcementMode};
 use crate::mgmt::policy_lifecycle::{ManagedPolicy, PolicyRevision, PolicyRule};
 use crate::policy_sim::{
-    PolicySimServerError, compile_managed_policy, deterministic_uuid7, map_enforcement_mode,
+    PolicySimServerError, compile_managed_policy, copied_rule_id, map_enforcement_mode,
 };
 
 /// Why a change could not be published.
@@ -304,10 +304,7 @@ impl Desired {
             // Two policies can hold copies of one rule.
             for rule in doc.rule_sets.iter_mut().flat_map(|s| &mut s.rules) {
                 if !ids.insert(rule.id) {
-                    rule.id = RuleId::from(deterministic_uuid7(
-                        "rule-copy",
-                        &format!("{}:{}", meta.id, rule.id),
-                    ));
+                    rule.id = RuleId::from(copied_rule_id(&meta.id, rule.id));
                     ids.insert(rule.id);
                 }
             }
@@ -432,8 +429,8 @@ async fn heads(tx: &mut TenantTx, tenant: Uuid) -> Result<BTreeMap<Uuid, Head>, 
 }
 
 /// Signs and stores a new bundle for every group whose content changed, and
-/// for the devices that need their own. Returns the groups to notify after
-/// the commit.
+/// for the devices that need their own. Returns the groups and devices to
+/// notify after the commit.
 ///
 /// With `strict`, a group that cannot be published fails the whole change;
 /// otherwise it is logged and keeps its last bundle.
@@ -536,7 +533,7 @@ pub(super) async fn publish(
             }
         }
         let changed = tracks::sync(tx, authority, tenant_id, &canaries, now).await?;
-        nudges.extend(changed.into_iter().map(|g| (TenantId(tenant_id), g)));
+        nudges.extend(changed.into_iter().map(|d| (TenantId(tenant_id), d)));
     }
     Ok(nudges)
 }
