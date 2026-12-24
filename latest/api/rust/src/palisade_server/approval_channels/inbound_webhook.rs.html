@@ -22,13 +22,13 @@
 <a href=#22 id=22 data-nosnippet>22</a></span><span class="attr">#![forbid(unsafe_code)]
 <a href=#23 id=23 data-nosnippet>23</a>
 <a href=#24 id=24 data-nosnippet>24</a></span><span class="kw">use </span>std::collections::BTreeMap;
-<a href=#25 id=25 data-nosnippet>25</a><span class="kw">use </span>std::sync::Mutex;
-<a href=#26 id=26 data-nosnippet>26</a>
-<a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span>serde::{Deserialize, Serialize};
-<a href=#28 id=28 data-nosnippet>28</a><span class="kw">use </span>serde_json::Value;
-<a href=#29 id=29 data-nosnippet>29</a>
-<a href=#30 id=30 data-nosnippet>30</a><span class="kw">use </span><span class="kw">super</span>::gateway::ChannelOutcome;
-<a href=#31 id=31 data-nosnippet>31</a><span class="kw">use super</span>::{hmac_hex, hmac_verify_hex, lock};
+<a href=#25 id=25 data-nosnippet>25</a>
+<a href=#26 id=26 data-nosnippet>26</a><span class="kw">use </span>serde::{Deserialize, Serialize};
+<a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span>serde_json::Value;
+<a href=#28 id=28 data-nosnippet>28</a>
+<a href=#29 id=29 data-nosnippet>29</a><span class="kw">use </span><span class="kw">super</span>::gateway::ChannelOutcome;
+<a href=#30 id=30 data-nosnippet>30</a><span class="kw">use super</span>::{hmac_hex, hmac_verify_hex};
+<a href=#31 id=31 data-nosnippet>31</a><span class="kw">use </span><span class="kw">crate</span>::mgmt::tracked::{Part, TouchMap, Tracked, lock_tracked};
 <a href=#32 id=32 data-nosnippet>32</a>
 <a href=#33 id=33 data-nosnippet>33</a><span class="doccomment">/// Signature header name.
 <a href=#34 id=34 data-nosnippet>34</a></span><span class="kw">pub const </span>SIGNATURE_HEADER: <span class="kw-2">&amp;</span>str = <span class="string">"x-palisade-signature"</span>;
@@ -268,7 +268,7 @@
 <a href=#268 id=268 data-nosnippet>268</a>}
 <a href=#269 id=269 data-nosnippet>269</a>
 <a href=#270 id=270 data-nosnippet>270</a><span class="doccomment">/// A remembered response for an idempotency key.
-<a href=#271 id=271 data-nosnippet>271</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
+<a href=#271 id=271 data-nosnippet>271</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 <a href=#272 id=272 data-nosnippet>272</a></span><span class="kw">pub struct </span>StoredResponse {
 <a href=#273 id=273 data-nosnippet>273</a>    <span class="doccomment">/// HTTP status.
 <a href=#274 id=274 data-nosnippet>274</a>    </span><span class="kw">pub </span>status: u16,
@@ -298,76 +298,81 @@
 <a href=#298 id=298 data-nosnippet>298</a></span><span class="attr">#[derive(Debug, Default)]
 <a href=#299 id=299 data-nosnippet>299</a></span><span class="kw">pub struct </span>InboundRegistry {
 <a href=#300 id=300 data-nosnippet>300</a>    <span class="doccomment">/// `(integration, key) -&gt; response` (`None` while in flight).
-<a href=#301 id=301 data-nosnippet>301</a>    </span>keys: Mutex&lt;BTreeMap&lt;(String, String), <span class="prelude-ty">Option</span>&lt;StoredResponse&gt;&gt;&gt;,
+<a href=#301 id=301 data-nosnippet>301</a>    </span>keys: Tracked&lt;TouchMap&lt;(String, String), <span class="prelude-ty">Option</span>&lt;StoredResponse&gt;&gt;&gt;,
 <a href=#302 id=302 data-nosnippet>302</a>}
 <a href=#303 id=303 data-nosnippet>303</a>
 <a href=#304 id=304 data-nosnippet>304</a><span class="kw">impl </span>InboundRegistry {
-<a href=#305 id=305 data-nosnippet>305</a>    <span class="doccomment">/// Claims `key` for a request with body digest `digest`.
-<a href=#306 id=306 data-nosnippet>306</a>    </span><span class="kw">pub fn </span>claim(
-<a href=#307 id=307 data-nosnippet>307</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#308 id=308 data-nosnippet>308</a>        integration_id: <span class="kw-2">&amp;</span>str,
-<a href=#309 id=309 data-nosnippet>309</a>        key: <span class="kw-2">&amp;</span>str,
-<a href=#310 id=310 data-nosnippet>310</a>        digest: <span class="kw-2">&amp;</span>str,
-<a href=#311 id=311 data-nosnippet>311</a>        now_secs: i64,
-<a href=#312 id=312 data-nosnippet>312</a>    ) -&gt; IdempotencyClaim {
-<a href=#313 id=313 data-nosnippet>313</a>        <span class="kw">let </span><span class="kw-2">mut </span>keys = lock(<span class="kw-2">&amp;</span><span class="self">self</span>.keys);
-<a href=#314 id=314 data-nosnippet>314</a>        <span class="kw">if </span>keys.len() &gt;= PURGE_THRESHOLD {
-<a href=#315 id=315 data-nosnippet>315</a>            keys.retain(|<span class="kw">_</span>, v| v.as_ref().is_none_or(|r| r.exp &gt; now_secs));
-<a href=#316 id=316 data-nosnippet>316</a>        }
-<a href=#317 id=317 data-nosnippet>317</a>        <span class="kw">let </span>k = (integration_id.to_owned(), key.to_owned());
-<a href=#318 id=318 data-nosnippet>318</a>        <span class="kw">match </span>keys.get(<span class="kw-2">&amp;</span>k) {
-<a href=#319 id=319 data-nosnippet>319</a>            <span class="prelude-val">Some</span>(<span class="prelude-val">Some</span>(r)) <span class="kw">if </span>r.exp &gt; now_secs =&gt; {
-<a href=#320 id=320 data-nosnippet>320</a>                <span class="kw">if </span>r.body_digest == digest {
-<a href=#321 id=321 data-nosnippet>321</a>                    IdempotencyClaim::Replay(r.clone())
-<a href=#322 id=322 data-nosnippet>322</a>                } <span class="kw">else </span>{
-<a href=#323 id=323 data-nosnippet>323</a>                    IdempotencyClaim::Conflict
-<a href=#324 id=324 data-nosnippet>324</a>                }
-<a href=#325 id=325 data-nosnippet>325</a>            }
-<a href=#326 id=326 data-nosnippet>326</a>            <span class="prelude-val">Some</span>(<span class="prelude-val">None</span>) =&gt; IdempotencyClaim::InFlight,
-<a href=#327 id=327 data-nosnippet>327</a>            <span class="kw">_ </span>=&gt; {
-<a href=#328 id=328 data-nosnippet>328</a>                keys.insert(k, <span class="prelude-val">None</span>);
-<a href=#329 id=329 data-nosnippet>329</a>                IdempotencyClaim::Fresh
+<a href=#305 id=305 data-nosnippet>305</a>    <span class="doccomment">/// The stored state (ADR 0023).
+<a href=#306 id=306 data-nosnippet>306</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>part(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Part&lt;<span class="lifetime">'_</span>&gt; {
+<a href=#307 id=307 data-nosnippet>307</a>        Part::touched(<span class="string">"approval_callback"</span>, <span class="kw-2">&amp;</span><span class="self">self</span>.keys, |s| s, |s| s, |<span class="kw">_</span>, <span class="kw">_</span>| <span class="prelude-val">None</span>)
+<a href=#308 id=308 data-nosnippet>308</a>    }
+<a href=#309 id=309 data-nosnippet>309</a>
+<a href=#310 id=310 data-nosnippet>310</a>    <span class="doccomment">/// Claims `key` for a request with body digest `digest`.
+<a href=#311 id=311 data-nosnippet>311</a>    </span><span class="kw">pub fn </span>claim(
+<a href=#312 id=312 data-nosnippet>312</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#313 id=313 data-nosnippet>313</a>        integration_id: <span class="kw-2">&amp;</span>str,
+<a href=#314 id=314 data-nosnippet>314</a>        key: <span class="kw-2">&amp;</span>str,
+<a href=#315 id=315 data-nosnippet>315</a>        digest: <span class="kw-2">&amp;</span>str,
+<a href=#316 id=316 data-nosnippet>316</a>        now_secs: i64,
+<a href=#317 id=317 data-nosnippet>317</a>    ) -&gt; IdempotencyClaim {
+<a href=#318 id=318 data-nosnippet>318</a>        <span class="kw">let </span><span class="kw-2">mut </span>keys = lock_tracked(<span class="kw-2">&amp;</span><span class="self">self</span>.keys);
+<a href=#319 id=319 data-nosnippet>319</a>        <span class="kw">if </span>keys.len() &gt;= PURGE_THRESHOLD {
+<a href=#320 id=320 data-nosnippet>320</a>            keys.retain(|<span class="kw">_</span>, v| v.as_ref().is_none_or(|r| r.exp &gt; now_secs));
+<a href=#321 id=321 data-nosnippet>321</a>        }
+<a href=#322 id=322 data-nosnippet>322</a>        <span class="kw">let </span>k = (integration_id.to_owned(), key.to_owned());
+<a href=#323 id=323 data-nosnippet>323</a>        <span class="kw">match </span>keys.get(<span class="kw-2">&amp;</span>k) {
+<a href=#324 id=324 data-nosnippet>324</a>            <span class="prelude-val">Some</span>(<span class="prelude-val">Some</span>(r)) <span class="kw">if </span>r.exp &gt; now_secs =&gt; {
+<a href=#325 id=325 data-nosnippet>325</a>                <span class="kw">if </span>r.body_digest == digest {
+<a href=#326 id=326 data-nosnippet>326</a>                    IdempotencyClaim::Replay(r.clone())
+<a href=#327 id=327 data-nosnippet>327</a>                } <span class="kw">else </span>{
+<a href=#328 id=328 data-nosnippet>328</a>                    IdempotencyClaim::Conflict
+<a href=#329 id=329 data-nosnippet>329</a>                }
 <a href=#330 id=330 data-nosnippet>330</a>            }
-<a href=#331 id=331 data-nosnippet>331</a>        }
-<a href=#332 id=332 data-nosnippet>332</a>    }
-<a href=#333 id=333 data-nosnippet>333</a>
-<a href=#334 id=334 data-nosnippet>334</a>    <span class="doccomment">/// Stores the final response for a claimed key.
-<a href=#335 id=335 data-nosnippet>335</a>    </span><span class="kw">pub fn </span>complete(
-<a href=#336 id=336 data-nosnippet>336</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#337 id=337 data-nosnippet>337</a>        integration_id: <span class="kw-2">&amp;</span>str,
-<a href=#338 id=338 data-nosnippet>338</a>        key: <span class="kw-2">&amp;</span>str,
-<a href=#339 id=339 data-nosnippet>339</a>        digest: <span class="kw-2">&amp;</span>str,
-<a href=#340 id=340 data-nosnippet>340</a>        status: u16,
-<a href=#341 id=341 data-nosnippet>341</a>        body: Value,
-<a href=#342 id=342 data-nosnippet>342</a>        now_secs: i64,
-<a href=#343 id=343 data-nosnippet>343</a>    ) {
-<a href=#344 id=344 data-nosnippet>344</a>        lock(<span class="kw-2">&amp;</span><span class="self">self</span>.keys).insert(
-<a href=#345 id=345 data-nosnippet>345</a>            (integration_id.to_owned(), key.to_owned()),
-<a href=#346 id=346 data-nosnippet>346</a>            <span class="prelude-val">Some</span>(StoredResponse {
-<a href=#347 id=347 data-nosnippet>347</a>                status,
-<a href=#348 id=348 data-nosnippet>348</a>                body,
-<a href=#349 id=349 data-nosnippet>349</a>                body_digest: digest.to_owned(),
-<a href=#350 id=350 data-nosnippet>350</a>                exp: now_secs + IDEMPOTENCY_TTL_SECS,
-<a href=#351 id=351 data-nosnippet>351</a>            }),
-<a href=#352 id=352 data-nosnippet>352</a>        );
-<a href=#353 id=353 data-nosnippet>353</a>    }
-<a href=#354 id=354 data-nosnippet>354</a>
-<a href=#355 id=355 data-nosnippet>355</a>    <span class="doccomment">/// Releases a claimed key without storing a response (so the caller
-<a href=#356 id=356 data-nosnippet>356</a>    /// may retry, for example after a transient failure).
-<a href=#357 id=357 data-nosnippet>357</a>    </span><span class="kw">pub fn </span>release(<span class="kw-2">&amp;</span><span class="self">self</span>, integration_id: <span class="kw-2">&amp;</span>str, key: <span class="kw-2">&amp;</span>str) {
-<a href=#358 id=358 data-nosnippet>358</a>        <span class="kw">let </span><span class="kw-2">mut </span>keys = lock(<span class="kw-2">&amp;</span><span class="self">self</span>.keys);
-<a href=#359 id=359 data-nosnippet>359</a>        <span class="kw">let </span>k = (integration_id.to_owned(), key.to_owned());
-<a href=#360 id=360 data-nosnippet>360</a>        <span class="kw">if </span><span class="macro">matches!</span>(keys.get(<span class="kw-2">&amp;</span>k), <span class="prelude-val">Some</span>(<span class="prelude-val">None</span>)) {
-<a href=#361 id=361 data-nosnippet>361</a>            keys.remove(<span class="kw-2">&amp;</span>k);
-<a href=#362 id=362 data-nosnippet>362</a>        }
-<a href=#363 id=363 data-nosnippet>363</a>    }
-<a href=#364 id=364 data-nosnippet>364</a>}
-<a href=#365 id=365 data-nosnippet>365</a>
-<a href=#366 id=366 data-nosnippet>366</a><span class="doccomment">/// Validates an idempotency key: 1..=128 visible ASCII characters.
-<a href=#367 id=367 data-nosnippet>367</a></span><span class="attr">#[must_use]
-<a href=#368 id=368 data-nosnippet>368</a></span><span class="kw">pub fn </span>valid_idempotency_key(key: <span class="kw-2">&amp;</span>str) -&gt; bool {
-<a href=#369 id=369 data-nosnippet>369</a>    !key.is_empty()
-<a href=#370 id=370 data-nosnippet>370</a>        &amp;&amp; key.len() &lt;= MAX_IDEMPOTENCY_KEY_LEN
-<a href=#371 id=371 data-nosnippet>371</a>        &amp;&amp; key.bytes().all(|b| b.is_ascii_graphic())
-<a href=#372 id=372 data-nosnippet>372</a>}
+<a href=#331 id=331 data-nosnippet>331</a>            <span class="prelude-val">Some</span>(<span class="prelude-val">None</span>) =&gt; IdempotencyClaim::InFlight,
+<a href=#332 id=332 data-nosnippet>332</a>            <span class="kw">_ </span>=&gt; {
+<a href=#333 id=333 data-nosnippet>333</a>                keys.insert(k, <span class="prelude-val">None</span>);
+<a href=#334 id=334 data-nosnippet>334</a>                IdempotencyClaim::Fresh
+<a href=#335 id=335 data-nosnippet>335</a>            }
+<a href=#336 id=336 data-nosnippet>336</a>        }
+<a href=#337 id=337 data-nosnippet>337</a>    }
+<a href=#338 id=338 data-nosnippet>338</a>
+<a href=#339 id=339 data-nosnippet>339</a>    <span class="doccomment">/// Stores the final response for a claimed key.
+<a href=#340 id=340 data-nosnippet>340</a>    </span><span class="kw">pub fn </span>complete(
+<a href=#341 id=341 data-nosnippet>341</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#342 id=342 data-nosnippet>342</a>        integration_id: <span class="kw-2">&amp;</span>str,
+<a href=#343 id=343 data-nosnippet>343</a>        key: <span class="kw-2">&amp;</span>str,
+<a href=#344 id=344 data-nosnippet>344</a>        digest: <span class="kw-2">&amp;</span>str,
+<a href=#345 id=345 data-nosnippet>345</a>        status: u16,
+<a href=#346 id=346 data-nosnippet>346</a>        body: Value,
+<a href=#347 id=347 data-nosnippet>347</a>        now_secs: i64,
+<a href=#348 id=348 data-nosnippet>348</a>    ) {
+<a href=#349 id=349 data-nosnippet>349</a>        lock_tracked(<span class="kw-2">&amp;</span><span class="self">self</span>.keys).insert(
+<a href=#350 id=350 data-nosnippet>350</a>            (integration_id.to_owned(), key.to_owned()),
+<a href=#351 id=351 data-nosnippet>351</a>            <span class="prelude-val">Some</span>(StoredResponse {
+<a href=#352 id=352 data-nosnippet>352</a>                status,
+<a href=#353 id=353 data-nosnippet>353</a>                body,
+<a href=#354 id=354 data-nosnippet>354</a>                body_digest: digest.to_owned(),
+<a href=#355 id=355 data-nosnippet>355</a>                exp: now_secs + IDEMPOTENCY_TTL_SECS,
+<a href=#356 id=356 data-nosnippet>356</a>            }),
+<a href=#357 id=357 data-nosnippet>357</a>        );
+<a href=#358 id=358 data-nosnippet>358</a>    }
+<a href=#359 id=359 data-nosnippet>359</a>
+<a href=#360 id=360 data-nosnippet>360</a>    <span class="doccomment">/// Releases a claimed key without storing a response (so the caller
+<a href=#361 id=361 data-nosnippet>361</a>    /// may retry, for example after a transient failure).
+<a href=#362 id=362 data-nosnippet>362</a>    </span><span class="kw">pub fn </span>release(<span class="kw-2">&amp;</span><span class="self">self</span>, integration_id: <span class="kw-2">&amp;</span>str, key: <span class="kw-2">&amp;</span>str) {
+<a href=#363 id=363 data-nosnippet>363</a>        <span class="kw">let </span><span class="kw-2">mut </span>keys = lock_tracked(<span class="kw-2">&amp;</span><span class="self">self</span>.keys);
+<a href=#364 id=364 data-nosnippet>364</a>        <span class="kw">let </span>k = (integration_id.to_owned(), key.to_owned());
+<a href=#365 id=365 data-nosnippet>365</a>        <span class="kw">if </span><span class="macro">matches!</span>(keys.get(<span class="kw-2">&amp;</span>k), <span class="prelude-val">Some</span>(<span class="prelude-val">None</span>)) {
+<a href=#366 id=366 data-nosnippet>366</a>            keys.remove(<span class="kw-2">&amp;</span>k);
+<a href=#367 id=367 data-nosnippet>367</a>        }
+<a href=#368 id=368 data-nosnippet>368</a>    }
+<a href=#369 id=369 data-nosnippet>369</a>}
+<a href=#370 id=370 data-nosnippet>370</a>
+<a href=#371 id=371 data-nosnippet>371</a><span class="doccomment">/// Validates an idempotency key: 1..=128 visible ASCII characters.
+<a href=#372 id=372 data-nosnippet>372</a></span><span class="attr">#[must_use]
+<a href=#373 id=373 data-nosnippet>373</a></span><span class="kw">pub fn </span>valid_idempotency_key(key: <span class="kw-2">&amp;</span>str) -&gt; bool {
+<a href=#374 id=374 data-nosnippet>374</a>    !key.is_empty()
+<a href=#375 id=375 data-nosnippet>375</a>        &amp;&amp; key.len() &lt;= MAX_IDEMPOTENCY_KEY_LEN
+<a href=#376 id=376 data-nosnippet>376</a>        &amp;&amp; key.bytes().all(|b| b.is_ascii_graphic())
+<a href=#377 id=377 data-nosnippet>377</a>}
 </code></pre></div></section></main></body></html>

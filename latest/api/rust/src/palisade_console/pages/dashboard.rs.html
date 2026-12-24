@@ -176,13 +176,13 @@
 <a href=#176 id=176 data-nosnippet>176</a>                        ))
 <a href=#177 id=177 data-nosnippet>177</a>                        .text(<span class="string">" "</span>)
 <a href=#178 id=178 data-nosnippet>178</a>                        .child(render_badge(
-<a href=#179 id=179 data-nosnippet>179</a>                            <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"Audit (Gap): {}"</span>, view.mode_audit),
-<a href=#180 id=180 data-nosnippet>180</a>                            <span class="string">"warn"</span>,
+<a href=#179 id=179 data-nosnippet>179</a>                            <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"Audit: {}"</span>, view.mode_audit),
+<a href=#180 id=180 data-nosnippet>180</a>                            <span class="kw">if </span>view.mode_audit &gt; <span class="number">0 </span>{ <span class="string">"warn" </span>} <span class="kw">else </span>{ <span class="string">"neutral" </span>},
 <a href=#181 id=181 data-nosnippet>181</a>                        ))
 <a href=#182 id=182 data-nosnippet>182</a>                        .text(<span class="string">" "</span>)
 <a href=#183 id=183 data-nosnippet>183</a>                        .child(render_badge(
 <a href=#184 id=184 data-nosnippet>184</a>                            <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"Disabled: {}"</span>, view.mode_disabled),
-<a href=#185 id=185 data-nosnippet>185</a>                            <span class="string">"danger"</span>,
+<a href=#185 id=185 data-nosnippet>185</a>                            <span class="kw">if </span>view.mode_disabled &gt; <span class="number">0 </span>{ <span class="string">"danger" </span>} <span class="kw">else </span>{ <span class="string">"neutral" </span>},
 <a href=#186 id=186 data-nosnippet>186</a>                        )),
 <a href=#187 id=187 data-nosnippet>187</a>                ),
 <a href=#188 id=188 data-nosnippet>188</a>        )
@@ -200,7 +200,7 @@
 <a href=#200 id=200 data-nosnippet>200</a>                        .text(<span class="kw-2">&amp;</span>format_number(view.total_coverage_gap_flags(), loc)),
 <a href=#201 id=201 data-nosnippet>201</a>                )
 <a href=#202 id=202 data-nosnippet>202</a>                .elem(el(<span class="string">"div"</span>).class(<span class="string">"kpi-meta"</span>).text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(
-<a href=#203 id=203 data-nosnippet>203</a>                    <span class="string">"Default/Unmanaged: {} · Audit: {} · Outdated Policy: {} · Self-Approval: {}"</span>,
+<a href=#203 id=203 data-nosnippet>203</a>                    <span class="string">"In the default group: {} · In audit mode: {} · Waiting for a policy update: {} · Can approve their own requests: {}"</span>,
 <a href=#204 id=204 data-nosnippet>204</a>                    view.gap_default_or_unmanaged,
 <a href=#205 id=205 data-nosnippet>205</a>                    view.mode_audit,
 <a href=#206 id=206 data-nosnippet>206</a>                    view.gap_outdated_policy,
@@ -210,7 +210,7 @@
 <a href=#210 id=210 data-nosnippet>210</a>        .elem(
 <a href=#211 id=211 data-nosnippet>211</a>            el(<span class="string">"div"</span>)
 <a href=#212 id=212 data-nosnippet>212</a>                .class(<span class="string">"kpi-card"</span>)
-<a href=#213 id=213 data-nosnippet>213</a>                .elem(el(<span class="string">"div"</span>).class(<span class="string">"kpi-label"</span>).text(<span class="string">"Blocks &amp; Unsigned (24h)"</span>))
+<a href=#213 id=213 data-nosnippet>213</a>                .elem(el(<span class="string">"div"</span>).class(<span class="string">"kpi-label"</span>).text(<span class="string">"Blocked (24h)"</span>))
 <a href=#214 id=214 data-nosnippet>214</a>                .elem(
 <a href=#215 id=215 data-nosnippet>215</a>                    el(<span class="string">"div"</span>)
 <a href=#216 id=216 data-nosnippet>216</a>                        .class(<span class="string">"kpi-value"</span>)
@@ -220,15 +220,15 @@
 <a href=#220 id=220 data-nosnippet>220</a>                    el(<span class="string">"div"</span>)
 <a href=#221 id=221 data-nosnippet>221</a>                        .class(<span class="string">"kpi-meta"</span>)
 <a href=#222 id=222 data-nosnippet>222</a>                        .text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(
-<a href=#223 id=223 data-nosnippet>223</a>                            <span class="string">"Audit would-block: {} · New unsigned: {} "</span>,
+<a href=#223 id=223 data-nosnippet>223</a>                            <span class="string">"Would be blocked in audit mode: {} · New unsigned files: {} "</span>,
 <a href=#224 id=224 data-nosnippet>224</a>                            view.audit_would_block_24h, view.new_unsigned_24h
 <a href=#225 id=225 data-nosnippet>225</a>                        ))
 <a href=#226 id=226 data-nosnippet>226</a>                        .child(render_badge(
-<a href=#227 id=227 data-nosnippet>227</a>                            <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"Servers: {}"</span>, view.new_unsigned_servers_24h),
+<a href=#227 id=227 data-nosnippet>227</a>                            <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"On servers: {}"</span>, view.new_unsigned_servers_24h),
 <a href=#228 id=228 data-nosnippet>228</a>                            <span class="kw">if </span>view.new_unsigned_servers_24h &gt; <span class="number">0 </span>{
 <a href=#229 id=229 data-nosnippet>229</a>                                <span class="string">"danger"
 <a href=#230 id=230 data-nosnippet>230</a>                            </span>} <span class="kw">else </span>{
-<a href=#231 id=231 data-nosnippet>231</a>                                <span class="string">"ok"
+<a href=#231 id=231 data-nosnippet>231</a>                                <span class="string">"neutral"
 <a href=#232 id=232 data-nosnippet>232</a>                            </span>},
 <a href=#233 id=233 data-nosnippet>233</a>                        )),
 <a href=#234 id=234 data-nosnippet>234</a>                ),

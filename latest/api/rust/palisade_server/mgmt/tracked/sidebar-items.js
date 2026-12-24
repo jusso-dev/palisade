@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["hidden","lock_tracked"],"mod":["secret_bytes"],"struct":["MapOf","Part","Row","Sealed","StoredKey","Tracked","TrackedGuard","ValueOf"],"trait":["Collection","Key"],"type":["RowChange"]};
+window.SIDEBAR_ITEMS = {"fn":["hidden","key_text","lock_tracked"],"mod":["secret_bytes"],"struct":["MapOf","Part","Row","Sealed","StoredKey","Tenants","TouchCell","TouchMap","Tracked","TrackedGuard","ValueOf"],"trait":["Collection","Key"],"type":["Delta","RowChange"]};

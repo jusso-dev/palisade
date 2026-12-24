@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "../searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-05430a2a.js"></script>
+        <script src="../toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -369,7 +369,7 @@ licence; a silent install (<code>/qn</code>) shows nothing. The dialogs are writ
 custom action.</li>
 </ul>
 <h3 id="properties"><a class="header" href="#properties">Properties</a></h3>
-<p>All are optional. <code>SERVER_URL</code> must start with <code>https://</code>, <code>MODE</code> / <code>INITIALMODE</code> /
+<p>All are optional. <code>SERVER_URL</code> must start with <code>https://</code>, <code>CA_PIN</code> with <code>sha256/</code>, <code>MODE</code> / <code>INITIALMODE</code> /
 <code>TELEMETRYLEVEL</code> / <code>LOGLEVEL</code> must match their accepted values, and <code>INSTALLDIR</code> is refused unless
 <code>ALLOWCUSTOMDIR=1</code> is also given; otherwise the install, or a repair or reinstall that passes them,
 is refused before anything changes. Removal never checks them, so a damaged stored value cannot
@@ -381,6 +381,7 @@ block it.</p>
 </thead>
 <tbody>
 <tr><td><code>SERVER_URL</code></td><td>HTTPS base URL of the management server</td></tr>
+<tr><td><code>CA_PIN</code></td><td>The server's root CA, as <code>sha256/</code> and the SHA-256 of its public key in 64 lowercase hex digits. Needed to enrol: without it the agent has no way to check the server, stays unenrolled and logs why. The console shows it with every enrolment code</td></tr>
 <tr><td><code>ENROLL_TOKEN</code></td><td>Enrolment token. Hidden: never written to installer logs or the registry; stored DPAPI-protected for the agent (<a href="#enrolment-token">Enrolment token</a>)</td></tr>
 <tr><td><code>GROUP_KEY</code></td><td>Policy group to join at enrolment</td></tr>
 <tr><td><code>PROXY</code></td><td>Proxy for agent traffic (<code>none</code>, <code>system</code>, <code>pac:&lt;url&gt;</code>, or <code>http://host:port</code>)</td></tr>
@@ -408,7 +409,7 @@ block it.</p>
 </tbody>
 </table>
 </div>
-<pre><code class="language-bat">msiexec /i Palisade-0.1.0-arm64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SERVER_URL=https://palisade.example ENROLL_TOKEN=... GROUP_KEY=lab
+<pre><code class="language-bat">msiexec /i Palisade-0.1.0-arm64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SERVER_URL=https://palisade.example CA_PIN=sha256/... ENROLL_TOKEN=...
 msiexec /i Palisade-0.1.0-x64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SKIP_ENROLL=1 CONFIGFILE=C:\deploy\agent.signed.toml POLICY_BUNDLE=C:\deploy\baseline.bundle
 msiexec /x Palisade-0.1.0-x64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" UNLOCK_TOKEN=... KEEPDATA=1
 </code></pre>
@@ -472,14 +473,17 @@ The file inherits the folder's ACL. At its next start the agent checks that only
 administrators can write the file and the folder, stores the token as above and deletes the file.
 A file that fails the check, or is not a single token, is deleted and not used, and the reason is
 logged; the token itself is never logged.</p>
-<pre><code class="language-powershell">msiexec /i Palisade-0.1.0-x64.msi /qn SERVER_URL=https://palisade.example GROUP_KEY=lab
+<pre><code class="language-powershell">msiexec /i Palisade-0.1.0-x64.msi /qn SERVER_URL=https://palisade.example CA_PIN=sha256/...
 Set-Content -NoNewline -Encoding ascii "$env:ProgramData\Palisade\enroll.token" $token
 Restart-Service PalisadeAgent
 </code></pre>
 <p>An upgrade or repair keeps a stored token not used yet. During an authorised removal, the installer
-runs <code>palisade-agent --deregister-uninstall</code> (best-effort authenticated deregistration notice to the
-server when online, never blocking offline removal) and purges <code>%ProgramData%\Palisade</code> contents
-unless <code>KEEPDATA=1</code> is passed. CI checks that a random token is in none of the verbose logs, is
+runs <code>palisade-agent --deregister-uninstall</code>. It checks the authorisation again (an unlock token, or the
+server's release of the device), removes the OS-native policy the agent deployed, and then sends a
+best-effort authenticated deregistration notice to the server when online. The removal stops if it is
+not authorised, or if the policy cannot be removed, since nothing would be left to manage it; the
+device then stays registered. Being offline never blocks it. The installer then purges <code>%ProgramData%\Palisade</code> contents unless <code>KEEPDATA=1</code> is
+passed. CI checks that a random token is in none of the verbose logs, is
 stored, opens with the machine's data protection to the same value, and has the folder's ACL.</p>
 <h2 id="platforms"><a class="header" href="#platforms">Platforms</a></h2>
 <p>How the agent and the package behave on each kind of Windows (#68). The agent reads its platform

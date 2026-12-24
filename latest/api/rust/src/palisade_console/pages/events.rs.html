@@ -5,655 +5,683 @@
 <a href=#5 id=5 data-nosnippet>5</a>
 <a href=#6 id=6 data-nosnippet>6</a></span><span class="kw">use </span>serde::{Deserialize, Serialize};
 <a href=#7 id=7 data-nosnippet>7</a>
-<a href=#8 id=8 data-nosnippet>8</a><span class="kw">use </span><span class="kw">crate</span>::html::{Html, bidi_ltr_code, el, url_encode};
-<a href=#9 id=9 data-nosnippet>9</a><span class="kw">use </span><span class="kw">crate</span>::shell::{
-<a href=#10 id=10 data-nosnippet>10</a>    ApiAction, ConsoleContext, api_form, form_field, render_api_button, render_app_shell,
-<a href=#11 id=11 data-nosnippet>11</a>    render_badge, render_empty_row, render_pql_bar, render_query_error, render_redacted_lock,
-<a href=#12 id=12 data-nosnippet>12</a>};
-<a href=#13 id=13 data-nosnippet>13</a>
-<a href=#14 id=14 data-nosnippet>14</a><span class="doccomment">/// Single execution event row (#137).
-<a href=#15 id=15 data-nosnippet>15</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#16 id=16 data-nosnippet>16</a></span><span class="kw">pub struct </span>ExecutionEventRow {
-<a href=#17 id=17 data-nosnippet>17</a>    <span class="doccomment">/// Event UUID.
-<a href=#18 id=18 data-nosnippet>18</a>    </span><span class="kw">pub </span>id: String,
-<a href=#19 id=19 data-nosnippet>19</a>    <span class="doccomment">/// Formatted event timestamp.
-<a href=#20 id=20 data-nosnippet>20</a>    </span><span class="kw">pub </span>timestamp: String,
-<a href=#21 id=21 data-nosnippet>21</a>    <span class="doccomment">/// Computer hostname.
-<a href=#22 id=22 data-nosnippet>22</a>    </span><span class="kw">pub </span>computer: String,
-<a href=#23 id=23 data-nosnippet>23</a>    <span class="doccomment">/// Username (may be pseudonymised).
-<a href=#24 id=24 data-nosnippet>24</a>    </span><span class="kw">pub </span>user: String,
-<a href=#25 id=25 data-nosnippet>25</a>    <span class="doccomment">/// Decision (`allow`, `block`, `audit_block`, `simulated_block`, `prompt`).
-<a href=#26 id=26 data-nosnippet>26</a>    </span><span class="kw">pub </span>decision: String,
-<a href=#27 id=27 data-nosnippet>27</a>    <span class="doccomment">/// Enforcement mode (`enforce`, `audit`).
-<a href=#28 id=28 data-nosnippet>28</a>    </span><span class="kw">pub </span>mode: String,
-<a href=#29 id=29 data-nosnippet>29</a>    <span class="doccomment">/// File name / path.
-<a href=#30 id=30 data-nosnippet>30</a>    </span><span class="kw">pub </span>file: String,
-<a href=#31 id=31 data-nosnippet>31</a>    <span class="doccomment">/// SHA-256 hash.
-<a href=#32 id=32 data-nosnippet>32</a>    </span><span class="kw">pub </span>sha256: String,
-<a href=#33 id=33 data-nosnippet>33</a>    <span class="doccomment">/// Authenticode publisher.
-<a href=#34 id=34 data-nosnippet>34</a>    </span><span class="kw">pub </span>publisher: String,
-<a href=#35 id=35 data-nosnippet>35</a>    <span class="doccomment">/// Parent process name.
-<a href=#36 id=36 data-nosnippet>36</a>    </span><span class="kw">pub </span>parent: String,
-<a href=#37 id=37 data-nosnippet>37</a>    <span class="doccomment">/// Matching rule name.
-<a href=#38 id=38 data-nosnippet>38</a>    </span><span class="kw">pub </span>rule: String,
-<a href=#39 id=39 data-nosnippet>39</a>    <span class="doccomment">/// Policy revision label.
-<a href=#40 id=40 data-nosnippet>40</a>    </span><span class="kw">pub </span>policy_revision: String,
-<a href=#41 id=41 data-nosnippet>41</a>    <span class="doccomment">/// Command line (rendered ONLY if caller holds `event.view_command_line`).
-<a href=#42 id=42 data-nosnippet>42</a>    </span><span class="kw">pub </span>command_line: <span class="prelude-ty">Option</span>&lt;String&gt;,
-<a href=#43 id=43 data-nosnippet>43</a>}
-<a href=#44 id=44 data-nosnippet>44</a>
-<a href=#45 id=45 data-nosnippet>45</a><span class="doccomment">/// View model for the Execution Events search page (#137).
-<a href=#46 id=46 data-nosnippet>46</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#47 id=47 data-nosnippet>47</a></span><span class="kw">pub struct </span>EventsSearchView {
-<a href=#48 id=48 data-nosnippet>48</a>    <span class="doccomment">/// Active PQL query.
-<a href=#49 id=49 data-nosnippet>49</a>    </span><span class="kw">pub </span>pql_query: String,
-<a href=#50 id=50 data-nosnippet>50</a>    <span class="doccomment">/// Active time range shortcut (defaults to `"24h"`).
-<a href=#51 id=51 data-nosnippet>51</a>    </span><span class="kw">pub </span>time_range: String,
-<a href=#52 id=52 data-nosnippet>52</a>    <span class="doccomment">/// Active group-by column (`"none"`, `"file"`, `"rule"`, `"computer"`).
-<a href=#53 id=53 data-nosnippet>53</a>    </span><span class="kw">pub </span>group_by: String,
-<a href=#54 id=54 data-nosnippet>54</a>    <span class="doccomment">/// Event rows.
-<a href=#55 id=55 data-nosnippet>55</a>    </span><span class="kw">pub </span>rows: Vec&lt;ExecutionEventRow&gt;,
-<a href=#56 id=56 data-nosnippet>56</a>    <span class="doccomment">/// Why the query was not applied, if it was refused.
-<a href=#57 id=57 data-nosnippet>57</a>    </span><span class="kw">pub </span>query_error: <span class="prelude-ty">Option</span>&lt;String&gt;,
-<a href=#58 id=58 data-nosnippet>58</a>    <span class="doccomment">/// Grouped counts `(field, buckets)` for a grouped or `| stats` query.
-<a href=#59 id=59 data-nosnippet>59</a>    </span><span class="kw">pub </span>stats: <span class="prelude-ty">Option</span>&lt;(String, Vec&lt;(String, u64)&gt;)&gt;,
-<a href=#60 id=60 data-nosnippet>60</a>}
-<a href=#61 id=61 data-nosnippet>61</a>
-<a href=#62 id=62 data-nosnippet>62</a><span class="kw">impl </span>Default <span class="kw">for </span>EventsSearchView {
-<a href=#63 id=63 data-nosnippet>63</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
-<a href=#64 id=64 data-nosnippet>64</a>        <span class="self">Self </span>{
-<a href=#65 id=65 data-nosnippet>65</a>            pql_query: String::new(),
-<a href=#66 id=66 data-nosnippet>66</a>            time_range: <span class="string">"24h"</span>.to_owned(),
-<a href=#67 id=67 data-nosnippet>67</a>            group_by: <span class="string">"none"</span>.to_owned(),
-<a href=#68 id=68 data-nosnippet>68</a>            rows: Vec::new(),
-<a href=#69 id=69 data-nosnippet>69</a>            query_error: <span class="prelude-val">None</span>,
-<a href=#70 id=70 data-nosnippet>70</a>            stats: <span class="prelude-val">None</span>,
-<a href=#71 id=71 data-nosnippet>71</a>        }
-<a href=#72 id=72 data-nosnippet>72</a>    }
-<a href=#73 id=73 data-nosnippet>73</a>}
-<a href=#74 id=74 data-nosnippet>74</a>
-<a href=#75 id=75 data-nosnippet>75</a><span class="doccomment">/// Renders the Execution Events PQL search page (#137).
-<a href=#76 id=76 data-nosnippet>76</a>///
-<a href=#77 id=77 data-nosnippet>77</a>/// **Security invariant (#131, #136):** If the active caller lacks
-<a href=#78 id=78 data-nosnippet>78</a>/// `event.view_command_line`, command lines are NEVER emitted in the HTML
-<a href=#79 id=79 data-nosnippet>79</a>/// output and are replaced with a lock badge naming the missing permission.
-<a href=#80 id=80 data-nosnippet>80</a></span><span class="attr">#[must_use]
-<a href=#81 id=81 data-nosnippet>81</a></span><span class="kw">pub fn </span>render_events_page(ctx: <span class="kw-2">&amp;</span>ConsoleContext, view: <span class="kw-2">&amp;</span>EventsSearchView) -&gt; Html {
-<a href=#82 id=82 data-nosnippet>82</a>    <span class="kw">let </span>can_view_cmdline = ctx.can(<span class="string">"event.view_command_line"</span>);
-<a href=#83 id=83 data-nosnippet>83</a>    <span class="kw">let </span>header = el(<span class="string">"div"</span>)
-<a href=#84 id=84 data-nosnippet>84</a>        .class(<span class="string">"page-header"</span>)
-<a href=#85 id=85 data-nosnippet>85</a>        .elem(el(<span class="string">"h1"</span>).class(<span class="string">"page-title"</span>).text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-title"</span>)))
-<a href=#86 id=86 data-nosnippet>86</a>        .elem(
-<a href=#87 id=87 data-nosnippet>87</a>            el(<span class="string">"div"</span>)
-<a href=#88 id=88 data-nosnippet>88</a>                .class(<span class="string">"btn-group"</span>)
-<a href=#89 id=89 data-nosnippet>89</a>                .opt_child(ctx.can(<span class="string">"audit.view"</span>).then(|| {
-<a href=#90 id=90 data-nosnippet>90</a>                    el(<span class="string">"a"</span>)
-<a href=#91 id=91 data-nosnippet>91</a>                        .class(<span class="string">"btn"</span>)
-<a href=#92 id=92 data-nosnippet>92</a>                        .attr(<span class="string">"href"</span>, <span class="string">"/events/audit"</span>)
-<a href=#93 id=93 data-nosnippet>93</a>                        .text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"nav-admin-audit"</span>))
-<a href=#94 id=94 data-nosnippet>94</a>                        .build()
-<a href=#95 id=95 data-nosnippet>95</a>                }))
-<a href=#96 id=96 data-nosnippet>96</a>                .elem(
-<a href=#97 id=97 data-nosnippet>97</a>                    el(<span class="string">"a"</span>)
-<a href=#98 id=98 data-nosnippet>98</a>                        .class(<span class="string">"btn"</span>)
-<a href=#99 id=99 data-nosnippet>99</a>                        .attr(<span class="string">"href"</span>, <span class="string">"/events/saved-searches"</span>)
-<a href=#100 id=100 data-nosnippet>100</a>                        .text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"nav-saved-searches"</span>)),
-<a href=#101 id=101 data-nosnippet>101</a>                )
-<a href=#102 id=102 data-nosnippet>102</a>                .opt_child(ctx.can(<span class="string">"event.export"</span>).then(|| {
-<a href=#103 id=103 data-nosnippet>103</a>                    el(<span class="string">"a"</span>)
-<a href=#104 id=104 data-nosnippet>104</a>                        .class(<span class="string">"btn"</span>)
-<a href=#105 id=105 data-nosnippet>105</a>                        .attr(
-<a href=#106 id=106 data-nosnippet>106</a>                            <span class="string">"href"</span>,
-<a href=#107 id=107 data-nosnippet>107</a>                            <span class="kw-2">&amp;</span>ctx.link_with_query(<span class="string">"/events/export"</span>, <span class="kw-2">&amp;</span>[(<span class="string">"format"</span>, <span class="string">"csv"</span>)]),
-<a href=#108 id=108 data-nosnippet>108</a>                        )
-<a href=#109 id=109 data-nosnippet>109</a>                        .text(<span class="string">"Export CSV"</span>)
-<a href=#110 id=110 data-nosnippet>110</a>                        .build()
-<a href=#111 id=111 data-nosnippet>111</a>                }))
-<a href=#112 id=112 data-nosnippet>112</a>                .opt_child(ctx.can(<span class="string">"event.export"</span>).then(|| {
+<a href=#8 id=8 data-nosnippet>8</a><span class="kw">use </span><span class="kw">crate</span>::html::{Element, Html, bidi_ltr_code, el, url_encode};
+<a href=#9 id=9 data-nosnippet>9</a><span class="kw">use </span><span class="kw">crate</span>::i18n::format_timestamp;
+<a href=#10 id=10 data-nosnippet>10</a><span class="kw">use </span><span class="kw">crate</span>::shell::{
+<a href=#11 id=11 data-nosnippet>11</a>    ApiAction, ConsoleContext, api_form, form_field, render_api_button, render_app_shell,
+<a href=#12 id=12 data-nosnippet>12</a>    render_badge, render_empty_row, render_pql_bar, render_query_error, render_redacted_lock,
+<a href=#13 id=13 data-nosnippet>13</a>};
+<a href=#14 id=14 data-nosnippet>14</a>
+<a href=#15 id=15 data-nosnippet>15</a><span class="doccomment">/// Single execution event row (#137).
+<a href=#16 id=16 data-nosnippet>16</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#17 id=17 data-nosnippet>17</a></span><span class="kw">pub struct </span>ExecutionEventRow {
+<a href=#18 id=18 data-nosnippet>18</a>    <span class="doccomment">/// Event UUID.
+<a href=#19 id=19 data-nosnippet>19</a>    </span><span class="kw">pub </span>id: String,
+<a href=#20 id=20 data-nosnippet>20</a>    <span class="doccomment">/// Formatted event timestamp.
+<a href=#21 id=21 data-nosnippet>21</a>    </span><span class="kw">pub </span>timestamp: String,
+<a href=#22 id=22 data-nosnippet>22</a>    <span class="doccomment">/// Computer hostname.
+<a href=#23 id=23 data-nosnippet>23</a>    </span><span class="kw">pub </span>computer: String,
+<a href=#24 id=24 data-nosnippet>24</a>    <span class="doccomment">/// Username (may be pseudonymised).
+<a href=#25 id=25 data-nosnippet>25</a>    </span><span class="kw">pub </span>user: String,
+<a href=#26 id=26 data-nosnippet>26</a>    <span class="doccomment">/// Decision (`allow`, `block`, `audit_block`, `simulated_block`, `prompt`).
+<a href=#27 id=27 data-nosnippet>27</a>    </span><span class="kw">pub </span>decision: String,
+<a href=#28 id=28 data-nosnippet>28</a>    <span class="doccomment">/// Enforcement mode (`enforce`, `audit`).
+<a href=#29 id=29 data-nosnippet>29</a>    </span><span class="kw">pub </span>mode: String,
+<a href=#30 id=30 data-nosnippet>30</a>    <span class="doccomment">/// File name / path.
+<a href=#31 id=31 data-nosnippet>31</a>    </span><span class="kw">pub </span>file: String,
+<a href=#32 id=32 data-nosnippet>32</a>    <span class="doccomment">/// SHA-256 hash.
+<a href=#33 id=33 data-nosnippet>33</a>    </span><span class="kw">pub </span>sha256: String,
+<a href=#34 id=34 data-nosnippet>34</a>    <span class="doccomment">/// Authenticode publisher.
+<a href=#35 id=35 data-nosnippet>35</a>    </span><span class="kw">pub </span>publisher: String,
+<a href=#36 id=36 data-nosnippet>36</a>    <span class="doccomment">/// Parent process name.
+<a href=#37 id=37 data-nosnippet>37</a>    </span><span class="kw">pub </span>parent: String,
+<a href=#38 id=38 data-nosnippet>38</a>    <span class="doccomment">/// Matching rule name.
+<a href=#39 id=39 data-nosnippet>39</a>    </span><span class="kw">pub </span>rule: String,
+<a href=#40 id=40 data-nosnippet>40</a>    <span class="doccomment">/// Policy revision label.
+<a href=#41 id=41 data-nosnippet>41</a>    </span><span class="kw">pub </span>policy_revision: String,
+<a href=#42 id=42 data-nosnippet>42</a>    <span class="doccomment">/// Command line (rendered ONLY if caller holds `event.view_command_line`).
+<a href=#43 id=43 data-nosnippet>43</a>    </span><span class="kw">pub </span>command_line: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#44 id=44 data-nosnippet>44</a>}
+<a href=#45 id=45 data-nosnippet>45</a>
+<a href=#46 id=46 data-nosnippet>46</a><span class="doccomment">/// View model for the Execution Events search page (#137).
+<a href=#47 id=47 data-nosnippet>47</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#48 id=48 data-nosnippet>48</a></span><span class="kw">pub struct </span>EventsSearchView {
+<a href=#49 id=49 data-nosnippet>49</a>    <span class="doccomment">/// Active PQL query.
+<a href=#50 id=50 data-nosnippet>50</a>    </span><span class="kw">pub </span>pql_query: String,
+<a href=#51 id=51 data-nosnippet>51</a>    <span class="doccomment">/// Active time range shortcut (defaults to `"24h"`).
+<a href=#52 id=52 data-nosnippet>52</a>    </span><span class="kw">pub </span>time_range: String,
+<a href=#53 id=53 data-nosnippet>53</a>    <span class="doccomment">/// Active group-by column (`"none"`, `"file"`, `"rule"`, `"computer"`).
+<a href=#54 id=54 data-nosnippet>54</a>    </span><span class="kw">pub </span>group_by: String,
+<a href=#55 id=55 data-nosnippet>55</a>    <span class="doccomment">/// Event rows.
+<a href=#56 id=56 data-nosnippet>56</a>    </span><span class="kw">pub </span>rows: Vec&lt;ExecutionEventRow&gt;,
+<a href=#57 id=57 data-nosnippet>57</a>    <span class="doccomment">/// Why the query was not applied, if it was refused.
+<a href=#58 id=58 data-nosnippet>58</a>    </span><span class="kw">pub </span>query_error: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#59 id=59 data-nosnippet>59</a>    <span class="doccomment">/// Grouped counts `(field, buckets)` for a grouped or `| stats` query.
+<a href=#60 id=60 data-nosnippet>60</a>    </span><span class="kw">pub </span>stats: <span class="prelude-ty">Option</span>&lt;(String, Vec&lt;(String, u64)&gt;)&gt;,
+<a href=#61 id=61 data-nosnippet>61</a>}
+<a href=#62 id=62 data-nosnippet>62</a>
+<a href=#63 id=63 data-nosnippet>63</a><span class="kw">impl </span>Default <span class="kw">for </span>EventsSearchView {
+<a href=#64 id=64 data-nosnippet>64</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
+<a href=#65 id=65 data-nosnippet>65</a>        <span class="self">Self </span>{
+<a href=#66 id=66 data-nosnippet>66</a>            pql_query: String::new(),
+<a href=#67 id=67 data-nosnippet>67</a>            time_range: <span class="string">"24h"</span>.to_owned(),
+<a href=#68 id=68 data-nosnippet>68</a>            group_by: <span class="string">"none"</span>.to_owned(),
+<a href=#69 id=69 data-nosnippet>69</a>            rows: Vec::new(),
+<a href=#70 id=70 data-nosnippet>70</a>            query_error: <span class="prelude-val">None</span>,
+<a href=#71 id=71 data-nosnippet>71</a>            stats: <span class="prelude-val">None</span>,
+<a href=#72 id=72 data-nosnippet>72</a>        }
+<a href=#73 id=73 data-nosnippet>73</a>    }
+<a href=#74 id=74 data-nosnippet>74</a>}
+<a href=#75 id=75 data-nosnippet>75</a>
+<a href=#76 id=76 data-nosnippet>76</a><span class="doccomment">/// A path in a table: the file's name, with the whole path as the tooltip.
+<a href=#77 id=77 data-nosnippet>77</a></span><span class="kw">fn </span>file_cell(path: <span class="kw-2">&amp;</span>str) -&gt; Element {
+<a href=#78 id=78 data-nosnippet>78</a>    <span class="kw">match </span>path.rsplit([<span class="string">'\\'</span>, <span class="string">'/'</span>]).next() {
+<a href=#79 id=79 data-nosnippet>79</a>        <span class="prelude-val">Some</span>(name) <span class="kw">if </span>!name.is_empty() &amp;&amp; name != path =&gt; {
+<a href=#80 id=80 data-nosnippet>80</a>            el(<span class="string">"td"</span>).elem(el(<span class="string">"span"</span>).attr(<span class="string">"title"</span>, path).child(bidi_ltr_code(name)))
+<a href=#81 id=81 data-nosnippet>81</a>        }
+<a href=#82 id=82 data-nosnippet>82</a>        <span class="kw">_ if </span>path == <span class="string">"—" </span>=&gt; el(<span class="string">"td"</span>).text(path),
+<a href=#83 id=83 data-nosnippet>83</a>        <span class="kw">_ </span>=&gt; el(<span class="string">"td"</span>).child(bidi_ltr_code(path)),
+<a href=#84 id=84 data-nosnippet>84</a>    }
+<a href=#85 id=85 data-nosnippet>85</a>}
+<a href=#86 id=86 data-nosnippet>86</a>
+<a href=#87 id=87 data-nosnippet>87</a><span class="doccomment">/// Renders the Execution Events PQL search page (#137).
+<a href=#88 id=88 data-nosnippet>88</a>///
+<a href=#89 id=89 data-nosnippet>89</a>/// **Security invariant (#131, #136):** If the active caller lacks
+<a href=#90 id=90 data-nosnippet>90</a>/// `event.view_command_line`, command lines are NEVER emitted in the HTML
+<a href=#91 id=91 data-nosnippet>91</a>/// output and are replaced with a lock badge naming the missing permission.
+<a href=#92 id=92 data-nosnippet>92</a></span><span class="attr">#[must_use]
+<a href=#93 id=93 data-nosnippet>93</a></span><span class="kw">pub fn </span>render_events_page(ctx: <span class="kw-2">&amp;</span>ConsoleContext, view: <span class="kw-2">&amp;</span>EventsSearchView) -&gt; Html {
+<a href=#94 id=94 data-nosnippet>94</a>    <span class="kw">let </span>can_view_cmdline = ctx.can(<span class="string">"event.view_command_line"</span>);
+<a href=#95 id=95 data-nosnippet>95</a>    <span class="kw">let </span>header = el(<span class="string">"div"</span>)
+<a href=#96 id=96 data-nosnippet>96</a>        .class(<span class="string">"page-header"</span>)
+<a href=#97 id=97 data-nosnippet>97</a>        .elem(
+<a href=#98 id=98 data-nosnippet>98</a>            el(<span class="string">"div"</span>)
+<a href=#99 id=99 data-nosnippet>99</a>                .elem(el(<span class="string">"h1"</span>).class(<span class="string">"page-title"</span>).text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-title"</span>)))
+<a href=#100 id=100 data-nosnippet>100</a>                .opt_child(view.pql_query.is_empty().then(|| {
+<a href=#101 id=101 data-nosnippet>101</a>                    el(<span class="string">"p"</span>)
+<a href=#102 id=102 data-nosnippet>102</a>                        .class(<span class="string">"page-subtitle"</span>)
+<a href=#103 id=103 data-nosnippet>103</a>                        .text(<span class="string">"When programs ended is left out. Filter on "</span>)
+<a href=#104 id=104 data-nosnippet>104</a>                        .child(bidi_ltr_code(<span class="string">"event_type = \"process.exited\""</span>))
+<a href=#105 id=105 data-nosnippet>105</a>                        .text(<span class="string">" to see it."</span>)
+<a href=#106 id=106 data-nosnippet>106</a>                        .build()
+<a href=#107 id=107 data-nosnippet>107</a>                })),
+<a href=#108 id=108 data-nosnippet>108</a>        )
+<a href=#109 id=109 data-nosnippet>109</a>        .elem(
+<a href=#110 id=110 data-nosnippet>110</a>            el(<span class="string">"div"</span>)
+<a href=#111 id=111 data-nosnippet>111</a>                .class(<span class="string">"btn-group"</span>)
+<a href=#112 id=112 data-nosnippet>112</a>                .opt_child(ctx.can(<span class="string">"audit.view"</span>).then(|| {
 <a href=#113 id=113 data-nosnippet>113</a>                    el(<span class="string">"a"</span>)
 <a href=#114 id=114 data-nosnippet>114</a>                        .class(<span class="string">"btn"</span>)
-<a href=#115 id=115 data-nosnippet>115</a>                        .attr(
-<a href=#116 id=116 data-nosnippet>116</a>                            <span class="string">"href"</span>,
-<a href=#117 id=117 data-nosnippet>117</a>                            <span class="kw-2">&amp;</span>ctx.link_with_query(<span class="string">"/events/export"</span>, <span class="kw-2">&amp;</span>[(<span class="string">"format"</span>, <span class="string">"ndjson"</span>)]),
-<a href=#118 id=118 data-nosnippet>118</a>                        )
-<a href=#119 id=119 data-nosnippet>119</a>                        .text(<span class="string">"Export NDJSON"</span>)
-<a href=#120 id=120 data-nosnippet>120</a>                        .build()
-<a href=#121 id=121 data-nosnippet>121</a>                })),
-<a href=#122 id=122 data-nosnippet>122</a>        );
-<a href=#123 id=123 data-nosnippet>123</a>
-<a href=#124 id=124 data-nosnippet>124</a>    <span class="kw">let </span>toolbar = el(<span class="string">"div"</span>).class(<span class="string">"table-toolbar"</span>).child(render_pql_bar(
-<a href=#125 id=125 data-nosnippet>125</a>        <span class="string">"/events"</span>,
-<a href=#126 id=126 data-nosnippet>126</a>        <span class="kw-2">&amp;</span>view.pql_query,
-<a href=#127 id=127 data-nosnippet>127</a>        <span class="string">"decision = \"block\" AND file.signed = false"</span>,
-<a href=#128 id=128 data-nosnippet>128</a>        <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>view.time_range),
-<a href=#129 id=129 data-nosnippet>129</a>        <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>view.group_by),
-<a href=#130 id=130 data-nosnippet>130</a>    ));
-<a href=#131 id=131 data-nosnippet>131</a>
-<a href=#132 id=132 data-nosnippet>132</a>    <span class="kw">let </span><span class="kw-2">mut </span>tbody = el(<span class="string">"tbody"</span>);
-<a href=#133 id=133 data-nosnippet>133</a>    <span class="kw">for </span>ev <span class="kw">in </span><span class="kw-2">&amp;</span>view.rows {
-<a href=#134 id=134 data-nosnippet>134</a>        <span class="kw">let </span>(badge_label, badge_tone) = <span class="kw">match </span>ev.decision.as_str() {
-<a href=#135 id=135 data-nosnippet>135</a>            <span class="string">"block" </span>=&gt; (<span class="string">"Blocked"</span>, <span class="string">"danger"</span>),
-<a href=#136 id=136 data-nosnippet>136</a>            <span class="string">"audit_block" </span>=&gt; (<span class="string">"Audit (Would Block)"</span>, <span class="string">"warn"</span>),
-<a href=#137 id=137 data-nosnippet>137</a>            <span class="string">"would_block" </span>=&gt; (<span class="string">"Audit (Would Block)"</span>, <span class="string">"warn"</span>),
-<a href=#138 id=138 data-nosnippet>138</a>            <span class="string">"simulated_block" </span>=&gt; (<span class="string">"Simulated Block"</span>, <span class="string">"info"</span>),
-<a href=#139 id=139 data-nosnippet>139</a>            <span class="string">"allow" </span>=&gt; (<span class="string">"Allowed"</span>, <span class="string">"ok"</span>),
-<a href=#140 id=140 data-nosnippet>140</a>            other =&gt; (other, <span class="string">"neutral"</span>),
-<a href=#141 id=141 data-nosnippet>141</a>        };
-<a href=#142 id=142 data-nosnippet>142</a>
-<a href=#143 id=143 data-nosnippet>143</a>        <span class="kw">let </span>cmdline_cell = <span class="kw">if </span>can_view_cmdline {
-<a href=#144 id=144 data-nosnippet>144</a>            <span class="kw">match </span><span class="kw-2">&amp;</span>ev.command_line {
-<a href=#145 id=145 data-nosnippet>145</a>                <span class="prelude-val">Some</span>(cmd) =&gt; el(<span class="string">"td"</span>).child(bidi_ltr_code(cmd)),
-<a href=#146 id=146 data-nosnippet>146</a>                <span class="prelude-val">None </span>=&gt; el(<span class="string">"td"</span>).text(<span class="string">"—"</span>),
-<a href=#147 id=147 data-nosnippet>147</a>            }
-<a href=#148 id=148 data-nosnippet>148</a>        } <span class="kw">else </span>{
-<a href=#149 id=149 data-nosnippet>149</a>            el(<span class="string">"td"</span>).child(render_redacted_lock(<span class="string">"event.view_command_line"</span>))
-<a href=#150 id=150 data-nosnippet>150</a>        };
-<a href=#151 id=151 data-nosnippet>151</a>
-<a href=#152 id=152 data-nosnippet>152</a>        tbody = tbody.elem(
-<a href=#153 id=153 data-nosnippet>153</a>            el(<span class="string">"tr"</span>)
-<a href=#154 id=154 data-nosnippet>154</a>                .elem(
-<a href=#155 id=155 data-nosnippet>155</a>                    el(<span class="string">"td"</span>).class(<span class="string">"nowrap"</span>).elem(
-<a href=#156 id=156 data-nosnippet>156</a>                        el(<span class="string">"a"</span>)
-<a href=#157 id=157 data-nosnippet>157</a>                            .attr(<span class="string">"href"</span>, <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"/events/{}"</span>, ev.id))
-<a href=#158 id=158 data-nosnippet>158</a>                            .text(<span class="kw-2">&amp;</span>ev.timestamp),
-<a href=#159 id=159 data-nosnippet>159</a>                    ),
-<a href=#160 id=160 data-nosnippet>160</a>                )
-<a href=#161 id=161 data-nosnippet>161</a>                .elem(el(<span class="string">"td"</span>).class(<span class="string">"nowrap"</span>).text(<span class="kw-2">&amp;</span>ev.computer))
-<a href=#162 id=162 data-nosnippet>162</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>ev.user))
-<a href=#163 id=163 data-nosnippet>163</a>                .elem(el(<span class="string">"td"</span>).child(render_badge(badge_label, badge_tone)))
-<a href=#164 id=164 data-nosnippet>164</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>ev.mode))
-<a href=#165 id=165 data-nosnippet>165</a>                .elem(el(<span class="string">"td"</span>).child(bidi_ltr_code(<span class="kw-2">&amp;</span>ev.file)))
-<a href=#166 id=166 data-nosnippet>166</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>ev.publisher))
-<a href=#167 id=167 data-nosnippet>167</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>ev.parent))
-<a href=#168 id=168 data-nosnippet>168</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>ev.rule))
-<a href=#169 id=169 data-nosnippet>169</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>ev.policy_revision))
-<a href=#170 id=170 data-nosnippet>170</a>                .elem(cmdline_cell),
-<a href=#171 id=171 data-nosnippet>171</a>        );
-<a href=#172 id=172 data-nosnippet>172</a>    }
-<a href=#173 id=173 data-nosnippet>173</a>
-<a href=#174 id=174 data-nosnippet>174</a>    <span class="kw">if </span>view.rows.is_empty() {
-<a href=#175 id=175 data-nosnippet>175</a>        tbody = tbody.child(render_empty_row(<span class="number">11</span>, <span class="string">"No events match."</span>));
-<a href=#176 id=176 data-nosnippet>176</a>    }
-<a href=#177 id=177 data-nosnippet>177</a>
-<a href=#178 id=178 data-nosnippet>178</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>((field, buckets)) = <span class="kw-2">&amp;</span>view.stats {
-<a href=#179 id=179 data-nosnippet>179</a>        <span class="kw">let </span><span class="kw-2">mut </span>rows = el(<span class="string">"tbody"</span>);
-<a href=#180 id=180 data-nosnippet>180</a>        <span class="kw">for </span>(key, count) <span class="kw">in </span>buckets {
-<a href=#181 id=181 data-nosnippet>181</a>            rows = rows.elem(
-<a href=#182 id=182 data-nosnippet>182</a>                el(<span class="string">"tr"</span>)
-<a href=#183 id=183 data-nosnippet>183</a>                    .elem(el(<span class="string">"td"</span>).child(bidi_ltr_code(key)))
-<a href=#184 id=184 data-nosnippet>184</a>                    .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>count.to_string())),
-<a href=#185 id=185 data-nosnippet>185</a>            );
-<a href=#186 id=186 data-nosnippet>186</a>        }
-<a href=#187 id=187 data-nosnippet>187</a>        <span class="kw">if </span>buckets.is_empty() {
-<a href=#188 id=188 data-nosnippet>188</a>            rows = rows.child(render_empty_row(<span class="number">2</span>, <span class="string">"No events match."</span>));
-<a href=#189 id=189 data-nosnippet>189</a>        }
-<a href=#190 id=190 data-nosnippet>190</a>        <span class="kw">let </span>grouped = el(<span class="string">"div"</span>).class(<span class="string">"card"</span>).elem(
-<a href=#191 id=191 data-nosnippet>191</a>            el(<span class="string">"div"</span>).class(<span class="string">"table-wrap"</span>).elem(
-<a href=#192 id=192 data-nosnippet>192</a>                el(<span class="string">"table"</span>)
-<a href=#193 id=193 data-nosnippet>193</a>                    .class(<span class="string">"data-table"</span>)
-<a href=#194 id=194 data-nosnippet>194</a>                    .elem(
-<a href=#195 id=195 data-nosnippet>195</a>                        el(<span class="string">"thead"</span>).elem(
-<a href=#196 id=196 data-nosnippet>196</a>                            el(<span class="string">"tr"</span>)
-<a href=#197 id=197 data-nosnippet>197</a>                                .elem(el(<span class="string">"th"</span>).text(field))
-<a href=#198 id=198 data-nosnippet>198</a>                                .elem(el(<span class="string">"th"</span>).text(<span class="string">"Events"</span>)),
-<a href=#199 id=199 data-nosnippet>199</a>                        ),
-<a href=#200 id=200 data-nosnippet>200</a>                    )
-<a href=#201 id=201 data-nosnippet>201</a>                    .elem(rows),
-<a href=#202 id=202 data-nosnippet>202</a>            ),
-<a href=#203 id=203 data-nosnippet>203</a>        );
-<a href=#204 id=204 data-nosnippet>204</a>        <span class="kw">return </span>render_app_shell(
-<a href=#205 id=205 data-nosnippet>205</a>            ctx,
-<a href=#206 id=206 data-nosnippet>206</a>            <span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-title"</span>),
-<a href=#207 id=207 data-nosnippet>207</a>            Html::join(<span class="kw-2">&amp;</span>[header.build(), toolbar.build(), grouped.build()]),
-<a href=#208 id=208 data-nosnippet>208</a>        );
-<a href=#209 id=209 data-nosnippet>209</a>    }
-<a href=#210 id=210 data-nosnippet>210</a>
-<a href=#211 id=211 data-nosnippet>211</a>    <span class="kw">let </span>table = el(<span class="string">"div"</span>).class(<span class="string">"card"</span>).elem(
-<a href=#212 id=212 data-nosnippet>212</a>        el(<span class="string">"div"</span>).class(<span class="string">"table-wrap"</span>).elem(
-<a href=#213 id=213 data-nosnippet>213</a>            el(<span class="string">"table"</span>)
-<a href=#214 id=214 data-nosnippet>214</a>                .class(<span class="string">"data-table"</span>)
-<a href=#215 id=215 data-nosnippet>215</a>                .elem(
-<a href=#216 id=216 data-nosnippet>216</a>                    el(<span class="string">"thead"</span>).elem(
-<a href=#217 id=217 data-nosnippet>217</a>                        el(<span class="string">"tr"</span>)
-<a href=#218 id=218 data-nosnippet>218</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Time"</span>))
-<a href=#219 id=219 data-nosnippet>219</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Computer"</span>))
-<a href=#220 id=220 data-nosnippet>220</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"User"</span>))
-<a href=#221 id=221 data-nosnippet>221</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Decision"</span>))
-<a href=#222 id=222 data-nosnippet>222</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Mode"</span>))
-<a href=#223 id=223 data-nosnippet>223</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"File"</span>))
-<a href=#224 id=224 data-nosnippet>224</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Publisher"</span>))
-<a href=#225 id=225 data-nosnippet>225</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Parent"</span>))
-<a href=#226 id=226 data-nosnippet>226</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Rule"</span>))
-<a href=#227 id=227 data-nosnippet>227</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Policy Rev"</span>))
-<a href=#228 id=228 data-nosnippet>228</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Command Line"</span>)),
-<a href=#229 id=229 data-nosnippet>229</a>                    ),
-<a href=#230 id=230 data-nosnippet>230</a>                )
-<a href=#231 id=231 data-nosnippet>231</a>                .elem(tbody),
-<a href=#232 id=232 data-nosnippet>232</a>        ),
-<a href=#233 id=233 data-nosnippet>233</a>    );
-<a href=#234 id=234 data-nosnippet>234</a>
-<a href=#235 id=235 data-nosnippet>235</a>    render_app_shell(
-<a href=#236 id=236 data-nosnippet>236</a>        ctx,
-<a href=#237 id=237 data-nosnippet>237</a>        <span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-title"</span>),
-<a href=#238 id=238 data-nosnippet>238</a>        Html::join(<span class="kw-2">&amp;</span>[
-<a href=#239 id=239 data-nosnippet>239</a>            header.build(),
-<a href=#240 id=240 data-nosnippet>240</a>            toolbar.build(),
-<a href=#241 id=241 data-nosnippet>241</a>            render_query_error(view.query_error.as_deref()),
-<a href=#242 id=242 data-nosnippet>242</a>            table.build(),
-<a href=#243 id=243 data-nosnippet>243</a>        ]),
-<a href=#244 id=244 data-nosnippet>244</a>    )
-<a href=#245 id=245 data-nosnippet>245</a>}
-<a href=#246 id=246 data-nosnippet>246</a>
-<a href=#247 id=247 data-nosnippet>247</a><span class="doccomment">/// Node in a process lineage tree (#137, #202).
-<a href=#248 id=248 data-nosnippet>248</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#249 id=249 data-nosnippet>249</a></span><span class="kw">pub struct </span>ProcessTreeNode {
-<a href=#250 id=250 data-nosnippet>250</a>    <span class="doccomment">/// Tree depth (`0` = root ancestor).
-<a href=#251 id=251 data-nosnippet>251</a>    </span><span class="kw">pub </span>depth: usize,
-<a href=#252 id=252 data-nosnippet>252</a>    <span class="doccomment">/// Process ID.
-<a href=#253 id=253 data-nosnippet>253</a>    </span><span class="kw">pub </span>pid: u32,
-<a href=#254 id=254 data-nosnippet>254</a>    <span class="doccomment">/// Process executable name.
-<a href=#255 id=255 data-nosnippet>255</a>    </span><span class="kw">pub </span>name: String,
-<a href=#256 id=256 data-nosnippet>256</a>    <span class="doccomment">/// Decision badge for this node.
-<a href=#257 id=257 data-nosnippet>257</a>    </span><span class="kw">pub </span>decision: String,
-<a href=#258 id=258 data-nosnippet>258</a>}
+<a href=#115 id=115 data-nosnippet>115</a>                        .attr(<span class="string">"href"</span>, <span class="string">"/events/audit"</span>)
+<a href=#116 id=116 data-nosnippet>116</a>                        .text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"nav-admin-audit"</span>))
+<a href=#117 id=117 data-nosnippet>117</a>                        .build()
+<a href=#118 id=118 data-nosnippet>118</a>                }))
+<a href=#119 id=119 data-nosnippet>119</a>                .elem(
+<a href=#120 id=120 data-nosnippet>120</a>                    el(<span class="string">"a"</span>)
+<a href=#121 id=121 data-nosnippet>121</a>                        .class(<span class="string">"btn"</span>)
+<a href=#122 id=122 data-nosnippet>122</a>                        .attr(<span class="string">"href"</span>, <span class="string">"/events/saved-searches"</span>)
+<a href=#123 id=123 data-nosnippet>123</a>                        .text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"nav-saved-searches"</span>)),
+<a href=#124 id=124 data-nosnippet>124</a>                )
+<a href=#125 id=125 data-nosnippet>125</a>                .opt_child(ctx.can(<span class="string">"event.export"</span>).then(|| {
+<a href=#126 id=126 data-nosnippet>126</a>                    el(<span class="string">"a"</span>)
+<a href=#127 id=127 data-nosnippet>127</a>                        .class(<span class="string">"btn"</span>)
+<a href=#128 id=128 data-nosnippet>128</a>                        .attr(
+<a href=#129 id=129 data-nosnippet>129</a>                            <span class="string">"href"</span>,
+<a href=#130 id=130 data-nosnippet>130</a>                            <span class="kw-2">&amp;</span>ctx.link_with_query(<span class="string">"/events/export"</span>, <span class="kw-2">&amp;</span>[(<span class="string">"format"</span>, <span class="string">"csv"</span>)]),
+<a href=#131 id=131 data-nosnippet>131</a>                        )
+<a href=#132 id=132 data-nosnippet>132</a>                        .text(<span class="string">"Export CSV"</span>)
+<a href=#133 id=133 data-nosnippet>133</a>                        .build()
+<a href=#134 id=134 data-nosnippet>134</a>                }))
+<a href=#135 id=135 data-nosnippet>135</a>                .opt_child(ctx.can(<span class="string">"event.export"</span>).then(|| {
+<a href=#136 id=136 data-nosnippet>136</a>                    el(<span class="string">"a"</span>)
+<a href=#137 id=137 data-nosnippet>137</a>                        .class(<span class="string">"btn"</span>)
+<a href=#138 id=138 data-nosnippet>138</a>                        .attr(
+<a href=#139 id=139 data-nosnippet>139</a>                            <span class="string">"href"</span>,
+<a href=#140 id=140 data-nosnippet>140</a>                            <span class="kw-2">&amp;</span>ctx.link_with_query(<span class="string">"/events/export"</span>, <span class="kw-2">&amp;</span>[(<span class="string">"format"</span>, <span class="string">"ndjson"</span>)]),
+<a href=#141 id=141 data-nosnippet>141</a>                        )
+<a href=#142 id=142 data-nosnippet>142</a>                        .text(<span class="string">"Export NDJSON"</span>)
+<a href=#143 id=143 data-nosnippet>143</a>                        .build()
+<a href=#144 id=144 data-nosnippet>144</a>                })),
+<a href=#145 id=145 data-nosnippet>145</a>        );
+<a href=#146 id=146 data-nosnippet>146</a>
+<a href=#147 id=147 data-nosnippet>147</a>    <span class="kw">let </span>toolbar = el(<span class="string">"div"</span>).class(<span class="string">"table-toolbar"</span>).child(render_pql_bar(
+<a href=#148 id=148 data-nosnippet>148</a>        <span class="string">"/events"</span>,
+<a href=#149 id=149 data-nosnippet>149</a>        <span class="kw-2">&amp;</span>view.pql_query,
+<a href=#150 id=150 data-nosnippet>150</a>        <span class="string">"decision = \"block\" AND file.signed = false"</span>,
+<a href=#151 id=151 data-nosnippet>151</a>        <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>view.time_range),
+<a href=#152 id=152 data-nosnippet>152</a>        <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>view.group_by),
+<a href=#153 id=153 data-nosnippet>153</a>    ));
+<a href=#154 id=154 data-nosnippet>154</a>
+<a href=#155 id=155 data-nosnippet>155</a>    <span class="kw">let </span><span class="kw-2">mut </span>tbody = el(<span class="string">"tbody"</span>);
+<a href=#156 id=156 data-nosnippet>156</a>    <span class="kw">for </span>ev <span class="kw">in </span><span class="kw-2">&amp;</span>view.rows {
+<a href=#157 id=157 data-nosnippet>157</a>        <span class="kw">let </span>(badge_label, badge_tone) = <span class="kw">match </span>ev.decision.as_str() {
+<a href=#158 id=158 data-nosnippet>158</a>            <span class="string">"block" </span>=&gt; (<span class="string">"Blocked"</span>, <span class="string">"danger"</span>),
+<a href=#159 id=159 data-nosnippet>159</a>            <span class="string">"audit_block" </span>=&gt; (<span class="string">"Audit (Would Block)"</span>, <span class="string">"warn"</span>),
+<a href=#160 id=160 data-nosnippet>160</a>            <span class="string">"would_block" </span>=&gt; (<span class="string">"Audit (Would Block)"</span>, <span class="string">"warn"</span>),
+<a href=#161 id=161 data-nosnippet>161</a>            <span class="string">"simulated_block" </span>=&gt; (<span class="string">"Simulated Block"</span>, <span class="string">"info"</span>),
+<a href=#162 id=162 data-nosnippet>162</a>            <span class="string">"allow" </span>=&gt; (<span class="string">"Allowed"</span>, <span class="string">"ok"</span>),
+<a href=#163 id=163 data-nosnippet>163</a>            <span class="string">"started" </span>=&gt; (<span class="string">"Started"</span>, <span class="string">"neutral"</span>),
+<a href=#164 id=164 data-nosnippet>164</a>            <span class="string">"ended" </span>=&gt; (<span class="string">"Ended"</span>, <span class="string">"neutral"</span>),
+<a href=#165 id=165 data-nosnippet>165</a>            other =&gt; (other, <span class="string">"neutral"</span>),
+<a href=#166 id=166 data-nosnippet>166</a>        };
+<a href=#167 id=167 data-nosnippet>167</a>
+<a href=#168 id=168 data-nosnippet>168</a>        <span class="kw">let </span>cmdline_cell = <span class="kw">if </span>can_view_cmdline {
+<a href=#169 id=169 data-nosnippet>169</a>            <span class="kw">match </span><span class="kw-2">&amp;</span>ev.command_line {
+<a href=#170 id=170 data-nosnippet>170</a>                <span class="prelude-val">Some</span>(cmd) =&gt; el(<span class="string">"td"</span>).class(<span class="string">"wide-code"</span>).child(bidi_ltr_code(cmd)),
+<a href=#171 id=171 data-nosnippet>171</a>                <span class="prelude-val">None </span>=&gt; el(<span class="string">"td"</span>).text(<span class="string">"—"</span>),
+<a href=#172 id=172 data-nosnippet>172</a>            }
+<a href=#173 id=173 data-nosnippet>173</a>        } <span class="kw">else </span>{
+<a href=#174 id=174 data-nosnippet>174</a>            el(<span class="string">"td"</span>).child(render_redacted_lock(<span class="string">"event.view_command_line"</span>))
+<a href=#175 id=175 data-nosnippet>175</a>        };
+<a href=#176 id=176 data-nosnippet>176</a>
+<a href=#177 id=177 data-nosnippet>177</a>        tbody = tbody.elem(
+<a href=#178 id=178 data-nosnippet>178</a>            el(<span class="string">"tr"</span>)
+<a href=#179 id=179 data-nosnippet>179</a>                .elem(
+<a href=#180 id=180 data-nosnippet>180</a>                    el(<span class="string">"td"</span>).class(<span class="string">"nowrap"</span>).elem(
+<a href=#181 id=181 data-nosnippet>181</a>                        el(<span class="string">"a"</span>)
+<a href=#182 id=182 data-nosnippet>182</a>                            .attr(<span class="string">"href"</span>, <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"/events/{}"</span>, ev.id))
+<a href=#183 id=183 data-nosnippet>183</a>                            .text(<span class="kw-2">&amp;</span>format_timestamp(<span class="kw-2">&amp;</span>ev.timestamp, <span class="bool-val">true</span>)),
+<a href=#184 id=184 data-nosnippet>184</a>                    ),
+<a href=#185 id=185 data-nosnippet>185</a>                )
+<a href=#186 id=186 data-nosnippet>186</a>                .elem(el(<span class="string">"td"</span>).class(<span class="string">"nowrap"</span>).text(<span class="kw-2">&amp;</span>ev.computer))
+<a href=#187 id=187 data-nosnippet>187</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>ev.user))
+<a href=#188 id=188 data-nosnippet>188</a>                .elem(el(<span class="string">"td"</span>).child(render_badge(badge_label, badge_tone)))
+<a href=#189 id=189 data-nosnippet>189</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>ev.mode))
+<a href=#190 id=190 data-nosnippet>190</a>                .elem(file_cell(<span class="kw-2">&amp;</span>ev.file))
+<a href=#191 id=191 data-nosnippet>191</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>ev.publisher))
+<a href=#192 id=192 data-nosnippet>192</a>                .elem(file_cell(<span class="kw-2">&amp;</span>ev.parent))
+<a href=#193 id=193 data-nosnippet>193</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>ev.rule))
+<a href=#194 id=194 data-nosnippet>194</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>ev.policy_revision))
+<a href=#195 id=195 data-nosnippet>195</a>                .elem(cmdline_cell),
+<a href=#196 id=196 data-nosnippet>196</a>        );
+<a href=#197 id=197 data-nosnippet>197</a>    }
+<a href=#198 id=198 data-nosnippet>198</a>
+<a href=#199 id=199 data-nosnippet>199</a>    <span class="kw">if </span>view.rows.is_empty() {
+<a href=#200 id=200 data-nosnippet>200</a>        tbody = tbody.child(render_empty_row(<span class="number">11</span>, <span class="string">"No events match."</span>));
+<a href=#201 id=201 data-nosnippet>201</a>    }
+<a href=#202 id=202 data-nosnippet>202</a>
+<a href=#203 id=203 data-nosnippet>203</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>((field, buckets)) = <span class="kw-2">&amp;</span>view.stats {
+<a href=#204 id=204 data-nosnippet>204</a>        <span class="kw">let </span><span class="kw-2">mut </span>rows = el(<span class="string">"tbody"</span>);
+<a href=#205 id=205 data-nosnippet>205</a>        <span class="kw">for </span>(key, count) <span class="kw">in </span>buckets {
+<a href=#206 id=206 data-nosnippet>206</a>            rows = rows.elem(
+<a href=#207 id=207 data-nosnippet>207</a>                el(<span class="string">"tr"</span>)
+<a href=#208 id=208 data-nosnippet>208</a>                    .elem(el(<span class="string">"td"</span>).child(bidi_ltr_code(key)))
+<a href=#209 id=209 data-nosnippet>209</a>                    .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>count.to_string())),
+<a href=#210 id=210 data-nosnippet>210</a>            );
+<a href=#211 id=211 data-nosnippet>211</a>        }
+<a href=#212 id=212 data-nosnippet>212</a>        <span class="kw">if </span>buckets.is_empty() {
+<a href=#213 id=213 data-nosnippet>213</a>            rows = rows.child(render_empty_row(<span class="number">2</span>, <span class="string">"No events match."</span>));
+<a href=#214 id=214 data-nosnippet>214</a>        }
+<a href=#215 id=215 data-nosnippet>215</a>        <span class="kw">let </span>grouped = el(<span class="string">"div"</span>).class(<span class="string">"card"</span>).elem(
+<a href=#216 id=216 data-nosnippet>216</a>            el(<span class="string">"div"</span>).class(<span class="string">"table-wrap"</span>).elem(
+<a href=#217 id=217 data-nosnippet>217</a>                el(<span class="string">"table"</span>)
+<a href=#218 id=218 data-nosnippet>218</a>                    .class(<span class="string">"data-table"</span>)
+<a href=#219 id=219 data-nosnippet>219</a>                    .elem(
+<a href=#220 id=220 data-nosnippet>220</a>                        el(<span class="string">"thead"</span>).elem(
+<a href=#221 id=221 data-nosnippet>221</a>                            el(<span class="string">"tr"</span>)
+<a href=#222 id=222 data-nosnippet>222</a>                                .elem(el(<span class="string">"th"</span>).text(field))
+<a href=#223 id=223 data-nosnippet>223</a>                                .elem(el(<span class="string">"th"</span>).text(<span class="string">"Events"</span>)),
+<a href=#224 id=224 data-nosnippet>224</a>                        ),
+<a href=#225 id=225 data-nosnippet>225</a>                    )
+<a href=#226 id=226 data-nosnippet>226</a>                    .elem(rows),
+<a href=#227 id=227 data-nosnippet>227</a>            ),
+<a href=#228 id=228 data-nosnippet>228</a>        );
+<a href=#229 id=229 data-nosnippet>229</a>        <span class="kw">return </span>render_app_shell(
+<a href=#230 id=230 data-nosnippet>230</a>            ctx,
+<a href=#231 id=231 data-nosnippet>231</a>            <span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-title"</span>),
+<a href=#232 id=232 data-nosnippet>232</a>            Html::join(<span class="kw-2">&amp;</span>[header.build(), toolbar.build(), grouped.build()]),
+<a href=#233 id=233 data-nosnippet>233</a>        );
+<a href=#234 id=234 data-nosnippet>234</a>    }
+<a href=#235 id=235 data-nosnippet>235</a>
+<a href=#236 id=236 data-nosnippet>236</a>    <span class="kw">let </span>table = el(<span class="string">"div"</span>).class(<span class="string">"card"</span>).elem(
+<a href=#237 id=237 data-nosnippet>237</a>        el(<span class="string">"div"</span>).class(<span class="string">"table-wrap"</span>).elem(
+<a href=#238 id=238 data-nosnippet>238</a>            el(<span class="string">"table"</span>)
+<a href=#239 id=239 data-nosnippet>239</a>                .class(<span class="string">"data-table"</span>)
+<a href=#240 id=240 data-nosnippet>240</a>                .elem(
+<a href=#241 id=241 data-nosnippet>241</a>                    el(<span class="string">"thead"</span>).elem(
+<a href=#242 id=242 data-nosnippet>242</a>                        el(<span class="string">"tr"</span>)
+<a href=#243 id=243 data-nosnippet>243</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Time"</span>))
+<a href=#244 id=244 data-nosnippet>244</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Computer"</span>))
+<a href=#245 id=245 data-nosnippet>245</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"User"</span>))
+<a href=#246 id=246 data-nosnippet>246</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Decision"</span>))
+<a href=#247 id=247 data-nosnippet>247</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Mode"</span>))
+<a href=#248 id=248 data-nosnippet>248</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"File"</span>))
+<a href=#249 id=249 data-nosnippet>249</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Publisher"</span>))
+<a href=#250 id=250 data-nosnippet>250</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Parent"</span>))
+<a href=#251 id=251 data-nosnippet>251</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Rule"</span>))
+<a href=#252 id=252 data-nosnippet>252</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Policy Rev"</span>))
+<a href=#253 id=253 data-nosnippet>253</a>                            .elem(el(<span class="string">"th"</span>).text(<span class="string">"Command Line"</span>)),
+<a href=#254 id=254 data-nosnippet>254</a>                    ),
+<a href=#255 id=255 data-nosnippet>255</a>                )
+<a href=#256 id=256 data-nosnippet>256</a>                .elem(tbody),
+<a href=#257 id=257 data-nosnippet>257</a>        ),
+<a href=#258 id=258 data-nosnippet>258</a>    );
 <a href=#259 id=259 data-nosnippet>259</a>
-<a href=#260 id=260 data-nosnippet>260</a><span class="doccomment">/// View model for the Event Detail page (#137).
-<a href=#261 id=261 data-nosnippet>261</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#262 id=262 data-nosnippet>262</a></span><span class="kw">pub struct </span>EventDetailView {
-<a href=#263 id=263 data-nosnippet>263</a>    <span class="doccomment">/// Primary event record.
-<a href=#264 id=264 data-nosnippet>264</a>    </span><span class="kw">pub </span>event: ExecutionEventRow,
-<a href=#265 id=265 data-nosnippet>265</a>    <span class="doccomment">/// Step-by-step policy decision trace (#2).
-<a href=#266 id=266 data-nosnippet>266</a>    </span><span class="kw">pub </span>decision_trace: Vec&lt;String&gt;,
-<a href=#267 id=267 data-nosnippet>267</a>    <span class="doccomment">/// ±10-minute same-host context events.
-<a href=#268 id=268 data-nosnippet>268</a>    </span><span class="kw">pub </span>context_window_events: Vec&lt;(String, String, String)&gt;,
-<a href=#269 id=269 data-nosnippet>269</a>    <span class="doccomment">/// Process lineage tree (ancestors &amp; descendants).
-<a href=#270 id=270 data-nosnippet>270</a>    </span><span class="kw">pub </span>process_tree: Vec&lt;ProcessTreeNode&gt;,
-<a href=#271 id=271 data-nosnippet>271</a>    <span class="doccomment">/// Earlier allow/block history for the same SHA-256 across the fleet.
-<a href=#272 id=272 data-nosnippet>272</a>    </span><span class="kw">pub </span>file_history: Vec&lt;String&gt;,
-<a href=#273 id=273 data-nosnippet>273</a>}
-<a href=#274 id=274 data-nosnippet>274</a>
-<a href=#275 id=275 data-nosnippet>275</a><span class="doccomment">/// Renders the Event Detail page with decision trace, ±10m context, and process tree (#137).
-<a href=#276 id=276 data-nosnippet>276</a></span><span class="attr">#[must_use]
-<a href=#277 id=277 data-nosnippet>277</a></span><span class="kw">pub fn </span>render_event_detail_page(ctx: <span class="kw-2">&amp;</span>ConsoleContext, view: <span class="kw-2">&amp;</span>EventDetailView) -&gt; Html {
-<a href=#278 id=278 data-nosnippet>278</a>    <span class="kw">let </span>header = el(<span class="string">"div"</span>).class(<span class="string">"page-header"</span>).elem(
-<a href=#279 id=279 data-nosnippet>279</a>        el(<span class="string">"div"</span>)
-<a href=#280 id=280 data-nosnippet>280</a>            .elem(
-<a href=#281 id=281 data-nosnippet>281</a>                el(<span class="string">"h1"</span>)
-<a href=#282 id=282 data-nosnippet>282</a>                    .class(<span class="string">"page-title"</span>)
-<a href=#283 id=283 data-nosnippet>283</a>                    .text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"Event {}"</span>, view.event.id)),
-<a href=#284 id=284 data-nosnippet>284</a>            )
-<a href=#285 id=285 data-nosnippet>285</a>            .elem(el(<span class="string">"p"</span>).class(<span class="string">"page-subtitle"</span>).text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(
-<a href=#286 id=286 data-nosnippet>286</a>                <span class="string">"{} · {} · {}"</span>,
-<a href=#287 id=287 data-nosnippet>287</a>                view.event.computer, view.event.user, view.event.timestamp
-<a href=#288 id=288 data-nosnippet>288</a>            ))),
-<a href=#289 id=289 data-nosnippet>289</a>    );
-<a href=#290 id=290 data-nosnippet>290</a>
-<a href=#291 id=291 data-nosnippet>291</a>    <span class="kw">let </span>cmdline_dd = <span class="kw">if </span>ctx.can(<span class="string">"event.view_command_line"</span>) {
-<a href=#292 id=292 data-nosnippet>292</a>        el(<span class="string">"dd"</span>).child(bidi_ltr_code(
-<a href=#293 id=293 data-nosnippet>293</a>            view.event.command_line.as_deref().unwrap_or(<span class="string">"—"</span>),
-<a href=#294 id=294 data-nosnippet>294</a>        ))
-<a href=#295 id=295 data-nosnippet>295</a>    } <span class="kw">else </span>{
-<a href=#296 id=296 data-nosnippet>296</a>        el(<span class="string">"dd"</span>).child(render_redacted_lock(<span class="string">"event.view_command_line"</span>))
-<a href=#297 id=297 data-nosnippet>297</a>    };
-<a href=#298 id=298 data-nosnippet>298</a>
-<a href=#299 id=299 data-nosnippet>299</a>    <span class="kw">let </span><span class="kw-2">mut </span>trace_ol = el(<span class="string">"ol"</span>);
-<a href=#300 id=300 data-nosnippet>300</a>    <span class="kw">for </span>step <span class="kw">in </span><span class="kw-2">&amp;</span>view.decision_trace {
-<a href=#301 id=301 data-nosnippet>301</a>        trace_ol = trace_ol.elem(el(<span class="string">"li"</span>).text(step));
-<a href=#302 id=302 data-nosnippet>302</a>    }
-<a href=#303 id=303 data-nosnippet>303</a>
-<a href=#304 id=304 data-nosnippet>304</a>    <span class="kw">let </span><span class="kw-2">mut </span>tree_ul = el(<span class="string">"ul"</span>);
-<a href=#305 id=305 data-nosnippet>305</a>    <span class="kw">for </span>node <span class="kw">in </span><span class="kw-2">&amp;</span>view.process_tree {
-<a href=#306 id=306 data-nosnippet>306</a>        <span class="kw">let </span>indent = <span class="string">"↳ "</span>.repeat(node.depth);
-<a href=#307 id=307 data-nosnippet>307</a>        tree_ul = tree_ul.elem(
-<a href=#308 id=308 data-nosnippet>308</a>            el(<span class="string">"li"</span>)
-<a href=#309 id=309 data-nosnippet>309</a>                .text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"{indent}{} (PID {}) "</span>, node.name, node.pid))
-<a href=#310 id=310 data-nosnippet>310</a>                .child(render_badge(<span class="kw-2">&amp;</span>node.decision, <span class="string">"info"</span>)),
-<a href=#311 id=311 data-nosnippet>311</a>        );
-<a href=#312 id=312 data-nosnippet>312</a>    }
-<a href=#313 id=313 data-nosnippet>313</a>
-<a href=#314 id=314 data-nosnippet>314</a>    <span class="kw">if </span>view.process_tree.is_empty() {
-<a href=#315 id=315 data-nosnippet>315</a>        tree_ul = tree_ul.elem(el(<span class="string">"li"</span>).text(<span class="string">"No process lineage was recorded for this event."</span>));
-<a href=#316 id=316 data-nosnippet>316</a>    }
+<a href=#260 id=260 data-nosnippet>260</a>    render_app_shell(
+<a href=#261 id=261 data-nosnippet>261</a>        ctx,
+<a href=#262 id=262 data-nosnippet>262</a>        <span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-title"</span>),
+<a href=#263 id=263 data-nosnippet>263</a>        Html::join(<span class="kw-2">&amp;</span>[
+<a href=#264 id=264 data-nosnippet>264</a>            header.build(),
+<a href=#265 id=265 data-nosnippet>265</a>            toolbar.build(),
+<a href=#266 id=266 data-nosnippet>266</a>            render_query_error(view.query_error.as_deref()),
+<a href=#267 id=267 data-nosnippet>267</a>            table.build(),
+<a href=#268 id=268 data-nosnippet>268</a>        ]),
+<a href=#269 id=269 data-nosnippet>269</a>    )
+<a href=#270 id=270 data-nosnippet>270</a>}
+<a href=#271 id=271 data-nosnippet>271</a>
+<a href=#272 id=272 data-nosnippet>272</a><span class="doccomment">/// Node in a process lineage tree (#137, #202).
+<a href=#273 id=273 data-nosnippet>273</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#274 id=274 data-nosnippet>274</a></span><span class="kw">pub struct </span>ProcessTreeNode {
+<a href=#275 id=275 data-nosnippet>275</a>    <span class="doccomment">/// Tree depth (`0` = root ancestor).
+<a href=#276 id=276 data-nosnippet>276</a>    </span><span class="kw">pub </span>depth: usize,
+<a href=#277 id=277 data-nosnippet>277</a>    <span class="doccomment">/// Process ID.
+<a href=#278 id=278 data-nosnippet>278</a>    </span><span class="kw">pub </span>pid: u32,
+<a href=#279 id=279 data-nosnippet>279</a>    <span class="doccomment">/// Process executable name.
+<a href=#280 id=280 data-nosnippet>280</a>    </span><span class="kw">pub </span>name: String,
+<a href=#281 id=281 data-nosnippet>281</a>    <span class="doccomment">/// Decision badge for this node.
+<a href=#282 id=282 data-nosnippet>282</a>    </span><span class="kw">pub </span>decision: String,
+<a href=#283 id=283 data-nosnippet>283</a>}
+<a href=#284 id=284 data-nosnippet>284</a>
+<a href=#285 id=285 data-nosnippet>285</a><span class="doccomment">/// View model for the Event Detail page (#137).
+<a href=#286 id=286 data-nosnippet>286</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#287 id=287 data-nosnippet>287</a></span><span class="kw">pub struct </span>EventDetailView {
+<a href=#288 id=288 data-nosnippet>288</a>    <span class="doccomment">/// Primary event record.
+<a href=#289 id=289 data-nosnippet>289</a>    </span><span class="kw">pub </span>event: ExecutionEventRow,
+<a href=#290 id=290 data-nosnippet>290</a>    <span class="doccomment">/// Step-by-step policy decision trace (#2).
+<a href=#291 id=291 data-nosnippet>291</a>    </span><span class="kw">pub </span>decision_trace: Vec&lt;String&gt;,
+<a href=#292 id=292 data-nosnippet>292</a>    <span class="doccomment">/// ±10-minute same-host context events.
+<a href=#293 id=293 data-nosnippet>293</a>    </span><span class="kw">pub </span>context_window_events: Vec&lt;(String, String, String)&gt;,
+<a href=#294 id=294 data-nosnippet>294</a>    <span class="doccomment">/// Process lineage tree (ancestors &amp; descendants).
+<a href=#295 id=295 data-nosnippet>295</a>    </span><span class="kw">pub </span>process_tree: Vec&lt;ProcessTreeNode&gt;,
+<a href=#296 id=296 data-nosnippet>296</a>    <span class="doccomment">/// Earlier allow/block history for the same SHA-256 across the fleet.
+<a href=#297 id=297 data-nosnippet>297</a>    </span><span class="kw">pub </span>file_history: Vec&lt;String&gt;,
+<a href=#298 id=298 data-nosnippet>298</a>}
+<a href=#299 id=299 data-nosnippet>299</a>
+<a href=#300 id=300 data-nosnippet>300</a><span class="doccomment">/// Renders the Event Detail page with decision trace, ±10m context, and process tree (#137).
+<a href=#301 id=301 data-nosnippet>301</a></span><span class="attr">#[must_use]
+<a href=#302 id=302 data-nosnippet>302</a></span><span class="kw">pub fn </span>render_event_detail_page(ctx: <span class="kw-2">&amp;</span>ConsoleContext, view: <span class="kw-2">&amp;</span>EventDetailView) -&gt; Html {
+<a href=#303 id=303 data-nosnippet>303</a>    <span class="kw">let </span>header = el(<span class="string">"div"</span>).class(<span class="string">"page-header"</span>).elem(
+<a href=#304 id=304 data-nosnippet>304</a>        el(<span class="string">"div"</span>)
+<a href=#305 id=305 data-nosnippet>305</a>            .elem(
+<a href=#306 id=306 data-nosnippet>306</a>                el(<span class="string">"h1"</span>)
+<a href=#307 id=307 data-nosnippet>307</a>                    .class(<span class="string">"page-title"</span>)
+<a href=#308 id=308 data-nosnippet>308</a>                    .text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"Event {}"</span>, view.event.id)),
+<a href=#309 id=309 data-nosnippet>309</a>            )
+<a href=#310 id=310 data-nosnippet>310</a>            .elem(el(<span class="string">"p"</span>).class(<span class="string">"page-subtitle"</span>).text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(
+<a href=#311 id=311 data-nosnippet>311</a>                <span class="string">"{} · {} · {}"</span>,
+<a href=#312 id=312 data-nosnippet>312</a>                view.event.computer,
+<a href=#313 id=313 data-nosnippet>313</a>                view.event.user,
+<a href=#314 id=314 data-nosnippet>314</a>                format_timestamp(<span class="kw-2">&amp;</span>view.event.timestamp, <span class="bool-val">true</span>)
+<a href=#315 id=315 data-nosnippet>315</a>            ))),
+<a href=#316 id=316 data-nosnippet>316</a>    );
 <a href=#317 id=317 data-nosnippet>317</a>
-<a href=#318 id=318 data-nosnippet>318</a>    <span class="kw">let </span><span class="kw-2">mut </span>ctx_rows = el(<span class="string">"tbody"</span>);
-<a href=#319 id=319 data-nosnippet>319</a>    <span class="kw">for </span>(ts, proc_name, dec) <span class="kw">in </span><span class="kw-2">&amp;</span>view.context_window_events {
-<a href=#320 id=320 data-nosnippet>320</a>        ctx_rows = ctx_rows.elem(
-<a href=#321 id=321 data-nosnippet>321</a>            el(<span class="string">"tr"</span>)
-<a href=#322 id=322 data-nosnippet>322</a>                .elem(el(<span class="string">"td"</span>).text(ts))
-<a href=#323 id=323 data-nosnippet>323</a>                .elem(el(<span class="string">"td"</span>).text(proc_name))
-<a href=#324 id=324 data-nosnippet>324</a>                .elem(el(<span class="string">"td"</span>).child(render_badge(dec, <span class="string">"neutral"</span>))),
-<a href=#325 id=325 data-nosnippet>325</a>        );
-<a href=#326 id=326 data-nosnippet>326</a>    }
-<a href=#327 id=327 data-nosnippet>327</a>
-<a href=#328 id=328 data-nosnippet>328</a>    <span class="kw">if </span>view.context_window_events.is_empty() {
-<a href=#329 id=329 data-nosnippet>329</a>        ctx_rows = ctx_rows.child(render_empty_row(
-<a href=#330 id=330 data-nosnippet>330</a>            <span class="number">3</span>,
-<a href=#331 id=331 data-nosnippet>331</a>            <span class="string">"No other events from this computer in the window."</span>,
-<a href=#332 id=332 data-nosnippet>332</a>        ));
-<a href=#333 id=333 data-nosnippet>333</a>    }
-<a href=#334 id=334 data-nosnippet>334</a>
-<a href=#335 id=335 data-nosnippet>335</a>    <span class="kw">let </span>content = Html::join(<span class="kw-2">&amp;</span>[
-<a href=#336 id=336 data-nosnippet>336</a>        header.build(),
-<a href=#337 id=337 data-nosnippet>337</a>        el(<span class="string">"div"</span>)
-<a href=#338 id=338 data-nosnippet>338</a>            .class(<span class="string">"two-col"</span>)
-<a href=#339 id=339 data-nosnippet>339</a>            .elem(
-<a href=#340 id=340 data-nosnippet>340</a>                el(<span class="string">"section"</span>)
-<a href=#341 id=341 data-nosnippet>341</a>                    .class(<span class="string">"card"</span>)
-<a href=#342 id=342 data-nosnippet>342</a>                    .elem(
-<a href=#343 id=343 data-nosnippet>343</a>                        el(<span class="string">"h2"</span>)
-<a href=#344 id=344 data-nosnippet>344</a>                            .class(<span class="string">"card-title"</span>)
-<a href=#345 id=345 data-nosnippet>345</a>                            .text(<span class="string">"Event Record &amp; Decision Trace"</span>),
-<a href=#346 id=346 data-nosnippet>346</a>                    )
-<a href=#347 id=347 data-nosnippet>347</a>                    .elem(
-<a href=#348 id=348 data-nosnippet>348</a>                        el(<span class="string">"dl"</span>)
-<a href=#349 id=349 data-nosnippet>349</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"File"</span>))
-<a href=#350 id=350 data-nosnippet>350</a>                            .elem(el(<span class="string">"dd"</span>).child(bidi_ltr_code(<span class="kw-2">&amp;</span>view.event.file)))
-<a href=#351 id=351 data-nosnippet>351</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"SHA-256"</span>))
-<a href=#352 id=352 data-nosnippet>352</a>                            .elem(el(<span class="string">"dd"</span>).child(bidi_ltr_code(<span class="kw-2">&amp;</span>view.event.sha256)))
-<a href=#353 id=353 data-nosnippet>353</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"Decision"</span>))
-<a href=#354 id=354 data-nosnippet>354</a>                            .elem(el(<span class="string">"dd"</span>).text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(
-<a href=#355 id=355 data-nosnippet>355</a>                                <span class="string">"{} ({} mode)"</span>,
-<a href=#356 id=356 data-nosnippet>356</a>                                view.event.decision, view.event.mode
-<a href=#357 id=357 data-nosnippet>357</a>                            )))
-<a href=#358 id=358 data-nosnippet>358</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"Publisher"</span>))
-<a href=#359 id=359 data-nosnippet>359</a>                            .elem(el(<span class="string">"dd"</span>).text(<span class="kw-2">&amp;</span>view.event.publisher))
-<a href=#360 id=360 data-nosnippet>360</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"Parent Process"</span>))
-<a href=#361 id=361 data-nosnippet>361</a>                            .elem(el(<span class="string">"dd"</span>).text(<span class="kw-2">&amp;</span>view.event.parent))
-<a href=#362 id=362 data-nosnippet>362</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"Matched Rule"</span>))
-<a href=#363 id=363 data-nosnippet>363</a>                            .elem(el(<span class="string">"dd"</span>).text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(
-<a href=#364 id=364 data-nosnippet>364</a>                                <span class="string">"{} (policy {})"</span>,
-<a href=#365 id=365 data-nosnippet>365</a>                                view.event.rule, view.event.policy_revision
-<a href=#366 id=366 data-nosnippet>366</a>                            )))
-<a href=#367 id=367 data-nosnippet>367</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"Command Line"</span>))
-<a href=#368 id=368 data-nosnippet>368</a>                            .elem(cmdline_dd),
-<a href=#369 id=369 data-nosnippet>369</a>                    )
-<a href=#370 id=370 data-nosnippet>370</a>                    .elem(trace_ol),
-<a href=#371 id=371 data-nosnippet>371</a>            )
-<a href=#372 id=372 data-nosnippet>372</a>            .elem(
-<a href=#373 id=373 data-nosnippet>373</a>                el(<span class="string">"section"</span>)
-<a href=#374 id=374 data-nosnippet>374</a>                    .class(<span class="string">"card"</span>)
-<a href=#375 id=375 data-nosnippet>375</a>                    .elem(el(<span class="string">"h2"</span>).class(<span class="string">"card-title"</span>).text(<span class="string">"Process Tree"</span>))
-<a href=#376 id=376 data-nosnippet>376</a>                    .elem(tree_ul),
-<a href=#377 id=377 data-nosnippet>377</a>            )
-<a href=#378 id=378 data-nosnippet>378</a>            .build(),
-<a href=#379 id=379 data-nosnippet>379</a>        el(<span class="string">"section"</span>)
-<a href=#380 id=380 data-nosnippet>380</a>            .class(<span class="string">"card"</span>)
-<a href=#381 id=381 data-nosnippet>381</a>            .elem(el(<span class="string">"h2"</span>).class(<span class="string">"card-title"</span>).text(<span class="string">"±10 Minute Host Context"</span>))
-<a href=#382 id=382 data-nosnippet>382</a>            .elem(el(<span class="string">"table"</span>).class(<span class="string">"data-table"</span>).elem(ctx_rows))
-<a href=#383 id=383 data-nosnippet>383</a>            .build(),
-<a href=#384 id=384 data-nosnippet>384</a>    ]);
-<a href=#385 id=385 data-nosnippet>385</a>
-<a href=#386 id=386 data-nosnippet>386</a>    render_app_shell(ctx, <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"Event {}"</span>, view.event.id), content)
-<a href=#387 id=387 data-nosnippet>387</a>}
-<a href=#388 id=388 data-nosnippet>388</a>
-<a href=#389 id=389 data-nosnippet>389</a><span class="doccomment">/// Single tamper-evident admin audit entry (#132, #229).
-<a href=#390 id=390 data-nosnippet>390</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#391 id=391 data-nosnippet>391</a></span><span class="kw">pub struct </span>AdminAuditRow {
-<a href=#392 id=392 data-nosnippet>392</a>    <span class="doccomment">/// Sequence / record ID.
-<a href=#393 id=393 data-nosnippet>393</a>    </span><span class="kw">pub </span>id: String,
-<a href=#394 id=394 data-nosnippet>394</a>    <span class="doccomment">/// UTC/local formatted timestamp.
-<a href=#395 id=395 data-nosnippet>395</a>    </span><span class="kw">pub </span>timestamp: String,
-<a href=#396 id=396 data-nosnippet>396</a>    <span class="doccomment">/// Actor username.
-<a href=#397 id=397 data-nosnippet>397</a>    </span><span class="kw">pub </span>actor: String,
-<a href=#398 id=398 data-nosnippet>398</a>    <span class="doccomment">/// Source IP address.
-<a href=#399 id=399 data-nosnippet>399</a>    </span><span class="kw">pub </span>source_ip: String,
-<a href=#400 id=400 data-nosnippet>400</a>    <span class="doccomment">/// Action name (e.g. `policy.published`).
-<a href=#401 id=401 data-nosnippet>401</a>    </span><span class="kw">pub </span>action: String,
-<a href=#402 id=402 data-nosnippet>402</a>    <span class="doccomment">/// Target object identifier.
-<a href=#403 id=403 data-nosnippet>403</a>    </span><span class="kw">pub </span>target: String,
-<a href=#404 id=404 data-nosnippet>404</a>    <span class="doccomment">/// Reason / ticket reference.
-<a href=#405 id=405 data-nosnippet>405</a>    </span><span class="kw">pub </span>reason: String,
-<a href=#406 id=406 data-nosnippet>406</a>    <span class="doccomment">/// Chain hash prefix.
-<a href=#407 id=407 data-nosnippet>407</a>    </span><span class="kw">pub </span>chain_hash: String,
-<a href=#408 id=408 data-nosnippet>408</a>    <span class="doccomment">/// Optional before JSON snapshot.
-<a href=#409 id=409 data-nosnippet>409</a>    </span><span class="kw">pub </span>before_json: <span class="prelude-ty">Option</span>&lt;String&gt;,
-<a href=#410 id=410 data-nosnippet>410</a>    <span class="doccomment">/// Optional after JSON snapshot.
-<a href=#411 id=411 data-nosnippet>411</a>    </span><span class="kw">pub </span>after_json: <span class="prelude-ty">Option</span>&lt;String&gt;,
-<a href=#412 id=412 data-nosnippet>412</a>}
-<a href=#413 id=413 data-nosnippet>413</a>
-<a href=#414 id=414 data-nosnippet>414</a><span class="doccomment">/// Saved search row (#132, #136).
-<a href=#415 id=415 data-nosnippet>415</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#416 id=416 data-nosnippet>416</a></span><span class="kw">pub struct </span>SavedSearchRow {
-<a href=#417 id=417 data-nosnippet>417</a>    <span class="doccomment">/// Search name.
-<a href=#418 id=418 data-nosnippet>418</a>    </span><span class="kw">pub </span>name: String,
-<a href=#419 id=419 data-nosnippet>419</a>    <span class="doccomment">/// PQL query text.
-<a href=#420 id=420 data-nosnippet>420</a>    </span><span class="kw">pub </span>pql: String,
-<a href=#421 id=421 data-nosnippet>421</a>    <span class="doccomment">/// Visibility (`private` or `shared`).
-<a href=#422 id=422 data-nosnippet>422</a>    </span><span class="kw">pub </span>scope: String,
-<a href=#423 id=423 data-nosnippet>423</a>    <span class="doccomment">/// Whether pinned to dashboard.
-<a href=#424 id=424 data-nosnippet>424</a>    </span><span class="kw">pub </span>pinned_to_dashboard: bool,
-<a href=#425 id=425 data-nosnippet>425</a>}
-<a href=#426 id=426 data-nosnippet>426</a>
-<a href=#427 id=427 data-nosnippet>427</a><span class="doccomment">/// Renders the Tamper-Evident Admin Audit log viewer with hash-chain status
-<a href=#428 id=428 data-nosnippet>428</a>/// badge, before/after JSON diff, and Saved Searches section (#132, #137, #202).
-<a href=#429 id=429 data-nosnippet>429</a></span><span class="attr">#[must_use]
-<a href=#430 id=430 data-nosnippet>430</a></span><span class="kw">pub fn </span>render_admin_audit_page(
-<a href=#431 id=431 data-nosnippet>431</a>    ctx: <span class="kw-2">&amp;</span>ConsoleContext,
-<a href=#432 id=432 data-nosnippet>432</a>    pql_query: <span class="kw-2">&amp;</span>str,
-<a href=#433 id=433 data-nosnippet>433</a>    query_error: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
-<a href=#434 id=434 data-nosnippet>434</a>    chain_verified: bool,
-<a href=#435 id=435 data-nosnippet>435</a>    chain_summary: <span class="kw-2">&amp;</span>str,
-<a href=#436 id=436 data-nosnippet>436</a>    entries: <span class="kw-2">&amp;</span>[AdminAuditRow],
-<a href=#437 id=437 data-nosnippet>437</a>    saved_searches: <span class="kw-2">&amp;</span>[SavedSearchRow],
-<a href=#438 id=438 data-nosnippet>438</a>) -&gt; Html {
-<a href=#439 id=439 data-nosnippet>439</a>    <span class="kw">let </span>header = el(<span class="string">"div"</span>).class(<span class="string">"page-header"</span>).elem(
-<a href=#440 id=440 data-nosnippet>440</a>        el(<span class="string">"div"</span>)
-<a href=#441 id=441 data-nosnippet>441</a>            .elem(
-<a href=#442 id=442 data-nosnippet>442</a>                el(<span class="string">"h1"</span>)
-<a href=#443 id=443 data-nosnippet>443</a>                    .class(<span class="string">"page-title"</span>)
-<a href=#444 id=444 data-nosnippet>444</a>                    .text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-audit-title"</span>)),
-<a href=#445 id=445 data-nosnippet>445</a>            )
-<a href=#446 id=446 data-nosnippet>446</a>            .elem(
-<a href=#447 id=447 data-nosnippet>447</a>                el(<span class="string">"p"</span>)
-<a href=#448 id=448 data-nosnippet>448</a>                    .class(<span class="string">"page-subtitle"</span>)
-<a href=#449 id=449 data-nosnippet>449</a>                    .child(render_badge(
-<a href=#450 id=450 data-nosnippet>450</a>                        <span class="kw">if </span>chain_verified {
-<a href=#451 id=451 data-nosnippet>451</a>                            <span class="string">"Hash Chain Verified"
-<a href=#452 id=452 data-nosnippet>452</a>                        </span>} <span class="kw">else </span>{
-<a href=#453 id=453 data-nosnippet>453</a>                            <span class="string">"Chain Integrity Alert"
-<a href=#454 id=454 data-nosnippet>454</a>                        </span>},
-<a href=#455 id=455 data-nosnippet>455</a>                        <span class="kw">if </span>chain_verified { <span class="string">"ok" </span>} <span class="kw">else </span>{ <span class="string">"danger" </span>},
-<a href=#456 id=456 data-nosnippet>456</a>                    ))
-<a href=#457 id=457 data-nosnippet>457</a>                    .text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">" {chain_summary}"</span>)),
-<a href=#458 id=458 data-nosnippet>458</a>            ),
-<a href=#459 id=459 data-nosnippet>459</a>    );
-<a href=#460 id=460 data-nosnippet>460</a>
-<a href=#461 id=461 data-nosnippet>461</a>    <span class="kw">let </span>toolbar = el(<span class="string">"div"</span>).class(<span class="string">"table-toolbar"</span>).child(render_pql_bar(
-<a href=#462 id=462 data-nosnippet>462</a>        <span class="string">"/events/audit"</span>,
-<a href=#463 id=463 data-nosnippet>463</a>        pql_query,
-<a href=#464 id=464 data-nosnippet>464</a>        <span class="string">"category = \"policy\" AND outcome = \"success\""</span>,
-<a href=#465 id=465 data-nosnippet>465</a>        <span class="prelude-val">None</span>,
-<a href=#466 id=466 data-nosnippet>466</a>        <span class="prelude-val">None</span>,
-<a href=#467 id=467 data-nosnippet>467</a>    ));
-<a href=#468 id=468 data-nosnippet>468</a>
-<a href=#469 id=469 data-nosnippet>469</a>    <span class="kw">let </span><span class="kw-2">mut </span>tbody = el(<span class="string">"tbody"</span>);
-<a href=#470 id=470 data-nosnippet>470</a>    <span class="kw">for </span>row <span class="kw">in </span>entries {
-<a href=#471 id=471 data-nosnippet>471</a>        <span class="kw">let </span><span class="kw-2">mut </span>diff = Html::empty();
-<a href=#472 id=472 data-nosnippet>472</a>        <span class="kw">for </span>(sign, class, doc) <span class="kw">in </span>[
-<a href=#473 id=473 data-nosnippet>473</a>            (<span class="string">"-"</span>, <span class="string">"diff-row diff-removed"</span>, <span class="kw-2">&amp;</span>row.before_json),
-<a href=#474 id=474 data-nosnippet>474</a>            (<span class="string">"+"</span>, <span class="string">"diff-row diff-added"</span>, <span class="kw-2">&amp;</span>row.after_json),
-<a href=#475 id=475 data-nosnippet>475</a>        ] {
-<a href=#476 id=476 data-nosnippet>476</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(doc) = doc {
-<a href=#477 id=477 data-nosnippet>477</a>                diff.push(
-<a href=#478 id=478 data-nosnippet>478</a>                    <span class="kw-2">&amp;</span>el(<span class="string">"div"</span>)
-<a href=#479 id=479 data-nosnippet>479</a>                        .class(class)
-<a href=#480 id=480 data-nosnippet>480</a>                        .child(bidi_ltr_code(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"{sign} {doc}"</span>)))
-<a href=#481 id=481 data-nosnippet>481</a>                        .build(),
-<a href=#482 id=482 data-nosnippet>482</a>                );
-<a href=#483 id=483 data-nosnippet>483</a>            }
-<a href=#484 id=484 data-nosnippet>484</a>        }
-<a href=#485 id=485 data-nosnippet>485</a>        <span class="comment">// Snapshots run to thousands of characters, so long ones start folded.
-<a href=#486 id=486 data-nosnippet>486</a>        </span><span class="kw">let </span>diff_cell = <span class="kw">if </span>diff.as_str().len() &gt; <span class="number">400 </span>{
-<a href=#487 id=487 data-nosnippet>487</a>            el(<span class="string">"td"</span>).elem(
-<a href=#488 id=488 data-nosnippet>488</a>                el(<span class="string">"details"</span>)
-<a href=#489 id=489 data-nosnippet>489</a>                    .elem(el(<span class="string">"summary"</span>).text(<span class="string">"Show change"</span>))
-<a href=#490 id=490 data-nosnippet>490</a>                    .child(diff),
-<a href=#491 id=491 data-nosnippet>491</a>            )
-<a href=#492 id=492 data-nosnippet>492</a>        } <span class="kw">else </span>{
-<a href=#493 id=493 data-nosnippet>493</a>            el(<span class="string">"td"</span>).child(diff)
-<a href=#494 id=494 data-nosnippet>494</a>        };
-<a href=#495 id=495 data-nosnippet>495</a>        tbody = tbody.elem(
-<a href=#496 id=496 data-nosnippet>496</a>            el(<span class="string">"tr"</span>)
-<a href=#497 id=497 data-nosnippet>497</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>row.timestamp))
-<a href=#498 id=498 data-nosnippet>498</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>row.actor))
-<a href=#499 id=499 data-nosnippet>499</a>                .elem(el(<span class="string">"td"</span>).child(bidi_ltr_code(<span class="kw-2">&amp;</span>row.source_ip)))
-<a href=#500 id=500 data-nosnippet>500</a>                .elem(el(<span class="string">"td"</span>).child(render_badge(<span class="kw-2">&amp;</span>row.action, <span class="string">"info"</span>)))
-<a href=#501 id=501 data-nosnippet>501</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>row.target))
-<a href=#502 id=502 data-nosnippet>502</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>row.reason))
-<a href=#503 id=503 data-nosnippet>503</a>                .elem(el(<span class="string">"td"</span>).child(bidi_ltr_code(<span class="kw-2">&amp;</span>row.chain_hash)))
-<a href=#504 id=504 data-nosnippet>504</a>                .elem(diff_cell),
-<a href=#505 id=505 data-nosnippet>505</a>        );
-<a href=#506 id=506 data-nosnippet>506</a>    }
-<a href=#507 id=507 data-nosnippet>507</a>
-<a href=#508 id=508 data-nosnippet>508</a>    <span class="kw">if </span>entries.is_empty() {
-<a href=#509 id=509 data-nosnippet>509</a>        tbody = tbody.child(render_empty_row(<span class="number">8</span>, <span class="string">"No audit entries match."</span>));
-<a href=#510 id=510 data-nosnippet>510</a>    }
-<a href=#511 id=511 data-nosnippet>511</a>
-<a href=#512 id=512 data-nosnippet>512</a>    <span class="kw">let </span><span class="kw-2">mut </span>saved_ul = el(<span class="string">"ul"</span>);
-<a href=#513 id=513 data-nosnippet>513</a>    <span class="kw">if </span>saved_searches.is_empty() {
-<a href=#514 id=514 data-nosnippet>514</a>        saved_ul = saved_ul.elem(el(<span class="string">"li"</span>).text(<span class="string">"No saved searches."</span>));
-<a href=#515 id=515 data-nosnippet>515</a>    }
-<a href=#516 id=516 data-nosnippet>516</a>    <span class="kw">for </span>s <span class="kw">in </span>saved_searches {
-<a href=#517 id=517 data-nosnippet>517</a>        saved_ul = saved_ul.elem(
-<a href=#518 id=518 data-nosnippet>518</a>            el(<span class="string">"li"</span>)
-<a href=#519 id=519 data-nosnippet>519</a>                .elem(el(<span class="string">"strong"</span>).text(<span class="kw-2">&amp;</span>s.name))
-<a href=#520 id=520 data-nosnippet>520</a>                .text(<span class="string">" · "</span>)
-<a href=#521 id=521 data-nosnippet>521</a>                .child(bidi_ltr_code(<span class="kw-2">&amp;</span>s.pql))
-<a href=#522 id=522 data-nosnippet>522</a>                .text(<span class="string">" "</span>)
-<a href=#523 id=523 data-nosnippet>523</a>                .child(render_badge(<span class="kw-2">&amp;</span>s.scope, <span class="string">"neutral"</span>)),
-<a href=#524 id=524 data-nosnippet>524</a>        );
-<a href=#525 id=525 data-nosnippet>525</a>    }
-<a href=#526 id=526 data-nosnippet>526</a>
-<a href=#527 id=527 data-nosnippet>527</a>    <span class="kw">let </span>content = Html::join(<span class="kw-2">&amp;</span>[
-<a href=#528 id=528 data-nosnippet>528</a>        header.build(),
-<a href=#529 id=529 data-nosnippet>529</a>        toolbar.build(),
-<a href=#530 id=530 data-nosnippet>530</a>        render_query_error(query_error),
-<a href=#531 id=531 data-nosnippet>531</a>        el(<span class="string">"section"</span>)
-<a href=#532 id=532 data-nosnippet>532</a>            .class(<span class="string">"card"</span>)
-<a href=#533 id=533 data-nosnippet>533</a>            .elem(
-<a href=#534 id=534 data-nosnippet>534</a>                el(<span class="string">"div"</span>).class(<span class="string">"table-wrap"</span>).elem(
-<a href=#535 id=535 data-nosnippet>535</a>                    el(<span class="string">"table"</span>)
-<a href=#536 id=536 data-nosnippet>536</a>                        .class(<span class="string">"data-table"</span>)
-<a href=#537 id=537 data-nosnippet>537</a>                        .elem(
-<a href=#538 id=538 data-nosnippet>538</a>                            el(<span class="string">"thead"</span>).elem(
-<a href=#539 id=539 data-nosnippet>539</a>                                el(<span class="string">"tr"</span>)
-<a href=#540 id=540 data-nosnippet>540</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Time"</span>))
-<a href=#541 id=541 data-nosnippet>541</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Actor"</span>))
-<a href=#542 id=542 data-nosnippet>542</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Source IP"</span>))
-<a href=#543 id=543 data-nosnippet>543</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Action"</span>))
-<a href=#544 id=544 data-nosnippet>544</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Target"</span>))
-<a href=#545 id=545 data-nosnippet>545</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Reason / Ticket"</span>))
-<a href=#546 id=546 data-nosnippet>546</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Chain Hash"</span>))
-<a href=#547 id=547 data-nosnippet>547</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Before / After Diff"</span>)),
-<a href=#548 id=548 data-nosnippet>548</a>                            ),
-<a href=#549 id=549 data-nosnippet>549</a>                        )
-<a href=#550 id=550 data-nosnippet>550</a>                        .elem(tbody),
-<a href=#551 id=551 data-nosnippet>551</a>                ),
-<a href=#552 id=552 data-nosnippet>552</a>            )
-<a href=#553 id=553 data-nosnippet>553</a>            .build(),
-<a href=#554 id=554 data-nosnippet>554</a>        el(<span class="string">"section"</span>)
-<a href=#555 id=555 data-nosnippet>555</a>            .class(<span class="string">"card"</span>)
-<a href=#556 id=556 data-nosnippet>556</a>            .elem(
-<a href=#557 id=557 data-nosnippet>557</a>                el(<span class="string">"h2"</span>)
-<a href=#558 id=558 data-nosnippet>558</a>                    .class(<span class="string">"card-title"</span>)
-<a href=#559 id=559 data-nosnippet>559</a>                    .text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-saved-title"</span>)),
-<a href=#560 id=560 data-nosnippet>560</a>            )
-<a href=#561 id=561 data-nosnippet>561</a>            .elem(saved_ul)
-<a href=#562 id=562 data-nosnippet>562</a>            .build(),
-<a href=#563 id=563 data-nosnippet>563</a>    ]);
-<a href=#564 id=564 data-nosnippet>564</a>
-<a href=#565 id=565 data-nosnippet>565</a>    render_app_shell(ctx, <span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-audit-title"</span>), content)
-<a href=#566 id=566 data-nosnippet>566</a>}
-<a href=#567 id=567 data-nosnippet>567</a>
-<a href=#568 id=568 data-nosnippet>568</a><span class="doccomment">/// Renders the Saved Searches page: run, delete and create (#132).
-<a href=#569 id=569 data-nosnippet>569</a></span><span class="attr">#[must_use]
-<a href=#570 id=570 data-nosnippet>570</a></span><span class="kw">pub fn </span>render_saved_searches_page(
-<a href=#571 id=571 data-nosnippet>571</a>    ctx: <span class="kw-2">&amp;</span>ConsoleContext,
-<a href=#572 id=572 data-nosnippet>572</a>    searches: <span class="kw-2">&amp;</span>[(String, SavedSearchRow)],
-<a href=#573 id=573 data-nosnippet>573</a>) -&gt; Html {
-<a href=#574 id=574 data-nosnippet>574</a>    <span class="kw">let </span>can_manage = ctx.can(<span class="string">"event.saved_search_manage"</span>);
-<a href=#575 id=575 data-nosnippet>575</a>    <span class="kw">let </span><span class="kw-2">mut </span>tbody = el(<span class="string">"tbody"</span>);
-<a href=#576 id=576 data-nosnippet>576</a>    <span class="kw">for </span>(id, s) <span class="kw">in </span>searches {
-<a href=#577 id=577 data-nosnippet>577</a>        tbody = tbody.elem(
-<a href=#578 id=578 data-nosnippet>578</a>            el(<span class="string">"tr"</span>)
-<a href=#579 id=579 data-nosnippet>579</a>                .elem(
-<a href=#580 id=580 data-nosnippet>580</a>                    el(<span class="string">"td"</span>).elem(
-<a href=#581 id=581 data-nosnippet>581</a>                        el(<span class="string">"a"</span>)
-<a href=#582 id=582 data-nosnippet>582</a>                            .attr(<span class="string">"href"</span>, <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"/events?pql={}"</span>, url_encode(<span class="kw-2">&amp;</span>s.pql)))
-<a href=#583 id=583 data-nosnippet>583</a>                            .text(<span class="kw-2">&amp;</span>s.name),
-<a href=#584 id=584 data-nosnippet>584</a>                    ),
-<a href=#585 id=585 data-nosnippet>585</a>                )
-<a href=#586 id=586 data-nosnippet>586</a>                .elem(el(<span class="string">"td"</span>).child(bidi_ltr_code(<span class="kw-2">&amp;</span>s.pql)))
-<a href=#587 id=587 data-nosnippet>587</a>                .elem(el(<span class="string">"td"</span>).child(render_badge(<span class="kw-2">&amp;</span>s.scope, <span class="string">"neutral"</span>)))
-<a href=#588 id=588 data-nosnippet>588</a>                .elem(el(<span class="string">"td"</span>).opt_child(render_api_button(
-<a href=#589 id=589 data-nosnippet>589</a>                    ctx,
-<a href=#590 id=590 data-nosnippet>590</a>                    <span class="string">"event.saved_search_manage"</span>,
-<a href=#591 id=591 data-nosnippet>591</a>                    <span class="kw-2">&amp;</span>ApiAction {
-<a href=#592 id=592 data-nosnippet>592</a>                        label: <span class="string">"Delete"</span>,
-<a href=#593 id=593 data-nosnippet>593</a>                        class: <span class="string">"btn btn-danger"</span>,
-<a href=#594 id=594 data-nosnippet>594</a>                        method: <span class="string">"DELETE"</span>,
-<a href=#595 id=595 data-nosnippet>595</a>                        path: <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"/api/v1/saved-searches/{}"</span>, url_encode(id)),
-<a href=#596 id=596 data-nosnippet>596</a>                        body: <span class="string">""</span>,
-<a href=#597 id=597 data-nosnippet>597</a>                        reason_field: <span class="prelude-val">None</span>,
-<a href=#598 id=598 data-nosnippet>598</a>                        done: <span class="string">"Saved search deleted"</span>,
-<a href=#599 id=599 data-nosnippet>599</a>                    },
-<a href=#600 id=600 data-nosnippet>600</a>                ))),
-<a href=#601 id=601 data-nosnippet>601</a>        );
-<a href=#602 id=602 data-nosnippet>602</a>    }
-<a href=#603 id=603 data-nosnippet>603</a>    <span class="kw">if </span>searches.is_empty() {
-<a href=#604 id=604 data-nosnippet>604</a>        tbody = tbody.child(render_empty_row(<span class="number">4</span>, <span class="string">"No saved searches yet."</span>));
-<a href=#605 id=605 data-nosnippet>605</a>    }
-<a href=#606 id=606 data-nosnippet>606</a>    <span class="kw">let </span>list = el(<span class="string">"section"</span>)
-<a href=#607 id=607 data-nosnippet>607</a>        .class(<span class="string">"card"</span>)
-<a href=#608 id=608 data-nosnippet>608</a>        .elem(
-<a href=#609 id=609 data-nosnippet>609</a>            el(<span class="string">"h1"</span>)
-<a href=#610 id=610 data-nosnippet>610</a>                .class(<span class="string">"card-title"</span>)
-<a href=#611 id=611 data-nosnippet>611</a>                .text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-saved-title"</span>)),
-<a href=#612 id=612 data-nosnippet>612</a>        )
-<a href=#613 id=613 data-nosnippet>613</a>        .elem(
-<a href=#614 id=614 data-nosnippet>614</a>            el(<span class="string">"div"</span>).class(<span class="string">"table-wrap"</span>).elem(
-<a href=#615 id=615 data-nosnippet>615</a>                el(<span class="string">"table"</span>)
-<a href=#616 id=616 data-nosnippet>616</a>                    .class(<span class="string">"data-table"</span>)
-<a href=#617 id=617 data-nosnippet>617</a>                    .elem(
-<a href=#618 id=618 data-nosnippet>618</a>                        el(<span class="string">"thead"</span>).elem(
-<a href=#619 id=619 data-nosnippet>619</a>                            el(<span class="string">"tr"</span>)
-<a href=#620 id=620 data-nosnippet>620</a>                                .elem(el(<span class="string">"th"</span>).text(<span class="string">"Name"</span>))
-<a href=#621 id=621 data-nosnippet>621</a>                                .elem(el(<span class="string">"th"</span>).text(<span class="string">"Query"</span>))
-<a href=#622 id=622 data-nosnippet>622</a>                                .elem(el(<span class="string">"th"</span>).text(<span class="string">"Visibility"</span>))
-<a href=#623 id=623 data-nosnippet>623</a>                                .elem(el(<span class="string">"th"</span>).text(<span class="string">"Action"</span>)),
-<a href=#624 id=624 data-nosnippet>624</a>                        ),
-<a href=#625 id=625 data-nosnippet>625</a>                    )
-<a href=#626 id=626 data-nosnippet>626</a>                    .elem(tbody),
-<a href=#627 id=627 data-nosnippet>627</a>            ),
-<a href=#628 id=628 data-nosnippet>628</a>        );
-<a href=#629 id=629 data-nosnippet>629</a>    <span class="kw">let </span>create = can_manage.then(|| {
-<a href=#630 id=630 data-nosnippet>630</a>        el(<span class="string">"section"</span>)
-<a href=#631 id=631 data-nosnippet>631</a>            .class(<span class="string">"card"</span>)
-<a href=#632 id=632 data-nosnippet>632</a>            .elem(el(<span class="string">"h2"</span>).class(<span class="string">"card-title"</span>).text(<span class="string">"New saved search"</span>))
-<a href=#633 id=633 data-nosnippet>633</a>            .elem(
-<a href=#634 id=634 data-nosnippet>634</a>                api_form(<span class="string">"POST"</span>, <span class="string">"/api/v1/saved-searches"</span>, <span class="string">"Search saved"</span>)
-<a href=#635 id=635 data-nosnippet>635</a>                    .attr(<span class="string">"data-api-body"</span>, <span class="string">"{\"domain\":\"event\"}"</span>)
-<a href=#636 id=636 data-nosnippet>636</a>                    .child(form_field(<span class="string">"Name"</span>, <span class="string">"name"</span>, <span class="string">""</span>, <span class="bool-val">true</span>))
-<a href=#637 id=637 data-nosnippet>637</a>                    .child(form_field(<span class="string">"PQL query"</span>, <span class="string">"query_text"</span>, <span class="string">""</span>, <span class="bool-val">true</span>))
-<a href=#638 id=638 data-nosnippet>638</a>                    .elem(
-<a href=#639 id=639 data-nosnippet>639</a>                        el(<span class="string">"label"</span>)
-<a href=#640 id=640 data-nosnippet>640</a>                            .class(<span class="string">"check"</span>)
-<a href=#641 id=641 data-nosnippet>641</a>                            .elem(el(<span class="string">"input"</span>).attr(<span class="string">"type"</span>, <span class="string">"checkbox"</span>).attr(<span class="string">"name"</span>, <span class="string">"shared"</span>))
-<a href=#642 id=642 data-nosnippet>642</a>                            .text(<span class="string">"Share with everyone in this tenant"</span>),
-<a href=#643 id=643 data-nosnippet>643</a>                    )
-<a href=#644 id=644 data-nosnippet>644</a>                    .elem(
-<a href=#645 id=645 data-nosnippet>645</a>                        el(<span class="string">"button"</span>)
-<a href=#646 id=646 data-nosnippet>646</a>                            .class(<span class="string">"btn btn-primary"</span>)
-<a href=#647 id=647 data-nosnippet>647</a>                            .attr(<span class="string">"type"</span>, <span class="string">"submit"</span>)
-<a href=#648 id=648 data-nosnippet>648</a>                            .text(<span class="string">"Save search"</span>),
-<a href=#649 id=649 data-nosnippet>649</a>                    ),
-<a href=#650 id=650 data-nosnippet>650</a>            )
-<a href=#651 id=651 data-nosnippet>651</a>            .build()
-<a href=#652 id=652 data-nosnippet>652</a>    });
-<a href=#653 id=653 data-nosnippet>653</a>    render_app_shell(
-<a href=#654 id=654 data-nosnippet>654</a>        ctx,
-<a href=#655 id=655 data-nosnippet>655</a>        <span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-saved-title"</span>),
-<a href=#656 id=656 data-nosnippet>656</a>        Html::join(<span class="kw-2">&amp;</span>[list.build(), create.unwrap_or_default()]),
-<a href=#657 id=657 data-nosnippet>657</a>    )
-<a href=#658 id=658 data-nosnippet>658</a>}
+<a href=#318 id=318 data-nosnippet>318</a>    <span class="kw">let </span>cmdline_dd = <span class="kw">if </span>ctx.can(<span class="string">"event.view_command_line"</span>) {
+<a href=#319 id=319 data-nosnippet>319</a>        el(<span class="string">"dd"</span>).child(bidi_ltr_code(
+<a href=#320 id=320 data-nosnippet>320</a>            view.event.command_line.as_deref().unwrap_or(<span class="string">"—"</span>),
+<a href=#321 id=321 data-nosnippet>321</a>        ))
+<a href=#322 id=322 data-nosnippet>322</a>    } <span class="kw">else </span>{
+<a href=#323 id=323 data-nosnippet>323</a>        el(<span class="string">"dd"</span>).child(render_redacted_lock(<span class="string">"event.view_command_line"</span>))
+<a href=#324 id=324 data-nosnippet>324</a>    };
+<a href=#325 id=325 data-nosnippet>325</a>
+<a href=#326 id=326 data-nosnippet>326</a>    <span class="kw">let </span><span class="kw-2">mut </span>trace_ol = el(<span class="string">"ol"</span>);
+<a href=#327 id=327 data-nosnippet>327</a>    <span class="kw">for </span>step <span class="kw">in </span><span class="kw-2">&amp;</span>view.decision_trace {
+<a href=#328 id=328 data-nosnippet>328</a>        trace_ol = trace_ol.elem(el(<span class="string">"li"</span>).text(step));
+<a href=#329 id=329 data-nosnippet>329</a>    }
+<a href=#330 id=330 data-nosnippet>330</a>
+<a href=#331 id=331 data-nosnippet>331</a>    <span class="kw">let </span><span class="kw-2">mut </span>tree_ul = el(<span class="string">"ul"</span>);
+<a href=#332 id=332 data-nosnippet>332</a>    <span class="kw">for </span>node <span class="kw">in </span><span class="kw-2">&amp;</span>view.process_tree {
+<a href=#333 id=333 data-nosnippet>333</a>        <span class="kw">let </span>indent = <span class="string">"↳ "</span>.repeat(node.depth);
+<a href=#334 id=334 data-nosnippet>334</a>        tree_ul = tree_ul.elem(
+<a href=#335 id=335 data-nosnippet>335</a>            el(<span class="string">"li"</span>)
+<a href=#336 id=336 data-nosnippet>336</a>                .text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"{indent}{} (PID {}) "</span>, node.name, node.pid))
+<a href=#337 id=337 data-nosnippet>337</a>                .child(render_badge(<span class="kw-2">&amp;</span>node.decision, <span class="string">"info"</span>)),
+<a href=#338 id=338 data-nosnippet>338</a>        );
+<a href=#339 id=339 data-nosnippet>339</a>    }
+<a href=#340 id=340 data-nosnippet>340</a>
+<a href=#341 id=341 data-nosnippet>341</a>    <span class="kw">if </span>view.process_tree.is_empty() {
+<a href=#342 id=342 data-nosnippet>342</a>        tree_ul = tree_ul.elem(el(<span class="string">"li"</span>).text(<span class="string">"No process lineage was recorded for this event."</span>));
+<a href=#343 id=343 data-nosnippet>343</a>    }
+<a href=#344 id=344 data-nosnippet>344</a>
+<a href=#345 id=345 data-nosnippet>345</a>    <span class="kw">let </span><span class="kw-2">mut </span>ctx_rows = el(<span class="string">"tbody"</span>);
+<a href=#346 id=346 data-nosnippet>346</a>    <span class="kw">for </span>(ts, proc_name, dec) <span class="kw">in </span><span class="kw-2">&amp;</span>view.context_window_events {
+<a href=#347 id=347 data-nosnippet>347</a>        ctx_rows = ctx_rows.elem(
+<a href=#348 id=348 data-nosnippet>348</a>            el(<span class="string">"tr"</span>)
+<a href=#349 id=349 data-nosnippet>349</a>                .elem(el(<span class="string">"td"</span>).class(<span class="string">"nowrap"</span>).text(<span class="kw-2">&amp;</span>format_timestamp(ts, <span class="bool-val">true</span>)))
+<a href=#350 id=350 data-nosnippet>350</a>                .elem(el(<span class="string">"td"</span>).text(proc_name))
+<a href=#351 id=351 data-nosnippet>351</a>                .elem(el(<span class="string">"td"</span>).child(render_badge(dec, <span class="string">"neutral"</span>))),
+<a href=#352 id=352 data-nosnippet>352</a>        );
+<a href=#353 id=353 data-nosnippet>353</a>    }
+<a href=#354 id=354 data-nosnippet>354</a>
+<a href=#355 id=355 data-nosnippet>355</a>    <span class="kw">if </span>view.context_window_events.is_empty() {
+<a href=#356 id=356 data-nosnippet>356</a>        ctx_rows = ctx_rows.child(render_empty_row(
+<a href=#357 id=357 data-nosnippet>357</a>            <span class="number">3</span>,
+<a href=#358 id=358 data-nosnippet>358</a>            <span class="string">"No other events from this computer in the window."</span>,
+<a href=#359 id=359 data-nosnippet>359</a>        ));
+<a href=#360 id=360 data-nosnippet>360</a>    }
+<a href=#361 id=361 data-nosnippet>361</a>
+<a href=#362 id=362 data-nosnippet>362</a>    <span class="kw">let </span>content = Html::join(<span class="kw-2">&amp;</span>[
+<a href=#363 id=363 data-nosnippet>363</a>        header.build(),
+<a href=#364 id=364 data-nosnippet>364</a>        el(<span class="string">"div"</span>)
+<a href=#365 id=365 data-nosnippet>365</a>            .class(<span class="string">"two-col"</span>)
+<a href=#366 id=366 data-nosnippet>366</a>            .elem(
+<a href=#367 id=367 data-nosnippet>367</a>                el(<span class="string">"section"</span>)
+<a href=#368 id=368 data-nosnippet>368</a>                    .class(<span class="string">"card"</span>)
+<a href=#369 id=369 data-nosnippet>369</a>                    .elem(
+<a href=#370 id=370 data-nosnippet>370</a>                        el(<span class="string">"h2"</span>)
+<a href=#371 id=371 data-nosnippet>371</a>                            .class(<span class="string">"card-title"</span>)
+<a href=#372 id=372 data-nosnippet>372</a>                            .text(<span class="string">"Event Record &amp; Decision Trace"</span>),
+<a href=#373 id=373 data-nosnippet>373</a>                    )
+<a href=#374 id=374 data-nosnippet>374</a>                    .elem(
+<a href=#375 id=375 data-nosnippet>375</a>                        el(<span class="string">"dl"</span>)
+<a href=#376 id=376 data-nosnippet>376</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"File"</span>))
+<a href=#377 id=377 data-nosnippet>377</a>                            .elem(el(<span class="string">"dd"</span>).child(bidi_ltr_code(<span class="kw-2">&amp;</span>view.event.file)))
+<a href=#378 id=378 data-nosnippet>378</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"SHA-256"</span>))
+<a href=#379 id=379 data-nosnippet>379</a>                            .elem(el(<span class="string">"dd"</span>).child(bidi_ltr_code(<span class="kw-2">&amp;</span>view.event.sha256)))
+<a href=#380 id=380 data-nosnippet>380</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"Decision"</span>))
+<a href=#381 id=381 data-nosnippet>381</a>                            .elem(el(<span class="string">"dd"</span>).text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(
+<a href=#382 id=382 data-nosnippet>382</a>                                <span class="string">"{} ({} mode)"</span>,
+<a href=#383 id=383 data-nosnippet>383</a>                                view.event.decision, view.event.mode
+<a href=#384 id=384 data-nosnippet>384</a>                            )))
+<a href=#385 id=385 data-nosnippet>385</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"Publisher"</span>))
+<a href=#386 id=386 data-nosnippet>386</a>                            .elem(el(<span class="string">"dd"</span>).text(<span class="kw-2">&amp;</span>view.event.publisher))
+<a href=#387 id=387 data-nosnippet>387</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"Parent Process"</span>))
+<a href=#388 id=388 data-nosnippet>388</a>                            .elem(el(<span class="string">"dd"</span>).text(<span class="kw-2">&amp;</span>view.event.parent))
+<a href=#389 id=389 data-nosnippet>389</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"Matched Rule"</span>))
+<a href=#390 id=390 data-nosnippet>390</a>                            .elem(el(<span class="string">"dd"</span>).text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(
+<a href=#391 id=391 data-nosnippet>391</a>                                <span class="string">"{} (policy {})"</span>,
+<a href=#392 id=392 data-nosnippet>392</a>                                view.event.rule, view.event.policy_revision
+<a href=#393 id=393 data-nosnippet>393</a>                            )))
+<a href=#394 id=394 data-nosnippet>394</a>                            .elem(el(<span class="string">"dt"</span>).text(<span class="string">"Command Line"</span>))
+<a href=#395 id=395 data-nosnippet>395</a>                            .elem(cmdline_dd),
+<a href=#396 id=396 data-nosnippet>396</a>                    )
+<a href=#397 id=397 data-nosnippet>397</a>                    .elem(trace_ol),
+<a href=#398 id=398 data-nosnippet>398</a>            )
+<a href=#399 id=399 data-nosnippet>399</a>            .elem(
+<a href=#400 id=400 data-nosnippet>400</a>                el(<span class="string">"section"</span>)
+<a href=#401 id=401 data-nosnippet>401</a>                    .class(<span class="string">"card"</span>)
+<a href=#402 id=402 data-nosnippet>402</a>                    .elem(el(<span class="string">"h2"</span>).class(<span class="string">"card-title"</span>).text(<span class="string">"Process Tree"</span>))
+<a href=#403 id=403 data-nosnippet>403</a>                    .elem(tree_ul),
+<a href=#404 id=404 data-nosnippet>404</a>            )
+<a href=#405 id=405 data-nosnippet>405</a>            .build(),
+<a href=#406 id=406 data-nosnippet>406</a>        el(<span class="string">"section"</span>)
+<a href=#407 id=407 data-nosnippet>407</a>            .class(<span class="string">"card"</span>)
+<a href=#408 id=408 data-nosnippet>408</a>            .elem(el(<span class="string">"h2"</span>).class(<span class="string">"card-title"</span>).text(<span class="string">"±10 Minute Host Context"</span>))
+<a href=#409 id=409 data-nosnippet>409</a>            .elem(el(<span class="string">"table"</span>).class(<span class="string">"data-table"</span>).elem(ctx_rows))
+<a href=#410 id=410 data-nosnippet>410</a>            .build(),
+<a href=#411 id=411 data-nosnippet>411</a>    ]);
+<a href=#412 id=412 data-nosnippet>412</a>
+<a href=#413 id=413 data-nosnippet>413</a>    render_app_shell(ctx, <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"Event {}"</span>, view.event.id), content)
+<a href=#414 id=414 data-nosnippet>414</a>}
+<a href=#415 id=415 data-nosnippet>415</a>
+<a href=#416 id=416 data-nosnippet>416</a><span class="doccomment">/// Single tamper-evident admin audit entry (#132, #229).
+<a href=#417 id=417 data-nosnippet>417</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#418 id=418 data-nosnippet>418</a></span><span class="kw">pub struct </span>AdminAuditRow {
+<a href=#419 id=419 data-nosnippet>419</a>    <span class="doccomment">/// Sequence / record ID.
+<a href=#420 id=420 data-nosnippet>420</a>    </span><span class="kw">pub </span>id: String,
+<a href=#421 id=421 data-nosnippet>421</a>    <span class="doccomment">/// UTC/local formatted timestamp.
+<a href=#422 id=422 data-nosnippet>422</a>    </span><span class="kw">pub </span>timestamp: String,
+<a href=#423 id=423 data-nosnippet>423</a>    <span class="doccomment">/// Actor username.
+<a href=#424 id=424 data-nosnippet>424</a>    </span><span class="kw">pub </span>actor: String,
+<a href=#425 id=425 data-nosnippet>425</a>    <span class="doccomment">/// Source IP address.
+<a href=#426 id=426 data-nosnippet>426</a>    </span><span class="kw">pub </span>source_ip: String,
+<a href=#427 id=427 data-nosnippet>427</a>    <span class="doccomment">/// Action name (e.g. `policy.published`).
+<a href=#428 id=428 data-nosnippet>428</a>    </span><span class="kw">pub </span>action: String,
+<a href=#429 id=429 data-nosnippet>429</a>    <span class="doccomment">/// Target object identifier.
+<a href=#430 id=430 data-nosnippet>430</a>    </span><span class="kw">pub </span>target: String,
+<a href=#431 id=431 data-nosnippet>431</a>    <span class="doccomment">/// Reason / ticket reference.
+<a href=#432 id=432 data-nosnippet>432</a>    </span><span class="kw">pub </span>reason: String,
+<a href=#433 id=433 data-nosnippet>433</a>    <span class="doccomment">/// Chain hash prefix.
+<a href=#434 id=434 data-nosnippet>434</a>    </span><span class="kw">pub </span>chain_hash: String,
+<a href=#435 id=435 data-nosnippet>435</a>    <span class="doccomment">/// Optional before JSON snapshot.
+<a href=#436 id=436 data-nosnippet>436</a>    </span><span class="kw">pub </span>before_json: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#437 id=437 data-nosnippet>437</a>    <span class="doccomment">/// Optional after JSON snapshot.
+<a href=#438 id=438 data-nosnippet>438</a>    </span><span class="kw">pub </span>after_json: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#439 id=439 data-nosnippet>439</a>}
+<a href=#440 id=440 data-nosnippet>440</a>
+<a href=#441 id=441 data-nosnippet>441</a><span class="doccomment">/// Saved search row (#132, #136).
+<a href=#442 id=442 data-nosnippet>442</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#443 id=443 data-nosnippet>443</a></span><span class="kw">pub struct </span>SavedSearchRow {
+<a href=#444 id=444 data-nosnippet>444</a>    <span class="doccomment">/// Search name.
+<a href=#445 id=445 data-nosnippet>445</a>    </span><span class="kw">pub </span>name: String,
+<a href=#446 id=446 data-nosnippet>446</a>    <span class="doccomment">/// PQL query text.
+<a href=#447 id=447 data-nosnippet>447</a>    </span><span class="kw">pub </span>pql: String,
+<a href=#448 id=448 data-nosnippet>448</a>    <span class="doccomment">/// Visibility (`private` or `shared`).
+<a href=#449 id=449 data-nosnippet>449</a>    </span><span class="kw">pub </span>scope: String,
+<a href=#450 id=450 data-nosnippet>450</a>    <span class="doccomment">/// Whether pinned to dashboard.
+<a href=#451 id=451 data-nosnippet>451</a>    </span><span class="kw">pub </span>pinned_to_dashboard: bool,
+<a href=#452 id=452 data-nosnippet>452</a>}
+<a href=#453 id=453 data-nosnippet>453</a>
+<a href=#454 id=454 data-nosnippet>454</a><span class="doccomment">/// Renders the Tamper-Evident Admin Audit log viewer with hash-chain status
+<a href=#455 id=455 data-nosnippet>455</a>/// badge, before/after JSON diff, and Saved Searches section (#132, #137, #202).
+<a href=#456 id=456 data-nosnippet>456</a></span><span class="attr">#[must_use]
+<a href=#457 id=457 data-nosnippet>457</a></span><span class="kw">pub fn </span>render_admin_audit_page(
+<a href=#458 id=458 data-nosnippet>458</a>    ctx: <span class="kw-2">&amp;</span>ConsoleContext,
+<a href=#459 id=459 data-nosnippet>459</a>    pql_query: <span class="kw-2">&amp;</span>str,
+<a href=#460 id=460 data-nosnippet>460</a>    query_error: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#461 id=461 data-nosnippet>461</a>    chain_verified: bool,
+<a href=#462 id=462 data-nosnippet>462</a>    chain_summary: <span class="kw-2">&amp;</span>str,
+<a href=#463 id=463 data-nosnippet>463</a>    entries: <span class="kw-2">&amp;</span>[AdminAuditRow],
+<a href=#464 id=464 data-nosnippet>464</a>    saved_searches: <span class="kw-2">&amp;</span>[SavedSearchRow],
+<a href=#465 id=465 data-nosnippet>465</a>) -&gt; Html {
+<a href=#466 id=466 data-nosnippet>466</a>    <span class="kw">let </span>header = el(<span class="string">"div"</span>).class(<span class="string">"page-header"</span>).elem(
+<a href=#467 id=467 data-nosnippet>467</a>        el(<span class="string">"div"</span>)
+<a href=#468 id=468 data-nosnippet>468</a>            .elem(
+<a href=#469 id=469 data-nosnippet>469</a>                el(<span class="string">"h1"</span>)
+<a href=#470 id=470 data-nosnippet>470</a>                    .class(<span class="string">"page-title"</span>)
+<a href=#471 id=471 data-nosnippet>471</a>                    .text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-audit-title"</span>)),
+<a href=#472 id=472 data-nosnippet>472</a>            )
+<a href=#473 id=473 data-nosnippet>473</a>            .elem(
+<a href=#474 id=474 data-nosnippet>474</a>                el(<span class="string">"p"</span>)
+<a href=#475 id=475 data-nosnippet>475</a>                    .class(<span class="string">"page-subtitle"</span>)
+<a href=#476 id=476 data-nosnippet>476</a>                    .child(render_badge(
+<a href=#477 id=477 data-nosnippet>477</a>                        <span class="kw">if </span>chain_verified {
+<a href=#478 id=478 data-nosnippet>478</a>                            <span class="string">"Hash Chain Verified"
+<a href=#479 id=479 data-nosnippet>479</a>                        </span>} <span class="kw">else </span>{
+<a href=#480 id=480 data-nosnippet>480</a>                            <span class="string">"Chain Integrity Alert"
+<a href=#481 id=481 data-nosnippet>481</a>                        </span>},
+<a href=#482 id=482 data-nosnippet>482</a>                        <span class="kw">if </span>chain_verified { <span class="string">"ok" </span>} <span class="kw">else </span>{ <span class="string">"danger" </span>},
+<a href=#483 id=483 data-nosnippet>483</a>                    ))
+<a href=#484 id=484 data-nosnippet>484</a>                    .text(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">" {chain_summary}"</span>)),
+<a href=#485 id=485 data-nosnippet>485</a>            ),
+<a href=#486 id=486 data-nosnippet>486</a>    );
+<a href=#487 id=487 data-nosnippet>487</a>
+<a href=#488 id=488 data-nosnippet>488</a>    <span class="kw">let </span>toolbar = el(<span class="string">"div"</span>).class(<span class="string">"table-toolbar"</span>).child(render_pql_bar(
+<a href=#489 id=489 data-nosnippet>489</a>        <span class="string">"/events/audit"</span>,
+<a href=#490 id=490 data-nosnippet>490</a>        pql_query,
+<a href=#491 id=491 data-nosnippet>491</a>        <span class="string">"category = \"policy\" AND outcome = \"success\""</span>,
+<a href=#492 id=492 data-nosnippet>492</a>        <span class="prelude-val">None</span>,
+<a href=#493 id=493 data-nosnippet>493</a>        <span class="prelude-val">None</span>,
+<a href=#494 id=494 data-nosnippet>494</a>    ));
+<a href=#495 id=495 data-nosnippet>495</a>
+<a href=#496 id=496 data-nosnippet>496</a>    <span class="kw">let </span><span class="kw-2">mut </span>tbody = el(<span class="string">"tbody"</span>);
+<a href=#497 id=497 data-nosnippet>497</a>    <span class="kw">for </span>row <span class="kw">in </span>entries {
+<a href=#498 id=498 data-nosnippet>498</a>        <span class="kw">let </span><span class="kw-2">mut </span>diff = Html::empty();
+<a href=#499 id=499 data-nosnippet>499</a>        <span class="kw">for </span>(sign, class, doc) <span class="kw">in </span>[
+<a href=#500 id=500 data-nosnippet>500</a>            (<span class="string">"-"</span>, <span class="string">"diff-row diff-removed"</span>, <span class="kw-2">&amp;</span>row.before_json),
+<a href=#501 id=501 data-nosnippet>501</a>            (<span class="string">"+"</span>, <span class="string">"diff-row diff-added"</span>, <span class="kw-2">&amp;</span>row.after_json),
+<a href=#502 id=502 data-nosnippet>502</a>        ] {
+<a href=#503 id=503 data-nosnippet>503</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(doc) = doc {
+<a href=#504 id=504 data-nosnippet>504</a>                diff.push(
+<a href=#505 id=505 data-nosnippet>505</a>                    <span class="kw-2">&amp;</span>el(<span class="string">"div"</span>)
+<a href=#506 id=506 data-nosnippet>506</a>                        .class(class)
+<a href=#507 id=507 data-nosnippet>507</a>                        .child(bidi_ltr_code(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"{sign} {doc}"</span>)))
+<a href=#508 id=508 data-nosnippet>508</a>                        .build(),
+<a href=#509 id=509 data-nosnippet>509</a>                );
+<a href=#510 id=510 data-nosnippet>510</a>            }
+<a href=#511 id=511 data-nosnippet>511</a>        }
+<a href=#512 id=512 data-nosnippet>512</a>        <span class="comment">// Snapshots run to thousands of characters, so long ones start folded.
+<a href=#513 id=513 data-nosnippet>513</a>        </span><span class="kw">let </span>diff_cell = <span class="kw">if </span>diff.as_str().len() &gt; <span class="number">400 </span>{
+<a href=#514 id=514 data-nosnippet>514</a>            el(<span class="string">"td"</span>).elem(
+<a href=#515 id=515 data-nosnippet>515</a>                el(<span class="string">"details"</span>)
+<a href=#516 id=516 data-nosnippet>516</a>                    .elem(el(<span class="string">"summary"</span>).text(<span class="string">"Show change"</span>))
+<a href=#517 id=517 data-nosnippet>517</a>                    .child(diff),
+<a href=#518 id=518 data-nosnippet>518</a>            )
+<a href=#519 id=519 data-nosnippet>519</a>        } <span class="kw">else </span>{
+<a href=#520 id=520 data-nosnippet>520</a>            el(<span class="string">"td"</span>).child(diff)
+<a href=#521 id=521 data-nosnippet>521</a>        };
+<a href=#522 id=522 data-nosnippet>522</a>        tbody = tbody.elem(
+<a href=#523 id=523 data-nosnippet>523</a>            el(<span class="string">"tr"</span>)
+<a href=#524 id=524 data-nosnippet>524</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>row.timestamp))
+<a href=#525 id=525 data-nosnippet>525</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>row.actor))
+<a href=#526 id=526 data-nosnippet>526</a>                .elem(el(<span class="string">"td"</span>).child(bidi_ltr_code(<span class="kw-2">&amp;</span>row.source_ip)))
+<a href=#527 id=527 data-nosnippet>527</a>                .elem(el(<span class="string">"td"</span>).child(render_badge(<span class="kw-2">&amp;</span>row.action, <span class="string">"info"</span>)))
+<a href=#528 id=528 data-nosnippet>528</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>row.target))
+<a href=#529 id=529 data-nosnippet>529</a>                .elem(el(<span class="string">"td"</span>).text(<span class="kw-2">&amp;</span>row.reason))
+<a href=#530 id=530 data-nosnippet>530</a>                .elem(el(<span class="string">"td"</span>).child(bidi_ltr_code(<span class="kw-2">&amp;</span>row.chain_hash)))
+<a href=#531 id=531 data-nosnippet>531</a>                .elem(diff_cell),
+<a href=#532 id=532 data-nosnippet>532</a>        );
+<a href=#533 id=533 data-nosnippet>533</a>    }
+<a href=#534 id=534 data-nosnippet>534</a>
+<a href=#535 id=535 data-nosnippet>535</a>    <span class="kw">if </span>entries.is_empty() {
+<a href=#536 id=536 data-nosnippet>536</a>        tbody = tbody.child(render_empty_row(<span class="number">8</span>, <span class="string">"No audit entries match."</span>));
+<a href=#537 id=537 data-nosnippet>537</a>    }
+<a href=#538 id=538 data-nosnippet>538</a>
+<a href=#539 id=539 data-nosnippet>539</a>    <span class="kw">let </span><span class="kw-2">mut </span>saved_ul = el(<span class="string">"ul"</span>);
+<a href=#540 id=540 data-nosnippet>540</a>    <span class="kw">if </span>saved_searches.is_empty() {
+<a href=#541 id=541 data-nosnippet>541</a>        saved_ul = saved_ul.elem(el(<span class="string">"li"</span>).text(<span class="string">"No saved searches."</span>));
+<a href=#542 id=542 data-nosnippet>542</a>    }
+<a href=#543 id=543 data-nosnippet>543</a>    <span class="kw">for </span>s <span class="kw">in </span>saved_searches {
+<a href=#544 id=544 data-nosnippet>544</a>        saved_ul = saved_ul.elem(
+<a href=#545 id=545 data-nosnippet>545</a>            el(<span class="string">"li"</span>)
+<a href=#546 id=546 data-nosnippet>546</a>                .elem(el(<span class="string">"strong"</span>).text(<span class="kw-2">&amp;</span>s.name))
+<a href=#547 id=547 data-nosnippet>547</a>                .text(<span class="string">" · "</span>)
+<a href=#548 id=548 data-nosnippet>548</a>                .child(bidi_ltr_code(<span class="kw-2">&amp;</span>s.pql))
+<a href=#549 id=549 data-nosnippet>549</a>                .text(<span class="string">" "</span>)
+<a href=#550 id=550 data-nosnippet>550</a>                .child(render_badge(<span class="kw-2">&amp;</span>s.scope, <span class="string">"neutral"</span>)),
+<a href=#551 id=551 data-nosnippet>551</a>        );
+<a href=#552 id=552 data-nosnippet>552</a>    }
+<a href=#553 id=553 data-nosnippet>553</a>
+<a href=#554 id=554 data-nosnippet>554</a>    <span class="kw">let </span>content = Html::join(<span class="kw-2">&amp;</span>[
+<a href=#555 id=555 data-nosnippet>555</a>        header.build(),
+<a href=#556 id=556 data-nosnippet>556</a>        toolbar.build(),
+<a href=#557 id=557 data-nosnippet>557</a>        render_query_error(query_error),
+<a href=#558 id=558 data-nosnippet>558</a>        el(<span class="string">"section"</span>)
+<a href=#559 id=559 data-nosnippet>559</a>            .class(<span class="string">"card"</span>)
+<a href=#560 id=560 data-nosnippet>560</a>            .elem(
+<a href=#561 id=561 data-nosnippet>561</a>                el(<span class="string">"div"</span>).class(<span class="string">"table-wrap"</span>).elem(
+<a href=#562 id=562 data-nosnippet>562</a>                    el(<span class="string">"table"</span>)
+<a href=#563 id=563 data-nosnippet>563</a>                        .class(<span class="string">"data-table"</span>)
+<a href=#564 id=564 data-nosnippet>564</a>                        .elem(
+<a href=#565 id=565 data-nosnippet>565</a>                            el(<span class="string">"thead"</span>).elem(
+<a href=#566 id=566 data-nosnippet>566</a>                                el(<span class="string">"tr"</span>)
+<a href=#567 id=567 data-nosnippet>567</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Time"</span>))
+<a href=#568 id=568 data-nosnippet>568</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Actor"</span>))
+<a href=#569 id=569 data-nosnippet>569</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Source IP"</span>))
+<a href=#570 id=570 data-nosnippet>570</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Action"</span>))
+<a href=#571 id=571 data-nosnippet>571</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Target"</span>))
+<a href=#572 id=572 data-nosnippet>572</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Reason / Ticket"</span>))
+<a href=#573 id=573 data-nosnippet>573</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Chain Hash"</span>))
+<a href=#574 id=574 data-nosnippet>574</a>                                    .elem(el(<span class="string">"th"</span>).text(<span class="string">"Before / After Diff"</span>)),
+<a href=#575 id=575 data-nosnippet>575</a>                            ),
+<a href=#576 id=576 data-nosnippet>576</a>                        )
+<a href=#577 id=577 data-nosnippet>577</a>                        .elem(tbody),
+<a href=#578 id=578 data-nosnippet>578</a>                ),
+<a href=#579 id=579 data-nosnippet>579</a>            )
+<a href=#580 id=580 data-nosnippet>580</a>            .build(),
+<a href=#581 id=581 data-nosnippet>581</a>        el(<span class="string">"section"</span>)
+<a href=#582 id=582 data-nosnippet>582</a>            .class(<span class="string">"card"</span>)
+<a href=#583 id=583 data-nosnippet>583</a>            .elem(
+<a href=#584 id=584 data-nosnippet>584</a>                el(<span class="string">"h2"</span>)
+<a href=#585 id=585 data-nosnippet>585</a>                    .class(<span class="string">"card-title"</span>)
+<a href=#586 id=586 data-nosnippet>586</a>                    .text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-saved-title"</span>)),
+<a href=#587 id=587 data-nosnippet>587</a>            )
+<a href=#588 id=588 data-nosnippet>588</a>            .elem(saved_ul)
+<a href=#589 id=589 data-nosnippet>589</a>            .build(),
+<a href=#590 id=590 data-nosnippet>590</a>    ]);
+<a href=#591 id=591 data-nosnippet>591</a>
+<a href=#592 id=592 data-nosnippet>592</a>    render_app_shell(ctx, <span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-audit-title"</span>), content)
+<a href=#593 id=593 data-nosnippet>593</a>}
+<a href=#594 id=594 data-nosnippet>594</a>
+<a href=#595 id=595 data-nosnippet>595</a><span class="doccomment">/// Renders the Saved Searches page: run, delete and create (#132).
+<a href=#596 id=596 data-nosnippet>596</a></span><span class="attr">#[must_use]
+<a href=#597 id=597 data-nosnippet>597</a></span><span class="kw">pub fn </span>render_saved_searches_page(
+<a href=#598 id=598 data-nosnippet>598</a>    ctx: <span class="kw-2">&amp;</span>ConsoleContext,
+<a href=#599 id=599 data-nosnippet>599</a>    searches: <span class="kw-2">&amp;</span>[(String, SavedSearchRow)],
+<a href=#600 id=600 data-nosnippet>600</a>) -&gt; Html {
+<a href=#601 id=601 data-nosnippet>601</a>    <span class="kw">let </span>can_manage = ctx.can(<span class="string">"event.saved_search_manage"</span>);
+<a href=#602 id=602 data-nosnippet>602</a>    <span class="kw">let </span><span class="kw-2">mut </span>tbody = el(<span class="string">"tbody"</span>);
+<a href=#603 id=603 data-nosnippet>603</a>    <span class="kw">for </span>(id, s) <span class="kw">in </span>searches {
+<a href=#604 id=604 data-nosnippet>604</a>        tbody = tbody.elem(
+<a href=#605 id=605 data-nosnippet>605</a>            el(<span class="string">"tr"</span>)
+<a href=#606 id=606 data-nosnippet>606</a>                .elem(
+<a href=#607 id=607 data-nosnippet>607</a>                    el(<span class="string">"td"</span>).elem(
+<a href=#608 id=608 data-nosnippet>608</a>                        el(<span class="string">"a"</span>)
+<a href=#609 id=609 data-nosnippet>609</a>                            .attr(<span class="string">"href"</span>, <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"/events?pql={}"</span>, url_encode(<span class="kw-2">&amp;</span>s.pql)))
+<a href=#610 id=610 data-nosnippet>610</a>                            .text(<span class="kw-2">&amp;</span>s.name),
+<a href=#611 id=611 data-nosnippet>611</a>                    ),
+<a href=#612 id=612 data-nosnippet>612</a>                )
+<a href=#613 id=613 data-nosnippet>613</a>                .elem(el(<span class="string">"td"</span>).child(bidi_ltr_code(<span class="kw-2">&amp;</span>s.pql)))
+<a href=#614 id=614 data-nosnippet>614</a>                .elem(el(<span class="string">"td"</span>).child(render_badge(<span class="kw-2">&amp;</span>s.scope, <span class="string">"neutral"</span>)))
+<a href=#615 id=615 data-nosnippet>615</a>                .elem(el(<span class="string">"td"</span>).opt_child(render_api_button(
+<a href=#616 id=616 data-nosnippet>616</a>                    ctx,
+<a href=#617 id=617 data-nosnippet>617</a>                    <span class="string">"event.saved_search_manage"</span>,
+<a href=#618 id=618 data-nosnippet>618</a>                    <span class="kw-2">&amp;</span>ApiAction {
+<a href=#619 id=619 data-nosnippet>619</a>                        label: <span class="string">"Delete"</span>,
+<a href=#620 id=620 data-nosnippet>620</a>                        class: <span class="string">"btn btn-danger-quiet"</span>,
+<a href=#621 id=621 data-nosnippet>621</a>                        method: <span class="string">"DELETE"</span>,
+<a href=#622 id=622 data-nosnippet>622</a>                        path: <span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"/api/v1/saved-searches/{}"</span>, url_encode(id)),
+<a href=#623 id=623 data-nosnippet>623</a>                        body: <span class="string">""</span>,
+<a href=#624 id=624 data-nosnippet>624</a>                        reason_field: <span class="prelude-val">None</span>,
+<a href=#625 id=625 data-nosnippet>625</a>                        consequence: <span class="string">"This cannot be undone."</span>,
+<a href=#626 id=626 data-nosnippet>626</a>                        done: <span class="string">"Saved search deleted"</span>,
+<a href=#627 id=627 data-nosnippet>627</a>                    },
+<a href=#628 id=628 data-nosnippet>628</a>                ))),
+<a href=#629 id=629 data-nosnippet>629</a>        );
+<a href=#630 id=630 data-nosnippet>630</a>    }
+<a href=#631 id=631 data-nosnippet>631</a>    <span class="kw">if </span>searches.is_empty() {
+<a href=#632 id=632 data-nosnippet>632</a>        tbody = tbody.child(render_empty_row(<span class="number">4</span>, <span class="string">"No saved searches yet."</span>));
+<a href=#633 id=633 data-nosnippet>633</a>    }
+<a href=#634 id=634 data-nosnippet>634</a>    <span class="kw">let </span>list = el(<span class="string">"section"</span>)
+<a href=#635 id=635 data-nosnippet>635</a>        .class(<span class="string">"card"</span>)
+<a href=#636 id=636 data-nosnippet>636</a>        .elem(
+<a href=#637 id=637 data-nosnippet>637</a>            el(<span class="string">"h1"</span>)
+<a href=#638 id=638 data-nosnippet>638</a>                .class(<span class="string">"card-title"</span>)
+<a href=#639 id=639 data-nosnippet>639</a>                .text(<span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-saved-title"</span>)),
+<a href=#640 id=640 data-nosnippet>640</a>        )
+<a href=#641 id=641 data-nosnippet>641</a>        .elem(
+<a href=#642 id=642 data-nosnippet>642</a>            el(<span class="string">"div"</span>).class(<span class="string">"table-wrap"</span>).elem(
+<a href=#643 id=643 data-nosnippet>643</a>                el(<span class="string">"table"</span>)
+<a href=#644 id=644 data-nosnippet>644</a>                    .class(<span class="string">"data-table"</span>)
+<a href=#645 id=645 data-nosnippet>645</a>                    .elem(
+<a href=#646 id=646 data-nosnippet>646</a>                        el(<span class="string">"thead"</span>).elem(
+<a href=#647 id=647 data-nosnippet>647</a>                            el(<span class="string">"tr"</span>)
+<a href=#648 id=648 data-nosnippet>648</a>                                .elem(el(<span class="string">"th"</span>).text(<span class="string">"Name"</span>))
+<a href=#649 id=649 data-nosnippet>649</a>                                .elem(el(<span class="string">"th"</span>).text(<span class="string">"Query"</span>))
+<a href=#650 id=650 data-nosnippet>650</a>                                .elem(el(<span class="string">"th"</span>).text(<span class="string">"Visibility"</span>))
+<a href=#651 id=651 data-nosnippet>651</a>                                .elem(el(<span class="string">"th"</span>).text(<span class="string">"Action"</span>)),
+<a href=#652 id=652 data-nosnippet>652</a>                        ),
+<a href=#653 id=653 data-nosnippet>653</a>                    )
+<a href=#654 id=654 data-nosnippet>654</a>                    .elem(tbody),
+<a href=#655 id=655 data-nosnippet>655</a>            ),
+<a href=#656 id=656 data-nosnippet>656</a>        );
+<a href=#657 id=657 data-nosnippet>657</a>    <span class="kw">let </span>create = can_manage.then(|| {
+<a href=#658 id=658 data-nosnippet>658</a>        el(<span class="string">"section"</span>)
+<a href=#659 id=659 data-nosnippet>659</a>            .class(<span class="string">"card"</span>)
+<a href=#660 id=660 data-nosnippet>660</a>            .elem(el(<span class="string">"h2"</span>).class(<span class="string">"card-title"</span>).text(<span class="string">"New saved search"</span>))
+<a href=#661 id=661 data-nosnippet>661</a>            .elem(
+<a href=#662 id=662 data-nosnippet>662</a>                api_form(<span class="string">"POST"</span>, <span class="string">"/api/v1/saved-searches"</span>, <span class="string">"Search saved"</span>)
+<a href=#663 id=663 data-nosnippet>663</a>                    .attr(<span class="string">"data-api-body"</span>, <span class="string">"{\"domain\":\"event\"}"</span>)
+<a href=#664 id=664 data-nosnippet>664</a>                    .child(form_field(<span class="string">"Name"</span>, <span class="string">"name"</span>, <span class="string">""</span>, <span class="bool-val">true</span>))
+<a href=#665 id=665 data-nosnippet>665</a>                    .child(form_field(<span class="string">"PQL query"</span>, <span class="string">"query_text"</span>, <span class="string">""</span>, <span class="bool-val">true</span>))
+<a href=#666 id=666 data-nosnippet>666</a>                    .elem(
+<a href=#667 id=667 data-nosnippet>667</a>                        el(<span class="string">"label"</span>)
+<a href=#668 id=668 data-nosnippet>668</a>                            .class(<span class="string">"check"</span>)
+<a href=#669 id=669 data-nosnippet>669</a>                            .elem(el(<span class="string">"input"</span>).attr(<span class="string">"type"</span>, <span class="string">"checkbox"</span>).attr(<span class="string">"name"</span>, <span class="string">"shared"</span>))
+<a href=#670 id=670 data-nosnippet>670</a>                            .text(<span class="string">"Share with everyone in this tenant"</span>),
+<a href=#671 id=671 data-nosnippet>671</a>                    )
+<a href=#672 id=672 data-nosnippet>672</a>                    .elem(
+<a href=#673 id=673 data-nosnippet>673</a>                        el(<span class="string">"button"</span>)
+<a href=#674 id=674 data-nosnippet>674</a>                            .class(<span class="string">"btn btn-primary"</span>)
+<a href=#675 id=675 data-nosnippet>675</a>                            .attr(<span class="string">"type"</span>, <span class="string">"submit"</span>)
+<a href=#676 id=676 data-nosnippet>676</a>                            .text(<span class="string">"Save search"</span>),
+<a href=#677 id=677 data-nosnippet>677</a>                    ),
+<a href=#678 id=678 data-nosnippet>678</a>            )
+<a href=#679 id=679 data-nosnippet>679</a>            .build()
+<a href=#680 id=680 data-nosnippet>680</a>    });
+<a href=#681 id=681 data-nosnippet>681</a>    render_app_shell(
+<a href=#682 id=682 data-nosnippet>682</a>        ctx,
+<a href=#683 id=683 data-nosnippet>683</a>        <span class="kw-2">&amp;</span>ctx.t(<span class="string">"events-saved-title"</span>),
+<a href=#684 id=684 data-nosnippet>684</a>        Html::join(<span class="kw-2">&amp;</span>[list.build(), create.unwrap_or_default()]),
+<a href=#685 id=685 data-nosnippet>685</a>    )
+<a href=#686 id=686 data-nosnippet>686</a>}
 </code></pre></div></section></main></body></html>

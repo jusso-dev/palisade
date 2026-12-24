@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "../../searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-05430a2a.js"></script>
+        <script src="../../toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -212,12 +212,12 @@ private DNS zone gives the server the names <code>console.palisade.internal</cod
 C++ runtime.</p>
 </li>
 <li>
-<p><strong>Create the certificates and secrets</strong> on a machine with Bash and OpenSSL, and copy the files
-that <code>server.toml</code> names to <code>C:\Palisade</code>:</p>
-<pre><code class="language-bash">./deploy/scripts/bootstrap-pki.sh --out-dir ./palisade-secrets \
+<p><strong>Create the certificates, secrets and <code>server.toml</code>:</strong></p>
+<pre><code class="language-powershell">.\palisade-server.exe init --out-dir C:\Palisade `
   --admin-host console.palisade.internal --agent-host agents.palisade.internal
 </code></pre>
-<p>Back up <code>secrets/management-kek.key</code>. The server cannot read its stored state without it.</p>
+<p>Back up <code>secrets\management-kek.key</code>. The server cannot read its stored state without it. Move
+<code>tls\root-ca.key</code> to offline storage.</p>
 </li>
 <li>
 <p><strong>Restrict the secret files</strong> to SYSTEM and Administrators
@@ -231,16 +231,14 @@ icacls C:\Palisade\secrets /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5
 <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/sql/bootstrap.sql"><code>bootstrap.sql</code></a>, and set their passwords.</p>
 </li>
 <li>
-<p><strong>Write <code>server.toml</code>.</strong> Start from
-<a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/config/server.example.toml"><code>server.example.toml</code></a> and use Windows
-paths in single quotes, such as <code>kek_file = 'C:\Palisade\secrets\management-kek.key'</code>.</p>
+<p><strong>Check <code>server.toml</code></strong> with <code>.\palisade-server.exe check-config -c C:\Palisade\server.toml</code>. To change a
+setting, use Windows paths in single quotes, such as <code>ca_file = 'C:\Palisade\tls\db-ca.crt'</code>.</p>
 </li>
 <li>
-<p><strong>Create the schema and the first administrator.</strong> On a new installation, <code>--tenant</code> is an ID you
-choose (a UUIDv7), and it becomes the root tenant:</p>
+<p><strong>Create the schema and the first administrator.</strong> This also creates the root tenant:</p>
 <pre><code class="language-powershell">.\palisade-server.exe migrate up -c server.toml
-.\palisade-server.exe create-admin -c server.toml --tenant 01950000-0000-7000-8000-000000000001 `
-  --username breakglass-admin --email secops@corp.example --password-file secrets\breakglass.password
+.\palisade-server.exe create-admin -c server.toml --username breakglass-admin `
+  --email secops@corp.example --password-file secrets\breakglass.password
 </code></pre>
 <p>Delete the password file afterwards.</p>
 </li>
@@ -297,9 +295,10 @@ first page in a new Edge profile.</p>
 </div>
 <h2 id="what-this-run-does-not-show"><a class="header" href="#what-this-run-does-not-show">What this run does not show</a></h2>
 <ul>
-<li><strong>Agents.</strong> No agent was enrolled. The console does not show enrolled devices or their events yet,
-so its fleet figures are zero
-(<a href="../../crates/palisade-server/index.html#not-here-yet">known limits</a>).</li>
+<li><strong>Agents.</strong> No agent was enrolled in this run, so its fleet figures are zero. A later run enrolled two
+Windows Server 2025 machines with the installer, blocked programs on them, and moved, quarantined,
+upgraded and removed them from the console
+(<a href="../architecture/console-fleet.html">how it works</a>).</li>
 <li><strong>A release build.</strong> The server was built for this run from the source of this change with the GNU
 Windows toolchain. Releases do not include a Windows server yet.</li>
 <li><strong>Production database security.</strong> PostgreSQL ran on the same machine without TLS. Across machines,

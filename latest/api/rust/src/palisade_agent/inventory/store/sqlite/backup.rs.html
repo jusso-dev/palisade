@@ -103,7 +103,7 @@
 <a href=#103 id=103 data-nosnippet>103</a>            Connection::open_with_flags(<span class="kw-2">&amp;</span>source, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)<span class="question-mark">?</span>;
 <a href=#104 id=104 data-nosnippet>104</a>        <span class="kw">let </span>version = candidate.query_row(<span class="string">"PRAGMA user_version"</span>, [], |r| r.get::&lt;<span class="kw">_</span>, u32&gt;(<span class="number">0</span>));
 <a href=#105 id=105 data-nosnippet>105</a>        <span class="kw">let </span>id = candidate.query_row(<span class="string">"PRAGMA application_id"</span>, [], |r| r.get::&lt;<span class="kw">_</span>, u32&gt;(<span class="number">0</span>));
-<a href=#106 id=106 data-nosnippet>106</a>        <span class="kw">if </span>!<span class="macro">matches!</span>(version, <span class="prelude-val">Ok</span>(<span class="number">1 </span>| <span class="kw">super</span>::SCHEMA_VERSION))
+<a href=#106 id=106 data-nosnippet>106</a>        <span class="kw">if </span>!<span class="macro">matches!</span>(version, <span class="prelude-val">Ok</span>(<span class="number">1</span>..=<span class="kw">super</span>::SCHEMA_VERSION))
 <a href=#107 id=107 data-nosnippet>107</a>            || !<span class="macro">matches!</span>(id, <span class="prelude-val">Ok</span>(<span class="kw">super</span>::APPLICATION_ID))
 <a href=#108 id=108 data-nosnippet>108</a>            || !<span class="macro">matches!</span>(check(<span class="kw-2">&amp;</span>candidate), <span class="prelude-val">Ok</span>(<span class="bool-val">true</span>))
 <a href=#109 id=109 data-nosnippet>109</a>        {

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["deployer","reconcile","rollback"]};
+window.SIDEBAR_ITEMS = {"mod":["compile","deployer","enforcer","events","reconcile","resolve","rollback","subsystem","tool"]};

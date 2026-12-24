@@ -211,8 +211,8 @@
 <a href=#211 id=211 data-nosnippet>211</a>    <span class="kw">let </span>target_w = cache.result(target, kind, options);
 <a href=#212 id=212 data-nosnippet>212</a>    <span class="kw">let </span><span class="kw-2">mut </span>ancestor_w = Vec::new();
 <a href=#213 id=213 data-nosnippet>213</a>    <span class="kw">let </span><span class="kw-2">mut </span>first_user_writable_ancestor = <span class="prelude-val">None</span>;
-<a href=#214 id=214 data-nosnippet>214</a>    <span class="kw">for </span>a <span class="kw">in </span>ancestors {
-<a href=#215 id=215 data-nosnippet>215</a>        <span class="kw">let </span>w = cache.result(a.descriptor.as_ref(), ObjectKind::Directory, options);
+<a href=#214 id=214 data-nosnippet>214</a>    <span class="kw">for </span>(depth, a) <span class="kw">in </span>ancestors.into_iter().enumerate() {
+<a href=#215 id=215 data-nosnippet>215</a>        <span class="kw">let </span>w = cache.result(a.descriptor.as_ref(), kind.above(depth), options);
 <a href=#216 id=216 data-nosnippet>216</a>        <span class="kw">let </span>writable = w.user_writable();
 <a href=#217 id=217 data-nosnippet>217</a>        ancestor_w.push(w);
 <a href=#218 id=218 data-nosnippet>218</a>        <span class="kw">if </span>writable &amp;&amp; first_user_writable_ancestor.is_none() {

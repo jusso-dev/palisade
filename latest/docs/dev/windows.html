@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "../../searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-05430a2a.js"></script>
+        <script src="../../toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -287,33 +287,74 @@ exists.</li>
 </ol>
 <p>The VM test harness (<a href="https://github.com/jusso-dev/palisade/issues/26">#26</a>) automates VMs for
 end-to-end tests.</p>
-<h2 id="if-you-lock-yourself-out"><a class="header" href="#if-you-lock-yourself-out">If you lock yourself out</a></h2>
-<p>Today nothing in Palisade blocks a program: the agent is audit-only (milestone M1), and
-enforcement arrives in M2. These rules keep it that way on a development machine as enforcement
-lands:</p>
+<h2 id="if-a-policy-locks-you-out"><a class="header" href="#if-a-policy-locks-you-out">If a policy locks you out</a></h2>
+<p>An installed agent enforces: when the active policy's mode is <code>enforce</code>, it compiles the policy to
+the OS's own code integrity policy and activates it, and the kernel then blocks what the policy
+does not allow, whether or not the agent runs
+(<a href="../../crates/palisade-agent/index.html#os-native-enforcement">agent README</a>). On a development
+machine:</p>
 <ul>
-<li><strong>Audit mode only on a development machine.</strong> Every policy you deploy there uses mode <code>audit</code>
-(or <code>monitor</code>), never <code>enforce</code> (<a href="https://github.com/jusso-dev/palisade/issues/36">#36</a>). An
-audit policy reports what it would block and blocks nothing.</li>
+<li><strong>Audit mode only.</strong> Every policy you deploy there uses mode <code>audit</code> (or <code>monitor</code>), never
+<code>enforce</code> (<a href="https://github.com/jusso-dev/palisade/issues/36">#36</a>). To be sure, set
+<code>native = "off"</code> under <code>[policy]</code> in <code>agent.toml</code>: the agent then never deploys to the OS.</li>
 <li><strong>Enforce only in a VM with a snapshot.</strong> If an enforce test goes wrong, roll back the snapshot.</li>
 </ul>
-<p>If a policy does block what you need, the emergency procedure, from least to most drastic:</p>
+<h3 id="what-the-agent-does-by-itself"><a class="header" href="#what-the-agent-does-by-itself">What the agent does by itself</a></h3>
+<p>A new enforcing policy is on trial. The agent brings the previous one back at once if the policy
+blocks Palisade's own programs, blocks a file in the system folder, makes the OS start in audit mode
+because a boot driver was blocked, or if the machine or agent starts three times without settling.
+It also does so if it cannot reach the server within the trial (30 minutes, <code>native_soak_secs</code>). A
+policy that would stop the machine or the agent is not deployed at all. A service that could not
+start under the bad policy stays stopped after the rollback: start it, or restart the computer.
+<code>pal agent health</code> says what happened, and which rules the OS cannot enforce.</p>
+<p>What stays blocked is what the policy says: often a tool nobody wrote a rule for. PowerShell runs in
+Constrained Language Mode, so scripts that use .NET directly fail in an administrator's shell too.</p>
+<h3 id="getting-back-in"><a class="header" href="#getting-back-in">Getting back in</a></h3>
+<p>From least to most drastic. All but the first need an elevated terminal.</p>
 <ol>
-<li><strong>Stop the agent.</strong> In console mode, press Ctrl-C; nothing it did persists. An installed agent
-is stopped with <code>sc stop PalisadeAgent</code> from an elevated terminal. (Stop protection and its
-break-glass unlock come later, in <a href="https://github.com/jusso-dev/palisade/issues/222">#222</a>, and
-offline override codes in <a href="https://github.com/jusso-dev/palisade/issues/120">#120</a>.)</li>
-<li><strong>Remove an OS-native policy.</strong> A policy that Palisade compiled for the OS's own code
-integrity enforcement (<a href="https://github.com/jusso-dev/palisade/issues/6">#6</a>) keeps enforcing
-when the agent is stopped (<a href="../adr/0012-fail-open-vs-fail-closed-defaults.html">ADR 0012</a>). Remove
-it with the OS's code integrity policy command-line tool, from an elevated terminal: list the
-active policies, remove the one with Palisade's policy ID, and restart. The OS documentation for
-the tool gives the exact options for your build.</li>
-<li><strong>If no terminal will start</strong>, restart into the Windows Recovery Environment (hold Shift while
-choosing Restart), open a command prompt, delete the policy file named after the policy ID from
-the code integrity policies folder under <code>\Windows\System32\CodeIntegrity</code>, and restart.</li>
-<li><strong>Roll back the VM</strong>, if this happened in one.</li>
+<li>
+<p><strong>Change the policy.</strong> Publish the same policy in <code>audit</code>. The agent takes the blocking policy
+away at its next check-in.</p>
+</li>
+<li>
+<p><strong>Turn it off on the device.</strong> Put <code>native = "off"</code> under <code>[policy]</code> in
+<code>%ProgramData%\Palisade\agent.toml</code> and restart the computer. The agent removes its policy as it
+starts, and deploys none until the line is gone.</p>
+</li>
+<li>
+<p><strong>Remove it without a restart.</strong> The agent puts its policy back within a minute, so it has to
+stop first, and an installed agent stops only with an unlock token from the server:</p>
+<pre><code class="language-powershell">$agent = "$env:ProgramFiles\Palisade\palisade-agent.exe"
+&amp; $agent --unlock-stop=&lt;token&gt;
+sc.exe stop PalisadeAgent       # Stop-Service asks for more rights than administrators have
+&amp; $agent --remove-native-policy
+</code></pre>
+<p>This removes Palisade's policies and no other. They come back when the agent starts, unless
+<code>native = "off"</code> is set.</p>
+</li>
+<li>
+<p><strong>If the agent's program does not start</strong>, set <code>native = "off"</code> as in step 2, delete Palisade's
+policy files, and restart the computer:</p>
+<pre><code class="language-powershell">cd $env:SystemRoot\System32\CodeIntegrity\CiPolicies\Active
+findstr /m /r "p.a.l.i.s.a.d.e.-.a.g.e.n.t" *.cip | Remove-Item
+Restart-Computer
+</code></pre>
+<p><code>findstr</code> lists only the files with Palisade's mark. Leave the others: they are the OS's own.</p>
+</li>
+<li>
+<p><strong>If no terminal starts</strong>, restart into the Windows Recovery Environment (hold Shift while
+choosing Restart, or let the machine fail to start twice), open a command prompt and find the
+Windows drive, which is often not <code>C:</code> there. Do step 4 on that drive with <code>findstr</code> and <code>del</code>. A
+cloud VM has no recovery console. If the provider offers a serial console, log in there and do
+steps 2 to 4 in its command prompt, which the policy allows; otherwise attach the VM's disk to
+another VM. The <a href="../runbooks/native-ci-recovery.html">recovery runbook</a> has the details.</p>
+</li>
+<li>
+<p><strong>Roll back the VM</strong>, if this happened in one.</p>
+</li>
 </ol>
+<p>Uninstalling removes the policy first, and stops if it cannot. A device the server revoked keeps its
+policy until one of these is done (<a href="../adr/0018-fail-open-vs-fail-closed-defaults-revised.html">ADR 0018</a>).</p>
 <h2 id="git-hooks"><a class="header" href="#git-hooks">Git hooks</a></h2>
 <p>Opt-in hooks check formatting, spelling, banned terms and the commit message before each commit.
 They run under Git's Bash. Turn them on with <code>git config core.hooksPath .githooks</code>; see

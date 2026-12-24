@@ -1,0 +1,637 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/palisade-agent/src/native/resolve.rs`."><title>resolve.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="palisade_agent" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">palisade_agent/native/</div>resolve.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Finds the files on this device that a rule means ([`FileResolver`]).
+<a href=#2 id=2 data-nosnippet>2</a>//!
+<a href=#3 id=3 data-nosnippet>3</a>//! The inventory knows every program on the device by the hash of its content
+<a href=#4 id=4 data-nosnippet>4</a>//! and by its trusted publisher, so finding candidates reads no file. Only a
+<a href=#5 id=5 data-nosnippet>5</a>//! candidate is opened, to get its certificate chain or to test the rule's
+<a href=#6 id=6 data-nosnippet>6</a>//! other conditions, and the result is kept, across restarts too. One
+<a href=#7 id=7 data-nosnippet>7</a>//! compilation opens a limited number of files; the next goes on with the
+<a href=#8 id=8 data-nosnippet>8</a>//! rest ([`FileResolver::is_complete`]).
+<a href=#9 id=9 data-nosnippet>9</a>//!
+<a href=#10 id=10 data-nosnippet>10</a>//! A rule is tested exactly as the agent's own engine tests it, on facts from
+<a href=#11 id=11 data-nosnippet>11</a>//! the same bridge ([`crate::facts::from_identity`]). A signature therefore
+<a href=#12 id=12 data-nosnippet>12</a>//! counts only if it chains to a root the policy trusts
+<a href=#13 id=13 data-nosnippet>13</a>//! (`settings.file_signing`): a file somebody signed as "Example Ltd" with a
+<a href=#14 id=14 data-nosnippet>14</a>//! certificate of their own never puts that certificate in the native policy.
+<a href=#15 id=15 data-nosnippet>15</a>
+<a href=#16 id=16 data-nosnippet>16</a></span><span class="attr">#![forbid(unsafe_code)]
+<a href=#17 id=17 data-nosnippet>17</a>
+<a href=#18 id=18 data-nosnippet>18</a></span><span class="kw">use </span>std::collections::{BTreeMap, BTreeSet};
+<a href=#19 id=19 data-nosnippet>19</a><span class="kw">use </span>std::path::PathBuf;
+<a href=#20 id=20 data-nosnippet>20</a><span class="kw">use </span>std::sync::{Arc, Mutex, OnceLock, PoisonError};
+<a href=#21 id=21 data-nosnippet>21</a>
+<a href=#22 id=22 data-nosnippet>22</a><span class="kw">use </span>palisade_core::path::VolumeMap;
+<a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span>palisade_fileid::authenticode::KeyAlgorithm;
+<a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span>palisade_fileid::fsctx::AdminSids;
+<a href=#25 id=25 data-nosnippet>25</a><span class="kw">use </span>palisade_fileid::identity::{FileIdentity, SignatureSummary, Tier, Tiers};
+<a href=#26 id=26 data-nosnippet>26</a><span class="kw">use </span>palisade_policy::condition::CompiledMatch;
+<a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span>palisade_policy::context::EvaluationContext;
+<a href=#28 id=28 data-nosnippet>28</a><span class="kw">use </span>palisade_policy::facts::{ObjectFacts, PathVariables, SignerFact};
+<a href=#29 id=29 data-nosnippet>29</a><span class="kw">use </span>palisade_policy::model::{ActionKind, CaseSensitivityFamily, Field, Match, Operator};
+<a href=#30 id=30 data-nosnippet>30</a><span class="kw">use </span>palisade_policy::native::ci::translate::{
+<a href=#31 id=31 data-nosnippet>31</a>    FileIdentityRecord, SignatureKeyAlgorithm, parse_flexible_version,
+<a href=#32 id=32 data-nosnippet>32</a>};
+<a href=#33 id=33 data-nosnippet>33</a><span class="kw">use </span>palisade_policy::ops::EvalContext;
+<a href=#34 id=34 data-nosnippet>34</a><span class="kw">use </span>serde::{Deserialize, Serialize};
+<a href=#35 id=35 data-nosnippet>35</a>
+<a href=#36 id=36 data-nosnippet>36</a><span class="kw">use </span><span class="kw">crate</span>::inventory::entry::IdentitySummary;
+<a href=#37 id=37 data-nosnippet>37</a><span class="kw">use </span><span class="kw">crate</span>::inventory::files::InventoryFiles;
+<a href=#38 id=38 data-nosnippet>38</a><span class="kw">use </span><span class="kw">crate</span>::native::compile::{FileResolver, MatchedFile, Matches};
+<a href=#39 id=39 data-nosnippet>39</a><span class="kw">use </span><span class="kw">crate</span>::telemetry::eval::FileIdentifier;
+<a href=#40 id=40 data-nosnippet>40</a>
+<a href=#41 id=41 data-nosnippet>41</a><span class="doccomment">/// The most files opened for one compilation. The rest wait for the next.
+<a href=#42 id=42 data-nosnippet>42</a></span><span class="kw">const </span>MAX_OPENED: usize = <span class="number">512</span>;
+<a href=#43 id=43 data-nosnippet>43</a><span class="doccomment">/// The most identities kept.
+<a href=#44 id=44 data-nosnippet>44</a></span><span class="kw">const </span>MAX_KEPT: usize = <span class="number">8_192</span>;
+<a href=#45 id=45 data-nosnippet>45</a><span class="doccomment">/// The most files the OS stopped that are remembered.
+<a href=#46 id=46 data-nosnippet>46</a></span><span class="kw">const </span>MAX_STOPPED: usize = <span class="number">512</span>;
+<a href=#47 id=47 data-nosnippet>47</a><span class="doccomment">/// The most files one rule becomes hashes of.
+<a href=#48 id=48 data-nosnippet>48</a></span><span class="kw">const </span>MAX_MATCHES: usize = <span class="number">8_192</span>;
+<a href=#49 id=49 data-nosnippet>49</a>
+<a href=#50 id=50 data-nosnippet>50</a><span class="doccomment">/// The largest RSA key, in bits, the OS takes in a signer rule.
+<a href=#51 id=51 data-nosnippet>51</a></span><span class="kw">const </span>MAX_SIGNER_BITS: u32 = <span class="number">4_096</span>;
+<a href=#52 id=52 data-nosnippet>52</a>
+<a href=#53 id=53 data-nosnippet>53</a><span class="doccomment">/// What the native policy can say about the file with identity `id`.
+<a href=#54 id=54 data-nosnippet>54</a></span><span class="attr">#[must_use]
+<a href=#55 id=55 data-nosnippet>55</a></span><span class="kw">pub fn </span>record_of(id: <span class="kw-2">&amp;</span>FileIdentity) -&gt; FileIdentityRecord {
+<a href=#56 id=56 data-nosnippet>56</a>    <span class="kw">let </span>hashes = id.hashes.computed();
+<a href=#57 id=57 data-nosnippet>57</a>    <span class="kw">let </span>image = hashes.and_then(|h| h.authenticode.computed());
+<a href=#58 id=58 data-nosnippet>58</a>    <span class="kw">let </span>conformant = image.filter(|a| a.conformant);
+<a href=#59 id=59 data-nosnippet>59</a>    <span class="kw">let </span>pe = id.pe.computed();
+<a href=#60 id=60 data-nosnippet>60</a>    <span class="kw">let </span>version = id.version();
+<a href=#61 id=61 data-nosnippet>61</a>    <span class="kw">let </span>signature = signature_of(id);
+<a href=#62 id=62 data-nosnippet>62</a>    <span class="kw">let </span>chain = signature.and_then(|s| s.chain.as_ref());
+<a href=#63 id=63 data-nosnippet>63</a>    <span class="kw">let </span>leaf = chain.and_then(|c| c.leaf.as_ref());
+<a href=#64 id=64 data-nosnippet>64</a>    <span class="kw">let </span>pca = chain.and_then(|c| c.pca.as_ref());
+<a href=#65 id=65 data-nosnippet>65</a>    <span class="kw">let </span>kernel = pe.is_some_and(|p| p.is_kernel_driver);
+<a href=#66 id=66 data-nosnippet>66</a>    FileIdentityRecord {
+<a href=#67 id=67 data-nosnippet>67</a>        path: id.path.clone(),
+<a href=#68 id=68 data-nosnippet>68</a>        flat_sha256: hashes.and_then(|h| h.sha256.clone()),
+<a href=#69 id=69 data-nosnippet>69</a>        authenticode_sha256: conformant.and_then(|a| a.sha256.clone()),
+<a href=#70 id=70 data-nosnippet>70</a>        authenticode_sha1: conformant.and_then(|a| a.sha1.clone()),
+<a href=#71 id=71 data-nosnippet>71</a>        page_sha256: conformant.and_then(|a| a.page_sha256.clone()),
+<a href=#72 id=72 data-nosnippet>72</a>        page_sha1: conformant.and_then(|a| a.page_sha1.clone()),
+<a href=#73 id=73 data-nosnippet>73</a>        is_script_or_non_pe: image.is_none(),
+<a href=#74 id=74 data-nosnippet>74</a>        non_conformant_pe: image.is_some_and(|a| !a.conformant),
+<a href=#75 id=75 data-nosnippet>75</a>        is_kernel_mode: kernel,
+<a href=#76 id=76 data-nosnippet>76</a>        is_user_mode: !kernel,
+<a href=#77 id=77 data-nosnippet>77</a>        key_algorithm: signature.and_then(|s| {
+<a href=#78 id=78 data-nosnippet>78</a>            <span class="prelude-val">Some</span>(<span class="kw">match </span>s.key_alg.as_ref()<span class="question-mark">? </span>{
+<a href=#79 id=79 data-nosnippet>79</a>                KeyAlgorithm::Rsa =&gt; SignatureKeyAlgorithm::Rsa { bits: s.key_bits<span class="question-mark">? </span>},
+<a href=#80 id=80 data-nosnippet>80</a>                KeyAlgorithm::Ec(<span class="kw">_</span>) | KeyAlgorithm::EcOther(<span class="kw">_</span>) =&gt; SignatureKeyAlgorithm::Ecc,
+<a href=#81 id=81 data-nosnippet>81</a>                <span class="kw">_ </span>=&gt; SignatureKeyAlgorithm::Other,
+<a href=#82 id=82 data-nosnippet>82</a>            })
+<a href=#83 id=83 data-nosnippet>83</a>        }),
+<a href=#84 id=84 data-nosnippet>84</a>        leaf_cn: leaf.and_then(|c| c.subject_cn.clone()),
+<a href=#85 id=85 data-nosnippet>85</a>        leaf_tbs_hash: leaf.and_then(|c| c.tbs_hash.clone()),
+<a href=#86 id=86 data-nosnippet>86</a>        issuer_cn: leaf.and_then(|c| c.issuer_cn.clone()),
+<a href=#87 id=87 data-nosnippet>87</a>        pca_tbs_hash: pca.and_then(|c| c.tbs_hash.clone()),
+<a href=#88 id=88 data-nosnippet>88</a>        original_filename: version.and_then(|v| v.original_file_name.clone()),
+<a href=#89 id=89 data-nosnippet>89</a>        internal_name: version.and_then(|v| v.internal_name.clone()),
+<a href=#90 id=90 data-nosnippet>90</a>        file_description: version.and_then(|v| v.file_description.clone()),
+<a href=#91 id=91 data-nosnippet>91</a>        product_name: version.and_then(|v| v.product_name.clone()),
+<a href=#92 id=92 data-nosnippet>92</a>        file_version: version
+<a href=#93 id=93 data-nosnippet>93</a>            .and_then(|v| v.file_version.as_deref())
+<a href=#94 id=94 data-nosnippet>94</a>            .and_then(parse_flexible_version),
+<a href=#95 id=95 data-nosnippet>95</a>        ..FileIdentityRecord::default()
+<a href=#96 id=96 data-nosnippet>96</a>    }
+<a href=#97 id=97 data-nosnippet>97</a>}
+<a href=#98 id=98 data-nosnippet>98</a>
+<a href=#99 id=99 data-nosnippet>99</a><span class="doccomment">/// The signature the OS checks a program by: its trusted embedded one, or
+<a href=#100 id=100 data-nosnippet>100</a>/// else its first.
+<a href=#101 id=101 data-nosnippet>101</a></span><span class="kw">fn </span>signature_of(id: <span class="kw-2">&amp;</span>FileIdentity) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>SignatureSummary&gt; {
+<a href=#102 id=102 data-nosnippet>102</a>    <span class="kw">let </span>list = id.signatures.computed()<span class="question-mark">?</span>;
+<a href=#103 id=103 data-nosnippet>103</a>    list.iter().find(|s| s.trusted).or_else(|| list.first())
+<a href=#104 id=104 data-nosnippet>104</a>}
+<a href=#105 id=105 data-nosnippet>105</a>
+<a href=#106 id=106 data-nosnippet>106</a><span class="doccomment">/// The certificate a signer rule for `signature` is anchored to: the highest
+<a href=#107 id=107 data-nosnippet>107</a>/// one in the file, or the signer's own if it stands alone. `None` if the OS
+<a href=#108 id=108 data-nosnippet>108</a>/// has no signer rule for the signature, or nothing vouches for it.
+<a href=#109 id=109 data-nosnippet>109</a></span><span class="kw">fn </span>signer_root(signature: <span class="kw-2">&amp;</span>SignatureSummary) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
+<a href=#110 id=110 data-nosnippet>110</a>    <span class="kw">let </span>usable = signature.trusted
+<a href=#111 id=111 data-nosnippet>111</a>        &amp;&amp; signature.os_ci_compatible
+<a href=#112 id=112 data-nosnippet>112</a>        &amp;&amp; <span class="macro">matches!</span>(signature.key_alg, <span class="prelude-val">Some</span>(KeyAlgorithm::Rsa))
+<a href=#113 id=113 data-nosnippet>113</a>        &amp;&amp; signature.key_bits.is_some_and(|b| b &lt;= MAX_SIGNER_BITS);
+<a href=#114 id=114 data-nosnippet>114</a>    <span class="kw">let </span>chain = signature.chain.as_ref().filter(|<span class="kw">_</span>| usable)<span class="question-mark">?</span>;
+<a href=#115 id=115 data-nosnippet>115</a>    chain
+<a href=#116 id=116 data-nosnippet>116</a>        .pca
+<a href=#117 id=117 data-nosnippet>117</a>        .as_ref()
+<a href=#118 id=118 data-nosnippet>118</a>        .or(chain.leaf.as_ref())
+<a href=#119 id=119 data-nosnippet>119</a>        .and_then(|c| c.tbs_hash.clone())
+<a href=#120 id=120 data-nosnippet>120</a>}
+<a href=#121 id=121 data-nosnippet>121</a>
+<a href=#122 id=122 data-nosnippet>122</a><span class="kw">struct </span>Kept {
+<a href=#123 id=123 data-nosnippet>123</a>    record: FileIdentityRecord,
+<a href=#124 id=124 data-nosnippet>124</a>    facts: ObjectFacts,
+<a href=#125 id=125 data-nosnippet>125</a>    <span class="doccomment">/// The facts with the signers inside the file, when it is not known
+<a href=#126 id=126 data-nosnippet>126</a>    /// whether a catalog names more.
+<a href=#127 id=127 data-nosnippet>127</a>    </span>embedded: <span class="prelude-ty">Option</span>&lt;ObjectFacts&gt;,
+<a href=#128 id=128 data-nosnippet>128</a>    <span class="doccomment">/// The signers a signer rule can name, and what it is anchored to.
+<a href=#129 id=129 data-nosnippet>129</a>    </span>signers: Vec&lt;(SignerFact, String)&gt;,
+<a href=#130 id=130 data-nosnippet>130</a>}
+<a href=#131 id=131 data-nosnippet>131</a>
+<a href=#132 id=132 data-nosnippet>132</a><span class="kw">impl </span>Kept {
+<a href=#133 id=133 data-nosnippet>133</a>    <span class="kw">fn </span>new(id: <span class="kw-2">&amp;</span>FileIdentity, record: FileIdentityRecord) -&gt; <span class="self">Self </span>{
+<a href=#134 id=134 data-nosnippet>134</a>        <span class="kw">let </span>facts = <span class="kw">crate</span>::facts::from_identity(id, <span class="kw-2">&amp;</span>VolumeMap::default()).facts;
+<a href=#135 id=135 data-nosnippet>135</a>        <span class="kw">let </span>inside = <span class="kw">crate</span>::facts::embedded_signers(id);
+<a href=#136 id=136 data-nosnippet>136</a>        <span class="kw">let </span>signers = id
+<a href=#137 id=137 data-nosnippet>137</a>            .signatures
+<a href=#138 id=138 data-nosnippet>138</a>            .computed()
+<a href=#139 id=139 data-nosnippet>139</a>            .into_iter()
+<a href=#140 id=140 data-nosnippet>140</a>            .flatten()
+<a href=#141 id=141 data-nosnippet>141</a>            .zip(inside.iter().flatten())
+<a href=#142 id=142 data-nosnippet>142</a>            .filter_map(|(signature, fact)| <span class="prelude-val">Some</span>((fact.clone(), signer_root(signature)<span class="question-mark">?</span>)))
+<a href=#143 id=143 data-nosnippet>143</a>            .collect();
+<a href=#144 id=144 data-nosnippet>144</a>        <span class="kw">let </span>embedded = inside
+<a href=#145 id=145 data-nosnippet>145</a>            .filter(|<span class="kw">_</span>| facts.signers.is_none())
+<a href=#146 id=146 data-nosnippet>146</a>            .map(|signers| with_signers(<span class="kw-2">&amp;</span>facts, signers));
+<a href=#147 id=147 data-nosnippet>147</a>        <span class="self">Self </span>{
+<a href=#148 id=148 data-nosnippet>148</a>            record,
+<a href=#149 id=149 data-nosnippet>149</a>            facts,
+<a href=#150 id=150 data-nosnippet>150</a>            embedded,
+<a href=#151 id=151 data-nosnippet>151</a>            signers,
+<a href=#152 id=152 data-nosnippet>152</a>        }
+<a href=#153 id=153 data-nosnippet>153</a>    }
+<a href=#154 id=154 data-nosnippet>154</a>
+<a href=#155 id=155 data-nosnippet>155</a>    <span class="doccomment">/// The file for a rule that `matches` it. A file can carry signatures of
+<a href=#156 id=156 data-nosnippet>156</a>    /// several publishers, and only those the rule means count for it.
+<a href=#157 id=157 data-nosnippet>157</a>    </span><span class="kw">fn </span>matched(<span class="kw-2">&amp;</span><span class="self">self</span>, matches: <span class="kw">impl </span>Fn(<span class="kw-2">&amp;</span>ObjectFacts) -&gt; bool) -&gt; MatchedFile {
+<a href=#158 id=158 data-nosnippet>158</a>        <span class="kw">let </span>roots: BTreeSet&lt;<span class="kw">_</span>&gt; = <span class="self">self
+<a href=#159 id=159 data-nosnippet>159</a>            </span>.signers
+<a href=#160 id=160 data-nosnippet>160</a>            .iter()
+<a href=#161 id=161 data-nosnippet>161</a>            .filter(|(signer, <span class="kw">_</span>)| matches(<span class="kw-2">&amp;</span>with_signers(<span class="kw-2">&amp;</span><span class="self">self</span>.facts, <span class="macro">vec!</span>[signer.clone()])))
+<a href=#162 id=162 data-nosnippet>162</a>            .map(|(<span class="kw">_</span>, root)| root.clone())
+<a href=#163 id=163 data-nosnippet>163</a>            .collect();
+<a href=#164 id=164 data-nosnippet>164</a>        MatchedFile {
+<a href=#165 id=165 data-nosnippet>165</a>            record: <span class="self">self</span>.record.clone(),
+<a href=#166 id=166 data-nosnippet>166</a>            signer_roots: roots.into_iter().collect(),
+<a href=#167 id=167 data-nosnippet>167</a>        }
+<a href=#168 id=168 data-nosnippet>168</a>    }
+<a href=#169 id=169 data-nosnippet>169</a>}
+<a href=#170 id=170 data-nosnippet>170</a>
+<a href=#171 id=171 data-nosnippet>171</a><span class="kw">fn </span>with_signers(facts: <span class="kw-2">&amp;</span>ObjectFacts, signers: Vec&lt;SignerFact&gt;) -&gt; ObjectFacts {
+<a href=#172 id=172 data-nosnippet>172</a>    <span class="kw">let </span><span class="kw-2">mut </span>facts = facts.clone();
+<a href=#173 id=173 data-nosnippet>173</a>    facts.signers = <span class="prelude-val">Some</span>(signers);
+<a href=#174 id=174 data-nosnippet>174</a>    facts
+<a href=#175 id=175 data-nosnippet>175</a>}
+<a href=#176 id=176 data-nosnippet>176</a>
+<a href=#177 id=177 data-nosnippet>177</a><span class="doccomment">/// Whether `tree` asks only for signers that are there, never for the absence
+<a href=#178 id=178 data-nosnippet>178</a>/// of one, so that knowing some of a file's signers can decide it.
+<a href=#179 id=179 data-nosnippet>179</a></span><span class="kw">fn </span>asks_for_presence(tree: <span class="kw-2">&amp;</span>Match, negated: bool) -&gt; bool {
+<a href=#180 id=180 data-nosnippet>180</a>    <span class="kw">match </span>tree {
+<a href=#181 id=181 data-nosnippet>181</a>        Match::Criterion(c) =&gt; !c.field.is_signer() || (c.operator.is_positive() &amp;&amp; !negated),
+<a href=#182 id=182 data-nosnippet>182</a>        Match::All(children) | Match::Any(children) =&gt; {
+<a href=#183 id=183 data-nosnippet>183</a>            children.iter().all(|c| asks_for_presence(c, negated))
+<a href=#184 id=184 data-nosnippet>184</a>        }
+<a href=#185 id=185 data-nosnippet>185</a>        Match::Not(child) =&gt; asks_for_presence(child, <span class="bool-val">true</span>),
+<a href=#186 id=186 data-nosnippet>186</a>        Match::Ref(<span class="kw">_</span>) =&gt; <span class="bool-val">false</span>,
+<a href=#187 id=187 data-nosnippet>187</a>    }
+<a href=#188 id=188 data-nosnippet>188</a>}
+<a href=#189 id=189 data-nosnippet>189</a>
+<a href=#190 id=190 data-nosnippet>190</a><span class="doccomment">/// What is known about files, kept across restarts: the inventory may take
+<a href=#191 id=191 data-nosnippet>191</a>/// long to find a file again, and an approved program must not be blocked
+<a href=#192 id=192 data-nosnippet>192</a>/// until it does.
+<a href=#193 id=193 data-nosnippet>193</a></span><span class="attr">#[derive(Debug, Default, Serialize, Deserialize)]
+<a href=#194 id=194 data-nosnippet>194</a></span><span class="kw">struct </span>Saved {
+<a href=#195 id=195 data-nosnippet>195</a>    <span class="doccomment">/// Files rules name by content, by that hash. It never changes for a
+<a href=#196 id=196 data-nosnippet>196</a>    /// content, so neither does what is known about it.
+<a href=#197 id=197 data-nosnippet>197</a>    </span>records: BTreeMap&lt;String, FileIdentityRecord&gt;,
+<a href=#198 id=198 data-nosnippet>198</a>    <span class="doccomment">/// Paths of files the OS stopped, which the inventory may not have yet.
+<a href=#199 id=199 data-nosnippet>199</a>    </span>stopped: Vec&lt;String&gt;,
+<a href=#200 id=200 data-nosnippet>200</a>    <span class="doccomment">/// The policy `matches` were found under. Another may trust other roots.
+<a href=#201 id=201 data-nosnippet>201</a>    </span>bundle: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#202 id=202 data-nosnippet>202</a>    <span class="doccomment">/// Files each condition tree matched.
+<a href=#203 id=203 data-nosnippet>203</a>    </span>matches: BTreeMap&lt;String, Vec&lt;MatchedFile&gt;&gt;,
+<a href=#204 id=204 data-nosnippet>204</a>}
+<a href=#205 id=205 data-nosnippet>205</a>
+<a href=#206 id=206 data-nosnippet>206</a><span class="doccomment">/// The files a condition tree was tested on, by content, so that the next
+<a href=#207 id=207 data-nosnippet>207</a>/// compilation goes on with the others.
+<a href=#208 id=208 data-nosnippet>208</a></span><span class="attr">#[derive(Default)]
+<a href=#209 id=209 data-nosnippet>209</a></span><span class="kw">struct </span>Tested {
+<a href=#210 id=210 data-nosnippet>210</a>    done: BTreeSet&lt;String&gt;,
+<a href=#211 id=211 data-nosnippet>211</a>    <span class="doccomment">/// They could not be read. They are tried again when nothing else waits.
+<a href=#212 id=212 data-nosnippet>212</a>    </span>failed: BTreeSet&lt;String&gt;,
+<a href=#213 id=213 data-nosnippet>213</a>}
+<a href=#214 id=214 data-nosnippet>214</a>
+<a href=#215 id=215 data-nosnippet>215</a><span class="doccomment">/// The size and time of a file, which change when it is written.
+<a href=#216 id=216 data-nosnippet>216</a></span><span class="kw">type </span>Stamp = (u64, <span class="prelude-ty">Option</span>&lt;std::time::SystemTime&gt;);
+<a href=#217 id=217 data-nosnippet>217</a>
+<a href=#218 id=218 data-nosnippet>218</a><span class="doccomment">/// Identities already computed, and where they are kept.
+<a href=#219 id=219 data-nosnippet>219</a></span><span class="attr">#[derive(Default)]
+<a href=#220 id=220 data-nosnippet>220</a></span><span class="kw">pub struct </span>FileCache {
+<a href=#221 id=221 data-nosnippet>221</a>    path: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#222 id=222 data-nosnippet>222</a>    inner: Mutex&lt;Cached&gt;,
+<a href=#223 id=223 data-nosnippet>223</a>}
+<a href=#224 id=224 data-nosnippet>224</a>
+<a href=#225 id=225 data-nosnippet>225</a><span class="attr">#[derive(Default)]
+<a href=#226 id=226 data-nosnippet>226</a></span><span class="kw">struct </span>Cached {
+<a href=#227 id=227 data-nosnippet>227</a>    saved: Saved,
+<a href=#228 id=228 data-nosnippet>228</a>    changed: bool,
+<a href=#229 id=229 data-nosnippet>229</a>    <span class="doccomment">/// Identities under the current policy, by content.
+<a href=#230 id=230 data-nosnippet>230</a>    </span>open: BTreeMap&lt;String, Arc&lt;Kept&gt;&gt;,
+<a href=#231 id=231 data-nosnippet>231</a>    <span class="doccomment">/// What a stopped file held when it was last read. `None` if it could not
+<a href=#232 id=232 data-nosnippet>232</a>    /// be identified.
+<a href=#233 id=233 data-nosnippet>233</a>    </span>read: BTreeMap&lt;String, (Stamp, <span class="prelude-ty">Option</span>&lt;String&gt;)&gt;,
+<a href=#234 id=234 data-nosnippet>234</a>    <span class="doccomment">/// What each condition tree was tested on under the current policy.
+<a href=#235 id=235 data-nosnippet>235</a>    </span>tested: BTreeMap&lt;String, Tested&gt;,
+<a href=#236 id=236 data-nosnippet>236</a>}
+<a href=#237 id=237 data-nosnippet>237</a>
+<a href=#238 id=238 data-nosnippet>238</a><span class="kw">impl </span>std::fmt::Debug <span class="kw">for </span>FileCache {
+<a href=#239 id=239 data-nosnippet>239</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>std::fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; std::fmt::Result {
+<a href=#240 id=240 data-nosnippet>240</a>        f.debug_struct(<span class="string">"FileCache"</span>)
+<a href=#241 id=241 data-nosnippet>241</a>            .field(<span class="string">"path"</span>, <span class="kw-2">&amp;</span><span class="self">self</span>.path)
+<a href=#242 id=242 data-nosnippet>242</a>            .finish_non_exhaustive()
+<a href=#243 id=243 data-nosnippet>243</a>    }
+<a href=#244 id=244 data-nosnippet>244</a>}
+<a href=#245 id=245 data-nosnippet>245</a>
+<a href=#246 id=246 data-nosnippet>246</a><span class="kw">impl </span>FileCache {
+<a href=#247 id=247 data-nosnippet>247</a>    <span class="doccomment">/// The cache kept in the file `path`, which only administrators may
+<a href=#248 id=248 data-nosnippet>248</a>    /// write. One that cannot be read starts empty.
+<a href=#249 id=249 data-nosnippet>249</a>    </span><span class="attr">#[must_use]
+<a href=#250 id=250 data-nosnippet>250</a>    </span><span class="kw">pub fn </span>open(path: PathBuf) -&gt; <span class="self">Self </span>{
+<a href=#251 id=251 data-nosnippet>251</a>        <span class="kw">let </span>saved = std::fs::read(<span class="kw-2">&amp;</span>path)
+<a href=#252 id=252 data-nosnippet>252</a>            .ok()
+<a href=#253 id=253 data-nosnippet>253</a>            .and_then(|raw| serde_json::from_slice(<span class="kw-2">&amp;</span>raw).ok())
+<a href=#254 id=254 data-nosnippet>254</a>            .unwrap_or_default();
+<a href=#255 id=255 data-nosnippet>255</a>        <span class="self">Self </span>{
+<a href=#256 id=256 data-nosnippet>256</a>            path: <span class="prelude-val">Some</span>(path),
+<a href=#257 id=257 data-nosnippet>257</a>            inner: Mutex::new(Cached {
+<a href=#258 id=258 data-nosnippet>258</a>                saved,
+<a href=#259 id=259 data-nosnippet>259</a>                ..Cached::default()
+<a href=#260 id=260 data-nosnippet>260</a>            }),
+<a href=#261 id=261 data-nosnippet>261</a>        }
+<a href=#262 id=262 data-nosnippet>262</a>    }
+<a href=#263 id=263 data-nosnippet>263</a>
+<a href=#264 id=264 data-nosnippet>264</a>    <span class="kw">fn </span>lock(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; std::sync::MutexGuard&lt;<span class="lifetime">'_</span>, Cached&gt; {
+<a href=#265 id=265 data-nosnippet>265</a>        <span class="self">self</span>.inner.lock().unwrap_or_else(PoisonError::into_inner)
+<a href=#266 id=266 data-nosnippet>266</a>    }
+<a href=#267 id=267 data-nosnippet>267</a>
+<a href=#268 id=268 data-nosnippet>268</a>    <span class="doccomment">/// Forgets what depends on the policy if `bundle` is another one.
+<a href=#269 id=269 data-nosnippet>269</a>    </span><span class="kw">pub fn </span>for_policy(<span class="kw-2">&amp;</span><span class="self">self</span>, bundle: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) {
+<a href=#270 id=270 data-nosnippet>270</a>        <span class="kw">let </span><span class="kw-2">mut </span>c = <span class="self">self</span>.lock();
+<a href=#271 id=271 data-nosnippet>271</a>        <span class="kw">if </span>c.saved.bundle.as_deref() != bundle {
+<a href=#272 id=272 data-nosnippet>272</a>            c.saved.bundle = bundle.map(str::to_owned);
+<a href=#273 id=273 data-nosnippet>273</a>            c.saved.matches.clear();
+<a href=#274 id=274 data-nosnippet>274</a>            c.open.clear();
+<a href=#275 id=275 data-nosnippet>275</a>            c.tested.clear();
+<a href=#276 id=276 data-nosnippet>276</a>            c.changed = <span class="bool-val">true</span>;
+<a href=#277 id=277 data-nosnippet>277</a>        }
+<a href=#278 id=278 data-nosnippet>278</a>    }
+<a href=#279 id=279 data-nosnippet>279</a>
+<a href=#280 id=280 data-nosnippet>280</a>    <span class="doccomment">/// Notes a file the OS stopped at `path`. Returns whether it is new: a
+<a href=#281 id=281 data-nosnippet>281</a>    /// program that runs all day under an auditing policy is looked at once.
+<a href=#282 id=282 data-nosnippet>282</a>    </span><span class="kw">pub fn </span>saw(<span class="kw-2">&amp;</span><span class="self">self</span>, path: String) -&gt; bool {
+<a href=#283 id=283 data-nosnippet>283</a>        <span class="kw">let </span><span class="kw-2">mut </span>c = <span class="self">self</span>.lock();
+<a href=#284 id=284 data-nosnippet>284</a>        <span class="kw">if </span>c.saved.stopped.contains(<span class="kw-2">&amp;</span>path) {
+<a href=#285 id=285 data-nosnippet>285</a>            <span class="comment">// One that could not be read is worth another look.
+<a href=#286 id=286 data-nosnippet>286</a>            </span><span class="kw">let </span>failed = <span class="macro">matches!</span>(c.read.get(<span class="kw-2">&amp;</span>path), <span class="prelude-val">Some</span>((<span class="kw">_</span>, <span class="prelude-val">None</span>)));
+<a href=#287 id=287 data-nosnippet>287</a>            <span class="kw">if </span>failed {
+<a href=#288 id=288 data-nosnippet>288</a>                c.read.remove(<span class="kw-2">&amp;</span>path);
+<a href=#289 id=289 data-nosnippet>289</a>            }
+<a href=#290 id=290 data-nosnippet>290</a>            <span class="kw">return </span>failed;
+<a href=#291 id=291 data-nosnippet>291</a>        }
+<a href=#292 id=292 data-nosnippet>292</a>        <span class="kw">if </span>c.saved.stopped.len() &gt;= MAX_STOPPED {
+<a href=#293 id=293 data-nosnippet>293</a>            <span class="kw">let </span>oldest = c.saved.stopped.remove(<span class="number">0</span>);
+<a href=#294 id=294 data-nosnippet>294</a>            c.read.remove(<span class="kw-2">&amp;</span>oldest);
+<a href=#295 id=295 data-nosnippet>295</a>        }
+<a href=#296 id=296 data-nosnippet>296</a>        c.saved.stopped.push(path);
+<a href=#297 id=297 data-nosnippet>297</a>        c.changed = <span class="bool-val">true</span>;
+<a href=#298 id=298 data-nosnippet>298</a>        <span class="bool-val">true
+<a href=#299 id=299 data-nosnippet>299</a>    </span>}
+<a href=#300 id=300 data-nosnippet>300</a>
+<a href=#301 id=301 data-nosnippet>301</a>    <span class="doccomment">/// Writes what changed.
+<a href=#302 id=302 data-nosnippet>302</a>    </span><span class="kw">pub fn </span>save(<span class="kw-2">&amp;</span><span class="self">self</span>) {
+<a href=#303 id=303 data-nosnippet>303</a>        <span class="kw">let </span><span class="kw-2">mut </span>c = <span class="self">self</span>.lock();
+<a href=#304 id=304 data-nosnippet>304</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(path) = <span class="self">self</span>.path.as_ref().filter(|<span class="kw">_</span>| c.changed) <span class="kw">else </span>{
+<a href=#305 id=305 data-nosnippet>305</a>            <span class="kw">return</span>;
+<a href=#306 id=306 data-nosnippet>306</a>        };
+<a href=#307 id=307 data-nosnippet>307</a>        <span class="kw">let </span>result = serde_json::to_vec(<span class="kw-2">&amp;</span>c.saved)
+<a href=#308 id=308 data-nosnippet>308</a>            .map_err(|e| e.to_string())
+<a href=#309 id=309 data-nosnippet>309</a>            .and_then(|raw| {
+<a href=#310 id=310 data-nosnippet>310</a>                <span class="kw">crate</span>::native::rollback::atomic_write(path, <span class="kw-2">&amp;</span>raw).map_err(|e| e.to_string())
+<a href=#311 id=311 data-nosnippet>311</a>            });
+<a href=#312 id=312 data-nosnippet>312</a>        <span class="kw">match </span>result {
+<a href=#313 id=313 data-nosnippet>313</a>            <span class="prelude-val">Ok</span>(()) =&gt; c.changed = <span class="bool-val">false</span>,
+<a href=#314 id=314 data-nosnippet>314</a>            <span class="prelude-val">Err</span>(error) =&gt; <span class="macro">tracing::warn!</span>(%error, <span class="string">"cannot save the known files"</span>),
+<a href=#315 id=315 data-nosnippet>315</a>        }
+<a href=#316 id=316 data-nosnippet>316</a>    }
+<a href=#317 id=317 data-nosnippet>317</a>}
+<a href=#318 id=318 data-nosnippet>318</a>
+<a href=#319 id=319 data-nosnippet>319</a><span class="doccomment">/// The files of this device.
+<a href=#320 id=320 data-nosnippet>320</a></span><span class="kw">pub struct </span>DeviceFiles&lt;<span class="lifetime">'a</span>&gt; {
+<a href=#321 id=321 data-nosnippet>321</a>    inventory: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>InventoryFiles,
+<a href=#322 id=322 data-nosnippet>322</a>    identifier: <span class="kw-2">&amp;</span><span class="lifetime">'a </span><span class="kw">dyn </span>FileIdentifier,
+<a href=#323 id=323 data-nosnippet>323</a>    cases: BTreeMap&lt;CaseSensitivityFamily, bool&gt;,
+<a href=#324 id=324 data-nosnippet>324</a>    cache: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>FileCache,
+<a href=#325 id=325 data-nosnippet>325</a>    work: Mutex&lt;Work&gt;,
+<a href=#326 id=326 data-nosnippet>326</a>    <span class="doccomment">/// Where each content is, read from the inventory once.
+<a href=#327 id=327 data-nosnippet>327</a>    </span>paths: OnceLock&lt;BTreeMap&lt;String, String&gt;&gt;,
+<a href=#328 id=328 data-nosnippet>328</a>    <span class="doccomment">/// The files the OS stopped, read once.
+<a href=#329 id=329 data-nosnippet>329</a>    </span>stopped: OnceLock&lt;Vec&lt;Arc&lt;Kept&gt;&gt;&gt;,
+<a href=#330 id=330 data-nosnippet>330</a>}
+<a href=#331 id=331 data-nosnippet>331</a>
+<a href=#332 id=332 data-nosnippet>332</a><span class="doccomment">/// What this compilation has done so far.
+<a href=#333 id=333 data-nosnippet>333</a></span><span class="attr">#[derive(Default)]
+<a href=#334 id=334 data-nosnippet>334</a></span><span class="kw">struct </span>Work {
+<a href=#335 id=335 data-nosnippet>335</a>    opened: usize,
+<a href=#336 id=336 data-nosnippet>336</a>    <span class="doccomment">/// Files were left for the next one.
+<a href=#337 id=337 data-nosnippet>337</a>    </span>more: bool,
+<a href=#338 id=338 data-nosnippet>338</a>}
+<a href=#339 id=339 data-nosnippet>339</a>
+<a href=#340 id=340 data-nosnippet>340</a><span class="doccomment">/// Why a file has no identity.
+<a href=#341 id=341 data-nosnippet>341</a></span><span class="kw">enum </span>Unread {
+<a href=#342 id=342 data-nosnippet>342</a>    <span class="doccomment">/// This compilation opened enough files.
+<a href=#343 id=343 data-nosnippet>343</a>    </span>Later,
+<a href=#344 id=344 data-nosnippet>344</a>    <span class="doccomment">/// It is gone, or not the file it was, or cannot be read.
+<a href=#345 id=345 data-nosnippet>345</a>    </span>Failed,
+<a href=#346 id=346 data-nosnippet>346</a>}
+<a href=#347 id=347 data-nosnippet>347</a>
+<a href=#348 id=348 data-nosnippet>348</a><span class="kw">impl </span>std::fmt::Debug <span class="kw">for </span>DeviceFiles&lt;<span class="lifetime">'_</span>&gt; {
+<a href=#349 id=349 data-nosnippet>349</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>std::fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; std::fmt::Result {
+<a href=#350 id=350 data-nosnippet>350</a>        f.debug_struct(<span class="string">"DeviceFiles"</span>).finish_non_exhaustive()
+<a href=#351 id=351 data-nosnippet>351</a>    }
+<a href=#352 id=352 data-nosnippet>352</a>}
+<a href=#353 id=353 data-nosnippet>353</a>
+<a href=#354 id=354 data-nosnippet>354</a><span class="kw">impl</span>&lt;<span class="lifetime">'a</span>&gt; DeviceFiles&lt;<span class="lifetime">'a</span>&gt; {
+<a href=#355 id=355 data-nosnippet>355</a>    <span class="doccomment">/// The files `inventory` lists, opened with `identifier` where the
+<a href=#356 id=356 data-nosnippet>356</a>    /// inventory does not say enough.
+<a href=#357 id=357 data-nosnippet>357</a>    </span><span class="attr">#[must_use]
+<a href=#358 id=358 data-nosnippet>358</a>    </span><span class="kw">pub fn </span>new(
+<a href=#359 id=359 data-nosnippet>359</a>        inventory: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>InventoryFiles,
+<a href=#360 id=360 data-nosnippet>360</a>        identifier: <span class="kw-2">&amp;</span><span class="lifetime">'a </span><span class="kw">dyn </span>FileIdentifier,
+<a href=#361 id=361 data-nosnippet>361</a>        cases: BTreeMap&lt;CaseSensitivityFamily, bool&gt;,
+<a href=#362 id=362 data-nosnippet>362</a>        cache: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>FileCache,
+<a href=#363 id=363 data-nosnippet>363</a>    ) -&gt; <span class="self">Self </span>{
+<a href=#364 id=364 data-nosnippet>364</a>        <span class="self">Self </span>{
+<a href=#365 id=365 data-nosnippet>365</a>            inventory,
+<a href=#366 id=366 data-nosnippet>366</a>            identifier,
+<a href=#367 id=367 data-nosnippet>367</a>            cases,
+<a href=#368 id=368 data-nosnippet>368</a>            cache,
+<a href=#369 id=369 data-nosnippet>369</a>            work: Mutex::default(),
+<a href=#370 id=370 data-nosnippet>370</a>            paths: OnceLock::new(),
+<a href=#371 id=371 data-nosnippet>371</a>            stopped: OnceLock::new(),
+<a href=#372 id=372 data-nosnippet>372</a>        }
+<a href=#373 id=373 data-nosnippet>373</a>    }
+<a href=#374 id=374 data-nosnippet>374</a>
+<a href=#375 id=375 data-nosnippet>375</a>    <span class="kw">fn </span>work(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; std::sync::MutexGuard&lt;<span class="lifetime">'_</span>, Work&gt; {
+<a href=#376 id=376 data-nosnippet>376</a>        <span class="self">self</span>.work.lock().unwrap_or_else(PoisonError::into_inner)
+<a href=#377 id=377 data-nosnippet>377</a>    }
+<a href=#378 id=378 data-nosnippet>378</a>
+<a href=#379 id=379 data-nosnippet>379</a>    <span class="doccomment">/// The file at `path`, whose content should have the hash `expected`.
+<a href=#380 id=380 data-nosnippet>380</a>    </span><span class="kw">fn </span>open(<span class="kw-2">&amp;</span><span class="self">self</span>, path: <span class="kw-2">&amp;</span>str, expected: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;Arc&lt;Kept&gt;, Unread&gt; {
+<a href=#381 id=381 data-nosnippet>381</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(kept) = expected.and_then(|h| <span class="self">self</span>.cache.lock().open.get(h).cloned()) {
+<a href=#382 id=382 data-nosnippet>382</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(kept);
+<a href=#383 id=383 data-nosnippet>383</a>        }
+<a href=#384 id=384 data-nosnippet>384</a>        {
+<a href=#385 id=385 data-nosnippet>385</a>            <span class="kw">let </span><span class="kw-2">mut </span>work = <span class="self">self</span>.work();
+<a href=#386 id=386 data-nosnippet>386</a>            <span class="kw">if </span>work.opened &gt;= MAX_OPENED {
+<a href=#387 id=387 data-nosnippet>387</a>                work.more = <span class="bool-val">true</span>;
+<a href=#388 id=388 data-nosnippet>388</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(Unread::Later);
+<a href=#389 id=389 data-nosnippet>389</a>            }
+<a href=#390 id=390 data-nosnippet>390</a>            work.opened += <span class="number">1</span>;
+<a href=#391 id=391 data-nosnippet>391</a>        }
+<a href=#392 id=392 data-nosnippet>392</a>        <span class="kw">let </span>tiers = [Tier::Classify, Tier::Hash, Tier::Trust, Tier::Deep]
+<a href=#393 id=393 data-nosnippet>393</a>            .into_iter()
+<a href=#394 id=394 data-nosnippet>394</a>            .fold(Tiers::only(Tier::Stat), |t, x| t.union(Tiers::only(x)));
+<a href=#395 id=395 data-nosnippet>395</a>        <span class="kw">let </span>id = <span class="self">self
+<a href=#396 id=396 data-nosnippet>396</a>            </span>.identifier
+<a href=#397 id=397 data-nosnippet>397</a>            .identify(path, tiers, <span class="kw-2">&amp;</span>AdminSids::default())
+<a href=#398 id=398 data-nosnippet>398</a>            .ok_or(Unread::Failed)<span class="question-mark">?</span>;
+<a href=#399 id=399 data-nosnippet>399</a>        <span class="kw">let </span>record = record_of(<span class="kw-2">&amp;</span>id);
+<a href=#400 id=400 data-nosnippet>400</a>        <span class="kw">let </span>sha256 = record
+<a href=#401 id=401 data-nosnippet>401</a>            .flat_sha256
+<a href=#402 id=402 data-nosnippet>402</a>            .as_ref()
+<a href=#403 id=403 data-nosnippet>403</a>            .ok_or(Unread::Failed)<span class="question-mark">?
+<a href=#404 id=404 data-nosnippet>404</a>            </span>.to_ascii_lowercase();
+<a href=#405 id=405 data-nosnippet>405</a>        <span class="comment">// The file changed since the inventory read it.
+<a href=#406 id=406 data-nosnippet>406</a>        </span><span class="kw">if </span>expected.is_some_and(|h| h != sha256) {
+<a href=#407 id=407 data-nosnippet>407</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(Unread::Failed);
+<a href=#408 id=408 data-nosnippet>408</a>        }
+<a href=#409 id=409 data-nosnippet>409</a>        <span class="kw">let </span>kept = Arc::new(Kept::new(<span class="kw-2">&amp;</span>id, record));
+<a href=#410 id=410 data-nosnippet>410</a>        <span class="kw">let </span><span class="kw-2">mut </span>cache = <span class="self">self</span>.cache.lock();
+<a href=#411 id=411 data-nosnippet>411</a>        <span class="kw">if </span>cache.open.len() &gt;= MAX_KEPT {
+<a href=#412 id=412 data-nosnippet>412</a>            cache.open.clear();
+<a href=#413 id=413 data-nosnippet>413</a>        }
+<a href=#414 id=414 data-nosnippet>414</a>        cache.open.insert(sha256, Arc::clone(<span class="kw-2">&amp;</span>kept));
+<a href=#415 id=415 data-nosnippet>415</a>        <span class="prelude-val">Ok</span>(kept)
+<a href=#416 id=416 data-nosnippet>416</a>    }
+<a href=#417 id=417 data-nosnippet>417</a>
+<a href=#418 id=418 data-nosnippet>418</a>    <span class="doccomment">/// Files the OS stopped that are still there. One that did not change is
+<a href=#419 id=419 data-nosnippet>419</a>    /// not read again.
+<a href=#420 id=420 data-nosnippet>420</a>    </span><span class="kw">fn </span>stopped(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>[Arc&lt;Kept&gt;] {
+<a href=#421 id=421 data-nosnippet>421</a>        <span class="self">self</span>.stopped.get_or_init(|| {
+<a href=#422 id=422 data-nosnippet>422</a>            <span class="kw">let </span>paths = <span class="self">self</span>.cache.lock().saved.stopped.clone();
+<a href=#423 id=423 data-nosnippet>423</a>            <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
+<a href=#424 id=424 data-nosnippet>424</a>            <span class="kw">for </span>path <span class="kw">in </span>paths {
+<a href=#425 id=425 data-nosnippet>425</a>                <span class="kw">let </span><span class="prelude-val">Ok</span>(meta) = std::fs::metadata(<span class="kw-2">&amp;</span>path) <span class="kw">else </span>{
+<a href=#426 id=426 data-nosnippet>426</a>                    <span class="kw">continue</span>;
+<a href=#427 id=427 data-nosnippet>427</a>                };
+<a href=#428 id=428 data-nosnippet>428</a>                <span class="kw">let </span>stamp = (meta.len(), meta.modified().ok());
+<a href=#429 id=429 data-nosnippet>429</a>                <span class="kw">let </span>known = <span class="self">self
+<a href=#430 id=430 data-nosnippet>430</a>                    </span>.cache
+<a href=#431 id=431 data-nosnippet>431</a>                    .lock()
+<a href=#432 id=432 data-nosnippet>432</a>                    .read
+<a href=#433 id=433 data-nosnippet>433</a>                    .get(<span class="kw-2">&amp;</span>path)
+<a href=#434 id=434 data-nosnippet>434</a>                    .filter(|(s, <span class="kw">_</span>)| <span class="kw-2">*</span>s == stamp)
+<a href=#435 id=435 data-nosnippet>435</a>                    .map(|(<span class="kw">_</span>, sha256)| sha256.clone());
+<a href=#436 id=436 data-nosnippet>436</a>                <span class="kw">if </span>known == <span class="prelude-val">Some</span>(<span class="prelude-val">None</span>) {
+<a href=#437 id=437 data-nosnippet>437</a>                    <span class="kw">continue</span>;
+<a href=#438 id=438 data-nosnippet>438</a>                }
+<a href=#439 id=439 data-nosnippet>439</a>                <span class="kw">let </span>read = <span class="kw">match </span><span class="self">self</span>.open(<span class="kw-2">&amp;</span>path, known.flatten().as_deref()) {
+<a href=#440 id=440 data-nosnippet>440</a>                    <span class="prelude-val">Ok</span>(kept) =&gt; {
+<a href=#441 id=441 data-nosnippet>441</a>                        <span class="kw">let </span>sha256 = kept.record.flat_sha256.as_ref();
+<a href=#442 id=442 data-nosnippet>442</a>                        <span class="kw">let </span>sha256 = sha256.map(|h| h.to_ascii_lowercase());
+<a href=#443 id=443 data-nosnippet>443</a>                        out.push(kept);
+<a href=#444 id=444 data-nosnippet>444</a>                        sha256
+<a href=#445 id=445 data-nosnippet>445</a>                    }
+<a href=#446 id=446 data-nosnippet>446</a>                    <span class="prelude-val">Err</span>(Unread::Failed) =&gt; <span class="prelude-val">None</span>,
+<a href=#447 id=447 data-nosnippet>447</a>                    <span class="prelude-val">Err</span>(Unread::Later) =&gt; <span class="kw">break</span>,
+<a href=#448 id=448 data-nosnippet>448</a>                };
+<a href=#449 id=449 data-nosnippet>449</a>                <span class="self">self</span>.cache.lock().read.insert(path, (stamp, read));
+<a href=#450 id=450 data-nosnippet>450</a>            }
+<a href=#451 id=451 data-nosnippet>451</a>            out
+<a href=#452 id=452 data-nosnippet>452</a>        })
+<a href=#453 id=453 data-nosnippet>453</a>    }
+<a href=#454 id=454 data-nosnippet>454</a>
+<a href=#455 id=455 data-nosnippet>455</a>    <span class="doccomment">/// The inventory's files that `hint` says may match and that the tree
+<a href=#456 id=456 data-nosnippet>456</a>    /// `key` was not tested on yet, as far as this compilation gets.
+<a href=#457 id=457 data-nosnippet>457</a>    </span><span class="kw">fn </span>untested(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>str, hint: <span class="kw-2">&amp;</span>Hint) -&gt; Vec&lt;Arc&lt;Kept&gt;&gt; {
+<a href=#458 id=458 data-nosnippet>458</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
+<a href=#459 id=459 data-nosnippet>459</a>        <span class="kw">for </span>again <span class="kw">in </span>[<span class="bool-val">false</span>, <span class="bool-val">true</span>] {
+<a href=#460 id=460 data-nosnippet>460</a>            <span class="comment">// One more than fits, to learn that there are more. Files that
+<a href=#461 id=461 data-nosnippet>461</a>            // failed before are no reason for another round.
+<a href=#462 id=462 data-nosnippet>462</a>            </span><span class="kw">let </span>left = MAX_OPENED.saturating_sub(<span class="self">self</span>.work().opened);
+<a href=#463 id=463 data-nosnippet>463</a>            <span class="kw">let </span>most = <span class="kw">if </span>again { left } <span class="kw">else </span>{ left + <span class="number">1 </span>};
+<a href=#464 id=464 data-nosnippet>464</a>            <span class="kw">let </span>candidates = {
+<a href=#465 id=465 data-nosnippet>465</a>                <span class="kw">let </span>cache = <span class="self">self</span>.cache.lock();
+<a href=#466 id=466 data-nosnippet>466</a>                <span class="kw">let </span>tested = cache.tested.get(key);
+<a href=#467 id=467 data-nosnippet>467</a>                <span class="self">self</span>.inventory.candidates(most, |s| {
+<a href=#468 id=468 data-nosnippet>468</a>                    <span class="kw">let </span><span class="prelude-val">Some</span>(sha256) = s.sha256.as_deref().map(str::to_ascii_lowercase) <span class="kw">else </span>{
+<a href=#469 id=469 data-nosnippet>469</a>                        <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#470 id=470 data-nosnippet>470</a>                    };
+<a href=#471 id=471 data-nosnippet>471</a>                    <span class="kw">let </span>failed = tested.is_some_and(|t| t.failed.contains(<span class="kw-2">&amp;</span>sha256));
+<a href=#472 id=472 data-nosnippet>472</a>                    <span class="kw">let </span>done = tested.is_some_and(|t| t.done.contains(<span class="kw-2">&amp;</span>sha256));
+<a href=#473 id=473 data-nosnippet>473</a>                    failed == again &amp;&amp; !done &amp;&amp; hint.may_match(s)
+<a href=#474 id=474 data-nosnippet>474</a>                })
+<a href=#475 id=475 data-nosnippet>475</a>            };
+<a href=#476 id=476 data-nosnippet>476</a>            <span class="kw">for </span>(path, sha256) <span class="kw">in </span>candidates {
+<a href=#477 id=477 data-nosnippet>477</a>                <span class="kw">let </span>opened = <span class="self">self</span>.open(<span class="kw-2">&amp;</span>path, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>sha256));
+<a href=#478 id=478 data-nosnippet>478</a>                <span class="kw">let </span><span class="kw-2">mut </span>cache = <span class="self">self</span>.cache.lock();
+<a href=#479 id=479 data-nosnippet>479</a>                <span class="kw">let </span>tested = cache.tested.entry(key.to_owned()).or_default();
+<a href=#480 id=480 data-nosnippet>480</a>                <span class="kw">match </span>opened {
+<a href=#481 id=481 data-nosnippet>481</a>                    <span class="prelude-val">Ok</span>(kept) =&gt; {
+<a href=#482 id=482 data-nosnippet>482</a>                        tested.failed.remove(<span class="kw-2">&amp;</span>sha256);
+<a href=#483 id=483 data-nosnippet>483</a>                        tested.done.insert(sha256);
+<a href=#484 id=484 data-nosnippet>484</a>                        out.push(kept);
+<a href=#485 id=485 data-nosnippet>485</a>                    }
+<a href=#486 id=486 data-nosnippet>486</a>                    <span class="prelude-val">Err</span>(Unread::Failed) =&gt; {
+<a href=#487 id=487 data-nosnippet>487</a>                        tested.failed.insert(sha256);
+<a href=#488 id=488 data-nosnippet>488</a>                    }
+<a href=#489 id=489 data-nosnippet>489</a>                    <span class="prelude-val">Err</span>(Unread::Later) =&gt; <span class="kw">break</span>,
+<a href=#490 id=490 data-nosnippet>490</a>                }
+<a href=#491 id=491 data-nosnippet>491</a>            }
+<a href=#492 id=492 data-nosnippet>492</a>        }
+<a href=#493 id=493 data-nosnippet>493</a>        out
+<a href=#494 id=494 data-nosnippet>494</a>    }
+<a href=#495 id=495 data-nosnippet>495</a>}
+<a href=#496 id=496 data-nosnippet>496</a>
+<a href=#497 id=497 data-nosnippet>497</a><span class="kw">impl </span>FileResolver <span class="kw">for </span>DeviceFiles&lt;<span class="lifetime">'_</span>&gt; {
+<a href=#498 id=498 data-nosnippet>498</a>    <span class="kw">fn </span>by_content(<span class="kw-2">&amp;</span><span class="self">self</span>, sha256: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;FileIdentityRecord&gt; {
+<a href=#499 id=499 data-nosnippet>499</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(record) = <span class="self">self</span>.cache.lock().saved.records.get(sha256) {
+<a href=#500 id=500 data-nosnippet>500</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(record.clone());
+<a href=#501 id=501 data-nosnippet>501</a>        }
+<a href=#502 id=502 data-nosnippet>502</a>        <span class="kw">let </span>paths = <span class="self">self</span>.paths.get_or_init(|| <span class="self">self</span>.inventory.content_paths());
+<a href=#503 id=503 data-nosnippet>503</a>        <span class="kw">let </span>kept = paths
+<a href=#504 id=504 data-nosnippet>504</a>            .get(sha256)
+<a href=#505 id=505 data-nosnippet>505</a>            .and_then(|path| <span class="self">self</span>.open(path, <span class="prelude-val">Some</span>(sha256)).ok())
+<a href=#506 id=506 data-nosnippet>506</a>            .or_else(|| {
+<a href=#507 id=507 data-nosnippet>507</a>                <span class="kw">let </span>found = |k: &amp;&amp;Arc&lt;Kept&gt;| {
+<a href=#508 id=508 data-nosnippet>508</a>                    <span class="kw">let </span>content = k.record.flat_sha256.as_deref();
+<a href=#509 id=509 data-nosnippet>509</a>                    content.is_some_and(|h| h.eq_ignore_ascii_case(sha256))
+<a href=#510 id=510 data-nosnippet>510</a>                };
+<a href=#511 id=511 data-nosnippet>511</a>                <span class="self">self</span>.stopped().iter().find(found).cloned()
+<a href=#512 id=512 data-nosnippet>512</a>            })<span class="question-mark">?</span>;
+<a href=#513 id=513 data-nosnippet>513</a>        <span class="kw">let </span><span class="kw-2">mut </span>cache = <span class="self">self</span>.cache.lock();
+<a href=#514 id=514 data-nosnippet>514</a>        <span class="kw">if </span>cache.saved.records.len() &gt;= MAX_KEPT {
+<a href=#515 id=515 data-nosnippet>515</a>            cache.saved.records.clear();
+<a href=#516 id=516 data-nosnippet>516</a>        }
+<a href=#517 id=517 data-nosnippet>517</a>        cache
+<a href=#518 id=518 data-nosnippet>518</a>            .saved
+<a href=#519 id=519 data-nosnippet>519</a>            .records
+<a href=#520 id=520 data-nosnippet>520</a>            .insert(sha256.to_owned(), kept.record.clone());
+<a href=#521 id=521 data-nosnippet>521</a>        cache.changed = <span class="bool-val">true</span>;
+<a href=#522 id=522 data-nosnippet>522</a>        <span class="prelude-val">Some</span>(kept.record.clone())
+<a href=#523 id=523 data-nosnippet>523</a>    }
+<a href=#524 id=524 data-nosnippet>524</a>
+<a href=#525 id=525 data-nosnippet>525</a>    <span class="kw">fn </span>matching(<span class="kw-2">&amp;</span><span class="self">self</span>, action: ActionKind, tree: <span class="kw-2">&amp;</span>Match) -&gt; Matches {
+<a href=#526 id=526 data-nosnippet>526</a>        <span class="kw">let </span><span class="prelude-val">Ok</span>(compiled) = CompiledMatch::compile_with_case_defaults(tree, <span class="kw-2">&amp;</span><span class="self">self</span>.cases) <span class="kw">else </span>{
+<a href=#527 id=527 data-nosnippet>527</a>            <span class="kw">return </span>Matches::default();
+<a href=#528 id=528 data-nosnippet>528</a>        };
+<a href=#529 id=529 data-nosnippet>529</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(hint) = Hint::of(tree) <span class="kw">else </span>{
+<a href=#530 id=530 data-nosnippet>530</a>            <span class="kw">return </span>Matches::default();
+<a href=#531 id=531 data-nosnippet>531</a>        };
+<a href=#532 id=532 data-nosnippet>532</a>        <span class="kw">let </span>variables = PathVariables::default();
+<a href=#533 id=533 data-nosnippet>533</a>        <span class="kw">let </span>context = EvaluationContext::default();
+<a href=#534 id=534 data-nosnippet>534</a>        <span class="kw">let </span>eval = EvalContext {
+<a href=#535 id=535 data-nosnippet>535</a>            action,
+<a href=#536 id=536 data-nosnippet>536</a>            variables: <span class="kw-2">&amp;</span>variables,
+<a href=#537 id=537 data-nosnippet>537</a>            context: <span class="kw-2">&amp;</span>context,
+<a href=#538 id=538 data-nosnippet>538</a>        };
+<a href=#539 id=539 data-nosnippet>539</a>        <span class="kw">let </span>matches = |facts: <span class="kw-2">&amp;</span>ObjectFacts| compiled.eval(facts, <span class="kw-2">&amp;</span>eval).matches();
+<a href=#540 id=540 data-nosnippet>540</a>        <span class="kw">let </span>presence = asks_for_presence(tree, <span class="bool-val">false</span>);
+<a href=#541 id=541 data-nosnippet>541</a>        <span class="kw">let </span>key = <span class="macro">format!</span>(
+<a href=#542 id=542 data-nosnippet>542</a>            <span class="string">"{action:?} {}"</span>,
+<a href=#543 id=543 data-nosnippet>543</a>            serde_json::to_string(tree).unwrap_or_default()
+<a href=#544 id=544 data-nosnippet>544</a>        );
+<a href=#545 id=545 data-nosnippet>545</a>        <span class="comment">// What the OS stopped first: someone is waiting for it.
+<a href=#546 id=546 data-nosnippet>546</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>files = <span class="self">self</span>.stopped().to_vec();
+<a href=#547 id=547 data-nosnippet>547</a>        files.extend(<span class="self">self</span>.untested(<span class="kw-2">&amp;</span>key, <span class="kw-2">&amp;</span>hint));
+<a href=#548 id=548 data-nosnippet>548</a>        <span class="kw">let </span>found = files.iter().filter(|k| {
+<a href=#549 id=549 data-nosnippet>549</a>            <span class="kw">let </span>embedded = k.embedded.as_ref().filter(|<span class="kw">_</span>| presence);
+<a href=#550 id=550 data-nosnippet>550</a>            matches(embedded.unwrap_or(<span class="kw-2">&amp;</span>k.facts))
+<a href=#551 id=551 data-nosnippet>551</a>        });
+<a href=#552 id=552 data-nosnippet>552</a>
+<a href=#553 id=553 data-nosnippet>553</a>        <span class="comment">// A file matched before still counts when it is gone: the rule means
+<a href=#554 id=554 data-nosnippet>554</a>        // every file like it, and the next one may be on its way.
+<a href=#555 id=555 data-nosnippet>555</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>cache = <span class="self">self</span>.cache.lock();
+<a href=#556 id=556 data-nosnippet>556</a>        <span class="kw">let </span>known = cache.saved.matches.entry(key).or_default();
+<a href=#557 id=557 data-nosnippet>557</a>        <span class="kw">let </span>before = known.len();
+<a href=#558 id=558 data-nosnippet>558</a>        <span class="kw">let </span><span class="kw-2">mut </span>contents: BTreeSet&lt;<span class="kw">_</span>&gt; =
+<a href=#559 id=559 data-nosnippet>559</a>            known.iter().map(|k| k.record.flat_sha256.clone()).collect();
+<a href=#560 id=560 data-nosnippet>560</a>        <span class="kw">let </span><span class="kw-2">mut </span>capped = <span class="bool-val">false</span>;
+<a href=#561 id=561 data-nosnippet>561</a>        <span class="kw">for </span>file <span class="kw">in </span>found {
+<a href=#562 id=562 data-nosnippet>562</a>            <span class="kw">if </span>contents.contains(<span class="kw-2">&amp;</span>file.record.flat_sha256) {
+<a href=#563 id=563 data-nosnippet>563</a>                <span class="kw">continue</span>;
+<a href=#564 id=564 data-nosnippet>564</a>            }
+<a href=#565 id=565 data-nosnippet>565</a>            <span class="kw">if </span>known.len() &gt;= MAX_MATCHES {
+<a href=#566 id=566 data-nosnippet>566</a>                capped = <span class="bool-val">true</span>;
+<a href=#567 id=567 data-nosnippet>567</a>                <span class="kw">break</span>;
+<a href=#568 id=568 data-nosnippet>568</a>            }
+<a href=#569 id=569 data-nosnippet>569</a>            contents.insert(file.record.flat_sha256.clone());
+<a href=#570 id=570 data-nosnippet>570</a>            known.push(file.matched(matches));
+<a href=#571 id=571 data-nosnippet>571</a>        }
+<a href=#572 id=572 data-nosnippet>572</a>        <span class="kw">let </span>files = known.clone();
+<a href=#573 id=573 data-nosnippet>573</a>        cache.changed |= files.len() != before;
+<a href=#574 id=574 data-nosnippet>574</a>        Matches { files, capped }
+<a href=#575 id=575 data-nosnippet>575</a>    }
+<a href=#576 id=576 data-nosnippet>576</a>
+<a href=#577 id=577 data-nosnippet>577</a>    <span class="kw">fn </span>is_complete(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; bool {
+<a href=#578 id=578 data-nosnippet>578</a>        !<span class="self">self</span>.work().more
+<a href=#579 id=579 data-nosnippet>579</a>    }
+<a href=#580 id=580 data-nosnippet>580</a>}
+<a href=#581 id=581 data-nosnippet>581</a>
+<a href=#582 id=582 data-nosnippet>582</a><span class="doccomment">/// A condition the inventory's summary can test, to skip files that cannot
+<a href=#583 id=583 data-nosnippet>583</a>/// match without opening them.
+<a href=#584 id=584 data-nosnippet>584</a></span><span class="kw">struct </span>Hint {
+<a href=#585 id=585 data-nosnippet>585</a>    field: Field,
+<a href=#586 id=586 data-nosnippet>586</a>    values: Vec&lt;String&gt;,
+<a href=#587 id=587 data-nosnippet>587</a>}
+<a href=#588 id=588 data-nosnippet>588</a>
+<a href=#589 id=589 data-nosnippet>589</a><span class="kw">impl </span>Hint {
+<a href=#590 id=590 data-nosnippet>590</a>    <span class="doccomment">/// `None` if `tree` has no such condition: every file would have to be
+<a href=#591 id=591 data-nosnippet>591</a>    /// opened.
+<a href=#592 id=592 data-nosnippet>592</a>    </span><span class="kw">fn </span>of(tree: <span class="kw-2">&amp;</span>Match) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#593 id=593 data-nosnippet>593</a>        <span class="kw">match </span>tree {
+<a href=#594 id=594 data-nosnippet>594</a>            Match::Criterion(c)
+<a href=#595 id=595 data-nosnippet>595</a>                <span class="kw">if </span>c.operator == Operator::Equals
+<a href=#596 id=596 data-nosnippet>596</a>                    &amp;&amp; <span class="macro">matches!</span>(
+<a href=#597 id=597 data-nosnippet>597</a>                        c.field,
+<a href=#598 id=598 data-nosnippet>598</a>                        Field::SignerPublisher
+<a href=#599 id=599 data-nosnippet>599</a>                            | Field::MetaProductName
+<a href=#600 id=600 data-nosnippet>600</a>                            | Field::MetaOriginalFilename
+<a href=#601 id=601 data-nosnippet>601</a>                            | Field::HashAuthenticodeSha256
+<a href=#602 id=602 data-nosnippet>602</a>                    ) =&gt;
+<a href=#603 id=603 data-nosnippet>603</a>            {
+<a href=#604 id=604 data-nosnippet>604</a>                <span class="prelude-val">Some</span>(<span class="self">Self </span>{
+<a href=#605 id=605 data-nosnippet>605</a>                    field: c.field,
+<a href=#606 id=606 data-nosnippet>606</a>                    values: c.values.clone(),
+<a href=#607 id=607 data-nosnippet>607</a>                })
+<a href=#608 id=608 data-nosnippet>608</a>            }
+<a href=#609 id=609 data-nosnippet>609</a>            Match::All(children) =&gt; children.iter().find_map(<span class="self">Self</span>::of),
+<a href=#610 id=610 data-nosnippet>610</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#611 id=611 data-nosnippet>611</a>        }
+<a href=#612 id=612 data-nosnippet>612</a>    }
+<a href=#613 id=613 data-nosnippet>613</a>
+<a href=#614 id=614 data-nosnippet>614</a>    <span class="kw">fn </span>may_match(<span class="kw-2">&amp;</span><span class="self">self</span>, s: <span class="kw-2">&amp;</span>IdentitySummary) -&gt; bool {
+<a href=#615 id=615 data-nosnippet>615</a>        <span class="kw">if </span><span class="self">self</span>.field == Field::SignerPublisher {
+<a href=#616 id=616 data-nosnippet>616</a>            <span class="comment">// A file can carry signatures of several publishers.
+<a href=#617 id=617 data-nosnippet>617</a>            </span><span class="kw">return </span>s.signer.iter().chain(<span class="kw-2">&amp;</span>s.publishers).any(|p| <span class="self">self</span>.has(p));
+<a href=#618 id=618 data-nosnippet>618</a>        }
+<a href=#619 id=619 data-nosnippet>619</a>        <span class="kw">let </span>fact = <span class="kw">match </span><span class="self">self</span>.field {
+<a href=#620 id=620 data-nosnippet>620</a>            Field::MetaProductName =&gt; <span class="kw-2">&amp;</span>s.product,
+<a href=#621 id=621 data-nosnippet>621</a>            Field::MetaOriginalFilename =&gt; <span class="kw-2">&amp;</span>s.original_name,
+<a href=#622 id=622 data-nosnippet>622</a>            <span class="kw">_ </span>=&gt; <span class="kw-2">&amp;</span>s.authenticode_sha256,
+<a href=#623 id=623 data-nosnippet>623</a>        };
+<a href=#624 id=624 data-nosnippet>624</a>        fact.as_deref().is_some_and(|f| <span class="self">self</span>.has(f))
+<a href=#625 id=625 data-nosnippet>625</a>    }
+<a href=#626 id=626 data-nosnippet>626</a>
+<a href=#627 id=627 data-nosnippet>627</a>    <span class="doccomment">/// Folded more loosely than the engine does, which only means a file is
+<a href=#628 id=628 data-nosnippet>628</a>    /// opened to find that it does not match.
+<a href=#629 id=629 data-nosnippet>629</a>    </span><span class="kw">fn </span>has(<span class="kw-2">&amp;</span><span class="self">self</span>, fact: <span class="kw-2">&amp;</span>str) -&gt; bool {
+<a href=#630 id=630 data-nosnippet>630</a>        <span class="kw">let </span>fact = fact.to_lowercase();
+<a href=#631 id=631 data-nosnippet>631</a>        <span class="self">self</span>.values.iter().any(|v| v.to_lowercase() == fact)
+<a href=#632 id=632 data-nosnippet>632</a>    }
+<a href=#633 id=633 data-nosnippet>633</a>}
+<a href=#634 id=634 data-nosnippet>634</a>
+<a href=#635 id=635 data-nosnippet>635</a><span class="attr">#[cfg(test)]
+<a href=#636 id=636 data-nosnippet>636</a></span><span class="kw">mod </span>tests;
+</code></pre></div></section></main></body></html>

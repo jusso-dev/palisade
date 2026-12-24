@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "../../searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-05430a2a.js"></script>
+        <script src="../../toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -259,7 +259,8 @@ Identify the drive letter assigned to the Windows volume (often <code>D:</code> 
 <li><strong>Do NOT delete OS inbox policy files</strong> (such as the inbox vulnerable driver blocklist <code>{D2BDA982-CCF6-4344-AC5B-0B44427B6816}</code>).</li>
 </ul>
 </li>
-<li><strong>Reboot</strong> normally into Windows. Verify the Palisade agent records the recovery event and rolls forward to a verified Last-Known-Good (LKG) policy.</li>
+<li><strong>Keep the agent from deploying the policy again:</strong> add <code>native = "off"</code> under <code>[policy]</code> in <code>&lt;OSVOL&gt;\ProgramData\Palisade\agent.toml</code>. Without it, a running agent puts a deleted policy back within a minute.</li>
+<li><strong>Reboot</strong> normally into Windows. Publish a corrected policy, or the same one in <code>audit</code>, then remove the line and restart the agent. <a href="../dev/windows.html#if-a-policy-locks-you-out">If a policy locks you out</a> lists the less drastic ways back.</li>
 </ol>
 <hr>
 <h2 id="4-boot-stop-recovery--signed-policy-winre--firmware"><a class="header" href="#4-boot-stop-recovery--signed-policy-winre--firmware">4. Boot-Stop Recovery — Signed Policy (WinRE + Firmware)</a></h2>
@@ -384,7 +385,7 @@ Write-Host "Recovery complete. Reboot and re-enable Secure Boot if it was disabl
 </code></pre>
 </li>
 <li>Run <code>pal native ci inspect &lt;file.cip&gt; --json</code> on the offending policy and attach the pre-deployment <code>pal native lint</code> output to the incident ticket.</li>
-<li>Check the agent's 3-generation LKG directory (<code>&lt;agent-data&gt;\native-lkg\lkg-index.json</code>) to confirm whether the dead-man rollback timer or Option 10 audit fallback fired.</li>
+<li>Check the agent's 3-generation LKG directory (<code>%ProgramData%\Palisade\data\native\lkg\lkg-index.json</code>) to confirm whether the dead-man rollback timer or Option 10 audit fallback fired.</li>
 </ol>
 <hr>
 <h2 id="7-safe-mode-behaviour--adr-0018-invariant"><a class="header" href="#7-safe-mode-behaviour--adr-0018-invariant">7. Safe-Mode Behaviour &amp; ADR 0018 Invariant</a></h2>

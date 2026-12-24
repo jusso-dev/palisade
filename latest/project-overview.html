@@ -36,10 +36,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-05430a2a.js"></script>
+        <script src="toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -194,7 +194,7 @@
 <p><strong>About this project:</strong> Palisade is a personal learning project that I've worked on for my own professional development, to understand how application control works end to end. It is <strong>not</strong> a replacement for enterprise products or enterprise support, and it should not be relied on to protect production environments. Use it to learn, experiment and explore.</p>
 </blockquote>
 <blockquote>
-<p><strong>Status: pre-alpha.</strong> Every planned milestone has working code and tests on <code>main</code>, with some <a href="#known-gaps">known gaps</a>. Anything may still change. Open work is in <a href="https://github.com/jusso-dev/palisade/issues">GitHub Issues</a>.</p>
+<p><strong>Status: pre-alpha.</strong> You can install a server, enrol Windows computers, and audit or block what they run from one console. That whole path was tested on Windows Server 2025 virtual machines in December 2026, with some <a href="#known-gaps">known gaps</a>. Anything may still change. Open work is in <a href="https://github.com/jusso-dev/palisade/issues">GitHub Issues</a>.</p>
 </blockquote>
 <blockquote>
 <p><strong>Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.</strong></p>
@@ -254,6 +254,28 @@
 </tbody>
 </table>
 </div>
+<h2 id="protect-your-first-computer"><a class="header" href="#protect-your-first-computer">Protect your first computer</a></h2>
+<p>Once the <a href="#run-the-server">server runs</a>, everything else happens in the console:</p>
+<ol>
+<li>
+<p><strong>Make a group</strong> under <strong>Computers, Groups</strong>. New groups start in audit mode, which reports what a policy would block and blocks nothing.</p>
+</li>
+<li>
+<p><strong>Enrol a computer</strong> under <strong>Computers, Enrol Computers</strong>. Create a code, then run the command the page shows, as an administrator on the computer. It appears in the console within seconds:</p>
+<pre><code class="language-bat">msiexec /i Palisade-x64.msi /qn SERVER_URL=https://palisade.example.com:8443 CA_PIN=sha256/... ENROLL_TOKEN=&lt;code&gt;
+</code></pre>
+</li>
+<li>
+<p><strong>Write a policy</strong> under <strong>Policies</strong>, publish it, and assign it to the group. Each computer takes it within seconds.</p>
+</li>
+<li>
+<p><strong>Look at the events.</strong> <strong>Events, Executions</strong> lists what the policy would have blocked. Allow what people need, and publish again.</p>
+</li>
+<li>
+<p><strong>Enforce.</strong> Switch the group to Enforce. It asks for a readiness report or a reason. Later changes go out as <a href="docs/architecture/console-fleet.html">deployments</a>, to everybody at once or to a share of the computers first.</p>
+</li>
+</ol>
+<p>If a policy stops a computer from working or reaching the server, the agent puts the previous one back by itself, after 30 minutes at most. An enrolled agent cannot be stopped, upgraded or removed without a token from the computer's page. For a computer you cannot reach at all, see <a href="docs/dev/windows.html">recovering a locked-out machine</a>.</p>
 <h2 id="status-by-milestone"><a class="header" href="#status-by-milestone">Status by milestone</a></h2>
 <p>All planned milestones (M0 to M6) have core Rust implementations and automated tests on <code>main</code>. None of it is certified for production.</p>
 <div class="table-wrapper">
@@ -274,9 +296,13 @@
 </div>
 <h3 id="known-gaps"><a class="header" href="#known-gaps">Known gaps</a></h3>
 <ul>
-<li><strong>The console is not connected to enrolled agents.</strong> On a real server its list of computers and its execution events stay empty, and a deployment started there does not reach any agent. Enrolment, check-in and policy delivery work through the server's agent API.</li>
-<li><strong>Some server state is lost at a restart:</strong> alert rules and incidents, ticketing connectors, the code-signing CA and a few others. The <a href="crates/palisade-server/index.html#not-here-yet">server README</a> has the full list.</li>
+<li><strong>Tested on one system.</strong> Enrolment and enforcement were tested on Windows Server 2025 (x64). Windows 11 and ARM64 build and pass their automated tests, but nobody has run enforcement on them.</li>
+<li><strong>Some rules only audit.</strong> Windows enforces rules by hash, publisher and path. It cannot enforce rules about the parent process, the command line, the user or the time of day. The computer's page says how many rules are not enforced, and <code>palisade-agent --status</code> lists each one with the reason. The optional driver that would cover them is not part of the installer.</li>
+<li><strong>A program allowed only by its SHA-256 hash can be blocked the first time it runs</strong> on a computer that has never seen the file. It is allowed a few seconds later, once the agent has read it.</li>
+<li><strong>Programs from the Windows vendor run from any folder</strong>, because Windows itself needs them. Use the recommended block rules for the ones that can be misused.</li>
+<li><strong>The first file scan takes hours.</strong> Until it ends, publisher rules only know the files seen so far. The scan uses little CPU, and stops while somebody works at the computer.</li>
 <li><strong>There is no signed release.</strong> <code>main-snapshot</code> is an unsigned pre-release with the Windows agent packages. The server is built from source or as a container image.</li>
+<li>The <a href="crates/palisade-server/index.html#not-here-yet">server README</a> lists what the server does not do yet.</li>
 </ul>
 <h2 id="try-an-audit-run"><a class="header" href="#try-an-audit-run">Try an audit run</a></h2>
 <p>On Linux or macOS, run these commands from the checkout with the pinned Rust toolchain.
@@ -294,8 +320,21 @@ to compare a candidate policy or import your own CSV.</p>
 </code></pre>
 <p>It prints the address to open in Chrome, Edge or Firefox, and forgets everything when you stop it.</p>
 <h2 id="run-the-server"><a class="header" href="#run-the-server">Run the server</a></h2>
-<p>A real server needs PostgreSQL 16 or later, TLS certificates and a few secret files. <code>deploy/scripts/bootstrap-pki.sh</code> creates the certificates and secrets, <code>palisade-server migrate up</code> creates the schema, and <code>palisade-server create-admin</code> creates the first administrator.</p>
-<p>Back up <code>management-kek.key</code>. It encrypts the secrets in the database, and the server does not start without it.</p>
+<p>A real server needs PostgreSQL 16 or later. On the Linux host that runs both:</p>
+<pre><code class="language-sh"># Certificates, keys, secrets and a configuration that uses them. Prints the pin that agents check.
+palisade-server init --out-dir /etc/palisade \
+  --admin-host palisade.example.com --agent-host palisade.example.com
+# The database, with one role for the schema and one for the server.
+./deploy/scripts/bootstrap-postgres.sh --local \
+  --owner-password-file /etc/palisade/secrets/db-owner.password \
+  --runtime-password-file /etc/palisade/secrets/db-runtime.password
+palisade-server migrate up --config /etc/palisade/server.toml
+palisade-server create-admin --config /etc/palisade/server.toml \
+  --username admin --email you@example.com --password-file admin.password
+palisade-server serve --config /etc/palisade/server.toml
+</code></pre>
+<p>Sign in at <code>https://palisade.example.com:8443</code>. A systemd unit is in <a href="https://github.com/jusso-dev/palisade/blob/main/packaging/server/palisade-server.service"><code>packaging/server</code></a>.</p>
+<p>Back up <code>/etc/palisade</code>, and <code>secrets/management-kek.key</code> above all: it encrypts the secrets in the database, and the server does not start without it. Then move <code>tls/root-ca.key</code> to offline storage. The server never needs it.</p>
 <div class="table-wrapper">
 <table>
 <thead>

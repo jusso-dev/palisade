@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["RETENTION_JOB_IDENTITY"],"fn":["retention_audit_record","run_retention_job"],"mod":["analytics","reports","routes","store"],"struct":["ElevationAuditService"]};
+window.SIDEBAR_ITEMS = {"constant":["RETENTION_JOB_IDENTITY"],"fn":["append","events","events_by_seq","retention","retention_audit_record","run_retention_job","set_retention_days","verify"],"mod":["analytics","reports","routes","store"],"struct":["ElevationAuditService","EventRange","RetentionState"]};

@@ -1102,119 +1102,123 @@
 <a href=#1102 id=1102 data-nosnippet>1102</a>
 <a href=#1103 id=1103 data-nosnippet>1103</a>    <span class="attr">#[test]
 <a href=#1104 id=1104 data-nosnippet>1104</a>    </span><span class="kw">fn </span>embedded_migrations_are_numbered_from_one_without_gaps() {
-<a href=#1105 id=1105 data-nosnippet>1105</a>        <span class="kw">let </span>versions: Vec&lt;i64&gt; = migrator().iter().map(|m| m.version).collect();
-<a href=#1106 id=1106 data-nosnippet>1106</a>        <span class="kw">let </span>expected: Vec&lt;i64&gt; = (<span class="number">1</span>..=i64::try_from(versions.len()).unwrap()).collect();
-<a href=#1107 id=1107 data-nosnippet>1107</a>        <span class="macro">assert_eq!</span>(versions, expected);
-<a href=#1108 id=1108 data-nosnippet>1108</a>        <span class="macro">assert!</span>(
-<a href=#1109 id=1109 data-nosnippet>1109</a>            migrator()
-<a href=#1110 id=1110 data-nosnippet>1110</a>                .iter()
-<a href=#1111 id=1111 data-nosnippet>1111</a>                .all(|m| !m.migration_type.is_down_migration()),
-<a href=#1112 id=1112 data-nosnippet>1112</a>            <span class="string">"forward-only"
-<a href=#1113 id=1113 data-nosnippet>1113</a>        </span>);
-<a href=#1114 id=1114 data-nosnippet>1114</a>        <span class="macro">assert!</span>(
-<a href=#1115 id=1115 data-nosnippet>1115</a>            migrator().iter().all(|m| !m.no_tx),
-<a href=#1116 id=1116 data-nosnippet>1116</a>            <span class="string">"every migration runs in a transaction"
+<a href=#1105 id=1105 data-nosnippet>1105</a>        <span class="comment">// Numbers given to work that has not landed yet.
+<a href=#1106 id=1106 data-nosnippet>1106</a>        </span><span class="kw">const </span>RESERVED: <span class="kw-2">&amp;</span>[i64] = <span class="kw-2">&amp;</span>[<span class="number">51</span>];
+<a href=#1107 id=1107 data-nosnippet>1107</a>        <span class="kw">let </span>versions: Vec&lt;i64&gt; = migrator().iter().map(|m| m.version).collect();
+<a href=#1108 id=1108 data-nosnippet>1108</a>        <span class="kw">let </span>expected: Vec&lt;i64&gt; = (<span class="number">1</span>..=<span class="kw-2">*</span>versions.last().unwrap())
+<a href=#1109 id=1109 data-nosnippet>1109</a>            .filter(|v| versions.contains(v) || !RESERVED.contains(v))
+<a href=#1110 id=1110 data-nosnippet>1110</a>            .collect();
+<a href=#1111 id=1111 data-nosnippet>1111</a>        <span class="macro">assert_eq!</span>(versions, expected);
+<a href=#1112 id=1112 data-nosnippet>1112</a>        <span class="macro">assert!</span>(
+<a href=#1113 id=1113 data-nosnippet>1113</a>            migrator()
+<a href=#1114 id=1114 data-nosnippet>1114</a>                .iter()
+<a href=#1115 id=1115 data-nosnippet>1115</a>                .all(|m| !m.migration_type.is_down_migration()),
+<a href=#1116 id=1116 data-nosnippet>1116</a>            <span class="string">"forward-only"
 <a href=#1117 id=1117 data-nosnippet>1117</a>        </span>);
-<a href=#1118 id=1118 data-nosnippet>1118</a>        <span class="macro">assert_eq!</span>(migrator().table_name, HISTORY_TABLE);
-<a href=#1119 id=1119 data-nosnippet>1119</a>        <span class="macro">assert_eq!</span>(<span class="kw-2">&amp;*</span>migrator().create_schemas, [SCHEMA]);
-<a href=#1120 id=1120 data-nosnippet>1120</a>    }
-<a href=#1121 id=1121 data-nosnippet>1121</a>
-<a href=#1122 id=1122 data-nosnippet>1122</a>    <span class="attr">#[test]
-<a href=#1123 id=1123 data-nosnippet>1123</a>    </span><span class="kw">fn </span>verdicts() {
-<a href=#1124 id=1124 data-nosnippet>1124</a>        <span class="macro">assert_eq!</span>(compare(migrator(), <span class="kw-2">&amp;</span>[]).verdict(), SchemaVerdict::Behind);
-<a href=#1125 id=1125 data-nosnippet>1125</a>        <span class="kw">let </span>all = applied(migrator());
-<a href=#1126 id=1126 data-nosnippet>1126</a>        <span class="kw">let </span>s = compare(migrator(), <span class="kw-2">&amp;</span>all);
-<a href=#1127 id=1127 data-nosnippet>1127</a>        <span class="macro">assert_eq!</span>(s.verdict(), SchemaVerdict::Current);
-<a href=#1128 id=1128 data-nosnippet>1128</a>        <span class="macro">assert_eq!</span>(s.applied_version(), s.embedded_version());
-<a href=#1129 id=1129 data-nosnippet>1129</a>
-<a href=#1130 id=1130 data-nosnippet>1130</a>        <span class="kw">let </span><span class="kw-2">mut </span>newer = all.clone();
-<a href=#1131 id=1131 data-nosnippet>1131</a>        newer.push((<span class="number">9999</span>, <span class="string">"future"</span>.to_owned(), <span class="macro">vec!</span>[<span class="number">0</span>; <span class="number">48</span>], <span class="bool-val">true</span>));
-<a href=#1132 id=1132 data-nosnippet>1132</a>        <span class="macro">assert_eq!</span>(compare(migrator(), <span class="kw-2">&amp;</span>newer).verdict(), SchemaVerdict::Newer);
+<a href=#1118 id=1118 data-nosnippet>1118</a>        <span class="macro">assert!</span>(
+<a href=#1119 id=1119 data-nosnippet>1119</a>            migrator().iter().all(|m| !m.no_tx),
+<a href=#1120 id=1120 data-nosnippet>1120</a>            <span class="string">"every migration runs in a transaction"
+<a href=#1121 id=1121 data-nosnippet>1121</a>        </span>);
+<a href=#1122 id=1122 data-nosnippet>1122</a>        <span class="macro">assert_eq!</span>(migrator().table_name, HISTORY_TABLE);
+<a href=#1123 id=1123 data-nosnippet>1123</a>        <span class="macro">assert_eq!</span>(<span class="kw-2">&amp;*</span>migrator().create_schemas, [SCHEMA]);
+<a href=#1124 id=1124 data-nosnippet>1124</a>    }
+<a href=#1125 id=1125 data-nosnippet>1125</a>
+<a href=#1126 id=1126 data-nosnippet>1126</a>    <span class="attr">#[test]
+<a href=#1127 id=1127 data-nosnippet>1127</a>    </span><span class="kw">fn </span>verdicts() {
+<a href=#1128 id=1128 data-nosnippet>1128</a>        <span class="macro">assert_eq!</span>(compare(migrator(), <span class="kw-2">&amp;</span>[]).verdict(), SchemaVerdict::Behind);
+<a href=#1129 id=1129 data-nosnippet>1129</a>        <span class="kw">let </span>all = applied(migrator());
+<a href=#1130 id=1130 data-nosnippet>1130</a>        <span class="kw">let </span>s = compare(migrator(), <span class="kw-2">&amp;</span>all);
+<a href=#1131 id=1131 data-nosnippet>1131</a>        <span class="macro">assert_eq!</span>(s.verdict(), SchemaVerdict::Current);
+<a href=#1132 id=1132 data-nosnippet>1132</a>        <span class="macro">assert_eq!</span>(s.applied_version(), s.embedded_version());
 <a href=#1133 id=1133 data-nosnippet>1133</a>
-<a href=#1134 id=1134 data-nosnippet>1134</a>        <span class="kw">let </span><span class="kw-2">mut </span>changed = all.clone();
-<a href=#1135 id=1135 data-nosnippet>1135</a>        changed[<span class="number">0</span>].<span class="number">2</span>[<span class="number">0</span>] ^= <span class="number">0xff</span>;
-<a href=#1136 id=1136 data-nosnippet>1136</a>        <span class="kw">let </span>s = compare(migrator(), <span class="kw-2">&amp;</span>changed);
-<a href=#1137 id=1137 data-nosnippet>1137</a>        <span class="macro">assert_eq!</span>(s.verdict(), SchemaVerdict::Damaged);
-<a href=#1138 id=1138 data-nosnippet>1138</a>        <span class="macro">assert!</span>(s.migrations[<span class="number">0</span>].checksum_mismatch);
-<a href=#1139 id=1139 data-nosnippet>1139</a>
-<a href=#1140 id=1140 data-nosnippet>1140</a>        <span class="kw">let </span><span class="kw-2">mut </span>failed = all;
-<a href=#1141 id=1141 data-nosnippet>1141</a>        failed.last_mut().unwrap().<span class="number">3 </span>= <span class="bool-val">false</span>;
-<a href=#1142 id=1142 data-nosnippet>1142</a>        <span class="macro">assert_eq!</span>(
-<a href=#1143 id=1143 data-nosnippet>1143</a>            compare(migrator(), <span class="kw-2">&amp;</span>failed).verdict(),
-<a href=#1144 id=1144 data-nosnippet>1144</a>            SchemaVerdict::Damaged
-<a href=#1145 id=1145 data-nosnippet>1145</a>        );
-<a href=#1146 id=1146 data-nosnippet>1146</a>        <span class="comment">// Damaged wins over newer.
-<a href=#1147 id=1147 data-nosnippet>1147</a>        </span>changed.push((<span class="number">9999</span>, <span class="string">"future"</span>.to_owned(), <span class="macro">vec!</span>[<span class="number">0</span>; <span class="number">48</span>], <span class="bool-val">true</span>));
-<a href=#1148 id=1148 data-nosnippet>1148</a>        <span class="macro">assert_eq!</span>(
-<a href=#1149 id=1149 data-nosnippet>1149</a>            compare(migrator(), <span class="kw-2">&amp;</span>changed).verdict(),
-<a href=#1150 id=1150 data-nosnippet>1150</a>            SchemaVerdict::Damaged
-<a href=#1151 id=1151 data-nosnippet>1151</a>        );
-<a href=#1152 id=1152 data-nosnippet>1152</a>    }
-<a href=#1153 id=1153 data-nosnippet>1153</a>
-<a href=#1154 id=1154 data-nosnippet>1154</a>    <span class="attr">#[test]
-<a href=#1155 id=1155 data-nosnippet>1155</a>    </span><span class="kw">fn </span>scope_value_is_a_sorted_uuid_array_literal() {
-<a href=#1156 id=1156 data-nosnippet>1156</a>        <span class="kw">let </span>a = Uuid::from_u128(<span class="number">2</span>);
-<a href=#1157 id=1157 data-nosnippet>1157</a>        <span class="kw">let </span>b = Uuid::from_u128(<span class="number">1</span>);
-<a href=#1158 id=1158 data-nosnippet>1158</a>        <span class="kw">let </span>s = TenantScope::new([a, b, a]).unwrap();
-<a href=#1159 id=1159 data-nosnippet>1159</a>        <span class="macro">assert_eq!</span>(
-<a href=#1160 id=1160 data-nosnippet>1160</a>            s.setting_value(),
-<a href=#1161 id=1161 data-nosnippet>1161</a>            <span class="string">"{00000000-0000-0000-0000-000000000001,00000000-0000-0000-0000-000000000002}"
-<a href=#1162 id=1162 data-nosnippet>1162</a>        </span>);
-<a href=#1163 id=1163 data-nosnippet>1163</a>        <span class="macro">assert_eq!</span>(TenantScope::new([]).unwrap().setting_value(), <span class="string">"{}"</span>);
-<a href=#1164 id=1164 data-nosnippet>1164</a>        <span class="kw">let </span>too_many = (<span class="number">0</span>..=MAX_SCOPE <span class="kw">as </span>u128).map(Uuid::from_u128);
-<a href=#1165 id=1165 data-nosnippet>1165</a>        <span class="macro">assert!</span>(TenantScope::new(too_many).is_err());
-<a href=#1166 id=1166 data-nosnippet>1166</a>    }
-<a href=#1167 id=1167 data-nosnippet>1167</a>
-<a href=#1168 id=1168 data-nosnippet>1168</a>    <span class="attr">#[test]
-<a href=#1169 id=1169 data-nosnippet>1169</a>    </span><span class="kw">fn </span>role_problems() {
-<a href=#1170 id=1170 data-nosnippet>1170</a>        <span class="kw">let </span>good = RoleFacts {
-<a href=#1171 id=1171 data-nosnippet>1171</a>            role_name: <span class="string">"app"</span>.to_owned(),
-<a href=#1172 id=1172 data-nosnippet>1172</a>            superuser: <span class="bool-val">false</span>,
-<a href=#1173 id=1173 data-nosnippet>1173</a>            bypass_rls: <span class="bool-val">false</span>,
-<a href=#1174 id=1174 data-nosnippet>1174</a>            in_runtime_group: <span class="bool-val">true</span>,
-<a href=#1175 id=1175 data-nosnippet>1175</a>            owns_objects: <span class="bool-val">false</span>,
-<a href=#1176 id=1176 data-nosnippet>1176</a>            can_create: <span class="bool-val">false</span>,
-<a href=#1177 id=1177 data-nosnippet>1177</a>        };
-<a href=#1178 id=1178 data-nosnippet>1178</a>        <span class="macro">assert!</span>(good.problems().is_empty());
-<a href=#1179 id=1179 data-nosnippet>1179</a>        <span class="kw">let </span>bad = RoleFacts {
-<a href=#1180 id=1180 data-nosnippet>1180</a>            superuser: <span class="bool-val">true</span>,
-<a href=#1181 id=1181 data-nosnippet>1181</a>            bypass_rls: <span class="bool-val">true</span>,
-<a href=#1182 id=1182 data-nosnippet>1182</a>            in_runtime_group: <span class="bool-val">false</span>,
-<a href=#1183 id=1183 data-nosnippet>1183</a>            owns_objects: <span class="bool-val">true</span>,
-<a href=#1184 id=1184 data-nosnippet>1184</a>            can_create: <span class="bool-val">true</span>,
-<a href=#1185 id=1185 data-nosnippet>1185</a>            ..good
-<a href=#1186 id=1186 data-nosnippet>1186</a>        };
-<a href=#1187 id=1187 data-nosnippet>1187</a>        <span class="kw">let </span>p = bad.problems().join(<span class="string">"\n"</span>);
-<a href=#1188 id=1188 data-nosnippet>1188</a>        <span class="kw">for </span>needle <span class="kw">in </span>[
-<a href=#1189 id=1189 data-nosnippet>1189</a>            <span class="string">"superuser"</span>,
-<a href=#1190 id=1190 data-nosnippet>1190</a>            <span class="string">"BYPASSRLS"</span>,
-<a href=#1191 id=1191 data-nosnippet>1191</a>            <span class="string">"owns objects"</span>,
-<a href=#1192 id=1192 data-nosnippet>1192</a>            <span class="string">"can create"</span>,
-<a href=#1193 id=1193 data-nosnippet>1193</a>            <span class="string">"not a member"</span>,
-<a href=#1194 id=1194 data-nosnippet>1194</a>        ] {
-<a href=#1195 id=1195 data-nosnippet>1195</a>            <span class="macro">assert!</span>(p.contains(needle), <span class="string">"{needle} missing in {p}"</span>);
-<a href=#1196 id=1196 data-nosnippet>1196</a>        }
-<a href=#1197 id=1197 data-nosnippet>1197</a>    }
-<a href=#1198 id=1198 data-nosnippet>1198</a>
-<a href=#1199 id=1199 data-nosnippet>1199</a>    <span class="attr">#[test]
-<a href=#1200 id=1200 data-nosnippet>1200</a>    </span><span class="kw">fn </span>refused_env_lists_only_known_names() {
-<a href=#1201 id=1201 data-nosnippet>1201</a>        <span class="kw">let </span>set = [<span class="string">"PGPASSWORD"</span>, <span class="string">"PGOPTIONS"</span>, <span class="string">"PGAPPNAME"</span>, <span class="string">"PALISADE_X"</span>];
-<a href=#1202 id=1202 data-nosnippet>1202</a>        <span class="macro">assert_eq!</span>(
-<a href=#1203 id=1203 data-nosnippet>1203</a>            refused_env(|n| set.contains(<span class="kw-2">&amp;</span>n)),
-<a href=#1204 id=1204 data-nosnippet>1204</a>            [<span class="string">"PGPASSWORD"</span>, <span class="string">"PGOPTIONS"</span>]
-<a href=#1205 id=1205 data-nosnippet>1205</a>        );
-<a href=#1206 id=1206 data-nosnippet>1206</a>        <span class="macro">assert!</span>(refused_env(|<span class="kw">_</span>| <span class="bool-val">false</span>).is_empty());
-<a href=#1207 id=1207 data-nosnippet>1207</a>    }
-<a href=#1208 id=1208 data-nosnippet>1208</a>
-<a href=#1209 id=1209 data-nosnippet>1209</a>    <span class="attr">#[test]
-<a href=#1210 id=1210 data-nosnippet>1210</a>    </span><span class="kw">fn </span>migration_errors_name_the_version_and_not_the_cause() {
-<a href=#1211 id=1211 data-nosnippet>1211</a>        <span class="kw">let </span>e = DbError::from(MigrateError::VersionMismatch(<span class="number">2</span>));
-<a href=#1212 id=1212 data-nosnippet>1212</a>        <span class="macro">assert!</span>(
-<a href=#1213 id=1213 data-nosnippet>1213</a>            e.<span class="number">0</span>.contains(<span class="string">"migration 2"</span>) &amp;&amp; e.<span class="number">0</span>.contains(<span class="string">"checksum mismatch"</span>),
-<a href=#1214 id=1214 data-nosnippet>1214</a>            <span class="string">"{e}"
-<a href=#1215 id=1215 data-nosnippet>1215</a>        </span>);
-<a href=#1216 id=1216 data-nosnippet>1216</a>        <span class="kw">let </span>e = DbError::from(MigrateError::VersionMissing(<span class="number">7</span>));
-<a href=#1217 id=1217 data-nosnippet>1217</a>        <span class="macro">assert!</span>(e.<span class="number">0</span>.contains(<span class="string">"newer than this binary"</span>), <span class="string">"{e}"</span>);
-<a href=#1218 id=1218 data-nosnippet>1218</a>    }
-<a href=#1219 id=1219 data-nosnippet>1219</a>}
+<a href=#1134 id=1134 data-nosnippet>1134</a>        <span class="kw">let </span><span class="kw-2">mut </span>newer = all.clone();
+<a href=#1135 id=1135 data-nosnippet>1135</a>        newer.push((<span class="number">9999</span>, <span class="string">"future"</span>.to_owned(), <span class="macro">vec!</span>[<span class="number">0</span>; <span class="number">48</span>], <span class="bool-val">true</span>));
+<a href=#1136 id=1136 data-nosnippet>1136</a>        <span class="macro">assert_eq!</span>(compare(migrator(), <span class="kw-2">&amp;</span>newer).verdict(), SchemaVerdict::Newer);
+<a href=#1137 id=1137 data-nosnippet>1137</a>
+<a href=#1138 id=1138 data-nosnippet>1138</a>        <span class="kw">let </span><span class="kw-2">mut </span>changed = all.clone();
+<a href=#1139 id=1139 data-nosnippet>1139</a>        changed[<span class="number">0</span>].<span class="number">2</span>[<span class="number">0</span>] ^= <span class="number">0xff</span>;
+<a href=#1140 id=1140 data-nosnippet>1140</a>        <span class="kw">let </span>s = compare(migrator(), <span class="kw-2">&amp;</span>changed);
+<a href=#1141 id=1141 data-nosnippet>1141</a>        <span class="macro">assert_eq!</span>(s.verdict(), SchemaVerdict::Damaged);
+<a href=#1142 id=1142 data-nosnippet>1142</a>        <span class="macro">assert!</span>(s.migrations[<span class="number">0</span>].checksum_mismatch);
+<a href=#1143 id=1143 data-nosnippet>1143</a>
+<a href=#1144 id=1144 data-nosnippet>1144</a>        <span class="kw">let </span><span class="kw-2">mut </span>failed = all;
+<a href=#1145 id=1145 data-nosnippet>1145</a>        failed.last_mut().unwrap().<span class="number">3 </span>= <span class="bool-val">false</span>;
+<a href=#1146 id=1146 data-nosnippet>1146</a>        <span class="macro">assert_eq!</span>(
+<a href=#1147 id=1147 data-nosnippet>1147</a>            compare(migrator(), <span class="kw-2">&amp;</span>failed).verdict(),
+<a href=#1148 id=1148 data-nosnippet>1148</a>            SchemaVerdict::Damaged
+<a href=#1149 id=1149 data-nosnippet>1149</a>        );
+<a href=#1150 id=1150 data-nosnippet>1150</a>        <span class="comment">// Damaged wins over newer.
+<a href=#1151 id=1151 data-nosnippet>1151</a>        </span>changed.push((<span class="number">9999</span>, <span class="string">"future"</span>.to_owned(), <span class="macro">vec!</span>[<span class="number">0</span>; <span class="number">48</span>], <span class="bool-val">true</span>));
+<a href=#1152 id=1152 data-nosnippet>1152</a>        <span class="macro">assert_eq!</span>(
+<a href=#1153 id=1153 data-nosnippet>1153</a>            compare(migrator(), <span class="kw-2">&amp;</span>changed).verdict(),
+<a href=#1154 id=1154 data-nosnippet>1154</a>            SchemaVerdict::Damaged
+<a href=#1155 id=1155 data-nosnippet>1155</a>        );
+<a href=#1156 id=1156 data-nosnippet>1156</a>    }
+<a href=#1157 id=1157 data-nosnippet>1157</a>
+<a href=#1158 id=1158 data-nosnippet>1158</a>    <span class="attr">#[test]
+<a href=#1159 id=1159 data-nosnippet>1159</a>    </span><span class="kw">fn </span>scope_value_is_a_sorted_uuid_array_literal() {
+<a href=#1160 id=1160 data-nosnippet>1160</a>        <span class="kw">let </span>a = Uuid::from_u128(<span class="number">2</span>);
+<a href=#1161 id=1161 data-nosnippet>1161</a>        <span class="kw">let </span>b = Uuid::from_u128(<span class="number">1</span>);
+<a href=#1162 id=1162 data-nosnippet>1162</a>        <span class="kw">let </span>s = TenantScope::new([a, b, a]).unwrap();
+<a href=#1163 id=1163 data-nosnippet>1163</a>        <span class="macro">assert_eq!</span>(
+<a href=#1164 id=1164 data-nosnippet>1164</a>            s.setting_value(),
+<a href=#1165 id=1165 data-nosnippet>1165</a>            <span class="string">"{00000000-0000-0000-0000-000000000001,00000000-0000-0000-0000-000000000002}"
+<a href=#1166 id=1166 data-nosnippet>1166</a>        </span>);
+<a href=#1167 id=1167 data-nosnippet>1167</a>        <span class="macro">assert_eq!</span>(TenantScope::new([]).unwrap().setting_value(), <span class="string">"{}"</span>);
+<a href=#1168 id=1168 data-nosnippet>1168</a>        <span class="kw">let </span>too_many = (<span class="number">0</span>..=MAX_SCOPE <span class="kw">as </span>u128).map(Uuid::from_u128);
+<a href=#1169 id=1169 data-nosnippet>1169</a>        <span class="macro">assert!</span>(TenantScope::new(too_many).is_err());
+<a href=#1170 id=1170 data-nosnippet>1170</a>    }
+<a href=#1171 id=1171 data-nosnippet>1171</a>
+<a href=#1172 id=1172 data-nosnippet>1172</a>    <span class="attr">#[test]
+<a href=#1173 id=1173 data-nosnippet>1173</a>    </span><span class="kw">fn </span>role_problems() {
+<a href=#1174 id=1174 data-nosnippet>1174</a>        <span class="kw">let </span>good = RoleFacts {
+<a href=#1175 id=1175 data-nosnippet>1175</a>            role_name: <span class="string">"app"</span>.to_owned(),
+<a href=#1176 id=1176 data-nosnippet>1176</a>            superuser: <span class="bool-val">false</span>,
+<a href=#1177 id=1177 data-nosnippet>1177</a>            bypass_rls: <span class="bool-val">false</span>,
+<a href=#1178 id=1178 data-nosnippet>1178</a>            in_runtime_group: <span class="bool-val">true</span>,
+<a href=#1179 id=1179 data-nosnippet>1179</a>            owns_objects: <span class="bool-val">false</span>,
+<a href=#1180 id=1180 data-nosnippet>1180</a>            can_create: <span class="bool-val">false</span>,
+<a href=#1181 id=1181 data-nosnippet>1181</a>        };
+<a href=#1182 id=1182 data-nosnippet>1182</a>        <span class="macro">assert!</span>(good.problems().is_empty());
+<a href=#1183 id=1183 data-nosnippet>1183</a>        <span class="kw">let </span>bad = RoleFacts {
+<a href=#1184 id=1184 data-nosnippet>1184</a>            superuser: <span class="bool-val">true</span>,
+<a href=#1185 id=1185 data-nosnippet>1185</a>            bypass_rls: <span class="bool-val">true</span>,
+<a href=#1186 id=1186 data-nosnippet>1186</a>            in_runtime_group: <span class="bool-val">false</span>,
+<a href=#1187 id=1187 data-nosnippet>1187</a>            owns_objects: <span class="bool-val">true</span>,
+<a href=#1188 id=1188 data-nosnippet>1188</a>            can_create: <span class="bool-val">true</span>,
+<a href=#1189 id=1189 data-nosnippet>1189</a>            ..good
+<a href=#1190 id=1190 data-nosnippet>1190</a>        };
+<a href=#1191 id=1191 data-nosnippet>1191</a>        <span class="kw">let </span>p = bad.problems().join(<span class="string">"\n"</span>);
+<a href=#1192 id=1192 data-nosnippet>1192</a>        <span class="kw">for </span>needle <span class="kw">in </span>[
+<a href=#1193 id=1193 data-nosnippet>1193</a>            <span class="string">"superuser"</span>,
+<a href=#1194 id=1194 data-nosnippet>1194</a>            <span class="string">"BYPASSRLS"</span>,
+<a href=#1195 id=1195 data-nosnippet>1195</a>            <span class="string">"owns objects"</span>,
+<a href=#1196 id=1196 data-nosnippet>1196</a>            <span class="string">"can create"</span>,
+<a href=#1197 id=1197 data-nosnippet>1197</a>            <span class="string">"not a member"</span>,
+<a href=#1198 id=1198 data-nosnippet>1198</a>        ] {
+<a href=#1199 id=1199 data-nosnippet>1199</a>            <span class="macro">assert!</span>(p.contains(needle), <span class="string">"{needle} missing in {p}"</span>);
+<a href=#1200 id=1200 data-nosnippet>1200</a>        }
+<a href=#1201 id=1201 data-nosnippet>1201</a>    }
+<a href=#1202 id=1202 data-nosnippet>1202</a>
+<a href=#1203 id=1203 data-nosnippet>1203</a>    <span class="attr">#[test]
+<a href=#1204 id=1204 data-nosnippet>1204</a>    </span><span class="kw">fn </span>refused_env_lists_only_known_names() {
+<a href=#1205 id=1205 data-nosnippet>1205</a>        <span class="kw">let </span>set = [<span class="string">"PGPASSWORD"</span>, <span class="string">"PGOPTIONS"</span>, <span class="string">"PGAPPNAME"</span>, <span class="string">"PALISADE_X"</span>];
+<a href=#1206 id=1206 data-nosnippet>1206</a>        <span class="macro">assert_eq!</span>(
+<a href=#1207 id=1207 data-nosnippet>1207</a>            refused_env(|n| set.contains(<span class="kw-2">&amp;</span>n)),
+<a href=#1208 id=1208 data-nosnippet>1208</a>            [<span class="string">"PGPASSWORD"</span>, <span class="string">"PGOPTIONS"</span>]
+<a href=#1209 id=1209 data-nosnippet>1209</a>        );
+<a href=#1210 id=1210 data-nosnippet>1210</a>        <span class="macro">assert!</span>(refused_env(|<span class="kw">_</span>| <span class="bool-val">false</span>).is_empty());
+<a href=#1211 id=1211 data-nosnippet>1211</a>    }
+<a href=#1212 id=1212 data-nosnippet>1212</a>
+<a href=#1213 id=1213 data-nosnippet>1213</a>    <span class="attr">#[test]
+<a href=#1214 id=1214 data-nosnippet>1214</a>    </span><span class="kw">fn </span>migration_errors_name_the_version_and_not_the_cause() {
+<a href=#1215 id=1215 data-nosnippet>1215</a>        <span class="kw">let </span>e = DbError::from(MigrateError::VersionMismatch(<span class="number">2</span>));
+<a href=#1216 id=1216 data-nosnippet>1216</a>        <span class="macro">assert!</span>(
+<a href=#1217 id=1217 data-nosnippet>1217</a>            e.<span class="number">0</span>.contains(<span class="string">"migration 2"</span>) &amp;&amp; e.<span class="number">0</span>.contains(<span class="string">"checksum mismatch"</span>),
+<a href=#1218 id=1218 data-nosnippet>1218</a>            <span class="string">"{e}"
+<a href=#1219 id=1219 data-nosnippet>1219</a>        </span>);
+<a href=#1220 id=1220 data-nosnippet>1220</a>        <span class="kw">let </span>e = DbError::from(MigrateError::VersionMissing(<span class="number">7</span>));
+<a href=#1221 id=1221 data-nosnippet>1221</a>        <span class="macro">assert!</span>(e.<span class="number">0</span>.contains(<span class="string">"newer than this binary"</span>), <span class="string">"{e}"</span>);
+<a href=#1222 id=1222 data-nosnippet>1222</a>    }
+<a href=#1223 id=1223 data-nosnippet>1223</a>}
 </code></pre></div></section></main></body></html>

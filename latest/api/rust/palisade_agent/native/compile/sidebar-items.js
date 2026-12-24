@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["compile","is_marked","mark","simulated"],"struct":["Inputs","MatchedFile","Matches","NativePolicy","NoFiles","OwnFiles","Unenforced"],"trait":["FileResolver"]};

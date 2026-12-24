@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "../../searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-05430a2a.js"></script>
+        <script src="../../toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -192,8 +192,10 @@
 ./deploy/scripts/bootstrap-pki.sh \
   --out-dir deploy/on-prem/compose/palisade-secrets \
   --admin-host palisade-admin.corp.example \
-  --agent-host palisade-agent.corp.example
+  --agent-host palisade-agent.corp.example \
+  --extra-san postgres
 
+# The configuration for these container paths. Set your names in it.
 cp deploy/on-prem/compose/server.toml.example \
    deploy/on-prem/compose/palisade-secrets/server.toml
 

@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "../../searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-05430a2a.js"></script>
+        <script src="../../toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -196,6 +196,8 @@ before. Handlers read and change them.</li>
 <li><code>Tracked&lt;T&gt;</code> replaces their <code>Mutex&lt;T&gt;</code>. It counts how often its content was borrowed for writing.</li>
 <li>Each store lists its maps in <code>parts()</code>: the name of the kind, which tenant owns an entry, and
 whether its documents may be stored readable.</li>
+<li><code>TouchMap&lt;K, V&gt;</code> replaces a map that grows, such as alerts, ticket links or the signing audit log.
+It remembers which entries changed, so a save serialises those and not the whole map.</li>
 <li><code>persist::layer</code> is the middleware that connects the stores to the database.</li>
 </ul>
 <h2 id="making-a-change"><a class="header" href="#making-a-change">Making a change</a></h2>
@@ -208,7 +210,7 @@ server.</li>
 <li>Run the handler. It authenticates, authorises and changes the stores as usual. Its audit records
 are appended in this transaction.</li>
 <li>For each store that was borrowed for writing, compare its objects with the last saved hashes, and
-write the ones that differ under a new version.</li>
+write the ones that differ under a new version. Write the webhook deliveries the change queued.</li>
 <li>Commit. Then send live events and forward the audit records, and answer the client.</li>
 </ol>
 <p>The handler runs in its own task, so a client that disconnects does not stop it half way. If it
@@ -220,13 +222,15 @@ synchronisation. They run without the lock and save when they finish. If another
 same object meanwhile, the client gets 409 and tries again.</p>
 <p>Changes made outside requests, such as last-activity times and job progress, are saved every five
 seconds and at shutdown.</p>
+<p>A background job that must run on one server only, or that belongs together with its result, uses
+<code>MgmtState::change</code>. It does the same as steps 2 to 6 for work that is not a request.</p>
 <h2 id="staying-in-step"><a class="header" href="#staying-in-step">Staying in step</a></h2>
 <p>A read compares the version in <code>mgmt_head</code> with its copy, which is one small query, and catches up if
 they differ. A session revoked on one server is refused by the next request on any other.</p>
 <p>A notification channel could avoid some of these queries, but a missed message would leave a disabled
 account working, so the check stays.</p>
 <h2 id="tables"><a class="header" href="#tables">Tables</a></h2>
-<p>Migration <code>0050</code> adds three:</p>
+<p>Migrations <code>0050</code> and <code>0052</code> add:</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -236,9 +240,15 @@ account working, so the check stays.</p>
 <tr><td><code>mgmt_object</code></td><td>One row per object: tenant, kind, key, version, and the document as <code>doc</code> (readable) or <code>sealed</code> (encrypted). A deleted object stays as a marker without a document, so that other servers see the deletion.</td><td>Yes</td></tr>
 <tr><td><code>mgmt_head</code></td><td>The version of the last change</td><td>No, it holds one number</td></tr>
 <tr><td><code>tenant_index</code></td><td>The IDs of all tenants, kept by a trigger on <code>tenant</code></td><td>No, it holds IDs only</td></tr>
+<tr><td><code>mgmt_blob</code></td><td>Files that belong to an object: evidence packs, and the input and result of an export job. Deleted when they expire.</td><td>Yes</td></tr>
+<tr><td><code>webhook_delivery</code></td><td>The webhook queue and its log, kept for 30 days</td><td>Yes</td></tr>
+<tr><td><code>elevation_log</code></td><td>The head of each tenant's elevation event chain, its retention and its pseudonym key</td><td>Yes</td></tr>
+<tr><td><code>elevation_event</code></td><td>The elevation events. A trigger refuses changes, and lets go only of events that retention recorded as removed.</td><td>Yes</td></tr>
 </tbody>
 </table>
 </div>
+<p>The last four are not copied into memory. The server reads them when asked, in the transaction of the
+running change if there is one. <code>mgmt/vault.rs</code> encrypts their contents.</p>
 <p>The other management tables of migration <code>0046</code> stay unused, except that <code>create-admin</code> writes the
 first account, role and binding there. The server takes those over the next time it starts.</p>
 <p>A document has a <code>format</code>. A server that meets a newer one than it knows does not start.</p>
@@ -247,34 +257,59 @@ first account, role and binding there. The server takes those over the next time
 <code>management.kek_file</code>. A kind is stored readable only if its store says so, so a kind someone forgets
 to classify is encrypted. Fields that hold a secret refuse to serialise except for storage, so they
 cannot reach an API response.</p>
+<p>Some keys belong to the whole installation: the OAuth signing key, the pepper for API tokens, and the
+keys behind SIEM checkpoints, export links and approval links. The first server to start makes them
+while it holds the lock on <code>mgmt_head</code>, and every other server loads them. A tenant's code-signing CA is
+made by one request. Its private keys are stored only while the software key store is used; a hardware
+module or key service keeps its own. The offline root key is exported once and never stored.</p>
 <p>To rotate the key, set <code>management.kek_file</code> to the new key and <code>management.previous_kek_file</code> to the
 old one, and restart. The server encrypts everything again at startup. Then remove the old setting.
 With several replicas, stop the others first: they cannot read objects under the new key.</p>
-<h2 id="what-is-not-stored-yet"><a class="header" href="#what-is-not-stored-yet">What is not stored yet</a></h2>
-<p><code>serve</code> logs this list as <code>not_stored</code>, and it is lost at a restart:</p>
+<h2 id="work-that-only-one-server-may-do"><a class="header" href="#work-that-only-one-server-may-do">Work that only one server may do</a></h2>
 <ul>
-<li>Alert rules and incidents, SIEM export jobs, OTLP export settings, the webhook delivery queue</li>
-<li>Ticketing connectors, chat account links</li>
-<li>The code-signing CA, OAuth signing keys, evidence packs, the elevation event log</li>
+<li><strong>Webhook deliveries.</strong> A server claims due deliveries with <code>FOR UPDATE SKIP LOCKED</code> and a lease of two
+minutes on the database's clock, sends them, and records the results in one change. If it stops in
+between, another server sends them again after the lease: delivery is at least once, and a repeat
+has the same event ID (<code>Palisade-Webhook-Id</code>), which receivers must use to recognise it.</li>
+<li><strong>Export jobs.</strong> Claimed in a change, for 15 minutes. A job whose server went away starts again. Only
+the server that holds the claim can finish it. Finished jobs and their files are kept for 7 days.</li>
+<li><strong>Ticket polls.</strong> Claimed in a change, per connector. A ticket is created with the same idempotency key
+every time, or looked up by its correlation ID first, so a repeated create does not make a second one.
+A note can be posted twice if a server stops just after posting it.</li>
 </ul>
-<p>Until these are stored, two replicas also hold different copies of them.</p>
+<h2 id="logs-that-are-hash-chained"><a class="header" href="#logs-that-are-hash-chained">Logs that are hash-chained</a></h2>
+<ul>
+<li><strong>Admin audit</strong> (<code>admin_audit</code>) is appended in the transaction of the change. The SIEM pull streams
+<code>admin-audit</code> and <code>policy-changes</code> read it, so a checkpoint works on every server.</li>
+<li><strong>Elevation events</strong> are chained under a lock on the tenant's row in <code>elevation_log</code>, not under the
+lock for changes, so that many events do not hold up administrators.</li>
+<li><strong>Signing audit</strong> is a kind of object, one per entry. Entries are appended in a change, so they are
+in one order. It has no retention.</li>
+</ul>
+<h2 id="what-is-not-stored"><a class="header" href="#what-is-not-stored">What is not stored</a></h2>
+<p><code>serve</code> logs this as <code>not_stored</code>: the SIEM pull stream <code>events</code>, and telemetry waiting to be sent to a
+collector. Both are copies of events in <code>agent_event</code>. Each server streams the events that it received
+since it started. After a restart a SIEM checkpoint for <code>events</code> answers 410 with the oldest checkpoint
+that is valid, instead of skipping events; a bulk export covers the gap. With several replicas, use the
+syslog output, which each server queues on disk, or bulk exports.</p>
+<p>Rate limits, access tokens fetched from other systems, and counters shown as status are each server's
+own. <code>every_lock_in_a_store_is_classified</code> names them all with the reason.</p>
 <h2 id="limits"><a class="header" href="#limits">Limits</a></h2>
 <ul>
 <li><strong>Measured small only.</strong> Between two VMs with a nearly empty installation, a read took 1.4 ms and a
 change 4.8 ms at the median. Large tenants are not measured.</li>
-<li><strong>Large tenants.</strong> Finding what changed serialises every object of a touched kind. The cost of one
-change grows with the number of those objects, not with the size of the installation. Closed
-approvals and old sessions are not pruned yet.</li>
+<li><strong>Large tenants.</strong> Finding what changed serialises every object of a touched kind, unless its store
+uses <code>TouchMap</code>. The cost of one change grows with the number of those objects, not with the size of
+the installation. Closed approvals and old sessions are not pruned yet.</li>
+<li><strong>Memory.</strong> Every server holds all objects, up to 50,000 alerts per tenant among them, and loads
+them again after a change that failed. Reports over the elevation log read the events they cover
+into memory.</li>
 <li><strong>One change at a time.</strong> Changes across the whole installation run in order.</li>
 </ul>
-<h2 id="the-console-is-not-connected-to-the-fleet"><a class="header" href="#the-console-is-not-connected-to-the-fleet">The console is not connected to the fleet</a></h2>
-<p>A separate piece of work: in a production server nothing fills the console's list of computers or its
-execution events, and starting a deployment in the console only records it. Enrolled devices, their
-events and the policy bundles they receive are handled by the enrolment service, which the management
-code does not call.</p>
-<p>When that is connected, computers and events should be read from the enrolment service's tables and
-not copied into management state. A deployment ring should publish its bundle in the transaction of
-the change that advances it.</p>
+<h2 id="enrolled-devices"><a class="header" href="#enrolled-devices">Enrolled devices</a></h2>
+<p>Computers, their events and the bundles they receive stay in the enrolment service's tables. The console
+reads them there, and a change publishes its bundles in its own transaction:
+<a href="console-fleet.html">the console and enrolled devices</a>.</p>
 <h2 id="tests"><a class="header" href="#tests">Tests</a></h2>
 <p><code>crates/palisade-server/tests/postgres/mgmt_state.rs</code>, against a real database:</p>
 <ul>
@@ -286,7 +321,20 @@ all succeed, and both end with the same state.</li>
 <li>Damaged documents and a wrong key stop startup. A rotated key works.</li>
 <li>A TOTP secret does not appear in the stored rows.</li>
 </ul>
-<p><code>every_field_is_classified</code> in <code>mgmt/mod.rs</code> fails when a new store is neither stored nor listed.</p>
+<p><code>mgmt_stores.rs</code>, with two servers on one database:</p>
+<ul>
+<li>Forty webhook events arrive once each. One whose server stopped while sending arrives again under the
+same ID, after its claim ran out and not before.</li>
+<li>Events appended on both servers at once form one valid chain, which survives a restart and retention. A
+removed event is noticed.</li>
+<li>Two servers that start together have the same keys. API secrets, tokens and checkpoints from one
+work on the other.</li>
+<li>An evidence pack and an export made on one server can be downloaded from the other. No private key
+and no content appears in the rows. After a key rotation every table is under the new key.</li>
+</ul>
+<p><code>mgmt/restart_tests.rs</code> checks the rules of each store across a restart, without a database.</p>
+<p><code>every_field_is_classified</code> in <code>mgmt/mod.rs</code> fails when a new store is not stored.
+<code>every_lock_in_a_store_is_classified</code> fails when a store keeps something in memory without a reason.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/management-state-storage.md"><code>docs/architecture/management-state-storage.md</code></a> on GitHub.</small></p>
 
@@ -298,7 +346,7 @@ all succeed, and both end with the same state.</li>
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../../docs/adr/index.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../../docs/architecture/console-fleet.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -312,7 +360,7 @@ all succeed, and both end with the same state.</li>
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../../docs/adr/index.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../../docs/architecture/console-fleet.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

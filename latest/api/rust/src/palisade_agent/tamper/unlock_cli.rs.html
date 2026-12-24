@@ -193,154 +193,159 @@
 <a href=#193 id=193 data-nosnippet>193</a>    })<span class="question-mark">?
 <a href=#194 id=194 data-nosnippet>194</a></span>}
 <a href=#195 id=195 data-nosnippet>195</a>
-<a href=#196 id=196 data-nosnippet>196</a><span class="doccomment">/// Whether `store` currently holds an open, unexpired break-glass session
-<a href=#197 id=197 data-nosnippet>197</a>/// allowing `op` at `now`. Used by `--deregister-uninstall` so an enrolled
-<a href=#198 id=198 data-nosnippet>198</a>/// device can only be deregistered after an authorised uninstall unlock.
-<a href=#199 id=199 data-nosnippet>199</a>///
-<a href=#200 id=200 data-nosnippet>200</a>/// # Errors
+<a href=#196 id=196 data-nosnippet>196</a><span class="doccomment">/// Whether `store` currently holds what [`unlock`] accepts for `op`: an open,
+<a href=#197 id=197 data-nosnippet>197</a>/// unexpired break-glass session, or for an uninstall the server's release of
+<a href=#198 id=198 data-nosnippet>198</a>/// the device, which needs no token. Used by `--deregister-uninstall` so an
+<a href=#199 id=199 data-nosnippet>199</a>/// enrolled device can only be deregistered after an authorised uninstall
+<a href=#200 id=200 data-nosnippet>200</a>/// unlock.
 <a href=#201 id=201 data-nosnippet>201</a>///
-<a href=#202 id=202 data-nosnippet>202</a>/// Any I/O or sealing error reading the protected break-glass state.
-<a href=#203 id=203 data-nosnippet>203</a></span><span class="kw">pub fn </span>has_authorized_session(
-<a href=#204 id=204 data-nosnippet>204</a>    store: <span class="kw-2">&amp;</span>StateStore,
-<a href=#205 id=205 data-nosnippet>205</a>    op: Operation,
-<a href=#206 id=206 data-nosnippet>206</a>    now: Timestamp,
-<a href=#207 id=207 data-nosnippet>207</a>) -&gt; io::Result&lt;bool&gt; {
-<a href=#208 id=208 data-nosnippet>208</a>    <span class="kw">let </span>state = store.load()<span class="question-mark">?</span>;
-<a href=#209 id=209 data-nosnippet>209</a>    <span class="kw">let </span>now_us = now.unix_micros();
-<a href=#210 id=210 data-nosnippet>210</a>    <span class="prelude-val">Ok</span>(state
-<a href=#211 id=211 data-nosnippet>211</a>        .session
-<a href=#212 id=212 data-nosnippet>212</a>        .is_some_and(|session| session.ops &amp; op.bit() != <span class="number">0 </span>&amp;&amp; session.token.expires &gt; now_us))
-<a href=#213 id=213 data-nosnippet>213</a>}
-<a href=#214 id=214 data-nosnippet>214</a>
-<a href=#215 id=215 data-nosnippet>215</a><span class="doccomment">/// Redeems any `#222` break-glass credential (Mechanism A, B, C, or D) for any
-<a href=#216 id=216 data-nosnippet>216</a>/// of the 8 protected operations against `store`, recording audit notices
-<a href=#217 id=217 data-nosnippet>217</a>/// durably for the service to report.
-<a href=#218 id=218 data-nosnippet>218</a>///
-<a href=#219 id=219 data-nosnippet>219</a>/// # Errors
-<a href=#220 id=220 data-nosnippet>220</a>///
-<a href=#221 id=221 data-nosnippet>221</a>/// [`UnlockError`] on I/O error or refused credential.
-<a href=#222 id=222 data-nosnippet>222</a></span><span class="attr">#[allow(clippy::too_many_arguments)]
-<a href=#223 id=223 data-nosnippet>223</a></span><span class="kw">pub fn </span>unlock_with_mechanism(
-<a href=#224 id=224 data-nosnippet>224</a>    store: <span class="kw-2">&amp;</span>StateStore,
-<a href=#225 id=225 data-nosnippet>225</a>    device: io::Result&lt;<span class="prelude-ty">Option</span>&lt;(Device, <span class="prelude-ty">Option</span>&lt;DeviceSecret&gt;)&gt;&gt;,
-<a href=#226 id=226 data-nosnippet>226</a>    credential: BreakGlassCredential&lt;<span class="lifetime">'_</span>&gt;,
-<a href=#227 id=227 data-nosnippet>227</a>    policy: <span class="kw-2">&amp;</span>BreakGlassPolicy,
-<a href=#228 id=228 data-nosnippet>228</a>    op: Operation,
-<a href=#229 id=229 data-nosnippet>229</a>    now: Timestamp,
-<a href=#230 id=230 data-nosnippet>230</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Outcome, UnlockError&gt; {
-<a href=#231 id=231 data-nosnippet>231</a>    <span class="kw">let </span><span class="prelude-val">Some</span>((device, daily_secret)) = device<span class="question-mark">? </span><span class="kw">else </span>{
-<a href=#232 id=232 data-nosnippet>232</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(Outcome::NotProtected);
-<a href=#233 id=233 data-nosnippet>233</a>    };
-<a href=#234 id=234 data-nosnippet>234</a>    <span class="kw">let </span>at = now.unix_micros();
-<a href=#235 id=235 data-nosnippet>235</a>    store.update(|s| {
-<a href=#236 id=236 data-nosnippet>236</a>        <span class="kw">match </span>redeem_with_mechanism(
-<a href=#237 id=237 data-nosnippet>237</a>            s,
-<a href=#238 id=238 data-nosnippet>238</a>            credential,
-<a href=#239 id=239 data-nosnippet>239</a>            <span class="kw-2">&amp;</span>device,
-<a href=#240 id=240 data-nosnippet>240</a>            daily_secret.as_ref(),
-<a href=#241 id=241 data-nosnippet>241</a>            policy,
-<a href=#242 id=242 data-nosnippet>242</a>            now,
-<a href=#243 id=243 data-nosnippet>243</a>            op,
-<a href=#244 id=244 data-nosnippet>244</a>        ) {
-<a href=#245 id=245 data-nosnippet>245</a>            <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(Outcome::Unlocked)),
-<a href=#246 id=246 data-nosnippet>246</a>            <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#247 id=247 data-nosnippet>247</a>                <span class="kw">match </span>e {
-<a href=#248 id=248 data-nosnippet>248</a>                    RedeemError::Revoked =&gt; s.notice(Notice {
-<a href=#249 id=249 data-nosnippet>249</a>                        kind: NoticeKind::Revoked,
-<a href=#250 id=250 data-nosnippet>250</a>                        detail: <span class="number">0</span>,
-<a href=#251 id=251 data-nosnippet>251</a>                        at,
-<a href=#252 id=252 data-nosnippet>252</a>                    }),
-<a href=#253 id=253 data-nosnippet>253</a>                    RedeemError::Replay =&gt; s.notice(Notice {
-<a href=#254 id=254 data-nosnippet>254</a>                        kind: NoticeKind::Replay,
-<a href=#255 id=255 data-nosnippet>255</a>                        detail: op.index(),
+<a href=#202 id=202 data-nosnippet>202</a>/// # Errors
+<a href=#203 id=203 data-nosnippet>203</a>///
+<a href=#204 id=204 data-nosnippet>204</a>/// Any I/O or sealing error reading the protected break-glass state.
+<a href=#205 id=205 data-nosnippet>205</a></span><span class="kw">pub fn </span>has_authorized_session(
+<a href=#206 id=206 data-nosnippet>206</a>    store: <span class="kw-2">&amp;</span>StateStore,
+<a href=#207 id=207 data-nosnippet>207</a>    op: Operation,
+<a href=#208 id=208 data-nosnippet>208</a>    now: Timestamp,
+<a href=#209 id=209 data-nosnippet>209</a>) -&gt; io::Result&lt;bool&gt; {
+<a href=#210 id=210 data-nosnippet>210</a>    <span class="kw">let </span>state = store.load()<span class="question-mark">?</span>;
+<a href=#211 id=211 data-nosnippet>211</a>    <span class="kw">let </span>now_us = now.unix_micros();
+<a href=#212 id=212 data-nosnippet>212</a>    <span class="kw">let </span>released = op == Operation::Uninstall
+<a href=#213 id=213 data-nosnippet>213</a>        &amp;&amp; state.has_valid_unmanaged_release(now_us.max(state.floor), <span class="bool-val">false</span>);
+<a href=#214 id=214 data-nosnippet>214</a>    <span class="prelude-val">Ok</span>(released
+<a href=#215 id=215 data-nosnippet>215</a>        || state
+<a href=#216 id=216 data-nosnippet>216</a>            .session
+<a href=#217 id=217 data-nosnippet>217</a>            .is_some_and(|session| session.ops &amp; op.bit() != <span class="number">0 </span>&amp;&amp; session.token.expires &gt; now_us))
+<a href=#218 id=218 data-nosnippet>218</a>}
+<a href=#219 id=219 data-nosnippet>219</a>
+<a href=#220 id=220 data-nosnippet>220</a><span class="doccomment">/// Redeems any `#222` break-glass credential (Mechanism A, B, C, or D) for any
+<a href=#221 id=221 data-nosnippet>221</a>/// of the 8 protected operations against `store`, recording audit notices
+<a href=#222 id=222 data-nosnippet>222</a>/// durably for the service to report.
+<a href=#223 id=223 data-nosnippet>223</a>///
+<a href=#224 id=224 data-nosnippet>224</a>/// # Errors
+<a href=#225 id=225 data-nosnippet>225</a>///
+<a href=#226 id=226 data-nosnippet>226</a>/// [`UnlockError`] on I/O error or refused credential.
+<a href=#227 id=227 data-nosnippet>227</a></span><span class="attr">#[allow(clippy::too_many_arguments)]
+<a href=#228 id=228 data-nosnippet>228</a></span><span class="kw">pub fn </span>unlock_with_mechanism(
+<a href=#229 id=229 data-nosnippet>229</a>    store: <span class="kw-2">&amp;</span>StateStore,
+<a href=#230 id=230 data-nosnippet>230</a>    device: io::Result&lt;<span class="prelude-ty">Option</span>&lt;(Device, <span class="prelude-ty">Option</span>&lt;DeviceSecret&gt;)&gt;&gt;,
+<a href=#231 id=231 data-nosnippet>231</a>    credential: BreakGlassCredential&lt;<span class="lifetime">'_</span>&gt;,
+<a href=#232 id=232 data-nosnippet>232</a>    policy: <span class="kw-2">&amp;</span>BreakGlassPolicy,
+<a href=#233 id=233 data-nosnippet>233</a>    op: Operation,
+<a href=#234 id=234 data-nosnippet>234</a>    now: Timestamp,
+<a href=#235 id=235 data-nosnippet>235</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Outcome, UnlockError&gt; {
+<a href=#236 id=236 data-nosnippet>236</a>    <span class="kw">let </span><span class="prelude-val">Some</span>((device, daily_secret)) = device<span class="question-mark">? </span><span class="kw">else </span>{
+<a href=#237 id=237 data-nosnippet>237</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(Outcome::NotProtected);
+<a href=#238 id=238 data-nosnippet>238</a>    };
+<a href=#239 id=239 data-nosnippet>239</a>    <span class="kw">let </span>at = now.unix_micros();
+<a href=#240 id=240 data-nosnippet>240</a>    store.update(|s| {
+<a href=#241 id=241 data-nosnippet>241</a>        <span class="kw">match </span>redeem_with_mechanism(
+<a href=#242 id=242 data-nosnippet>242</a>            s,
+<a href=#243 id=243 data-nosnippet>243</a>            credential,
+<a href=#244 id=244 data-nosnippet>244</a>            <span class="kw-2">&amp;</span>device,
+<a href=#245 id=245 data-nosnippet>245</a>            daily_secret.as_ref(),
+<a href=#246 id=246 data-nosnippet>246</a>            policy,
+<a href=#247 id=247 data-nosnippet>247</a>            now,
+<a href=#248 id=248 data-nosnippet>248</a>            op,
+<a href=#249 id=249 data-nosnippet>249</a>        ) {
+<a href=#250 id=250 data-nosnippet>250</a>            <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(Outcome::Unlocked)),
+<a href=#251 id=251 data-nosnippet>251</a>            <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#252 id=252 data-nosnippet>252</a>                <span class="kw">match </span>e {
+<a href=#253 id=253 data-nosnippet>253</a>                    RedeemError::Revoked =&gt; s.notice(Notice {
+<a href=#254 id=254 data-nosnippet>254</a>                        kind: NoticeKind::Revoked,
+<a href=#255 id=255 data-nosnippet>255</a>                        detail: <span class="number">0</span>,
 <a href=#256 id=256 data-nosnippet>256</a>                        at,
 <a href=#257 id=257 data-nosnippet>257</a>                    }),
-<a href=#258 id=258 data-nosnippet>258</a>                    RedeemError::Rejected(r) =&gt; s.notice(Notice {
-<a href=#259 id=259 data-nosnippet>259</a>                        kind: NoticeKind::Rejected,
-<a href=#260 id=260 data-nosnippet>260</a>                        detail: rejection_code(<span class="prelude-val">Some</span>(r)),
+<a href=#258 id=258 data-nosnippet>258</a>                    RedeemError::Replay =&gt; s.notice(Notice {
+<a href=#259 id=259 data-nosnippet>259</a>                        kind: NoticeKind::Replay,
+<a href=#260 id=260 data-nosnippet>260</a>                        detail: op.index(),
 <a href=#261 id=261 data-nosnippet>261</a>                        at,
 <a href=#262 id=262 data-nosnippet>262</a>                    }),
-<a href=#263 id=263 data-nosnippet>263</a>                    RedeemError::NotAllowed(denied) =&gt; s.notice(Notice {
-<a href=#264 id=264 data-nosnippet>264</a>                        kind: NoticeKind::OperationDenied,
-<a href=#265 id=265 data-nosnippet>265</a>                        detail: denied.index(),
+<a href=#263 id=263 data-nosnippet>263</a>                    RedeemError::Rejected(r) =&gt; s.notice(Notice {
+<a href=#264 id=264 data-nosnippet>264</a>                        kind: NoticeKind::Rejected,
+<a href=#265 id=265 data-nosnippet>265</a>                        detail: rejection_code(<span class="prelude-val">Some</span>(r)),
 <a href=#266 id=266 data-nosnippet>266</a>                        at,
 <a href=#267 id=267 data-nosnippet>267</a>                    }),
-<a href=#268 id=268 data-nosnippet>268</a>                    RedeemError::Malformed(<span class="kw">_</span>) | RedeemError::MechanismDisabled =&gt; {
-<a href=#269 id=269 data-nosnippet>269</a>                        s.notice(Notice {
-<a href=#270 id=270 data-nosnippet>270</a>                            kind: NoticeKind::Rejected,
-<a href=#271 id=271 data-nosnippet>271</a>                            detail: <span class="number">0</span>,
-<a href=#272 id=272 data-nosnippet>272</a>                            at,
-<a href=#273 id=273 data-nosnippet>273</a>                        });
-<a href=#274 id=274 data-nosnippet>274</a>                    }
-<a href=#275 id=275 data-nosnippet>275</a>                    <span class="comment">// Local credential failure/lockout notices were already queued
-<a href=#276 id=276 data-nosnippet>276</a>                    // by `redeem_with_mechanism`.
-<a href=#277 id=277 data-nosnippet>277</a>                    </span>RedeemError::InvalidCredential
-<a href=#278 id=278 data-nosnippet>278</a>                    | RedeemError::LockedOut { .. }
-<a href=#279 id=279 data-nosnippet>279</a>                    | RedeemError::State(<span class="kw">_</span>)
-<a href=#280 id=280 data-nosnippet>280</a>                    | RedeemError::RandomFailed =&gt; {}
-<a href=#281 id=281 data-nosnippet>281</a>                }
-<a href=#282 id=282 data-nosnippet>282</a>                <span class="kw">if </span>op == Operation::Uninstall {
-<a href=#283 id=283 data-nosnippet>283</a>                    s.notice(Notice {
-<a href=#284 id=284 data-nosnippet>284</a>                        kind: NoticeKind::UninstallBlocked,
-<a href=#285 id=285 data-nosnippet>285</a>                        detail: <span class="number">0</span>,
-<a href=#286 id=286 data-nosnippet>286</a>                        at,
-<a href=#287 id=287 data-nosnippet>287</a>                    });
-<a href=#288 id=288 data-nosnippet>288</a>                }
-<a href=#289 id=289 data-nosnippet>289</a>                <span class="prelude-val">Ok</span>::&lt;<span class="kw">_</span>, io::Error&gt;(<span class="prelude-val">Err</span>(UnlockError::Refused(e)))
-<a href=#290 id=290 data-nosnippet>290</a>            }
-<a href=#291 id=291 data-nosnippet>291</a>        }
-<a href=#292 id=292 data-nosnippet>292</a>    })<span class="question-mark">?
-<a href=#293 id=293 data-nosnippet>293</a></span>}
-<a href=#294 id=294 data-nosnippet>294</a>
-<a href=#295 id=295 data-nosnippet>295</a><span class="doccomment">/// The device this agent enrolled as, with its trust set accepted at `now`
-<a href=#296 id=296 data-nosnippet>296</a>/// (as the comms subsystem does at start), or `None` if not enrolled.
-<a href=#297 id=297 data-nosnippet>297</a>///
-<a href=#298 id=298 data-nosnippet>298</a>/// # Errors
-<a href=#299 id=299 data-nosnippet>299</a>///
-<a href=#300 id=300 data-nosnippet>300</a>/// An identity that exists but cannot be read, unsealed or checked.
-<a href=#301 id=301 data-nosnippet>301</a></span><span class="kw">pub fn </span>enrolled_device(
-<a href=#302 id=302 data-nosnippet>302</a>    data_dir: <span class="kw-2">&amp;</span>Path,
-<a href=#303 id=303 data-nosnippet>303</a>    protector: Box&lt;<span class="kw">dyn </span><span class="kw">crate</span>::policy_cache::Protector&gt;,
-<a href=#304 id=304 data-nosnippet>304</a>    now: Timestamp,
-<a href=#305 id=305 data-nosnippet>305</a>) -&gt; io::Result&lt;<span class="prelude-ty">Option</span>&lt;Device&gt;&gt; {
-<a href=#306 id=306 data-nosnippet>306</a>    <span class="prelude-val">Ok</span>(enrolled_device_with_secret(data_dir, protector, now)<span class="question-mark">?</span>.map(|(device, <span class="kw">_</span>)| device))
-<a href=#307 id=307 data-nosnippet>307</a>}
-<a href=#308 id=308 data-nosnippet>308</a>
-<a href=#309 id=309 data-nosnippet>309</a><span class="doccomment">/// Loads both the enrolled [`Device`] and its sealed 256-bit offline
-<a href=#310 id=310 data-nosnippet>310</a>/// daily-code [`DeviceSecret`] (#222 Mechanism C), if provisioned.
-<a href=#311 id=311 data-nosnippet>311</a>///
-<a href=#312 id=312 data-nosnippet>312</a>/// # Errors
-<a href=#313 id=313 data-nosnippet>313</a>///
-<a href=#314 id=314 data-nosnippet>314</a>/// An identity that exists but cannot be read, unsealed or checked.
-<a href=#315 id=315 data-nosnippet>315</a></span><span class="kw">pub fn </span>enrolled_device_with_secret(
-<a href=#316 id=316 data-nosnippet>316</a>    data_dir: <span class="kw-2">&amp;</span>Path,
-<a href=#317 id=317 data-nosnippet>317</a>    protector: Box&lt;<span class="kw">dyn </span><span class="kw">crate</span>::policy_cache::Protector&gt;,
-<a href=#318 id=318 data-nosnippet>318</a>    now: Timestamp,
-<a href=#319 id=319 data-nosnippet>319</a>) -&gt; io::Result&lt;<span class="prelude-ty">Option</span>&lt;(Device, <span class="prelude-ty">Option</span>&lt;DeviceSecret&gt;)&gt;&gt; {
-<a href=#320 id=320 data-nosnippet>320</a>    <span class="kw">let </span>store = <span class="kw">crate</span>::comms::identity::IdentityStore::new(data_dir, protector);
-<a href=#321 id=321 data-nosnippet>321</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(identity) = store.load()<span class="question-mark">? </span><span class="kw">else </span>{
-<a href=#322 id=322 data-nosnippet>322</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
-<a href=#323 id=323 data-nosnippet>323</a>    };
-<a href=#324 id=324 data-nosnippet>324</a>    device_with_secret(<span class="kw-2">&amp;</span>identity, now).map(<span class="prelude-val">Some</span>)
-<a href=#325 id=325 data-nosnippet>325</a>}
-<a href=#326 id=326 data-nosnippet>326</a>
-<a href=#327 id=327 data-nosnippet>327</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>device_with_secret(
-<a href=#328 id=328 data-nosnippet>328</a>    identity: <span class="kw-2">&amp;</span><span class="kw">crate</span>::comms::identity::Identity,
-<a href=#329 id=329 data-nosnippet>329</a>    now: Timestamp,
-<a href=#330 id=330 data-nosnippet>330</a>) -&gt; io::Result&lt;(Device, <span class="prelude-ty">Option</span>&lt;DeviceSecret&gt;)&gt; {
-<a href=#331 id=331 data-nosnippet>331</a>    <span class="kw">let </span>(<span class="kw">_</span>, trust) = <span class="kw">crate</span>::comms::anchor_of(identity, now)
-<a href=#332 id=332 data-nosnippet>332</a>        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))<span class="question-mark">?</span>;
-<a href=#333 id=333 data-nosnippet>333</a>    <span class="kw">let </span>daily_secret = identity
-<a href=#334 id=334 data-nosnippet>334</a>        .daily_code_secret
-<a href=#335 id=335 data-nosnippet>335</a>        .as_ref()
-<a href=#336 id=336 data-nosnippet>336</a>        .map(|s| DeviceSecret::from_bytes(<span class="kw-2">**</span>s));
-<a href=#337 id=337 data-nosnippet>337</a>    <span class="prelude-val">Ok</span>((
-<a href=#338 id=338 data-nosnippet>338</a>        Device {
-<a href=#339 id=339 data-nosnippet>339</a>            device: identity.device,
-<a href=#340 id=340 data-nosnippet>340</a>            tenant: identity.tenant,
-<a href=#341 id=341 data-nosnippet>341</a>            trust,
-<a href=#342 id=342 data-nosnippet>342</a>        },
-<a href=#343 id=343 data-nosnippet>343</a>        daily_secret,
-<a href=#344 id=344 data-nosnippet>344</a>    ))
-<a href=#345 id=345 data-nosnippet>345</a>}
+<a href=#268 id=268 data-nosnippet>268</a>                    RedeemError::NotAllowed(denied) =&gt; s.notice(Notice {
+<a href=#269 id=269 data-nosnippet>269</a>                        kind: NoticeKind::OperationDenied,
+<a href=#270 id=270 data-nosnippet>270</a>                        detail: denied.index(),
+<a href=#271 id=271 data-nosnippet>271</a>                        at,
+<a href=#272 id=272 data-nosnippet>272</a>                    }),
+<a href=#273 id=273 data-nosnippet>273</a>                    RedeemError::Malformed(<span class="kw">_</span>) | RedeemError::MechanismDisabled =&gt; {
+<a href=#274 id=274 data-nosnippet>274</a>                        s.notice(Notice {
+<a href=#275 id=275 data-nosnippet>275</a>                            kind: NoticeKind::Rejected,
+<a href=#276 id=276 data-nosnippet>276</a>                            detail: <span class="number">0</span>,
+<a href=#277 id=277 data-nosnippet>277</a>                            at,
+<a href=#278 id=278 data-nosnippet>278</a>                        });
+<a href=#279 id=279 data-nosnippet>279</a>                    }
+<a href=#280 id=280 data-nosnippet>280</a>                    <span class="comment">// Local credential failure/lockout notices were already queued
+<a href=#281 id=281 data-nosnippet>281</a>                    // by `redeem_with_mechanism`.
+<a href=#282 id=282 data-nosnippet>282</a>                    </span>RedeemError::InvalidCredential
+<a href=#283 id=283 data-nosnippet>283</a>                    | RedeemError::LockedOut { .. }
+<a href=#284 id=284 data-nosnippet>284</a>                    | RedeemError::State(<span class="kw">_</span>)
+<a href=#285 id=285 data-nosnippet>285</a>                    | RedeemError::RandomFailed =&gt; {}
+<a href=#286 id=286 data-nosnippet>286</a>                }
+<a href=#287 id=287 data-nosnippet>287</a>                <span class="kw">if </span>op == Operation::Uninstall {
+<a href=#288 id=288 data-nosnippet>288</a>                    s.notice(Notice {
+<a href=#289 id=289 data-nosnippet>289</a>                        kind: NoticeKind::UninstallBlocked,
+<a href=#290 id=290 data-nosnippet>290</a>                        detail: <span class="number">0</span>,
+<a href=#291 id=291 data-nosnippet>291</a>                        at,
+<a href=#292 id=292 data-nosnippet>292</a>                    });
+<a href=#293 id=293 data-nosnippet>293</a>                }
+<a href=#294 id=294 data-nosnippet>294</a>                <span class="prelude-val">Ok</span>::&lt;<span class="kw">_</span>, io::Error&gt;(<span class="prelude-val">Err</span>(UnlockError::Refused(e)))
+<a href=#295 id=295 data-nosnippet>295</a>            }
+<a href=#296 id=296 data-nosnippet>296</a>        }
+<a href=#297 id=297 data-nosnippet>297</a>    })<span class="question-mark">?
+<a href=#298 id=298 data-nosnippet>298</a></span>}
+<a href=#299 id=299 data-nosnippet>299</a>
+<a href=#300 id=300 data-nosnippet>300</a><span class="doccomment">/// The device this agent enrolled as, with its trust set accepted at `now`
+<a href=#301 id=301 data-nosnippet>301</a>/// (as the comms subsystem does at start), or `None` if not enrolled.
+<a href=#302 id=302 data-nosnippet>302</a>///
+<a href=#303 id=303 data-nosnippet>303</a>/// # Errors
+<a href=#304 id=304 data-nosnippet>304</a>///
+<a href=#305 id=305 data-nosnippet>305</a>/// An identity that exists but cannot be read, unsealed or checked.
+<a href=#306 id=306 data-nosnippet>306</a></span><span class="kw">pub fn </span>enrolled_device(
+<a href=#307 id=307 data-nosnippet>307</a>    data_dir: <span class="kw-2">&amp;</span>Path,
+<a href=#308 id=308 data-nosnippet>308</a>    protector: Box&lt;<span class="kw">dyn </span><span class="kw">crate</span>::policy_cache::Protector&gt;,
+<a href=#309 id=309 data-nosnippet>309</a>    now: Timestamp,
+<a href=#310 id=310 data-nosnippet>310</a>) -&gt; io::Result&lt;<span class="prelude-ty">Option</span>&lt;Device&gt;&gt; {
+<a href=#311 id=311 data-nosnippet>311</a>    <span class="prelude-val">Ok</span>(enrolled_device_with_secret(data_dir, protector, now)<span class="question-mark">?</span>.map(|(device, <span class="kw">_</span>)| device))
+<a href=#312 id=312 data-nosnippet>312</a>}
+<a href=#313 id=313 data-nosnippet>313</a>
+<a href=#314 id=314 data-nosnippet>314</a><span class="doccomment">/// Loads both the enrolled [`Device`] and its sealed 256-bit offline
+<a href=#315 id=315 data-nosnippet>315</a>/// daily-code [`DeviceSecret`] (#222 Mechanism C), if provisioned.
+<a href=#316 id=316 data-nosnippet>316</a>///
+<a href=#317 id=317 data-nosnippet>317</a>/// # Errors
+<a href=#318 id=318 data-nosnippet>318</a>///
+<a href=#319 id=319 data-nosnippet>319</a>/// An identity that exists but cannot be read, unsealed or checked.
+<a href=#320 id=320 data-nosnippet>320</a></span><span class="kw">pub fn </span>enrolled_device_with_secret(
+<a href=#321 id=321 data-nosnippet>321</a>    data_dir: <span class="kw-2">&amp;</span>Path,
+<a href=#322 id=322 data-nosnippet>322</a>    protector: Box&lt;<span class="kw">dyn </span><span class="kw">crate</span>::policy_cache::Protector&gt;,
+<a href=#323 id=323 data-nosnippet>323</a>    now: Timestamp,
+<a href=#324 id=324 data-nosnippet>324</a>) -&gt; io::Result&lt;<span class="prelude-ty">Option</span>&lt;(Device, <span class="prelude-ty">Option</span>&lt;DeviceSecret&gt;)&gt;&gt; {
+<a href=#325 id=325 data-nosnippet>325</a>    <span class="kw">let </span>store = <span class="kw">crate</span>::comms::identity::IdentityStore::new(data_dir, protector);
+<a href=#326 id=326 data-nosnippet>326</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(identity) = store.load()<span class="question-mark">? </span><span class="kw">else </span>{
+<a href=#327 id=327 data-nosnippet>327</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
+<a href=#328 id=328 data-nosnippet>328</a>    };
+<a href=#329 id=329 data-nosnippet>329</a>    device_with_secret(<span class="kw-2">&amp;</span>identity, now).map(<span class="prelude-val">Some</span>)
+<a href=#330 id=330 data-nosnippet>330</a>}
+<a href=#331 id=331 data-nosnippet>331</a>
+<a href=#332 id=332 data-nosnippet>332</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>device_with_secret(
+<a href=#333 id=333 data-nosnippet>333</a>    identity: <span class="kw-2">&amp;</span><span class="kw">crate</span>::comms::identity::Identity,
+<a href=#334 id=334 data-nosnippet>334</a>    now: Timestamp,
+<a href=#335 id=335 data-nosnippet>335</a>) -&gt; io::Result&lt;(Device, <span class="prelude-ty">Option</span>&lt;DeviceSecret&gt;)&gt; {
+<a href=#336 id=336 data-nosnippet>336</a>    <span class="kw">let </span>(<span class="kw">_</span>, trust) = <span class="kw">crate</span>::comms::anchor_of(identity, now)
+<a href=#337 id=337 data-nosnippet>337</a>        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))<span class="question-mark">?</span>;
+<a href=#338 id=338 data-nosnippet>338</a>    <span class="kw">let </span>daily_secret = identity
+<a href=#339 id=339 data-nosnippet>339</a>        .daily_code_secret
+<a href=#340 id=340 data-nosnippet>340</a>        .as_ref()
+<a href=#341 id=341 data-nosnippet>341</a>        .map(|s| DeviceSecret::from_bytes(<span class="kw-2">**</span>s));
+<a href=#342 id=342 data-nosnippet>342</a>    <span class="prelude-val">Ok</span>((
+<a href=#343 id=343 data-nosnippet>343</a>        Device {
+<a href=#344 id=344 data-nosnippet>344</a>            device: identity.device,
+<a href=#345 id=345 data-nosnippet>345</a>            tenant: identity.tenant,
+<a href=#346 id=346 data-nosnippet>346</a>            trust,
+<a href=#347 id=347 data-nosnippet>347</a>        },
+<a href=#348 id=348 data-nosnippet>348</a>        daily_secret,
+<a href=#349 id=349 data-nosnippet>349</a>    ))
+<a href=#350 id=350 data-nosnippet>350</a>}
 </code></pre></div></section></main></body></html>

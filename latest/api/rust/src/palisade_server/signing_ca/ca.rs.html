@@ -606,7 +606,7 @@
 <a href=#606 id=606 data-nosnippet>606</a>}
 <a href=#607 id=607 data-nosnippet>607</a>
 <a href=#608 id=608 data-nosnippet>608</a><span class="doccomment">/// Tenant-scoped CA state stored inside the signing CA engine.
-<a href=#609 id=609 data-nosnippet>609</a></span><span class="attr">#[derive(Debug, Clone)]
+<a href=#609 id=609 data-nosnippet>609</a></span><span class="attr">#[derive(Debug, Clone, Serialize, Deserialize)]
 <a href=#610 id=610 data-nosnippet>610</a></span><span class="kw">pub struct </span>TenantCaState {
 <a href=#611 id=611 data-nosnippet>611</a>    <span class="doccomment">/// Operating mode.
 <a href=#612 id=612 data-nosnippet>612</a>    </span><span class="kw">pub </span>mode: CaMode,

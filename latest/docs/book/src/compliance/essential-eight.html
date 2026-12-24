@@ -36,10 +36,10 @@
             const path_to_root = "../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "../../../../searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../toc-05430a2a.js"></script>
+        <script src="../../../../toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -246,7 +246,7 @@ application control is effective. The <a href="ism.html">ISM page</a> lists them
 <tbody>
 <tr><td>ISM-0955</td><td>Implemented using cryptographic hash rules, publisher certificate rules or path rules.</td><td>All three are identity criteria; <a href="../concepts/identities.html">Identities</a>.</td></tr>
 <tr><td>ISM-1471</td><td>Publisher rules use publisher names and product names.</td><td><code>palisade-fileid</code> records the publisher and product pair; validation warns on weak identities.</td></tr>
-<tr><td>ISM-1392</td><td>Path rules: only approved users can modify approved files and write to approved folders.</td><td>Allow rules on paths only match where the path and its ancestors are not user-writable.</td></tr>
+<tr><td>ISM-1392</td><td>Path rules: only approved users can modify approved files and write to approved folders.</td><td>Allow rules on paths only match where users cannot change the file or its folder, or replace a folder above it.</td></tr>
 <tr><td>ISM-1746</td><td>Path rules: only approved users can change permissions on approved files and folders.</td><td>The same ACL check covers permission changes.</td></tr>
 <tr><td>ISM-0846</td><td>Users cannot disable or bypass application control.</td><td>Agent self-protection in <a href="https://github.com/jusso-dev/palisade/issues/18">#18</a> and the <a href="../../../security/threat-model.html">threat model</a>; overrides are time-boxed and logged.</td></tr>
 </tbody>

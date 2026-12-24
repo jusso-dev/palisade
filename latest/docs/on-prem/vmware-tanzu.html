@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "../../searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-05430a2a.js"></script>
+        <script src="../../toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -274,16 +274,35 @@ kubectl -n palisade create secret generic palisade-management-kek \
 kubectl -n palisade create secret generic palisade-db-admin \
   --from-file=admin-password=./palisade-secrets/secrets/pg-bootstrap-admin.password
 
-# Public CA bundles (Agent Issuing CA + PostgreSQL CA)
+# Agent enrolment and policy signing
+kubectl -n palisade create secret generic palisade-enrol \
+  --from-file=./palisade-secrets/tls/agent-ca.key \
+  --from-file=./palisade-secrets/secrets/enrol-pepper.key \
+  --from-file=./palisade-secrets/secrets/policy-signing.key \
+  --from-file=./palisade-secrets/secrets/unlock-signing.key \
+  --from-file=./palisade-secrets/secrets/escrow-kek.key
+
+# Public files: the CAs, and the signed list of keys that agents trust
 kubectl -n palisade create configmap palisade-ca-bundles \
+  --from-file=./palisade-secrets/tls/root-ca.crt \
+  --from-file=./palisade-secrets/tls/trust-set.bin \
   --from-file=agent-ca.crt=./palisade-secrets/tls/agent-ca.crt \
   --from-file=db-ca.crt=./palisade-secrets/tls/root-ca.crt
 </code></pre>
+<blockquote>
+<p><strong>Agents check the server against a pinned root CA</strong>, the one in <code>root-ca.crt</code>. A server certificate from
+another CA works for browsers, but agents refuse it. So create <code>palisade-server-tls</code> from the
+generated files, and replace it before its 397 days end
+(<a href="../../crates/palisade-server/index.html#setting-up">how</a>):</p>
+<pre><code class="language-bash">kubectl -n palisade create secret tls palisade-server-tls \
+  --cert=./palisade-secrets/tls/server.crt --key=./palisade-secrets/tls/server.key
+</code></pre>
+<p>For a console that no agent uses, cert-manager can issue it: add <code>cert-manager-certificates.yaml</code> to
+the overlay's resources.</p>
+</blockquote>
 <h3 id="step-3-apply-the-tanzu-kustomize-overlay"><a class="header" href="#step-3-apply-the-tanzu-kustomize-overlay">Step 3: Apply the Tanzu Kustomize overlay</a></h3>
 <pre><code class="language-bash">kubectl apply -k deploy/on-prem/vmware-tanzu/
-
-# Verify cert-manager issued the P-384 TLS certificate
-kubectl -n palisade wait --for=condition=Ready certificate/palisade-server-tls --timeout=120s
+kubectl -n palisade rollout status deployment/palisade-server --timeout=180s
 </code></pre>
 <h3 id="step-4-bootstrap-two-role-postgresql-run-migration-job-and-create-first-admin"><a class="header" href="#step-4-bootstrap-two-role-postgresql-run-migration-job-and-create-first-admin">Step 4: Bootstrap two-role PostgreSQL, run migration Job, and create first admin</a></h3>
 <p>Run a one-shot gated migration Job (with <code>palisade_owner</code> mounted strictly to that Job—never to the steady-state <code>palisade-server</code> Deployment!):</p>

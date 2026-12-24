@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "../../searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-05430a2a.js"></script>
+        <script src="../../toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -187,17 +187,34 @@
                     <main>
                         <h1 id="palisade-server"><a class="header" href="#palisade-server">palisade-server</a></h1>
 <p>The central management server: policy distribution, approvals, inventory and event storage.</p>
-<p><strong>Status:</strong> process skeleton with a database foundation. The binary starts, loads and validates
-its configuration, serves TLS on separate admin, agent and metrics listeners, answers liveness and
-readiness probes, and shuts down gracefully. It connects to Postgres, applies its embedded
-migrations, and isolates tenants with row-level security (see <a href="#database">Database</a>). It serves
-device enrolment and check-in (see <a href="#enrolment-and-check-in">Enrolment</a>); the rest of the agent and
-API functionality is still to come. Work is tracked in
-<a href="https://github.com/jusso-dev/palisade/issues/126">#126</a> and
-<a href="https://github.com/jusso-dev/palisade/issues/127">#127</a> (epic
-<a href="https://github.com/jusso-dev/palisade/issues/10">#10</a>).</p>
+<p><strong>Status:</strong> pre-alpha. It serves the console and management API, device enrolment and check-in, policy
+delivery and event upload, with everything stored in Postgres. See <a href="#not-here-yet">Not here yet</a>.</p>
+<h2 id="setting-up"><a class="header" href="#setting-up">Setting up</a></h2>
+<pre><code class="language-sh"># 1. Certificates, keys, secrets and server.toml. Prints the CA pin for agents.
+palisade-server init --out-dir /etc/palisade \
+  --admin-host palisade.example.com --agent-host palisade.example.com
+# 2. The database and its two roles, with the generated passwords (as root).
+./deploy/scripts/bootstrap-postgres.sh --local \
+  --owner-password-file /etc/palisade/secrets/db-owner.password \
+  --runtime-password-file /etc/palisade/secrets/db-runtime.password
+# 3. The schema and the first administrator.
+palisade-server migrate up --config /etc/palisade/server.toml
+palisade-server create-admin --config /etc/palisade/server.toml \
+  --username admin --email you@example.com --password-file admin.password
+# 4. Start.
+palisade-server serve --config /etc/palisade/server.toml
+</code></pre>
+<p>Then sign in to <code>https://palisade.example.com:8443</code>, create a group, and make an enrolment code under
+<strong>Computers, Enrol Computers</strong>. That page shows the command that installs an agent.</p>
+<p><code>init</code> keeps files that exist and makes the ones that are missing. To replace the server certificate
+before its 397 days end, delete <code>tls/server.crt</code> and <code>tls/server.key</code>, run it again with the same names,
+and restart the server. <code>tls/root-ca.key</code> is not needed for that: keep it offline. The issuing CA and
+the policy and unlock keys last five years.</p>
+<p>Agents check that the server's certificate chain ends in the root CA they were given (<code>CA_PIN</code>). A
+certificate from another CA works for browsers only.</p>
 <h2 id="commands"><a class="header" href="#commands">Commands</a></h2>
-<pre><code class="language-text">palisade-server serve         --config &lt;PATH&gt;   # run until SIGTERM or Ctrl-C
+<pre><code class="language-text">palisade-server init          --out-dir &lt;DIR&gt; --admin-host &lt;NAME&gt; --agent-host &lt;NAME&gt;
+palisade-server serve         --config &lt;PATH&gt;   # run until SIGTERM or Ctrl-C
 palisade-server check-config  --config &lt;PATH&gt;   # validate, then print the effective config
 palisade-server migrate up      --config &lt;PATH&gt; # apply pending migrations, then verify
 palisade-server migrate status  --config &lt;PATH&gt; # applied vs embedded migrations, as JSON
@@ -612,28 +629,24 @@ finish their in-flight requests and close (HTTP/1.1 after the current response, 
 GOAWAY). If any remain after <code>shutdown.grace_secs</code>, they are dropped. The process exits <code>0</code>
 either way. A second signal during the drain exits <code>1</code> immediately.</p>
 <h2 id="not-here-yet"><a class="header" href="#not-here-yet">Not here yet</a></h2>
-<p><strong>Some management state is not saved.</strong> What administrators change is stored in Postgres
-(<a href="../../docs/architecture/management-state-storage.html">design</a>), except alert rules and incidents, ticketing
-connectors, chat account links, OTLP export settings, SIEM export jobs, the webhook delivery queue,
-the code-signing CA, OAuth signing keys, evidence packs and the elevation event log. Those are lost
-when the process stops, and each replica has its own. <code>serve</code> lists them as <code>not_stored</code> at startup.
-Without a <code>[database]</code> section nothing is saved.</p>
-<p><strong>The console does not show the enrolled fleet.</strong> Its list of computers and its execution events stay
-empty in production, and starting a deployment records it without sending a policy to agents.</p>
-<p>Tracked in <a href="https://github.com/jusso-dev/palisade/issues/126">#126</a> unless noted:
-<code>create-admin</code>, <code>backup</code> and <code>restore</code> subcommands (also
-<a href="https://github.com/jusso-dev/palisade/issues/138">#138</a>); <code>/version</code> with git SHA and schema
-version; single-port mode; compression, CORS, rate-limit, auth and tenant layers;
-the metrics exposition and OTLP; runtime log-level changes; the job runner
-and scheduler; relay role. Elsewhere: the rest of the schema, secrets at rest, soft delete, retention and
-partitioning (<a href="https://github.com/jusso-dev/palisade/issues/127">#127</a> and the issues that own
-each table), the audit log (<a href="https://github.com/jusso-dev/palisade/issues/132">#132</a>), enrolment and device certificate
-checks (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>), agent RPCs
-(<a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>), REST conventions
-(<a href="https://github.com/jusso-dev/palisade/issues/185">#185</a>), certificate hot reload
-(<a href="https://github.com/jusso-dev/palisade/issues/224">#224</a>), secrets hardening
-(<a href="https://github.com/jusso-dev/palisade/issues/227">#227</a>), server hardening
-(<a href="https://github.com/jusso-dev/palisade/issues/229">#229</a>).</p>
+<p><strong>Management state needs a database.</strong> What administrators change is stored in Postgres and shared by
+every replica (<a href="../../docs/architecture/management-state-storage.html">design</a>). Without a <code>[database]</code>
+section nothing is saved. What is kept in memory only is the SIEM pull stream of execution
+events and telemetry waiting to be sent; <code>serve</code> lists them as <code>not_stored</code> at startup.</p>
+<p><strong>The console and enrolled devices</strong> share groups, computers, events and policy when the
+configuration has <code>[database]</code>, <code>[enrol]</code> and <code>enrol.policy_key_file</code>
+(<a href="../../docs/architecture/console-fleet.html">design and limits</a>).</p>
+<p>The server does not have these yet:</p>
+<ul>
+<li><strong>Removing old events.</strong> Events that agents upload stay in <code>palisade.agent_event</code> until you delete
+them, so watch the size of the database.</li>
+<li><strong>Backup and restore commands.</strong> Use PostgreSQL's own tools, and back up the configuration folder with
+<code>secrets/management-kek.key</code>: the stored secrets cannot be read without it.</li>
+<li><strong>Metrics.</strong> The metrics listener serves <code>/healthz</code> and a detailed <code>/readyz</code>, not a metrics format.
+<code>/version</code> does not exist; <code>palisade-server version</code> prints it.</li>
+<li><strong>Certificate reload.</strong> Restart the server after you replace a certificate.</li>
+<li><strong>The relay role</strong>, runtime changes of the log level, and one port for both listeners.</li>
+</ul>
 <h2 id="applications"><a class="header" href="#applications">Applications</a></h2>
 <p>The <code>apps</code> module (<a href="https://github.com/jusso-dev/palisade/issues/72">#72</a>) groups the file
 repository's identities (#64) and the files seen in decision events into <strong>applications</strong>, the

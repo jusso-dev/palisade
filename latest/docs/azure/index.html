@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "../../searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-05430a2a.js"></script>
+        <script src="../../toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -230,7 +230,7 @@
 <tr><td><code>deploy/azure/Deploy-PalisadeAzure.ps1</code></td><td>PowerShell 7.3+ equivalent of <code>deploy.sh</code></td></tr>
 <tr><td><code>deploy/azure/Test-PalisadeAzure.ps1</code></td><td>PowerShell 7.3+ equivalent of <code>verify.sh</code></td></tr>
 <tr><td><code>deploy/terraform/azure/</code></td><td>Baseline Terraform equivalent (<code>versions.tf</code>, <code>variables.tf</code>, <code>main.tf</code>, <code>outputs.tf</code>)</td></tr>
-<tr><td><code>deploy/scripts/bootstrap-pki.sh</code></td><td>Generates P-384 Root CA, Agent Issuing CA, SAN-matched Server TLS cert, and <code>0600</code> secret files</td></tr>
+<tr><td><code>deploy/scripts/bootstrap-pki.sh</code></td><td>Runs <code>palisade-server init</code>: root and issuing CA, server certificate, trust set, signing keys and <code>0600</code> secret files</td></tr>
 <tr><td><code>deploy/scripts/bootstrap-postgres.sh</code></td><td>Idempotently provisions <code>palisade_runtime</code>, <code>palisade_owner</code>, and <code>palisade_app</code> (<code>NOSUPERUSER NOBYPASSRLS</code>)</td></tr>
 </tbody>
 </table>

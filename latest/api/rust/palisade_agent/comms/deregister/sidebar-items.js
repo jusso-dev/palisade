@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["DEREGISTER_TIMEOUT"],"enum":["DeregisterOutcome"],"fn":["deregister_best_effort"]};
+window.SIDEBAR_ITEMS = {"constant":["DEREGISTER_TIMEOUT"],"enum":["DeregisterOutcome"],"fn":["authorize_uninstall","deregister_best_effort","uninstall"]};

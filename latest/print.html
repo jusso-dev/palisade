@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-05430a2a.js"></script>
+        <script src="toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -5782,7 +5782,7 @@ Unset fields keep the device class's built-in defaults.</p>
 <tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>cpu_avg_pct</code></td><td><a href="#cpupercent"><code>CpuPercent</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Steady-state average CPU target over 5 minutes, in percent (<code>0.01</code> to <code>100</code>).</td></tr>
+<tr><td><code>cpu_avg_pct</code></td><td><a href="#cpupercent"><code>CpuPercent</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Steady-state average CPU target over 5 minutes, in percent (<code>0.01</code> to <code>100</code>). It applies once the first scan of the files is complete; until then background work keeps to <code>cpu_burst_pct</code>.</td></tr>
 <tr><td><code>cpu_burst_pct</code></td><td><a href="#cpupercent"><code>CpuPercent</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Maximum CPU share background work may use while running, in percent (<code>0.01</code> to <code>100</code>, at least <code>cpu_avg_pct</code>).</td></tr>
 <tr><td><code>cpu_hard_cap_pct</code></td><td><a href="#cpupercent"><code>CpuPercent</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional OS-enforced hard CPU ceiling for the agent process tree (Windows Job Object <code>JOB_OBJECT_CPU_RATE_CONTROL</code>), in percent (<code>0.01</code> to <code>100</code>, at least <code>cpu_avg_pct</code>). Acts as a coarse backstop alongside cooperative pacing; unset disables the hard ceiling.</td></tr>
 <tr><td><code>disk_space_min_free_mb</code></td><td>integer</td><td>no</td><td></td><td>0 to 1048576; format <code>uint32</code></td><td>1.0.0</td><td>Minimum free space on the agent's data volume before background work pauses, in MB (<code>0</code> to <code>1048576</code>).</td></tr>
@@ -5861,7 +5861,7 @@ the device's class.</p>
 </thead>
 <tbody>
 <tr><td><code>by_device_class</code></td><td>map of <a href="#perfbudgets"><code>PerfBudgets</code></a></td><td>no</td><td></td><td>keys: one of <code>workstation</code>, <code>server</code>, <code>multi_session</code></td><td>1.0.0</td><td>Per-device-class overrides, applied on top of the policy-wide fields above.</td></tr>
-<tr><td><code>cpu_avg_pct</code></td><td><a href="#cpupercent"><code>CpuPercent</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Steady-state average CPU target over 5 minutes, in percent (<code>0.01</code> to <code>100</code>).</td></tr>
+<tr><td><code>cpu_avg_pct</code></td><td><a href="#cpupercent"><code>CpuPercent</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Steady-state average CPU target over 5 minutes, in percent (<code>0.01</code> to <code>100</code>). It applies once the first scan of the files is complete; until then background work keeps to <code>cpu_burst_pct</code>.</td></tr>
 <tr><td><code>cpu_burst_pct</code></td><td><a href="#cpupercent"><code>CpuPercent</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Maximum CPU share background work may use while running, in percent (<code>0.01</code> to <code>100</code>, at least <code>cpu_avg_pct</code>).</td></tr>
 <tr><td><code>cpu_hard_cap_pct</code></td><td><a href="#cpupercent"><code>CpuPercent</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional OS-enforced hard CPU ceiling for the agent process tree (Windows Job Object <code>JOB_OBJECT_CPU_RATE_CONTROL</code>), in percent (<code>0.01</code> to <code>100</code>, at least <code>cpu_avg_pct</code>). Acts as a coarse backstop alongside cooperative pacing; unset disables the hard ceiling.</td></tr>
 <tr><td><code>disk_space_min_free_mb</code></td><td>integer</td><td>no</td><td></td><td>0 to 1048576; format <code>uint32</code></td><td>1.0.0</td><td>Minimum free space on the agent's data volume before background work pauses, in MB (<code>0</code> to <code>1048576</code>).</td></tr>
@@ -10447,6 +10447,7 @@ Commands:
   migrate          Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
   create-admin     Create a break-glass local Super Admin user in the configured database (#130)
   audit            Verify tamper-evident admin audit hash chains (#132, #229)
+  init             Set up a new installation: make the certificates, keys, secrets and `server.toml` in a directory. Files that exist are kept
   dev-server       Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
   dev-unlock       Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
   help             Print this message or the help of the given subcommand(s)
@@ -10614,6 +10615,7 @@ Options:
        palisade-agent --seal-image
        palisade-agent --unlock-stop=&lt;token&gt; | --unlock-uninstall=&lt;token&gt; | --unlock-downgrade=&lt;token&gt;
        palisade-agent --deregister-uninstall | --purge-data
+       palisade-agent --remove-native-policy
        palisade-agent --status [--json] | --show-config [--json] [--config &lt;path&gt;]
        palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config &lt;path&gt;]
@@ -10664,6 +10666,11 @@ Modes:
   --purge-data       Run by the installer, as SYSTEM, on uninstall when
                      KEEPDATA=1 is not set: remove %ProgramData%\Palisade
                      contents without traversing symlinks. Windows only.
+  --remove-native-policy
+                     Windows, as an administrator: remove every OS-native
+                     policy Palisade deployed, and no other. Works while
+                     the service is stopped; a running one deploys its
+                     policy again unless policy.native is off.
   --status           Print the agent's health from its last check (every
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
@@ -14568,7 +14575,7 @@ documented in the <a href="#probes">server README</a>.</li>
 <tr><th>Metric</th><th style="text-align: right">Value</th></tr>
 </thead>
 <tbody>
-<tr><td>Live REST endpoints</td><td style="text-align: right">457</td></tr>
+<tr><td>Live REST endpoints</td><td style="text-align: right">467</td></tr>
 <tr><td>Covered resource families</td><td style="text-align: right">12 / 12</td></tr>
 <tr><td>Mapped console actions</td><td style="text-align: right">46 / 46 (100.0%)</td></tr>
 <tr><td>RBAC permission catalogue validation</td><td style="text-align: right">100% valid</td></tr>
@@ -14584,7 +14591,7 @@ documented in the <a href="#probes">server README</a>.</li>
 </thead>
 <tbody>
 <tr><td style="text-align: right">1</td><td>Tenants</td><td><code>tenants</code></td><td style="text-align: right">9</td><td style="text-align: right">1</td></tr>
-<tr><td style="text-align: right">2</td><td>Computers</td><td><code>computers</code></td><td style="text-align: right">22</td><td style="text-align: right">3</td></tr>
+<tr><td style="text-align: right">2</td><td>Computers</td><td><code>computers</code></td><td style="text-align: right">29</td><td style="text-align: right">3</td></tr>
 <tr><td style="text-align: right">3</td><td>Groups</td><td><code>groups</code></td><td style="text-align: right">9</td><td style="text-align: right">2</td></tr>
 <tr><td style="text-align: right">4</td><td>Policies, Deployments &amp; Promotions</td><td><code>policies-deployments-promotions</code></td><td style="text-align: right">50</td><td style="text-align: right">4</td></tr>
 <tr><td style="text-align: right">5</td><td>Rules, Rule Groups &amp; Categories</td><td><code>rules-rule-groups-categories</code></td><td style="text-align: right">21</td><td style="text-align: right">3</td></tr>
@@ -14594,7 +14601,7 @@ documented in the <a href="#probes">server README</a>.</li>
 <tr><td style="text-align: right">9</td><td>Approvals, Exceptions, Overrides &amp; Maintenance</td><td><code>approvals-exceptions-overrides-maintenance</code></td><td style="text-align: right">91</td><td style="text-align: right">5</td></tr>
 <tr><td style="text-align: right">10</td><td>Self-Service, Messages &amp; Branding</td><td><code>self-service-messages-branding</code></td><td style="text-align: right">30</td><td style="text-align: right">3</td></tr>
 <tr><td style="text-align: right">11</td><td>Users, Roles, Clients, Webhooks &amp; SCIM</td><td><code>users-roles-clients-webhooks-scim</code></td><td style="text-align: right">82</td><td style="text-align: right">7</td></tr>
-<tr><td style="text-align: right">12</td><td>Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs</td><td><code>tasks-settings-health-imports-exports-jobs</code></td><td style="text-align: right">32</td><td style="text-align: right">6</td></tr>
+<tr><td style="text-align: right">12</td><td>Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs</td><td><code>tasks-settings-health-imports-exports-jobs</code></td><td style="text-align: right">35</td><td style="text-align: right">6</td></tr>
 </tbody>
 </table>
 </div>
@@ -14695,13 +14702,20 @@ documented in the <a href="#probes">server README</a>.</li>
 </tbody>
 </table>
 </div>
-<h3 id="2-computers-22-endpoints"><a class="header" href="#2-computers-22-endpoints">2. Computers (22 endpoints)</a></h3>
+<h3 id="2-computers-29-endpoints"><a class="header" href="#2-computers-29-endpoints">2. Computers (29 endpoints)</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Method</th><th>Path</th><th>OpenAPI <code>operationId</code></th><th>Permission / Access</th><th>Confirm</th><th>Summary</th></tr>
 </thead>
 <tbody>
+<tr><td><code>GET</code></td><td><code>/api/v1/computers</code></td><td><code>get_computers</code></td><td><code>computer.view</code></td><td>-</td><td>List computers, optionally filtered with a PQL query</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/computers/move</code></td><td><code>post_computers_move</code></td><td><code>computer.move_group</code></td><td>-</td><td>Move computers to another group</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/computers/{id}</code></td><td><code>get_computers_by_id</code></td><td><code>computer.view_details</code></td><td>-</td><td>Get one computer with its device status</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/computers/{id}/check-in</code></td><td><code>post_computers_by_id_check_in</code></td><td><code>computer.force_checkin</code></td><td>-</td><td>Ask a computer to check in now</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/computers/{id}/quarantine</code></td><td><code>post_computers_by_id_quarantine</code></td><td><code>computer.set_mode</code></td><td>-</td><td>Put a computer into quarantine, or release it</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/computers/{id}/retire</code></td><td><code>post_computers_by_id_retire</code></td><td><code>computer.archive</code></td><td>-</td><td>Retire a computer: its certificate is revoked for good</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/computers/{id}/unlock-token</code></td><td><code>post_computers_by_id_unlock_token</code></td><td><code>computer.uninstall_token</code></td><td>-</td><td>Issue a single-use token to stop, upgrade or remove a computer's agent</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/computers/{id}/effective-policy</code></td><td><code>get_computers_by_id_effective_policy</code></td><td><code>computer.view_details</code></td><td>-</td><td>Compute effective policy (RSoP) summary for a computer</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/osquery/nodes</code></td><td><code>get_osquery_nodes</code></td><td><code>osquery.view</code></td><td>-</td><td>List enrolled osquery companion nodes and their mapped computers</td></tr>
 <tr><td><code>POST</code></td><td><code>/api/v1/osquery/nodes/{id}/revoke</code></td><td><code>post_osquery_nodes_by_id_revoke</code></td><td><code>osquery.manage</code></td><td>-</td><td>Revoke an osquery node key</td></tr>
@@ -15211,7 +15225,7 @@ documented in the <a href="#probes">server README</a>.</li>
 </tbody>
 </table>
 </div>
-<h3 id="12-agent-packages-enrolment-tasks-settings-health-imports-exports--jobs-32-endpoints"><a class="header" href="#12-agent-packages-enrolment-tasks-settings-health-imports-exports--jobs-32-endpoints">12. Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs (32 endpoints)</a></h3>
+<h3 id="12-agent-packages-enrolment-tasks-settings-health-imports-exports--jobs-35-endpoints"><a class="header" href="#12-agent-packages-enrolment-tasks-settings-health-imports-exports--jobs-35-endpoints">12. Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports &amp; Jobs (35 endpoints)</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -15221,6 +15235,9 @@ documented in the <a href="#probes">server README</a>.</li>
 <tr><td><code>GET</code></td><td><code>/.well-known/security.txt</code></td><td><code>get_well_known_security_txt</code></td><td><code>public</code></td><td>-</td><td>RFC 9116 vulnerability disclosure metadata</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/about</code></td><td><code>get_about</code></td><td><code>public</code></td><td>-</td><td>Server version, API version, schema version, and features</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/openapi.json</code></td><td><code>get_openapi_json</code></td><td><code>public</code></td><td>-</td><td>Generated OpenAPI 3.1 specification</td></tr>
+<tr><td><code>GET</code></td><td><code>/api/v1/enrolment-codes</code></td><td><code>get_enrolment_codes</code></td><td><code>group.manage_enrolment_key</code></td><td>-</td><td>List enrolment codes, without the codes themselves</td></tr>
+<tr><td><code>POST</code></td><td><code>/api/v1/enrolment-codes</code></td><td><code>post_enrolment_codes</code></td><td><code>group.manage_enrolment_key</code></td><td>-</td><td>Create an enrolment code for a group; the code is shown once</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/api/v1/enrolment-codes/{hash}</code></td><td><code>delete_enrolment_codes_by_hash</code></td><td><code>group.manage_enrolment_key</code></td><td>-</td><td>Revoke an enrolment code</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/jobs</code></td><td><code>get_jobs</code></td><td><code>instance.health_view</code></td><td>-</td><td>List background jobs</td></tr>
 <tr><td><code>POST</code></td><td><code>/api/v1/jobs</code></td><td><code>post_jobs</code></td><td><code>api.use</code></td><td>-</td><td>Enqueue an async background job (202 Accepted)</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/jobs/{id}</code></td><td><code>get_jobs_by_id</code></td><td><code>api.use</code></td><td>-</td><td>Poll status of an async background job</td></tr>
@@ -15304,7 +15321,7 @@ Palisade without translation ambiguity.</p>
 <p><strong>About this project:</strong> Palisade is a personal learning project that I've worked on for my own professional development, to understand how application control works end to end. It is <strong>not</strong> a replacement for enterprise products or enterprise support, and it should not be relied on to protect production environments. Use it to learn, experiment and explore.</p>
 </blockquote>
 <blockquote>
-<p><strong>Status: pre-alpha.</strong> Every planned milestone has working code and tests on <code>main</code>, with some <a href="#known-gaps">known gaps</a>. Anything may still change. Open work is in <a href="https://github.com/jusso-dev/palisade/issues">GitHub Issues</a>.</p>
+<p><strong>Status: pre-alpha.</strong> You can install a server, enrol Windows computers, and audit or block what they run from one console. That whole path was tested on Windows Server 2025 virtual machines in December 2026, with some <a href="#known-gaps">known gaps</a>. Anything may still change. Open work is in <a href="https://github.com/jusso-dev/palisade/issues">GitHub Issues</a>.</p>
 </blockquote>
 <blockquote>
 <p><strong>Palisade is an educational, personal-development project. It is not a replacement for commercial application control products and comes with no support or warranty. Do not rely on it to protect production systems.</strong></p>
@@ -15364,6 +15381,28 @@ Palisade without translation ambiguity.</p>
 </tbody>
 </table>
 </div>
+<h2 id="protect-your-first-computer"><a class="header" href="#protect-your-first-computer">Protect your first computer</a></h2>
+<p>Once the <a href="#run-the-server">server runs</a>, everything else happens in the console:</p>
+<ol>
+<li>
+<p><strong>Make a group</strong> under <strong>Computers, Groups</strong>. New groups start in audit mode, which reports what a policy would block and blocks nothing.</p>
+</li>
+<li>
+<p><strong>Enrol a computer</strong> under <strong>Computers, Enrol Computers</strong>. Create a code, then run the command the page shows, as an administrator on the computer. It appears in the console within seconds:</p>
+<pre><code class="language-bat">msiexec /i Palisade-x64.msi /qn SERVER_URL=https://palisade.example.com:8443 CA_PIN=sha256/... ENROLL_TOKEN=&lt;code&gt;
+</code></pre>
+</li>
+<li>
+<p><strong>Write a policy</strong> under <strong>Policies</strong>, publish it, and assign it to the group. Each computer takes it within seconds.</p>
+</li>
+<li>
+<p><strong>Look at the events.</strong> <strong>Events, Executions</strong> lists what the policy would have blocked. Allow what people need, and publish again.</p>
+</li>
+<li>
+<p><strong>Enforce.</strong> Switch the group to Enforce. It asks for a readiness report or a reason. Later changes go out as <a href="#the-console-and-enrolled-devices">deployments</a>, to everybody at once or to a share of the computers first.</p>
+</li>
+</ol>
+<p>If a policy stops a computer from working or reaching the server, the agent puts the previous one back by itself, after 30 minutes at most. An enrolled agent cannot be stopped, upgraded or removed without a token from the computer's page. For a computer you cannot reach at all, see <a href="#developing-on-windows">recovering a locked-out machine</a>.</p>
 <h2 id="status-by-milestone"><a class="header" href="#status-by-milestone">Status by milestone</a></h2>
 <p>All planned milestones (M0 to M6) have core Rust implementations and automated tests on <code>main</code>. None of it is certified for production.</p>
 <div class="table-wrapper">
@@ -15384,9 +15423,13 @@ Palisade without translation ambiguity.</p>
 </div>
 <h3 id="known-gaps"><a class="header" href="#known-gaps">Known gaps</a></h3>
 <ul>
-<li><strong>The console is not connected to enrolled agents.</strong> On a real server its list of computers and its execution events stay empty, and a deployment started there does not reach any agent. Enrolment, check-in and policy delivery work through the server's agent API.</li>
-<li><strong>Some server state is lost at a restart:</strong> alert rules and incidents, ticketing connectors, the code-signing CA and a few others. The <a href="#not-here-yet">server README</a> has the full list.</li>
+<li><strong>Tested on one system.</strong> Enrolment and enforcement were tested on Windows Server 2025 (x64). Windows 11 and ARM64 build and pass their automated tests, but nobody has run enforcement on them.</li>
+<li><strong>Some rules only audit.</strong> Windows enforces rules by hash, publisher and path. It cannot enforce rules about the parent process, the command line, the user or the time of day. The computer's page says how many rules are not enforced, and <code>palisade-agent --status</code> lists each one with the reason. The optional driver that would cover them is not part of the installer.</li>
+<li><strong>A program allowed only by its SHA-256 hash can be blocked the first time it runs</strong> on a computer that has never seen the file. It is allowed a few seconds later, once the agent has read it.</li>
+<li><strong>Programs from the Windows vendor run from any folder</strong>, because Windows itself needs them. Use the recommended block rules for the ones that can be misused.</li>
+<li><strong>The first file scan takes hours.</strong> Until it ends, publisher rules only know the files seen so far. The scan uses little CPU, and stops while somebody works at the computer.</li>
 <li><strong>There is no signed release.</strong> <code>main-snapshot</code> is an unsigned pre-release with the Windows agent packages. The server is built from source or as a container image.</li>
+<li>The <a href="#not-here-yet">server README</a> lists what the server does not do yet.</li>
 </ul>
 <h2 id="try-an-audit-run"><a class="header" href="#try-an-audit-run">Try an audit run</a></h2>
 <p>On Linux or macOS, run these commands from the checkout with the pinned Rust toolchain.
@@ -15404,8 +15447,21 @@ to compare a candidate policy or import your own CSV.</p>
 </code></pre>
 <p>It prints the address to open in Chrome, Edge or Firefox, and forgets everything when you stop it.</p>
 <h2 id="run-the-server"><a class="header" href="#run-the-server">Run the server</a></h2>
-<p>A real server needs PostgreSQL 16 or later, TLS certificates and a few secret files. <code>deploy/scripts/bootstrap-pki.sh</code> creates the certificates and secrets, <code>palisade-server migrate up</code> creates the schema, and <code>palisade-server create-admin</code> creates the first administrator.</p>
-<p>Back up <code>management-kek.key</code>. It encrypts the secrets in the database, and the server does not start without it.</p>
+<p>A real server needs PostgreSQL 16 or later. On the Linux host that runs both:</p>
+<pre><code class="language-sh"># Certificates, keys, secrets and a configuration that uses them. Prints the pin that agents check.
+palisade-server init --out-dir /etc/palisade \
+  --admin-host palisade.example.com --agent-host palisade.example.com
+# The database, with one role for the schema and one for the server.
+./deploy/scripts/bootstrap-postgres.sh --local \
+  --owner-password-file /etc/palisade/secrets/db-owner.password \
+  --runtime-password-file /etc/palisade/secrets/db-runtime.password
+palisade-server migrate up --config /etc/palisade/server.toml
+palisade-server create-admin --config /etc/palisade/server.toml \
+  --username admin --email you@example.com --password-file admin.password
+palisade-server serve --config /etc/palisade/server.toml
+</code></pre>
+<p>Sign in at <code>https://palisade.example.com:8443</code>. A systemd unit is in <a href="https://github.com/jusso-dev/palisade/blob/main/packaging/server/palisade-server.service"><code>packaging/server</code></a>.</p>
+<p>Back up <code>/etc/palisade</code>, and <code>secrets/management-kek.key</code> above all: it encrypts the secrets in the database, and the server does not start without it. Then move <code>tls/root-ca.key</code> to offline storage. The server never needs it.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -17367,13 +17423,14 @@ PALISADE_BLESS=1 cargo test -p palisade-proto --test mappings       # golden map
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="palisade-agent-1"><a class="header" href="#palisade-agent-1">palisade-agent</a></h1>
 <p>The Windows endpoint agent: a Windows service that collects execution events, caches policy locally and drives enforcement.</p>
-<p><strong>Status:</strong> service host only. The process, component model, supervisor, lifecycle states and configuration loading are in place (<a href="https://github.com/jusso-dev/palisade/issues/56">#56</a>). The subsystems so far are <code>config</code>, <code>clock</code>, <code>inventory</code>, <code>policy_cache</code> (#61), <code>health</code> (#67), <code>comms</code> when a server is configured (#62) and, on Windows, <code>process-monitor</code> (#59); see below. Server comms (#62), the installer (#57) and tamper protection (#220) come later. Parent epic: <a href="https://github.com/jusso-dev/palisade/issues/4">#4</a>.</p>
+<p><strong>Status:</strong> the agent enrols, receives signed policy, watches the device and, on Windows 11 22H2 and Windows Server 2025 or later, enforces the policy with the operating system's own code integrity policy (<a href="#os-native-enforcement">OS-native enforcement</a>). The kernel driver (<a href="https://github.com/jusso-dev/palisade/issues/8">#8</a>) that would enforce what the OS format cannot express does not exist yet; those rules are reported as not enforced. Parent epic: <a href="https://github.com/jusso-dev/palisade/issues/4">#4</a>.</p>
 <h2 id="running"><a class="header" href="#running">Running</a></h2>
 <pre><code class="language-sh">palisade-agent --console [--config &lt;path&gt;]   # foreground, any OS, stop with Ctrl-C
 palisade-agent --service [--config &lt;path&gt;]   # Windows only, started by the service control manager
 palisade-agent --simulate [--scenario &lt;path&gt;] # development builds only: the fake agent, see below
 palisade-agent --stash-enroll-token=&lt;token&gt;  # Windows; run by the installer as SYSTEM (#57)
 palisade-agent --seal-image                  # Windows; seal a golden image before capture (#68)
+palisade-agent --remove-native-policy        # Windows; take away the OS policy the agent deployed
 pal agent health [--json]                    # read the installed agent's latest health check (#67)
 pal agent explain &lt;file|pid&gt; [--user &lt;sid&gt;] [--json] # evaluate a file or running Windows process
 palisade-agent --show-config [--config &lt;path&gt;]          # the effective configuration, secrets redacted
@@ -17448,6 +17505,36 @@ interval_hours = 12                   # 1..=168; also run at agent start
 <li>Events: activation, rejection, startup findings, the emergency policy (with whether it is enforced), staleness and tamper go to a <code>PolicyEventSink</code>. The host connects the cache to the event pipeline (<code>pipeline::intake::PolicySink</code>), which turns each one into its canonical event; <code>BoundedSink</code> remains for tests.</li>
 <li>Seams: enrolment (<code>comms</code>, #223) supplies the target and trust set, and #220's protected store the record key; until both are wired the host registers an unenrolled cache that runs the first-install policy. Encryption at rest, the emergency policy content and periodic re-verification are #326.</li>
 </ul>
+<h3 id="os-native-enforcement"><a class="header" href="#os-native-enforcement">OS-native enforcement</a></h3>
+<p><code>native</code> enforces the active policy with the OS's code integrity policy (<a href="#0002-enforcement-strategy-os-native-policy-first-optional-own-driver">ADR 0002</a>, #88 to #91). The kernel applies it, so it blocks before a program starts and goes on while the agent is stopped. The <code>native_policy</code> subsystem (Windows, non-critical) compares the policy cache and the device's mode with the OS every 5 s:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>The agent has</th><th>The OS policy</th></tr>
+</thead>
+<tbody>
+<tr><td>a verified policy in <code>enforce</code></td><td>blocks</td></tr>
+<tr><td>a verified policy in <code>audit</code>, <code>learning</code> or <code>monitor</code></td><td>audits: nothing is blocked, and the OS log shows what enforcing would block</td></tr>
+<tr><td>a policy in <code>disabled</code>, no policy on a device that is not enrolled, or <code>policy.native = "off"</code></td><td>is removed</td></tr>
+<tr><td>a verified policy that cannot be deployed</td><td>stays the last one that could, and is still put back if someone removes it</td></tr>
+<tr><td>the emergency policy, or a policy still being loaded</td><td>stays as it is (ADR 0018)</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li><strong>Compiling</strong> (<code>native::compile</code>). One base policy per Palisade policy, built by <code>palisade_policy::native</code>'s planner for the detected OS. It always allows the OS's own components, certified drivers and store applications by their signers, and Palisade's installed programs by hash and by the install and update folders, which only administrators can write, so an upgraded agent starts before its new hashes are known. A deny that would stop the machine or Palisade is left out and reported. Unknown files are blocked, allowed, or allowed only from folders users cannot write, as a catch-all rule or else <code>unknown</code> says. The kernel has one default for all user-mode files, so a catch-all rule with conditions, a scope, a time limit or only some object types is reported and never widened. Unknown drivers are blocked only with <code>unknown.driver_boot_policy = enforce</code>.</li>
+<li><strong>Folders</strong> in path rules: the kernel knows <code>%OSDRIVE%</code>, <code>%WINDIR%</code> and <code>%SYSTEM32%</code>. <code>%PROGRAMFILES%</code>, <code>%PROGRAMDATA%</code> and <code>%PUBLIC%</code> are replaced by this device's folders, all of them where there are several. Variables that differ by user, such as <code>%USERPROFILE%</code>, are reported. The OS ignores an allow by path for a file in a folder that users can write.</li>
+<li><strong>Files a rule means</strong> (<code>native::resolve</code>). An approval by <code>hash.sha256</code> names the whole file, but the kernel checks a program by its signed-image hash, and it knows publishers by certificate, not by name. The agent looks the files up in its inventory, and in what the OS just stopped, and puts the image hash or the publisher's certificate in the policy. A publisher counts only if its signature chains to a root in the policy's <code>settings.file_signing</code>; a file with several signatures counts for each. One compilation reads up to 512 files, and the next ones go on until all are known. An approved program the device has never seen is therefore blocked the first time it runs and allowed seconds later; <code>hash.authenticode_sha256</code> avoids that.</li>
+<li><strong>Software of the machine's host</strong> needs rules like any other. A cloud VM's guest agent is signed by its vendor, not as an OS component: without a rule, parts of it are blocked, and remote commands through the cloud provider may stop working. Look at the audit events before enforcing.</li>
+<li><strong>What the OS cannot check</strong> is reported, never dropped: parent process, command line, user, time limits, a path combined with a publisher, and so on. <code>pal agent health</code> lists each rule with the reason and the effect, the log has a <code>native.rule_not_enforced</code> line for each, and the subsystem is degraded while the policy enforces.</li>
+<li><strong>Scripts and installers</strong> are enforced by their OS hosts under the same policy. PowerShell runs unapproved scripts and all interactive commands in Constrained Language Mode. If the policy does not enforce every script type, script enforcement is off for all: the OS has one switch.</li>
+<li><strong>Deploying</strong> (<code>native::enforcer</code>). The OS policy tool activates a policy without a restart. The first 30 minutes of a new enforcing policy (<code>policy.native_soak_secs</code>, at least 120) are a trial: it stays once Palisade's programs start, the OS applies it, and the agent has reached the server at least a minute after the policy came into force. Otherwise the previous policy comes back: at once if it blocks Palisade or a file in the system folder, if the OS fell back to audit mode at start, or after three starts; and at the end of the trial if the server was never reached. The OS does not replace a policy by an older version of itself, so a rollback or repair removes a newer one first, and the bad policy goes even if the one before it does not come back at once. A policy that failed is tried again when it changes, or after an hour if only the server was missing. New files for the same rules need no new trial, but anything that makes the native policy stricter does, even in the same bundle. If the device had no server before that, a trial without faults is enough.</li>
+<li><strong>Boot safety.</strong> Every policy sets the OS options for boot audit on failure and the advanced startup menu. With the first, a policy that blocks a driver the machine needs to start puts itself in audit mode for that start; the agent then rolls it back. An attacker who could use either could also delete the policy, which is unsigned.</li>
+<li><strong>State</strong> is in <code>data/native</code>: what is deployed, the trial, and three previous policies. It is written before the OS changes, so a restart in the middle of a deployment finds a policy on trial and the one to go back to. A restart or reboot carries on from it. A policy file an administrator removed or changed is put back within a minute, with an <code>agent.tamper</code> event. Only policies that carry Palisade's mark, or that the state says Palisade deployed, are ever touched.</li>
+<li><strong>Uninstalling.</strong> The agent's <code>--deregister-uninstall</code> checks the authorisation (an unlock token, or the server's release of the device), removes the policy, and only then tells the server. A lock in <code>data/native</code> keeps the service and the uninstall from changing policies at the same time. If the policy cannot be removed the uninstall stops, and the service carries on.</li>
+<li><strong>Events.</strong> A block is an <code>exec.decision</code>, <code>library.decision</code>, <code>script.decision</code> and so on with outcome <code>blocked</code>, from the OS log, with the Palisade policy and the rule that denied it, or <code>implicit_deny</code> if nothing allowed it. The hash of the policy file in the OS record says which version decided; without it the event names the policy only. The agent's own evaluation stays silent about a decision only while the OS has the same version of the policy and its log is being read.</li>
+</ul>
+<p>Older OS builds cannot load a policy without a restart, so one could not be rolled back. The agent does not enforce there, and says so in health. <code>palisade-agent --remove-native-policy</code> removes the policy by hand; see <a href="#if-a-policy-locks-you-out">If a policy locks you out</a>.</p>
 <h3 id="server-communication"><a class="header" href="#server-communication">Server communication</a></h3>
 <p><code>comms</code> (#223 enrolment, #62 check-in) talks to the server with the messages in <code>palisade_proto::comms</code>, in the JSON encoding ADR 0015 names for the fallback. The optional gRPC <code>StreamPush</code> call delivers nudges over HTTP/2.</p>
 <ul>
@@ -17517,7 +17604,7 @@ excluded from migration. MSI proxy credentials retain their existing DPAPI prote
 <p><code>eventlog</code> turns the OS code integrity, legacy rule-collection and PowerShell logs into canonical events. Every step that reads record text is portable and fuzzed (target <code>eventlog_records</code>). <code>decode</code>, <code>correlate</code>, <code>os_ids</code> and the channel table live in <code>palisade_proto::eventlog</code> and are re-exported here, so the server's EVTX import (#73) runs the same decoders:</p>
 <ul>
 <li><code>eventlog::decode</code> reads rendered event XML (<code>EvtRenderEventXml</code>) with the bounded XML reader from <code>palisade_fileid::package::xml</code>, which refuses DTDs, undefined entities and oversized input. It produces a <code>palisade_proto::mapping::Record</code>, with field names normalised to the mapping files' form (<code>SHA256 Flat Hash</code> becomes <code>SHA256FlatHash</code>). A record without a parseable event ID or time, or with a repeated field, is an error.</li>
-<li><code>eventlog::correlate</code> holds each 3076/3077 (and each script host's 8028/8029) until the matching 3089 or 8038 records provide every indexed signature, up to 2 s. The companion carries <code>TotalSignatureCount</code>. One zero-count companion confirms an unsigned file. It then releases the group, marked incomplete if signatures are missing. A token bucket bounds XML parsing to 2,000 records/s. Counters record rate-limited input, orphaned, malformed, duplicate or excess signatures, early evictions and incomplete groups.</li>
+<li><code>eventlog::correlate</code> holds each 3076/3077 (and each script host's 8028/8029) until the matching 3089 or 8038 records provide every indexed signature, up to 2 s. The OS writes a 3033 or 3034, for the signing level the file missed, just before a policy's own decision and in the same activity; it is held as well and dropped when the decision comes, so one block is one event, and reported with its own signatures when none does. The companion carries <code>TotalSignatureCount</code>. One zero-count companion confirms an unsigned file. It then releases the group, marked incomplete if signatures are missing. A token bucket bounds XML parsing to 2,000 records/s. Counters record rate-limited input, orphaned, malformed, duplicate or excess signatures, early evictions and incomplete groups.</li>
 <li><code>eventlog::ingest</code> maps groups through the shipped mapping files and adds the process key, parent, grandparent and command line from the #59 process tree when the tree knew that process at the record's time. Rule-collection records accept both manifest buffer names and their rendered XML names for the collection, rule, package and paths. The ingest counters report malformed optional fields dropped during mapping.</li>
 <li>Every code-integrity and legacy rule-collection event ID listed in #58 has a mapping or a signature-companion decoder. Diagnostic records retain their source event ID and available OS fields. The fixture suite checks mapped events against the canonical schema.</li>
 <li><code>eventlog::reconcile</code> samples native policies during the Windows health cycle. Check-in and local health report active GUIDs from the OS policy list, or installed GUID filenames from the active directory if the tool fails. If both sources fail, health reports the query as unavailable. Each GUID can carry the latest same-device 3099 observation, with its own timestamp, raw options and SHA-256. The journal retains up to 256 observations and counts evictions. Each health report carries up to 64 current GUIDs and an omitted count.</li>
@@ -17526,7 +17613,7 @@ excluded from migration. MSI proxy credentials retain their existing DPAPI prote
 <p>On a Windows host with the OS policy management tool and retained 3099 records, <code>cargo test -p palisade-agent --test eventlog native_policy_activation_inventory -- --ignored --nocapture</code> compares decoded activation GUIDs with the active OS policy list. Set <code>PALISADE_TEST_NATIVE_POLICY_XML</code> to the deployed XML revision and run the ignored <code>native_activation_options_match_deployed_xml</code> test in that suite to compare seven named 3099 options by policy GUID. The portable XML test uses the repository’s synthetic 3099 fixture.</p>
 <p>The Windows service enumerates channel names by suffix and subscribes to the operational code integrity and available legacy rule-collection channels. Set <code>eventlog.backfill_days</code> in the agent configuration to choose the first-start history. The default reads seven days. Zero subscribes to future events. A strict per-channel bookmark then resumes delivery. An optional rule-collection channel can disappear between discovery and subscription without preventing startup. An interruption of a previously live channel is counted once, and the monitor retries discovery every five seconds. Access and other subscription failures remain visible in health. The Server Core package smoke records the number of registered MSI and Script channels. When that count is zero it checks service startup, the native journal and pipeline health. A stale bookmark triggers a retained-history scan. A bounded replay index recognizes the most recent 65,536 record fingerprints across channels.</p>
 <p>Set <code>powershell_operational = true</code> under <code>[eventlog]</code> to collect existing Windows PowerShell and PowerShell Core operational logs. Collection defaults to off. To stop new collection, set it to <code>false</code> in the effective configuration. After editing the local configuration, send the Windows service a <code>PARAMCHANGE</code> control or restart the service. Records already committed to the journal continue through the spool. The journal retains multipart event 4104 fragments across restarts and waits up to 30 seconds for missing parts. Complete blocks carry a content hash and script text subject to the configured redaction profile. Incomplete blocks retain their metadata and omit text and hash. Free-form PowerShell host context receives the command-line redaction patterns and is omitted when username hashing or any field drop is active. To omit script text from outgoing events, include <code>script.text</code> in the policy's <code>settings.events.drop_fields</code>.</p>
-<p>The service commits rendered XML and its bookmark in the same SQLite transaction in <code>%ProgramData%\Palisade\eventlog.sqlite3</code>. Machine-bound protection seals XML and mapped events. A 64 MiB backlog pauses the affected subscription. Collection resumes from its last committed bookmark. Health reports interruptions, unavailable channel record IDs, malformed records, incomplete signature groups and spool loss. A prepared record retains its exact sequence, bytes and hash across a crash between segment sync and journal acknowledgement. The native path flushes summary-mode allowed records individually. Each record retains its captured owner. Historical records that predate the current credential binding use the unenrolled identity.</p>
+<p>The service commits rendered XML and its bookmark in the same SQLite transaction in <code>%ProgramData%\Palisade\eventlog.sqlite3</code>. Machine-bound protection seals XML and mapped events. A 64 MiB backlog pauses the affected subscription. Collection resumes from its last committed bookmark. Health reports interruptions, unavailable channel record IDs, malformed records, incomplete signature groups and spool loss. A prepared record retains its exact sequence, bytes and hash across a crash between segment sync and journal acknowledgement. If other events followed it before the journal could be updated, it is not stored twice, and if its number went to another event it gets a new one. The native path flushes summary-mode allowed records individually. Each record retains its captured owner. Historical records that predate the current credential binding use the unenrolled identity.</p>
 <p>The portable restart test injects faults before bookmark commit and after segment sync. The Windows unit suite also resubscribes from a real System log bookmark. The unsigned-binary audit-policy test, live process-tree enrichment, optional verbose and analytic channel configuration, channel-size management and binary policy-header parsing remain tracked in #58.</p>
 <p>The opt-in restart qualification replays 242 records from a Windows evaluation client's MSI and Script channel. It closes the SQLite journal and segment spool between decision 235 and companion 236, reopens both, and replays records 230–235 before continuing. A loopback server receives 234 allowed decisions and four audited installer decisions over enrolled mTLS. Each expected source record ID appears once. The four audits retain their Authenticode and catalog digests. Two companions lack a count and index, and two report one signature with empty signer fields. The journal counts two incomplete groups and two invalid companions. <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-proto/tests/fixtures/native-import/README.md">Fixture and independent verification</a></p>
 <p>The test supplies bookmark XML and binds the replay timeline to the enrolled test device. Live Windows bookmark resumption has separate x64 and ARM64 coverage. The three-second unsigned-executable criterion still needs a live 3076 observation. The Server Core run registered one MSI and Script channel, so the absent-channel branch still needs a qualifying host. <a href="https://github.com/jusso-dev/palisade/actions/runs/46892152779/job/143500165518">Windows x64 bookmark test</a> · <a href="https://github.com/jusso-dev/palisade/actions/runs/46892152779/job/143500165397">Windows ARM64 bookmark test</a> · <a href="https://github.com/jusso-dev/palisade/actions/runs/46892152779/job/143500165709">Server Core channel count</a></p>
@@ -17738,17 +17825,34 @@ decision path is #59 and #113.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="palisade-server-1"><a class="header" href="#palisade-server-1">palisade-server</a></h1>
 <p>The central management server: policy distribution, approvals, inventory and event storage.</p>
-<p><strong>Status:</strong> process skeleton with a database foundation. The binary starts, loads and validates
-its configuration, serves TLS on separate admin, agent and metrics listeners, answers liveness and
-readiness probes, and shuts down gracefully. It connects to Postgres, applies its embedded
-migrations, and isolates tenants with row-level security (see <a href="#database">Database</a>). It serves
-device enrolment and check-in (see <a href="#enrolment-and-check-in">Enrolment</a>); the rest of the agent and
-API functionality is still to come. Work is tracked in
-<a href="https://github.com/jusso-dev/palisade/issues/126">#126</a> and
-<a href="https://github.com/jusso-dev/palisade/issues/127">#127</a> (epic
-<a href="https://github.com/jusso-dev/palisade/issues/10">#10</a>).</p>
+<p><strong>Status:</strong> pre-alpha. It serves the console and management API, device enrolment and check-in, policy
+delivery and event upload, with everything stored in Postgres. See <a href="#not-here-yet">Not here yet</a>.</p>
+<h2 id="setting-up"><a class="header" href="#setting-up">Setting up</a></h2>
+<pre><code class="language-sh"># 1. Certificates, keys, secrets and server.toml. Prints the CA pin for agents.
+palisade-server init --out-dir /etc/palisade \
+  --admin-host palisade.example.com --agent-host palisade.example.com
+# 2. The database and its two roles, with the generated passwords (as root).
+./deploy/scripts/bootstrap-postgres.sh --local \
+  --owner-password-file /etc/palisade/secrets/db-owner.password \
+  --runtime-password-file /etc/palisade/secrets/db-runtime.password
+# 3. The schema and the first administrator.
+palisade-server migrate up --config /etc/palisade/server.toml
+palisade-server create-admin --config /etc/palisade/server.toml \
+  --username admin --email you@example.com --password-file admin.password
+# 4. Start.
+palisade-server serve --config /etc/palisade/server.toml
+</code></pre>
+<p>Then sign in to <code>https://palisade.example.com:8443</code>, create a group, and make an enrolment code under
+<strong>Computers, Enrol Computers</strong>. That page shows the command that installs an agent.</p>
+<p><code>init</code> keeps files that exist and makes the ones that are missing. To replace the server certificate
+before its 397 days end, delete <code>tls/server.crt</code> and <code>tls/server.key</code>, run it again with the same names,
+and restart the server. <code>tls/root-ca.key</code> is not needed for that: keep it offline. The issuing CA and
+the policy and unlock keys last five years.</p>
+<p>Agents check that the server's certificate chain ends in the root CA they were given (<code>CA_PIN</code>). A
+certificate from another CA works for browsers only.</p>
 <h2 id="commands"><a class="header" href="#commands">Commands</a></h2>
-<pre><code class="language-text">palisade-server serve         --config &lt;PATH&gt;   # run until SIGTERM or Ctrl-C
+<pre><code class="language-text">palisade-server init          --out-dir &lt;DIR&gt; --admin-host &lt;NAME&gt; --agent-host &lt;NAME&gt;
+palisade-server serve         --config &lt;PATH&gt;   # run until SIGTERM or Ctrl-C
 palisade-server check-config  --config &lt;PATH&gt;   # validate, then print the effective config
 palisade-server migrate up      --config &lt;PATH&gt; # apply pending migrations, then verify
 palisade-server migrate status  --config &lt;PATH&gt; # applied vs embedded migrations, as JSON
@@ -18163,28 +18267,24 @@ finish their in-flight requests and close (HTTP/1.1 after the current response, 
 GOAWAY). If any remain after <code>shutdown.grace_secs</code>, they are dropped. The process exits <code>0</code>
 either way. A second signal during the drain exits <code>1</code> immediately.</p>
 <h2 id="not-here-yet"><a class="header" href="#not-here-yet">Not here yet</a></h2>
-<p><strong>Some management state is not saved.</strong> What administrators change is stored in Postgres
-(<a href="#management-state-storage">design</a>), except alert rules and incidents, ticketing
-connectors, chat account links, OTLP export settings, SIEM export jobs, the webhook delivery queue,
-the code-signing CA, OAuth signing keys, evidence packs and the elevation event log. Those are lost
-when the process stops, and each replica has its own. <code>serve</code> lists them as <code>not_stored</code> at startup.
-Without a <code>[database]</code> section nothing is saved.</p>
-<p><strong>The console does not show the enrolled fleet.</strong> Its list of computers and its execution events stay
-empty in production, and starting a deployment records it without sending a policy to agents.</p>
-<p>Tracked in <a href="https://github.com/jusso-dev/palisade/issues/126">#126</a> unless noted:
-<code>create-admin</code>, <code>backup</code> and <code>restore</code> subcommands (also
-<a href="https://github.com/jusso-dev/palisade/issues/138">#138</a>); <code>/version</code> with git SHA and schema
-version; single-port mode; compression, CORS, rate-limit, auth and tenant layers;
-the metrics exposition and OTLP; runtime log-level changes; the job runner
-and scheduler; relay role. Elsewhere: the rest of the schema, secrets at rest, soft delete, retention and
-partitioning (<a href="https://github.com/jusso-dev/palisade/issues/127">#127</a> and the issues that own
-each table), the audit log (<a href="https://github.com/jusso-dev/palisade/issues/132">#132</a>), enrolment and device certificate
-checks (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>), agent RPCs
-(<a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>), REST conventions
-(<a href="https://github.com/jusso-dev/palisade/issues/185">#185</a>), certificate hot reload
-(<a href="https://github.com/jusso-dev/palisade/issues/224">#224</a>), secrets hardening
-(<a href="https://github.com/jusso-dev/palisade/issues/227">#227</a>), server hardening
-(<a href="https://github.com/jusso-dev/palisade/issues/229">#229</a>).</p>
+<p><strong>Management state needs a database.</strong> What administrators change is stored in Postgres and shared by
+every replica (<a href="#management-state-storage">design</a>). Without a <code>[database]</code>
+section nothing is saved. What is kept in memory only is the SIEM pull stream of execution
+events and telemetry waiting to be sent; <code>serve</code> lists them as <code>not_stored</code> at startup.</p>
+<p><strong>The console and enrolled devices</strong> share groups, computers, events and policy when the
+configuration has <code>[database]</code>, <code>[enrol]</code> and <code>enrol.policy_key_file</code>
+(<a href="#the-console-and-enrolled-devices">design and limits</a>).</p>
+<p>The server does not have these yet:</p>
+<ul>
+<li><strong>Removing old events.</strong> Events that agents upload stay in <code>palisade.agent_event</code> until you delete
+them, so watch the size of the database.</li>
+<li><strong>Backup and restore commands.</strong> Use PostgreSQL's own tools, and back up the configuration folder with
+<code>secrets/management-kek.key</code>: the stored secrets cannot be read without it.</li>
+<li><strong>Metrics.</strong> The metrics listener serves <code>/healthz</code> and a detailed <code>/readyz</code>, not a metrics format.
+<code>/version</code> does not exist; <code>palisade-server version</code> prints it.</li>
+<li><strong>Certificate reload.</strong> Restart the server after you replace a certificate.</li>
+<li><strong>The relay role</strong>, runtime changes of the log level, and one port for both listeners.</li>
+</ul>
 <h2 id="applications"><a class="header" href="#applications">Applications</a></h2>
 <p>The <code>apps</code> module (<a href="https://github.com/jusso-dev/palisade/issues/72">#72</a>) groups the file
 repository's identities (#64) and the files seen in decision events into <strong>applications</strong>, the
@@ -20532,6 +20632,8 @@ before. Handlers read and change them.</li>
 <li><code>Tracked&lt;T&gt;</code> replaces their <code>Mutex&lt;T&gt;</code>. It counts how often its content was borrowed for writing.</li>
 <li>Each store lists its maps in <code>parts()</code>: the name of the kind, which tenant owns an entry, and
 whether its documents may be stored readable.</li>
+<li><code>TouchMap&lt;K, V&gt;</code> replaces a map that grows, such as alerts, ticket links or the signing audit log.
+It remembers which entries changed, so a save serialises those and not the whole map.</li>
 <li><code>persist::layer</code> is the middleware that connects the stores to the database.</li>
 </ul>
 <h2 id="making-a-change"><a class="header" href="#making-a-change">Making a change</a></h2>
@@ -20544,7 +20646,7 @@ server.</li>
 <li>Run the handler. It authenticates, authorises and changes the stores as usual. Its audit records
 are appended in this transaction.</li>
 <li>For each store that was borrowed for writing, compare its objects with the last saved hashes, and
-write the ones that differ under a new version.</li>
+write the ones that differ under a new version. Write the webhook deliveries the change queued.</li>
 <li>Commit. Then send live events and forward the audit records, and answer the client.</li>
 </ol>
 <p>The handler runs in its own task, so a client that disconnects does not stop it half way. If it
@@ -20556,13 +20658,15 @@ synchronisation. They run without the lock and save when they finish. If another
 same object meanwhile, the client gets 409 and tries again.</p>
 <p>Changes made outside requests, such as last-activity times and job progress, are saved every five
 seconds and at shutdown.</p>
+<p>A background job that must run on one server only, or that belongs together with its result, uses
+<code>MgmtState::change</code>. It does the same as steps 2 to 6 for work that is not a request.</p>
 <h2 id="staying-in-step"><a class="header" href="#staying-in-step">Staying in step</a></h2>
 <p>A read compares the version in <code>mgmt_head</code> with its copy, which is one small query, and catches up if
 they differ. A session revoked on one server is refused by the next request on any other.</p>
 <p>A notification channel could avoid some of these queries, but a missed message would leave a disabled
 account working, so the check stays.</p>
 <h2 id="tables"><a class="header" href="#tables">Tables</a></h2>
-<p>Migration <code>0050</code> adds three:</p>
+<p>Migrations <code>0050</code> and <code>0052</code> add:</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -20572,9 +20676,15 @@ account working, so the check stays.</p>
 <tr><td><code>mgmt_object</code></td><td>One row per object: tenant, kind, key, version, and the document as <code>doc</code> (readable) or <code>sealed</code> (encrypted). A deleted object stays as a marker without a document, so that other servers see the deletion.</td><td>Yes</td></tr>
 <tr><td><code>mgmt_head</code></td><td>The version of the last change</td><td>No, it holds one number</td></tr>
 <tr><td><code>tenant_index</code></td><td>The IDs of all tenants, kept by a trigger on <code>tenant</code></td><td>No, it holds IDs only</td></tr>
+<tr><td><code>mgmt_blob</code></td><td>Files that belong to an object: evidence packs, and the input and result of an export job. Deleted when they expire.</td><td>Yes</td></tr>
+<tr><td><code>webhook_delivery</code></td><td>The webhook queue and its log, kept for 30 days</td><td>Yes</td></tr>
+<tr><td><code>elevation_log</code></td><td>The head of each tenant's elevation event chain, its retention and its pseudonym key</td><td>Yes</td></tr>
+<tr><td><code>elevation_event</code></td><td>The elevation events. A trigger refuses changes, and lets go only of events that retention recorded as removed.</td><td>Yes</td></tr>
 </tbody>
 </table>
 </div>
+<p>The last four are not copied into memory. The server reads them when asked, in the transaction of the
+running change if there is one. <code>mgmt/vault.rs</code> encrypts their contents.</p>
 <p>The other management tables of migration <code>0046</code> stay unused, except that <code>create-admin</code> writes the
 first account, role and binding there. The server takes those over the next time it starts.</p>
 <p>A document has a <code>format</code>. A server that meets a newer one than it knows does not start.</p>
@@ -20583,34 +20693,59 @@ first account, role and binding there. The server takes those over the next time
 <code>management.kek_file</code>. A kind is stored readable only if its store says so, so a kind someone forgets
 to classify is encrypted. Fields that hold a secret refuse to serialise except for storage, so they
 cannot reach an API response.</p>
+<p>Some keys belong to the whole installation: the OAuth signing key, the pepper for API tokens, and the
+keys behind SIEM checkpoints, export links and approval links. The first server to start makes them
+while it holds the lock on <code>mgmt_head</code>, and every other server loads them. A tenant's code-signing CA is
+made by one request. Its private keys are stored only while the software key store is used; a hardware
+module or key service keeps its own. The offline root key is exported once and never stored.</p>
 <p>To rotate the key, set <code>management.kek_file</code> to the new key and <code>management.previous_kek_file</code> to the
 old one, and restart. The server encrypts everything again at startup. Then remove the old setting.
 With several replicas, stop the others first: they cannot read objects under the new key.</p>
-<h2 id="what-is-not-stored-yet"><a class="header" href="#what-is-not-stored-yet">What is not stored yet</a></h2>
-<p><code>serve</code> logs this list as <code>not_stored</code>, and it is lost at a restart:</p>
+<h2 id="work-that-only-one-server-may-do"><a class="header" href="#work-that-only-one-server-may-do">Work that only one server may do</a></h2>
 <ul>
-<li>Alert rules and incidents, SIEM export jobs, OTLP export settings, the webhook delivery queue</li>
-<li>Ticketing connectors, chat account links</li>
-<li>The code-signing CA, OAuth signing keys, evidence packs, the elevation event log</li>
+<li><strong>Webhook deliveries.</strong> A server claims due deliveries with <code>FOR UPDATE SKIP LOCKED</code> and a lease of two
+minutes on the database's clock, sends them, and records the results in one change. If it stops in
+between, another server sends them again after the lease: delivery is at least once, and a repeat
+has the same event ID (<code>Palisade-Webhook-Id</code>), which receivers must use to recognise it.</li>
+<li><strong>Export jobs.</strong> Claimed in a change, for 15 minutes. A job whose server went away starts again. Only
+the server that holds the claim can finish it. Finished jobs and their files are kept for 7 days.</li>
+<li><strong>Ticket polls.</strong> Claimed in a change, per connector. A ticket is created with the same idempotency key
+every time, or looked up by its correlation ID first, so a repeated create does not make a second one.
+A note can be posted twice if a server stops just after posting it.</li>
 </ul>
-<p>Until these are stored, two replicas also hold different copies of them.</p>
+<h2 id="logs-that-are-hash-chained"><a class="header" href="#logs-that-are-hash-chained">Logs that are hash-chained</a></h2>
+<ul>
+<li><strong>Admin audit</strong> (<code>admin_audit</code>) is appended in the transaction of the change. The SIEM pull streams
+<code>admin-audit</code> and <code>policy-changes</code> read it, so a checkpoint works on every server.</li>
+<li><strong>Elevation events</strong> are chained under a lock on the tenant's row in <code>elevation_log</code>, not under the
+lock for changes, so that many events do not hold up administrators.</li>
+<li><strong>Signing audit</strong> is a kind of object, one per entry. Entries are appended in a change, so they are
+in one order. It has no retention.</li>
+</ul>
+<h2 id="what-is-not-stored"><a class="header" href="#what-is-not-stored">What is not stored</a></h2>
+<p><code>serve</code> logs this as <code>not_stored</code>: the SIEM pull stream <code>events</code>, and telemetry waiting to be sent to a
+collector. Both are copies of events in <code>agent_event</code>. Each server streams the events that it received
+since it started. After a restart a SIEM checkpoint for <code>events</code> answers 410 with the oldest checkpoint
+that is valid, instead of skipping events; a bulk export covers the gap. With several replicas, use the
+syslog output, which each server queues on disk, or bulk exports.</p>
+<p>Rate limits, access tokens fetched from other systems, and counters shown as status are each server's
+own. <code>every_lock_in_a_store_is_classified</code> names them all with the reason.</p>
 <h2 id="limits-1"><a class="header" href="#limits-1">Limits</a></h2>
 <ul>
 <li><strong>Measured small only.</strong> Between two VMs with a nearly empty installation, a read took 1.4 ms and a
 change 4.8 ms at the median. Large tenants are not measured.</li>
-<li><strong>Large tenants.</strong> Finding what changed serialises every object of a touched kind. The cost of one
-change grows with the number of those objects, not with the size of the installation. Closed
-approvals and old sessions are not pruned yet.</li>
+<li><strong>Large tenants.</strong> Finding what changed serialises every object of a touched kind, unless its store
+uses <code>TouchMap</code>. The cost of one change grows with the number of those objects, not with the size of
+the installation. Closed approvals and old sessions are not pruned yet.</li>
+<li><strong>Memory.</strong> Every server holds all objects, up to 50,000 alerts per tenant among them, and loads
+them again after a change that failed. Reports over the elevation log read the events they cover
+into memory.</li>
 <li><strong>One change at a time.</strong> Changes across the whole installation run in order.</li>
 </ul>
-<h2 id="the-console-is-not-connected-to-the-fleet"><a class="header" href="#the-console-is-not-connected-to-the-fleet">The console is not connected to the fleet</a></h2>
-<p>A separate piece of work: in a production server nothing fills the console's list of computers or its
-execution events, and starting a deployment in the console only records it. Enrolled devices, their
-events and the policy bundles they receive are handled by the enrolment service, which the management
-code does not call.</p>
-<p>When that is connected, computers and events should be read from the enrolment service's tables and
-not copied into management state. A deployment ring should publish its bundle in the transaction of
-the change that advances it.</p>
+<h2 id="enrolled-devices"><a class="header" href="#enrolled-devices">Enrolled devices</a></h2>
+<p>Computers, their events and the bundles they receive stay in the enrolment service's tables. The console
+reads them there, and a change publishes its bundles in its own transaction:
+<a href="#the-console-and-enrolled-devices">the console and enrolled devices</a>.</p>
 <h2 id="tests-2"><a class="header" href="#tests-2">Tests</a></h2>
 <p><code>crates/palisade-server/tests/postgres/mgmt_state.rs</code>, against a real database:</p>
 <ul>
@@ -20622,9 +20757,124 @@ all succeed, and both end with the same state.</li>
 <li>Damaged documents and a wrong key stop startup. A rotated key works.</li>
 <li>A TOTP secret does not appear in the stored rows.</li>
 </ul>
-<p><code>every_field_is_classified</code> in <code>mgmt/mod.rs</code> fails when a new store is neither stored nor listed.</p>
+<p><code>mgmt_stores.rs</code>, with two servers on one database:</p>
+<ul>
+<li>Forty webhook events arrive once each. One whose server stopped while sending arrives again under the
+same ID, after its claim ran out and not before.</li>
+<li>Events appended on both servers at once form one valid chain, which survives a restart and retention. A
+removed event is noticed.</li>
+<li>Two servers that start together have the same keys. API secrets, tokens and checkpoints from one
+work on the other.</li>
+<li>An evidence pack and an export made on one server can be downloaded from the other. No private key
+and no content appears in the rows. After a key rotation every table is under the new key.</li>
+</ul>
+<p><code>mgmt/restart_tests.rs</code> checks the rules of each store across a restart, without a database.</p>
+<p><code>every_field_is_classified</code> in <code>mgmt/mod.rs</code> fails when a new store is not stored.
+<code>every_lock_in_a_store_is_classified</code> fails when a store keeps something in memory without a reason.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/management-state-storage.md"><code>docs/architecture/management-state-storage.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="the-console-and-enrolled-devices"><a class="header" href="#the-console-and-enrolled-devices">The console and enrolled devices</a></h1>
+<p>How the console and the enrolment service work on the same computers, for
+<a href="#0023-management-state-storage">ADR 0023</a> and
+<a href="#management-state-storage">management state storage</a>. The code is in
+<code>crates/palisade-server/src/mgmt/fleet/</code> and <code>crates/palisade-server/src/enrol/tracks.rs</code>.</p>
+<p>It needs a <code>[database]</code> and an <code>[enrol]</code> section in the server's configuration, and
+<code>enrol.policy_key_file</code> to send policy.</p>
+<h2 id="what-is-shared"><a class="header" href="#what-is-shared">What is shared</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>The console shows</th><th>It comes from</th><th>Copied into management state</th></tr>
+</thead>
+<tbody>
+<tr><td>Groups</td><td>Management state, mirrored into <code>computer_group</code> in the same transaction</td><td>It is the original</td></tr>
+<tr><td>Computers</td><td><code>device</code>, <code>device_health</code></td><td>No. Each server reads them again every 2 seconds while the console is in use</td></tr>
+<tr><td>Events</td><td><code>agent_event</code></td><td>No</td></tr>
+<tr><td>Files</td><td><code>file_identity</code>, <code>device_inventory_file</code></td><td>No</td></tr>
+<tr><td>Policy on a computer</td><td><code>console_publication</code>, looked up by the bundle hash that the agent reports</td><td>No</td></tr>
+</tbody>
+</table>
+</div>
+<p>A group that is deleted in the console keeps its row, marked <code>retired_at</code>, because history refers to it.
+Its enrolment codes are revoked, and its computers go to Default. Groups that were inserted by hand
+before the console managed them are taken over when the server starts.</p>
+<h2 id="from-a-change-to-a-computer"><a class="header" href="#from-a-change-to-a-computer">From a change to a computer</a></h2>
+<p>Every console or API change runs in one transaction
+(<a href="#making-a-change">how</a>). Before it commits:</p>
+<ol>
+<li><strong>Settle.</strong> Work out which policy revisions each group has been given
+(<code>DeployStore::settle</code>). A group in audit mode with automatic deployment takes a new revision when it
+is published. Any other group waits for a deployment, ring by ring. A rollback puts back what each
+group had before.</li>
+<li><strong>Compile.</strong> For every group whose content differs from what was last published, merge its own and
+its inherited policies into one document, in the strictest mode of the group and its ancestors.</li>
+<li><strong>Sign and store</strong> the bundle, with the next version, in <code>published_policy</code>.</li>
+</ol>
+<p>After the commit, connected agents are told to fetch it, including a computer that was moved or
+quarantined. The rest get it at their next check-in.</p>
+<p>If a policy cannot be compiled, or may not be enforced yet, the whole change is refused with the reason,
+and nothing is saved. When the server itself retries, for example at startup, it logs the problem and the
+group keeps its last bundle.</p>
+<p>A group with no policy never enforces: removing the last policy must not stop every program.</p>
+<h3 id="enforcing-needs-evidence"><a class="header" href="#enforcing-needs-evidence">Enforcing needs evidence</a></h3>
+<p>A group starts to enforce only if one of these holds:</p>
+<ul>
+<li>it has a readiness report from the last 7 days that shows its rules cover what its computers run,</li>
+<li>somebody gives a reason to go without one, which is stored and audited,</li>
+<li>the requirement is turned off for the group, or</li>
+<li>an emergency lockdown is active.</li>
+</ul>
+<h2 id="a-computer-that-differs-from-its-group"><a class="header" href="#a-computer-that-differs-from-its-group">A computer that differs from its group</a></h2>
+<p>An agent accepts only bundles for the group it enrolled into, each with a higher version than the last.
+So these computers get a bundle of their own, in <code>device_policy</code>: signed for the group they enrolled
+into, with a version above both their last one and the group's.</p>
+<ul>
+<li><strong>Moved</strong> to another group: that group's policy.</li>
+<li><strong>Canary</strong> of a percentage rollout: the new revisions. The computers are chosen by a hash of their ID,
+so the same ones go first every time.</li>
+<li><strong>Quarantined</strong>: a policy that enforces with no rules.</li>
+</ul>
+<p>When the next bundle of the group they enrolled into has a higher version, they return to it.</p>
+<h2 id="stopping-or-removing-an-agent"><a class="header" href="#stopping-or-removing-an-agent">Stopping or removing an agent</a></h2>
+<p>An enrolled agent refuses to stop, upgrade or uninstall without a token. The computer's page makes one
+(<code>POST /api/v1/computers/{id}/unlock-token</code>, permission <code>computer.uninstall_token</code>, with a reason that is
+audited). The server signs it with the policy key. It names one computer and what it allows, works once,
+and expires after 4 hours. The agent checks it without the server.</p>
+<h2 id="deployments"><a class="header" href="#deployments">Deployments</a></h2>
+<p><code>run_fleet_controller</code> looks at every deployment in progress every 10 seconds. It evaluates the active
+ring once all of the ring's reachable computers report the bundle they should run, or after 4 check-in
+intervals. The figures come from the computers: how many run it, how many are unhealthy, and how many
+programs were blocked. Figures sent to the API are ignored, except a manual approval.</p>
+<p>A ring with no reachable computers waits, unless its gate allows an empty ring.</p>
+<p>A deployment of a newer revision replaces one of the same policy that is still running. Aborting stops
+it: groups that a ring finished keep the revision, and the computers of a percentage go back to the one
+before. Automatic deployment gives a group each published revision once, so it does not undo a rollback.</p>
+<p>The same task applies assignment rules. "All others" takes only computers that a rule placed and that no
+longer match: a computer stays in the group it enrolled into, or was moved to by hand.</p>
+<h2 id="events-1"><a class="header" href="#events-1">Events</a></h2>
+<p>Agents name a rule by the ID it was compiled to, which depends on its place in the revision. The console
+finds the rule's name in the last 20 revisions of each policy (<code>known_rules</code> in <code>console/reports.rs</code>).</p>
+<p>A search is compiled to SQL with bound parameters and runs over <code>agent_event</code>. It returns at most 10,000
+events and says when there are more.</p>
+<p>Dashboards and reports use a window of recent events in memory: 30 days, and at most 40,000 events
+across all tenants. On a busy fleet the window is shorter, so their figures cover less than 30 days.</p>
+<p>Alerting, SIEM streams and OTLP export get each event once, from the server that received it
+(<a href="#what-is-not-stored">what a restart loses</a>).</p>
+<h2 id="limits-2"><a class="header" href="#limits-2">Limits</a></h2>
+<ul>
+<li><strong>Scale is not measured.</strong> Every change reads all groups, and every refresh reads all devices.</li>
+<li><strong>Events are not erased for privacy requests.</strong> They are hash-chained evidence, so <code>privacy/delete</code>
+refuses when an enrolled computer's events match.</li>
+<li><strong>Policy published through the operator API</strong> (<code>/api/v1/groups/{group}/policy/enforce</code>) stays until the
+console next changes that group's policy, mode or name.</li>
+<li><strong>Policies of a tenant above</strong> reach a group as soon as they are published. They have no staged rollout.</li>
+</ul>
+<h2 id="tests-3"><a class="header" href="#tests-3">Tests</a></h2>
+<p><code>crates/palisade-server/tests/tls_compliance/console_fleet.rs</code>, through the real TLS listeners and
+PostgreSQL. A simulated agent verifies each bundle from the pinned root.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/architecture/console-fleet.md"><code>docs/architecture/console-fleet.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="architecture-decision-records"><a class="header" href="#architecture-decision-records">Architecture decision records</a></h1>
 <p>This directory holds Palisade's architecture decision records (ADRs). Each ADR records one
@@ -25955,7 +26205,7 @@ enforcing (<a href="#0012-fail-open-versus-fail-closed-defaults">ADR 0012</a>); 
 <tr><td>T-engine-07</td><td>User-facing messages use a reduced explanation; the full trace is for admins.</td><td>#147, #41</td><td>RT-engine-01</td></tr>
 <tr><td>T-engine-08</td><td>The YAML front end bounds size, depth, nodes and lookahead; regular expressions are linear-time, size-capped and counted per policy; evaluation probes candidate indexes instead of every rule, and a per-decision watchdog stops it, with a mandatory deny always deciding (#42); PE debug entries and path lengths are capped; certificate chain building, CRLs and catalogs have work and size limits that fail closed.</td><td>#45, #190, #42</td><td>TEST: <code>palisade-policy</code> <code>dsl::tests::input_size_depth_and_node_count_are_bounded</code>, <code>ops::tests::oversized_patterns_are_rejected</code>, <code>ops::tests::pathological_patterns_match_in_linear_time</code>, <code>tests::regex_count_is_capped_per_policy</code>, <code>engine::tests::review::a_timeout_never_bypasses_a_mandatory_deny</code>, <code>palisade-fileid</code> <code>pe::debug::tests::rsds_path_scan_is_capped</code>, <code>chain::hostile_certificate_sets_hit_the_work_limit_and_fail_closed</code>, <code>authenticode::revocation::tests::oversized_crls_are_rejected_before_parsing</code>, <code>catalog::decoded_size_is_bounded_before_the_signature_is_checked</code>, <code>catalog::store_limits_fail_closed</code></td></tr>
 <tr><td>T-engine-09</td><td>No unsafe code in the parsers: the workspace sets <code>unsafe_code = "forbid"</code>, a member crate cannot relax it, and the parser modules also carry <code>#![forbid(unsafe_code)]</code> (#19, ADR 0011). Property tests feed random and mutated input to the PE, version-info, signature, certificate, timestamp, CRL, catalog and path parsers on every test run; coverage-guided fuzz targets exist for each of them (#45, #25).</td><td>#19, #45, #25, #230</td><td>TEST: <code>xtask</code> <code>manifests::tests::own_package_fields_and_lints_fail</code>, <code>palisade-fileid</code> <code>properties::parse_never_panics_on_random_bytes</code>, <code>properties::parse_never_panics_on_mutated_images</code>, <code>properties::version_info_never_panics</code>, <code>chain::hostile_certificates_never_panic</code>, <code>validity::mutated_crls_never_panic</code>, <code>catalog::random_bytes_never_panic</code>, <code>fsctx::arbitrary_strings_never_panic</code>, <code>tags::scans_are_bounded_and_consistent</code>; fuzz: <code>pe_parse</code>, <code>version_info_parse</code>, <code>authenticode_ranges</code>, <code>authenticode_pkcs7</code>, <code>x509_chain</code>, <code>timestamp_crl</code>, <code>fuzz_ctl</code>, <code>fsctx_parse</code>, <code>fuzz_tags</code>; CI: <code>cargo xtask fuzz --shard "$SHARD"</code> (<code>fuzz</code> job in <code>ci.yml</code>, every target across its shards)</td></tr>
-<tr><td>T-engine-10</td><td>An allow, trust or exclusion that rests on a path matches only when no non-administrator can write the file or any directory above it; when that is not known, the path criterion is unknown, never a match (#34, #32). The ACL evaluation reports the first writable ancestor (#54). Unknown files dropped there fall to the implicit deny. Still planned: lint errors for rules over folders with writable descendants, default deny exceptions in shipped templates (#124, #87), and ACL re-checks with drift reports (#212, ISM-1392, ISM-1746).</td><td>#54, #212, #124, #87</td><td>TEST: <code>palisade-policy</code> <code>ops::tests::allow_rules_only_trust_paths_users_cannot_write</code>, <code>ops::tests::every_action_that_runs_trusts_or_excludes_only_trusts_safe_paths</code>, <code>evaluate::tests::nothing_matching_is_the_implicit_deny</code>, <code>palisade-fileid</code> <code>fsctx::acl::tests::assess_path_reports_first_writable_ancestor</code>, <code>fsctx::acl::tests::users_modify_is_user_writable</code>; BYP-path-01, BYP-path-02, BYP-lol-08, RT-path-01</td></tr>
+<tr><td>T-engine-10</td><td>An allow, trust or exclusion that rests on a path matches only when no non-administrator can write the file or its directory, or replace a directory above that by deleting, renaming or taking control of it; when that is not known, the path criterion is unknown, never a match (#34, #32). The ACL evaluation reports the first writable ancestor (#54). Unknown files dropped there fall to the implicit deny. Still planned: lint errors for rules over folders with writable descendants, default deny exceptions in shipped templates (#124, #87), and ACL re-checks with drift reports (#212, ISM-1392, ISM-1746).</td><td>#54, #212, #124, #87</td><td>TEST: <code>palisade-policy</code> <code>ops::tests::allow_rules_only_trust_paths_users_cannot_write</code>, <code>ops::tests::every_action_that_runs_trusts_or_excludes_only_trusts_safe_paths</code>, <code>evaluate::tests::nothing_matching_is_the_implicit_deny</code>, <code>palisade-fileid</code> <code>fsctx::acl::tests::assess_path_reports_first_writable_ancestor</code>, <code>fsctx::acl::tests::creating_folders_in_the_drive_root_does_not_make_the_system_writable</code>, <code>fsctx::acl::tests::users_modify_is_user_writable</code>; BYP-path-01, BYP-path-02, BYP-lol-08, RT-path-01</td></tr>
 <tr><td>T-engine-11</td><td>Only administrator owners are trusted, and owner-based trust also requires that the file's DACL grants no non-administrator write, append, delete, <code>WRITE_DAC</code> or <code>WRITE_OWNER</code> rights (the same ACL check as path rules, #54). With the driver, a write by a non-administrator to a file trusted by owner revokes that trust and, where policy says so, sets the owner to the writer (#117, #220).</td><td>#117, #54, #220</td><td>TEST: <code>palisade-fileid</code> <code>fsctx::acl::tests::owner_trust_blockers_follow_the_threat_model</code>; BYP-path-03, BYP-trust-05, BYP-trust-07</td></tr>
 <tr><td>T-engine-12</td><td>Direct versus chained inheritance with scope limits, the updater catalogue checks the updater's own signature rules, and provenance is recorded per file (#115).</td><td>#114, #116, #119</td><td>BYP-trust-01, BYP-trust-02</td></tr>
 <tr><td>T-engine-13</td><td>Created-by rules exclude shells and interpreters by default, child-process control, and the real creator is taken from process-creation callbacks, not the reported parent.</td><td>#118, #175, #111</td><td>BYP-trust-03, BYP-trust-04</td></tr>
@@ -26801,7 +27051,8 @@ Identify the drive letter assigned to the Windows volume (often <code>D:</code> 
 <li><strong>Do NOT delete OS inbox policy files</strong> (such as the inbox vulnerable driver blocklist <code>{D2BDA982-CCF6-4344-AC5B-0B44427B6816}</code>).</li>
 </ul>
 </li>
-<li><strong>Reboot</strong> normally into Windows. Verify the Palisade agent records the recovery event and rolls forward to a verified Last-Known-Good (LKG) policy.</li>
+<li><strong>Keep the agent from deploying the policy again:</strong> add <code>native = "off"</code> under <code>[policy]</code> in <code>&lt;OSVOL&gt;\ProgramData\Palisade\agent.toml</code>. Without it, a running agent puts a deleted policy back within a minute.</li>
+<li><strong>Reboot</strong> normally into Windows. Publish a corrected policy, or the same one in <code>audit</code>, then remove the line and restart the agent. <a href="#if-a-policy-locks-you-out">If a policy locks you out</a> lists the less drastic ways back.</li>
 </ol>
 <hr>
 <h2 id="4-boot-stop-recovery--signed-policy-winre--firmware"><a class="header" href="#4-boot-stop-recovery--signed-policy-winre--firmware">4. Boot-Stop Recovery — Signed Policy (WinRE + Firmware)</a></h2>
@@ -26926,7 +27177,7 @@ Write-Host "Recovery complete. Reboot and re-enable Secure Boot if it was disabl
 </code></pre>
 </li>
 <li>Run <code>pal native ci inspect &lt;file.cip&gt; --json</code> on the offending policy and attach the pre-deployment <code>pal native lint</code> output to the incident ticket.</li>
-<li>Check the agent's 3-generation LKG directory (<code>&lt;agent-data&gt;\native-lkg\lkg-index.json</code>) to confirm whether the dead-man rollback timer or Option 10 audit fallback fired.</li>
+<li>Check the agent's 3-generation LKG directory (<code>%ProgramData%\Palisade\data\native\lkg\lkg-index.json</code>) to confirm whether the dead-man rollback timer or Option 10 audit fallback fired.</li>
 </ol>
 <hr>
 <h2 id="7-safe-mode-behaviour--adr-0018-invariant"><a class="header" href="#7-safe-mode-behaviour--adr-0018-invariant">7. Safe-Mode Behaviour &amp; ADR 0018 Invariant</a></h2>
@@ -28497,7 +28748,7 @@ application control is effective. The <a href="#ism-controls">ISM page</a> lists
 <tbody>
 <tr><td>ISM-0955</td><td>Implemented using cryptographic hash rules, publisher certificate rules or path rules.</td><td>All three are identity criteria; <a href="#identities">Identities</a>.</td></tr>
 <tr><td>ISM-1471</td><td>Publisher rules use publisher names and product names.</td><td><code>palisade-fileid</code> records the publisher and product pair; validation warns on weak identities.</td></tr>
-<tr><td>ISM-1392</td><td>Path rules: only approved users can modify approved files and write to approved folders.</td><td>Allow rules on paths only match where the path and its ancestors are not user-writable.</td></tr>
+<tr><td>ISM-1392</td><td>Path rules: only approved users can modify approved files and write to approved folders.</td><td>Allow rules on paths only match where users cannot change the file or its folder, or replace a folder above it.</td></tr>
 <tr><td>ISM-1746</td><td>Path rules: only approved users can change permissions on approved files and folders.</td><td>The same ACL check covers permission changes.</td></tr>
 <tr><td>ISM-0846</td><td>Users cannot disable or bypass application control.</td><td>Agent self-protection in <a href="https://github.com/jusso-dev/palisade/issues/18">#18</a> and the <a href="#palisade-threat-model-and-security-architecture">threat model</a>; overrides are time-boxed and logged.</td></tr>
 </tbody>
@@ -28624,7 +28875,7 @@ addressed. Wording is summarised; the ISM itself is authoritative.</p>
 <tr><td><code>deploy/azure/Deploy-PalisadeAzure.ps1</code></td><td>PowerShell 7.3+ equivalent of <code>deploy.sh</code></td></tr>
 <tr><td><code>deploy/azure/Test-PalisadeAzure.ps1</code></td><td>PowerShell 7.3+ equivalent of <code>verify.sh</code></td></tr>
 <tr><td><code>deploy/terraform/azure/</code></td><td>Baseline Terraform equivalent (<code>versions.tf</code>, <code>variables.tf</code>, <code>main.tf</code>, <code>outputs.tf</code>)</td></tr>
-<tr><td><code>deploy/scripts/bootstrap-pki.sh</code></td><td>Generates P-384 Root CA, Agent Issuing CA, SAN-matched Server TLS cert, and <code>0600</code> secret files</td></tr>
+<tr><td><code>deploy/scripts/bootstrap-pki.sh</code></td><td>Runs <code>palisade-server init</code>: root and issuing CA, server certificate, trust set, signing keys and <code>0600</code> secret files</td></tr>
 <tr><td><code>deploy/scripts/bootstrap-postgres.sh</code></td><td>Idempotently provisions <code>palisade_runtime</code>, <code>palisade_owner</code>, and <code>palisade_app</code> (<code>NOSUPERUSER NOBYPASSRLS</code>)</td></tr>
 </tbody>
 </table>
@@ -29315,8 +29566,8 @@ palisade-server migrate verify --config /etc/palisade/jump-owner.toml
 </code></pre>
 <p><code>migrate verify</code> checks every migration SHA-384 checksum, verifies <code>FORCE ROW LEVEL SECURITY</code> and <code>tenant_id</code> foreign keys on every tenant-owned table, and confirms <code>palisade_app</code> cannot bypass RLS.</p>
 <h2 id="step-3-create-the-initial-break-glass-super-admin"><a class="header" href="#step-3-create-the-initial-break-glass-super-admin">Step 3: Create the initial break-glass Super Admin</a></h2>
-<p>On a new installation, <code>--tenant</code> is an ID you choose (a UUIDv7). <code>create-admin</code> creates the root
-tenant with it. Later, use the ID of an existing tenant.</p>
+<p>On a new installation, <code>create-admin</code> also creates the root tenant. The account goes into the root tenant
+unless <code>--tenant</code> names another.</p>
 <p>Write a 24+ character password to a <code>0600</code> temporary file (never pass passwords on command-line arguments) and run <code>create-admin</code>:</p>
 <pre><code class="language-bash">umask 077
 openssl rand -base64 24 &gt; /tmp/breakglass-admin.pw
@@ -29324,7 +29575,6 @@ chmod 0600 /tmp/breakglass-admin.pw
 
 palisade-server create-admin \
   --config /etc/palisade/jump-runtime.toml \
-  --tenant 01950000-0000-7000-8000-000000000001 \
   --username breakglass-admin \
   --email secops-breakglass@corp.example \
   --display-name "Break-Glass Super Admin" \
@@ -29334,10 +29584,10 @@ shred -u /tmp/breakglass-admin.pw 2&gt;/dev/null || rm -f /tmp/breakglass-admin.
 </code></pre>
 <h2 id="step-4-verify-console-login-and-lock-down"><a class="header" href="#step-4-verify-console-login-and-lock-down">Step 4: Verify console login and lock down</a></h2>
 <ol>
-<li>Browse to <code>https://&lt;adminPublicHostname&gt;/login</code> and sign in as <code>breakglass-admin</code>.</li>
+<li>Browse to <code>https://&lt;adminPublicHostname&gt;:8443/login</code> (port 443 behind Front Door or Application Gateway) and sign in as <code>breakglass-admin</code>.</li>
 <li>Immediately enrol TOTP MFA for the break-glass account and store the recovery seed in your privileged vault.</li>
 <li>Configure Microsoft Entra ID SSO and group-to-RBAC mappings (<a href="#microsoft-entra-id-authentication-and-break-glass-governance">entra-authentication.md</a>), verify an Entra SSO login, then enable <code>sso_only = true</code> on the tenant.</li>
-<li>Create initial computer groups (<code>pilot-workstations</code>, <code>production-workstations</code>, <code>servers</code>) in <strong>Audit</strong> mode before enrolling your first Windows agents via MSI/GPO/MDM (<code>docs/deployment.md</code>).</li>
+<li>Create initial computer groups (<code>pilot-workstations</code>, <code>production-workstations</code>, <code>servers</code>) in <strong>Audit</strong> mode. Then make an enrolment code in the console and install your first Windows agents with the command it shows, or with MSI/GPO/MDM (<code>docs/deployment.md</code>).</li>
 <li>Run <code>./deploy/azure/verify.sh --resource-group rg-palisade-prod --environment prod</code> and archive the 14/14 pass output as part of your system accreditation evidence.</li>
 </ol>
 <hr>
@@ -29370,12 +29620,12 @@ private DNS zone gives the server the names <code>console.palisade.internal</cod
 C++ runtime.</p>
 </li>
 <li>
-<p><strong>Create the certificates and secrets</strong> on a machine with Bash and OpenSSL, and copy the files
-that <code>server.toml</code> names to <code>C:\Palisade</code>:</p>
-<pre><code class="language-bash">./deploy/scripts/bootstrap-pki.sh --out-dir ./palisade-secrets \
+<p><strong>Create the certificates, secrets and <code>server.toml</code>:</strong></p>
+<pre><code class="language-powershell">.\palisade-server.exe init --out-dir C:\Palisade `
   --admin-host console.palisade.internal --agent-host agents.palisade.internal
 </code></pre>
-<p>Back up <code>secrets/management-kek.key</code>. The server cannot read its stored state without it.</p>
+<p>Back up <code>secrets\management-kek.key</code>. The server cannot read its stored state without it. Move
+<code>tls\root-ca.key</code> to offline storage.</p>
 </li>
 <li>
 <p><strong>Restrict the secret files</strong> to SYSTEM and Administrators
@@ -29389,16 +29639,14 @@ icacls C:\Palisade\secrets /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5
 <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/sql/bootstrap.sql"><code>bootstrap.sql</code></a>, and set their passwords.</p>
 </li>
 <li>
-<p><strong>Write <code>server.toml</code>.</strong> Start from
-<a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/config/server.example.toml"><code>server.example.toml</code></a> and use Windows
-paths in single quotes, such as <code>kek_file = 'C:\Palisade\secrets\management-kek.key'</code>.</p>
+<p><strong>Check <code>server.toml</code></strong> with <code>.\palisade-server.exe check-config -c C:\Palisade\server.toml</code>. To change a
+setting, use Windows paths in single quotes, such as <code>ca_file = 'C:\Palisade\tls\db-ca.crt'</code>.</p>
 </li>
 <li>
-<p><strong>Create the schema and the first administrator.</strong> On a new installation, <code>--tenant</code> is an ID you
-choose (a UUIDv7), and it becomes the root tenant:</p>
+<p><strong>Create the schema and the first administrator.</strong> This also creates the root tenant:</p>
 <pre><code class="language-powershell">.\palisade-server.exe migrate up -c server.toml
-.\palisade-server.exe create-admin -c server.toml --tenant 01950000-0000-7000-8000-000000000001 `
-  --username breakglass-admin --email secops@corp.example --password-file secrets\breakglass.password
+.\palisade-server.exe create-admin -c server.toml --username breakglass-admin `
+  --email secops@corp.example --password-file secrets\breakglass.password
 </code></pre>
 <p>Delete the password file afterwards.</p>
 </li>
@@ -29455,9 +29703,10 @@ first page in a new Edge profile.</p>
 </div>
 <h2 id="what-this-run-does-not-show"><a class="header" href="#what-this-run-does-not-show">What this run does not show</a></h2>
 <ul>
-<li><strong>Agents.</strong> No agent was enrolled. The console does not show enrolled devices or their events yet,
-so its fleet figures are zero
-(<a href="#not-here-yet">known limits</a>).</li>
+<li><strong>Agents.</strong> No agent was enrolled in this run, so its fleet figures are zero. A later run enrolled two
+Windows Server 2025 machines with the installer, blocked programs on them, and moved, quarantined,
+upgraded and removed them from the console
+(<a href="#the-console-and-enrolled-devices">how it works</a>).</li>
 <li><strong>A release build.</strong> The server was built for this run from the source of this change with the GNU
 Windows toolchain. Releases do not include a Windows server yet.</li>
 <li><strong>Production database security.</strong> PostgreSQL ran on the same machine without TLS. Across machines,
@@ -29641,6 +29890,11 @@ podman run --rm --network palisade-net --user 65532:65532 \
   --secret palisade_db_runtime_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-runtime.password \
   --secret palisade_db_owner_pw,mode=0400,uid=65532,gid=65532,target=/run/secrets/db-owner.password \
   --secret palisade_management_kek,mode=0400,uid=65532,gid=65532,target=/run/secrets/management-kek.key \
+  --secret palisade_issuing_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/agent-ca.key \
+  --secret palisade_enrol_pepper,mode=0400,uid=65532,gid=65532,target=/run/secrets/enrol-pepper.key \
+  --secret palisade_policy_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/policy-signing.key \
+  --secret palisade_unlock_key,mode=0400,uid=65532,gid=65532,target=/run/secrets/unlock-signing.key \
+  --secret palisade_escrow_kek,mode=0400,uid=65532,gid=65532,target=/run/secrets/escrow-kek.key \
   "${DIGEST}" check-config --config /etc/palisade/server.toml
 
 podman run --rm --network palisade-net --user 65532:65532 \
@@ -29767,16 +30021,35 @@ kubectl -n palisade create secret generic palisade-management-kek \
 kubectl -n palisade create secret generic palisade-db-admin \
   --from-file=admin-password=./palisade-secrets/secrets/pg-bootstrap-admin.password
 
-# Public CA bundles (Agent Issuing CA + PostgreSQL CA)
+# Agent enrolment and policy signing
+kubectl -n palisade create secret generic palisade-enrol \
+  --from-file=./palisade-secrets/tls/agent-ca.key \
+  --from-file=./palisade-secrets/secrets/enrol-pepper.key \
+  --from-file=./palisade-secrets/secrets/policy-signing.key \
+  --from-file=./palisade-secrets/secrets/unlock-signing.key \
+  --from-file=./palisade-secrets/secrets/escrow-kek.key
+
+# Public files: the CAs, and the signed list of keys that agents trust
 kubectl -n palisade create configmap palisade-ca-bundles \
+  --from-file=./palisade-secrets/tls/root-ca.crt \
+  --from-file=./palisade-secrets/tls/trust-set.bin \
   --from-file=agent-ca.crt=./palisade-secrets/tls/agent-ca.crt \
   --from-file=db-ca.crt=./palisade-secrets/tls/root-ca.crt
 </code></pre>
+<blockquote>
+<p><strong>Agents check the server against a pinned root CA</strong>, the one in <code>root-ca.crt</code>. A server certificate from
+another CA works for browsers, but agents refuse it. So create <code>palisade-server-tls</code> from the
+generated files, and replace it before its 397 days end
+(<a href="#setting-up">how</a>):</p>
+<pre><code class="language-bash">kubectl -n palisade create secret tls palisade-server-tls \
+  --cert=./palisade-secrets/tls/server.crt --key=./palisade-secrets/tls/server.key
+</code></pre>
+<p>For a console that no agent uses, cert-manager can issue it: add <code>cert-manager-certificates.yaml</code> to
+the overlay's resources.</p>
+</blockquote>
 <h3 id="step-3-apply-the-tanzu-kustomize-overlay"><a class="header" href="#step-3-apply-the-tanzu-kustomize-overlay">Step 3: Apply the Tanzu Kustomize overlay</a></h3>
 <pre><code class="language-bash">kubectl apply -k deploy/on-prem/vmware-tanzu/
-
-# Verify cert-manager issued the P-384 TLS certificate
-kubectl -n palisade wait --for=condition=Ready certificate/palisade-server-tls --timeout=120s
+kubectl -n palisade rollout status deployment/palisade-server --timeout=180s
 </code></pre>
 <h3 id="step-4-bootstrap-two-role-postgresql-run-migration-job-and-create-first-admin"><a class="header" href="#step-4-bootstrap-two-role-postgresql-run-migration-job-and-create-first-admin">Step 4: Bootstrap two-role PostgreSQL, run migration Job, and create first admin</a></h3>
 <p>Run a one-shot gated migration Job (with <code>palisade_owner</code> mounted strictly to that Job—never to the steady-state <code>palisade-server</code> Deployment!):</p>
@@ -29810,8 +30083,10 @@ kubectl -n palisade get httpproxy,pods,pdb,antreanetworkpolicy
 ./deploy/scripts/bootstrap-pki.sh \
   --out-dir deploy/on-prem/compose/palisade-secrets \
   --admin-host palisade-admin.corp.example \
-  --agent-host palisade-agent.corp.example
+  --agent-host palisade-agent.corp.example \
+  --extra-san postgres
 
+# The configuration for these container paths. Set your names in it.
 cp deploy/on-prem/compose/server.toml.example \
    deploy/on-prem/compose/palisade-secrets/server.toml
 
@@ -30223,33 +30498,74 @@ exists.</li>
 </ol>
 <p>The VM test harness (<a href="https://github.com/jusso-dev/palisade/issues/26">#26</a>) automates VMs for
 end-to-end tests.</p>
-<h2 id="if-you-lock-yourself-out"><a class="header" href="#if-you-lock-yourself-out">If you lock yourself out</a></h2>
-<p>Today nothing in Palisade blocks a program: the agent is audit-only (milestone M1), and
-enforcement arrives in M2. These rules keep it that way on a development machine as enforcement
-lands:</p>
+<h2 id="if-a-policy-locks-you-out"><a class="header" href="#if-a-policy-locks-you-out">If a policy locks you out</a></h2>
+<p>An installed agent enforces: when the active policy's mode is <code>enforce</code>, it compiles the policy to
+the OS's own code integrity policy and activates it, and the kernel then blocks what the policy
+does not allow, whether or not the agent runs
+(<a href="#os-native-enforcement">agent README</a>). On a development
+machine:</p>
 <ul>
-<li><strong>Audit mode only on a development machine.</strong> Every policy you deploy there uses mode <code>audit</code>
-(or <code>monitor</code>), never <code>enforce</code> (<a href="https://github.com/jusso-dev/palisade/issues/36">#36</a>). An
-audit policy reports what it would block and blocks nothing.</li>
+<li><strong>Audit mode only.</strong> Every policy you deploy there uses mode <code>audit</code> (or <code>monitor</code>), never
+<code>enforce</code> (<a href="https://github.com/jusso-dev/palisade/issues/36">#36</a>). To be sure, set
+<code>native = "off"</code> under <code>[policy]</code> in <code>agent.toml</code>: the agent then never deploys to the OS.</li>
 <li><strong>Enforce only in a VM with a snapshot.</strong> If an enforce test goes wrong, roll back the snapshot.</li>
 </ul>
-<p>If a policy does block what you need, the emergency procedure, from least to most drastic:</p>
+<h3 id="what-the-agent-does-by-itself"><a class="header" href="#what-the-agent-does-by-itself">What the agent does by itself</a></h3>
+<p>A new enforcing policy is on trial. The agent brings the previous one back at once if the policy
+blocks Palisade's own programs, blocks a file in the system folder, makes the OS start in audit mode
+because a boot driver was blocked, or if the machine or agent starts three times without settling.
+It also does so if it cannot reach the server within the trial (30 minutes, <code>native_soak_secs</code>). A
+policy that would stop the machine or the agent is not deployed at all. A service that could not
+start under the bad policy stays stopped after the rollback: start it, or restart the computer.
+<code>pal agent health</code> says what happened, and which rules the OS cannot enforce.</p>
+<p>What stays blocked is what the policy says: often a tool nobody wrote a rule for. PowerShell runs in
+Constrained Language Mode, so scripts that use .NET directly fail in an administrator's shell too.</p>
+<h3 id="getting-back-in"><a class="header" href="#getting-back-in">Getting back in</a></h3>
+<p>From least to most drastic. All but the first need an elevated terminal.</p>
 <ol>
-<li><strong>Stop the agent.</strong> In console mode, press Ctrl-C; nothing it did persists. An installed agent
-is stopped with <code>sc stop PalisadeAgent</code> from an elevated terminal. (Stop protection and its
-break-glass unlock come later, in <a href="https://github.com/jusso-dev/palisade/issues/222">#222</a>, and
-offline override codes in <a href="https://github.com/jusso-dev/palisade/issues/120">#120</a>.)</li>
-<li><strong>Remove an OS-native policy.</strong> A policy that Palisade compiled for the OS's own code
-integrity enforcement (<a href="https://github.com/jusso-dev/palisade/issues/6">#6</a>) keeps enforcing
-when the agent is stopped (<a href="#0012-fail-open-versus-fail-closed-defaults">ADR 0012</a>). Remove
-it with the OS's code integrity policy command-line tool, from an elevated terminal: list the
-active policies, remove the one with Palisade's policy ID, and restart. The OS documentation for
-the tool gives the exact options for your build.</li>
-<li><strong>If no terminal will start</strong>, restart into the Windows Recovery Environment (hold Shift while
-choosing Restart), open a command prompt, delete the policy file named after the policy ID from
-the code integrity policies folder under <code>\Windows\System32\CodeIntegrity</code>, and restart.</li>
-<li><strong>Roll back the VM</strong>, if this happened in one.</li>
+<li>
+<p><strong>Change the policy.</strong> Publish the same policy in <code>audit</code>. The agent takes the blocking policy
+away at its next check-in.</p>
+</li>
+<li>
+<p><strong>Turn it off on the device.</strong> Put <code>native = "off"</code> under <code>[policy]</code> in
+<code>%ProgramData%\Palisade\agent.toml</code> and restart the computer. The agent removes its policy as it
+starts, and deploys none until the line is gone.</p>
+</li>
+<li>
+<p><strong>Remove it without a restart.</strong> The agent puts its policy back within a minute, so it has to
+stop first, and an installed agent stops only with an unlock token from the server:</p>
+<pre><code class="language-powershell">$agent = "$env:ProgramFiles\Palisade\palisade-agent.exe"
+&amp; $agent --unlock-stop=&lt;token&gt;
+sc.exe stop PalisadeAgent       # Stop-Service asks for more rights than administrators have
+&amp; $agent --remove-native-policy
+</code></pre>
+<p>This removes Palisade's policies and no other. They come back when the agent starts, unless
+<code>native = "off"</code> is set.</p>
+</li>
+<li>
+<p><strong>If the agent's program does not start</strong>, set <code>native = "off"</code> as in step 2, delete Palisade's
+policy files, and restart the computer:</p>
+<pre><code class="language-powershell">cd $env:SystemRoot\System32\CodeIntegrity\CiPolicies\Active
+findstr /m /r "p.a.l.i.s.a.d.e.-.a.g.e.n.t" *.cip | Remove-Item
+Restart-Computer
+</code></pre>
+<p><code>findstr</code> lists only the files with Palisade's mark. Leave the others: they are the OS's own.</p>
+</li>
+<li>
+<p><strong>If no terminal starts</strong>, restart into the Windows Recovery Environment (hold Shift while
+choosing Restart, or let the machine fail to start twice), open a command prompt and find the
+Windows drive, which is often not <code>C:</code> there. Do step 4 on that drive with <code>findstr</code> and <code>del</code>. A
+cloud VM has no recovery console. If the provider offers a serial console, log in there and do
+steps 2 to 4 in its command prompt, which the policy allows; otherwise attach the VM's disk to
+another VM. The <a href="#os-native-code-integrity-boot-stop-recovery-runbook">recovery runbook</a> has the details.</p>
+</li>
+<li>
+<p><strong>Roll back the VM</strong>, if this happened in one.</p>
+</li>
 </ol>
+<p>Uninstalling removes the policy first, and stops if it cannot. A device the server revoked keeps its
+policy until one of these is done (<a href="#0018-fail-open-versus-fail-closed-defaults-revised">ADR 0018</a>).</p>
 <h2 id="git-hooks"><a class="header" href="#git-hooks">Git hooks</a></h2>
 <p>Opt-in hooks check formatting, spelling, banned terms and the commit message before each commit.
 They run under Git's Bash. Turn them on with <code>git config core.hooksPath .githooks</code>; see
@@ -34143,7 +34459,7 @@ licence; a silent install (<code>/qn</code>) shows nothing. The dialogs are writ
 custom action.</li>
 </ul>
 <h3 id="properties"><a class="header" href="#properties">Properties</a></h3>
-<p>All are optional. <code>SERVER_URL</code> must start with <code>https://</code>, <code>MODE</code> / <code>INITIALMODE</code> /
+<p>All are optional. <code>SERVER_URL</code> must start with <code>https://</code>, <code>CA_PIN</code> with <code>sha256/</code>, <code>MODE</code> / <code>INITIALMODE</code> /
 <code>TELEMETRYLEVEL</code> / <code>LOGLEVEL</code> must match their accepted values, and <code>INSTALLDIR</code> is refused unless
 <code>ALLOWCUSTOMDIR=1</code> is also given; otherwise the install, or a repair or reinstall that passes them,
 is refused before anything changes. Removal never checks them, so a damaged stored value cannot
@@ -34155,6 +34471,7 @@ block it.</p>
 </thead>
 <tbody>
 <tr><td><code>SERVER_URL</code></td><td>HTTPS base URL of the management server</td></tr>
+<tr><td><code>CA_PIN</code></td><td>The server's root CA, as <code>sha256/</code> and the SHA-256 of its public key in 64 lowercase hex digits. Needed to enrol: without it the agent has no way to check the server, stays unenrolled and logs why. The console shows it with every enrolment code</td></tr>
 <tr><td><code>ENROLL_TOKEN</code></td><td>Enrolment token. Hidden: never written to installer logs or the registry; stored DPAPI-protected for the agent (<a href="#enrolment-token">Enrolment token</a>)</td></tr>
 <tr><td><code>GROUP_KEY</code></td><td>Policy group to join at enrolment</td></tr>
 <tr><td><code>PROXY</code></td><td>Proxy for agent traffic (<code>none</code>, <code>system</code>, <code>pac:&lt;url&gt;</code>, or <code>http://host:port</code>)</td></tr>
@@ -34182,7 +34499,7 @@ block it.</p>
 </tbody>
 </table>
 </div>
-<pre><code class="language-bat">msiexec /i Palisade-0.1.0-arm64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SERVER_URL=https://palisade.example ENROLL_TOKEN=... GROUP_KEY=lab
+<pre><code class="language-bat">msiexec /i Palisade-0.1.0-arm64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SERVER_URL=https://palisade.example CA_PIN=sha256/... ENROLL_TOKEN=...
 msiexec /i Palisade-0.1.0-x64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SKIP_ENROLL=1 CONFIGFILE=C:\deploy\agent.signed.toml POLICY_BUNDLE=C:\deploy\baseline.bundle
 msiexec /x Palisade-0.1.0-x64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" UNLOCK_TOKEN=... KEEPDATA=1
 </code></pre>
@@ -34246,14 +34563,17 @@ The file inherits the folder's ACL. At its next start the agent checks that only
 administrators can write the file and the folder, stores the token as above and deletes the file.
 A file that fails the check, or is not a single token, is deleted and not used, and the reason is
 logged; the token itself is never logged.</p>
-<pre><code class="language-powershell">msiexec /i Palisade-0.1.0-x64.msi /qn SERVER_URL=https://palisade.example GROUP_KEY=lab
+<pre><code class="language-powershell">msiexec /i Palisade-0.1.0-x64.msi /qn SERVER_URL=https://palisade.example CA_PIN=sha256/...
 Set-Content -NoNewline -Encoding ascii "$env:ProgramData\Palisade\enroll.token" $token
 Restart-Service PalisadeAgent
 </code></pre>
 <p>An upgrade or repair keeps a stored token not used yet. During an authorised removal, the installer
-runs <code>palisade-agent --deregister-uninstall</code> (best-effort authenticated deregistration notice to the
-server when online, never blocking offline removal) and purges <code>%ProgramData%\Palisade</code> contents
-unless <code>KEEPDATA=1</code> is passed. CI checks that a random token is in none of the verbose logs, is
+runs <code>palisade-agent --deregister-uninstall</code>. It checks the authorisation again (an unlock token, or the
+server's release of the device), removes the OS-native policy the agent deployed, and then sends a
+best-effort authenticated deregistration notice to the server when online. The removal stops if it is
+not authorised, or if the policy cannot be removed, since nothing would be left to manage it; the
+device then stays registered. Being offline never blocks it. The installer then purges <code>%ProgramData%\Palisade</code> contents unless <code>KEEPDATA=1</code> is
+passed. CI checks that a random token is in none of the verbose logs, is
 stored, opens with the machine's data protection to the same value, and has the folder's ACL.</p>
 <h2 id="platforms-1"><a class="header" href="#platforms-1">Platforms</a></h2>
 <p>How the agent and the package behave on each kind of Windows (#68). The agent reads its platform

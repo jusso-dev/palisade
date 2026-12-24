@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-7608ab26.js";
+            window.path_to_searchindex_js = "../../searchindex-05f60405.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-05430a2a.js"></script>
+        <script src="../../toc-5cd3f32c.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -212,8 +212,8 @@ palisade-server migrate verify --config /etc/palisade/jump-owner.toml
 </code></pre>
 <p><code>migrate verify</code> checks every migration SHA-384 checksum, verifies <code>FORCE ROW LEVEL SECURITY</code> and <code>tenant_id</code> foreign keys on every tenant-owned table, and confirms <code>palisade_app</code> cannot bypass RLS.</p>
 <h2 id="step-3-create-the-initial-break-glass-super-admin"><a class="header" href="#step-3-create-the-initial-break-glass-super-admin">Step 3: Create the initial break-glass Super Admin</a></h2>
-<p>On a new installation, <code>--tenant</code> is an ID you choose (a UUIDv7). <code>create-admin</code> creates the root
-tenant with it. Later, use the ID of an existing tenant.</p>
+<p>On a new installation, <code>create-admin</code> also creates the root tenant. The account goes into the root tenant
+unless <code>--tenant</code> names another.</p>
 <p>Write a 24+ character password to a <code>0600</code> temporary file (never pass passwords on command-line arguments) and run <code>create-admin</code>:</p>
 <pre><code class="language-bash">umask 077
 openssl rand -base64 24 &gt; /tmp/breakglass-admin.pw
@@ -221,7 +221,6 @@ chmod 0600 /tmp/breakglass-admin.pw
 
 palisade-server create-admin \
   --config /etc/palisade/jump-runtime.toml \
-  --tenant 01950000-0000-7000-8000-000000000001 \
   --username breakglass-admin \
   --email secops-breakglass@corp.example \
   --display-name "Break-Glass Super Admin" \
@@ -231,10 +230,10 @@ shred -u /tmp/breakglass-admin.pw 2&gt;/dev/null || rm -f /tmp/breakglass-admin.
 </code></pre>
 <h2 id="step-4-verify-console-login-and-lock-down"><a class="header" href="#step-4-verify-console-login-and-lock-down">Step 4: Verify console login and lock down</a></h2>
 <ol>
-<li>Browse to <code>https://&lt;adminPublicHostname&gt;/login</code> and sign in as <code>breakglass-admin</code>.</li>
+<li>Browse to <code>https://&lt;adminPublicHostname&gt;:8443/login</code> (port 443 behind Front Door or Application Gateway) and sign in as <code>breakglass-admin</code>.</li>
 <li>Immediately enrol TOTP MFA for the break-glass account and store the recovery seed in your privileged vault.</li>
 <li>Configure Microsoft Entra ID SSO and group-to-RBAC mappings (<a href="entra-authentication.html">entra-authentication.md</a>), verify an Entra SSO login, then enable <code>sso_only = true</code> on the tenant.</li>
-<li>Create initial computer groups (<code>pilot-workstations</code>, <code>production-workstations</code>, <code>servers</code>) in <strong>Audit</strong> mode before enrolling your first Windows agents via MSI/GPO/MDM (<code>docs/deployment.md</code>).</li>
+<li>Create initial computer groups (<code>pilot-workstations</code>, <code>production-workstations</code>, <code>servers</code>) in <strong>Audit</strong> mode. Then make an enrolment code in the console and install your first Windows agents with the command it shows, or with MSI/GPO/MDM (<code>docs/deployment.md</code>).</li>
 <li>Run <code>./deploy/azure/verify.sh --resource-group rg-palisade-prod --environment prod</code> and archive the 14/14 pass output as part of your system accreditation evidence.</li>
 </ol>
 <hr>
