@@ -50,8 +50,9 @@ pub const BULK_CAPACITY: usize = 50_000;
 
 #[derive(Debug)]
 struct Shared {
-    priority: SyncSender<Event>,
-    bulk: SyncSender<Event>,
+    // Boxed: an event takes over 5 KB, and these queues reserve every slot.
+    priority: SyncSender<Box<Event>>,
+    bulk: SyncSender<Box<Event>>,
     accepting: tokio::sync::RwLock<bool>,
     refused: [AtomicU64; 7],
     unmapped: AtomicU64,
@@ -73,8 +74,8 @@ impl std::fmt::Debug for Intake {
 /// The pipeline's end of the queues.
 #[derive(Debug)]
 pub struct Outlet {
-    priority: Receiver<Event>,
-    bulk: Receiver<Event>,
+    priority: Receiver<Box<Event>>,
+    bulk: Receiver<Box<Event>>,
     shared: Arc<Shared>,
 }
 
@@ -138,7 +139,7 @@ impl Intake {
         if !*accepting {
             return false;
         }
-        match queue.try_send(event) {
+        match queue.try_send(Box::new(event)) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 if let Some(c) = self.shared.refused.get(usize::from(class.code())) {
@@ -205,16 +206,16 @@ impl Outlet {
     /// queues are empty. `None` on timeout, or when every producer is gone.
     pub fn recv(&self, timeout: std::time::Duration) -> Option<Event> {
         if let Ok(e) = self.priority.try_recv() {
-            return Some(e);
+            return Some(*e);
         }
         if let Ok(e) = self.bulk.try_recv() {
-            return Some(e);
+            return Some(*e);
         }
         // Wait on the bulk queue (the busy one), then look at priority
         // again; a priority event waits at most one timeout.
         match self.bulk.recv_timeout(timeout) {
-            Ok(e) => Some(e),
-            Err(_) => self.priority.try_recv().ok(),
+            Ok(e) => Some(*e),
+            Err(_) => self.priority.try_recv().ok().map(|e| *e),
         }
     }
 

@@ -23,6 +23,14 @@ fn key(pid: u32) -> ProcessKey {
     }
 }
 
+/// The queues reserve all their slots at the start.
+#[test]
+fn empty_queues_take_little_memory() {
+    let slot = size_of_val(&channel(1, 1).1.bulk.try_recv());
+    let slots = super::PRIORITY_CAPACITY + super::BULK_CAPACITY;
+    assert!(slot * slots < 2 * 1024 * 1024, "{slot} bytes a slot");
+}
+
 #[test]
 fn priority_events_have_their_own_queue() {
     let (intake, outlet) = channel(1, 1);
