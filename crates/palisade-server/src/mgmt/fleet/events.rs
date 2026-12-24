@@ -45,7 +45,8 @@ const COLUMNS: &str = "
         j #>> '{file,signers,0,publisher}' AS file_publisher,
         CASE WHEN jsonb_array_length(j #> '{file,signers}') > 0 THEN true END AS file_signed,
         (j #>> '{file,size}')::bigint AS file_size,
-        CASE WHEN j #>> '{source,kind}' = 'os_code_integrity' THEN j #>> '{process,image_path}'
+        CASE WHEN j #>> '{source,kind}' = 'os_code_integrity'
+            THEN COALESCE(j #>> '{process,image_path_normalised}', j #>> '{process,image_path}')
             ELSE COALESCE(j #>> '{process,parent,image_path_normalised}',
                 j #>> '{process,parent,image_path}') END AS parent_path,
         j #>> '{process,cmdline}' AS command_line,
@@ -190,7 +191,7 @@ pub(crate) fn record(
     // When the OS stops a program, the process it names is the one that tried
     // to start it.
     let parent = if str_at(event, "/source/kind") == Some("os_code_integrity") {
-        text("/process/image_path")
+        text("/process/image_path_normalised").or_else(|| text("/process/image_path"))
     } else {
         text("/process/parent/image_path_normalised").or_else(|| text("/process/parent/image_path"))
     };

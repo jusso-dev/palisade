@@ -30,7 +30,8 @@ use std::time::UNIX_EPOCH;
 use palisade_core::platform::Clock;
 use palisade_fileid::identity::{FileIdentity, IdentifyError, IdentityContext, Tiers, identify};
 use palisade_proto::events::{
-    BoundedVec, Event, EventType, HexBytes, MAX_SIGNERS, Name, Signer, SourceKind, Timestamp,
+    BoundedVec, Event, EventType, HexBytes, LongText, MAX_SIGNERS, Name, Signer, SourceKind,
+    Timestamp,
 };
 use tokio::sync::mpsc::{self, error::TrySendError};
 
@@ -340,6 +341,32 @@ pub trait FileIdentityEnricher: Send + Sync {
     ///
     /// Returns an I/O error for unexpected read or filesystem errors.
     fn identify_t3(&self, path: &Path) -> io::Result<Option<FileIdentity>>;
+
+    /// `path` with a drive letter instead of its NT device, if that is known.
+    fn drive_path(&self, _path: &str) -> Option<String> {
+        None
+    }
+}
+
+/// Fills the normalised paths of a decision the OS logged. It names files by
+/// device, which neither people nor searches for `C:\...` recognise.
+fn fill_drive_paths(event: &mut Event, enricher: &dyn FileIdentityEnricher) {
+    let fill = |from: Option<&LongText>, to: &mut Option<LongText>| {
+        if to.is_none()
+            && let Some(path) = from.and_then(|p| enricher.drive_path(p.as_str()))
+        {
+            *to = LongText::new(path).ok();
+        }
+    };
+    if let Some(file) = &mut event.file {
+        fill(file.path.as_ref(), &mut file.path_normalised);
+    }
+    if let Some(process) = &mut event.process {
+        fill(
+            process.image_path.as_ref(),
+            &mut process.image_path_normalised,
+        );
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -477,6 +504,7 @@ pub fn enrich_ci_event_in_place(
     if !is_ci_decision(event) {
         return None;
     }
+    fill_drive_paths(event, enricher);
     let path_str = decision_file_path(event)?.to_owned();
     match enricher.identify_t3(Path::new(&path_str)) {
         Ok(Some(identity)) => {
@@ -498,6 +526,14 @@ pub fn enrich_ci_event_in_place(
 }
 
 impl FileIdentityEnricher for FileIdEnricher {
+    fn drive_path(&self, path: &str) -> Option<String> {
+        if !path.starts_with(r"\Device\") {
+            return None;
+        }
+        let resolved = self.resolve_path(Path::new(path)).ok()?;
+        resolved.to_str().map(str::to_owned)
+    }
+
     fn identify_t3(&self, path: &Path) -> io::Result<Option<FileIdentity>> {
         let resolved = self.resolve_path(path)?;
         let path = resolved.as_path();
@@ -651,6 +687,7 @@ impl AsyncCiEnricher {
 
         handle.spawn(async move {
             while let Some(mut event) = work_rx.recv().await {
+                fill_drive_paths(&mut event, &*enricher);
                 if let Some(path_str) = decision_file_path(&event).map(str::to_owned) {
                     let backend = Arc::clone(&enricher);
                     let path = PathBuf::from(path_str);
@@ -975,6 +1012,14 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(mapped, PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+
+        let mut event = ci_decision_event(r"\Device\HarddiskVolume3\Lab\tool.exe", None);
+        enrich_ci_event_in_place(&mut event, &enricher);
+        let file = event.file.as_ref().unwrap();
+        assert_eq!(
+            file.path_normalised.as_ref().unwrap().as_str(),
+            r"C:\Lab\tool.exe"
+        );
 
         let err = enricher
             .resolve_path(Path::new(r"\Device\HarddiskVolume99\missing.exe"))
