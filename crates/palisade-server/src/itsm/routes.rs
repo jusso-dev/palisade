@@ -47,11 +47,12 @@ use serde_json::{Value, json};
 use super::connector::{
     ItsmConnector, MappedState, TicketContext, TriggerKind, definition_view, parse_definition,
 };
-use super::engine::{ItsmError, ObjectKind, TicketDecision, link_view};
+use super::engine::{ItsmError, ObjectKind, PollReport, TicketDecision, link_view};
 use super::examples::EXAMPLES;
 use super::validation::{
     ItsmSettings, PostRequestUrl, PostRequestValues, ReferenceTarget, validate_reference,
 };
+use crate::db::DbError;
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{
     ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
@@ -639,15 +640,11 @@ async fn poll(
         }
     };
     let tenant = principal.acting_tenant.clone();
-    let report = match state
-        .itsm
-        .poll(&tenant, &id, state.now_secs(), input.force)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return itsm_error(e),
+    let (report, applied) = match poll_claimed(&state, &tenant, &id, input.force).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return itsm_error(e),
+        Err(e) => return crate::mgmt::persist::unavailable(&e),
     };
-    let applied = apply_ticket_decisions(&state, &tenant).await;
     if report.failed > 0 {
         surface_sync_failure(
             &state,
@@ -1167,10 +1164,50 @@ async fn post_request_url(
     (StatusCode::OK, axum::Json(json!({ "url": url }))).into_response()
 }
 
+/// Polls a connector while no other server does, then saves what the tickets
+/// said and applies their decisions, together. Returns the report and the
+/// decisions applied.
+async fn poll_claimed(
+    state: &MgmtState,
+    tenant: &str,
+    connector: &str,
+    force: bool,
+) -> Result<Result<(PollReport, Vec<Value>), ItsmError>, DbError> {
+    let now = state.now_secs();
+    let holder = state.try_next_id().map_err(|e| DbError(e.to_owned()))?;
+    let holder = holder.to_string();
+    let itsm = &state.itsm;
+    let claimed = state
+        .change(async { Ok(itsm.claim_poll(tenant, connector, &holder, now)) })
+        .await?;
+    if !claimed {
+        let missing = || ItsmError::NotFound(format!("connector `{connector}`"));
+        return Ok(itsm
+            .connector(tenant, connector)
+            .ok_or_else(missing)
+            .map(|_| {
+                let skipped = PollReport {
+                    skipped: true,
+                    ..PollReport::default()
+                };
+                (skipped, Vec::new())
+            }));
+    }
+    // Without the lock: the ticketing tool may be slow.
+    let report = itsm.poll(tenant, connector, now, force).await;
+    let applied = state
+        .change(async {
+            itsm.release_poll(tenant, connector, &holder);
+            Ok(apply_ticket_decisions(state, tenant).await)
+        })
+        .await?;
+    Ok(report.map(|r| (r, applied)))
+}
+
 /// The ticket polling job: every `tick`, polls each tenant's enabled
 /// connectors whose links are due (each link is read at most once per
 /// connector poll interval, and only one poll per connector runs at a
-/// time) and applies ticket decisions. A connector's first poll waits a
+/// time, on whichever server claims it) and applies ticket decisions. A connector's first poll waits a
 /// jitter of up to one interval, derived from its id, so connectors do not
 /// poll in lockstep.
 pub async fn run_poller(state: MgmtState, tick: std::time::Duration) {
@@ -1190,8 +1227,18 @@ pub async fn run_poller(state: MgmtState, tick: std::time::Duration) {
                 if now - started < jitter {
                     continue;
                 }
-                match state.itsm.poll(&tenant, &def.id, now, false).await {
-                    Ok(r) if r.failed > 0 => surface_sync_failure(
+                if !state.itsm.poll_due(&tenant, &def.id, now) {
+                    continue;
+                }
+                let polled = match poll_claimed(&state, &tenant, &def.id, false).await {
+                    Ok(polled) => polled,
+                    Err(e) => {
+                        tracing::warn!(connector = %def.id, error = %e, "ITSM poll was not saved");
+                        continue;
+                    }
+                };
+                match polled {
+                    Ok((r, _)) if r.failed > 0 => surface_sync_failure(
                         &state,
                         &tenant,
                         &def.id,
@@ -1205,7 +1252,16 @@ pub async fn run_poller(state: MgmtState, tick: std::time::Duration) {
                     Err(e) => tracing::warn!(connector = %def.id, error = %e, "ITSM poll failed"),
                 }
             }
-            apply_ticket_decisions(&state, &tenant).await;
+            // Left over when a server stopped before it applied them.
+            if state.itsm.has_decisions(&tenant) {
+                let applied = state.change(async {
+                    apply_ticket_decisions(&state, &tenant).await;
+                    Ok(())
+                });
+                if let Err(e) = applied.await {
+                    tracing::warn!(error = %e, "ticket decisions were not applied; retrying");
+                }
+            }
         }
     }
 }

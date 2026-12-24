@@ -48,7 +48,6 @@ mod tests;
 use crate::mgmt::tracked::{Part, Tracked, lock_tracked, part, part_value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::sync::{Mutex, PoisonError};
 
 use palisade_proto::approvals::{ApprovalMethod, ApprovalScope, DecidedVia, DualControlPolicy};
 use serde::{Deserialize, Serialize};
@@ -449,7 +448,7 @@ pub struct ApprovalChannelService {
 impl ApprovalChannelService {
     /// The stored state (ADR 0023).
     pub(crate) fn parts(&self) -> Vec<Part<'_>> {
-        vec![
+        let mut parts = vec![
             part!(self.configs, "approval_channel", self, |k, _| Some(
                 k.clone()
             )),
@@ -460,7 +459,13 @@ impl ApprovalChannelService {
                 |_, v| Some(v.tenant_id.clone())
             ),
             part_value!(self.ledger, "approval_channel_log", self),
-        ]
+            self.email.part(),
+            self.inbound.part(),
+            self.dual_control.part(),
+        ];
+        parts.extend(self.chat.parts());
+        parts.extend(self.push.parts());
+        parts
     }
 
     /// The tenant's configuration (defaults when none is stored).
@@ -595,11 +600,6 @@ impl ApprovalChannelService {
             .cloned()
             .collect()
     }
-}
-
-/// Locks a mutex, recovering the data from a poisoned lock.
-pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Lowercase hex.

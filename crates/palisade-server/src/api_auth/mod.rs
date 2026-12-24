@@ -21,7 +21,7 @@
 use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, hidden, part, part_value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::sync::PoisonError;
+use std::sync::{PoisonError, RwLock};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -503,7 +503,8 @@ pub enum CredentialMatch {
 #[derive(Debug)]
 pub struct ApiAuthStore {
     inner: Tracked<Inner>,
-    hasher: TokenHasher,
+    /// Keyed with a pepper of this process, until [`Self::set_pepper`].
+    hasher: RwLock<TokenHasher>,
     /// OAuth access token signer.
     pub signer: JwtSigner,
     /// Per-credential and per-tenant token buckets.
@@ -543,6 +544,7 @@ impl ApiAuthStore {
                 k.clone()
             )),
             part_value!(self.inner, "token_expiry_notice", notified),
+            self.signer.part(),
         ]
     }
 
@@ -567,11 +569,24 @@ impl ApiAuthStore {
     pub fn with_pepper(pepper: &[u8]) -> Self {
         Self {
             inner: Tracked::new(Inner::default()),
-            hasher: TokenHasher::new(pepper),
+            hasher: RwLock::new(TokenHasher::new(pepper)),
             signer: JwtSigner::generate(oauth::DEFAULT_ISSUER).expect("Ed25519 key generation"),
             limiter: TokenBucketLimiter::default(),
             brute_force: BruteForceGuard::default(),
         }
+    }
+
+    /// Hashes tokens with the pepper of the installation from now on. Hashes
+    /// made with another pepper no longer match.
+    pub fn set_pepper(&self, pepper: &[u8]) {
+        *self.hasher.write().unwrap_or_else(PoisonError::into_inner) = TokenHasher::new(pepper);
+    }
+
+    fn hash(&self, token: &str) -> [u8; 32] {
+        self.hasher
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hash(token)
     }
 
     fn lock(&self) -> TrackedGuard<'_, Inner> {
@@ -617,7 +632,7 @@ impl ApiAuthStore {
             created_at: now,
             expires_at: None,
             revoked_at: None,
-            hash: self.hasher.hash(raw.expose()),
+            hash: self.hash(raw.expose()),
         };
         Ok((secret, raw))
     }
@@ -881,7 +896,7 @@ impl ApiAuthStore {
             revoked_at: None,
             allowed_cidrs: req.allowed_cidrs,
             usage: Usage::default(),
-            hash: self.hasher.hash(raw.expose()),
+            hash: self.hash(raw.expose()),
         };
         let mut g = self.lock();
         g.by_hash
@@ -973,12 +988,12 @@ impl ApiAuthStore {
                 return Err(CredentialError::Invalid);
             }
         }
-        let hash = self.hasher.hash(raw);
+        let hash = self.hash(raw);
         let g = self.lock();
         let Some((stored, href)) = g.by_hash.get_key_value(&hash) else {
             return Err(CredentialError::Invalid);
         };
-        if !self.hasher.verify(raw, stored) {
+        if !palisade_proto::secrets::constant_time_eq(&hash, stored) {
             return Err(CredentialError::Invalid);
         }
         match href {

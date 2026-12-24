@@ -23,7 +23,8 @@ use palisade_proto::elevation_events::{
 };
 use ring::digest;
 use ring::rand::{SecureRandom as _, SystemRandom};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// The default and minimum retention in days (ISM-1988: 12 months).
 pub const DEFAULT_RETENTION_DAYS: u32 = 365;
@@ -54,7 +55,7 @@ pub struct StoredEvent {
 }
 
 /// Where verification starts after partitions were dropped.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainAnchor {
     /// The last dropped sequence number (0 before any drop).
     pub seq: u64,
@@ -72,7 +73,7 @@ impl Default for ChainAnchor {
 }
 
 /// A record of one retention run that dropped partitions.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionDropRecord {
     /// Who or what ran the job.
     pub actor: String,
@@ -109,6 +110,120 @@ pub struct ChainReport {
     /// Why it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl ChainReport {
+    /// A report on a chain that nothing is wrong with so far.
+    pub(super) fn start(tenant_id: &str, anchor: ChainAnchor, head_hash: &str) -> Self {
+        Self {
+            tenant_id: tenant_id.to_owned(),
+            valid: true,
+            checked: 0,
+            anchor,
+            head_hash: head_hash.to_owned(),
+            first_broken_seq: None,
+            error: None,
+        }
+    }
+
+    pub(super) fn fail(&mut self, seq: u64, why: String) {
+        self.valid = false;
+        self.first_broken_seq = Some(seq);
+        self.error = Some(why);
+    }
+}
+
+/// An event ready to be chained.
+pub(super) struct Prepared {
+    pub event: ElevationEvent,
+    /// The tenant's pseudonym secret, if this event needed the first one.
+    pub new_key: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// Pseudonymises an anonymous event with the tenant's `secret`, making one if
+/// there is none, and validates it.
+pub(super) fn prepare(
+    tenant_id: &str,
+    mut event: ElevationEvent,
+    secret: Option<Zeroizing<Vec<u8>>>,
+) -> Result<Prepared, AppendError> {
+    let mut new_key = None;
+    if event.audit_level == palisade_proto::elevation_events::AuditLevel::Anonymous {
+        let secret = match secret {
+            Some(s) => s,
+            None => {
+                let mut fresh = Zeroizing::new(vec![0_u8; 32]);
+                SystemRandom::new()
+                    .fill(&mut fresh)
+                    .map_err(|_| AppendError::Random)?;
+                new_key = Some(fresh.clone());
+                fresh
+            }
+        };
+        PseudonymKey::new(tenant_id, &secret)
+            .map_err(AppendError::Key)?
+            .anonymise(&mut event);
+    }
+    validate(&event).map_err(AppendError::Conformance)?;
+    Ok(Prepared { event, new_key })
+}
+
+/// Chains a prepared event to `prev_hash`.
+pub(super) fn link(
+    tenant_id: &str,
+    seq: u64,
+    prev_hash: &str,
+    received_at: i64,
+    event: ElevationEvent,
+) -> StoredEvent {
+    StoredEvent {
+        seq,
+        received_at,
+        // `prepare` checked the timestamp.
+        ts_secs: parse_ts(&event.ts).unwrap_or(received_at),
+        partition: month_key(received_at),
+        prev_hash: prev_hash.to_owned(),
+        hash: link_hash(tenant_id, seq, prev_hash, received_at, &event),
+        event,
+    }
+}
+
+/// Checks that `e` continues a chain at `expected_seq` after `prev`.
+pub(super) fn check_link(
+    tenant_id: &str,
+    expected_seq: u64,
+    prev: &str,
+    e: &StoredEvent,
+) -> Result<(), String> {
+    if e.seq != expected_seq {
+        return Err(format!(
+            "sequence gap: expected {expected_seq}, found {}",
+            e.seq
+        ));
+    }
+    if e.prev_hash != prev {
+        return Err(format!("seq {} prev_hash mismatch", e.seq));
+    }
+    if link_hash(tenant_id, e.seq, prev, e.received_at, &e.event) != e.hash {
+        return Err(format!("seq {} content hash mismatch", e.seq));
+    }
+    Ok(())
+}
+
+/// Events received before this are older than the retention.
+pub(super) fn retention_cutoff(now: i64, days: u32) -> i64 {
+    now.saturating_sub(i64::from(days) * SECS_PER_DAY)
+}
+
+/// Whether a tenant may keep events for `days`.
+pub(super) fn check_retention(days: u32) -> Result<(), RetentionError> {
+    if days < DEFAULT_RETENTION_DAYS {
+        return Err(RetentionError::TooShort);
+    }
+    if days > MAX_RETENTION_DAYS {
+        return Err(RetentionError::TooLong);
+    }
+    Ok(())
 }
 
 /// One partition's extent.
@@ -187,7 +302,7 @@ struct TenantLog {
     anchor: ChainAnchor,
     retention_days: u32,
     drops: Vec<RetentionDropRecord>,
-    key: Option<PseudonymKey>,
+    secret: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl Default for TenantLog {
@@ -199,12 +314,13 @@ impl Default for TenantLog {
             anchor: ChainAnchor::default(),
             retention_days: DEFAULT_RETENTION_DAYS,
             drops: Vec::new(),
-            key: None,
+            secret: None,
         }
     }
 }
 
-/// Per-tenant elevation event logs.
+/// Per-tenant elevation event logs of this process, for when there is no
+/// database. [`super::ElevationAuditService`] chooses.
 #[derive(Debug, Default)]
 pub struct ElevationAuditStore {
     tenants: Mutex<BTreeMap<String, TenantLog>>,
@@ -275,8 +391,9 @@ impl ElevationAuditStore {
         tenant_id: &str,
         secret: &[u8],
     ) -> Result<(), PseudonymKeyError> {
-        let key = PseudonymKey::new(tenant_id, secret)?;
-        self.lock().entry(tenant_id.to_owned()).or_default().key = Some(key);
+        PseudonymKey::new(tenant_id, secret)?;
+        self.lock().entry(tenant_id.to_owned()).or_default().secret =
+            Some(Zeroizing::new(secret.to_vec()));
         Ok(())
     }
 
@@ -289,40 +406,25 @@ impl ElevationAuditStore {
     pub fn append(
         &self,
         tenant_id: &str,
-        mut event: ElevationEvent,
+        event: ElevationEvent,
         received_at: i64,
     ) -> Result<StoredEvent, AppendError> {
         let mut tenants = self.lock();
         let log = tenants.entry(tenant_id.to_owned()).or_default();
-        if event.audit_level == palisade_proto::elevation_events::AuditLevel::Anonymous {
-            if log.key.is_none() {
-                let mut secret = [0_u8; 32];
-                SystemRandom::new()
-                    .fill(&mut secret)
-                    .map_err(|_| AppendError::Random)?;
-                log.key = Some(PseudonymKey::new(tenant_id, &secret).map_err(AppendError::Key)?);
-            }
-            if let Some(key) = &log.key {
-                key.anonymise(&mut event);
-            }
+        let prepared = prepare(tenant_id, event, log.secret.clone())?;
+        if prepared.new_key.is_some() {
+            log.secret = prepared.new_key;
         }
-        validate(&event).map_err(AppendError::Conformance)?;
-        // `validate` checked the timestamp.
-        let ts_secs = parse_ts(&event.ts).unwrap_or(received_at);
-        let seq = log.next_seq;
-        let hash = link_hash(tenant_id, seq, &log.head_hash, received_at, &event);
-        let stored = StoredEvent {
-            seq,
+        let stored = link(
+            tenant_id,
+            log.next_seq,
+            &log.head_hash,
             received_at,
-            ts_secs,
-            partition: month_key(received_at),
-            prev_hash: log.head_hash.clone(),
-            hash: hash.clone(),
-            event,
-        };
+            prepared.event,
+        );
         log.events.push(stored.clone());
         log.next_seq += 1;
-        log.head_hash = hash;
+        log.head_hash.clone_from(&stored.hash);
         Ok(stored)
     }
 
@@ -352,12 +454,7 @@ impl ElevationAuditStore {
     ///
     /// Shorter than 365 days or longer than ten years.
     pub fn set_retention_days(&self, tenant_id: &str, days: u32) -> Result<u32, RetentionError> {
-        if days < DEFAULT_RETENTION_DAYS {
-            return Err(RetentionError::TooShort);
-        }
-        if days > MAX_RETENTION_DAYS {
-            return Err(RetentionError::TooLong);
-        }
+        check_retention(days)?;
         let mut tenants = self.lock();
         let log = tenants.entry(tenant_id.to_owned()).or_default();
         Ok(std::mem::replace(&mut log.retention_days, days))
@@ -407,7 +504,7 @@ impl ElevationAuditStore {
     ) -> Option<RetentionDropRecord> {
         let mut tenants = self.lock();
         let log = tenants.get_mut(tenant_id)?;
-        let cutoff = now.saturating_sub(i64::from(log.retention_days) * SECS_PER_DAY);
+        let cutoff = retention_cutoff(now, log.retention_days);
         // A partition is droppable when its whole month is before the
         // cutoff's month, so retention is never shorter than configured.
         let cutoff_month = month_key(cutoff);
@@ -445,33 +542,11 @@ impl ElevationAuditStore {
     pub fn verify(&self, tenant_id: &str) -> ChainReport {
         let tenants = self.lock();
         let Some(log) = tenants.get(tenant_id) else {
-            return ChainReport {
-                tenant_id: tenant_id.to_owned(),
-                valid: true,
-                checked: 0,
-                anchor: ChainAnchor::default(),
-                head_hash: GENESIS_HASH.to_owned(),
-                first_broken_seq: None,
-                error: None,
-            };
+            return ChainReport::start(tenant_id, ChainAnchor::default(), GENESIS_HASH);
         };
-        let mut report = ChainReport {
-            tenant_id: tenant_id.to_owned(),
-            valid: true,
-            checked: 0,
-            anchor: log.anchor.clone(),
-            head_hash: log.head_hash.clone(),
-            first_broken_seq: None,
-            error: None,
-        };
-        let fail = |r: &mut ChainReport, seq: u64, msg: String| {
-            r.valid = false;
-            r.first_broken_seq = Some(seq);
-            r.error = Some(msg);
-        };
+        let mut report = ChainReport::start(tenant_id, log.anchor.clone(), &log.head_hash);
         if log.drops.last().is_some_and(|d| d.anchor != log.anchor) {
-            fail(
-                &mut report,
+            report.fail(
                 log.anchor.seq,
                 "chain anchor does not match the last retention drop".to_owned(),
             );
@@ -480,38 +555,16 @@ impl ElevationAuditStore {
         let mut expected_seq = log.anchor.seq + 1;
         let mut prev = log.anchor.hash.clone();
         for e in &log.events {
-            if e.seq != expected_seq {
-                fail(
-                    &mut report,
-                    expected_seq,
-                    format!("sequence gap: expected {expected_seq}, found {}", e.seq),
-                );
+            if let Err(why) = check_link(tenant_id, expected_seq, &prev, e) {
+                report.fail(e.seq.min(expected_seq), why);
                 return report;
             }
-            if e.prev_hash != prev {
-                fail(
-                    &mut report,
-                    e.seq,
-                    format!("seq {} prev_hash mismatch", e.seq),
-                );
-                return report;
-            }
-            let h = link_hash(tenant_id, e.seq, &prev, e.received_at, &e.event);
-            if h != e.hash {
-                fail(
-                    &mut report,
-                    e.seq,
-                    format!("seq {} content hash mismatch", e.seq),
-                );
-                return report;
-            }
-            prev = h;
+            prev.clone_from(&e.hash);
             expected_seq += 1;
             report.checked += 1;
         }
         if prev != log.head_hash {
-            fail(
-                &mut report,
+            report.fail(
                 expected_seq,
                 "newest event does not match the chain head".to_owned(),
             );

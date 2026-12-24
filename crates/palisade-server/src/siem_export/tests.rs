@@ -1434,6 +1434,51 @@ fn renders_csv_ndjson_and_xml_safely() {
     assert_eq!(xml.matches("<record>").count(), 2);
 }
 
+/// A job whose server went away is started again by another, and only the
+/// server that holds it now may finish it.
+#[test]
+fn an_abandoned_export_job_is_taken_over() {
+    let jobs = ExportJobStore::new(&[1; 32], 1);
+    for (id, at) in [("j1", 0), ("j2", 1)] {
+        jobs.enqueue(id.into(), "t", "u", ExportFormat::Csv, "q", at);
+    }
+    let one = |id: &str| vec![("t".to_owned(), id.to_owned())];
+    assert_eq!(jobs.claim_ready("run-a", 10), one("j1"), "one at a time");
+    assert!(!jobs.has_ready(10));
+    assert!(jobs.claim_ready("run-b", 10).is_empty());
+    let later = 10 + 3600;
+    assert!(jobs.has_ready(later));
+    assert_eq!(jobs.claim_ready("run-b", later), one("j1"));
+    assert!(jobs.finish_run("j1", "run-a", Ok((5, 1)), later).is_none());
+    let done = jobs.finish_run("j1", "run-b", Ok((5, 1)), later).unwrap();
+    assert_eq!((done.status, done.bytes), (ExportJobStatus::Succeeded, 5));
+    // Cancelled while it ran: there is no file.
+    assert_eq!(jobs.claim_ready("run-b", later), one("j2"));
+    jobs.cancel("t", "j2", later).unwrap();
+    let done = jobs.finish_run("j2", "run-b", Ok((5, 1)), later).unwrap();
+    assert_eq!(done.status, ExportJobStatus::Cancelled);
+    assert!(!done.has_result());
+    // Finished jobs are not kept for ever.
+    jobs.enqueue("j3".into(), "t", "u", ExportFormat::Csv, "q", later * 1000);
+    assert_eq!(jobs.list("t").len(), 1);
+}
+
+/// A checkpoint of this server that is ahead of the log, as after a restart,
+/// must not wait silently until the log catches up.
+#[test]
+fn a_checkpoint_ahead_of_the_log_is_expired() {
+    let store = SiemExportStore::with_key(&[7; 32]).unwrap();
+    let ahead = store.codec().seal("t", SiemStream::Events, 500);
+    let pull = |c: &str| {
+        let filter = PullFilter::default();
+        store.pull("t", SiemStream::Events, Some(c), 10, &filter, 0)
+    };
+    let Err(CheckpointError::Expired { oldest_checkpoint }) = pull(&ahead) else {
+        panic!("expected an expired checkpoint");
+    };
+    assert!(pull(&oldest_checkpoint).unwrap().events.is_empty());
+}
+
 #[test]
 fn export_jobs_queue_with_per_tenant_concurrency_limit_and_cancel() {
     let jobs = ExportJobStore::new(&[1; 32], 2);

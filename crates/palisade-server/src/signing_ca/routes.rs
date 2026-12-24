@@ -621,10 +621,19 @@ async fn crl_get(State(state): State<MgmtState>, headers: HeaderMap) -> Response
         Ok(p) => p,
         Err(r) => return *r,
     };
-    match state
-        .signing_ca
-        .get_or_refresh_crl(&principal.acting_tenant, state.now_secs())
-    {
+    let (tenant, now) = (&principal.acting_tenant, state.now_secs());
+    let crl = if state.signing_ca.crl_due(tenant, now) {
+        // In a change, so that servers do not each number their own list.
+        let refreshed =
+            state.change(async { Ok(state.signing_ca.get_or_refresh_crl(tenant, now)) });
+        match refreshed.await {
+            Ok(crl) => crl,
+            Err(e) => return crate::mgmt::persist::unavailable(&e),
+        }
+    } else {
+        state.signing_ca.get_or_refresh_crl(tenant, now)
+    };
+    match crl {
         Ok(crl) => (StatusCode::OK, axum::Json(crl)).into_response(),
         Err(e) => ca_error_resp(e),
     }

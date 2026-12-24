@@ -10,7 +10,6 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -19,7 +18,10 @@ use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use zeroize::Zeroizing;
+
 use crate::mgmt::auth::random_bytes;
+use crate::mgmt::tracked::{Part, Tracked, TrackedGuard, lock_tracked, part_value, secret_bytes};
 
 /// The only accepted JWT `alg`.
 pub const JWT_ALG: &str = "EdDSA";
@@ -142,12 +144,40 @@ struct KeyEntry {
     pair: Ed25519KeyPair,
     public: Vec<u8>,
     retired_at: Option<i64>,
+    pkcs8: Zeroizing<Vec<u8>>,
+}
+
+/// A [`KeyEntry`] in the database. Its kind is encrypted.
+#[derive(Serialize, Deserialize)]
+struct StoredKeyEntry {
+    #[serde(with = "secret_bytes")]
+    pkcs8: Zeroizing<Vec<u8>>,
+    retired_at: Option<i64>,
+}
+
+impl Serialize for KeyEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        StoredKeyEntry {
+            pkcs8: self.pkcs8.clone(),
+            retired_at: self.retired_at,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = StoredKeyEntry::deserialize(deserializer)?;
+        let mut key = load_key(stored.pkcs8).map_err(serde::de::Error::custom)?;
+        key.retired_at = stored.retired_at;
+        Ok(key)
+    }
 }
 
 /// Ed25519 signing keys: one active key and retired keys kept for
 /// verification until every token they signed has expired.
 pub struct JwtSigner {
-    keys: Mutex<Vec<KeyEntry>>,
+    keys: Tracked<Vec<KeyEntry>>,
     issuer: String,
 }
 
@@ -164,7 +194,11 @@ fn new_key() -> Result<KeyEntry, &'static str> {
     let rng = SystemRandom::new();
     let pkcs8 =
         Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| "Ed25519 key generation failed")?;
-    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| "Ed25519 key load failed")?;
+    load_key(Zeroizing::new(pkcs8.as_ref().to_vec()))
+}
+
+fn load_key(pkcs8: Zeroizing<Vec<u8>>) -> Result<KeyEntry, &'static str> {
+    let pair = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| "Ed25519 key load failed")?;
     let public = pair.public_key().as_ref().to_vec();
     let digest = ring::digest::digest(&ring::digest::SHA256, &public);
     let kid = URL_SAFE_NO_PAD.encode(digest.as_ref().get(..12).unwrap_or_default());
@@ -173,6 +207,7 @@ fn new_key() -> Result<KeyEntry, &'static str> {
         pair,
         public,
         retired_at: None,
+        pkcs8,
     })
 }
 
@@ -184,13 +219,31 @@ impl JwtSigner {
     /// When key generation fails.
     pub fn generate(issuer: &str) -> Result<Self, &'static str> {
         Ok(Self {
-            keys: Mutex::new(vec![new_key()?]),
+            keys: Tracked::new(vec![new_key()?]),
             issuer: issuer.to_owned(),
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<KeyEntry>> {
-        self.keys.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The stored state (ADR 0023).
+    pub(crate) fn part(&self) -> Part<'_> {
+        part_value!(self.keys, "oauth_signing_key", self)
+    }
+
+    /// Makes the first key, unless there is an active one.
+    ///
+    /// # Errors
+    ///
+    /// When key generation fails.
+    pub(crate) fn ensure_key(&self) -> Result<(), &'static str> {
+        let mut keys = self.lock();
+        if keys.iter().all(|k| k.retired_at.is_some()) {
+            keys.insert(0, new_key()?);
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> TrackedGuard<'_, Vec<KeyEntry>> {
+        lock_tracked(&self.keys)
     }
 
     /// The `iss` this signer issues and accepts.

@@ -30,14 +30,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 use palisade_proto::approvals::ApprovalRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::gateway::{ChannelDecisionRecord, ChannelOutcome, QuickOffer};
-use super::{hmac_hex, hmac_verify_hex, lock, sha256_hex};
+use super::{hmac_hex, hmac_verify_hex, sha256_hex};
+use crate::mgmt::tracked::{Part, TouchMap, Tracked, lock_tracked, part};
 
 /// Accepted clock skew and replay window for callbacks: 5 minutes.
 pub const CALLBACK_WINDOW_SECS: i64 = 300;
@@ -399,7 +399,7 @@ pub struct ChatCallback {
 }
 
 /// A confirmed chat-account link.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatAccountLink {
     /// Integration id.
     pub integration_id: String,
@@ -411,7 +411,7 @@ pub struct ChatAccountLink {
     pub linked_at: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PendingLink {
     integration_id: String,
     chat_user_id: String,
@@ -422,14 +422,23 @@ struct PendingLink {
 #[derive(Debug, Default)]
 pub struct ChatRegistry {
     /// `(integration_id, chat_user_id) -> link`.
-    links: Mutex<BTreeMap<(String, String), ChatAccountLink>>,
+    links: Tracked<BTreeMap<(String, String), ChatAccountLink>>,
     /// SHA-256(code) -> pending link.
-    pending: Mutex<BTreeMap<String, PendingLink>>,
+    pending: Tracked<TouchMap<String, PendingLink>>,
     /// SHA-256(integration id + signature) -> expiry.
-    seen: Mutex<BTreeMap<String, i64>>,
+    seen: Tracked<TouchMap<String, i64>>,
 }
 
 impl ChatRegistry {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.links, "chat_link", self, |_, _| None),
+            Part::touched("chat_link_code", &self.pending, |s| s, |s| s, |_, _| None),
+            Part::touched("chat_callback", &self.seen, |s| s, |s| s, |_, _| None),
+        ]
+    }
+
     /// Starts linking `chat_user_id` and returns a one-time code (shown once,
     /// stored as SHA-256).
     ///
@@ -448,7 +457,7 @@ impl ChatRegistry {
         let mut raw = [0_u8; 16];
         crate::tls::fill_random(&mut raw)?;
         let code = super::hex(&raw);
-        let mut pending = lock(&self.pending);
+        let mut pending = lock_tracked(&self.pending);
         pending.retain(|_, p| p.exp > now_secs);
         pending.insert(
             sha256_hex(code.as_bytes()),
@@ -475,7 +484,8 @@ impl ChatRegistry {
         user_id: &str,
         now_secs: i64,
     ) -> Result<ChatAccountLink, String> {
-        let Some(p) = lock(&self.pending).remove(&sha256_hex(code.trim().as_bytes())) else {
+        let Some(p) = lock_tracked(&self.pending).remove(&sha256_hex(code.trim().as_bytes()))
+        else {
             return Err("unknown or used link code".to_owned());
         };
         if p.exp <= now_secs || p.integration_id != integration_id {
@@ -487,14 +497,14 @@ impl ChatRegistry {
             user_id: user_id.to_owned(),
             linked_at: now_secs,
         };
-        lock(&self.links).insert((p.integration_id, p.chat_user_id), link.clone());
+        lock_tracked(&self.links).insert((p.integration_id, p.chat_user_id), link.clone());
         Ok(link)
     }
 
     /// The Palisade user linked to a chat user.
     #[must_use]
     pub fn linked_user(&self, integration_id: &str, chat_user_id: &str) -> Option<String> {
-        lock(&self.links)
+        lock_tracked(&self.links)
             .get(&(integration_id.to_owned(), chat_user_id.to_owned()))
             .map(|l| l.user_id.clone())
     }
@@ -502,7 +512,7 @@ impl ChatRegistry {
     /// Links for one integration.
     #[must_use]
     pub fn links_for(&self, integration_id: &str) -> Vec<ChatAccountLink> {
-        lock(&self.links)
+        lock_tracked(&self.links)
             .values()
             .filter(|l| l.integration_id == integration_id)
             .cloned()
@@ -511,15 +521,15 @@ impl ChatRegistry {
 
     /// Removes a link. Returns whether one existed.
     pub fn unlink(&self, integration_id: &str, chat_user_id: &str) -> bool {
-        lock(&self.links)
+        lock_tracked(&self.links)
             .remove(&(integration_id.to_owned(), chat_user_id.to_owned()))
             .is_some()
     }
 
     /// Drops every link and pending code of a deleted integration.
     pub fn remove_integration(&self, integration_id: &str) {
-        lock(&self.links).retain(|(i, _), _| i != integration_id);
-        lock(&self.pending).retain(|_, p| p.integration_id != integration_id);
+        lock_tracked(&self.links).retain(|(i, _), _| i != integration_id);
+        lock_tracked(&self.pending).retain(|_, p| p.integration_id != integration_id);
     }
 
     /// Records a verified callback signature; refuses a second use inside
@@ -535,7 +545,7 @@ impl ChatRegistry {
         now_secs: i64,
     ) -> Result<(), CallbackError> {
         let key = sha256_hex(format!("{integration_id}\n{}", signature.trim()).as_bytes());
-        let mut seen = lock(&self.seen);
+        let mut seen = lock_tracked(&self.seen);
         if seen.len() >= REPLAY_PURGE_THRESHOLD {
             seen.retain(|_, exp| *exp > now_secs);
         }

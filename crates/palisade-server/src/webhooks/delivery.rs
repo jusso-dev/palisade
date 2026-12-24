@@ -23,9 +23,9 @@
 //! response status and body (first [`MAX_LOGGED_RESPONSE_BYTES`]), the
 //! latency and the error. Deliveries are kept for [`RETENTION_SECS`].
 //!
-//! The queue is behind the [`DeliveryStore`] trait; [`MemoryDeliveryStore`]
-//! is the in-process implementation, and a database-backed store can claim
-//! rows with `FOR UPDATE SKIP LOCKED` behind the same interface.
+//! With a database the queue is a table that every server claims from
+//! ([`super::stored`]). Without one it is a [`DeliveryStore`] in this
+//! process, [`MemoryDeliveryStore`].
 
 #![forbid(unsafe_code)]
 
@@ -45,8 +45,12 @@ use serde_json::{Value, json};
 use super::model::{Webhook, WebhookAuth, WebhookFormat, WebhookSettings, WebhookStore};
 use super::signer::{ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER};
 use super::ssrf::{MAX_REDIRECTS, SsrfError};
+use super::stored;
 use super::template::MAX_RENDERED_BYTES;
+use crate::db::DbError;
 use crate::mgmt::tenants::TenantStore;
+use crate::mgmt::vault::Vault;
+use crate::mgmt::{MgmtState, persist};
 use crate::notify::BoxFuture;
 use crate::notify::channels::{Connector, tls_connect};
 use crate::notify::egress::{CheckedTarget, ParsedUrl, Resolver};
@@ -66,7 +70,7 @@ pub const MAX_RETRY_WINDOW_SECS: i64 = 24 * 60 * 60;
 /// The longest `Retry-After` honoured, in seconds.
 pub const MAX_RETRY_AFTER_SECS: u64 = 6 * 60 * 60;
 /// How long a claimed delivery is leased before another worker may retry it.
-pub const LEASE_SECS: i64 = 120;
+pub const LEASE_SECS: i32 = 120;
 /// Deliveries are kept this long.
 pub const RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 /// Request body bytes kept in the attempt log.
@@ -269,7 +273,7 @@ impl DeliveryStatus {
 }
 
 /// One attempt, as logged.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptRecord {
     /// The attempt number, from 1.
     pub attempt: u32,
@@ -289,8 +293,25 @@ pub struct AttemptRecord {
     pub error: Option<String>,
 }
 
-/// A queued or finished delivery of one event to one webhook.
-#[derive(Clone, Debug, PartialEq, Eq)]
+mod base64_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize as _, Deserializer, Serializer, de::Error as _};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD
+            .decode(String::deserialize(d)?)
+            .map_err(|_| D::Error::custom("invalid base64"))
+    }
+}
+
+/// A queued or finished delivery of one event to one webhook. API responses
+/// use [`Delivery::view`], which leaves the body out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delivery {
     /// The delivery id.
     pub id: String,
@@ -305,6 +326,7 @@ pub struct Delivery {
     /// The envelope sequence.
     pub sequence: u64,
     /// The rendered body.
+    #[serde(with = "base64_bytes")]
     pub body: Vec<u8>,
     /// The state.
     pub status: DeliveryStatus,
@@ -690,6 +712,15 @@ struct Network {
     resolver: Arc<dyn Resolver>,
 }
 
+/// What a processed delivery means for its webhook's health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    /// Nothing: it was put off, or will be retried.
+    Same,
+    Delivered,
+    GaveUp,
+}
+
 /// The outcome of one attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
@@ -702,13 +733,39 @@ enum Outcome {
 pub struct WebhookService {
     /// The subscriptions.
     pub store: WebhookStore,
-    /// The delivery queue and log.
+    /// The delivery queue and log while there is no database.
     pub deliveries: Arc<dyn DeliveryStore>,
+    /// The database that holds the queue, once attached.
+    vault: OnceLock<Vault>,
+    /// Deliveries queued outside a change, until the next save.
+    unsaved: Mutex<Vec<Delivery>>,
     settings: RwLock<WebhookSettings>,
     net: OnceLock<Network>,
     limiter: RateLimiter,
     tokens: Mutex<BTreeMap<String, (Secret<String>, i64)>>,
     tenants: Arc<TenantStore>,
+}
+
+/// Deliveries on their way into the database.
+pub(crate) struct Unsaved<'a> {
+    pub deliveries: Vec<Delivery>,
+    service: &'a WebhookService,
+}
+
+impl Unsaved<'_> {
+    pub(crate) fn saved(mut self) {
+        self.deliveries.clear();
+    }
+}
+
+impl Drop for Unsaved<'_> {
+    fn drop(&mut self) {
+        if !self.deliveries.is_empty() {
+            let mut unsaved = self.service.unsaved();
+            self.deliveries.append(&mut unsaved);
+            *unsaved = std::mem::take(&mut self.deliveries);
+        }
+    }
 }
 
 impl std::fmt::Debug for WebhookService {
@@ -761,6 +818,8 @@ impl WebhookService {
         Self {
             store: WebhookStore::default(),
             deliveries,
+            vault: OnceLock::new(),
+            unsaved: Mutex::new(Vec::new()),
             settings: RwLock::new(WebhookSettings::default()),
             net: OnceLock::new(),
             limiter: RateLimiter::default(),
@@ -804,6 +863,73 @@ impl WebhookService {
     #[must_use]
     pub fn can_send(&self) -> bool {
         self.net.get().is_some()
+    }
+
+    /// Moves the queue into the database.
+    pub(crate) fn attach_storage(&self, vault: Vault) {
+        let _ = self.vault.set(vault);
+    }
+
+    fn unsaved(&self) -> MutexGuard<'_, Vec<Delivery>> {
+        self.unsaved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn has_unsaved(&self) -> bool {
+        !self.unsaved().is_empty()
+    }
+
+    /// Takes the deliveries to save. They go back unless told that they were
+    /// saved, also when the save is cancelled half way.
+    pub(crate) fn take_unsaved(&self) -> Unsaved<'_> {
+        Unsaved {
+            deliveries: std::mem::take(&mut *self.unsaved()),
+            service: self,
+        }
+    }
+
+    fn insert(&self, d: Delivery) {
+        if self.vault.get().is_none() {
+            self.deliveries.insert(d);
+        } else if let Some(d) = persist::defer_delivery(d) {
+            self.unsaved().push(d);
+        }
+    }
+
+    /// One delivery.
+    ///
+    /// # Errors
+    ///
+    /// When the database cannot be read.
+    pub async fn delivery(
+        &self,
+        state: &MgmtState,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Option<Delivery>, DbError> {
+        match self.vault.get() {
+            Some(v) => stored::get(state, v, tenant, id).await,
+            None => Ok(self.deliveries.get(tenant, id)),
+        }
+    }
+
+    /// A webhook's deliveries, newest first.
+    ///
+    /// # Errors
+    ///
+    /// When the database cannot be read.
+    pub async fn delivery_log(
+        &self,
+        state: &MgmtState,
+        tenant: &str,
+        webhook_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Delivery>, DbError> {
+        match self.vault.get() {
+            Some(v) => stored::list_for_webhook(state, v, tenant, webhook_id, limit).await,
+            None => Ok(self.deliveries.list_for_webhook(tenant, webhook_id, limit)),
+        }
     }
 
     fn tenant_matches(&self, hook: &Webhook, tenant: &str) -> bool {
@@ -922,7 +1048,7 @@ impl WebhookService {
             }
         }
         if !test {
-            self.deliveries.insert(d.clone());
+            self.insert(d.clone());
         }
         Ok(d)
     }
@@ -930,16 +1056,9 @@ impl WebhookService {
     /// Claims and sends due deliveries concurrently. Returns how many were
     /// processed.
     pub async fn run_due(self: &Arc<Self>, now_ms: i64, limit: usize) -> usize {
-        let ordered: BTreeSet<String> = self
-            .store
-            .enabled()
-            .into_iter()
-            .filter(|h| h.ordered)
-            .map(|h| h.id)
-            .collect();
-        let batch = self
-            .deliveries
-            .claim_due(now_ms / 1000, limit, &ordered, LEASE_SECS);
+        let batch =
+            self.deliveries
+                .claim_due(now_ms / 1000, limit, &self.ordered(), i64::from(LEASE_SECS));
         let n = batch.len();
         let mut set = tokio::task::JoinSet::new();
         for d in batch {
@@ -950,56 +1069,127 @@ impl WebhookService {
         n
     }
 
+    fn ordered(&self) -> BTreeSet<String> {
+        self.store
+            .enabled()
+            .into_iter()
+            .filter(|h| h.ordered)
+            .map(|h| h.id)
+            .collect()
+    }
+
+    /// Claims due deliveries from the database, sends them concurrently and
+    /// records the results. Returns how many were claimed.
+    ///
+    /// # Errors
+    ///
+    /// When the database fails. What was sent but not recorded is sent again
+    /// once its lease runs out.
+    pub(crate) async fn run_stored(
+        self: &Arc<Self>,
+        state: &MgmtState,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<usize, DbError> {
+        let Some(vault) = self.vault.get() else {
+            return Ok(0);
+        };
+        state.catch_up().await?;
+        let scope = state.every_tenant()?;
+        let batch = stored::claim_due(vault, &scope, now_ms / 1000, limit, &self.ordered()).await?;
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        // Another server may have made the webhook of a delivery just now.
+        // It was saved no later than the delivery, so this finds it.
+        state.catch_up().await?;
+        let n = batch.len();
+        let mut set = tokio::task::JoinSet::new();
+        for mut claimed in batch {
+            let me = Arc::clone(self);
+            set.spawn(async move {
+                let health = me.send(&mut claimed.delivery, now_ms).await;
+                (claimed, health)
+            });
+        }
+        let mut sent = Vec::with_capacity(n);
+        while let Some(done) = set.join_next().await {
+            sent.extend(done.ok());
+        }
+        state
+            .change(async {
+                for (claimed, health) in &sent {
+                    if stored::finish(state, vault, claimed).await? {
+                        self.record_health(&claimed.delivery, *health, now_ms / 1000);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(n)
+    }
+
     /// Sends one claimed delivery and stores the result.
     pub async fn process(&self, mut d: Delivery, now_ms: i64) {
+        let health = self.send(&mut d, now_ms).await;
+        self.record_health(&d, health, now_ms / 1000);
+        self.deliveries.put(d);
+    }
+
+    /// Sends a claimed delivery, or puts it off, and updates it.
+    async fn send(&self, d: &mut Delivery, now_ms: i64) -> Health {
         let now = now_ms / 1000;
         let Some(hook) = self.store.get(&d.tenant_id, &d.webhook_id) else {
             d.status = DeliveryStatus::Failed;
             d.completed_at = Some(now);
-            self.deliveries.put(d);
-            return;
+            return Health::Same;
         };
         if !hook.enabled {
             d.status = DeliveryStatus::Pending;
             d.next_attempt_at = now + 60;
-            self.deliveries.put(d);
-            return;
+            return Health::Same;
         }
         if let Err(wait_ms) = self.limiter.try_acquire(&hook.id, hook.max_rps, now_ms) {
             d.status = DeliveryStatus::Pending;
             d.next_attempt_at = now + ((wait_ms + 999) / 1000).max(1);
-            self.deliveries.put(d);
-            return;
+            return Health::Same;
         }
-        let outcome = self.attempt(&hook, &mut d, now_ms).await;
-        let settings = self.settings();
+        let outcome = self.attempt(&hook, d, now_ms).await;
         let first = *d.first_attempt_at.get_or_insert(now);
         match outcome {
             Outcome::Success => {
                 d.status = DeliveryStatus::Succeeded;
                 d.completed_at = Some(now);
-                self.store.record_success(&d.tenant_id, &d.webhook_id, now);
+                Health::Delivered
             }
             Outcome::Retry(retry_after) => {
                 match next_attempt_at(d.attempts, first, now, retry_after, random_u32()) {
                     Some(t) => {
                         d.status = DeliveryStatus::Pending;
                         d.next_attempt_at = t;
+                        Health::Same
                     }
                     None => {
                         d.status = DeliveryStatus::DeadLettered;
                         d.completed_at = Some(now);
-                        self.record_failure(&d, &settings, now);
+                        Health::GaveUp
                     }
                 }
             }
             Outcome::Permanent => {
                 d.status = DeliveryStatus::Failed;
                 d.completed_at = Some(now);
-                self.record_failure(&d, &settings, now);
+                Health::GaveUp
             }
         }
-        self.deliveries.put(d);
+    }
+
+    fn record_health(&self, d: &Delivery, health: Health, now: i64) {
+        match health {
+            Health::Same => {}
+            Health::Delivered => self.store.record_success(&d.tenant_id, &d.webhook_id, now),
+            Health::GaveUp => self.record_failure(d, &self.settings(), now),
+        }
     }
 
     fn record_failure(&self, d: &Delivery, settings: &WebhookSettings, now: i64) {
@@ -1356,7 +1546,7 @@ impl WebhookService {
                 DeliveryStatus::Failed
             };
         }
-        self.deliveries.insert(d.clone());
+        self.insert(d.clone());
         Ok(d)
     }
 
@@ -1371,15 +1561,13 @@ impl WebhookService {
         &self,
         tenant: &str,
         webhook_id: &str,
-        delivery_id: &str,
+        finished: Option<Delivery>,
         now_ms: i64,
     ) -> Result<Delivery, ServiceError> {
         self.store
             .get(tenant, webhook_id)
             .ok_or(ServiceError::NotFound)?;
-        let old = self
-            .deliveries
-            .get(tenant, delivery_id)
+        let old = finished
             .filter(|d| d.webhook_id == webhook_id)
             .ok_or(ServiceError::NotFound)?;
         if !old.status.is_terminal() || old.test || old.body.is_empty() {
@@ -1398,7 +1586,7 @@ impl WebhookService {
             history: Vec::new(),
             ..old
         };
-        self.deliveries.insert(d.clone());
+        self.insert(d.clone());
         Ok(d)
     }
 
@@ -1408,22 +1596,49 @@ impl WebhookService {
     }
 }
 
-/// Runs the dispatcher every `interval` until aborted.
-pub async fn run_worker(
-    service: Arc<WebhookService>,
-    clock: Arc<dyn palisade_proto::pki::Clock + Send + Sync>,
-    interval: Duration,
-) {
+/// Runs the dispatcher every `interval` until aborted. With a database,
+/// every server runs one, and each delivery is claimed by one of them.
+pub async fn run_worker(state: MgmtState, interval: Duration) {
+    const BATCH: usize = 64;
+    let service = Arc::clone(&state.webhooks);
     let mut timer = tokio::time::interval(interval);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_purge = 0i64;
+    let mut failing = false;
     loop {
         timer.tick().await;
-        let now_ms = clock.now().unix_micros() / 1000;
-        while service.run_due(now_ms, 64).await == 64 {}
-        if now_ms / 1000 - last_purge >= 3600 {
-            service.purge(now_ms / 1000);
-            last_purge = now_ms / 1000;
+        let now_ms = state.clock.now().unix_micros() / 1000;
+        let result = async {
+            let stored = service.vault.get();
+            loop {
+                let n = match stored {
+                    Some(_) => service.run_stored(&state, now_ms, BATCH).await?,
+                    None => service.run_due(now_ms, BATCH).await,
+                };
+                if n < BATCH {
+                    break;
+                }
+            }
+            if now_ms / 1000 - last_purge >= 3600 {
+                match stored {
+                    Some(vault) => {
+                        let cutoff = now_ms / 1000 - RETENTION_SECS;
+                        stored::purge_before(vault, &state.every_tenant()?, cutoff).await?;
+                    }
+                    None => {
+                        service.purge(now_ms / 1000);
+                    }
+                }
+                last_purge = now_ms / 1000;
+            }
+            Ok::<_, DbError>(())
         }
+        .await;
+        if let Err(e) = &result
+            && !failing
+        {
+            tracing::warn!(error = %e, "webhook deliveries are waiting for the database");
+        }
+        failing = result.is_err();
     }
 }

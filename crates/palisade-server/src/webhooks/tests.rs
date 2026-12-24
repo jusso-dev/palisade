@@ -841,7 +841,12 @@ async fn a_503_is_retried_then_dead_lettered_and_can_be_replayed() {
     f.net.push(Ok(resp(200)));
     let r = f
         .svc
-        .replay(&f.tenant, &issued.hook.id, &ids[0], (now + 10) * 1000)
+        .replay(
+            &f.tenant,
+            &issued.hook.id,
+            f.svc.deliveries.get(&f.tenant, &ids[0]),
+            (now + 10) * 1000,
+        )
         .unwrap();
     assert_eq!(r.event_id, d.event_id);
     assert_eq!(r.replay_of.as_deref(), Some(ids[0].as_str()));
@@ -855,8 +860,12 @@ async fn a_503_is_retried_then_dead_lettered_and_can_be_replayed() {
         .svc
         .publish(&f.event("policy.deployed", json!({})), NOW_MS);
     assert_eq!(
-        f.svc
-            .replay(&f.tenant, &issued.hook.id, &pending[0], NOW_MS),
+        f.svc.replay(
+            &f.tenant,
+            &issued.hook.id,
+            f.svc.deliveries.get(&f.tenant, &pending[0]),
+            NOW_MS
+        ),
         Err(ServiceError::NotReplayable)
     );
 }
@@ -1125,6 +1134,25 @@ fn live_events_map_to_catalogue_types() {
     ] {
         assert!(EVENT_TYPES.contains(&t));
     }
+}
+
+#[test]
+fn a_save_that_does_not_finish_gives_its_deliveries_back() {
+    let f = fixture(200);
+    f.create(&input("https://hooks.example.com/", &["*"]));
+    let ids = f
+        .svc
+        .publish(&f.event("policy.deployed", json!({})), NOW_MS);
+    let mut taken = f.svc.take_unsaved();
+    taken
+        .deliveries
+        .extend(f.svc.deliveries.get(&f.tenant, &ids[0]));
+    drop(taken);
+    assert!(f.svc.has_unsaved());
+    let taken = f.svc.take_unsaved();
+    assert_eq!(taken.deliveries.len(), 1);
+    taken.saved();
+    assert!(!f.svc.has_unsaved());
 }
 
 #[test]

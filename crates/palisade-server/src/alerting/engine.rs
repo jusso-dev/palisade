@@ -35,6 +35,7 @@ use serde_json::Value;
 use super::expr::{EvalContext, Field, first_string, resolve};
 use super::incidents::{AlertBook, IdSource};
 use super::model::{CompiledRule, KeyPart, RuleMode, Severity, Threshold};
+use crate::mgmt::tracked::{TouchMap, key_text};
 
 /// Most events kept per aggregation window.
 pub const MAX_EVENTS_PER_WINDOW: usize = 10_000;
@@ -189,12 +190,12 @@ struct WindowEntry {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Window {
+pub(super) struct Window {
     entries: VecDeque<WindowEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Sequence {
+pub(super) struct Sequence {
     next: usize,
     started: i64,
     last: i64,
@@ -202,7 +203,7 @@ struct Sequence {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-struct HostScore {
+pub(super) struct HostScore {
     score: f64,
     at: i64,
 }
@@ -222,10 +223,24 @@ pub struct Engine {
     /// Settings.
     pub config: EngineConfig,
     rules: Vec<CompiledRule>,
-    windows: HashMap<String, HashMap<String, Window>>,
-    sequences: HashMap<String, HashMap<String, Sequence>>,
-    scores: HashMap<String, HostScore>,
+    /// By rule and group key.
+    pub(super) windows: TouchMap<(String, String), Window>,
+    /// By rule and correlation key.
+    pub(super) sequences: TouchMap<(String, String), Sequence>,
+    /// By host.
+    pub(super) scores: TouchMap<String, HostScore>,
     watermark: i64,
+}
+
+/// Whether `rule` has as many keys as it may have.
+fn is_full<V>(map: &TouchMap<(String, String), V>, rule: &str, max: usize) -> bool {
+    let first = (rule.to_owned(), String::new());
+    map.len() >= max
+        && map
+            .range(first..)
+            .take_while(|((r, _), _)| r == rule)
+            .count()
+            >= max
 }
 
 static HOST_ID: std::sync::LazyLock<Option<Field>> =
@@ -372,9 +387,23 @@ impl Engine {
             })
             .map(|r| r.rule.id.clone())
             .collect();
-        self.windows.retain(|id, _| keep.contains(id));
-        self.sequences.retain(|id, _| keep.contains(id));
+        self.windows.retain(|(id, _), _| keep.contains(id));
+        self.sequences.retain(|(id, _), _| keep.contains(id));
         self.rules = rules;
+    }
+
+    /// Takes over what was loaded from the database: `rules`, and the state
+    /// already in the maps. Whoever changed a rule dropped its state too.
+    pub(super) fn loaded(&mut self, mut rules: Vec<CompiledRule>) {
+        rules.sort_by(|a, b| a.rule.id.cmp(&b.rule.id));
+        self.rules = rules;
+        let windows = self.windows.values().filter_map(|w| w.entries.back());
+        let newest = windows
+            .map(|e| e.ts)
+            .chain(self.sequences.values().map(|s| s.last))
+            .chain(self.scores.values().map(|s| s.at))
+            .max();
+        self.watermark = self.watermark.max(newest.unwrap_or(0));
     }
 
     /// The compiled rules.
@@ -394,7 +423,7 @@ impl Engine {
     pub fn threat(&self, host_id: &str, at_secs: i64) -> (f64, ThreatLevel) {
         let score = self
             .scores
-            .get(host_id)
+            .get(&*key_text(host_id))
             .map_or(0.0, |s| self.config.threat.decay(s.score, at_secs - s.at));
         (score, self.config.threat.level(score))
     }
@@ -417,10 +446,14 @@ impl Engine {
 
     fn add_score(&mut self, host: &str, delta: f64, ts: i64) -> f64 {
         let cfg = self.config.threat;
-        let entry = self
-            .scores
-            .entry(host.to_owned())
-            .or_insert(HostScore { score: 0.0, at: ts });
+        let host = &*key_text(host);
+        if !self.scores.contains_key(host) {
+            self.scores
+                .insert(host.to_owned(), HostScore { score: 0.0, at: ts });
+        }
+        let Some(entry) = self.scores.get_mut(host) else {
+            return 0.0;
+        };
         if ts >= entry.at {
             entry.score = cfg.decay(entry.score, ts - entry.at) + delta;
             entry.at = ts;
@@ -509,14 +542,17 @@ impl Engine {
         }
         let key = key_of(event, &rule.group_by);
         let max_keys = self.config.max_keys_per_rule;
-        let groups = self.windows.entry(rule.rule.id.clone()).or_default();
-        if !groups.contains_key(&key) && groups.len() >= max_keys {
-            groups.retain(|_, w| w.entries.back().is_some_and(|e| e.ts >= horizon));
-            if groups.len() >= max_keys {
+        let rule_id = &rule.rule.id;
+        let at = (rule_id.clone(), key_text(&key).into_owned());
+        if !self.windows.contains_key(&at) && is_full(&self.windows, rule_id, max_keys) {
+            self.windows.retain(|(r, _), w| {
+                r != rule_id || w.entries.back().is_some_and(|e| e.ts >= horizon)
+            });
+            if is_full(&self.windows, rule_id, max_keys) {
                 return None;
             }
         }
-        let window = groups.entry(key.clone()).or_default();
+        let window = self.windows.or_default(at);
         while window.entries.front().is_some_and(|e| e.ts < horizon) {
             window.entries.pop_front();
         }
@@ -565,43 +601,44 @@ impl Engine {
         let within = i64::try_from(corr.within.secs()).unwrap_or(i64::MAX);
         let key = key_of(event, &rule.same);
         let max_keys = self.config.max_keys_per_rule;
-        let states = self.sequences.entry(rule.rule.id.clone()).or_default();
-        if let Some(s) = states.get(&key)
-            && ts - s.started > within
-        {
-            states.remove(&key);
+        let rule_id = &rule.rule.id;
+        let at = (rule_id.clone(), key_text(&key).into_owned());
+        let states = &mut self.sequences;
+        if states.get(&at).is_some_and(|s| ts - s.started > within) {
+            states.remove(&at);
         }
         let first = rule.steps.first()?;
-        if let Some(state) = states.get_mut(&key)
-            && ts >= state.last
-            && rule
-                .steps
-                .get(state.next)
-                .is_some_and(|step| step.eval(event, ctx))
-        {
+        let advances = states.get(&at).is_some_and(|state| {
+            ts >= state.last
+                && rule
+                    .steps
+                    .get(state.next)
+                    .is_some_and(|step| step.eval(event, ctx))
+        });
+        if advances && let Some(state) = states.get_mut(&at) {
             state.next += 1;
             state.last = ts;
             if state.evidence.len() < MAX_EVIDENCE {
                 state.evidence.push(id.to_owned());
             }
             if state.next >= rule.steps.len() {
-                let done = states.remove(&key)?;
+                let done = states.remove(&at)?;
                 return Some((Some(key), done.evidence, rule.steps.len() as u64));
             }
             return None;
         }
         if first.eval(event, ctx) {
-            let restart = states.get(&key).is_none_or(|s| s.next <= 1);
+            let restart = states.get(&at).is_none_or(|s| s.next <= 1);
             if restart {
-                if !states.contains_key(&key) && states.len() >= max_keys {
+                if !states.contains_key(&at) && is_full(states, rule_id, max_keys) {
                     let wm = self.watermark;
-                    states.retain(|_, s| wm - s.started <= within);
-                    if states.len() >= max_keys {
+                    states.retain(|(r, _), s| r != rule_id || wm - s.started <= within);
+                    if is_full(states, rule_id, max_keys) {
                         return None;
                     }
                 }
                 states.insert(
-                    key,
+                    at,
                     Sequence {
                         next: 1,
                         started: ts,
@@ -620,32 +657,36 @@ impl Engine {
         let late = self.config.late_tolerance_secs;
         let rules: HashMap<&str, &CompiledRule> =
             self.rules.iter().map(|r| (r.rule.id.as_str(), r)).collect();
-        self.windows.retain(|rule_id, groups| {
-            let Some(width) = rules
-                .get(rule_id.as_str())
+        let mut expired = Vec::new();
+        for (at, w) in &self.windows {
+            let horizon = rules
+                .get(at.0.as_str())
                 .and_then(|r| r.rule.aggregation.as_ref())
-                .map(|a| i64::try_from(a.window.secs()).unwrap_or(i64::MAX))
-            else {
-                return false;
-            };
-            groups.retain(|_, w| {
-                while w.entries.front().is_some_and(|e| e.ts < wm - width - late) {
-                    w.entries.pop_front();
+                .map(|a| wm - i64::try_from(a.window.secs()).unwrap_or(i64::MAX) - late);
+            if horizon.is_none_or(|h| w.entries.front().is_none_or(|e| e.ts < h)) {
+                expired.push((at.clone(), horizon));
+            }
+        }
+        for (at, horizon) in expired {
+            let empty = match (horizon, self.windows.get_mut(&at)) {
+                (Some(h), Some(w)) => {
+                    while w.entries.front().is_some_and(|e| e.ts < h) {
+                        w.entries.pop_front();
+                    }
+                    w.entries.is_empty()
                 }
-                !w.entries.is_empty()
-            });
-            !groups.is_empty()
-        });
-        self.sequences.retain(|rule_id, states| {
-            let Some(within) = rules
+                _ => true,
+            };
+            if empty {
+                self.windows.remove(&at);
+            }
+        }
+        self.sequences.retain(|(rule_id, _), s| {
+            rules
                 .get(rule_id.as_str())
                 .and_then(|r| r.rule.correlation.as_ref())
                 .map(|c| i64::try_from(c.within.secs()).unwrap_or(i64::MAX))
-            else {
-                return false;
-            };
-            states.retain(|_, s| wm - s.started <= within);
-            !states.is_empty()
+                .is_some_and(|within| wm - s.started <= within)
         });
         let cfg = self.config.threat;
         self.scores
@@ -655,10 +696,7 @@ impl Engine {
     /// Correlation states and window groups currently held.
     #[must_use]
     pub fn state_size(&self) -> (usize, usize) {
-        (
-            self.windows.values().map(HashMap::len).sum(),
-            self.sequences.values().map(HashMap::len).sum(),
-        )
+        (self.windows.len(), self.sequences.len())
     }
 
     /// The window, correlation and score state, for a checkpoint.
@@ -669,12 +707,12 @@ impl Engine {
             windows: self
                 .windows
                 .iter()
-                .flat_map(|(r, g)| g.iter().map(|(k, w)| (r.clone(), k.clone(), w.clone())))
+                .map(|((r, k), w)| (r.clone(), k.clone(), w.clone()))
                 .collect(),
             sequences: self
                 .sequences
                 .iter()
-                .flat_map(|(r, g)| g.iter().map(|(k, s)| (r.clone(), k.clone(), s.clone())))
+                .map(|((r, k), s)| (r.clone(), k.clone(), s.clone()))
                 .collect(),
             scores: self.scores.iter().map(|(h, s)| (h.clone(), *s)).collect(),
         }
@@ -682,19 +720,21 @@ impl Engine {
 
     /// Restores state from a checkpoint. State for unknown rules is dropped.
     pub fn restore(&mut self, cp: Checkpoint) {
-        let known: BTreeSet<&str> = self.rules.iter().map(|r| r.rule.id.as_str()).collect();
+        let known: BTreeSet<String> = self.rules.iter().map(|r| r.rule.id.clone()).collect();
         self.watermark = self.watermark.max(cp.watermark);
         for (r, k, w) in cp.windows {
             if known.contains(r.as_str()) {
-                self.windows.entry(r).or_default().insert(k, w);
+                self.windows.insert((r, k), w);
             }
         }
         for (r, k, s) in cp.sequences {
             if known.contains(r.as_str()) {
-                self.sequences.entry(r).or_default().insert(k, s);
+                self.sequences.insert((r, k), s);
             }
         }
-        self.scores.extend(cp.scores);
+        for (host, score) in cp.scores {
+            self.scores.insert(host, score);
+        }
     }
 }
 

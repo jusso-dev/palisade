@@ -20,7 +20,6 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -28,7 +27,8 @@ use palisade_proto::approvals::{ApprovalRequest, RequestStatus};
 use serde::{Deserialize, Serialize};
 
 use super::gateway::{ChannelOutcome, QuickOffer};
-use super::{lock, sha256_hex};
+use super::sha256_hex;
+use crate::mgmt::tracked::{Part, Tracked, lock_tracked, part};
 
 /// Coalescing window: 5 minutes.
 pub const COALESCE_WINDOW_SECS: i64 = 300;
@@ -92,7 +92,7 @@ impl PushSubscriptionInput {
 }
 
 /// A stored push subscription.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushSubscription {
     /// Subscription id (SHA-256 prefix of the endpoint).
     pub id: String,
@@ -150,7 +150,7 @@ pub enum PushKind {
 }
 
 /// Optional details, only with `push.include_details`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushDetails {
     /// File name.
     pub file_name: String,
@@ -159,7 +159,7 @@ pub struct PushDetails {
 }
 
 /// The compact push payload.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushPayload {
     /// Payload version.
     pub v: u8,
@@ -211,7 +211,7 @@ pub struct DueBatch {
     pub payload: PushPayload,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct OpenBatch {
     opened_at: i64,
     payload: PushPayload,
@@ -220,12 +220,22 @@ struct OpenBatch {
 /// Push subscriptions and the coalescing queue.
 #[derive(Debug, Default)]
 pub struct PushRegistry {
-    subs: Mutex<BTreeMap<String, PushSubscription>>,
+    subs: Tracked<BTreeMap<String, PushSubscription>>,
     /// `(tenant, user) -> batch`.
-    batches: Mutex<BTreeMap<(String, String), OpenBatch>>,
+    batches: Tracked<BTreeMap<(String, String), OpenBatch>>,
 }
 
 impl PushRegistry {
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        vec![
+            part!(self.subs, "push_subscription", self, |_, v| Some(
+                v.tenant_id.clone()
+            )),
+            part!(self.batches, "push_batch", self, |k, _| Some(k.0.clone())),
+        ]
+    }
+
     /// Registers (or refreshes) a subscription for the signed-in user.
     ///
     /// # Errors
@@ -241,7 +251,7 @@ impl PushRegistry {
         input.validate()?;
         let id =
             sha256_hex(format!("{user_id}\n{}", input.endpoint.trim()).as_bytes())[..32].to_owned();
-        let mut subs = lock(&self.subs);
+        let mut subs = lock_tracked(&self.subs);
         if !subs.contains_key(&id)
             && subs
                 .values()
@@ -267,7 +277,7 @@ impl PushRegistry {
     /// The user's subscriptions.
     #[must_use]
     pub fn list(&self, tenant_id: &str, user_id: &str) -> Vec<PushSubscription> {
-        lock(&self.subs)
+        lock_tracked(&self.subs)
             .values()
             .filter(|s| s.tenant_id == tenant_id && s.user_id == user_id)
             .cloned()
@@ -276,7 +286,7 @@ impl PushRegistry {
 
     /// Removes one of the user's subscriptions. Returns whether it existed.
     pub fn unsubscribe(&self, tenant_id: &str, user_id: &str, id: &str) -> bool {
-        let mut subs = lock(&self.subs);
+        let mut subs = lock_tracked(&self.subs);
         if subs
             .get(id)
             .is_some_and(|s| s.tenant_id == tenant_id && s.user_id == user_id)
@@ -300,7 +310,7 @@ impl PushRegistry {
         if self.list(tenant_id, user_id).is_empty() {
             return false;
         }
-        let mut batches = lock(&self.batches);
+        let mut batches = lock_tracked(&self.batches);
         let key = (tenant_id.to_owned(), user_id.to_owned());
         match batches.get_mut(&key) {
             Some(open) => {
@@ -333,7 +343,7 @@ impl PushRegistry {
     /// Releases every batch whose coalescing window has closed.
     #[must_use]
     pub fn drain_due(&self, now_secs: i64) -> Vec<DueBatch> {
-        let mut batches = lock(&self.batches);
+        let mut batches = lock_tracked(&self.batches);
         let due: Vec<(String, String)> = batches
             .iter()
             .filter(|(_, b)| now_secs - b.opened_at >= COALESCE_WINDOW_SECS)

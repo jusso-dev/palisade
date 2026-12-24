@@ -48,6 +48,7 @@ use super::connector::{
     envelope,
 };
 use super::validation::ItsmSettings;
+use crate::mgmt::tracked::{Part, Tenants, TouchCell, TouchMap, Tracked, key_text, lock_tracked};
 use crate::notify::channels::{HttpRequest, HttpResponse, HttpTransport};
 use crate::notify::egress::{CheckedTarget, ParsedUrl, Resolver};
 use crate::notify::{NotifyError, SecretRef, SecretResolver};
@@ -479,19 +480,31 @@ struct CachedToken {
 
 #[derive(Default)]
 struct TenantItsm {
-    connectors: BTreeMap<String, CompiledConnector>,
-    links: BTreeMap<String, TicketLink>,
+    connectors: TouchMap<String, CompiledConnector>,
+    links: TouchMap<String, TicketLink>,
     /// Palisade notes per object key waiting to be posted.
-    outbound_comments: BTreeMap<String, Vec<(String, String)>>,
-    /// Decisions waiting to be applied to approvals by the caller.
-    decisions: Vec<TicketDecision>,
-    /// Per-connector poll guard (concurrency 1).
+    outbound_comments: TouchMap<String, Vec<(String, String)>>,
+    /// Decisions waiting to be applied to approvals by the caller, by link.
+    decisions: TouchMap<String, TicketDecision>,
+    /// Per-connector poll guard (concurrency 1) of this process.
     polling: BTreeSet<String>,
+    /// Which server may poll a connector now, by connector.
+    leases: TouchMap<String, PollLease>,
     /// Inbound callback ids seen, with when.
-    seen_inbound: BTreeMap<String, i64>,
+    seen_inbound: TouchMap<String, i64>,
     /// Ticket reference and post-request URL settings.
-    settings: ItsmSettings,
+    settings: TouchCell<ItsmSettings>,
 }
+
+/// A server's claim on polling a connector.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PollLease {
+    holder: String,
+    until: i64,
+}
+
+/// How long one poll may take before another server may start one.
+const POLL_LEASE_SECS: i64 = 15 * 60;
 
 /// A decision a ticket made about an approval request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,8 +552,11 @@ pub struct PollReport {
 }
 
 /// The ITSM service shared by the routes and background jobs.
+///
+/// Its state is stored (ADR 0023), except the access tokens, which are
+/// fetched again.
 pub struct ItsmService {
-    tenants: RwLock<BTreeMap<String, Mutex<TenantItsm>>>,
+    tenants: Tracked<BTreeMap<String, TenantItsm>>,
     net: OnceLock<Network>,
     ssrf: RwLock<SsrfPolicy>,
     tokens: Mutex<BTreeMap<String, CachedToken>>,
@@ -560,19 +576,12 @@ impl Default for ItsmService {
     }
 }
 
-/// Runs `f` on one tenant's state, creating it first. The service holds
-/// the outer lock for reading only when the tenant exists, so tenants do
-/// not block each other. Only configuration writes create tenants.
+/// Runs `f` on one tenant's state, creating it first. Only configuration
+/// writes create tenants. `f` never waits, so tenants hardly block each other.
 fn with_tenant_mut<R>(svc: &ItsmService, tenant: &str, f: impl FnOnce(&mut TenantItsm) -> R) -> R {
-    {
-        let map = svc.tenants.read().unwrap_or_else(PoisonError::into_inner);
-        if let Some(t) = map.get(tenant) {
-            return f(&mut t.lock().unwrap_or_else(PoisonError::into_inner));
-        }
-    }
-    let mut map = svc.tenants.write().unwrap_or_else(PoisonError::into_inner);
-    let t = map.entry(tenant.to_owned()).or_default();
-    f(t.get_mut().unwrap_or_else(PoisonError::into_inner))
+    f(lock_tracked(&svc.tenants)
+        .entry(tenant.to_owned())
+        .or_default())
 }
 
 /// Runs `f` on an existing tenant's state; a tenant with no ITSM state
@@ -583,10 +592,9 @@ fn with_tenant<R: Default>(
     tenant: &str,
     f: impl FnOnce(&mut TenantItsm) -> R,
 ) -> R {
-    let map = svc.tenants.read().unwrap_or_else(PoisonError::into_inner);
-    map.get(tenant).map_or_else(R::default, |t| {
-        f(&mut t.lock().unwrap_or_else(PoisonError::into_inner))
-    })
+    lock_tracked(&svc.tenants)
+        .get_mut(tenant)
+        .map_or_else(R::default, f)
 }
 
 fn backoff(attempts: u32) -> i64 {
@@ -601,11 +609,105 @@ impl ItsmService {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            tenants: RwLock::new(BTreeMap::new()),
+            tenants: Tracked::default(),
             net: OnceLock::new(),
             ssrf: RwLock::new(SsrfPolicy::default()),
             tokens: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The stored state (ADR 0023).
+    pub(crate) fn parts(&self) -> Vec<Part<'_>> {
+        let tenants = || Tenants {
+            store: &self.tenants,
+            make: Box::new(TenantItsm::default),
+            loaded: |_| {},
+        };
+        vec![
+            Part::per_tenant(
+                "itsm_connector",
+                tenants(),
+                |t| &t.connectors,
+                |t| &mut t.connectors,
+            ),
+            Part::per_tenant("itsm_link", tenants(), |t| &t.links, |t| &mut t.links),
+            Part::per_tenant(
+                "itsm_comment",
+                tenants(),
+                |t| &t.outbound_comments,
+                |t| &mut t.outbound_comments,
+            ),
+            Part::per_tenant(
+                "itsm_decision",
+                tenants(),
+                |t| &t.decisions,
+                |t| &mut t.decisions,
+            ),
+            Part::per_tenant("itsm_poll", tenants(), |t| &t.leases, |t| &mut t.leases),
+            Part::per_tenant(
+                "itsm_callback",
+                tenants(),
+                |t| &t.seen_inbound,
+                |t| &mut t.seen_inbound,
+            ),
+            Part::tenant_cell(
+                "itsm_settings",
+                tenants(),
+                |t| &t.settings,
+                |t| &mut t.settings,
+            ),
+        ]
+    }
+
+    /// Whether [`Self::poll`] has a ticket to read or create.
+    #[must_use]
+    pub(crate) fn poll_due(&self, tenant: &str, connector_id: &str, now: i64) -> bool {
+        let Some(conn) = self.connector(tenant, connector_id) else {
+            return false;
+        };
+        let interval = poll_interval(&conn);
+        with_tenant(self, tenant, |t| {
+            t.links.values().any(|l| {
+                l.connector_id == connector_id
+                    && (l.is_read_due(now, interval, false) || l.is_create_due(now, false))
+            })
+        })
+    }
+
+    /// Lets the server doing `holder` poll a connector, unless another one is
+    /// polling it. Call it in a change.
+    pub(crate) fn claim_poll(
+        &self,
+        tenant: &str,
+        connector_id: &str,
+        holder: &str,
+        now: i64,
+    ) -> bool {
+        with_tenant(self, tenant, |t| {
+            if !t.connectors.contains_key(connector_id)
+                || t.leases.get(connector_id).is_some_and(|l| l.until > now)
+            {
+                return false;
+            }
+            let lease = PollLease {
+                holder: holder.to_owned(),
+                until: now + POLL_LEASE_SECS,
+            };
+            t.leases.insert(connector_id.to_owned(), lease);
+            true
+        })
+    }
+
+    /// Ends `holder`'s claim.
+    pub(crate) fn release_poll(&self, tenant: &str, connector_id: &str, holder: &str) {
+        with_tenant(self, tenant, |t| {
+            if t.leases
+                .get(connector_id)
+                .is_some_and(|l| l.holder == holder)
+            {
+                t.leases.remove(connector_id);
+            }
+        });
     }
 
     /// Attaches the network. Returns `false` if one was attached already.
@@ -739,7 +841,7 @@ impl ItsmService {
     /// The tenant's ticket settings.
     #[must_use]
     pub fn settings(&self, tenant: &str) -> ItsmSettings {
-        with_tenant(self, tenant, |t| t.settings.clone())
+        with_tenant(self, tenant, |t| ItsmSettings::clone(&t.settings))
     }
 
     /// Replaces the tenant's ticket settings.
@@ -754,19 +856,14 @@ impl ItsmService {
                 message,
             }])
         })?;
-        with_tenant_mut(self, tenant, |t| t.settings = settings);
+        with_tenant_mut(self, tenant, |t| *t.settings = settings);
         Ok(())
     }
 
     /// The tenants with ITSM state.
     #[must_use]
     pub fn tenant_ids(&self) -> Vec<String> {
-        self.tenants
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .cloned()
-            .collect()
+        lock_tracked(&self.tenants).keys().cloned().collect()
     }
 
     // ----------------------------------------------------------------- links
@@ -837,7 +934,7 @@ impl ItsmService {
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in keys {
-                let q = t.outbound_comments.entry(k).or_default();
+                let q = t.outbound_comments.or_default(k);
                 if !q.iter().any(|(id, _)| id == note_id) {
                     q.push((note_id.to_owned(), text.chars().take(4_000).collect()));
                 }
@@ -847,7 +944,16 @@ impl ItsmService {
 
     /// Takes the ticket decisions found since the last call.
     pub fn take_decisions(&self, tenant: &str) -> Vec<TicketDecision> {
-        with_tenant(self, tenant, |t| std::mem::take(&mut t.decisions))
+        with_tenant(self, tenant, |t| {
+            let keys: Vec<String> = t.decisions.keys().cloned().collect();
+            keys.iter().filter_map(|k| t.decisions.remove(k)).collect()
+        })
+    }
+
+    /// Whether decisions wait to be applied.
+    #[must_use]
+    pub(crate) fn has_decisions(&self, tenant: &str) -> bool {
+        with_tenant(self, tenant, |t| !t.decisions.is_empty())
     }
 
     /// Records that a decision was applied to the approval (or refused by
@@ -1173,7 +1279,7 @@ impl ItsmService {
         let conn = self
             .connector(tenant, connector_id)
             .ok_or_else(|| ItsmError::NotFound(format!("connector `{connector_id}`")))?;
-        let interval = i64::try_from(conn.definition().poll_interval_secs).unwrap_or(i64::MAX);
+        let interval = poll_interval(&conn);
         let started = with_tenant(self, tenant, |t| t.polling.insert(connector_id.to_owned()));
         // Released on every exit, including when the caller drops the future.
         let _guard = started.then(|| PollGuard {
@@ -1190,18 +1296,7 @@ impl ItsmService {
         let due: Vec<TicketLink> = with_tenant(self, tenant, |t| {
             t.links
                 .values()
-                .filter(|l| {
-                    l.connector_id == connector_id
-                        && l.external_id.is_some()
-                        && (l.status == LinkStatus::Open
-                            || (l.object_kind == ObjectKind::Approval
-                                && l.decision_applied.is_none()
-                                && l.mapped_state.is_final()))
-                        && (force
-                            || (l.next_retry_at.is_none_or(|r| r <= now)
-                                && l.last_polled_at
-                                    .is_none_or(|p| now.saturating_sub(p) >= interval)))
-                })
+                .filter(|l| l.connector_id == connector_id && l.is_read_due(now, interval, force))
                 .cloned()
                 .collect()
         });
@@ -1220,11 +1315,7 @@ impl ItsmService {
         let pending: Vec<TicketLink> = with_tenant(self, tenant, |t| {
             t.links
                 .values()
-                .filter(|l| {
-                    l.connector_id == connector_id
-                        && l.status == LinkStatus::Creating
-                        && (force || l.next_retry_at.is_some_and(|r| r <= now))
-                })
+                .filter(|l| l.connector_id == connector_id && l.is_create_due(now, force))
                 .cloned()
                 .collect()
         });
@@ -1325,8 +1416,12 @@ impl ItsmService {
                     .await
                 {
                     Ok(_) => with_tenant(self, tenant, |t| {
-                        if let Some(q) = t.outbound_comments.get_mut(&key) {
+                        let left = t.outbound_comments.get_mut(&key).map(|q| {
                             q.retain(|(id, _)| id != &note_id);
+                            q.len()
+                        });
+                        if left == Some(0) {
+                            t.outbound_comments.remove(&key);
                         }
                         if let Some(l) = t.links.get_mut(&key) {
                             l.synced_local_comments.insert(note_id.clone());
@@ -1385,7 +1480,7 @@ impl ItsmService {
                 l.effective_grant = d.grant;
                 l.approver_of_record = Some(d.approver_of_record.clone());
                 l.status = LinkStatus::Closed;
-                t.decisions.push(d.clone());
+                t.decisions.insert(key.clone(), d.clone());
             }
             Some(SyncOutcome {
                 link: l.clone(),
@@ -1460,7 +1555,7 @@ impl ItsmService {
         let fresh = with_tenant(self, tenant, |t| {
             let horizon = now - cfg.tolerance_secs.max(DEFAULT_REPLAY_FLOOR);
             t.seen_inbound.retain(|_, at| *at >= horizon);
-            let k = format!("{connector_id}\u{1f}{replay_key}");
+            let k = format!("{connector_id}\u{1f}{}", key_text(&replay_key));
             if t.seen_inbound.contains_key(&k) || t.seen_inbound.len() >= MAX_SEEN_INBOUND {
                 return false;
             }
@@ -1871,6 +1966,32 @@ impl ItsmService {
                 },
             );
         Ok(value)
+    }
+}
+
+fn poll_interval(conn: &CompiledConnector) -> i64 {
+    i64::try_from(conn.definition().poll_interval_secs).unwrap_or(i64::MAX)
+}
+
+impl TicketLink {
+    /// Whether a poll should read the ticket.
+    fn is_read_due(&self, now: i64, interval: i64, force: bool) -> bool {
+        self.external_id.is_some()
+            && (self.status == LinkStatus::Open
+                || (self.object_kind == ObjectKind::Approval
+                    && self.decision_applied.is_none()
+                    && self.mapped_state.is_final()))
+            && (force
+                || (self.next_retry_at.is_none_or(|r| r <= now)
+                    && self
+                        .last_polled_at
+                        .is_none_or(|p| now.saturating_sub(p) >= interval)))
+    }
+
+    /// Whether a poll should try again to create the ticket.
+    fn is_create_due(&self, now: i64, force: bool) -> bool {
+        self.status == LinkStatus::Creating
+            && (force || self.next_retry_at.is_some_and(|r| r <= now))
     }
 }
 

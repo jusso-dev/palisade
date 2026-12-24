@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use super::actions::ActionRecord;
 use super::engine::{Detection, MAX_EVIDENCE};
 use super::model::{IncidentGrouping, RuleMode, Severity};
+use crate::mgmt::tracked::TouchMap;
 
 /// Most alerts kept per tenant; the oldest closed ones go first.
 pub const MAX_ALERTS: usize = 50_000;
@@ -156,6 +157,25 @@ pub struct Alert {
     pub timeline: Vec<TimelineEntry>,
 }
 
+impl Alert {
+    fn goes_quiet(&self, now_secs: i64) -> bool {
+        let quiet = i64::try_from(self.quiet_secs).unwrap_or(i64::MAX);
+        matches!(self.status, AlertStatus::Open | AlertStatus::Acknowledged)
+            && now_secs.saturating_sub(self.last_seen_secs) >= quiet
+    }
+
+    fn needs_reminder(&self, now_secs: i64, interval_secs: i64) -> bool {
+        let since = self.last_reminder_secs.unwrap_or(self.first_seen_secs);
+        self.status == AlertStatus::Open
+            && self.severity >= Severity::High
+            && now_secs - since >= interval_secs
+    }
+
+    pub(super) fn has_retry_due(&self, now_secs: i64) -> bool {
+        self.actions.iter().any(|rec| rec.is_due(now_secs))
+    }
+}
+
 /// Where an incident stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -243,15 +263,37 @@ pub struct RecordOutcome {
     pub suppressed: bool,
 }
 
+/// An alert and its place in the order they were raised in, which neither
+/// its ID nor its times tell.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Ranked {
+    rank: u64,
+    alert: Alert,
+}
+
+impl std::ops::Deref for Ranked {
+    type Target = Alert;
+    fn deref(&self) -> &Alert {
+        &self.alert
+    }
+}
+
+impl std::ops::DerefMut for Ranked {
+    fn deref_mut(&mut self) -> &mut Alert {
+        &mut self.alert
+    }
+}
+
 /// One tenant's alerts and incidents.
 #[derive(Clone, Debug)]
 pub struct AlertBook {
     ids: IdSource,
     seq: u64,
-    alerts: BTreeMap<String, Alert>,
+    pub(super) alerts: TouchMap<String, Ranked>,
+    /// Alert IDs, oldest first. Derived from `alerts`, like `dedup`.
     order: Vec<String>,
     dedup: BTreeMap<(String, String), String>,
-    incidents: BTreeMap<String, Incident>,
+    pub(super) incidents: TouchMap<String, Incident>,
 }
 
 fn push_timeline(timeline: &mut Vec<TimelineEntry>, entry: TimelineEntry) {
@@ -293,11 +335,33 @@ impl AlertBook {
         Self {
             ids,
             seq: 0,
-            alerts: BTreeMap::new(),
+            alerts: TouchMap::default(),
             order: Vec::new(),
             dedup: BTreeMap::new(),
-            incidents: BTreeMap::new(),
+            incidents: TouchMap::default(),
         }
+    }
+
+    /// Rebuilds what is derived from the alerts after they were loaded.
+    pub(super) fn loaded(&mut self) {
+        let mut ranked: Vec<&Ranked> = self.alerts.values().collect();
+        ranked.sort_by_key(|r| r.rank);
+        self.seq = self.seq.max(ranked.last().map_or(0, |r| r.rank));
+        self.order = ranked.iter().map(|r| r.id.clone()).collect();
+        self.dedup = ranked
+            .iter()
+            .map(|r| ((r.rule_id.clone(), r.dedup_key.clone()), r.id.clone()))
+            .collect();
+    }
+
+    /// Whether [`Self::auto_resolve`] or [`Self::due_reminders`] would change
+    /// an alert, or a failed action is due another try.
+    pub(super) fn is_due(&self, now_secs: i64, interval_secs: i64) -> bool {
+        self.alerts.values().any(|a| {
+            a.goes_quiet(now_secs)
+                || a.needs_reminder(now_secs, interval_secs)
+                || a.has_retry_due(now_secs)
+        })
     }
 
     fn next_id(&mut self, kind: &str, at_secs: i64) -> String {
@@ -318,18 +382,18 @@ impl AlertBook {
 
     /// Alerts, oldest first.
     pub fn alerts(&self) -> impl DoubleEndedIterator<Item = &Alert> {
-        self.order.iter().filter_map(|id| self.alerts.get(id))
+        self.order.iter().filter_map(|id| self.alert(id))
     }
 
     /// One alert.
     #[must_use]
     pub fn alert(&self, id: &str) -> Option<&Alert> {
-        self.alerts.get(id)
+        self.alerts.get(id).map(|r| &r.alert)
     }
 
     /// One alert, for changes.
     pub fn alert_mut(&mut self, id: &str) -> Option<&mut Alert> {
-        self.alerts.get_mut(id)
+        self.alerts.get_mut(id).map(|r| &mut r.alert)
     }
 
     /// Incidents, by ID.
@@ -409,7 +473,8 @@ impl AlertBook {
                 json!({ "count": d.count, "group_key": d.group_key, "would_act": would_act }),
             )],
         };
-        self.alerts.insert(id.clone(), alert);
+        let rank = self.seq;
+        self.alerts.insert(id.clone(), Ranked { rank, alert });
         self.order.push(id.clone());
         self.dedup.insert(key, id.clone());
         self.evict();
@@ -429,7 +494,7 @@ impl AlertBook {
                 .unwrap_or(0);
             let id = self.order.remove(victim);
             if let Some(a) = self.alerts.remove(&id) {
-                self.dedup.remove(&(a.rule_id, a.dedup_key));
+                self.dedup.remove(&(a.alert.rule_id, a.alert.dedup_key));
             }
         }
     }
@@ -477,18 +542,15 @@ impl AlertBook {
                 entry(now_secs, actor, "note", json!({ "text": n })),
             );
         }
-        Ok(alert)
+        Ok(&alert.alert)
     }
 
     /// Resolves open and acknowledged alerts whose quiet period has passed
     /// with no new occurrence. Returns their IDs.
     pub fn auto_resolve(&mut self, now_secs: i64) -> Vec<String> {
-        let mut done = Vec::new();
-        for alert in self.alerts.values_mut() {
-            let quiet = i64::try_from(alert.quiet_secs).unwrap_or(i64::MAX);
-            if matches!(alert.status, AlertStatus::Open | AlertStatus::Acknowledged)
-                && now_secs.saturating_sub(alert.last_seen_secs) >= quiet
-            {
+        let done = self.ids_where(|a| a.goes_quiet(now_secs));
+        for id in &done {
+            if let Some(alert) = self.alerts.get_mut(id) {
                 alert.status = AlertStatus::Resolved;
                 alert.resolution = Some("auto".to_owned());
                 push_timeline(
@@ -500,24 +562,26 @@ impl AlertBook {
                         json!({ "to": "resolved", "reason": "quiet period elapsed" }),
                     ),
                 );
-                done.push(alert.id.clone());
             }
         }
         done
     }
 
+    fn ids_where(&self, pred: impl Fn(&Alert) -> bool) -> Vec<String> {
+        self.alerts
+            .values()
+            .filter(|a| pred(a))
+            .map(|a| a.id.clone())
+            .collect()
+    }
+
     /// Open (unacknowledged) high and critical alerts not reminded about
     /// for `interval_secs`. Marks them reminded.
     pub fn due_reminders(&mut self, now_secs: i64, interval_secs: i64) -> Vec<String> {
-        let mut due = Vec::new();
-        for alert in self.alerts.values_mut() {
-            let since = alert.last_reminder_secs.unwrap_or(alert.first_seen_secs);
-            if alert.status == AlertStatus::Open
-                && alert.severity >= Severity::High
-                && now_secs - since >= interval_secs
-            {
+        let due = self.ids_where(|a| a.needs_reminder(now_secs, interval_secs));
+        for id in &due {
+            if let Some(alert) = self.alerts.get_mut(id) {
                 alert.last_reminder_secs = Some(now_secs);
-                due.push(alert.id.clone());
             }
         }
         due
@@ -527,11 +591,7 @@ impl AlertBook {
         let Some(inc) = self.incidents.get(incident_id) else {
             return;
         };
-        let members: Vec<&Alert> = inc
-            .alert_ids
-            .iter()
-            .filter_map(|a| self.alerts.get(a))
-            .collect();
+        let members: Vec<&Alert> = inc.alert_ids.iter().filter_map(|a| self.alert(a)).collect();
         let severity = members
             .iter()
             .map(|a| a.severity)
@@ -767,11 +827,7 @@ impl AlertBook {
     /// [`BookError::NotFound`] for an unknown incident.
     pub fn export_incident(&self, id: &str, now_secs: i64) -> Result<Value, BookError> {
         let inc = self.incidents.get(id).ok_or(BookError::NotFound)?;
-        let alerts: Vec<&Alert> = inc
-            .alert_ids
-            .iter()
-            .filter_map(|a| self.alerts.get(a))
-            .collect();
+        let alerts: Vec<&Alert> = inc.alert_ids.iter().filter_map(|a| self.alert(a)).collect();
         let mut timeline: Vec<Value> = inc
             .timeline
             .iter()

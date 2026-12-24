@@ -1219,8 +1219,7 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
                 std::sync::Arc::new(crate::notify::egress::SystemResolver),
             );
             Some(tokio::spawn(crate::webhooks::delivery::run_worker(
-                std::sync::Arc::clone(&mgmt_state.webhooks),
-                std::sync::Arc::new(palisade_proto::pki::SystemClock),
+                mgmt_state.clone(),
                 std::time::Duration::from_secs(1),
             )))
         }

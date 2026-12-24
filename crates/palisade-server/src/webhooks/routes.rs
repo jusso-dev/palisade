@@ -410,13 +410,15 @@ async fn deliveries(
         return not_found();
     }
     let limit = limit_param(&uri).unwrap_or(100).clamp(1, 500);
-    let items: Vec<Value> = state
+    let log = match state
         .webhooks
-        .deliveries
-        .list_for_webhook(&principal.acting_tenant, &id, limit)
-        .iter()
-        .map(super::delivery::Delivery::view)
-        .collect();
+        .delivery_log(&state, &principal.acting_tenant, &id, limit)
+        .await
+    {
+        Ok(log) => log,
+        Err(e) => return crate::mgmt::persist::unavailable(&e),
+    };
+    let items: Vec<Value> = log.iter().map(super::delivery::Delivery::view).collect();
     (
         StatusCode::OK,
         axum::Json(json!({ "total": items.len(), "items": items })),
@@ -433,9 +435,17 @@ async fn replay(
         Ok(p) => p,
         Err(r) => return *r,
     };
+    let finished = match state
+        .webhooks
+        .delivery(&state, &principal.acting_tenant, &delivery_id)
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => return crate::mgmt::persist::unavailable(&e),
+    };
     let d = match state
         .webhooks
-        .replay(&principal.acting_tenant, &id, &delivery_id, now_ms(&state))
+        .replay(&principal.acting_tenant, &id, finished, now_ms(&state))
     {
         Ok(d) => d,
         Err(e) => return service_error(e),

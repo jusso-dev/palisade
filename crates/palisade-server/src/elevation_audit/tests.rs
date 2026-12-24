@@ -941,8 +941,9 @@ async fn retention_job_drops_and_writes_an_admin_audit_record() {
         .append(&tenant, ev, old)
         .unwrap();
     let audits_before = state.audit.verify(&tenant).checked_count;
-    let drops =
-        super::run_retention_job(&state, std::slice::from_ref(&tenant), state.now_secs()).await;
+    let drops = super::run_retention_job(&state, std::slice::from_ref(&tenant), state.now_secs())
+        .await
+        .unwrap();
     assert_eq!(drops.len(), 1);
     assert_eq!(drops[0].1.actor, super::RETENTION_JOB_IDENTITY);
     assert!(state.elevation_audit.store.events(&tenant).is_empty());

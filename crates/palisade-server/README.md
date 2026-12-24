@@ -472,12 +472,10 @@ either way. A second signal during the drain exits `1` immediately.
 
 ## Not here yet
 
-**Some management state is not saved.** What administrators change is stored in Postgres
-([design](../../docs/architecture/management-state-storage.md)), except alert rules and incidents, ticketing
-connectors, chat account links, OTLP export settings, SIEM export jobs, the webhook delivery queue,
-the code-signing CA, OAuth signing keys, evidence packs and the elevation event log. Those are lost
-when the process stops, and each replica has its own. `serve` lists them as `not_stored` at startup.
-Without a `[database]` section nothing is saved.
+**Management state needs a database.** What administrators change is stored in Postgres and shared by
+every replica ([design](../../docs/architecture/management-state-storage.md)). Without a `[database]`
+section nothing is saved. The one thing kept in memory only is the console's own copy of execution
+events, with the SIEM stream and telemetry made from it; `serve` lists it as `not_stored` at startup.
 
 **The console does not show the enrolled fleet.** Its list of computers and its execution events stay
 empty in production, and starting a deployment records it without sending a policy to agents.

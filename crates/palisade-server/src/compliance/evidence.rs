@@ -21,7 +21,7 @@ use crate::mgmt::tracked::{Part, Tracked, lock_tracked, part};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use palisade_proto::evidence_pack::{self, AssembledPack, Component, PackMeta, PackSigner};
 use palisade_proto::pki::{Kid, Signer};
@@ -35,11 +35,13 @@ use super::evidence_catalogue::{
     AssetClass, Baseline, CATALOGUE_NAME, CATALOGUE_VERSION, CONTROLS, Control, Evaluator,
     EvidenceQuality, MaturityLevel, Outcome, ProductRole, Strategy, attestation_controls,
 };
+use crate::db::DbError;
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{AuditEntry, ChainVerification, canonical_sha256, verify_chain};
 use crate::mgmt::groups::{ComputerGroup, EnforcementMode, ManagedComputer};
 use crate::mgmt::m2_controls::PolicyExceptionRecord;
 use crate::mgmt::policy_lifecycle::{ManagedPolicy, PolicyRevision, PolicyRule};
+use crate::mgmt::vault::{get_blob, put_blob};
 
 /// Schema tag of every `controls/<ISM-ID>/evaluation.json`.
 pub const EVALUATION_SCHEMA: &str = "palisade.control-evaluation.v1";
@@ -2221,9 +2223,12 @@ pub struct StoredPackInfo {
     pub signing_kid: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct StoredPack {
     info: StoredPackInfo,
-    zip: Arc<Vec<u8>>,
+    /// The file, while there is no database to hold it.
+    #[serde(skip)]
+    zip: Option<Arc<Vec<u8>>>,
 }
 
 /// The evidence signing key.
@@ -2277,10 +2282,10 @@ pub fn load_signer(path: &std::path::Path) -> Result<EvidenceSigner, String> {
     })
 }
 
-/// In-memory store of generated packs and manual attestations.
+/// Store of generated packs and manual attestations.
 #[derive(Debug)]
 pub struct EvidenceStore {
-    packs: Mutex<BTreeMap<String, StoredPack>>,
+    packs: Tracked<BTreeMap<String, StoredPack>>,
     attestations: Tracked<BTreeMap<String, Attestation>>,
     retention_days: u32,
     signer: OnceLock<EvidenceSigner>,
@@ -2300,21 +2305,24 @@ impl Default for EvidenceStore {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl EvidenceStore {
     /// The stored state (ADR 0023).
     pub(crate) fn parts(&self) -> Vec<Part<'_>> {
-        vec![part!(self.attestations, "attestation", self, |_, _| None).readable()]
+        vec![
+            part!(self.attestations, "attestation", self, |_, _| None).readable(),
+            // What a pack is. The pack itself is an encrypted `mgmt_blob`.
+            part!(self.packs, "evidence_pack", self, |_, v| Some(
+                v.info.tenant_id.clone()
+            ))
+            .readable(),
+        ]
     }
 
     /// A store keeping packs for `days` (at least 1).
     #[must_use]
     pub fn with_retention_days(days: u32) -> Self {
         Self {
-            packs: Mutex::new(BTreeMap::new()),
+            packs: Tracked::new(BTreeMap::new()),
             attestations: Tracked::new(BTreeMap::new()),
             retention_days: days.max(1),
             signer: OnceLock::new(),
@@ -2367,22 +2375,37 @@ impl EvidenceStore {
                 .as_ref()
                 .map(|k| k.kid.clone()),
         };
-        let mut packs = lock(&self.packs);
+        let mut packs = lock_tracked(&self.packs);
         packs.retain(|_, p| p.info.expires_at_secs > now_secs);
         packs.insert(
             id,
             StoredPack {
                 info: info.clone(),
-                zip: Arc::new(built.pack.zip.clone()),
+                zip: Some(Arc::new(built.pack.zip.clone())),
             },
         );
         info
     }
 
+    /// Lets go of a pack's file, once the database holds it.
+    fn drop_file(&self, id: &str) {
+        if let Some(p) = lock_tracked(&self.packs).get_mut(id) {
+            p.zip = None;
+        }
+    }
+
+    /// One unexpired pack's listing metadata.
+    fn info(&self, tenant_id: &str, id: &str, now_secs: i64) -> Option<StoredPackInfo> {
+        lock_tracked(&self.packs)
+            .get(id)
+            .filter(|p| p.info.tenant_id == tenant_id && p.info.expires_at_secs > now_secs)
+            .map(|p| p.info.clone())
+    }
+
     /// Unexpired packs of `tenant_id`, newest first.
     #[must_use]
     pub fn list(&self, tenant_id: &str, now_secs: i64) -> Vec<StoredPackInfo> {
-        let mut out: Vec<StoredPackInfo> = lock(&self.packs)
+        let mut out: Vec<StoredPackInfo> = lock_tracked(&self.packs)
             .values()
             .filter(|p| p.info.tenant_id == tenant_id && p.info.expires_at_secs > now_secs)
             .map(|p| p.info.clone())
@@ -2395,7 +2418,8 @@ impl EvidenceStore {
         out
     }
 
-    /// One unexpired pack with its bytes.
+    /// One unexpired pack with its bytes, while there is no database. See
+    /// [`load_pack`].
     #[must_use]
     pub fn get(
         &self,
@@ -2403,10 +2427,10 @@ impl EvidenceStore {
         id: &str,
         now_secs: i64,
     ) -> Option<(StoredPackInfo, Arc<Vec<u8>>)> {
-        lock(&self.packs)
+        lock_tracked(&self.packs)
             .get(id)
             .filter(|p| p.info.tenant_id == tenant_id && p.info.expires_at_secs > now_secs)
-            .map(|p| (p.info.clone(), Arc::clone(&p.zip)))
+            .and_then(|p| Some((p.info.clone(), Arc::clone(p.zip.as_ref()?))))
     }
 
     /// Records a manual attestation.
@@ -2423,6 +2447,55 @@ impl EvidenceStore {
             .cloned()
             .collect()
     }
+}
+
+/// The kind of a pack's file in `palisade.mgmt_blob`.
+const PACK_FILE: &str = "evidence_pack";
+
+/// Stores a built pack and finishes the job that built it, together.
+pub(crate) async fn save_pack(
+    state: &MgmtState,
+    id: String,
+    tenant_id: &str,
+    built: &BuiltPack,
+    params: &PackParameters,
+    created_by: &str,
+    job_id: &str,
+) -> Result<(), DbError> {
+    state
+        .change(async {
+            let now = state.now_secs();
+            let info = state
+                .evidence
+                .insert(id.clone(), tenant_id, built, params, created_by, now);
+            if let Some(vault) = state.vault() {
+                let (zip, until) = (&built.pack.zip, info.expires_at_secs);
+                put_blob(state, vault, tenant_id, PACK_FILE, &id, zip, until).await?;
+                state.evidence.drop_file(&id);
+            }
+            let result = serde_json::to_value(&info).unwrap_or(Value::Null);
+            state.jobs.complete(job_id, result, now);
+            Ok(())
+        })
+        .await
+}
+
+/// One unexpired pack with its bytes.
+pub(crate) async fn load_pack(
+    state: &MgmtState,
+    tenant_id: &str,
+    id: &str,
+) -> Result<Option<(StoredPackInfo, Vec<u8>)>, DbError> {
+    let now = state.now_secs();
+    let Some(vault) = state.vault() else {
+        let pack = state.evidence.get(tenant_id, id, now);
+        return Ok(pack.map(|(info, zip)| (info, Arc::unwrap_or_clone(zip))));
+    };
+    let Some(info) = state.evidence.info(tenant_id, id, now) else {
+        return Ok(None);
+    };
+    let zip = get_blob(state, vault, tenant_id, PACK_FILE, id).await?;
+    Ok(zip.map(|zip| (info, zip)))
 }
 
 #[cfg(test)]

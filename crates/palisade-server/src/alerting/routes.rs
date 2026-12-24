@@ -215,8 +215,17 @@ async fn alerts_list(
     };
     let tenant = principal.acting_tenant.clone();
     let now = state.now_secs();
-    state.alerting.tick(&tenant, now);
-    flush_automation_audits(&state).await;
+    if state.alerting.tick_due(&tenant, now) {
+        // In a change, so that one server does it and the others see it.
+        let ticked = state.change(async {
+            state.alerting.tick(&tenant, now);
+            flush_automation_audits(&state).await;
+            Ok(())
+        });
+        if let Err(e) = ticked.await {
+            return crate::mgmt::persist::unavailable(&e);
+        }
+    }
     let q = parse_query_map(raw.as_deref());
     let status = q.get("status").map(String::as_str);
     let severity = q.get("severity").map(String::as_str);
@@ -397,6 +406,7 @@ async fn alerts_evaluate(
         created.extend(s.alerts_created);
         updated.extend(s.alerts_updated);
     }
+    state.alerting.sweep(&principal.acting_tenant, now);
     flush_automation_audits(&state).await;
     ok(json!({
         "events": req.events.len(),

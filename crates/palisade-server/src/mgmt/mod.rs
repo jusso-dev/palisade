@@ -57,6 +57,10 @@ pub mod routes;
 pub mod syslog_output;
 pub mod tenants;
 pub mod tracked;
+pub(crate) mod vault;
+
+#[cfg(test)]
+mod restart_tests;
 
 /// Bounded tenant-scoped live update event broadcast over `/api/v1/stream` (#136).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -116,6 +120,9 @@ pub struct MgmtState {
     pub rate_limiter: Arc<api::RateLimiter>,
     /// Existing admin API bearer token store (for unified principal auth).
     pub api_tokens: Arc<dyn TokenStore>,
+    /// Random keys the installation makes once and every server shares, by
+    /// purpose.
+    pub installation_keys: Arc<tracked::Tracked<BTreeMap<String, tracked::StoredKey>>>,
     /// Muted server health indicators (`indicator_id -> reason`).
     pub muted_health: Arc<tracked::Tracked<BTreeMap<String, String>>>,
     /// Process health handle for `/api/v1/health/server` (attachable once
@@ -193,19 +200,11 @@ pub struct MgmtState {
     pub otlp_export: Arc<crate::otlp_export::OtlpExportService>,
 }
 
-/// Stores that are still in memory only. The server logs them at start-up.
-pub const NOT_STORED_YET: &[&str] = &[
-    "alert rules and incidents",
-    "chat account links",
-    "code-signing CA",
-    "elevation event log",
-    "evidence packs",
-    "OAuth signing keys",
-    "OTLP export settings",
-    "SIEM export jobs",
-    "ticketing connectors",
-    "webhook delivery queue",
-];
+/// What is still in memory only. The server logs it at start-up.
+///
+/// These are copies: the enrolment service stores the events devices send,
+/// and is where the console should read them from.
+pub const NOT_STORED_YET: &[&str] = &["the console's copy of execution events and its exports"];
 
 impl std::fmt::Debug for MgmtState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -280,6 +279,7 @@ impl MgmtState {
             cursor_signer: api::CursorSigner::random(),
             rate_limiter: Arc::new(api::RateLimiter::default()),
             api_tokens,
+            installation_keys: Arc::default(),
             muted_health: Arc::new(tracked::Tracked::new(BTreeMap::new())),
             process_health: health_cell,
             database,
@@ -480,7 +480,10 @@ impl MgmtState {
 
     fn forward_audit(&self, entry: &audit::AuditEntry) {
         let now_ms = i64::try_from(clock_millis(self.clock.as_ref())).unwrap_or(i64::MAX);
-        self.siem_export.ingest_audit(entry, now_ms);
+        // With a database, the SIEM streams read the audit log itself.
+        if self.persistence.is_none() {
+            self.siem_export.ingest_audit(entry, now_ms);
+        }
         if let Some(fwd) = self.syslog_output.get() {
             fwd.offer_audit(entry);
         }
@@ -519,6 +522,18 @@ impl MgmtState {
         parts.extend(self.policy_sim.parts());
         parts.extend(self.gitops.parts());
         parts.extend(self.webhooks.store.parts());
+        parts.extend(self.alerting.parts());
+        parts.extend(self.elevation_audit.parts());
+        parts.extend(self.itsm.parts());
+        parts.extend(self.otlp_export.parts());
+        parts.extend(self.siem_export.parts());
+        parts.extend(self.signing_ca.parts());
+        parts.push(tracked::part!(
+            self.installation_keys,
+            "installation_key",
+            self,
+            |_, _| None
+        ));
         parts.extend(self.dev_exceptions.store.parts());
         parts.extend(self.dev_exceptions.campaigns.parts());
         parts.extend(self.self_service.parts());
@@ -537,6 +552,37 @@ impl MgmtState {
             }
         }
         Ok(out)
+    }
+
+    /// Makes the keys this installation does not have yet and hands them to the
+    /// stores that use them. Runs under the lock that orders changes, so two
+    /// servers that start together end with the same keys.
+    fn create_missing_keys(&self) -> Result<(), String> {
+        let key = |purpose: &str| -> Result<zeroize::Zeroizing<[u8; 32]>, &'static str> {
+            let mut keys = tracked::lock_tracked(&self.installation_keys);
+            if let Some(key) = keys.get(purpose) {
+                return Ok(key.0.clone());
+            }
+            let fresh = zeroize::Zeroizing::new(auth::random_bytes::<32>()?);
+            keys.insert(purpose.to_owned(), tracked::StoredKey(fresh.clone()));
+            Ok(fresh)
+        };
+        let pepper = key("api_token_pepper")?;
+        let siem = key("siem_export")?;
+        let links = key("approval_link")?;
+        self.api_auth.set_pepper(pepper.as_slice());
+        self.api_auth.signer.ensure_key()?;
+        self.siem_export.set_key(&siem)?;
+        self.approval_channels
+            .email
+            .set_seed(&links)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Work that another server or an earlier run of this one left behind.
+    /// Runs after every background save.
+    async fn resume_background_work(&self) {
+        crate::siem_export::run_exports(self).await;
     }
 
     /// Creates the built-in groups and message templates of a tenant that
@@ -1030,15 +1076,6 @@ mod tests {
             "syslog_output",
             "trusted_proxies",
         ];
-        // Named in `NOT_STORED_YET`.
-        const NOT_YET: &[&str] = &[
-            "alerting",
-            "elevation_audit",
-            "itsm",
-            "otlp_export",
-            "siem_export",
-            "signing_ca",
-        ];
         // A Windows checkout can have CRLF line ends.
         let source = include_str!("mod.rs").replace("\r\n", "\n");
         let body = |start: &str| {
@@ -1057,14 +1094,190 @@ mod tests {
             else {
                 continue;
             };
-            if !NOT_STATE.contains(&name)
-                && !NOT_YET.contains(&name)
-                && !stored.contains(&format!("self.{name}"))
-            {
+            if !NOT_STATE.contains(&name) && !stored.contains(&format!("self.{name}")) {
                 unclassified.push(name.to_owned());
             }
         }
         assert!(unclassified.is_empty(), "not stored: {unclassified:?}");
+    }
+
+    /// A store can be stored and still keep something to itself. Whatever a
+    /// store holds behind a lock is either a `Tracked` that `parts()` lists
+    /// or is named here with a reason.
+    #[test]
+    fn every_lock_in_a_store_is_classified() {
+        const NOT_STORED: &[(&str, &str, &str)] = &[
+            (
+                "alerting/mod.rs",
+                "pending_audits",
+                "written before the request ends",
+            ),
+            (
+                "api_auth/mod.rs",
+                "hasher",
+                "keyed from `installation_keys`",
+            ),
+            ("api_auth/ratelimit.rs", "buckets", "rate limit"),
+            ("api_auth/ratelimit.rs", "state", "rate limit"),
+            (
+                "approval_channels/email_links.rs",
+                "key",
+                "made from `installation_keys`",
+            ),
+            ("compliance/evidence.rs", "signer", "from the configuration"),
+            (
+                "elevation_audit/store.rs",
+                "tenants",
+                "palisade.elevation_event",
+            ),
+            ("gitops/store.rs", "commits", "fetched again"),
+            ("gitops/store.rs", "fetcher", "set by the program"),
+            ("gitops/store.rs", "verifier", "set by the program"),
+            ("itsm/engine.rs", "net", "set by the program"),
+            ("itsm/engine.rs", "ssrf", "set by the program"),
+            ("itsm/engine.rs", "tokens", "fetched again"),
+            ("mgmt/api.rs", "buckets", "rate limit"),
+            ("mgmt/api.rs", "events", "listed in `NOT_STORED_YET`"),
+            ("mgmt/audit.rs", "chains", "palisade.admin_audit"),
+            ("mgmt/audit.rs", "recent", "verified again"),
+            ("mgmt/osquery/mod.rs", "imports", "set by the program"),
+            ("mgmt/osquery/mod.rs", "logs", "a bounded debugging history"),
+            ("otlp_export/exporter.rs", "deliveries", "a test transport"),
+            ("otlp_export/exporter.rs", "next_error", "a test transport"),
+            (
+                "otlp_export/exporter.rs",
+                "tenants",
+                "listed in `NOT_STORED_YET`",
+            ),
+            ("self_service/licence.rs", "pools", "stored with its owner"),
+            (
+                "siem_export/bulk_export.rs",
+                "signing_key",
+                "made from `installation_keys`",
+            ),
+            ("siem_export/dcr.rs", "cache", "fetched again"),
+            (
+                "siem_export/mod.rs",
+                "codec",
+                "made from `installation_keys`",
+            ),
+            (
+                "siem_export/mod.rs",
+                "destinations",
+                "counters of this process",
+            ),
+            (
+                "siem_export/mod.rs",
+                "logs",
+                "palisade.admin_audit; events: `NOT_STORED_YET`",
+            ),
+            (
+                "siem_export/mod.rs",
+                "pending_exports",
+                "palisade.mgmt_blob",
+            ),
+            (
+                "siem_export/object_store.rs",
+                "buffers",
+                "uploaded in batches",
+            ),
+            ("signing_ca/kms.rs", "keys", "a simulated module"),
+            ("signing_ca/kms.rs", "meta", "held by the module or service"),
+            ("signing_ca/service.rs", "rate_config", "set by the program"),
+            ("webhooks/delivery.rs", "buckets", "rate limit"),
+            ("webhooks/delivery.rs", "inner", "palisade.webhook_delivery"),
+            ("webhooks/delivery.rs", "net", "set by the program"),
+            ("webhooks/delivery.rs", "settings", "set by the program"),
+            ("webhooks/delivery.rs", "tokens", "fetched again"),
+            (
+                "webhooks/delivery.rs",
+                "unsaved",
+                "written by the next save",
+            ),
+            ("webhooks/delivery.rs", "vault", "set by the program"),
+        ];
+        // The modules whose stores `MgmtState` holds.
+        const STORES: &[&str] = &[
+            "alerting",
+            "api_auth",
+            "api_catalogue",
+            "approval_channels",
+            "ci_signing",
+            "compliance",
+            "dev_exceptions",
+            "dev_mode",
+            "elevation_audit",
+            "elevation_cr",
+            "elevation_jit",
+            "gitops",
+            "governance",
+            "itsm",
+            "mgmt",
+            "otlp_export",
+            "policy_lint",
+            "policy_sim",
+            "privilege_discovery",
+            "self_service",
+            "siem_export",
+            "signing_ca",
+            "webhooks",
+        ];
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap();
+                if path.is_dir() && name != "tests" {
+                    sources(&path, out);
+                } else if name.ends_with(".rs") && !name.contains("test") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        for store in STORES {
+            sources(&root.join(store), &mut files);
+        }
+        // The storage layer itself, and the fields of `MgmtState`, which the
+        // test above covers.
+        let skip = [
+            "mgmt/mod.rs",
+            "mgmt/persist.rs",
+            "mgmt/tracked.rs",
+            "mgmt/identity/net.rs",
+        ];
+        let mut found = BTreeSet::new();
+        for file in files {
+            let name = file.strip_prefix(&root).unwrap();
+            let name = name.to_str().unwrap().replace('\\', "/");
+            if skip.contains(&name.as_str()) {
+                continue;
+            }
+            for line in std::fs::read_to_string(&file).unwrap().lines() {
+                let field = line.trim();
+                let field = field.strip_prefix("pub ").unwrap_or(field);
+                let Some((field, kind)) = field.split_once(": ") else {
+                    continue;
+                };
+                let is_field = kind.ends_with(',')
+                    && field.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+                if is_field
+                    && ["Mutex<", "RwLock<", "OnceLock<", "StdMutex<"]
+                        .iter()
+                        .any(|lock| kind.starts_with(lock))
+                {
+                    found.insert((name.clone(), field.to_owned()));
+                }
+            }
+        }
+        let known: BTreeSet<(String, String)> = NOT_STORED
+            .iter()
+            .map(|(file, field, _)| ((*file).to_owned(), (*field).to_owned()))
+            .collect();
+        let new: Vec<_> = found.difference(&known).collect();
+        assert!(new.is_empty(), "neither stored nor explained: {new:?}");
+        let gone: Vec<_> = known.difference(&found).collect();
+        assert!(gone.is_empty(), "explained but not there: {gone:?}");
     }
 
     #[test]

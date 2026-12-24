@@ -22,13 +22,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::gateway::ChannelOutcome;
-use super::{hmac_hex, hmac_verify_hex, lock};
+use super::{hmac_hex, hmac_verify_hex};
+use crate::mgmt::tracked::{Part, TouchMap, Tracked, lock_tracked};
 
 /// Signature header name.
 pub const SIGNATURE_HEADER: &str = "x-palisade-signature";
@@ -268,7 +268,7 @@ pub fn verify(
 }
 
 /// A remembered response for an idempotency key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredResponse {
     /// HTTP status.
     pub status: u16,
@@ -298,10 +298,15 @@ pub enum IdempotencyClaim {
 #[derive(Debug, Default)]
 pub struct InboundRegistry {
     /// `(integration, key) -> response` (`None` while in flight).
-    keys: Mutex<BTreeMap<(String, String), Option<StoredResponse>>>,
+    keys: Tracked<TouchMap<(String, String), Option<StoredResponse>>>,
 }
 
 impl InboundRegistry {
+    /// The stored state (ADR 0023).
+    pub(crate) fn part(&self) -> Part<'_> {
+        Part::touched("approval_callback", &self.keys, |s| s, |s| s, |_, _| None)
+    }
+
     /// Claims `key` for a request with body digest `digest`.
     pub fn claim(
         &self,
@@ -310,7 +315,7 @@ impl InboundRegistry {
         digest: &str,
         now_secs: i64,
     ) -> IdempotencyClaim {
-        let mut keys = lock(&self.keys);
+        let mut keys = lock_tracked(&self.keys);
         if keys.len() >= PURGE_THRESHOLD {
             keys.retain(|_, v| v.as_ref().is_none_or(|r| r.exp > now_secs));
         }
@@ -341,7 +346,7 @@ impl InboundRegistry {
         body: Value,
         now_secs: i64,
     ) {
-        lock(&self.keys).insert(
+        lock_tracked(&self.keys).insert(
             (integration_id.to_owned(), key.to_owned()),
             Some(StoredResponse {
                 status,
@@ -355,7 +360,7 @@ impl InboundRegistry {
     /// Releases a claimed key without storing a response (so the caller
     /// may retry, for example after a transient failure).
     pub fn release(&self, integration_id: &str, key: &str) {
-        let mut keys = lock(&self.keys);
+        let mut keys = lock_tracked(&self.keys);
         let k = (integration_id.to_owned(), key.to_owned());
         if matches!(keys.get(&k), Some(None)) {
             keys.remove(&k);

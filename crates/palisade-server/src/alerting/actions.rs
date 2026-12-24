@@ -27,13 +27,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::model::Duration;
+use crate::mgmt::tracked::{Part, TouchMap, Tracked, key_text, lock_tracked};
 
 /// The service identity automated actions run as.
 pub const SERVICE_IDENTITY: &str = "service:alert-automation";
@@ -292,8 +292,19 @@ pub struct ActionRecord {
     pub updated_secs: i64,
 }
 
+impl ActionRecord {
+    /// Whether it failed and may be tried again now.
+    pub(super) fn is_due(&self, now_secs: i64) -> bool {
+        self.status == ActionStatus::Failed && self.next_attempt_secs.is_some_and(|n| n <= now_secs)
+    }
+}
+
+const fn service_identity() -> &'static str {
+    SERVICE_IDENTITY
+}
+
 /// What a dispatcher is asked to do.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionRequest {
     /// The tenant.
     pub tenant_id: String,
@@ -312,6 +323,7 @@ pub struct ActionRequest {
     /// The file SHA-256, for `block_hash`.
     pub sha256: Option<String>,
     /// The service identity it runs as.
+    #[serde(skip_deserializing, default = "service_identity")]
     pub identity: &'static str,
     /// A compact alert summary for messages.
     pub summary: Value,
@@ -325,32 +337,34 @@ pub trait ActionDispatcher: Send + Sync + std::fmt::Debug {
     ///
     /// Returns a message on failure; the action is retried.
     fn dispatch(&self, request: &ActionRequest) -> Result<String, String>;
+
+    /// What it stores (ADR 0023).
+    fn parts(&self) -> Vec<Part<'_>> {
+        Vec::new()
+    }
 }
 
-/// The default dispatcher: queues requests in a bounded in-memory outbox
-/// that the integrations drain.
+/// The default dispatcher: queues requests in a bounded, stored outbox that
+/// the integrations drain.
 #[derive(Debug, Default)]
 pub struct OutboxDispatcher {
-    queue: Mutex<VecDeque<ActionRequest>>,
+    /// In the order they were queued.
+    queue: Tracked<TouchMap<u64, ActionRequest>>,
 }
 
 impl OutboxDispatcher {
-    /// Takes every queued request.
+    /// Takes every queued request. Call it in a change, so that two servers
+    /// do not both take one.
     pub fn drain(&self) -> Vec<ActionRequest> {
-        self.queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-            .collect()
+        let mut queue = lock_tracked(&self.queue);
+        let keys: Vec<u64> = queue.keys().copied().collect();
+        keys.iter().filter_map(|k| queue.remove(k)).collect()
     }
 
     /// Queued request count.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        lock_tracked(&self.queue).len()
     }
 
     /// Whether nothing is queued.
@@ -362,15 +376,23 @@ impl OutboxDispatcher {
 
 impl ActionDispatcher for OutboxDispatcher {
     fn dispatch(&self, request: &ActionRequest) -> Result<String, String> {
-        let mut q = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut q = lock_tracked(&self.queue);
         if q.len() >= MAX_OUTBOX {
             return Err("automation outbox full".to_owned());
         }
-        q.push_back(request.clone());
+        let next = q.keys().next_back().map_or(1, |last| last + 1);
+        q.insert(next, request.clone());
         Ok(format!("outbox:{}", request.action_id))
+    }
+
+    fn parts(&self) -> Vec<Part<'_>> {
+        vec![Part::touched(
+            "alert_action",
+            &self.queue,
+            |s| s,
+            |s| s,
+            |_, v| Some(v.tenant_id.clone()),
+        )]
     }
 }
 
@@ -417,19 +439,22 @@ pub enum Verdict {
 pub struct Guardrails {
     /// The limits.
     pub config: GuardrailConfig,
-    isolations: VecDeque<i64>,
-    per_rule: BTreeMap<String, VecDeque<i64>>,
-    per_host: BTreeMap<String, VecDeque<i64>>,
+    /// When actions ran, for [`ISOLATIONS`], each rule and each host.
+    pub(super) counters: TouchMap<String, VecDeque<i64>>,
 }
 
-fn prune(q: &mut VecDeque<i64>, now: i64) {
-    while q.front().is_some_and(|t| now - *t >= 3_600) {
-        q.pop_front();
-    }
+const ISOLATIONS: &str = "isolations";
+
+fn rule_counter(rule_id: &str) -> String {
+    format!("rule:{rule_id}")
 }
 
-fn count(q: Option<&VecDeque<i64>>) -> u32 {
-    q.map_or(0, |q| u32::try_from(q.len()).unwrap_or(u32::MAX))
+fn host_counter(host: &str) -> String {
+    format!("host:{}", key_text(host))
+}
+
+fn recent(t: i64, now: i64) -> bool {
+    now - t < 3_600
 }
 
 impl Guardrails {
@@ -444,20 +469,7 @@ impl Guardrails {
 
     /// Decides whether `spec` may run for `rule_id` on `host` at `now`.
     /// Does not count it; call [`Self::record`] once it runs.
-    pub fn check(
-        &mut self,
-        spec: &ActionSpec,
-        rule_id: &str,
-        host: Option<&str>,
-        now: i64,
-    ) -> Verdict {
-        prune(&mut self.isolations, now);
-        if let Some(q) = self.per_rule.get_mut(rule_id) {
-            prune(q, now);
-        }
-        if let Some(q) = host.and_then(|h| self.per_host.get_mut(h)) {
-            prune(q, now);
-        }
+    pub fn check(&self, spec: &ActionSpec, rule_id: &str, host: Option<&str>, now: i64) -> Verdict {
         if let ActionSpec::BlockHash {
             require_confirmation: true,
         } = spec
@@ -465,14 +477,14 @@ impl Guardrails {
             return Verdict::Confirm("block_hash requires confirmation");
         }
         if matches!(spec, ActionSpec::IsolateHost)
-            && count(Some(&self.isolations)) >= self.config.max_isolations_per_hour
+            && self.count(ISOLATIONS, now) >= self.config.max_isolations_per_hour
         {
             return Verdict::Confirm("tenant isolation limit reached for this hour");
         }
         let over_rule =
-            count(self.per_rule.get(rule_id)) >= self.config.max_actions_per_rule_per_hour;
+            self.count(&rule_counter(rule_id), now) >= self.config.max_actions_per_rule_per_hour;
         let over_host = host.is_some_and(|h| {
-            count(self.per_host.get(h)) >= self.config.max_actions_per_host_per_hour
+            self.count(&host_counter(h), now) >= self.config.max_actions_per_host_per_hour
         });
         match (over_rule || over_host, spec.is_disruptive()) {
             (false, _) => Verdict::Run,
@@ -483,25 +495,31 @@ impl Guardrails {
 
     /// Counts an action that ran.
     pub fn record(&mut self, spec: &ActionSpec, rule_id: &str, host: Option<&str>, now: i64) {
-        if matches!(spec, ActionSpec::IsolateHost) {
-            self.isolations.push_back(now);
+        let isolation = matches!(spec, ActionSpec::IsolateHost).then(|| ISOLATIONS.to_owned());
+        let counters = isolation
+            .into_iter()
+            .chain([rule_counter(rule_id)])
+            .chain(host.map(host_counter));
+        for counter in counters {
+            let q = self.counters.or_default(counter);
+            q.retain(|t| recent(*t, now));
+            q.push_back(now);
         }
-        self.per_rule
-            .entry(rule_id.to_owned())
-            .or_default()
-            .push_back(now);
-        if let Some(h) = host {
-            self.per_host
-                .entry(h.to_owned())
-                .or_default()
-                .push_back(now);
+        if self.counters.len() > 100_000 {
+            self.sweep(now);
         }
-        // Keep the maps bounded.
-        self.per_rule.retain(|_, q| !q.is_empty());
-        if self.per_host.len() > 100_000 {
-            self.per_host
-                .retain(|_, q| q.back().is_some_and(|t| now - *t < 3_600));
-        }
+    }
+
+    fn count(&self, counter: &str, now: i64) -> u32 {
+        self.counters.get(counter).map_or(0, |q| {
+            u32::try_from(q.iter().filter(|t| recent(**t, now)).count()).unwrap_or(u32::MAX)
+        })
+    }
+
+    /// Drops the counters of everything that did not act for an hour.
+    pub(super) fn sweep(&mut self, now: i64) {
+        self.counters
+            .retain(|_, q| q.back().is_some_and(|t| recent(*t, now)));
     }
 
     /// The delay before attempt `attempts + 1`.
