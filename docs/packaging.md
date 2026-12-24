@@ -260,9 +260,14 @@ it, so an upgrade, repair or removal fails and rolls back unless it carries a br
 token: a signed, time-limited token for this device, issued by the server (`palisade_proto::pki::unlock`).
 
 ```bat
-msiexec /x Palisade-0.1.0-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
-msiexec /i Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
+copy Palisade-0.1.1-x64.msi C:\ProgramData\Palisade\data\update\
+msiexec /i C:\ProgramData\Palisade\data\update\Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
+msiexec /x C:\ProgramData\Palisade\data\update\Palisade-0.1.1-x64.msi /qn UNLOCK_TOKEN=ABCDE-FGHJK-...
 ```
+
+A computer that enforces its policy refuses an installer that no rule allows, with error 1625. The agent's
+`data\update` folder is always allowed: only administrators can write it. An installer there needs no rule
+of its own. With `PALISADE_DATA_DIR` set, it is the `update` folder in that directory.
 
 Before the services are stopped, a custom action runs the installed agent with its target hidden
 from the log: `palisade-agent --unlock-uninstall=<token>` for removal, deferred, as SYSTEM, and

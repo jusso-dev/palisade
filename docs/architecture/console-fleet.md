@@ -73,6 +73,10 @@ An enrolled agent refuses to stop, upgrade or uninstall without a token. The com
 audited). The server signs it with the policy key. It names one computer and what it allows, works once,
 and expires after 4 hours. The agent checks it without the server.
 
+Windows itself also has to accept the new installer, and a computer that enforces refuses files that no rule
+allows. The native policy always allows the agent's `data\update` folder, which only administrators can
+write, so the installer is copied there and run from there. No policy has to change for an upgrade.
+
 ## Deployments
 
 `run_fleet_controller` looks at every deployment in progress every 10 seconds. It evaluates the active
