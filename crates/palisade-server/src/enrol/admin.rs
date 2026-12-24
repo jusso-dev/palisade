@@ -527,6 +527,12 @@ async fn list_devices(State((service, tokens)): State<AdminState>, headers: Head
         store_result!(service.health().reported_modes(caller.tenant, &ids).await);
     let now = service.clock.now();
     let can_read_policy = caller.has_scope("policy:read");
+    let own = match &service.store {
+        DeviceStore::Postgres(pg) if can_read_policy => {
+            store_result!(super::tracks::stored(pg, caller.tenant).await)
+        }
+        _ => BTreeMap::new(),
+    };
     let mut policies = BTreeMap::new();
     for device in &mut devices {
         device.connectivity = connectivity::classify(
@@ -554,7 +560,18 @@ async fn list_devices(State((service, tokens)): State<AdminState>, headers: Head
                 report,
             });
         }
-        if !device.revoked && can_read_policy {
+        if device.revoked || !can_read_policy {
+            continue;
+        }
+        if let Some((group, published)) = own.get(&device.device_id) {
+            let source = if device.quarantined {
+                "quarantine"
+            } else {
+                "device"
+            };
+            device.desired_policy_mode =
+                read_mode(&service, caller.tenant, *group, source, published, now);
+        } else {
             let desired = match policies.entry((device.group_id, device.quarantined)) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
@@ -593,13 +610,19 @@ async fn desired_mode(
         };
         ("group", group_policy)
     };
-    let Some(published) = published else {
-        return Ok(None);
-    };
-    let Ok(bundle) = super::publication::verified(&service.authority, &published.envelope, now)
-    else {
-        return Ok(None);
-    };
+    Ok(published.and_then(|p| read_mode(service, tenant, group, source, &p, now)))
+}
+
+/// The mode in a published bundle, if it verifies and is addressed to `group`.
+fn read_mode(
+    service: &EnrolService,
+    tenant: TenantId,
+    group: Uuid7,
+    source: &'static str,
+    published: &super::Published,
+    now: Timestamp,
+) -> Option<DesiredMode> {
+    let bundle = super::publication::verified(&service.authority, &published.envelope, now).ok()?;
     let target = Target {
         tenant: tenant.0,
         scope: TargetScope::Group(group),
@@ -610,16 +633,16 @@ async fn desired_mode(
             .to_bytes()
             .is_ok_and(|bytes| content_hash(&bytes) == published.bundle_hash)
     {
-        return Ok(None);
+        return None;
     }
     let policy = &bundle.body.document().policy;
-    Ok(Some(DesiredMode {
+    Some(DesiredMode {
         source,
         policy_version: published.version,
         bundle_hash: published.bundle_hash,
         base_mode: policy.mode,
         mode_by_type: policy.mode_options.mode_by_type.clone(),
-    }))
+    })
 }
 
 async fn revoke_device(

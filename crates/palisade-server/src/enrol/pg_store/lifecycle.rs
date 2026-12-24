@@ -84,10 +84,7 @@ impl PgEnrolStore {
             .transpose()
     }
 
-    pub(in crate::enrol) async fn codes(
-        &self,
-        tenant: TenantId,
-    ) -> Result<Vec<CodeEntry>, DbError> {
+    pub(crate) async fn codes(&self, tenant: TenantId) -> Result<Vec<CodeEntry>, DbError> {
         #[derive(FromRow)]
         struct Entry {
             code_hash: Vec<u8>,
@@ -276,6 +273,7 @@ impl PgEnrolStore {
         macs: &[String],
         window: i64,
         quarantine: bool,
+        report: &palisade_proto::comms::CheckIn,
     ) -> Result<Option<(DeviceRecord, Option<DuplicateReason>)>, DbError> {
         let mut tx = self.db.tenant_tx(&scope(device.tenant)).await?;
         let row: Option<DeviceRow> = sqlx::query_as(concat!(
@@ -301,6 +299,8 @@ impl PgEnrolStore {
                  smbios_uuid = $4, macs = $5, last_ip = $6, duplicate_suspected = $7,
                  quarantined = $8, stale_at = CASE WHEN $9 THEN NULL ELSE stale_at END,
                  vdi_clone = vdi_clone OR $10,
+                 agent_version = $12, os_build = coalesce($13, os_build),
+                 reported_policy_version = $14, reported_bundle_hash = $15,
                  template_id = coalesce(template_id, (
                      SELECT p.id FROM palisade.device p
                      WHERE p.tenant_id = d.tenant_id AND p.group_id = d.group_id
@@ -318,6 +318,10 @@ impl PgEnrolStore {
         .bind(ip.is_some())
         .bind(origin.is_some())
         .bind(parent)
+        .bind(Some(report.agent_version.as_str()).filter(|v| !v.is_empty()))
+        .bind(report.os_build.as_ref().map(|v| v.as_str()).filter(|v| !v.is_empty()))
+        .bind(report.policy_version.and_then(|v| i64::try_from(v).ok()))
+        .bind(report.bundle_hash.map(|h| h.as_bytes().to_vec()))
         .execute(tx.conn())
         .await?;
         tx.commit().await?;

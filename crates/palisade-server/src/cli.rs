@@ -1089,6 +1089,17 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
             }
             return ExitCode::FAILURE;
         }
+        if let Some(stack) = &enrol_stack
+            && let Err(e) = mgmt_state
+                .attach_fleet(std::sync::Arc::clone(&stack.service))
+                .await
+        {
+            tracing::error!(error = %e, "the console could not be connected to enrolled devices; not starting");
+            if let Some(db) = &database {
+                db.close().await;
+            }
+            return ExitCode::FAILURE;
+        }
         tracing::info!(
             event = "server.management_state_loaded",
             tenants = mgmt_state.tenants.list_all().len(),
@@ -1197,6 +1208,7 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     };
 
     let background_saves = tokio::spawn(mgmt_state.clone().run_background_saves());
+    let fleet_controller = tokio::spawn(mgmt_state.clone().run_fleet_controller());
 
     // Ruleset governance sweep (#211): exception expiry, scheduled review
     // campaigns and campaign notifications.
@@ -1256,6 +1268,7 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     signals.next().await;
     tracing::info!("shutdown signal received");
     governance_sweeper.abort();
+    fleet_controller.abort();
     if let Some(w) = itsm_worker {
         w.abort();
     }

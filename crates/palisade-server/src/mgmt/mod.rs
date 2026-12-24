@@ -45,6 +45,7 @@ pub mod approvals;
 pub mod audit;
 pub mod auth;
 pub mod deploy;
+pub mod fleet;
 pub mod groups;
 pub mod identity;
 pub mod m2_controls;
@@ -133,6 +134,8 @@ pub struct MgmtState {
     /// Keeps every store in the database (ADR 0023), once
     /// [`MgmtState::attach_persistence`] ran.
     pub(crate) persistence: Option<Arc<persist::Persistence>>,
+    /// The enrolled devices, once [`MgmtState::attach_fleet`] ran.
+    pub(crate) fleet: Arc<OnceLock<Arc<fleet::FleetLink>>>,
     /// Serializes emergency lockdown activation/restore across `deploy` + `groups`.
     pub lockdown_lock: Arc<Mutex<()>>,
     /// Serializes legal-hold creation and privacy deletion checks atomically.
@@ -284,6 +287,7 @@ impl MgmtState {
             process_health: health_cell,
             database,
             persistence: None,
+            fleet: Arc::new(OnceLock::new()),
             lockdown_lock: Arc::new(Mutex::new(())),
             privacy_lock: Arc::new(Mutex::new(())),
             trusted_proxies: Arc::new(Vec::new()),
@@ -329,6 +333,20 @@ impl MgmtState {
         self.siem_export
             .ingest_event(tenant_id, now_ms, event.clone());
         self.events.ingest(tenant_id, event);
+    }
+
+    /// Passes on an event that an agent uploaded and the database now holds:
+    /// to alerting, the tenant's SIEM pull stream and the OTLP export.
+    pub(crate) fn agent_event(&self, tenant_id: &str, event: &palisade_proto::events::Event) {
+        let now_ms = i64::try_from(clock_millis(self.clock.as_ref())).unwrap_or(i64::MAX);
+        let Ok(serde_json::Value::Object(map)) = serde_json::to_value(event) else {
+            return;
+        };
+        let _ = self.otlp_export.enqueue_event(tenant_id, event.clone());
+        self.siem_export
+            .ingest_event(tenant_id, now_ms, map.clone());
+        self.alerting
+            .ingest(tenant_id, &serde_json::Value::Object(map), now_ms / 1000);
     }
 
     /// Attaches the outbound syslog forwarder (#198). Returns `false` if one
@@ -1067,6 +1085,7 @@ mod tests {
             "cursor_signer", // a page cursor lasts minutes
             "database",
             "events_tx", // live updates
+            "fleet",     // the enrolment tables
             "lockdown_lock",
             "persistence",
             "privacy_lock",

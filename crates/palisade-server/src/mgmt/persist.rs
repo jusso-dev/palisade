@@ -34,6 +34,7 @@ use palisade_proto::secrets::envelope::{
 use sqlx::types::Uuid;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+use super::fleet::publish::PublishError;
 use super::tenants::{Tenant, TenantKind, TenantStatus};
 use super::tracked::{Part, RowChange};
 use super::vault::Vault;
@@ -178,6 +179,8 @@ impl std::fmt::Debug for Persistence {
 /// The transaction of the change request that is running.
 struct Change {
     tx: Arc<Mutex<Option<TenantTx>>>,
+    /// The handler changed something in the enrolment tables.
+    devices: AtomicBool,
     tenants: StdMutex<BTreeSet<Uuid>>,
     audits: StdMutex<Vec<audit::AuditEntry>>,
     events: StdMutex<Vec<LiveEvent>>,
@@ -199,6 +202,34 @@ fn uuid(text: &str) -> Option<Uuid> {
 /// Whether a change request is running in this task.
 pub(super) fn in_change() -> bool {
     CHANGE.try_with(|_| ()).is_ok()
+}
+
+/// The transaction of the running change, for a handler that also changes the
+/// enrolment tables. What the console publishes is worked out again before
+/// the commit.
+pub(super) struct ChangeTx(tokio::sync::OwnedMutexGuard<Option<TenantTx>>);
+
+impl ChangeTx {
+    pub(super) fn tx(&mut self) -> Result<&mut TenantTx, DbError> {
+        self.0
+            .as_mut()
+            .ok_or_else(|| DbError("the change has already ended".to_owned()))
+    }
+}
+
+/// See [`ChangeTx`]. Fails outside a change request.
+pub(super) async fn change_tx() -> Result<ChangeTx, DbError> {
+    let tx = change_tx_to_read().await?;
+    let _ = CHANGE.try_with(|c| c.devices.store(true, Ordering::Release));
+    Ok(tx)
+}
+
+/// [`change_tx`] for a handler that only reads.
+pub(super) async fn change_tx_to_read() -> Result<ChangeTx, DbError> {
+    let change = CHANGE
+        .try_with(Arc::clone)
+        .map_err(|_| DbError("no change is running".to_owned()))?;
+    Ok(ChangeTx(Arc::clone(&change.tx).lock_owned().await))
 }
 
 /// Holds back a live event until the running change commits. Returns the
@@ -619,6 +650,9 @@ impl Persistence {
         if staged.writes.iter().any(|w| w.kind == TENANT_KIND) {
             write_tenants(tx, &tenants).await?;
         }
+        if staged.writes.iter().any(|w| w.kind == GROUP_KIND) {
+            super::fleet::mirror::write_groups(tx, &state.groups.all_groups()).await?;
+        }
         staged.version = saved.version + 1;
         for batch in staged.writes.chunks(WRITE_BATCH) {
             self.write_batch(tx, staged.version, batch).await?;
@@ -881,6 +915,18 @@ async fn set_scope(tx: &mut TenantTx, tenants: &BTreeSet<Uuid>) -> Result<(), Db
 /// The kind of tenant objects, which are also rows of `palisade.tenant`:
 /// every tenant-owned table references it.
 pub(super) const TENANT_KIND: &str = "tenant";
+/// The kind of group objects, which are also rows of `palisade.computer_group`.
+const GROUP_KIND: &str = "group";
+/// The kinds that decide which policy devices get.
+const POLICY_KINDS: &[&str] = &[
+    TENANT_KIND,
+    GROUP_KIND,
+    "policy",
+    "policy_revision",
+    "deployment",
+    "group_rollout",
+    "lockdown",
+];
 
 async fn write_tenants(tx: &mut TenantTx, tenants: &[Tenant]) -> Result<(), DbError> {
     // Parents before children.
@@ -971,6 +1017,13 @@ impl MgmtState {
                     self.tenants.upsert_hydrated(t);
                 }
             }
+            let adopted = super::fleet::mirror::adopt_groups(&mut tx, &self.groups).await?;
+            if adopted > 0 {
+                tracing::info!(
+                    adopted,
+                    "groups made before the console managed them were taken over"
+                );
+            }
             for t in self.tenants.list_all() {
                 if t.kind == TenantKind::Root
                     && let Some(id) = t.id.parse().ok()
@@ -983,6 +1036,9 @@ impl MgmtState {
             // installation, and every later one has just loaded them.
             self.create_missing_keys().map_err(DbError)?;
             let staged = persistence.write(self, &saved, &mut tx).await?;
+            // Groups stored by a release that did not mirror them.
+            set_scope(&mut tx, &staged.tenants).await?;
+            super::fleet::mirror::write_groups(&mut tx, &self.groups.all_groups()).await?;
             persistence.commit(&mut saved, tx, staged).await?;
             let scope = TenantScope::new(saved.tenants.iter().copied())?;
             persistence.vault.reseal(&scope).await?;
@@ -1027,7 +1083,16 @@ impl MgmtState {
             return work.await;
         };
         let saved = Arc::clone(&persistence.saved).lock_owned().await;
-        run_change(self, persistence, saved, work, Result::is_ok).await?
+        run_change(
+            self,
+            persistence,
+            saved,
+            work,
+            Result::is_ok,
+            Publish::IfTouched,
+        )
+        .await
+        .map_err(PublishError::into_db)?
     }
 
     /// Catches up with other servers.
@@ -1110,6 +1175,15 @@ pub async fn layer(State(state): State<MgmtState>, req: Request, next: Next) -> 
         if let Err(e) = persistence.refresh(&state).await {
             return unavailable(&e);
         }
+        if let Some(fleet) = state.fleet.get()
+            && let Err(e) = async {
+                fleet.refresh(&state, false).await?;
+                fleet.refresh_events(&state).await
+            }
+            .await
+        {
+            return unavailable(&e);
+        }
         let discards = persistence.discards.load(Ordering::Acquire);
         let res = next.run(req).await;
         // A read saves only if it signed somebody in; the last-activity time
@@ -1144,6 +1218,15 @@ pub async fn layer(State(state): State<MgmtState>, req: Request, next: Next) -> 
     let task = tokio::spawn({
         let persistence = Arc::clone(&persistence);
         async move {
+            // What is done to computers and groups needs to know who is there now.
+            let now = ["computers", "groups", "assignment-rules", "deployments"]
+                .iter()
+                .any(|p| path.starts_with("/api/v1/") && path[8..].starts_with(p));
+            if let Some(fleet) = state.fleet.get()
+                && let Err(e) = fleet.refresh(&state, now).await
+            {
+                return unavailable(&e);
+            }
             let saved = Arc::clone(&persistence.saved).lock_owned().await;
             change(&state, &persistence, saved, req, next).await
         }
@@ -1170,15 +1253,30 @@ impl Drop for Unfinished<'_> {
     }
 }
 
-/// Runs `work` between catching up and saving, in one transaction. If `keep`
-/// refuses its result, nothing is saved.
+/// When a change publishes policy to devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publish {
+    /// If it touched what policy is made of. Policy that cannot be published
+    /// refuses the change.
+    Strictly,
+    /// If it touched what policy is made of. A group whose policy cannot be
+    /// published keeps its last one.
+    IfTouched,
+    /// Always, like [`Publish::IfTouched`] otherwise.
+    Always,
+}
+
+/// Runs `work` between catching up and saving, in one transaction with its
+/// audit records and the policy it publishes. If `keep` refuses its result,
+/// nothing is saved.
 async fn run_change<T>(
     state: &MgmtState,
     persistence: &Persistence,
     mut saved: OwnedMutexGuard<Saved>,
     work: impl Future<Output = T>,
     keep: impl FnOnce(&T) -> bool,
-) -> Result<T, DbError> {
+    publish: Publish,
+) -> Result<T, PublishError> {
     let (mut tx, version) = persistence.begin().await?;
     persistence
         .catch_up(state, &mut saved, &mut tx, version)
@@ -1186,6 +1284,7 @@ async fn run_change<T>(
     let mut unfinished = Unfinished(persistence, true);
     let running = Arc::new(Change {
         tx: Arc::new(Mutex::new(Some(tx))),
+        devices: AtomicBool::new(false),
         tenants: StdMutex::new(saved.tenants.clone()),
         audits: StdMutex::default(),
         events: StdMutex::default(),
@@ -1193,17 +1292,43 @@ async fn run_change<T>(
     });
     let out = CHANGE.scope(Arc::clone(&running), work).await;
     let Some(mut tx) = running.tx.lock().await.take() else {
-        return Err(DbError("the change ended twice".to_owned()));
+        return Err(DbError("the change ended twice".to_owned()).into());
     };
     // Work that failed part way leaves nothing behind.
     if !keep(&out) {
         return Ok(out);
     }
+    let devices = running.devices.load(Ordering::Acquire);
+    let touched = publish == Publish::Always
+        || devices
+        || state.parts().iter().any(|p| {
+            POLICY_KINDS.contains(&p.kind)
+                && saved.compared.get(p.kind) != Some(&p.objects.changes())
+        });
+    if touched {
+        super::fleet::publish::settle(state);
+    }
     let staged = persistence.write(state, &saved, &mut tx).await?;
     let deliveries = std::mem::take(&mut *locked(&running.deliveries));
     webhooks::insert_all(&persistence.vault, &mut tx, &staged.tenants, &deliveries).await?;
+    let fleet = state.fleet.get().filter(|_| touched);
+    let mut nudges = Vec::new();
+    if let Some(fleet) = fleet {
+        set_scope(&mut tx, &staged.tenants).await?;
+        nudges = fleet
+            .publish(state, &mut tx, publish == Publish::Strictly)
+            .await?;
+    }
     persistence.commit(&mut saved, tx, staged).await?;
     unfinished.1 = false;
+    if let Some(fleet) = fleet {
+        if (devices || !nudges.is_empty())
+            && let Err(e) = fleet.refresh(state, true).await
+        {
+            tracing::warn!(error = %e, "the computers could not be read again");
+        }
+        fleet.nudge(nudges);
+    }
     for entry in std::mem::take(&mut *locked(&running.audits)) {
         state.audit_committed(&entry);
     }
@@ -1226,7 +1351,39 @@ async fn change(
             StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE
         )
     };
-    run_change(state, persistence, saved, next.run(req), keep)
+    let work = next.run(req);
+    match run_change(state, persistence, saved, work, keep, Publish::Strictly).await {
+        Ok(res) => res,
+        Err(PublishError::Db(e)) => unavailable(&e),
+        Err(PublishError::Refused(status, detail)) => {
+            tracing::info!(detail, "a change was refused");
+            Problem::for_status(status)
+                .with_detail(detail)
+                .into_response()
+        }
+    }
+}
+
+impl MgmtState {
+    /// Runs `work` as a change of the server's own, and publishes whatever the
+    /// enrolment tables do not reflect yet.
+    pub(super) async fn sync_fleet(
+        &self,
+        work: impl Future<Output = Result<(), DbError>>,
+    ) -> Result<(), DbError> {
+        let Some(persistence) = &self.persistence else {
+            return Err(DbError("management state is not stored".to_owned()));
+        };
+        let saved = Arc::clone(&persistence.saved).lock_owned().await;
+        run_change(
+            self,
+            persistence,
+            saved,
+            work,
+            Result::is_ok,
+            Publish::Always,
+        )
         .await
-        .unwrap_or_else(|e| unavailable(&e))
+        .map_err(PublishError::into_db)?
+    }
 }

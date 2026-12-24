@@ -1,0 +1,752 @@
+//! The console and enrolled devices together: groups and codes made in the
+//! console enrol devices, and what the console says reaches them as signed
+//! policy (docs/architecture/console-fleet.md).
+use super::events::{decision, upload};
+use super::*;
+use axum::http::StatusCode;
+use palisade_policy::bundle::{PolicyBundle, TargetScope};
+use palisade_policy::model::Mode;
+use palisade_proto::events::Sha256Hex;
+use palisade_proto::secrets::envelope::{KekId, SoftwareKekProvider};
+use palisade_server::config::ListenerKind;
+use palisade_server::db::Database;
+use palisade_server::mgmt::{MgmtState, pg_create_break_glass_admin};
+use palisade_server::token::{CreateTokenRequest, TokenStore};
+use serde_json::{Value, json};
+
+struct Site {
+    keys: CeremonyFixture,
+    admin: u16,
+    agent: u16,
+    path: std::path::PathBuf,
+    db: Database,
+}
+
+struct Live {
+    running: RunningServer,
+    stack: ProductionEnrol,
+    state: MgmtState,
+    bearer: String,
+}
+
+impl Site {
+    async fn new(f: &pg_fixture::Fixture, tag: &str) -> Self {
+        f.migrate().await;
+        let [admin, agent] = free_ports();
+        let (keys, path) = write_ceremony_fixture(
+            tag,
+            SystemClock.now(),
+            "asd-strict",
+            "checkin_interval_s = 60",
+            admin,
+            agent,
+        );
+        let db = Database::connect_runtime(&f.settings).unwrap();
+        pg_create_break_glass_admin(
+            &db,
+            keys.tenant.0,
+            "breakglass",
+            "bg@example.test",
+            "Break Glass",
+            "strong-palisade-bootstrap-pass",
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+        Self {
+            keys,
+            admin,
+            agent,
+            path,
+            db,
+        }
+    }
+
+    async fn start(&self) -> Live {
+        let clock: Arc<dyn Clock + Send + Sync> = Arc::new(SystemClock);
+        let cfg = config::load(&self.path, &[]).unwrap().config;
+        let stack =
+            ProductionEnrol::load(cfg.enrol.as_ref().unwrap(), clock, Some(&self.db)).unwrap();
+        let tokens = Arc::clone(&stack.tokens) as Arc<dyn TokenStore>;
+        let mut state = MgmtState::production(tokens, Some(self.db.clone()), None);
+        let key = SoftwareKekProvider::new(KekId::new("test-1").unwrap(), &[7; 32]).unwrap();
+        state.attach_persistence(Arc::new(key)).await.unwrap();
+        state
+            .attach_fleet(Arc::clone(&stack.service))
+            .await
+            .unwrap();
+        let prepared = server::prepare(&cfg, &[]).unwrap();
+        let running = stack
+            .mount(Server::new(cfg, prepared))
+            .with_routes(
+                ListenerKind::Admin,
+                palisade_server::console::full_admin_router(state.clone()),
+            )
+            .start();
+        for _ in 0..500 {
+            if running.health().readiness().ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let bearer = stack
+            .tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: self.keys.tenant,
+                    env: "test".into(),
+                    scopes: vec!["*".into()],
+                    description: "console".into(),
+                    created_by: "tester".into(),
+                    expires_at: None,
+                },
+                SystemClock.now(),
+            )
+            .unwrap()
+            .token
+            .expose()
+            .clone();
+        Live {
+            running,
+            stack,
+            state,
+            bearer,
+        }
+    }
+
+    async fn console(&self, live: &Live, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let body = (method != "GET").then_some(bytes.as_slice());
+        let tls = default_client(&self.keys.root_der, None);
+        let r = send(
+            tls,
+            self.admin,
+            &http_req(method, path, Some(&live.bearer), body),
+        )
+        .await
+        .unwrap();
+        let json = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+        (r.status, json)
+    }
+
+    async fn ok(&self, live: &Live, method: &str, path: &str, body: Value) -> Value {
+        let (status, json) = self.console(live, method, path, body).await;
+        assert!(
+            (200..300).contains(&status),
+            "{method} {path}: {status} {json}"
+        );
+        json
+    }
+
+    /// Enrols a device with a code made in the console.
+    async fn enrol(&self, live: &Live, group: &str, name: &str, serial: u32) -> Device {
+        let code = self
+            .ok(
+                live,
+                "POST",
+                "/api/v1/enrolment-codes",
+                json!({"group_id": group, "max_uses": 1}),
+            )
+            .await;
+        assert_eq!(
+            code["ca_pin"],
+            format!("sha256/{}", live.stack.authority.root_key().spki_sha256())
+        );
+        let (key, der) = LeafKey::generate().unwrap();
+        let payload = EnrolPayload {
+            code: Text::new(code["code"].as_str().unwrap()).unwrap(),
+            public_key: Base64::new(key.public_key().spki_der().to_vec()).unwrap(),
+            key_protection: KeyProtection::Software,
+            nonce: Base64::new(serial.to_be_bytes().repeat(8)).unwrap(),
+            created_at: SystemClock.now(),
+            facts: device_facts(name, None, None),
+            escrowed_secret: None,
+        };
+        let body = serde_json::to_vec(&EnrolRequest::sign(&payload, &key).unwrap()).unwrap();
+        let issued = send(
+            default_client(&self.keys.root_der, None),
+            self.admin,
+            &http_req("POST", PATH_ENROL, None, Some(&body)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(issued.status, 200, "{}", issued.body);
+        let issued: EnrolResponse = serde_json::from_str(&issued.body).unwrap();
+        let chain = issued.chain.iter().map(|c| c.as_bytes().to_vec()).collect();
+        Device {
+            id: issued.device_id,
+            tls: default_client(&self.keys.root_der, Some((chain, &der))),
+            running: None,
+        }
+    }
+
+    async fn checkin(&self, device: &Device) -> (u16, Option<(u64, Sha256Hex)>) {
+        let mut report: CheckIn = serde_json::from_slice(&checkin_payload(None, None)).unwrap();
+        report.os_build = Some(Text::new("10.0.26100.1").unwrap());
+        report.policy_version = device.running.map(|r| r.0);
+        report.bundle_hash = device.running.map(|r| r.1);
+        let r = send(
+            Arc::clone(&device.tls),
+            self.agent,
+            &http_req(
+                "POST",
+                PATH_CHECKIN,
+                None,
+                Some(&serde_json::to_vec(&report).unwrap()),
+            ),
+        )
+        .await
+        .unwrap();
+        if r.status != 200 {
+            return (r.status, None);
+        }
+        let reply: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+        (200, reply.policy_version.zip(reply.bundle_hash))
+    }
+
+    /// Checks in, fetches and verifies what is offered, and checks in again
+    /// running it. Fails if the version does not grow.
+    async fn apply(&self, live: &Live, device: &mut Device) -> PolicyBundle {
+        let (_, offered) = self.checkin(device).await;
+        let (version, hash) = offered.expect("the server offers a policy");
+        assert!(
+            device.running.is_none_or(|(v, _)| version > v),
+            "version {version} does not replace {:?}",
+            device.running
+        );
+        let mut stream = connect(Arc::clone(&device.tls), addr(self.agent), "localhost")
+            .await
+            .unwrap();
+        stream
+            .write_all(&http_req("GET", PATH_POLICY, None, None))
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw).await;
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert!(raw.starts_with(b"HTTP/1.1 200"));
+        let bundle = live.verify(&raw[split + 4..]);
+        assert_eq!(bundle.header.policy_version, version);
+        device.running = Some((version, hash));
+        self.checkin(device).await;
+        bundle
+    }
+
+    async fn computer(&self, live: &Live, device: &Device) -> Value {
+        live.state.refresh_fleet_for_tests().await;
+        self.ok(
+            live,
+            "GET",
+            &format!("/api/v1/computers/{}", device.id.0),
+            Value::Null,
+        )
+        .await
+    }
+}
+
+struct Device {
+    id: HostId,
+    tls: Arc<ClientConfig>,
+    running: Option<(u64, Sha256Hex)>,
+}
+
+impl Live {
+    /// Reads a bundle as an agent does, from the pinned root up.
+    fn verify(&self, envelope: &[u8]) -> PolicyBundle {
+        use palisade_policy::bundle::{AgentVersion, BundleLimits};
+        use palisade_proto::pki::{SkewTolerance, TrustAnchor};
+        use palisade_proto::policy_bundle::{EffectiveMode, envelope as file};
+        let now = SystemClock.now();
+        let authority = &self.stack.authority;
+        let mut anchor =
+            TrustAnchor::new(authority.root_key().clone(), SkewTolerance::DEFAULT).unwrap();
+        let trust = anchor.accept(&authority.trust_set(), now).unwrap();
+        let agent = file::Agent {
+            version: AgentVersion::new(1, 0, 0),
+            limits: BundleLimits::DEFAULT,
+            skew: SkewTolerance::DEFAULT,
+            mode: EffectiveMode::ENFORCE,
+        };
+        file::verify(envelope, trust, &agent, now)
+            .into_bundle()
+            .expect("the bundle verifies")
+    }
+
+    async fn stop(self) {
+        self.running.shutdown().await;
+    }
+}
+
+fn rules(bundle: &PolicyBundle) -> usize {
+    bundle
+        .body
+        .document()
+        .rule_sets
+        .iter()
+        .map(|s| s.rules.len())
+        .sum()
+}
+
+fn mode(bundle: &PolicyBundle) -> Mode {
+    bundle.body.document().policy.mode
+}
+
+/// Saves and publishes a policy with one deny rule per digest.
+async fn publish(site: &Site, live: &Live, policy: &str, digests: &[u8]) -> i64 {
+    let rules: Vec<Value> = digests
+        .iter()
+        .map(|d| {
+            json!({
+                "id": format!("01890a5d-ac96-774b-bcce-b302099a81{d:02x}"), "name": format!("Rule {d}"),
+                "rule_type": "hash", "action": "deny", "match_value": format!("{d:02x}").repeat(32),
+                "owner": "secops", "justification": "Test", "review_by": "2027-01-01",
+            })
+        })
+        .collect();
+    let path = format!("/api/v1/policies/{policy}");
+    site.ok(live, "POST", &format!("{path}/lock"), json!({}))
+        .await;
+    site.ok(
+        live,
+        "PUT",
+        &format!("{path}/draft"),
+        json!({"document": {"mode": "audit", "rules": rules}}),
+    )
+    .await;
+    let revision = site
+        .ok(
+            live,
+            "POST",
+            &format!("{path}/publish"),
+            json!({"reason": "test"}),
+        )
+        .await;
+    revision["revision_no"].as_i64().unwrap()
+}
+
+#[tokio::test]
+async fn what_the_console_says_reaches_enrolled_devices() {
+    let Some(f) = pg_fixture::Fixture::new("console_fleet").await else {
+        return;
+    };
+    let site = Site::new(&f, "console-fleet").await;
+    let live = site.start().await;
+
+    // A group made in the console is one that devices can enrol into.
+    let finance = site
+        .ok(&live, "POST", "/api/v1/groups", json!({"name": "Finance"}))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let finance_id: Uuid7 = finance.parse().unwrap();
+    let mut device = site.enrol(&live, &finance, "WS-01", 1).await;
+    assert_eq!(site.checkin(&device).await, (200, None));
+    let seen = site.computer(&live, &device).await;
+    assert_eq!(seen["hostname"], "WS-01");
+    assert_eq!(seen["primary_group_id"], finance);
+    assert_eq!(seen["device"]["connectivity"], "polling");
+    assert_eq!(seen["os_build"], 26100);
+
+    // Assigning a published policy to an audit group sends it.
+    let policy = site
+        .ok(
+            &live,
+            "POST",
+            "/api/v1/policies",
+            json!({"name": "Blocklist"}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    publish(&site, &live, &policy, &[1]).await;
+    let group_path = format!("/api/v1/groups/{finance}");
+    site.ok(
+        &live,
+        "PATCH",
+        &group_path,
+        json!({"assigned_policy_ids": [policy]}),
+    )
+    .await;
+    let bundle = site.apply(&live, &mut device).await;
+    assert_eq!(bundle.header.target.scope, TargetScope::Group(finance_id));
+    assert_eq!((mode(&bundle), rules(&bundle)), (Mode::Audit, 1));
+    let seen = site.computer(&live, &device).await;
+    assert_eq!(seen["device"]["policy_current"], true);
+    assert_eq!(seen["applied_revisions"][&policy], 1);
+    assert_eq!(seen["applied_revisions"], seen["desired_revisions"]);
+
+    // Enforcing needs evidence or a reason, and a refusal changes nothing.
+    let (status, problem) = site
+        .console(&live, "PATCH", &group_path, json!({"mode": "enforce"}))
+        .await;
+    assert_eq!(status, 409, "{problem}");
+    assert!(problem["detail"].as_str().unwrap().contains("readiness"));
+    let group = site.ok(&live, "GET", &group_path, Value::Null).await;
+    assert_eq!(group["mode"], "audit");
+    site.ok(
+        &live,
+        "PATCH",
+        &group_path,
+        json!({"mode": "enforce", "readiness_override_reason": "Pilot"}),
+    )
+    .await;
+    let bundle = site.apply(&live, &mut device).await;
+    assert_eq!((mode(&bundle), rules(&bundle)), (Mode::Enforce, 1));
+
+    // An enforcing group waits for a deployment.
+    let revision = publish(&site, &live, &policy, &[1, 2]).await;
+    let running = device.running;
+    assert_eq!(site.checkin(&device).await, (200, running));
+    let queue = site
+        .ok(&live, "GET", "/api/v1/deployments/queue", Value::Null)
+        .await;
+    assert_eq!(queue["pending_count"], 1);
+    let deployment = site
+        .ok(
+            &live,
+            "POST",
+            "/api/v1/deployments",
+            json!({
+                "items": [{"policy_id": policy, "revision_no": revision, "previous_revision_no": revision}],
+                "strategy": {"type": "immediate"}, "reason": "Rollout",
+            }),
+        )
+        .await;
+    let bundle = site.apply(&live, &mut device).await;
+    assert_eq!((mode(&bundle), rules(&bundle)), (Mode::Enforce, 2));
+    // It completes on what the computers report, whatever a caller claims.
+    live.state.fleet_tick_for_tests().await.unwrap();
+    let done = site
+        .ok(
+            &live,
+            "GET",
+            &format!("/api/v1/deployments/{}", deployment["id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(done["rings"][0]["metrics"]["applied_targets"], 1);
+
+    // A device that moves runs its new group's policy, still addressed to
+    // the group its agent enrolled into.
+    let groups = site.ok(&live, "GET", "/api/v1/groups", Value::Null).await;
+    let default = groups["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "Default")
+        .unwrap()["id"]
+        .clone();
+    let to = |group: &Value| json!({"computer_ids": [device.id.0], "group_id": group});
+    let (there, back) = (to(&default), to(&json!(finance)));
+    site.ok(&live, "POST", "/api/v1/computers/move", there)
+        .await;
+    let bundle = site.apply(&live, &mut device).await;
+    assert_eq!(bundle.header.target.scope, TargetScope::Group(finance_id));
+    assert_eq!((mode(&bundle), rules(&bundle)), (Mode::Audit, 0));
+    assert_eq!(
+        site.computer(&live, &device).await["primary_group_id"],
+        default
+    );
+    site.ok(&live, "POST", "/api/v1/computers/move", back).await;
+    let bundle = site.apply(&live, &mut device).await;
+    assert_eq!((mode(&bundle), rules(&bundle)), (Mode::Enforce, 2));
+
+    // Quarantine locks it down, and releasing it restores its policy.
+    let quarantine = format!("/api/v1/computers/{}/quarantine", device.id.0);
+    let set = |on: bool| json!({"quarantined": on, "reason": "Test"});
+    site.ok(&live, "POST", &quarantine, set(true)).await;
+    let bundle = site.apply(&live, &mut device).await;
+    assert_eq!((mode(&bundle), rules(&bundle)), (Mode::Enforce, 0));
+    site.ok(&live, "POST", &quarantine, set(false)).await;
+    let bundle = site.apply(&live, &mut device).await;
+    assert_eq!((mode(&bundle), rules(&bundle)), (Mode::Enforce, 2));
+
+    // The next group bundle overtakes the device's own, which is dropped.
+    site.ok(&live, "PATCH", &group_path, json!({"name": "Finance team"}))
+        .await;
+    site.apply(&live, &mut device).await;
+    let mut tx = site
+        .db
+        .tenant_tx(&palisade_server::db::TenantScope::one(
+            sqlx::types::Uuid::from_bytes(*site.keys.tenant.0.as_bytes()),
+        ))
+        .await
+        .unwrap();
+    let own: i64 = sqlx::query_scalar("SELECT count(*) FROM palisade.device_policy")
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+    assert_eq!(own, 0);
+    tx.commit().await.unwrap();
+
+    // Another server, or this one restarted, publishes nothing new.
+    let running = device.running;
+    live.stop().await;
+    let live = site.start().await;
+    assert_eq!(site.checkin(&device).await, (200, running));
+
+    // Retiring ends its access, and it leaves the list.
+    site.ok(
+        &live,
+        "POST",
+        &format!("/api/v1/computers/{}/retire", device.id.0),
+        json!({"reason": "Replaced"}),
+    )
+    .await;
+    assert_eq!(
+        site.checkin(&device).await.0,
+        StatusCode::FORBIDDEN.as_u16()
+    );
+    let list = site
+        .ok(&live, "GET", "/api/v1/computers", Value::Null)
+        .await;
+    assert_eq!(list["total"], 0);
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn a_canary_reaches_some_computers_first_and_can_be_taken_back() {
+    let Some(f) = pg_fixture::Fixture::new("console_canary").await else {
+        return;
+    };
+    let site = Site::new(&f, "console-canary").await;
+    let live = site.start().await;
+    let group = site
+        .ok(
+            &live,
+            "POST",
+            "/api/v1/groups",
+            json!({"name": "Pilot", "mode": "enforce"}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut devices = Vec::new();
+    for n in 0..8_u32 {
+        devices.push(site.enrol(&live, &group, &format!("WS-{n}"), n + 1).await);
+    }
+    let policy = site
+        .ok(&live, "POST", "/api/v1/policies", json!({"name": "Canary"}))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let one = publish(&site, &live, &policy, &[1]).await;
+    let path = format!("/api/v1/groups/{group}");
+    // Assigned, but an enforcing group has not been given a revision yet.
+    site.ok(
+        &live,
+        "PATCH",
+        &path,
+        json!({"assigned_policy_ids": [policy]}),
+    )
+    .await;
+    assert_eq!(site.checkin(&devices[0]).await, (200, None));
+    let start = |revision: i64, strategy: Value| {
+        json!({"items": [{"policy_id": policy, "revision_no": revision, "previous_revision_no": revision}],
+               "strategy": strategy, "reason": "Test"})
+    };
+    let now = json!({"type": "immediate"});
+    let (status, _) = site
+        .console(
+            &live,
+            "POST",
+            "/api/v1/deployments",
+            start(one, now.clone()),
+        )
+        .await;
+    assert_eq!(status, 409, "enforcing without a readiness report");
+    site.ok(
+        &live,
+        "PATCH",
+        &path,
+        json!({"mode": "enforce", "readiness_override_reason": "Pilot"}),
+    )
+    .await;
+    site.ok(&live, "POST", "/api/v1/deployments", start(one, now))
+        .await;
+    for d in &mut devices {
+        assert_eq!(rules(&site.apply(&live, d).await), 1);
+    }
+
+    let two = publish(&site, &live, &policy, &[1, 2]).await;
+    let canary = json!({"type": "canary_percent", "percentages": [50, 100], "soak_secs": 3600});
+    let deployment = site
+        .ok(
+            &live,
+            "POST",
+            "/api/v1/deployments",
+            start(two, canary.clone()),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut chosen = Vec::new();
+    for (i, d) in devices.iter_mut().enumerate() {
+        if site.checkin(d).await.1 != d.running {
+            assert_eq!(rules(&site.apply(&live, d).await), 2);
+            chosen.push(i);
+        }
+    }
+    let expected: Vec<usize> = (0..devices.len())
+        .filter(|i| {
+            palisade_server::mgmt::deploy::canary_bucket(
+                &devices[*i].id.0.to_string(),
+                &site.keys.tenant.0.to_string(),
+            ) < 5000
+        })
+        .collect();
+    assert_eq!(chosen, expected);
+
+    // Aborting takes the canaries back to what the rest run.
+    let dep = format!("/api/v1/deployments/{deployment}");
+    site.ok(&live, "POST", &format!("{dep}/abort"), json!({}))
+        .await;
+    for i in &chosen {
+        assert_eq!(rules(&site.apply(&live, &mut devices[*i]).await), 1);
+    }
+
+    // Advancing gives it to everybody.
+    let again = site
+        .ok(&live, "POST", "/api/v1/deployments", start(two, canary))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    site.ok(
+        &live,
+        "POST",
+        &format!("/api/v1/deployments/{again}/advance"),
+        json!({}),
+    )
+    .await;
+    for d in &mut devices {
+        assert_eq!(rules(&site.apply(&live, d).await), 2);
+    }
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn uploaded_events_can_be_searched_and_rules_place_computers() {
+    let Some(f) = pg_fixture::Fixture::new("console_events").await else {
+        return;
+    };
+    let site = Site::new(&f, "console-events").await;
+    let live = site.start().await;
+    let groups = site.ok(&live, "GET", "/api/v1/groups", Value::Null).await;
+    let default = groups["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "Default")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let device = site.enrol(&live, &default, "SRV-01", 1).await;
+    site.checkin(&device).await;
+
+    let at = SystemClock.now().unix_micros() - 60_000_000;
+    let first = decision(site.keys.tenant, device.id, 0, at, None);
+    let parsed: palisade_proto::events::Event = serde_json::from_value(first.clone()).unwrap();
+    let mut second = decision(
+        site.keys.tenant,
+        device.id,
+        1,
+        at + 1_000_000,
+        Some(
+            palisade_proto::policy_bundle::content_hash(
+                parsed.to_canonical_json().unwrap().as_bytes(),
+            )
+            .to_string(),
+        ),
+    );
+    second["outcome"] = json!("blocked");
+    second["mode"] = json!("enforce");
+    second["file"]["path_normalised"] = json!("C:\\Users\\eve\\100%_real.exe");
+    let r = send(
+        Arc::clone(&device.tls),
+        site.agent,
+        &upload(&[first, second.clone()]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let search = async |query: &str| {
+        site.ok(
+            &live,
+            "POST",
+            "/api/v1/events/search",
+            json!({"query": query}),
+        )
+        .await
+    };
+    let all = search("").await;
+    assert_eq!(all["total"], 2, "{all}");
+    assert_eq!(all["items"][0]["computer"], "SRV-01");
+    let blocked = search("decision = block").await;
+    assert_eq!(blocked["total"], 1);
+    assert_eq!(blocked["items"][0]["file.name"], "100%_real.exe");
+    assert_eq!(blocked["items"][0]["id"], second["event_id"]);
+    for (query, n) in [
+        (r#"file.path CONTAINS "100%_REAL""#, 1),
+        (r#"file.path CONTAINS "100x""#, 0),
+        (r#"computer = "SRV-01" AND NOT decision = block"#, 1),
+        (r#"computer = "' OR 1=1 --""#, 0),
+        ("time >= -10s", 0),
+        ("file.signed = false", 2),
+    ] {
+        assert_eq!(search(query).await["total"], n, "{query}");
+    }
+    let stats = search("| stats count by decision").await;
+    assert_eq!(stats["stats"].as_array().unwrap().len(), 2);
+
+    // An assignment rule moves the computers it matches; "all others" leaves
+    // a computer where it enrolled.
+    let servers = site
+        .ok(&live, "POST", "/api/v1/groups", json!({"name": "Servers"}))
+        .await["id"]
+        .clone();
+    site.ok(
+        &live,
+        "PUT",
+        "/api/v1/assignment-rules",
+        json!({"rules": [{"priority": 1, "name": "By name", "target_group_id": servers,
+                          "condition_expr": "name LIKE \"SRV-*\"", "enabled": true}]}),
+    )
+    .await;
+    let placed = site.computer(&live, &device).await;
+    assert_eq!(placed["primary_group_id"], servers);
+    assert_eq!(placed["assignment_reason"], "rule: By name");
+    // The group cannot go while it has members, unless they go to Default.
+    let path = format!("/api/v1/groups/{}", servers.as_str().unwrap());
+    site.ok(
+        &live,
+        "PUT",
+        "/api/v1/assignment-rules",
+        json!({"rules": []}),
+    )
+    .await;
+    live.state.refresh_fleet_for_tests().await;
+    let moved_back = site.computer(&live, &device).await;
+    assert_eq!(moved_back["primary_group_id"], default);
+    site.ok(
+        &live,
+        "POST",
+        "/api/v1/computers/move",
+        json!({"computer_ids": [device.id.0], "group_id": servers}),
+    )
+    .await;
+    assert_eq!(site.console(&live, "DELETE", &path, json!({})).await.0, 409);
+    site.ok(&live, "DELETE", &format!("{path}?force=true"), json!({}))
+        .await;
+    let placed = site.computer(&live, &device).await;
+    assert_eq!(placed["primary_group_id"], default);
+    live.stop().await;
+}

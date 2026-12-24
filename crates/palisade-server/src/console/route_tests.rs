@@ -46,6 +46,7 @@ fn computer(state: &MgmtState, tid: &str, group: &str, host: &str) -> ManagedCom
         disabled: false,
         hardware_uuid: None,
         hardware_serial: None,
+        device: None,
     }
 }
 

@@ -82,7 +82,7 @@ pub struct RouteSpec {
     pub access: RouteAccess,
 }
 
-const fn perm(id: &'static str) -> RouteAccess {
+pub(crate) const fn perm(id: &'static str) -> RouteAccess {
     RouteAccess::Permission {
         perm: id,
         step_up: false,
@@ -358,6 +358,61 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         path: "/api/v1/assignment-rules/preview",
         summary: "Preview computer moves for proposed assignment rules",
         access: perm("assignment_rule.view"),
+    },
+    // Enrolment codes and enrolled computers
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/enrolment-codes",
+        summary: "List enrolment codes, without the codes themselves",
+        access: perm("group.manage_enrolment_key"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/enrolment-codes",
+        summary: "Create an enrolment code for a group; the code is shown once",
+        access: perm("group.manage_enrolment_key"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/enrolment-codes/{hash}",
+        summary: "Revoke an enrolment code",
+        access: perm("group.manage_enrolment_key"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/computers",
+        summary: "List computers, optionally filtered with a PQL query",
+        access: perm("computer.view"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/computers/move",
+        summary: "Move computers to another group",
+        access: perm("computer.move_group"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/v1/computers/{id}",
+        summary: "Get one computer with its device status",
+        access: perm("computer.view_details"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/computers/{id}/check-in",
+        summary: "Ask a computer to check in now",
+        access: perm("computer.force_checkin"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/computers/{id}/quarantine",
+        summary: "Put a computer into quarantine, or release it",
+        access: perm("computer.set_mode"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/v1/computers/{id}/retire",
+        summary: "Retire a computer: its certificate is revoked for good",
+        access: perm("computer.archive"),
     },
     RouteSpec {
         method: "GET",
@@ -3023,6 +3078,7 @@ pub fn router(state: MgmtState) -> Router {
         .merge(super::approvals::routes())
         .merge(super::m2_controls::routes())
         .merge(super::osquery::routes())
+        .merge(super::fleet::routes::router())
         .merge(crate::governance::routes::routes())
         .merge(super::identity::routes::routes())
         .merge(super::syslog_output::routes())
@@ -6798,6 +6854,9 @@ struct PatchGroupRequest {
     allow_auto_in: Option<bool>,
     #[serde(default)]
     allow_auto_out: Option<bool>,
+    /// Why the group may enforce without a readiness report.
+    #[serde(default)]
+    readiness_override_reason: Option<String>,
     #[serde(default)]
     revision: Option<i64>,
 }
@@ -6891,6 +6950,10 @@ async fn groups_patch(
         .groups
         .get_group(&principal.acting_tenant, &group_id)
         .and_then(|g| serde_json::to_value(g).ok());
+    let enforce_anyway = req
+        .readiness_override_reason
+        .map(|r| r.trim().to_owned())
+        .filter(|r| !r.is_empty() && req.mode == Some(EnforcementMode::Enforce));
     match state.groups.update_group(
         &principal.acting_tenant,
         &group_id,
@@ -6902,7 +6965,18 @@ async fn groups_patch(
         req.allow_auto_out,
         if_match,
     ) {
-        Ok(g) => {
+        Ok(mut g) => {
+            if let Some(reason) = &enforce_anyway {
+                let decision = super::groups::ReadinessOverride {
+                    reason: reason.clone(),
+                    actor_id: principal.id.clone(),
+                    at_secs: now_secs,
+                };
+                g.readiness_override = Some(decision.clone());
+                state
+                    .groups
+                    .set_readiness_override(&principal.acting_tenant, &group_id, decision);
+            }
             audit_action(
                 &state,
                 &principal,
@@ -6916,7 +6990,7 @@ async fn groups_patch(
                 &g.name,
                 before,
                 serde_json::to_value(&g).ok(),
-                None,
+                enforce_anyway,
                 None,
             )
             .await;
@@ -6958,6 +7032,17 @@ async fn groups_delete(
         .groups
         .get_group(&principal.acting_tenant, &group_id)
         .and_then(|g| serde_json::to_value(g).ok());
+    if force
+        && let Err(e) =
+            super::fleet::routes::empty_group(&state, &principal.acting_tenant, &group_id).await
+    {
+        return problem_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Unavailable",
+            format!("the group's computers could not be moved: {e}"),
+        );
+    }
     match state
         .groups
         .delete_group(&principal.acting_tenant, &group_id, force)
@@ -7083,6 +7168,12 @@ async fn assignment_rules_replace(
                 None,
             )
             .await;
+            if state.fleet.get().is_some()
+                && let Err(e) = state.apply_assignment_rules().await
+            {
+                tracing::error!(error = %e, "assignment rules were not applied");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             axum::Json(json!({ "items": saved })).into_response()
         }
         Err(e) => group_err_response(e),
@@ -8390,6 +8481,15 @@ async fn deploy_start(State(state): State<MgmtState>, headers: HeaderMap, body: 
         Err(r) => return *r,
     };
 
+    if state.fleet.get().is_some_and(|f| !f.can_publish()) {
+        return problem_resp(
+            StatusCode::CONFLICT,
+            "no-policy-signing-key",
+            "Policy cannot be signed",
+            "Computers accept only signed policy, and this server has no enrol.policy_key_file.",
+        );
+    }
+
     // Verify every deployment item references a live policy in this tenant,
     // an already-published revision, and the policy's real active revision as
     // its rollback baseline.
@@ -8526,6 +8626,7 @@ async fn deploy_get(
 struct EvaluateRingRequest {
     #[serde(default)]
     ring_index: Option<usize>,
+    /// Ignored once computers report for themselves, except the approval.
     #[serde(flatten)]
     metrics: RingMetrics,
 }
@@ -8552,11 +8653,19 @@ async fn deploy_evaluate(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let metrics = state
+        .deploy
+        .get_deployment(&principal.acting_tenant, &id)
+        .and_then(|dep| state.ring_metrics(&dep))
+        .map_or(req.metrics.clone(), |measured| RingMetrics {
+            manual_approved: req.metrics.manual_approved,
+            ..measured
+        });
     match state.deploy.evaluate_ring_checked(
         &principal.acting_tenant,
         &id,
         req.ring_index,
-        req.metrics,
+        metrics,
         state.now_secs(),
     ) {
         Ok((dep, eval)) => {
@@ -9152,12 +9261,10 @@ async fn events_search(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    match state.events.search(
-        &principal.acting_tenant,
-        &req.query,
-        &principal.permissions,
-        state.now_secs(),
-    ) {
+    match state
+        .search_events(&principal.acting_tenant, &req.query, &principal.permissions)
+        .await
+    {
         Ok(resp) => {
             // Every event search is audited (#202).
             audit_action(
@@ -9179,7 +9286,23 @@ async fn events_search(
             .await;
             axum::Json(resp).into_response()
         }
-        Err(e) => pql_err_response(e),
+        Err(e) => search_err_response(e),
+    }
+}
+
+/// The answer to a search that failed.
+pub(crate) fn search_err_response(e: super::fleet::events::SearchError) -> Response {
+    match e {
+        super::fleet::events::SearchError::Query(e) => pql_err_response(e),
+        super::fleet::events::SearchError::Db(e) => {
+            tracing::warn!(error = %e, "an event search failed");
+            problem_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "search-failed",
+                "Search failed",
+                "The events could not be searched in time. Narrow the time range or the query.",
+            )
+        }
     }
 }
 
@@ -9701,7 +9824,7 @@ async fn server_health_mute(
     axum::Json(json!({ "muted": true, "indicator_id": indicator_id })).into_response()
 }
 
-fn pql_err_response(err: PqlError) -> Response {
+pub(crate) fn pql_err_response(err: PqlError) -> Response {
     match err {
         PqlError::ForbiddenField { field, permission } => Problem {
             status: StatusCode::FORBIDDEN,

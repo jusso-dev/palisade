@@ -261,18 +261,33 @@ impl PgEnrolStore {
         Self { db }
     }
 
+    /// The database.
+    pub(crate) const fn db(&self) -> &Database {
+        &self.db
+    }
+
     /// Inserts or replaces a registration code inside `record.tenant`.
     ///
     /// # Errors
     ///
     /// [`DbError`] on database or constraint failure.
     pub async fn add_code(&self, hash: Sha256Hex, record: &CodeRecord) -> Result<(), DbError> {
+        let mut tx = self.db.tenant_tx(&scope(record.tenant)).await?;
+        Self::add_code_in(&mut tx, hash, record).await?;
+        tx.commit().await
+    }
+
+    /// [`Self::add_code`] in the caller's transaction.
+    pub(crate) async fn add_code_in(
+        tx: &mut TenantTx,
+        hash: Sha256Hex,
+        record: &CodeRecord,
+    ) -> Result<(), DbError> {
         let sources: Vec<String> = record
             .allowed_sources
             .iter()
             .map(ToString::to_string)
             .collect();
-        let mut tx = self.db.tenant_tx(&scope(record.tenant)).await?;
         sqlx::query(
             "INSERT INTO palisade.registration_code
                 (tenant_id, code_hash, group_id, expires_at, max_uses, uses,
@@ -305,7 +320,7 @@ impl PgEnrolStore {
         .bind(record.permit_replace)
         .execute(tx.conn())
         .await?;
-        tx.commit().await
+        Ok(())
     }
 
     /// Revokes a registration code within `tenant`. Returns `true` if a row
@@ -316,6 +331,17 @@ impl PgEnrolStore {
     /// [`DbError`] on database failure.
     pub async fn revoke_code(&self, tenant: TenantId, hash: &Sha256Hex) -> Result<bool, DbError> {
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let revoked = Self::revoke_code_in(&mut tx, tenant, hash).await?;
+        tx.commit().await?;
+        Ok(revoked)
+    }
+
+    /// [`Self::revoke_code`] in the caller's transaction.
+    pub(crate) async fn revoke_code_in(
+        tx: &mut TenantTx,
+        tenant: TenantId,
+        hash: &Sha256Hex,
+    ) -> Result<bool, DbError> {
         let res = sqlx::query(
             "UPDATE palisade.registration_code
              SET revoked = true, updated_at = now()
@@ -325,7 +351,6 @@ impl PgEnrolStore {
         .bind(hash.as_bytes().to_vec())
         .execute(tx.conn())
         .await?;
-        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -730,6 +755,18 @@ impl PgEnrolStore {
         now: Timestamp,
     ) -> Result<bool, DbError> {
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let revoked = Self::revoke_device_in(&mut tx, tenant, device, now).await?;
+        tx.commit().await?;
+        Ok(revoked)
+    }
+
+    /// [`Self::revoke_device`] in the caller's transaction.
+    pub(crate) async fn revoke_device_in(
+        tx: &mut TenantTx,
+        tenant: TenantId,
+        device: HostId,
+        now: Timestamp,
+    ) -> Result<bool, DbError> {
         let t = uuid(tenant.0);
         let d = uuid(device.0);
         let res = sqlx::query(
@@ -742,7 +779,6 @@ impl PgEnrolStore {
         .execute(tx.conn())
         .await?;
         if res.rows_affected() == 0 {
-            tx.rollback().await?;
             return Ok(false);
         }
         sqlx::query(
@@ -756,7 +792,6 @@ impl PgEnrolStore {
         .bind(now.unix_micros())
         .execute(tx.conn())
         .await?;
-        tx.commit().await?;
         Ok(true)
     }
 
@@ -852,26 +887,6 @@ impl PgEnrolStore {
             ));
         }
         tx.commit().await
-    }
-
-    /// Check-ins and push subscriptions need only the advertised version and digest.
-    pub(super) async fn policy_head(
-        &self,
-        tenant: TenantId,
-        group: Uuid7,
-    ) -> Result<Option<(u64, Sha256Hex)>, DbError> {
-        let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-        let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT version, bundle_hash FROM palisade.published_policy WHERE tenant_id=$1 AND group_id=$2"
-        ).bind(uuid(tenant.0)).bind(uuid(group)).fetch_optional(tx.conn()).await?;
-        tx.commit().await?;
-        row.map(|(version, hash)| {
-            Ok((
-                u64::try_from(version).map_err(|_| DbError("negative policy version".into()))?,
-                sha256(&hash, "published_policy.bundle_hash")?,
-            ))
-        })
-        .transpose()
     }
 
     /// Reads the published policy bundle envelope for `(tenant, group)`.

@@ -1662,8 +1662,8 @@ async fn console_events(
         ..EventsSearchView::default()
     };
     match state
-        .events
-        .search(tid, &query, &principal.permissions, state.now_secs())
+        .search_events(tid, &query, &principal.permissions)
+        .await
     {
         Ok(resp) => {
             if !view.pql_query.is_empty() {
@@ -2479,6 +2479,7 @@ mod tests {
             disabled: false,
             hardware_uuid: None,
             hardware_serial: None,
+            device: None,
         });
 
         let app = full_admin_router(state.clone());

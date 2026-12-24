@@ -396,59 +396,26 @@ impl Authority {
         group: Uuid7,
         now: Timestamp,
     ) -> Result<super::store::Published, AuthorityError> {
-        let doc_json = serde_json::json!({
-            "schema_version": "1.0.0",
-            "policy": {
-                "id": group.to_string(),
-                "name": "Quarantine Lockdown",
-                "revision": u64::from(u32::MAX),
-                "mode": "enforce",
-                "rule_sets": []
-            },
-            "rule_sets": []
-        })
-        .to_string();
-        let doc = palisade_policy::model::PolicyDocument::from_json(&doc_json)
-            .map_err(|e| AuthorityError(format!("quarantine lockdown policy JSON: {e}")))?;
-        let version = doc.policy.revision.max(1);
-        let policy_id = doc.policy.id;
-        let schema_version = doc.schema_version;
-        let validated = doc
-            .validate()
-            .map_err(|e| AuthorityError(format!("quarantine lockdown policy validation: {e:?}")))?;
-        let mut header = palisade_policy::bundle::Header::new(
-            palisade_policy::bundle::Target {
-                tenant: tenant.0,
-                scope: palisade_policy::bundle::TargetScope::Group(group),
-            },
-            version,
-            now.unix_micros(),
-        );
-        header.schema_version = schema_version;
-        let catalogue = palisade_policy::library::Catalogue::default();
-        let source = palisade_policy::bundle::Source {
-            policy: &validated,
-            catalogue: &catalogue,
-            from: palisade_policy::library::Visibility::Global,
-            sources: palisade_policy::bundle::SourceRevisions {
-                policies: vec![(policy_id, version)],
-                libraries: Vec::new(),
-            },
-            facts: palisade_policy::analysis::Facts::default(),
-            admin: None,
-        };
-        let compiled = palisade_policy::bundle::compile(
-            &source,
-            header,
-            &palisade_policy::bundle::BundleLimits::DEFAULT,
-        )
-        .map_err(|e| AuthorityError(format!("quarantine lockdown compile: {e}")))?;
+        let version = u64::from(u32::MAX);
+        let compiled = fixed_policy(tenant, group, true, version, now)?;
         let envelope = self.sign_policy(&compiled.bytes)?;
         Ok(super::store::Published {
             version,
             bundle_hash: palisade_proto::policy_bundle::content_hash(&compiled.bytes),
             envelope: Arc::from(envelope),
         })
+    }
+
+    /// A bundle with no rules: enforcing, for a quarantined device, or in
+    /// audit mode, for a device whose group has no policy. The caller sets
+    /// its target and version.
+    pub(crate) fn fixed_bundle(
+        &self,
+        tenant: TenantId,
+        quarantine: bool,
+        now: Timestamp,
+    ) -> Result<palisade_policy::bundle::PolicyBundle, AuthorityError> {
+        fixed_policy(tenant, tenant.0, quarantine, 1, now).map(|c| c.bundle)
     }
 
     /// Whether a policy-signing key is loaded in this authority.
@@ -588,6 +555,65 @@ fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, AuthorityError>
 /// Exposes [`leaf_key::generate_pkcs8`] for callers that only import this
 /// module.
 pub use leaf_key::generate_pkcs8;
+
+fn fixed_policy(
+    tenant: TenantId,
+    group: Uuid7,
+    quarantine: bool,
+    version: u64,
+    now: Timestamp,
+) -> Result<palisade_policy::bundle::Compiled, AuthorityError> {
+    let (name, mode) = if quarantine {
+        ("Quarantine Lockdown", "enforce")
+    } else {
+        ("No policy", "audit")
+    };
+    let doc = serde_json::json!({
+        "schema_version": "1.0.0",
+        "policy": {
+            "id": group.to_string(),
+            "name": name,
+            "revision": version,
+            "mode": mode,
+            "rule_sets": []
+        },
+        "rule_sets": []
+    })
+    .to_string();
+    let doc = palisade_policy::model::PolicyDocument::from_json(&doc)
+        .map_err(|e| AuthorityError(format!("built-in policy JSON: {e}")))?;
+    let policy_id = doc.policy.id;
+    let schema_version = doc.schema_version;
+    let validated = doc
+        .validate()
+        .map_err(|e| AuthorityError(format!("built-in policy validation: {e:?}")))?;
+    let mut header = palisade_policy::bundle::Header::new(
+        palisade_policy::bundle::Target {
+            tenant: tenant.0,
+            scope: palisade_policy::bundle::TargetScope::Group(group),
+        },
+        version,
+        now.unix_micros(),
+    );
+    header.schema_version = schema_version;
+    let source = palisade_policy::bundle::Source {
+        policy: &validated,
+        catalogue: &palisade_policy::library::Catalogue::default(),
+        from: palisade_policy::library::Visibility::Global,
+        sources: palisade_policy::bundle::SourceRevisions {
+            policies: vec![(policy_id, version)],
+            libraries: Vec::new(),
+        },
+        facts: palisade_policy::analysis::Facts::default(),
+        admin: None,
+    };
+    palisade_policy::bundle::compile(
+        &source,
+        header,
+        &palisade_policy::bundle::BundleLimits::DEFAULT,
+    )
+    .map_err(|e| AuthorityError(format!("built-in policy compile: {e}")))
+}
 
 #[cfg(test)]
 mod tests {

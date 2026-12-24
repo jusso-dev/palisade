@@ -165,7 +165,7 @@ impl AgentService for Service {
         // Subscribe before reading the current publication so a concurrent publish
         // is either visible here or already queued in the broadcast receiver.
         if let Some((version, hash)) = svc
-            .policy_head(device.tenant, device.group)
+            .policy_head(&device)
             .await
             .map_err(|_| Status::unavailable("policy store unavailable"))?
             && (Some(version) != requested.policy_version
@@ -292,23 +292,14 @@ impl Service {
         let device = self.0.device(cert).await.map_err(|e| {
             grpc_refusal(e, Status::permission_denied("device certificate refused"))
         })?;
-        if device.quarantined {
-            let published = self
-                .0
-                .quarantine_policy(device.tenant, device.group)
-                .ok_or_else(|| Status::not_found("quarantine lockdown policy unavailable"))?;
-            return Ok(Response::new(SignedPolicy {
-                envelope: published.envelope.to_vec(),
-            }));
-        }
-        let envelope = self
+        let published = self
             .0
-            .policy_bytes(device.tenant, device.group, base)
+            .device_bundle(&device, base)
             .await
             .map_err(|_| Status::unavailable("policy store unavailable"))?
             .ok_or_else(|| Status::not_found("no policy published for this group"))?;
         Ok(Response::new(SignedPolicy {
-            envelope: envelope.to_vec(),
+            envelope: published.envelope.to_vec(),
         }))
     }
 }

@@ -993,6 +993,7 @@ mod tests {
             mode,
             disabled: false,
             hardware_serial: None,
+            device: None,
             hardware_uuid: None,
         }
     }

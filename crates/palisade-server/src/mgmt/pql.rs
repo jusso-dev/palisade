@@ -2312,7 +2312,7 @@ fn glob_match_ci(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn resolve_timestamp_literal(lit: &Literal, now_secs: i64) -> Option<i64> {
+pub(crate) fn resolve_timestamp_literal(lit: &Literal, now_secs: i64) -> Option<i64> {
     match lit {
         Literal::RelativeTimeSecs(offset) => Some(now_secs.saturating_add(*offset)),
         Literal::Int(secs) => Some(*secs),

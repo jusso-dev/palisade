@@ -90,6 +90,7 @@ fn computer(state: &MgmtState, id: &str, group: &str, uuid: Option<&str>, serial
         disabled: false,
         hardware_uuid: uuid.map(str::to_owned),
         hardware_serial: serial.map(str::to_owned),
+        device: None,
     });
 }
 

@@ -180,7 +180,7 @@ impl SimulationStore {
 
 /// Generates a deterministic valid UUIDv7 from a namespace and seed string so
 /// managed policy/rule string identifiers compile into canonical policy IDs.
-fn deterministic_uuid7(namespace: &str, seed: &str) -> Uuid7 {
+pub(crate) fn deterministic_uuid7(namespace: &str, seed: &str) -> Uuid7 {
     let mut h = Sha256::new();
     h.update(namespace.as_bytes());
     h.update(b":");
@@ -218,7 +218,7 @@ fn deterministic_uuid7(namespace: &str, seed: &str) -> Uuid7 {
     })
 }
 
-fn map_enforcement_mode(mode: EnforcementMode) -> Mode {
+pub(crate) fn map_enforcement_mode(mode: EnforcementMode) -> Mode {
     match mode {
         EnforcementMode::PassThrough => Mode::Monitor,
         EnforcementMode::Audit => Mode::Audit,
@@ -299,6 +299,26 @@ fn criterion_for_managed_rule(rule: &PolicyRule) -> Result<(Vec<ObjectType>, Mat
     }
 }
 
+/// What the console records about a rule, as far as the policy model takes it.
+fn rule_metadata(rule: &PolicyRule) -> RuleMetadata {
+    use palisade_policy::model::Date;
+    use palisade_policy::model::limits::MAX_TEXT_CHARS;
+    let text = |s: &str, max: usize| {
+        let s: String = s.trim().chars().take(max).collect();
+        (!s.is_empty()).then_some(s)
+    };
+    RuleMetadata::from(Metadata {
+        owner: text(&rule.owner, 128),
+        justification: text(&rule.justification, MAX_TEXT_CHARS),
+        ticket_ref: rule.ticket_ref.as_deref().and_then(|t| text(t, 128)),
+        review_by: rule
+            .review_by
+            .as_deref()
+            .and_then(|d| Date::parse(d.get(..10).unwrap_or(d))),
+        ..Metadata::default()
+    })
+}
+
 /// Compiles a server-managed [`ManagedPolicy`] + [`ManagedPolicyDocument`]
 /// (including any referenced rule groups) into a validated canonical
 /// [`ValidatedPolicy`] ready for `palisade-policy`'s evaluator and tracer.
@@ -363,7 +383,7 @@ pub fn compile_managed_policy(
             priority: None,
             enforcement_override: EnforcementOverride::default(),
             scope: None,
-            metadata: RuleMetadata::default(),
+            metadata: rule_metadata(pr),
         };
         match action_lower.as_str() {
             "allow" => allow_rules.push(canonical_rule),

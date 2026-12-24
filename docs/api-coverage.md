@@ -8,7 +8,7 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 
 | Metric | Value |
 | --- | ---: |
-| Live REST endpoints | 457 |
+| Live REST endpoints | 466 |
 | Covered resource families | 12 / 12 |
 | Mapped console actions | 46 / 46 (100.0%) |
 | RBAC permission catalogue validation | 100% valid |
@@ -19,7 +19,7 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 | # | Family | Slug | Live Endpoints | Mapped Console Actions |
 | ---: | --- | --- | ---: | ---: |
 | 1 | Tenants | `tenants` | 9 | 1 |
-| 2 | Computers | `computers` | 22 | 3 |
+| 2 | Computers | `computers` | 28 | 3 |
 | 3 | Groups | `groups` | 9 | 2 |
 | 4 | Policies, Deployments & Promotions | `policies-deployments-promotions` | 50 | 4 |
 | 5 | Rules, Rule Groups & Categories | `rules-rule-groups-categories` | 21 | 3 |
@@ -29,7 +29,7 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 | 9 | Approvals, Exceptions, Overrides & Maintenance | `approvals-exceptions-overrides-maintenance` | 91 | 5 |
 | 10 | Self-Service, Messages & Branding | `self-service-messages-branding` | 30 | 3 |
 | 11 | Users, Roles, Clients, Webhooks & SCIM | `users-roles-clients-webhooks-scim` | 82 | 7 |
-| 12 | Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports & Jobs | `tasks-settings-health-imports-exports-jobs` | 32 | 6 |
+| 12 | Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports & Jobs | `tasks-settings-health-imports-exports-jobs` | 35 | 6 |
 
 ## Console Page Action to OpenAPI `operationId` Mapping
 
@@ -115,10 +115,16 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `POST` | `/api/v1/tenants/{id}/clone-from-template` | `post_tenants_by_id_clone_from_template` | `tenant.create` | - | Clone groups and settings from a template tenant |
 | `PUT` | `/api/v1/tenants/{id}/support-access` | `put_tenants_by_id_support_access` | `tenant.support_access_manage` (step-up) | - | Configure hosting operator support access dial |
 
-### 2. Computers (22 endpoints)
+### 2. Computers (28 endpoints)
 
 | Method | Path | OpenAPI `operationId` | Permission / Access | Confirm | Summary |
 | --- | --- | --- | --- | --- | --- |
+| `GET` | `/api/v1/computers` | `get_computers` | `computer.view` | - | List computers, optionally filtered with a PQL query |
+| `POST` | `/api/v1/computers/move` | `post_computers_move` | `computer.move_group` | - | Move computers to another group |
+| `GET` | `/api/v1/computers/{id}` | `get_computers_by_id` | `computer.view_details` | - | Get one computer with its device status |
+| `POST` | `/api/v1/computers/{id}/check-in` | `post_computers_by_id_check_in` | `computer.force_checkin` | - | Ask a computer to check in now |
+| `POST` | `/api/v1/computers/{id}/quarantine` | `post_computers_by_id_quarantine` | `computer.set_mode` | - | Put a computer into quarantine, or release it |
+| `POST` | `/api/v1/computers/{id}/retire` | `post_computers_by_id_retire` | `computer.archive` | - | Retire a computer: its certificate is revoked for good |
 | `GET` | `/api/v1/computers/{id}/effective-policy` | `get_computers_by_id_effective_policy` | `computer.view_details` | - | Compute effective policy (RSoP) summary for a computer |
 | `GET` | `/api/v1/osquery/nodes` | `get_osquery_nodes` | `osquery.view` | - | List enrolled osquery companion nodes and their mapped computers |
 | `POST` | `/api/v1/osquery/nodes/{id}/revoke` | `post_osquery_nodes_by_id_revoke` | `osquery.manage` | - | Revoke an osquery node key |
@@ -581,13 +587,16 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `GET` | `/api/v1/integrations/otlp/metrics` | `get_integrations_otlp_metrics` | `integration.view` | - | Inspect the current tenant server OTLP metrics snapshot |
 | `GET` | `/api/v1/integrations/otlp/status` | `get_integrations_otlp_status` | `integration.view` | - | Inspect tenant OTLP exporter queue depth, counters, and last error |
 
-### 12. Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports & Jobs (32 endpoints)
+### 12. Agent Packages, Enrolment, Tasks, Settings, Health, Imports, Exports & Jobs (35 endpoints)
 
 | Method | Path | OpenAPI `operationId` | Permission / Access | Confirm | Summary |
 | --- | --- | --- | --- | --- | --- |
 | `GET` | `/.well-known/security.txt` | `get_well_known_security_txt` | `public` | - | RFC 9116 vulnerability disclosure metadata |
 | `GET` | `/api/v1/about` | `get_about` | `public` | - | Server version, API version, schema version, and features |
 | `GET` | `/api/v1/openapi.json` | `get_openapi_json` | `public` | - | Generated OpenAPI 3.1 specification |
+| `GET` | `/api/v1/enrolment-codes` | `get_enrolment_codes` | `group.manage_enrolment_key` | - | List enrolment codes, without the codes themselves |
+| `POST` | `/api/v1/enrolment-codes` | `post_enrolment_codes` | `group.manage_enrolment_key` | - | Create an enrolment code for a group; the code is shown once |
+| `DELETE` | `/api/v1/enrolment-codes/{hash}` | `delete_enrolment_codes_by_hash` | `group.manage_enrolment_key` | - | Revoke an enrolment code |
 | `GET` | `/api/v1/jobs` | `get_jobs` | `instance.health_view` | - | List background jobs |
 | `POST` | `/api/v1/jobs` | `post_jobs` | `api.use` | - | Enqueue an async background job (202 Accepted) |
 | `GET` | `/api/v1/jobs/{id}` | `get_jobs_by_id` | `api.use` | - | Poll status of an async background job |

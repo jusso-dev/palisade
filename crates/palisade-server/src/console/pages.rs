@@ -1448,8 +1448,19 @@ pub(super) async fn console_event_detail(
             Err(r) => return r,
         };
     let tid = &principal.acting_tenant;
-    let Some(item) = state.events.get(tid, &id, &principal.permissions) else {
-        return not_found(&state, &headers, "event");
+    let item = match state.event_by_id(tid, &id, &principal.permissions).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return not_found(&state, &headers, "event"),
+        Err(e) => {
+            tracing::error!(error = %e, "an event could not be read");
+            return super::console_error(
+                &state,
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Event unavailable",
+                "The event could not be read right now. Try again.",
+            );
+        }
     };
     let event = event_row(&Value::Object(item));
     let host = event.computer.to_ascii_lowercase();
@@ -1521,12 +1532,10 @@ pub(super) async fn console_events_export(
         "none",
         &principal.permissions,
     );
-    let found = match state.events.search(
-        &principal.acting_tenant,
-        &query,
-        &principal.permissions,
-        state.now_secs(),
-    ) {
+    let found = match state
+        .search_events(&principal.acting_tenant, &query, &principal.permissions)
+        .await
+    {
         Ok(r) => r.items,
         Err(e) => {
             return super::console_error(

@@ -64,6 +64,7 @@ mod push;
 mod readiness;
 pub mod repo;
 pub mod store;
+pub(crate) mod tracks;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -210,7 +211,11 @@ pub struct EnrolService {
     updates: std::sync::OnceLock<Arc<crate::update::MemoryUpdateStore>>,
     push_streams: Arc<connectivity::PushRegistry>,
     syslog_output: std::sync::OnceLock<Arc<crate::forward::Forwarder>>,
+    event_sink: std::sync::OnceLock<EventSink>,
 }
+
+/// Told about every newly stored agent event.
+pub(crate) type EventSink = Arc<dyn Fn(TenantId, &palisade_proto::events::Event) + Send + Sync>;
 
 impl std::fmt::Debug for EnrolService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -294,6 +299,7 @@ impl EnrolService {
             updates: std::sync::OnceLock::new(),
             push_streams: Arc::default(),
             syslog_output: std::sync::OnceLock::new(),
+            event_sink: std::sync::OnceLock::new(),
         })
     }
 
@@ -330,6 +336,46 @@ impl EnrolService {
         }
     }
 
+    /// The authority that signs policy.
+    pub(crate) fn authority(&self) -> &Authority {
+        &self.authority
+    }
+
+    /// The Postgres store, if devices are kept there.
+    pub(crate) fn postgres(&self) -> Option<&PgEnrolStore> {
+        match &self.store {
+            DeviceStore::Postgres(pg) => Some(pg),
+            DeviceStore::Local(_) => None,
+        }
+    }
+
+    /// The server's clock.
+    pub(crate) fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    /// Whether `device` holds a push stream to this server.
+    pub(crate) fn push_connected(&self, device: HostId) -> bool {
+        self.push_streams.connected(device)
+    }
+
+    /// The check-in interval agents are given, in seconds.
+    pub(crate) const fn checkin_interval_s(&self) -> u32 {
+        self.settings.checkin_interval_s
+    }
+
+    /// Makes a registration code. Only its hash is kept.
+    pub(crate) fn new_code(&self) -> Result<(code::Code, Sha256Hex), String> {
+        let code = code::generate(code::DEFAULT_LEN).map_err(|e| format!("{e:?}"))?;
+        let hash = self.pepper.hash(&code);
+        Ok((code, hash))
+    }
+
+    /// Tells the connected devices of a group to fetch their policy.
+    pub(crate) fn nudge_policy(&self, tenant: TenantId, group: Uuid7) {
+        let _ = self.policy_nudges.send((tenant, group));
+    }
+
     fn health(&self) -> &health::Store {
         self.health.get_or_init(health::Store::default)
     }
@@ -347,29 +393,41 @@ impl EnrolService {
         )
     }
 
-    async fn policy_head(
+    /// The bundle `device` should run.
+    async fn device_bundle(
         &self,
-        tenant: TenantId,
-        group: Uuid7,
-    ) -> Result<Option<(u64, Sha256Hex)>, crate::db::DbError> {
+        device: &DeviceRecord,
+        base: Option<Sha256Hex>,
+    ) -> Result<Option<Published>, crate::db::DbError> {
+        if let DeviceStore::Postgres(pg) = &self.store {
+            return self.device_policy(pg, device).await;
+        }
+        if device.quarantined {
+            return Ok(self.quarantine_policy(device.tenant, device.group));
+        }
         match self.policy_store() {
-            DeviceStore::Postgres(pg) => pg.policy_head(tenant, group).await,
-            DeviceStore::Local(store) => Ok(store
-                .published(tenant, group)
-                .map(|p| (p.version, p.bundle_hash))),
+            DeviceStore::Postgres(pg) => pg.published(device.tenant, device.group).await,
+            DeviceStore::Local(store) => {
+                Ok(store
+                    .published(device.tenant, device.group)
+                    .map(|published| Published {
+                        envelope: store
+                            .policy_bytes(device.tenant, device.group, base)
+                            .unwrap_or_else(|| Arc::clone(&published.envelope)),
+                        ..published
+                    }))
+            }
         }
     }
 
-    async fn policy_bytes(
+    async fn policy_head(
         &self,
-        tenant: TenantId,
-        group: Uuid7,
-        base: Option<Sha256Hex>,
-    ) -> Result<Option<Arc<[u8]>>, crate::db::DbError> {
-        match self.policy_store() {
-            DeviceStore::Postgres(pg) => Ok(pg.published(tenant, group).await?.map(|p| p.envelope)),
-            DeviceStore::Local(store) => Ok(store.policy_bytes(tenant, group, base)),
-        }
+        device: &DeviceRecord,
+    ) -> Result<Option<(u64, Sha256Hex)>, crate::db::DbError> {
+        Ok(self
+            .device_bundle(device, None)
+            .await?
+            .map(|p| (p.version, p.bundle_hash)))
     }
 
     /// Selects persistent health storage before serving the first check-in.
@@ -388,6 +446,12 @@ impl EnrolService {
     /// `false`, changing nothing, if a forwarder was attached already.
     pub fn set_syslog_output(&self, forwarder: Arc<crate::forward::Forwarder>) -> bool {
         self.syslog_output.set(forwarder).is_ok()
+    }
+
+    /// Calls `sink` with every newly stored agent event. Only the first call
+    /// has an effect.
+    pub(crate) fn set_event_sink(&self, sink: EventSink) {
+        let _ = self.event_sink.set(sink);
     }
 
     /// Enables local hit ingestion. PostgreSQL-backed devices always use durable history.
@@ -1182,7 +1246,7 @@ async fn enrol(
             } else {
                 0
             };
-            store.add_device(enrolled);
+            store.add_device(enrolled.clone());
             count
         }
     };
@@ -1282,7 +1346,7 @@ async fn enrol(
     {
         // Admission has committed. An unavailable optional publication store must
         // not lose the newly issued credential or the registration code use.
-        match svc.policy_head(record.tenant, record.group).await {
+        match svc.policy_head(&enrolled).await {
             Ok(head) => {
                 response.policy_head = head.map(|(version, bundle_hash)| comms::PolicyHead {
                     version,
@@ -1699,7 +1763,8 @@ async fn check_in(
                 smbios,
                 &macs,
                 window,
-                svc.settings.auto_quarantine_duplicates
+                svc.settings.auto_quarantine_duplicates,
+                &report,
             )
             .await
         ) {
@@ -1766,14 +1831,9 @@ async fn check_in(
         quarantined = device.quarantined,
         "check-in"
     );
-    let policy_head = if device.quarantined {
-        svc.quarantine_policy(device.tenant, device.group)
-            .map(|p| (p.version, p.bundle_hash))
-    } else {
-        match svc.policy_head(device.tenant, device.group).await {
-            Ok(head) => head,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
+    let policy_head = match svc.policy_head(&device).await {
+        Ok(head) => head,
+        Err(e) => return store_failure(e).into_response(),
     };
     let (revoked_unlock_nonces, cli_lockout_reset_id, release_command) =
         if let Some(unlock) = svc.unlock.get() {
@@ -2049,19 +2109,13 @@ async fn policy(
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
-    if device.quarantined {
-        return match svc.quarantine_policy(device.tenant, device.group) {
-            Some(published) => binary_response(&published.envelope),
-            None => refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound),
-        };
-    }
     let base = query
         .as_deref()
         .and_then(|q| q.strip_prefix("base="))
         .and_then(|hash| hash.parse().ok());
-    match svc.policy_bytes(device.tenant, device.group, base).await {
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Ok(Some(envelope)) => binary_response(&envelope),
+    match svc.device_bundle(&device, base).await {
+        Err(e) => store_failure(e).into_response(),
+        Ok(Some(published)) => binary_response(&published.envelope),
         Ok(None) => refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound),
     }
 }
@@ -2155,6 +2209,11 @@ async fn ingest_events(
                 .await
             {
                 Ok(Some((ack, new))) => {
+                    if let Some(sink) = svc.event_sink.get() {
+                        for event in batch.events().filter(|e| new.contains(&e.seq)) {
+                            sink(tenant, event);
+                        }
+                    }
                     if let Some(fwd) = forwarder {
                         let fresh: Vec<_> = batch
                             .events()

@@ -303,12 +303,10 @@ async fn exports_create(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let rows = match state.events.search(
-        &principal.acting_tenant,
-        &req.query,
-        &principal.permissions,
-        state.now_secs(),
-    ) {
+    let rows = match state
+        .search_events(&principal.acting_tenant, &req.query, &principal.permissions)
+        .await
+    {
         Ok(r) if r.stats.is_some() => {
             return problem_resp(
                 StatusCode::BAD_REQUEST,
