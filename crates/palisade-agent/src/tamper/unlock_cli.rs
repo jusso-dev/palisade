@@ -193,9 +193,11 @@ pub fn unlock(
     })?
 }
 
-/// Whether `store` currently holds an open, unexpired break-glass session
-/// allowing `op` at `now`. Used by `--deregister-uninstall` so an enrolled
-/// device can only be deregistered after an authorised uninstall unlock.
+/// Whether `store` currently holds what [`unlock`] accepts for `op`: an open,
+/// unexpired break-glass session, or for an uninstall the server's release of
+/// the device, which needs no token. Used by `--deregister-uninstall` so an
+/// enrolled device can only be deregistered after an authorised uninstall
+/// unlock.
 ///
 /// # Errors
 ///
@@ -207,9 +209,12 @@ pub fn has_authorized_session(
 ) -> io::Result<bool> {
     let state = store.load()?;
     let now_us = now.unix_micros();
-    Ok(state
-        .session
-        .is_some_and(|session| session.ops & op.bit() != 0 && session.token.expires > now_us))
+    let released = op == Operation::Uninstall
+        && state.has_valid_unmanaged_release(now_us.max(state.floor), false);
+    Ok(released
+        || state
+            .session
+            .is_some_and(|session| session.ops & op.bit() != 0 && session.token.expires > now_us))
 }
 
 /// Redeems any `#222` break-glass credential (Mechanism A, B, C, or D) for any

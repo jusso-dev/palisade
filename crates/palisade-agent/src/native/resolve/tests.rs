@@ -151,7 +151,12 @@ fn a_publisher_counts_only_when_the_policy_trusts_the_signature() {
     let (identifier, cache) = (Counting::new(), FileCache::default());
     let device = DeviceFiles::new(&files, &identifier, BTreeMap::new(), &cache);
     let publisher = is(Field::SignerPublisher, "Example Ltd");
-    assert!(device.matching(ActionKind::Allow, &publisher).is_empty());
+    assert!(
+        device
+            .matching(ActionKind::Allow, &publisher)
+            .files
+            .is_empty()
+    );
     assert_eq!(identifier.opened(), 1, "only the candidate is opened");
     // Nothing narrows this down, so no file is opened for it.
     let version = Match::Criterion(Criterion::new(
@@ -159,7 +164,12 @@ fn a_publisher_counts_only_when_the_policy_trusts_the_signature() {
         Operator::VersionGe,
         ["1.0"],
     ));
-    assert!(device.matching(ActionKind::Allow, &version).is_empty());
+    assert!(
+        device
+            .matching(ActionKind::Allow, &version)
+            .files
+            .is_empty()
+    );
     assert_eq!(identifier.opened(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -210,6 +220,7 @@ fn a_blocked_program_is_found_by_the_publisher_inside_it() {
         let identifier = Trusting(trusted);
         DeviceFiles::new(&files, &identifier, BTreeMap::new(), &cache)
             .matching(ActionKind::Allow, tree)
+            .files
     };
     let name = {
         let id = Trusting(true)
@@ -224,11 +235,151 @@ fn a_blocked_program_is_found_by_the_publisher_inside_it() {
     let publisher = is(Field::SignerPublisher, &name);
     let found = find(true, &publisher);
     assert_eq!(found.len(), 1);
-    assert!(found[0].signer_root.is_some());
+    assert_eq!(found[0].signer_roots.len(), 1);
     // The same name from a certificate the policy does not trust.
     assert!(find(false, &publisher).is_empty());
     // A catalog could name more signers, so the absence of one is unknown.
     let not_other = Match::Not(Box::new(is(Field::SignerPublisher, "Other Ltd")));
     assert!(find(true, &Match::All(vec![publisher, not_other])).is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Files made from one signed program: each has the content its path names,
+/// and a second signature by another publisher.
+#[derive(Debug)]
+struct Many {
+    signed: FileIdentity,
+    opened: AtomicUsize,
+}
+
+const OTHER: &str = "Second Ltd";
+
+impl Many {
+    fn new() -> Self {
+        let dir = temp("many");
+        let path = dir.join("signed.exe");
+        std::fs::write(&path, timestamped_pe()).unwrap();
+        let tiers = [Tier::Classify, Tier::Hash, Tier::Trust, Tier::Deep]
+            .into_iter()
+            .fold(Tiers::only(Tier::Stat), |t, x| t.union(Tiers::only(x)));
+        let mut signed = Trusting(true)
+            .identify(path.to_str().unwrap(), tiers, &AdminSids::default())
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let palisade_fileid::identity::Field::Computed(signatures) = &mut signed.signatures else {
+            panic!("no signatures")
+        };
+        let mut other = signatures[0].clone();
+        let chain = other.chain.as_mut().unwrap();
+        let named = [chain.leaf.as_mut().unwrap(), &mut chain.certs[0]];
+        for leaf in named {
+            leaf.subject_cn = Some(OTHER.to_owned());
+        }
+        for cert in chain.leaf.iter_mut().chain(&mut chain.pca) {
+            cert.tbs_hash = Some("cd".repeat(32));
+        }
+        signatures.push(other);
+        Self {
+            signed,
+            opened: AtomicUsize::new(0),
+        }
+    }
+
+    fn name(&self) -> String {
+        record_of(&self.signed).leaf_cn.unwrap()
+    }
+}
+
+fn content_of(path: &str) -> String {
+    sha(path.as_bytes())
+}
+
+impl FileIdentifier for Many {
+    fn identify(&self, path: &str, _: Tiers, _: &AdminSids) -> Option<FileIdentity> {
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        if path.contains("broken") {
+            return None;
+        }
+        let mut id = self.signed.clone();
+        if let palisade_fileid::identity::Field::Computed(hashes) = &mut id.hashes {
+            hashes.sha256 = Some(content_of(path));
+        }
+        Some(id)
+    }
+}
+
+#[test]
+fn each_publisher_of_a_file_is_found_with_its_own_certificate() {
+    let many = Many::new();
+    let first = many.name();
+    let summary = IdentitySummary::from_identity(&many.signed);
+    assert_eq!(summary.signer.as_deref(), Some(first.as_str()));
+    assert_eq!(summary.publishers, [OTHER]);
+    let files = inventory(&[(
+        "/apps/dual.exe",
+        IdentitySummary {
+            sha256: Some(content_of("/apps/dual.exe")),
+            ..summary
+        },
+    )]);
+    let roots = |publisher: &str| {
+        let cache = FileCache::default();
+        let device = DeviceFiles::new(&files, &many, BTreeMap::new(), &cache);
+        let tree = is(Field::SignerPublisher, publisher);
+        let found = device.matching(ActionKind::Allow, &tree).files;
+        assert_eq!(found.len(), 1, "{publisher}");
+        found[0].signer_roots.clone()
+    };
+    assert_eq!(roots(OTHER), ["cd".repeat(32)]);
+    let other = roots(&first);
+    assert!(other.len() == 1 && other[0] != "cd".repeat(32));
+}
+
+#[test]
+fn a_rule_with_many_files_gets_them_all_in_the_end() {
+    let many = Many::new();
+    let publisher = many.name();
+    let mut store = MemoryStore::default();
+    let total = MAX_OPENED + 88;
+    for n in 0..=total {
+        let path = if n == 0 {
+            "/apps/broken.exe".to_owned()
+        } else {
+            format!("/apps/{n}.exe")
+        };
+        let mut file_id = [0; 16];
+        file_id[..8].copy_from_slice(&u64::try_from(n).unwrap().to_be_bytes());
+        let key = EntryKey {
+            volume_serial: 1,
+            file_id,
+        };
+        let sha256 = Some(content_of(&path));
+        let mut entry = InvEntry::new(key, path, UtcTime(0), Discovery::InitialScan);
+        entry.stale = false;
+        entry.identity = Some(IdentitySummary {
+            sha256,
+            signer: Some(publisher.clone()),
+            ..IdentitySummary::default()
+        });
+        store.put(entry).unwrap();
+    }
+    let files = InventoryFiles::new(Arc::new(Mutex::new(store)));
+    let cache = FileCache::default();
+    let tree = is(Field::SignerPublisher, &publisher);
+    let round = || {
+        let device = DeviceFiles::new(&files, &many, BTreeMap::new(), &cache);
+        let found = device.matching(ActionKind::Allow, &tree);
+        assert!(!found.capped);
+        let opened = many.opened.swap(0, Ordering::Relaxed);
+        (found.files.len(), device.is_complete(), opened)
+    };
+    let (found, complete, opened) = round();
+    assert!((MAX_OPENED - 1..=MAX_OPENED).contains(&found));
+    assert!(!complete && opened == MAX_OPENED);
+    // The next goes on where this one stopped, and is then done.
+    let (found, complete, opened) = round();
+    assert!(found == total && complete);
+    assert!(opened <= 90, "{opened}");
+    // The file that cannot be read is tried again, and holds nothing up.
+    assert_eq!(round(), (total, true, 1));
 }

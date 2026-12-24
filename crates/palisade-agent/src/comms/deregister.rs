@@ -4,14 +4,18 @@
 //! has redeemed a valid break-glass token (or on an unenrolled device where no
 //! identity exists), the installer invokes `palisade-agent --deregister-uninstall`.
 //!
-//! - On an unenrolled device: returns immediately without network traffic.
-//! - On an enrolled device: verifies that an open, unexpired `Operation::Uninstall`
-//!   session was just recorded in `tamper.state` (preventing unauthorised local
-//!   deregistration), then sends a bounded mTLS `POST /v1/deregister` notice
-//!   with a short [`DEREGISTER_TIMEOUT`].
-//! - When the management server is unreachable or offline: logs/prints a
-//!   best-effort notice and exits cleanly so an authorised offline uninstall is
-//!   never blocked; the server marks the device stale on its normal schedule.
+//! It does three things, in this order ([`uninstall`]):
+//!
+//! 1. It verifies that the uninstall is authorised: an open, unexpired
+//!    `Operation::Uninstall` session was just recorded in `tamper.state`, or
+//!    the server released the device. An unenrolled device needs neither.
+//! 2. It removes the OS-native policy. If that fails the uninstall stops, and
+//!    the device goes on as it was, still registered with the server.
+//! 3. On an enrolled device it sends a bounded mTLS `POST /v1/deregister`
+//!    notice with a short [`DEREGISTER_TIMEOUT`]. When the management server is
+//!    unreachable or offline it prints a best-effort notice and exits cleanly,
+//!    so an authorised offline uninstall is never blocked; the server marks the
+//!    device stale on its normal schedule.
 
 #![forbid(unsafe_code)]
 
@@ -56,11 +60,56 @@ pub enum DeregisterOutcome {
     OfflineOrFailed(String),
 }
 
+/// Whether the uninstall may go on: the device is not enrolled, or `state`
+/// holds an authorisation ([`has_authorized_session`]).
+///
+/// # Errors
+///
+/// Why not. What cannot be read authorises nothing.
+pub fn authorize_uninstall(
+    data_dir: &Path,
+    protector: Box<dyn Protector>,
+    state: &StateStore,
+    now: Timestamp,
+) -> Result<(), String> {
+    let enrolled = IdentityStore::new(data_dir, protector)
+        .load()
+        .map_err(|e| format!("cannot load the device identity: {e}"))?
+        .is_some();
+    let authorized = !enrolled
+        || has_authorized_session(state, Operation::Uninstall, now)
+            .map_err(|e| format!("cannot verify the uninstall authorisation: {e}"))?;
+    if authorized {
+        Ok(())
+    } else {
+        Err("no active authorised uninstall session".to_owned())
+    }
+}
+
+/// Uninstalls in the only safe order. An enforcing policy must not outlive the
+/// agent that manages it, so nothing that cannot be undone happens before it
+/// is gone.
+///
+/// # Errors
+///
+/// Why the uninstall stops: `authorize` or `remove_policy` failed, and
+/// nothing after it ran.
+pub fn uninstall<T>(
+    authorize: impl FnOnce() -> Result<(), String>,
+    remove_policy: impl FnOnce() -> Result<usize, String>,
+    notify: impl FnOnce() -> T,
+) -> Result<T, String> {
+    authorize().map_err(|e| format!("deregistration refused: {e}"))?;
+    remove_policy()
+        .map_err(|e| format!("cannot remove the OS-native policy, so the uninstall stops: {e}"))?;
+    Ok(notify())
+}
+
 /// Sends a best-effort authenticated `POST /v1/deregister` for the enrolled
 /// device in `data_dir`.
 ///
-/// When `state_store` is `Some`, an open, unexpired `Operation::Uninstall`
-/// break-glass session must exist before contacting the server.
+/// When `state_store` is `Some`, it must hold an authorisation for the
+/// uninstall ([`has_authorized_session`]) before the server is contacted.
 pub async fn deregister_best_effort(
     data_dir: &Path,
     protector: Box<dyn Protector>,
@@ -150,81 +199,75 @@ pub fn run_deregister_uninstall() -> std::process::ExitCode {
     use palisade_core::platform::Clock as _;
     use std::process::ExitCode;
 
-    let Ok(data_dir) = super::data_dir(|k| std::env::var(k).ok()) else {
-        return ExitCode::SUCCESS;
+    let stop = |why: &str| {
+        eprintln!("palisade-agent: {why}");
+        ExitCode::FAILURE
     };
+    let data_dir = match super::data_dir(|k| std::env::var(k).ok()) {
+        Ok(dir) => dir,
+        Err(e) => return stop(&format!("cannot determine the data directory: {e}")),
+    };
+    let platform = crate::policy_cache::protect::platform;
     let now_micros = crate::platform::SystemClock.now_utc().0;
     let now = Timestamp::from_unix_micros(now_micros).unwrap_or(Timestamp::MIN);
-    let state_store = match StateStore::in_dir(&data_dir, crate::policy_cache::protect::platform())
-    {
+    let state_store = match StateStore::in_dir(&data_dir, platform()) {
         Ok(store) => store,
-        Err(e) => {
-            eprintln!("palisade-agent: cannot open tamper state for deregistration: {e}");
-            return ExitCode::SUCCESS;
-        }
+        Err(e) => return stop(&format!("cannot open the tamper state: {e}")),
     };
-    let proxy = configured_proxy(&data_dir);
+    let outcome = uninstall(
+        || authorize_uninstall(&data_dir, platform(), &state_store, now),
+        || crate::native::windows::remove_for_uninstall(&data_dir),
+        || notify_server(&data_dir, &state_store, now),
+    );
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(why) => return stop(&why),
+    };
+    restore_eventlog_channels(&data_dir);
+    match outcome {
+        DeregisterOutcome::NotEnrolled => {}
+        DeregisterOutcome::Deregistered => {
+            println!("palisade-agent: device deregistered from management server");
+        }
+        DeregisterOutcome::AlreadyRevoked => {
+            println!("palisade-agent: device was already deregistered on management server");
+        }
+        // The authorisation ran out in the last seconds: the policy is gone
+        // and the uninstall goes on, as when the server cannot be reached.
+        DeregisterOutcome::Unauthorized => {
+            eprintln!(
+                "palisade-agent: best-effort deregistration skipped (the authorisation expired); continuing uninstall"
+            );
+        }
+        DeregisterOutcome::OfflineOrFailed(reason) => {
+            eprintln!(
+                "palisade-agent: best-effort deregistration skipped ({reason}); continuing uninstall"
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(windows)]
+fn notify_server(data_dir: &Path, state: &StateStore, now: Timestamp) -> DeregisterOutcome {
     let no_proxy: Vec<String> = std::env::var("NO_PROXY")
         .or_else(|_| std::env::var("no_proxy"))
         .map(|v| v.split(',').map(str::to_owned).collect())
         .unwrap_or_default();
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("palisade-agent: cannot build deregistration runtime: {e}");
-            return ExitCode::SUCCESS;
-        }
-    };
-    let outcome = rt.block_on(deregister_best_effort(
-        &data_dir,
-        crate::policy_cache::protect::platform(),
-        Some(&state_store),
-        proxy,
-        no_proxy,
-        now,
-        DEREGISTER_TIMEOUT,
-    ));
-    // An enforcing policy must not outlive the agent that manages it. If it
-    // cannot be removed the uninstall stops, while the agent is still there.
-    if outcome != DeregisterOutcome::Unauthorized
-        && let Err(e) = crate::native::windows::remove_for_uninstall(&data_dir)
-    {
-        eprintln!(
-            "palisade-agent: cannot remove the OS-native policy, so the uninstall stops: {e}"
-        );
-        return ExitCode::FAILURE;
-    }
-    match outcome {
-        DeregisterOutcome::NotEnrolled => {
-            restore_eventlog_channels(&data_dir);
-            ExitCode::SUCCESS
-        }
-        DeregisterOutcome::Unauthorized => {
-            eprintln!(
-                "palisade-agent: deregistration refused: no active authorised uninstall session"
-            );
-            ExitCode::FAILURE
-        }
-        DeregisterOutcome::Deregistered => {
-            restore_eventlog_channels(&data_dir);
-            println!("palisade-agent: device deregistered from management server");
-            ExitCode::SUCCESS
-        }
-        DeregisterOutcome::AlreadyRevoked => {
-            restore_eventlog_channels(&data_dir);
-            println!("palisade-agent: device was already deregistered on management server");
-            ExitCode::SUCCESS
-        }
-        DeregisterOutcome::OfflineOrFailed(reason) => {
-            restore_eventlog_channels(&data_dir);
-            eprintln!(
-                "palisade-agent: best-effort deregistration skipped ({reason}); continuing uninstall"
-            );
-            ExitCode::SUCCESS
-        }
+        .build();
+    match runtime {
+        Ok(rt) => rt.block_on(deregister_best_effort(
+            data_dir,
+            crate::policy_cache::protect::platform(),
+            Some(state),
+            configured_proxy(data_dir),
+            no_proxy,
+            now,
+            DEREGISTER_TIMEOUT,
+        )),
+        Err(e) => DeregisterOutcome::OfflineOrFailed(format!("no runtime: {e}")),
     }
 }
 
@@ -282,5 +325,42 @@ fn restore_eventlog_channels(data_dir: &Path) {
         Err(e) => {
             eprintln!("palisade-agent: could not restore pre-install event-log channel state: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// Runs the steps, the first `works` of which succeed, and says which ran.
+    fn steps(works: usize) -> (Result<(), String>, Vec<&'static str>) {
+        let ran = RefCell::new(Vec::new());
+        let step = |name| {
+            ran.borrow_mut().push(name);
+            if ran.borrow().len() > works {
+                Err(format!("{name} failed"))
+            } else {
+                Ok(())
+            }
+        };
+        let result = uninstall(
+            || step("authorize"),
+            || step("remove").map(|()| 1),
+            || step("notify").unwrap_or(()),
+        );
+        (result, ran.into_inner())
+    }
+
+    #[test]
+    fn the_server_hears_of_it_only_once_the_policy_is_gone() {
+        assert_eq!(steps(3), (Ok(()), vec!["authorize", "remove", "notify"]));
+        let (result, ran) = steps(1);
+        assert_eq!(ran, ["authorize", "remove"], "the device stays registered");
+        assert!(result.unwrap_err().contains("the uninstall stops"));
+        let (result, ran) = steps(0);
+        assert_eq!(ran, ["authorize"]);
+        assert!(result.unwrap_err().contains("refused"));
     }
 }

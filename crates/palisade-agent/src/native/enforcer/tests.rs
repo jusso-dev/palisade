@@ -3,7 +3,7 @@ use std::fs;
 
 use palisade_core::codeintegrity::RuleOption;
 use palisade_policy::native::ci::baseline::apply_os_baseline;
-use palisade_policy::native::ci::ir::deterministic_guid;
+use palisade_policy::native::ci::ir::{FileRule, FileRuleKind, deterministic_guid};
 use palisade_policy::native::ci::multi::{
     ActivePolicyBudget, PlanStrategy, PolicyUnit, PolicyUnitKind, PolicyUnitRole,
 };
@@ -56,8 +56,12 @@ impl Rig {
     }
 
     fn signal(&mut self, now: i64, desired: Desired, signals: &Signals) -> Vec<Report> {
+        self.timed(&|| now, desired, signals)
+    }
+
+    fn timed(&mut self, clock: Now<'_>, desired: Desired, signals: &Signals) -> Vec<Report> {
         let starts = &self.starts;
-        self.enforcer.tick(now, desired, signals, &|| {
+        self.enforcer.tick(clock, desired, signals, &|| {
             if starts.get() {
                 Ok(())
             } else {
@@ -99,8 +103,9 @@ fn id(enforcing: bool) -> Guid {
     deterministic_guid(if enforcing { "enforce" } else { "audit" })
 }
 
+/// The policy that allows the files 0 to `content`.
 fn with_content(version: u64, enforcing: bool, content: u64) -> Desired {
-    let mut policy = CiPolicy::new_base(id(enforcing), format!("Content {content}"));
+    let mut policy = CiPolicy::new_base(id(enforcing), "Standard");
     policy.options.insert(RuleOption::EnabledUmci);
     policy.options.insert(RuleOption::EnabledUnsignedPolicy);
     if !enforcing {
@@ -108,6 +113,15 @@ fn with_content(version: u64, enforcing: bool, content: u64) -> Desired {
     }
     mark(&mut policy);
     apply_os_baseline(&mut policy);
+    for n in 0..=content {
+        let mut rule = FileRule::new(format!("ID_ALLOW_A_{n}"), FileRuleKind::Allow);
+        rule.hash = Some(format!("{n:064}"));
+        policy.scenarios[1]
+            .product_signers
+            .file_rules_ref
+            .push(rule.id.clone());
+        policy.file_rules.push(rule);
+    }
     let plan = MultiPolicyPlan {
         strategy: PlanStrategy::SingleBase,
         target: TargetProfile::server_2025(),
@@ -146,9 +160,22 @@ fn with_content(version: u64, enforcing: bool, content: u64) -> Desired {
             enforcing,
             unenforced: Vec::new(),
             notes: Vec::new(),
+            default_deny: vec![ObjectType::Executable],
+            incomplete: false,
+            as_images: BTreeSet::new(),
             digest: format!("{enforcing}-{content}"),
         }),
+        offline: false,
     }))
+}
+
+/// The same while the device has no server.
+fn offline(desired: Desired) -> Desired {
+    let Desired::Policy(mut wanted) = desired else {
+        unreachable!()
+    };
+    wanted.offline = true;
+    Desired::Policy(wanted)
 }
 
 fn deployed(reports: &[Report]) -> bool {
@@ -417,4 +444,299 @@ fn new_files_for_the_same_policy_need_no_new_trial() {
     assert_eq!(rig.phase(), Phase::Proving);
     rig.tick(T0 + soak, with_content(1, true, 2), None);
     assert!(rig.active().is_empty());
+}
+
+/// Bundle 1 with files 0 to 3 is proven, and then allows only 0 and 1.
+fn stricter(rig: &mut Rig) {
+    rig.tick(T0, with_content(1, true, 3), Some(T0));
+    let proven = rig.tick(T0 + 100, with_content(1, true, 3), Some(T0 + 90));
+    assert_eq!(proven, [Report::Proven]);
+}
+
+#[test]
+fn the_same_policy_made_stricter_is_on_trial_again() {
+    let soak = i64::try_from(SOAK).unwrap();
+    let mut rig = Rig::new();
+    stricter(&mut rig);
+    let contact = Some(T0 + 190);
+    assert!(deployed(&rig.tick(
+        T0 + 200,
+        with_content(1, true, 1),
+        contact
+    )));
+    assert_eq!(rig.phase(), Phase::Proving);
+    let reports = rig.tick(T0 + 200 + soak, with_content(1, true, 1), contact);
+    assert!(matches!(&reports[..], [Report::RolledBack { .. }]));
+    assert_eq!(rig.enforcer.deployed().unwrap().digest, "true-3");
+    // What came back can be asked for again: it is there already.
+    let now = T0 + 210 + soak;
+    assert!(rig.tick(now, with_content(1, true, 3), contact).is_empty());
+    assert_eq!(rig.phase(), Phase::Enforcing);
+
+    // A device that was offline before cannot show contact. Then the whole
+    // trial has to pass without another fault.
+    let mut rig = Rig::new();
+    stricter(&mut rig);
+    let wanted = || offline(with_content(1, true, 1));
+    assert!(deployed(&rig.tick(T0 + 200, wanted(), Some(T0 + 90))));
+    assert!(
+        rig.tick(T0 + 199 + soak, wanted(), Some(T0 + 90))
+            .is_empty()
+    );
+    assert_eq!(rig.phase(), Phase::Proving);
+    let reports = rig.tick(T0 + 200 + soak, wanted(), Some(T0 + 90));
+    assert_eq!(reports, [Report::Proven]);
+
+    // One that lost its server under a policy on trial is no such device.
+    let mut rig = Rig::new();
+    rig.tick(T0, with_content(1, true, 3), None);
+    rig.tick(T0 + 60, wanted(), None);
+    let reports = rig.tick(T0 + 60 + soak, wanted(), None);
+    assert!(matches!(&reports[..], [Report::RolledBack { .. }]));
+    assert!(rig.active().is_empty());
+}
+
+#[test]
+fn the_trial_begins_when_the_os_has_the_policy() {
+    let mut rig = Rig::new();
+    let time = Arc::new(std::sync::atomic::AtomicI64::new(T0));
+    let slow = Arc::clone(&time);
+    rig.os.state.lock().unwrap().during_activation = Some(Box::new(move || {
+        slow.store(T0 + 65, std::sync::atomic::Ordering::Relaxed);
+    }));
+    let clock = || time.load(std::sync::atomic::Ordering::Relaxed);
+    let contact = |at| Signals {
+        has_server: true,
+        last_contact: Some(at),
+        ..Signals::default()
+    };
+    rig.timed(&clock, wanted(1, true), &contact(T0));
+    assert_eq!(rig.enforcer.deployed().unwrap().at, T0 + 65);
+    // A minute after the work began, but not after the activation.
+    for at in [T0 + 61, T0 + 124] {
+        assert!(
+            rig.signal(T0 + 130, wanted(1, true), &contact(at))
+                .is_empty()
+        );
+    }
+    let soak = i64::try_from(SOAK).unwrap();
+    assert!(
+        rig.signal(T0 + soak, wanted(1, true), &contact(T0))
+            .is_empty(),
+        "the time to prove itself counts from there too"
+    );
+    let reports = rig.signal(T0 + soak, wanted(1, true), &contact(T0 + 125));
+    assert_eq!(reports, [Report::Proven]);
+}
+
+/// Ends the agent while the OS activates the next policy: its state is the
+/// one that was on disk at that moment.
+fn stop_during_activation(rig: &mut Rig, deploy: impl FnOnce(&mut Rig)) {
+    let (path, kept) = (rig.dir.join("state/state.json"), rig.dir.join("kept.json"));
+    let (from, to) = (path.clone(), kept.clone());
+    rig.os.state.lock().unwrap().during_activation = Some(Box::new(move || {
+        fs::copy(from, to).unwrap();
+    }));
+    deploy(rig);
+    fs::rename(kept, path).unwrap();
+    rig.restart();
+    rig.enforcer.take_reports();
+}
+
+#[test]
+fn a_restart_during_the_activation_still_has_a_trial_and_a_way_back() {
+    let soak = i64::try_from(SOAK).unwrap();
+    // The policy it finds active stops the agent's own program.
+    let mut rig = Rig::new();
+    rig.tick(T0, wanted(1, false), Some(T0));
+    stop_during_activation(&mut rig, |rig| {
+        rig.tick(T0 + 10, wanted(2, true), None);
+    });
+    assert_eq!(rig.active(), [id(true)]);
+    rig.starts.set(false);
+    let reports = rig.tick(T0 + 20, wanted(2, true), None);
+    assert!(
+        matches!(&reports[..], [Report::RolledBack { .. }]),
+        "{reports:?}"
+    );
+    assert_eq!(rig.active(), [id(false)]);
+
+    // One that works is activated again, with a whole trial.
+    let mut rig = Rig::new();
+    rig.tick(T0, wanted(1, false), Some(T0));
+    stop_during_activation(&mut rig, |rig| {
+        rig.tick(T0 + 10, wanted(2, true), None);
+    });
+    assert!(!rig.enforcer.is_settled());
+    assert!(deployed(&rig.tick(T0 + 20, wanted(2, true), None)));
+    assert!(rig.enforcer.is_settled());
+    assert_eq!(
+        (rig.phase(), rig.active()),
+        (Phase::Proving, vec![id(true)])
+    );
+    assert!(rig.tick(T0 + 19 + soak, wanted(2, true), None).is_empty());
+    let reports = rig.tick(T0 + 20 + soak, wanted(2, true), None);
+    assert!(matches!(&reports[..], [Report::RolledBack { .. }]));
+    assert_eq!(rig.active(), [id(false)]);
+
+    // It counts as a start, so an activation that stops the machine ends.
+    let mut rig = Rig::new();
+    for n in 0..MAX_STARTS {
+        stop_during_activation(&mut rig, |rig| {
+            rig.tick(T0 + i64::from(n), wanted(1, true), None);
+        });
+    }
+    let reports = rig.tick(T0 + 10, wanted(1, true), None);
+    assert!(matches!(&reports[..], [Report::RolledBack { reason }] if reason.contains("restarts")));
+    assert!(rig.active().is_empty());
+}
+
+#[test]
+fn an_activation_the_os_says_nothing_about_is_on_trial() {
+    let mut rig = Rig::new();
+    rig.tick(T0, wanted(1, false), Some(T0));
+    rig.os.state.lock().unwrap().silent_after_activation = 1;
+    assert!(rig.tick(T0 + 10, wanted(2, true), None).is_empty());
+    assert_eq!(rig.active(), [id(true)], "the OS did take it");
+    assert_eq!(rig.phase(), Phase::Proving);
+    assert!(rig.enforcer.status().detail.contains("not known"));
+    rig.starts.set(false);
+    let reports = rig.tick(T0 + 15, wanted(2, true), None);
+    assert!(matches!(&reports[..], [Report::RolledBack { .. }]));
+    assert_eq!(rig.active(), [id(false)]);
+}
+
+#[test]
+fn nothing_is_activated_that_cannot_be_recorded() {
+    let mut rig = Rig::new();
+    rig.tick(T0, wanted(1, false), Some(T0));
+    // A folder in its place keeps the state file from being replaced.
+    let state = rig.dir.join("state/state.json");
+    fs::remove_file(&state).unwrap();
+    fs::create_dir_all(state.join("in the way")).unwrap();
+    assert!(rig.tick(T0 + 10, wanted(2, true), None).is_empty());
+    assert_eq!(rig.active(), [id(false)]);
+    assert_eq!(rig.phase(), Phase::Failed);
+    assert!(rig.enforcer.status().detail.contains("cannot be saved"));
+    fs::remove_dir_all(&state).unwrap();
+    assert!(deployed(&rig.tick(T0 + 15, wanted(2, true), None)));
+
+    // A rollback does not wait for the disk, and is recorded later.
+    fs::remove_file(&state).unwrap();
+    fs::create_dir_all(state.join("in the way")).unwrap();
+    rig.starts.set(false);
+    rig.tick(T0 + 20, wanted(2, true), None);
+    assert_eq!(rig.active(), [id(false)]);
+    fs::remove_dir_all(&state).unwrap();
+    rig.tick(T0 + 25, wanted(2, true), None);
+    rig.restart();
+    assert!(rig.enforcer.deployed().is_some_and(|d| !d.enforcing));
+}
+
+#[test]
+fn the_policy_that_stayed_is_looked_after_while_another_is_held_back() {
+    let mut rig = Rig::new();
+    rig.tick(T0, wanted(1, false), Some(T0));
+    rig.starts.set(false);
+    rig.tick(T0 + 10, wanted(2, true), None);
+    assert_eq!(rig.active(), [id(false)]);
+    rig.os.state.lock().unwrap().active.clear();
+    fs::remove_file(rig.os.file(id(false))).unwrap();
+    let reports = rig.tick(T0 + 10 + CHECK_SECS, wanted(2, true), None);
+    assert!(
+        matches!(&reports[..], [Report::Repaired { .. }]),
+        "{reports:?}"
+    );
+    assert_eq!(rig.active(), [id(false)]);
+    assert_eq!(rig.phase(), Phase::Failed, "the other one stays held back");
+
+    // The same when the new policy has no native form at all.
+    fs::remove_file(rig.os.file(id(false))).unwrap();
+    let keep = Desired::Keep("no native form".into());
+    let reports = rig.tick(T0 + 10 + 2 * CHECK_SECS, keep, None);
+    assert!(
+        matches!(&reports[..], [Report::Repaired { .. }]),
+        "{reports:?}"
+    );
+}
+
+#[test]
+fn a_failed_activation_during_a_trial_goes_back_to_the_policy_before_it() {
+    let mut rig = Rig::new();
+    rig.tick(T0, wanted(1, false), Some(T0));
+    rig.tick(T0 + 10, wanted(2, true), None);
+    rig.os.state.lock().unwrap().refuse.push(-1);
+    let reports = rig.tick(T0 + 20, wanted(3, true), None);
+    assert!(
+        matches!(&reports[..], [Report::RolledBack { .. }]),
+        "{reports:?}"
+    );
+    assert_eq!(rig.active(), [id(false)]);
+    let now = rig.enforcer.deployed().unwrap();
+    assert_eq!((now.policy.version, now.enforcing), (1, false));
+}
+
+#[test]
+fn a_new_trial_time_counts_from_the_next_trial() {
+    let mut rig = Rig::new();
+    rig.tick(T0, wanted(1, true), None);
+    rig.enforcer.set_soak_secs(SOAK * 2);
+    let soak = i64::try_from(SOAK).unwrap();
+    let reports = rig.tick(T0 + soak, wanted(1, true), None);
+    assert!(matches!(&reports[..], [Report::RolledBack { .. }]));
+    rig.tick(T0 + soak, wanted(2, true), None);
+    assert!(
+        rig.tick(T0 + 3 * soak - 1, wanted(2, true), None)
+            .is_empty()
+    );
+    let reports = rig.tick(T0 + 3 * soak, wanted(2, true), None);
+    assert!(matches!(&reports[..], [Report::RolledBack { .. }]));
+}
+
+#[test]
+fn an_enforcing_policy_gives_way_to_the_enforcing_one_before_it() {
+    // Both are the same OS policy, and the OS takes no older version of one.
+    let soak = i64::try_from(SOAK).unwrap();
+    let mut rig = Rig::new();
+    rig.tick(T0, wanted(1, true), Some(T0));
+    rig.tick(T0 + 100, wanted(1, true), Some(T0 + 90));
+    let first = fs::read(rig.os.file(id(true))).unwrap();
+    rig.tick(T0 + 200, wanted(2, true), Some(T0 + 190));
+    assert_ne!(fs::read(rig.os.file(id(true))).unwrap(), first);
+    let reports = rig.tick(T0 + 200 + soak, wanted(2, true), Some(T0 + 190));
+    assert!(
+        matches!(&reports[..], [Report::RolledBack { .. }]),
+        "{reports:?}"
+    );
+    assert_eq!(fs::read(rig.os.file(id(true))).unwrap(), first);
+    assert_eq!(rig.enforcer.deployed().unwrap().policy.version, 1);
+
+    // The bad policy goes even if the one before it does not come back at the
+    // first attempt.
+    let mut rig = Rig::new();
+    rig.tick(T0, wanted(1, true), Some(T0));
+    rig.tick(T0 + 100, wanted(1, true), Some(T0 + 90));
+    rig.tick(T0 + 200, wanted(2, true), None);
+    rig.os.state.lock().unwrap().refuse = vec![-1, -1];
+    rig.starts.set(false);
+    assert!(rig.tick(T0 + 210, wanted(2, true), None).is_empty());
+    assert!(rig.active().is_empty());
+    let reports = rig.tick(T0 + 215, wanted(2, true), None);
+    assert!(
+        matches!(&reports[..], [Report::RolledBack { .. }]),
+        "{reports:?}"
+    );
+    assert_eq!(fs::read(rig.os.file(id(true))).unwrap(), first);
+}
+
+#[test]
+fn a_lost_state_does_not_keep_newer_policies_out() {
+    let mut rig = Rig::new();
+    for version in 1..4 {
+        rig.tick(T0, wanted(version, true), None);
+    }
+    fs::remove_file(rig.dir.join("state/state.json")).unwrap();
+    rig.restart();
+    assert!(deployed(&rig.tick(T0 + 10, wanted(4, true), None)));
+    assert_eq!(rig.active(), [id(true)]);
 }

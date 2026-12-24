@@ -503,7 +503,9 @@ pub fn lint_plan(plan: &MultiPolicyPlan, ctx: &LintContext) -> LintReport {
         // kernel scenario uses leaves drivers to the OS and is deliberate.
         let drivers_only = |id: &String| {
             let uses = |s: &crate::native::ci::ir::SigningScenario| {
-                s.product_signers.file_rules_ref.contains(id)
+                [&s.product_signers, &s.test_signers, &s.test_signing_signers]
+                    .iter()
+                    .any(|set| set.file_rules_ref.contains(id))
             };
             pol.scenarios.iter().any(uses)
                 && pol
@@ -1609,5 +1611,35 @@ mod tests {
         assert!(report.has_code("NAT108"));
         assert!(report.has_code("NAT117"));
         assert!(report.has_code("NAT203"));
+    }
+
+    /// An allow of everything is deliberate only where the kernel scenario
+    /// alone uses it, in any of its signer sets.
+    #[test]
+    fn an_allow_of_everything_for_user_mode_is_found_in_every_signer_set() {
+        type Set = fn(&mut crate::native::ci::ir::SigningScenario) -> &mut Vec<String>;
+        let user: [Set; 3] = [
+            |s| &mut s.product_signers.file_rules_ref,
+            |s| &mut s.test_signers.file_rules_ref,
+            |s| &mut s.test_signing_signers.file_rules_ref,
+        ];
+        let found = |set: Option<Set>| {
+            let mut plan = plan_from(vec![healthy_base_unit()], TargetProfile::win11_24h2(), 1);
+            let policy = &mut plan.units[0].policy;
+            let mut all = FileRule::new("ID_ALLOW_ALL", FileRuleKind::Allow);
+            all.file_name = Some("*".to_owned());
+            let kernel = &mut policy.scenarios[0].product_signers.file_rules_ref;
+            kernel.push(all.id.clone());
+            if let Some(set) = set {
+                set(&mut policy.scenarios[1]).push(all.id.clone());
+            }
+            policy.file_rules.push(all);
+            let report = lint_plan(&plan, &LintContext::default());
+            report.findings.iter().any(|f| f.code == "NAT009")
+        };
+        assert!(!found(None));
+        for set in user {
+            assert!(found(Some(set)));
+        }
     }
 }

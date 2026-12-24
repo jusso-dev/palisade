@@ -3,7 +3,9 @@
 //! The inventory knows every program on the device by the hash of its content
 //! and by its trusted publisher, so finding candidates reads no file. Only a
 //! candidate is opened, to get its certificate chain or to test the rule's
-//! other conditions, and the result is kept, across restarts too.
+//! other conditions, and the result is kept, across restarts too. One
+//! compilation opens a limited number of files; the next goes on with the
+//! rest ([`FileResolver::is_complete`]).
 //!
 //! A rule is tested exactly as the agent's own engine tests it, on facts from
 //! the same bridge ([`crate::facts::from_identity`]). A signature therefore
@@ -13,7 +15,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -23,7 +25,7 @@ use palisade_fileid::fsctx::AdminSids;
 use palisade_fileid::identity::{FileIdentity, SignatureSummary, Tier, Tiers};
 use palisade_policy::condition::CompiledMatch;
 use palisade_policy::context::EvaluationContext;
-use palisade_policy::facts::{ObjectFacts, PathVariables};
+use palisade_policy::facts::{ObjectFacts, PathVariables, SignerFact};
 use palisade_policy::model::{ActionKind, CaseSensitivityFamily, Field, Match, Operator};
 use palisade_policy::native::ci::translate::{
     FileIdentityRecord, SignatureKeyAlgorithm, parse_flexible_version,
@@ -33,13 +35,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::inventory::entry::IdentitySummary;
 use crate::inventory::files::InventoryFiles;
-use crate::native::compile::{FileResolver, MatchedFile};
+use crate::native::compile::{FileResolver, MatchedFile, Matches};
 use crate::telemetry::eval::FileIdentifier;
 
 /// The most files opened for one compilation. The rest wait for the next.
 const MAX_OPENED: usize = 512;
 /// The most identities kept.
 const MAX_KEPT: usize = 8_192;
+/// The most files the OS stopped that are remembered.
+const MAX_STOPPED: usize = 512;
+/// The most files one rule becomes hashes of.
+const MAX_MATCHES: usize = 8_192;
 
 /// The largest RSA key, in bits, the OS takes in a signer rule.
 const MAX_SIGNER_BITS: u32 = 4_096;
@@ -97,15 +103,14 @@ fn signature_of(id: &FileIdentity) -> Option<&SignatureSummary> {
     list.iter().find(|s| s.trusted).or_else(|| list.first())
 }
 
-/// The certificate a signer rule for the file is anchored to: the highest one
-/// in the file, or the signer's own if it stands alone. `None` if the OS has
-/// no signer rule for the signature, or nothing vouches for it.
-fn signer_root(id: &FileIdentity, record: &FileIdentityRecord) -> Option<String> {
-    let signature = signature_of(id).filter(|s| s.trusted && s.os_ci_compatible)?;
-    let usable = matches!(
-        record.key_algorithm,
-        Some(SignatureKeyAlgorithm::Rsa { bits }) if bits <= MAX_SIGNER_BITS
-    );
+/// The certificate a signer rule for `signature` is anchored to: the highest
+/// one in the file, or the signer's own if it stands alone. `None` if the OS
+/// has no signer rule for the signature, or nothing vouches for it.
+fn signer_root(signature: &SignatureSummary) -> Option<String> {
+    let usable = signature.trusted
+        && signature.os_ci_compatible
+        && matches!(signature.key_alg, Some(KeyAlgorithm::Rsa))
+        && signature.key_bits.is_some_and(|b| b <= MAX_SIGNER_BITS);
     let chain = signature.chain.as_ref().filter(|_| usable)?;
     chain
         .pca
@@ -116,33 +121,57 @@ fn signer_root(id: &FileIdentity, record: &FileIdentityRecord) -> Option<String>
 
 struct Kept {
     record: FileIdentityRecord,
-    root: Option<String>,
     facts: ObjectFacts,
     /// The facts with the signers inside the file, when it is not known
     /// whether a catalog names more.
     embedded: Option<ObjectFacts>,
+    /// The signers a signer rule can name, and what it is anchored to.
+    signers: Vec<(SignerFact, String)>,
 }
 
 impl Kept {
     fn new(id: &FileIdentity, record: FileIdentityRecord) -> Self {
         let facts = crate::facts::from_identity(id, &VolumeMap::default()).facts;
-        let embedded = facts
-            .signers
-            .is_none()
-            .then(|| crate::facts::embedded_signers(id))
+        let inside = crate::facts::embedded_signers(id);
+        let signers = id
+            .signatures
+            .computed()
+            .into_iter()
             .flatten()
-            .map(|signers| {
-                let mut facts = facts.clone();
-                facts.signers = Some(signers);
-                facts
-            });
+            .zip(inside.iter().flatten())
+            .filter_map(|(signature, fact)| Some((fact.clone(), signer_root(signature)?)))
+            .collect();
+        let embedded = inside
+            .filter(|_| facts.signers.is_none())
+            .map(|signers| with_signers(&facts, signers));
         Self {
-            root: signer_root(id, &record),
             record,
             facts,
             embedded,
+            signers,
         }
     }
+
+    /// The file for a rule that `matches` it. A file can carry signatures of
+    /// several publishers, and only those the rule means count for it.
+    fn matched(&self, matches: impl Fn(&ObjectFacts) -> bool) -> MatchedFile {
+        let roots: BTreeSet<_> = self
+            .signers
+            .iter()
+            .filter(|(signer, _)| matches(&with_signers(&self.facts, vec![signer.clone()])))
+            .map(|(_, root)| root.clone())
+            .collect();
+        MatchedFile {
+            record: self.record.clone(),
+            signer_roots: roots.into_iter().collect(),
+        }
+    }
+}
+
+fn with_signers(facts: &ObjectFacts, signers: Vec<SignerFact>) -> ObjectFacts {
+    let mut facts = facts.clone();
+    facts.signers = Some(signers);
+    facts
 }
 
 /// Whether `tree` asks only for signers that are there, never for the absence
@@ -174,6 +203,15 @@ struct Saved {
     matches: BTreeMap<String, Vec<MatchedFile>>,
 }
 
+/// The files a condition tree was tested on, by content, so that the next
+/// compilation goes on with the others.
+#[derive(Default)]
+struct Tested {
+    done: BTreeSet<String>,
+    /// They could not be read. They are tried again when nothing else waits.
+    failed: BTreeSet<String>,
+}
+
 /// The size and time of a file, which change when it is written.
 type Stamp = (u64, Option<std::time::SystemTime>);
 
@@ -190,8 +228,11 @@ struct Cached {
     changed: bool,
     /// Identities under the current policy, by content.
     open: BTreeMap<String, Arc<Kept>>,
-    /// What a stopped file held when it was last read.
-    read: BTreeMap<String, (Stamp, String)>,
+    /// What a stopped file held when it was last read. `None` if it could not
+    /// be identified.
+    read: BTreeMap<String, (Stamp, Option<String>)>,
+    /// What each condition tree was tested on under the current policy.
+    tested: BTreeMap<String, Tested>,
 }
 
 impl std::fmt::Debug for FileCache {
@@ -231,6 +272,7 @@ impl FileCache {
             c.saved.bundle = bundle.map(str::to_owned);
             c.saved.matches.clear();
             c.open.clear();
+            c.tested.clear();
             c.changed = true;
         }
     }
@@ -240,9 +282,14 @@ impl FileCache {
     pub fn saw(&self, path: String) -> bool {
         let mut c = self.lock();
         if c.saved.stopped.contains(&path) {
-            return false;
+            // One that could not be read is worth another look.
+            let failed = matches!(c.read.get(&path), Some((_, None)));
+            if failed {
+                c.read.remove(&path);
+            }
+            return failed;
         }
-        if c.saved.stopped.len() >= MAX_OPENED {
+        if c.saved.stopped.len() >= MAX_STOPPED {
             let oldest = c.saved.stopped.remove(0);
             c.read.remove(&oldest);
         }
@@ -275,11 +322,27 @@ pub struct DeviceFiles<'a> {
     identifier: &'a dyn FileIdentifier,
     cases: BTreeMap<CaseSensitivityFamily, bool>,
     cache: &'a FileCache,
-    opened: Mutex<usize>,
+    work: Mutex<Work>,
     /// Where each content is, read from the inventory once.
     paths: OnceLock<BTreeMap<String, String>>,
     /// The files the OS stopped, read once.
     stopped: OnceLock<Vec<Arc<Kept>>>,
+}
+
+/// What this compilation has done so far.
+#[derive(Default)]
+struct Work {
+    opened: usize,
+    /// Files were left for the next one.
+    more: bool,
+}
+
+/// Why a file has no identity.
+enum Unread {
+    /// This compilation opened enough files.
+    Later,
+    /// It is gone, or not the file it was, or cannot be read.
+    Failed,
 }
 
 impl std::fmt::Debug for DeviceFiles<'_> {
@@ -303,35 +366,45 @@ impl<'a> DeviceFiles<'a> {
             identifier,
             cases,
             cache,
-            opened: Mutex::new(0),
+            work: Mutex::default(),
             paths: OnceLock::new(),
             stopped: OnceLock::new(),
         }
     }
 
+    fn work(&self) -> std::sync::MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The file at `path`, whose content should have the hash `expected`.
-    fn open(&self, path: &str, expected: Option<&str>) -> Option<Arc<Kept>> {
+    fn open(&self, path: &str, expected: Option<&str>) -> Result<Arc<Kept>, Unread> {
         if let Some(kept) = expected.and_then(|h| self.cache.lock().open.get(h).cloned()) {
-            return Some(kept);
+            return Ok(kept);
         }
         {
-            let mut opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
-            if *opened >= MAX_OPENED {
-                return None;
+            let mut work = self.work();
+            if work.opened >= MAX_OPENED {
+                work.more = true;
+                return Err(Unread::Later);
             }
-            *opened += 1;
+            work.opened += 1;
         }
         let tiers = [Tier::Classify, Tier::Hash, Tier::Trust, Tier::Deep]
             .into_iter()
             .fold(Tiers::only(Tier::Stat), |t, x| t.union(Tiers::only(x)));
         let id = self
             .identifier
-            .identify(path, tiers, &AdminSids::default())?;
+            .identify(path, tiers, &AdminSids::default())
+            .ok_or(Unread::Failed)?;
         let record = record_of(&id);
-        let sha256 = record.flat_sha256.as_ref()?.to_ascii_lowercase();
+        let sha256 = record
+            .flat_sha256
+            .as_ref()
+            .ok_or(Unread::Failed)?
+            .to_ascii_lowercase();
         // The file changed since the inventory read it.
         if expected.is_some_and(|h| h != sha256) {
-            return None;
+            return Err(Unread::Failed);
         }
         let kept = Arc::new(Kept::new(&id, record));
         let mut cache = self.cache.lock();
@@ -339,7 +412,7 @@ impl<'a> DeviceFiles<'a> {
             cache.open.clear();
         }
         cache.open.insert(sha256, Arc::clone(&kept));
-        Some(kept)
+        Ok(kept)
     }
 
     /// Files the OS stopped that are still there. One that did not change is
@@ -360,17 +433,64 @@ impl<'a> DeviceFiles<'a> {
                     .get(&path)
                     .filter(|(s, _)| *s == stamp)
                     .map(|(_, sha256)| sha256.clone());
-                let Some(kept) = self.open(&path, known.as_deref()) else {
+                if known == Some(None) {
                     continue;
-                };
-                if let Some(sha256) = &kept.record.flat_sha256 {
-                    let entry = (stamp, sha256.to_ascii_lowercase());
-                    self.cache.lock().read.insert(path, entry);
                 }
-                out.push(kept);
+                let read = match self.open(&path, known.flatten().as_deref()) {
+                    Ok(kept) => {
+                        let sha256 = kept.record.flat_sha256.as_ref();
+                        let sha256 = sha256.map(|h| h.to_ascii_lowercase());
+                        out.push(kept);
+                        sha256
+                    }
+                    Err(Unread::Failed) => None,
+                    Err(Unread::Later) => break,
+                };
+                self.cache.lock().read.insert(path, (stamp, read));
             }
             out
         })
+    }
+
+    /// The inventory's files that `hint` says may match and that the tree
+    /// `key` was not tested on yet, as far as this compilation gets.
+    fn untested(&self, key: &str, hint: &Hint) -> Vec<Arc<Kept>> {
+        let mut out = Vec::new();
+        for again in [false, true] {
+            // One more than fits, to learn that there are more. Files that
+            // failed before are no reason for another round.
+            let left = MAX_OPENED.saturating_sub(self.work().opened);
+            let most = if again { left } else { left + 1 };
+            let candidates = {
+                let cache = self.cache.lock();
+                let tested = cache.tested.get(key);
+                self.inventory.candidates(most, |s| {
+                    let Some(sha256) = s.sha256.as_deref().map(str::to_ascii_lowercase) else {
+                        return false;
+                    };
+                    let failed = tested.is_some_and(|t| t.failed.contains(&sha256));
+                    let done = tested.is_some_and(|t| t.done.contains(&sha256));
+                    failed == again && !done && hint.may_match(s)
+                })
+            };
+            for (path, sha256) in candidates {
+                let opened = self.open(&path, Some(&sha256));
+                let mut cache = self.cache.lock();
+                let tested = cache.tested.entry(key.to_owned()).or_default();
+                match opened {
+                    Ok(kept) => {
+                        tested.failed.remove(&sha256);
+                        tested.done.insert(sha256);
+                        out.push(kept);
+                    }
+                    Err(Unread::Failed) => {
+                        tested.failed.insert(sha256);
+                    }
+                    Err(Unread::Later) => break,
+                }
+            }
+        }
+        out
     }
 }
 
@@ -382,7 +502,7 @@ impl FileResolver for DeviceFiles<'_> {
         let paths = self.paths.get_or_init(|| self.inventory.content_paths());
         let kept = paths
             .get(sha256)
-            .and_then(|path| self.open(path, Some(sha256)))
+            .and_then(|path| self.open(path, Some(sha256)).ok())
             .or_else(|| {
                 let found = |k: &&Arc<Kept>| {
                     let content = k.record.flat_sha256.as_deref();
@@ -402,12 +522,12 @@ impl FileResolver for DeviceFiles<'_> {
         Some(kept.record.clone())
     }
 
-    fn matching(&self, action: ActionKind, tree: &Match) -> Vec<MatchedFile> {
+    fn matching(&self, action: ActionKind, tree: &Match) -> Matches {
         let Ok(compiled) = CompiledMatch::compile_with_case_defaults(tree, &self.cases) else {
-            return Vec::new();
+            return Matches::default();
         };
         let Some(hint) = Hint::of(tree) else {
-            return Vec::new();
+            return Matches::default();
         };
         let variables = PathVariables::default();
         let context = EvaluationContext::default();
@@ -416,44 +536,46 @@ impl FileResolver for DeviceFiles<'_> {
             variables: &variables,
             context: &context,
         };
+        let matches = |facts: &ObjectFacts| compiled.eval(facts, &eval).matches();
         let presence = asks_for_presence(tree, false);
-        let matches = |k: &Kept| {
-            let embedded = k.embedded.as_ref().filter(|_| presence);
-            compiled.eval(embedded.unwrap_or(&k.facts), &eval).matches()
-        };
-        let candidates = self.inventory.candidates(MAX_OPENED, |s| hint.may_match(s));
-        // Collected before the cache is locked, since opening a file locks it.
-        let found: Vec<_> = candidates
-            .into_iter()
-            .filter_map(|(path, sha256)| self.open(&path, Some(&sha256)))
-            .chain(self.stopped().iter().cloned())
-            .filter(|k| matches(k))
-            .map(|k| MatchedFile {
-                record: k.record.clone(),
-                signer_root: k.root.clone(),
-            })
-            .collect();
-
-        // A file matched before still counts when it is gone: the rule means
-        // every file like it, and the next one may be on its way.
         let key = format!(
             "{action:?} {}",
             serde_json::to_string(tree).unwrap_or_default()
         );
+        // What the OS stopped first: someone is waiting for it.
+        let mut files = self.stopped().to_vec();
+        files.extend(self.untested(&key, &hint));
+        let found = files.iter().filter(|k| {
+            let embedded = k.embedded.as_ref().filter(|_| presence);
+            matches(embedded.unwrap_or(&k.facts))
+        });
+
+        // A file matched before still counts when it is gone: the rule means
+        // every file like it, and the next one may be on its way.
         let mut cache = self.cache.lock();
         let known = cache.saved.matches.entry(key).or_default();
         let before = known.len();
+        let mut contents: BTreeSet<_> =
+            known.iter().map(|k| k.record.flat_sha256.clone()).collect();
+        let mut capped = false;
         for file in found {
-            let new = !known
-                .iter()
-                .any(|k| k.record.flat_sha256 == file.record.flat_sha256);
-            if new && known.len() < MAX_OPENED {
-                known.push(file);
+            if contents.contains(&file.record.flat_sha256) {
+                continue;
             }
+            if known.len() >= MAX_MATCHES {
+                capped = true;
+                break;
+            }
+            contents.insert(file.record.flat_sha256.clone());
+            known.push(file.matched(matches));
         }
-        let out = known.clone();
-        cache.changed |= out.len() != before;
-        out
+        let files = known.clone();
+        cache.changed |= files.len() != before;
+        Matches { files, capped }
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.work().more
     }
 }
 
@@ -490,18 +612,23 @@ impl Hint {
     }
 
     fn may_match(&self, s: &IdentitySummary) -> bool {
+        if self.field == Field::SignerPublisher {
+            // A file can carry signatures of several publishers.
+            return s.signer.iter().chain(&s.publishers).any(|p| self.has(p));
+        }
         let fact = match self.field {
-            Field::SignerPublisher => &s.signer,
             Field::MetaProductName => &s.product,
             Field::MetaOriginalFilename => &s.original_name,
             _ => &s.authenticode_sha256,
         };
-        // Folded more loosely than the engine does, which only means a file
-        // is opened to find that it does not match.
-        fact.as_deref().is_some_and(|f| {
-            let f = f.to_lowercase();
-            self.values.iter().any(|v| v.to_lowercase() == f)
-        })
+        fact.as_deref().is_some_and(|f| self.has(f))
+    }
+
+    /// Folded more loosely than the engine does, which only means a file is
+    /// opened to find that it does not match.
+    fn has(&self, fact: &str) -> bool {
+        let fact = fact.to_lowercase();
+        self.values.iter().any(|v| v.to_lowercase() == fact)
     }
 }
 
