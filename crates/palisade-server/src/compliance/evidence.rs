@@ -2419,7 +2419,7 @@ impl EvidenceStore {
     }
 
     /// One unexpired pack with its bytes, while there is no database. See
-    /// [`load_pack`].
+    /// `load_pack`.
     #[must_use]
     pub fn get(
         &self,

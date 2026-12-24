@@ -8,7 +8,7 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 
 | Metric | Value |
 | --- | ---: |
-| Live REST endpoints | 466 |
+| Live REST endpoints | 467 |
 | Covered resource families | 12 / 12 |
 | Mapped console actions | 46 / 46 (100.0%) |
 | RBAC permission catalogue validation | 100% valid |
@@ -19,7 +19,7 @@ This document maps every live management-plane REST endpoint in `ROUTE_SPECS` ac
 | # | Family | Slug | Live Endpoints | Mapped Console Actions |
 | ---: | --- | --- | ---: | ---: |
 | 1 | Tenants | `tenants` | 9 | 1 |
-| 2 | Computers | `computers` | 28 | 3 |
+| 2 | Computers | `computers` | 29 | 3 |
 | 3 | Groups | `groups` | 9 | 2 |
 | 4 | Policies, Deployments & Promotions | `policies-deployments-promotions` | 50 | 4 |
 | 5 | Rules, Rule Groups & Categories | `rules-rule-groups-categories` | 21 | 3 |
@@ -115,7 +115,7 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `POST` | `/api/v1/tenants/{id}/clone-from-template` | `post_tenants_by_id_clone_from_template` | `tenant.create` | - | Clone groups and settings from a template tenant |
 | `PUT` | `/api/v1/tenants/{id}/support-access` | `put_tenants_by_id_support_access` | `tenant.support_access_manage` (step-up) | - | Configure hosting operator support access dial |
 
-### 2. Computers (28 endpoints)
+### 2. Computers (29 endpoints)
 
 | Method | Path | OpenAPI `operationId` | Permission / Access | Confirm | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -125,6 +125,7 @@ Destructive operations marked **Yes** below enforce RFC 7240 `Prefer: confirm` (
 | `POST` | `/api/v1/computers/{id}/check-in` | `post_computers_by_id_check_in` | `computer.force_checkin` | - | Ask a computer to check in now |
 | `POST` | `/api/v1/computers/{id}/quarantine` | `post_computers_by_id_quarantine` | `computer.set_mode` | - | Put a computer into quarantine, or release it |
 | `POST` | `/api/v1/computers/{id}/retire` | `post_computers_by_id_retire` | `computer.archive` | - | Retire a computer: its certificate is revoked for good |
+| `POST` | `/api/v1/computers/{id}/unlock-token` | `post_computers_by_id_unlock_token` | `computer.uninstall_token` | - | Issue a single-use token to stop, upgrade or remove a computer's agent |
 | `GET` | `/api/v1/computers/{id}/effective-policy` | `get_computers_by_id_effective_policy` | `computer.view_details` | - | Compute effective policy (RSoP) summary for a computer |
 | `GET` | `/api/v1/osquery/nodes` | `get_osquery_nodes` | `osquery.view` | - | List enrolled osquery companion nodes and their mapped computers |
 | `POST` | `/api/v1/osquery/nodes/{id}/revoke` | `post_osquery_nodes_by_id_revoke` | `osquery.manage` | - | Revoke an osquery node key |

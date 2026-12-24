@@ -50,6 +50,10 @@ pub fn router() -> Router<MgmtState> {
             post(computers_quarantine),
         )
         .route("/api/v1/computers/{id}/retire", post(computers_retire))
+        .route(
+            "/api/v1/computers/{id}/unlock-token",
+            post(computers_unlock_token),
+        )
 }
 
 fn unavailable(e: &DbError) -> Response {
@@ -755,6 +759,118 @@ struct Quarantine {
 #[serde(deny_unknown_fields)]
 struct Retire {
     reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockToken {
+    /// Names from [`palisade_proto::pki::unlock::Operation::label`].
+    operations: Vec<String>,
+    reason: String,
+    #[serde(default)]
+    ticket_ref: Option<String>,
+    #[serde(default)]
+    valid_minutes: Option<u32>,
+}
+
+/// Signs a single-use token that lets an administrator of the computer stop,
+/// upgrade or remove its agent.
+async fn computers_unlock_token(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    use crate::unlock::{IssueOutcome, IssueTokenRequest, UnlockError};
+    use palisade_proto::pki::unlock::{Operation, Operations};
+
+    let (principal, tenant, device, computer) =
+        match target(&state, &headers, "computer.uninstall_token", &id).await {
+            Ok(t) => t,
+            Err(r) => return *r,
+        };
+    let req: UnlockToken = match decode_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let ops: Option<Vec<_>> = req
+        .operations
+        .iter()
+        .map(|label| Operation::from_label(label))
+        .collect();
+    let Some(ops) = ops.and_then(|ops| Operations::new(&ops)) else {
+        return invalid("operations must name at least one of: stop, uninstall, downgrade");
+    };
+    let person = state.api_auth.person_behind(&principal.id);
+    let Some(issuer) = crate::unlock::person_id(tenant, &person) else {
+        return invalid("an unlock token needs a person who issues it");
+    };
+    let Some(unlock) = state.fleet.get().and_then(|l| l.service.unlock()) else {
+        return problem_resp(
+            StatusCode::CONFLICT,
+            "unlock-not-configured",
+            "Unlock tokens are not configured",
+            "This server has no enrol.unlock_key_file, so it cannot sign unlock tokens.",
+        );
+    };
+    let issued = unlock
+        .issue_token(IssueTokenRequest {
+            tenant,
+            device,
+            issuer,
+            ops,
+            reason: req.reason.clone(),
+            ticket: req.ticket_ref.clone(),
+            lifetime_secs: req.valid_minutes.map(|m| u64::from(m) * 60),
+            single_use: true,
+        })
+        .await;
+    let issued = match issued {
+        Ok(IssueOutcome::Issued(t)) => t,
+        Ok(IssueOutcome::PendingApproval(_)) => {
+            return problem_resp(
+                StatusCode::CONFLICT,
+                "approval-needed",
+                "Approval needed",
+                "A second administrator has to approve this token.",
+            );
+        }
+        Err(e @ (UnlockError::InvalidRequest(_) | UnlockError::TicketRequired)) => {
+            return invalid(e.to_string());
+        }
+        Err(e) => return unavailable(&DbError(e.to_string())),
+    };
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "computer.uninstall_token",
+        AuditCategory::Group,
+        AuditOutcome::Success,
+        AuditSeverity::Warning,
+        "computer",
+        &id,
+        &computer.hostname,
+        None,
+        Some(json!({
+            "token_id": issued.record.id.to_string(),
+            "operations": req.operations,
+            "expires_at": issued.record.expires.to_string(),
+        })),
+        Some(req.reason),
+        req.ticket_ref,
+    )
+    .await;
+    (
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "id": issued.record.id.to_string(),
+            "token": issued.token.expose(),
+            "expires_at": issued.record.expires.to_string(),
+        })),
+    )
+        .into_response()
 }
 
 async fn computers_quarantine(

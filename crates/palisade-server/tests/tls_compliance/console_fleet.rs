@@ -7,6 +7,8 @@ use axum::http::StatusCode;
 use palisade_policy::bundle::{PolicyBundle, TargetScope};
 use palisade_policy::model::Mode;
 use palisade_proto::events::Sha256Hex;
+use palisade_proto::pki::unlock::{UnlockToken, crockford};
+use palisade_proto::pki::{SkewTolerance, TrustAnchor};
 use palisade_proto::secrets::envelope::{KekId, SoftwareKekProvider};
 use palisade_server::config::ListenerKind;
 use palisade_server::db::Database;
@@ -524,6 +526,36 @@ async fn what_the_console_says_reaches_enrolled_devices() {
     live.stop().await;
     let live = site.start().await;
     assert_eq!(site.checkin(&device).await, (200, running));
+
+    // An unlock token from the console is one this agent accepts, and no other.
+    let path = format!("/api/v1/computers/{}/unlock-token", device.id.0);
+    let request = json!({"operations": ["uninstall"], "reason": "Decommissioned"});
+    let (status, issued) = site.console(&live, "POST", &path, request).await;
+    assert_eq!(status, 201, "{issued}");
+    let bytes = crockford::decode(issued["token"].as_str().unwrap()).unwrap();
+    let token = UnlockToken::decode(&bytes).unwrap();
+    let authority = &live.stack.authority;
+    let mut anchor =
+        TrustAnchor::new(authority.root_key().clone(), SkewTolerance::DEFAULT).unwrap();
+    let trust = anchor
+        .accept(&authority.trust_set(), SystemClock.now())
+        .unwrap();
+    let accepts = |device| {
+        token
+            .verify(
+                trust,
+                device,
+                site.keys.tenant,
+                SystemClock.now(),
+                SkewTolerance::DEFAULT,
+            )
+            .map(|claims| claims.ops.contains(Operation::Uninstall))
+    };
+    assert_eq!(accepts(device.id), Ok(true));
+    assert!(accepts(HostId(site.keys.tenant.0)).is_err());
+    let request = json!({"operations": ["everything"], "reason": "Test"});
+    let (status, _) = site.console(&live, "POST", &path, request).await;
+    assert_eq!(status, 400);
 
     // Retiring ends its access, and it leaves the list.
     site.ok(

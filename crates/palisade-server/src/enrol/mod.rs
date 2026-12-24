@@ -472,6 +472,11 @@ impl EnrolService {
         self.unlock.set(unlock).is_ok()
     }
 
+    /// The break-glass unlock service, when `enrol.unlock_key_file` is set.
+    pub(crate) fn unlock(&self) -> Option<&Arc<crate::unlock::UnlockService>> {
+        self.unlock.get()
+    }
+
     /// Attaches the signed agent update store (#66) so check-ins exchange
     /// update offers/reports and `/v1/update/{root,manifest,package}` serve
     /// verified artefacts to authenticated devices.

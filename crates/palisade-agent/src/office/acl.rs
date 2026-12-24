@@ -287,7 +287,8 @@ pub(crate) mod tests {
             Some(well_known::ADMINISTRATORS),
             Some(vec![
                 Ace::allow(well_known::ADMINISTRATORS, mask::FILE_ALL_ACCESS),
-                Ace::allow(well_known::AUTHENTICATED_USERS, mask::FILE_GENERIC_WRITE),
+                // Modify.
+                Ace::allow(well_known::AUTHENTICATED_USERS, 0x0013_01BF),
             ]),
         )
     }

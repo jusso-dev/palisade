@@ -308,6 +308,12 @@ impl Identifier for Metered {
 pub trait Sleeper {
     /// Waits `d`.
     fn sleep(&mut self, d: Duration);
+
+    /// The CPU time this thread has used. `None` when it cannot be read, and
+    /// all time that passes counts as work.
+    fn cpu_time(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// Sleeps the thread.
@@ -317,6 +323,11 @@ pub struct ThreadSleeper;
 impl Sleeper for ThreadSleeper {
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d);
+    }
+
+    #[cfg(windows)]
+    fn cpu_time(&self) -> Option<Duration> {
+        crate::ffi::thread_cpu_time()
     }
 }
 
@@ -331,7 +342,8 @@ pub struct BudgetThrottle<'a> {
     /// scan uses one thread.
     cpus: u32,
     io_bytes_per_sec: u64,
-    last: Option<MonotonicTime>,
+    /// When the last wait ended, and the CPU time used by then.
+    last: Option<(MonotonicTime, Option<Duration>)>,
     paused: Option<PauseReason>,
 }
 
@@ -408,8 +420,14 @@ impl<'a> BudgetThrottle<'a> {
         };
         self.paused = None;
         let now = self.clock.monotonic();
-        let worked = self.last.map_or(Duration::ZERO, |t| {
-            Duration::from_micros(now.0.saturating_sub(t.0))
+        // Most of a scan's time goes to waiting for the disk. Only what it
+        // computes counts against a CPU budget.
+        let worked = self.last.map_or(Duration::ZERO, |(then, cpu_then)| {
+            let elapsed = Duration::from_micros(now.0.saturating_sub(then.0));
+            match (self.sleeper.cpu_time(), cpu_then) {
+                (Some(cpu), Some(before)) => cpu.saturating_sub(before).min(elapsed),
+                _ => elapsed,
+            }
         });
         let mut wait = self
             .cpu_wait(worked, cpu_bp)
@@ -424,7 +442,7 @@ impl<'a> BudgetThrottle<'a> {
             wait -= slice;
         }
         // Work is measured from the end of the wait.
-        self.last = Some(self.clock.monotonic());
+        self.last = Some((self.clock.monotonic(), self.sleeper.cpu_time()));
         true
     }
 
@@ -576,6 +594,41 @@ mod tests {
         assert_eq!(total, Duration::from_millis(2_400));
         assert!(slept.lock().unwrap().iter().all(|d| *d <= MAX_WAIT));
         assert!(format!("{t:?}").contains("BudgetThrottle"));
+    }
+
+    #[test]
+    fn waiting_for_the_disk_is_not_cpu_work() {
+        struct Measured {
+            cpu: std::rc::Rc<Cell<Duration>>,
+            slept: std::rc::Rc<Cell<Duration>>,
+        }
+        impl Sleeper for Measured {
+            fn sleep(&mut self, d: Duration) {
+                self.slept.set(self.slept.get() + d);
+            }
+            fn cpu_time(&self) -> Option<Duration> {
+                Some(self.cpu.get())
+            }
+        }
+        let (stop, decision, meter, clock) = setup();
+        decision.set(Decision::Run {
+            cpu_bp: 100,
+            shrink_caches: false,
+        });
+        let (cpu, slept) = <(std::rc::Rc<Cell<Duration>>, std::rc::Rc<Cell<Duration>>)>::default();
+        let sleeper = Measured {
+            cpu: cpu.clone(),
+            slept: slept.clone(),
+        };
+        let mut t = BudgetThrottle::new(stop, decision, meter, &clock, 20_000_000)
+            .with_sleeper(Box::new(sleeper), 4);
+        assert!(t.admit(1));
+        // One second passes, of which the thread computes for 10 ms. At 4% of
+        // a thread that needs 240 ms, not 24 s.
+        clock.mono.set(clock.mono.get() + 1_000_000);
+        cpu.set(Duration::from_millis(10));
+        assert!(t.admit(1));
+        assert_eq!(slept.get(), Duration::from_millis(240));
     }
 
     #[test]

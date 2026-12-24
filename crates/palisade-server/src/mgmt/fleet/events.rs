@@ -2,7 +2,7 @@
 //!
 //! Searches run in Postgres over `palisade.agent_event`. Dashboards and
 //! reports, which look at many events for every page, use a window of recent
-//! events in memory ([`Window`]).
+//! events in memory (`Window`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};

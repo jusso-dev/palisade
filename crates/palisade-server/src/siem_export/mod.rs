@@ -134,7 +134,7 @@ fn is_policy_change(entry: &AuditEntry) -> bool {
 /// Shared SIEM export state: pullable logs, checkpoint codec, export jobs
 /// and destination metrics.
 ///
-/// With a database, `logs` holds execution events only; see [`stored`].
+/// With a database, `logs` holds execution events only; see `stored`.
 pub struct SiemExportStore {
     codec: RwLock<Arc<CheckpointCodec>>,
     logs: Mutex<BTreeMap<(String, SiemStream), SequencedLog>>,

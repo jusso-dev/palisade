@@ -1,13 +1,13 @@
 //! Connects the console to enrolled devices (docs/architecture/console-fleet.md).
 //!
-//! - [`mirror`]: console groups are the groups that devices enrol into.
-//! - [`computers`]: the console's computers are the enrolled devices.
-//! - [`publish`]: a change to groups, policies or deployments publishes the
+//! - `mirror`: console groups are the groups that devices enrol into.
+//! - `computers`: the console's computers are the enrolled devices.
+//! - `publish`: a change to groups, policies or deployments publishes the
 //!   signed bundles it implies, in its own transaction.
 //! - [`events`]: the console searches the events that agents uploaded.
-//! - [`files`]: the console lists the files that agents found.
+//! - `files`: the console lists the files that agents found.
 //! - [`routes`]: enrolment codes and actions on devices.
-//! - [`controller`]: moves deployments along as devices report.
+//! - `controller`: moves deployments along as devices report.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};

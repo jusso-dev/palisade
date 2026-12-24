@@ -303,6 +303,76 @@ pub struct ComputerDetailView {
     pub records: Vec<(String, String, String, String)>,
 }
 
+/// Makes the token without which an enrolled agent cannot be stopped.
+fn unlock_section(id: &str) -> Html {
+    let operation = |label: &str, value: &str| {
+        el("label")
+            .class("check")
+            .elem(
+                el("input")
+                    .attr("type", "checkbox")
+                    .attr("name", "operations")
+                    .attr("data-type", "list")
+                    .attr("value", value)
+                    .bool_attr("checked", true),
+            )
+            .text(&format!(" {label}"))
+    };
+    el("section")
+        .class("card")
+        .elem(
+            el("h2")
+                .class("card-title")
+                .text("Upgrade or remove the agent"),
+        )
+        .elem(el("p").text(
+            "The agent cannot be stopped, upgraded or removed without a token from this page. A \
+             token works once, on this computer only, and expires after 4 hours.",
+        ))
+        .elem(
+            api_form(
+                "POST",
+                &format!("/api/v1/computers/{id}/unlock-token"),
+                "Token created",
+            )
+            .attr("data-api-result", "unlock-token")
+            .attr("data-api-result-field", "token")
+            .elem(
+                el("fieldset")
+                    .elem(el("legend").text("Allow"))
+                    .elem(operation("Upgrade or repair", "stop"))
+                    .elem(operation("Remove", "uninstall")),
+            )
+            .elem(
+                el("label").text("Reason").elem(
+                    el("input")
+                        .class("input")
+                        .attr("name", "reason")
+                        .attr("maxlength", "128")
+                        .bool_attr("required", true),
+                ),
+            )
+            .elem(
+                el("button")
+                    .class("btn")
+                    .attr("type", "submit")
+                    .text("Create token"),
+            ),
+        )
+        .elem(
+            el("p")
+                .bool_attr("hidden", true)
+                .text("Token: ")
+                .elem(el("code").id("unlock-token").attr("dir", "ltr")),
+        )
+        .elem(el("p").text("Then run one of these as an administrator on the computer:"))
+        .elem(el("pre").elem(el("code").attr("dir", "ltr").text(
+            "msiexec /i Palisade-x64.msi /qn UNLOCK_TOKEN=<token>\n\
+             msiexec /x Palisade-x64.msi /qn UNLOCK_TOKEN=<token>",
+        )))
+        .build()
+}
+
 fn device_section(ctx: &ConsoleContext, id: &str, d: &DeviceFacts) -> Html {
     let api = |action: &str| format!("/api/v1/computers/{id}/{action}");
     let (checkin, quarantine, retire) = (api("check-in"), api("quarantine"), api("retire"));
@@ -599,6 +669,9 @@ pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailVi
                 .as_ref()
                 .map(|d| device_section(ctx, &view.computer.id, d)),
         );
+        if view.device.is_some() && ctx.can("computer.uninstall_token") {
+            parts.push(unlock_section(&view.computer.id));
+        }
     }
     parts.push(tab_body);
     render_app_shell(ctx, &view.computer.name, Html::join(&parts))

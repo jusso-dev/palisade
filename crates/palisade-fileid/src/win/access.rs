@@ -264,7 +264,7 @@ pub fn assess_file(
 /// [`assess_file`]: it is a link, not the object a run would reach.
 ///
 /// The folders above are still read by path. Replacing one of them needs
-/// delete or add rights on the folder above it, which is on the same chain,
+/// delete rights on it or on the folder above it, which is on the same chain,
 /// so a non-administrator able to swap a folder makes the chain report
 /// user-writable anyway.
 pub fn assess_open_file(

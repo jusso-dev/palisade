@@ -45,7 +45,7 @@ application control is effective. The [ISM page](ism.md) lists them all.
 |---|---|---|
 | ISM-0955 | Implemented using cryptographic hash rules, publisher certificate rules or path rules. | All three are identity criteria; [Identities](../concepts/identities.md). |
 | ISM-1471 | Publisher rules use publisher names and product names. | `palisade-fileid` records the publisher and product pair; validation warns on weak identities. |
-| ISM-1392 | Path rules: only approved users can modify approved files and write to approved folders. | Allow rules on paths only match where the path and its ancestors are not user-writable. |
+| ISM-1392 | Path rules: only approved users can modify approved files and write to approved folders. | Allow rules on paths only match where users cannot change the file or its folder, or replace a folder above it. |
 | ISM-1746 | Path rules: only approved users can change permissions on approved files and folders. | The same ACL check covers permission changes. |
 | ISM-0846 | Users cannot disable or bypass application control. | Agent self-protection in [#18](https://github.com/jusso-dev/palisade/issues/18) and the [threat model](../../../security/threat-model.md); overrides are time-boxed and logged. |
 

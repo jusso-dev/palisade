@@ -415,6 +415,12 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         access: perm("computer.archive"),
     },
     RouteSpec {
+        method: "POST",
+        path: "/api/v1/computers/{id}/unlock-token",
+        summary: "Issue a single-use token to stop, upgrade or remove a computer's agent",
+        access: perm("computer.uninstall_token"),
+    },
+    RouteSpec {
         method: "GET",
         path: "/api/v1/computers/{id}/effective-policy",
         summary: "Compute effective policy (RSoP) summary for a computer",

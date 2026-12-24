@@ -196,6 +196,7 @@
 - [Workspace rules](../../workspace.md)
 - [Minifilter driver architecture](../../architecture/minifilter-driver.md)
 - [Management state storage](../../architecture/management-state-storage.md)
+- [The console and enrolled devices](../../architecture/console-fleet.md)
 - [Architecture decision records](../../adr/README.md)
     - [ADR process](../../adr/PROCESS.md)
 <!-- adr:start -->

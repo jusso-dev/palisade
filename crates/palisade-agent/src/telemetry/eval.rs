@@ -2334,7 +2334,15 @@ fn build_decision_event(
         (PolicyOutcome::Blocked | PolicyOutcome::AllowedAudit, _) => (
             EventOutcome::Audited,
             "would_block",
-            "Image observed. Policy would block it.",
+            // Someone who allowed this folder by path needs to know why the
+            // rule has no effect.
+            if decision.matched_rule().is_none()
+                && facts.path.as_ref().and_then(|p| p.user_writable) == Some(true)
+            {
+                "Image observed. Policy would block it. Users can change this location, so rules that allow it by path do not apply."
+            } else {
+                "Image observed. Policy would block it."
+            },
         ),
         (PolicyOutcome::Ignored, _) => return None,
     };

@@ -46,6 +46,24 @@ pub enum ObjectKind {
     File,
     /// Directory.
     Directory,
+    /// A directory above the one that holds the target. Rights to add files or
+    /// folders there do not reach the target: every standard installation of
+    /// the operating system lets users create folders in the root of `C:`.
+    /// Rights to delete or rename what is there, or to change the permissions,
+    /// do, because they let a user put another folder in the target's path.
+    Ancestor,
+}
+
+impl ObjectKind {
+    /// What the directory `depth` levels above a target of this kind is, where
+    /// 0 is its parent. A file can load what is beside it, so all rights on
+    /// its parent count.
+    pub(super) const fn above(self, depth: usize) -> Self {
+        match (self, depth) {
+            (Self::File, 0) => Self::Directory,
+            _ => Self::Ancestor,
+        }
+    }
 }
 
 /// Bitmask of write-type access rights tracked by the evaluator.
@@ -100,6 +118,9 @@ impl WriteRights {
         match kind {
             ObjectKind::File => Self(Self::ALL.0 & !mask::FILE_DELETE_CHILD),
             ObjectKind::Directory => Self::ALL,
+            ObjectKind::Ancestor => {
+                Self(mask::FILE_DELETE_CHILD | mask::DELETE | mask::WRITE_DAC | mask::WRITE_OWNER)
+            }
         }
     }
 
@@ -1153,7 +1174,8 @@ pub struct Writability {
 }
 
 impl Writability {
-    /// Returns whether the target or any ancestor is user-writable.
+    /// Returns whether a non-administrator can change the target, what is
+    /// beside it, or which folders its path leads through.
     #[must_use]
     pub fn path_user_writable(&self) -> bool {
         self.file_user_writable || self.first_user_writable_ancestor.is_some()
@@ -1174,10 +1196,11 @@ pub fn assess_path(
     );
     let ancestor_w: Vec<ObjectWritability> = ancestors
         .iter()
-        .map(|a| {
+        .enumerate()
+        .map(|(depth, a)| {
             a.descriptor.as_ref().map_or_else(
-                || ObjectWritability::unreadable(ObjectKind::Directory),
-                |sd| evaluate(sd, ObjectKind::Directory, options),
+                || ObjectWritability::unreadable(kind.above(depth)),
+                |sd| evaluate(sd, kind.above(depth), options),
             )
         })
         .collect();
@@ -1750,7 +1773,7 @@ mod tests {
         let locked = sd(wk::ADMINISTRATORS, vec![Ace::allow(wk::USERS, RX)]);
         let open = sd(
             wk::ADMINISTRATORS,
-            vec![Ace::allow(wk::AUTHENTICATED_USERS, mask::FILE_WRITE_DATA)],
+            vec![Ace::allow(wk::AUTHENTICATED_USERS, mask::FILE_DELETE_CHILD)],
         );
         let w = assess_path(
             Some(&locked),
@@ -1781,6 +1804,51 @@ mod tests {
                 && w.principals_with_write.contains(&Principal::Unknown)
                 && w.owner_trust_blockers.is_empty()
         );
+    }
+
+    #[test]
+    fn creating_folders_in_the_drive_root_does_not_make_the_system_writable() {
+        // The permissions of `C:\` on every standard installation: users may
+        // create folders, and what they create is theirs to change.
+        let root = sd(
+            wk::TRUSTED_INSTALLER,
+            vec![
+                Ace {
+                    flags: ace_flags::INHERIT_ONLY,
+                    ..Ace::allow(wk::AUTHENTICATED_USERS, MODIFY)
+                },
+                Ace::allow(wk::AUTHENTICATED_USERS, mask::FILE_APPEND_DATA),
+                Ace::allow(wk::ADMINISTRATORS, mask::FILE_ALL_ACCESS),
+                Ace::allow(wk::USERS, RX),
+            ],
+        );
+        let locked = sd(wk::TRUSTED_INSTALLER, vec![Ace::allow(wk::USERS, RX)]);
+        let above = |chain: &[&SecurityDescriptor]| -> Vec<Ancestor> {
+            let ancestor = |sd: &&SecurityDescriptor| Ancestor {
+                path: "dir".into(),
+                descriptor: Some((*sd).clone()),
+            };
+            chain.iter().map(ancestor).collect()
+        };
+        let writable = |target, kind, chain: &[&SecurityDescriptor]| {
+            let options = EvaluationOptions::default();
+            assess_path(Some(target), kind, &above(chain), &options).path_user_writable()
+        };
+        // C:\Windows\kernel32.dll, and the folder C:\Windows itself.
+        assert!(!writable(&locked, ObjectKind::File, &[&locked, &root]));
+        assert!(!writable(&locked, ObjectKind::Directory, &[&root]));
+        // C:\tool.exe: a user can create the folder C:\tool.exe.local.
+        assert!(writable(&locked, ObjectKind::File, &[&root]));
+        // Whoever can rename a folder above can replace what is in it.
+        for right in [
+            mask::DELETE,
+            mask::FILE_DELETE_CHILD,
+            mask::WRITE_DAC,
+            mask::WRITE_OWNER,
+        ] {
+            let open = sd(wk::ADMINISTRATORS, vec![Ace::allow(wk::USERS, right)]);
+            assert!(writable(&locked, ObjectKind::File, &[&locked, &open]));
+        }
     }
 
     #[test]

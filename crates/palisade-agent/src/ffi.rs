@@ -239,6 +239,22 @@ pub(crate) fn thread_owner_at(tid: u32, at: u64) -> Option<palisade_core::platfo
     })
 }
 
+/// The CPU time that the calling thread has used, in user and kernel mode.
+pub(crate) fn thread_cpu_time() -> Option<std::time::Duration> {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the pseudo-handle of the calling thread is always valid and
+    // needs no closing; all four outputs are distinct and writable.
+    if unsafe { GetThreadTimes(GetCurrentThread(), created, exited, kernel, user) } == 0 {
+        return None;
+    }
+    // FILETIME durations count 100 ns.
+    let ticks = filetime_u64(*kernel).saturating_add(filetime_u64(*user));
+    Some(std::time::Duration::from_nanos(ticks.saturating_mul(100)))
+}
+
 /// An open process handle, closed on drop. Holding it keeps the process
 /// object alive, so its ID cannot be reused while the handle is open.
 pub(crate) struct Process {

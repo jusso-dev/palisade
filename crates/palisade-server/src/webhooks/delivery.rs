@@ -24,7 +24,7 @@
 //! latency and the error. Deliveries are kept for [`RETENTION_SECS`].
 //!
 //! With a database the queue is a table that every server claims from
-//! ([`super::stored`]). Without one it is a [`DeliveryStore`] in this
+//! (`super::stored`). Without one it is a [`DeliveryStore`] in this
 //! process, [`MemoryDeliveryStore`].
 
 #![forbid(unsafe_code)]
