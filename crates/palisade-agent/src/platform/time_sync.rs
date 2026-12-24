@@ -133,7 +133,14 @@ fn windows_time_sync_status() -> Result<TimeSyncStatus> {
     let exe = system_root.join("System32").join("w32tm.exe");
     let output = std::process::Command::new(&exe)
         .args(["/query", "/status"])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .and_then(|child| {
+            crate::telemetry::own::started(child.id());
+            child.wait_with_output()
+        })
         .map_err(|e| PlatformError::new(ErrorKind::Other, format!("w32tm query failed: {e}")))?;
     if !output.status.success() {
         return Ok(TimeSyncStatus {

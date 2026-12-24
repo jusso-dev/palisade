@@ -166,8 +166,11 @@ pub struct ProcessStart {
     /// The OS's process sequence number (version 3 and later): unique per
     /// boot, so it identifies the process even when the ID is reused.
     pub sequence: Option<u64>,
-    /// When the process was created.
+    /// When the process was created, by the system's clock.
     pub created: UtcTime,
+    /// When the start was logged, by the trace's clock. That clock drifts from
+    /// the system's, and other records of the trace only carry it.
+    pub logged: UtcTime,
     /// The parent process ID the OS recorded. A creator can name any
     /// process it may open as the parent, so this can differ from the
     /// creator ([`RawEvent::header_pid`]).
@@ -602,6 +605,7 @@ fn process_start(r: &mut Reader<'_>, raw: &RawEvent) -> Result<ProcessStart, Dec
         pid,
         sequence,
         created,
+        logged: nt::filetime_to_utc(raw.timestamp),
         parent_pid,
         parent_sequence,
         session_id,
@@ -778,6 +782,7 @@ fn nt_kernel_process(r: &mut Reader<'_>, raw: &RawEvent) -> Result<KernelEvent, 
             pid,
             sequence: None,
             created: ts,
+            logged: ts,
             parent_pid,
             parent_sequence: None,
             session_id,
@@ -1192,6 +1197,7 @@ mod tests {
             pid: 4242,
             sequence: Some(901),
             created: UtcTime(1_795_000_000_000_000),
+            logged: nt::filetime_to_utc(0),
             parent_pid: 1000,
             parent_sequence: Some(77),
             session_id: 1,

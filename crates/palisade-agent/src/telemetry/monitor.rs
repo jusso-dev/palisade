@@ -483,8 +483,12 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         let enrichment = enricher.enrich(key);
         let mut info = ProcInfo::new(key, s.parent_pid, s.image_name.clone());
         info.sequence = s.sequence;
+        info.logged = Some(s.logged);
         info.machine = enrichment.machine;
         info.parent = parent;
+        info.parent_image = parent
+            .and_then(|key| self.tree.get(key))
+            .map(|p| Box::new((p.image_path.clone(), p.image_path_normalised.clone())));
         info.creator = if s.creator_pid == s.parent_pid && s.creator_pid != s.pid {
             parent
         } else {
@@ -706,7 +710,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             }
         };
         let writer_proc = match worker_event_time {
-            None => self.tree.alive_at(f.pid, f.timestamp),
+            None => self.tree.logger_at(f.pid, f.timestamp),
             Some(at)
                 if f.tid != 0
                     && operation == FileOperation::Write
@@ -715,7 +719,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
                 enricher
                     .issuing_process(f.tid, at)
                     .and_then(|owner| self.tree.get(owner))
-                    .filter(|process| process.alive_at(f.timestamp))
+                    .filter(|process| process.could_log_at(f.timestamp))
             }
             Some(_) => None,
         };
@@ -760,7 +764,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
 
     fn on_image(&mut self, image: ImageEvent, enricher: &dyn Enricher) {
         let process = (!image.is_kernel())
-            .then(|| self.tree.alive_at(image.pid, image.timestamp))
+            .then(|| self.tree.logger_at(image.pid, image.timestamp))
             .flatten();
         let same_path =
             process.is_some_and(|p| p.image_path.eq_ignore_ascii_case(&image.image_name));
@@ -901,6 +905,7 @@ mod tests {
             pid,
             sequence: None,
             created: UtcTime(created),
+            logged: UtcTime(created),
             parent_pid: parent,
             parent_sequence: None,
             session_id: 1,
@@ -1123,6 +1128,73 @@ mod tests {
             .filter(|e| matches!(e, TelemetryEvent::ProcessStop { .. }))
             .count();
         assert_eq!(stops, 1);
+    }
+
+    /// Image loads carry the trace's clock and starts the system's, which is
+    /// ahead here. The process ID belonged to another program just before.
+    #[test]
+    fn first_loads_belong_to_the_new_process_when_the_clocks_differ() {
+        let sink = Collect::default();
+        let mut m = monitor(
+            &sink,
+            MonitorSettings {
+                dll_events: DllEvents::All,
+                ..MonitorSettings::default()
+            },
+        );
+        let e = NoEnrichment;
+        let start_at = |created: i64, logged: i64, image: &str| ProcessStart {
+            logged: UtcTime(logged),
+            image_name: image.into(),
+            ..start(100, created, 0, 0)
+        };
+        m.handle_decoded(KernelEvent::ProcessStart(start_at(1, 1, "old.exe")), &e);
+        m.handle_decoded(
+            KernelEvent::ProcessStop(ProcessStop {
+                pid: 100,
+                sequence: None,
+                created: UtcTime(1),
+                exited: UtcTime(560),
+                exit_code: 0,
+                image_name: "old.exe".into(),
+            }),
+            &e,
+        );
+        m.handle_decoded(KernelEvent::ProcessStart(start_at(586, 530, "new.exe")), &e);
+        for image in ["new.exe", "ntdll.dll"] {
+            m.handle_decoded(
+                KernelEvent::ImageLoad(ImageEvent {
+                    pid: 100,
+                    base: 1,
+                    size: 2,
+                    checksum: 3,
+                    time_date_stamp: 4,
+                    default_base: 5,
+                    image_name: image.into(),
+                    timestamp: UtcTime(537),
+                }),
+                &e,
+            );
+        }
+        let loads: Vec<_> = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                TelemetryEvent::ImageLoad(l) => Some((l.image_path.clone(), l.kind, l.process)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            loads,
+            [(
+                "ntdll.dll".to_owned(),
+                ImageKind::Library,
+                Some(key(100, 586))
+            )],
+            "the main image is not a mismatch, and the library is the new process's"
+        );
     }
 
     #[test]

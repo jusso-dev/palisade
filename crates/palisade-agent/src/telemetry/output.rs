@@ -306,7 +306,7 @@ fn process_arch(p: &ProcInfo) -> Option<events::ProcessArch> {
 }
 
 /// The canonical `process` field set of a process start, from the record
-/// the monitor emitted: the process, and its parent's key and ID when
+/// the monitor emitted: the process, and its parent's key, ID and image when
 /// known. The pipeline (#63) uses it for `process.created`; the monitor's
 /// tree, with the full parent record, is [`process_fields`].
 #[must_use]
@@ -325,9 +325,12 @@ pub fn start_fields(p: &ProcInfo, parent: Option<ProcessKey>) -> Process {
         token_elevation_type: own.token_elevation_type,
         owner_sid: own.owner_sid,
         parent: parent.map(|k| {
+            let image = p.parent_image.as_ref().filter(|_| p.parent == Some(k));
             Box::new(ParentProcess {
                 pid: Some(k.pid),
                 process_key: Name::new(key_text(k)).ok(),
+                image_path: image.and_then(|i| long(&i.0)),
+                image_path_normalised: image.and_then(|i| i.1.as_deref()).and_then(long),
                 ..ParentProcess::default()
             })
         }),

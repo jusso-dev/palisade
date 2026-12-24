@@ -194,6 +194,10 @@ pub struct ProcInfo {
     pub time_date_stamp: Option<u32>,
     /// Loaded module paths observed in the startup snapshot (#59).
     pub loaded_modules: Vec<String>,
+    /// Its parent's image path, as the OS reported it and with a drive.
+    pub parent_image: Option<Box<(String, Option<String>)>>,
+    /// When its start was logged, by the trace's clock.
+    pub logged: Option<UtcTime>,
     /// When it exited.
     pub end_time: Option<UtcTime>,
     /// Its exit code.
@@ -233,6 +237,8 @@ impl ProcInfo {
             image_checksum: None,
             time_date_stamp: None,
             loaded_modules: Vec::new(),
+            parent_image: None,
+            logged: None,
             end_time: None,
             exit_code: None,
             observed_start: false,
@@ -250,6 +256,15 @@ impl ProcInfo {
     #[must_use]
     pub fn alive_at(&self, time: UtcTime) -> bool {
         self.key.created <= time && self.end_time.is_none_or(|end| end >= time)
+    }
+
+    /// Whether the process could have caused a trace record logged at `time`.
+    /// The trace's clock can be behind the system's, so its first records can
+    /// seem older than the process.
+    #[must_use]
+    pub fn could_log_at(&self, time: UtcTime) -> bool {
+        self.logged.unwrap_or(self.key.created) <= time
+            && self.end_time.is_none_or(|end| end >= time)
     }
 }
 
@@ -391,6 +406,17 @@ impl ProcessTree {
             .iter()
             .filter_map(|k| self.procs.get(k))
             .filter(|p| p.alive_at(time))
+            .max_by_key(|p| p.key.created)
+    }
+
+    /// The process with ID `pid` that caused a trace record logged at `time`.
+    #[must_use]
+    pub fn logger_at(&self, pid: u32, time: UtcTime) -> Option<&ProcInfo> {
+        self.by_pid
+            .get(&pid)?
+            .iter()
+            .filter_map(|k| self.procs.get(k))
+            .filter(|p| p.could_log_at(time))
             .max_by_key(|p| p.key.created)
     }
 

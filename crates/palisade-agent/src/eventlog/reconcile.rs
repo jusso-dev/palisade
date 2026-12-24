@@ -231,6 +231,9 @@ pub(crate) mod windows {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
+        if let Some(pid) = child.id() {
+            crate::telemetry::own::started(pid);
+        }
         let stdout = child
             .stdout
             .take()

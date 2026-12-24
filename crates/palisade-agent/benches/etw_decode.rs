@@ -36,6 +36,7 @@ fn sample_start(pid: u32) -> RawEvent {
         pid,
         sequence: Some(u64::from(pid)),
         created: BASE_UTC,
+        logged: BASE_UTC,
         parent_pid: 4,
         parent_sequence: Some(1),
         session_id: 1,

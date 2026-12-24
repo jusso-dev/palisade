@@ -80,6 +80,7 @@ fn run_bounded(command: &mut Command, timeout: Duration) -> io::Result<Vec<u8>> 
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
+    crate::telemetry::own::started(child.id());
     let Some(stdout) = child.stdout.take() else {
         return Err(io::Error::other("no output from the policy tool"));
     };

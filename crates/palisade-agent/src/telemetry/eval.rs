@@ -2453,6 +2453,7 @@ pub struct EvaluatingSink {
     intake: Intake,
     exclusions: Option<Arc<Mutex<crate::perf::exclusions::Exclusions>>>,
     monitoring_excluded: Arc<AtomicU64>,
+    own: Arc<super::own::OwnTools>,
 }
 
 impl EvaluatingSink {
@@ -2464,6 +2465,7 @@ impl EvaluatingSink {
             intake,
             exclusions: None,
             monitoring_excluded: Arc::new(AtomicU64::new(0)),
+            own: Arc::default(),
         }
     }
 
@@ -2527,9 +2529,16 @@ impl EvaluatingSink {
 
 impl TelemetrySink for EvaluatingSink {
     fn offer(&self, event: TelemetryEvent) -> bool {
-        let output = self.evaluator.evaluate_event(&event);
+        let mut output = self.evaluator.evaluate_event(&event);
         let mut all_ok = output.learning != Some(Observed::Dropped);
+        let own = self.own.is_own(&event);
+        if own {
+            output
+                .events
+                .retain(|e| !matches!(e.outcome, EventOutcome::Allowed | EventOutcome::Info));
+        }
         if let TelemetryEvent::ProcessStart { process, ancestry } = &event
+            && !own
             && !self.is_monitoring_excluded(process, &output.events)
         {
             if let Some(mut created) = Intake::process_created(process, ancestry) {
@@ -2554,7 +2563,7 @@ impl TelemetrySink for EvaluatingSink {
                 all_ok = false;
             }
         }
-        if matches!(event, TelemetryEvent::ProcessStop { .. }) {
+        if !own && matches!(event, TelemetryEvent::ProcessStop { .. }) {
             all_ok &= TelemetrySink::offer(&self.intake, event);
         }
         for ev in output.events {
