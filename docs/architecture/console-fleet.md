@@ -85,7 +85,8 @@ events and says when there are more.
 Dashboards and reports use a window of recent events in memory: 30 days, and at most 40,000 events
 across all tenants. On a busy fleet the window is shorter, so their figures cover less than 30 days.
 
-Alerting, SIEM streams and OTLP export get each event once, from the server that received it.
+Alerting, SIEM streams and OTLP export get each event once, from the server that received it
+([what a restart loses](management-state-storage.md#what-is-not-stored)).
 
 ## Limits
 

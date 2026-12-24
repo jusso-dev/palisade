@@ -205,9 +205,9 @@ pub struct MgmtState {
 
 /// What is still in memory only. The server logs it at start-up.
 ///
-/// These are copies: the enrolment service stores the events devices send,
-/// and is where the console should read them from.
-pub const NOT_STORED_YET: &[&str] = &["the console's copy of execution events and its exports"];
+/// These are copies of events that the enrolment service stores.
+pub const NOT_STORED_YET: &[&str] =
+    &["the SIEM stream of execution events, and telemetry waiting to be sent"];
 
 impl std::fmt::Debug for MgmtState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1156,9 +1156,10 @@ mod tests {
             ("itsm/engine.rs", "ssrf", "set by the program"),
             ("itsm/engine.rs", "tokens", "fetched again"),
             ("mgmt/api.rs", "buckets", "rate limit"),
-            ("mgmt/api.rs", "events", "listed in `NOT_STORED_YET`"),
+            ("mgmt/api.rs", "events", "a window of palisade.agent_event"),
             ("mgmt/audit.rs", "chains", "palisade.admin_audit"),
             ("mgmt/audit.rs", "recent", "verified again"),
+            ("mgmt/fleet/mod.rs", "failed", "tried again"),
             ("mgmt/osquery/mod.rs", "imports", "set by the program"),
             ("mgmt/osquery/mod.rs", "logs", "a bounded debugging history"),
             ("otlp_export/exporter.rs", "deliveries", "a test transport"),

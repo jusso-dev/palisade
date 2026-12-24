@@ -474,8 +474,8 @@ either way. A second signal during the drain exits `1` immediately.
 
 **Management state needs a database.** What administrators change is stored in Postgres and shared by
 every replica ([design](../../docs/architecture/management-state-storage.md)). Without a `[database]`
-section nothing is saved. The one thing kept in memory only is the console's own copy of execution
-events, with the SIEM stream and telemetry made from it; `serve` lists it as `not_stored` at startup.
+section nothing is saved. What is kept in memory only is the SIEM pull stream of execution
+events and telemetry waiting to be sent; `serve` lists them as `not_stored` at startup.
 
 **The console and enrolled devices** share groups, computers, events and policy when the
 configuration has `[database]`, `[enrol]` and `enrol.policy_key_file`
