@@ -106,7 +106,10 @@ fn classify_event(item: &Value) -> Option<RecentEvent> {
     };
     let decision = str_field(item, &["decision", "outcome"]).to_ascii_lowercase();
     let audit_mode = str_field(item, &["mode"]).eq_ignore_ascii_case("audit");
+    // The agent refusing to be removed is not a program that was blocked.
+    let about_agent = str_field(item, &["event_type"]).starts_with("agent.");
     let kind = match decision.as_str() {
+        _ if about_agent => EventKind::Allowed,
         "block" | "blocked" | "deny" | "denied" if audit_mode => EventKind::WouldBlock,
         "block" | "blocked" | "deny" | "denied" => EventKind::Blocked,
         "would_block" | "audit_block" | "audited" | "audit" => EventKind::WouldBlock,
@@ -1127,6 +1130,12 @@ mod tests {
         );
         assert_eq!(
             classify_event(&ev("allow", "enforce")).unwrap().kind,
+            EventKind::Allowed
+        );
+        let mut refused_removal = ev("block", "enforce");
+        refused_removal["event_type"] = json!("agent.tamper");
+        assert_eq!(
+            classify_event(&refused_removal).unwrap().kind,
             EventKind::Allowed
         );
         assert!(classify_event(&json!({"decision": "block"})).is_none());

@@ -43,7 +43,7 @@ const COLUMNS: &str = "
         f.path AS file_path, regexp_replace(f.path, '^.*[\\\\/]', '') AS file_name,
         j #>> '{file,hashes,sha256}' AS file_sha256,
         j #>> '{file,signers,0,publisher}' AS file_publisher,
-        COALESCE(jsonb_array_length(j #> '{file,signers}'), 0) > 0 AS file_signed,
+        CASE WHEN jsonb_array_length(j #> '{file,signers}') > 0 THEN true END AS file_signed,
         (j #>> '{file,size}')::bigint AS file_size,
         COALESCE(j #>> '{process,parent,image_path}', j #>> '{process,parent,image_path_normalised}')
             AS parent_path,
@@ -179,13 +179,12 @@ pub(crate) fn record(
         &["publisher", "file.publisher"],
         text("/file/signers/0/publisher"),
     );
-    if event.get("file").is_some() {
-        let signed = event
-            .pointer("/file/signers")
-            .and_then(Value::as_array)
-            .is_some_and(|s| !s.is_empty());
-        put(&["file.signed"], Some(json!(signed)));
-    }
+    // An event without signers does not say that the file has none.
+    let signed = event
+        .pointer("/file/signers")
+        .and_then(Value::as_array)
+        .is_some_and(|s| !s.is_empty());
+    put(&["file.signed"], signed.then(|| json!(true)));
     put(&["file.size"], event.pointer("/file/size").cloned());
     put(
         &["parent", "parent.path"],
@@ -578,7 +577,8 @@ mod tests {
         assert_eq!(r["decision"], "block");
         assert_eq!(r["computer"], "WS-01");
         assert_eq!(r["file.name"], "tool.exe");
-        assert_eq!(r["file.signed"], false);
+        // Not known to be unsigned.
+        assert!(!r.contains_key("file.signed"));
         assert_eq!(r["policy.revision"], 4);
         assert_eq!(r["rule"], "r1");
         assert_eq!(r["computer_group"], "Finance");

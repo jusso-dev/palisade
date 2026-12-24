@@ -662,6 +662,11 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
         .unwrap();
     assert_eq!(allowed_ev.policy.as_ref().and_then(|p| p.version), Some(5));
     assert!(allowed_ev.policy.as_ref().and_then(|p| p.rule_id).is_some());
+    // The server learns who signed the file, once a rule made the agent look.
+    let signers = allowed_ev.file.as_ref().unwrap().signers.as_slice();
+    assert_eq!(signers.len(), 1);
+    assert!(signers[0].publisher.is_some() && signers[0].leaf_thumbprint.is_some());
+    assert_eq!(signers[0].chain_valid, Some(true));
 }
 
 #[test]

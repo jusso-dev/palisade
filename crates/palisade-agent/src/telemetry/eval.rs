@@ -49,8 +49,8 @@ use palisade_policy::facts::PathVariables;
 use palisade_policy::mode::DeviceState;
 use palisade_policy::model::{Field as PolicyField, ObjectType};
 use palisade_proto::events::{
-    Event, EventMode, EventType, File, Hashes, LongText, Name, Outcome as EventOutcome, PolicyRef,
-    Sha256Hex, TerminalSessionKind, Timestamp, User,
+    BoundedVec, Event, EventMode, EventType, File, Hashes, LongText, MAX_SIGNERS, Name,
+    Outcome as EventOutcome, PolicyRef, Sha256Hex, Signer, TerminalSessionKind, Timestamp, User,
 };
 
 use super::monitor::{DllEvents, MonitorSettings};
@@ -2408,10 +2408,40 @@ fn build_decision_event(
                 .and_then(|h| h.parse::<Sha256Hex>().ok()),
             ..Hashes::default()
         },
+        signers: BoundedVec::new(
+            facts
+                .signers
+                .iter()
+                .flatten()
+                .take(MAX_SIGNERS)
+                .map(event_signer)
+                .collect(),
+        )
+        .unwrap_or_default(),
         user_writable_location: facts.path.as_ref().and_then(|p| p.user_writable),
         ..File::default()
     });
     Some(ev)
+}
+
+fn event_signer(fact: &palisade_policy::facts::SignerFact) -> Signer {
+    use palisade_policy::facts::SignerStatus;
+    let name = |n: &Option<String>| n.as_deref().and_then(|n| Name::new(n).ok());
+    Signer {
+        publisher: name(&fact.publisher),
+        issuer: name(&fact.issuer),
+        leaf_thumbprint: fact
+            .leaf_thumbprint_sha256
+            .as_deref()
+            .and_then(|h| h.parse().ok()),
+        chain_valid: Some(matches!(
+            fact.status,
+            SignerStatus::Valid
+                | SignerStatus::ValidExpiredTimestamped
+                | SignerStatus::CatalogSigned
+        )),
+        ..Signer::default()
+    }
 }
 
 /// A [`TelemetrySink`] that evaluates process starts and image loads through
