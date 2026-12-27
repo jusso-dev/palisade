@@ -448,7 +448,7 @@ fn a_tampered_package_is_invalid_not_rejected() {
 #[test]
 fn self_signed_zip_bomb_is_rejected_by_expansion_budget() {
     // 160 * 64 KiB = 10 MiB uncompressed from ~68 KiB compressed (~155:1):
-    // under the general 16 MiB slack, but rejected by the self-signed 4 MiB + 16x cap.
+    // under the general 16 MiB headroom, but rejected by the self-signed 4 MiB + 16x cap.
     let blocks = 160;
     let (raw_bomb, bomb_sizes) = deflate_zero_blocks(blocks);
     let style = ZipStyle {

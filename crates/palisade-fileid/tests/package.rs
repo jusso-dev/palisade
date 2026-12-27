@@ -965,7 +965,7 @@ fn block_map_coverage_limits_and_deflate_boundaries() {
     ));
 
     // Package-wide expansion-ratio budget rejects highly compressible zip bombs before inflating.
-    // 512 * 64 KiB = 32 MiB uncompressed from ~216 KiB compressed (exceeds 32x + 16 MiB slack).
+    // 512 * 64 KiB = 32 MiB uncompressed from ~216 KiB compressed (exceeds 32x + 16 MiB headroom).
     let (raw_bomb, bomb_sizes) = deflate_zero_blocks(512);
     let mut bomb = AppxBuilder::package();
     bomb.files.push(File {

@@ -14,14 +14,14 @@ pub const NS: &str = super::os_ids::BLOCK_MAP;
 /// Uncompressed block size in bytes (64 KiB).
 pub const BLOCK: u64 = 64 * 1024;
 /// Maximum overall DEFLATE expansion ratio (`uncompressed / compressed`) beyond
-/// [`MAX_EXPANSION_SLACK`].
+/// [`MAX_EXPANSION_HEADROOM`].
 pub const MAX_EXPANSION_RATIO: u64 = 32;
-/// Fixed uncompressed DEFLATE slack (16 MiB) permitted regardless of compressed size.
-pub const MAX_EXPANSION_SLACK: u64 = 16 * 1024 * 1024;
+/// Fixed uncompressed DEFLATE headroom (16 MiB) permitted regardless of compressed size.
+pub const MAX_EXPANSION_HEADROOM: u64 = 16 * 1024 * 1024;
 /// Tighter DEFLATE expansion ratio applied when verifying self-signed packages.
 pub(crate) const MAX_SELF_SIGNED_EXPANSION_RATIO: u64 = 16;
-/// Tighter uncompressed DEFLATE slack (4 MiB) applied when verifying self-signed packages.
-pub(crate) const MAX_SELF_SIGNED_EXPANSION_SLACK: u64 = 4 * 1024 * 1024;
+/// Tighter uncompressed DEFLATE headroom (4 MiB) applied when verifying self-signed packages.
+pub(crate) const MAX_SELF_SIGNED_EXPANSION_HEADROOM: u64 = 4 * 1024 * 1024;
 /// Maximum total deflated uncompressed bytes (64 MiB) verified for self-signed packages.
 pub(crate) const MAX_SELF_SIGNED_INFLATED_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -197,20 +197,20 @@ pub struct Payload<'n> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct VerifyBudget {
     pub max_ratio: u64,
-    pub slack: u64,
+    pub headroom: u64,
     pub max_inflated_bytes: u64,
 }
 
 impl VerifyBudget {
     pub const DEFAULT: Self = Self {
         max_ratio: MAX_EXPANSION_RATIO,
-        slack: MAX_EXPANSION_SLACK,
+        headroom: MAX_EXPANSION_HEADROOM,
         max_inflated_bytes: super::MAX_PACKAGE_SIZE,
     };
 
     pub const SELF_SIGNED: Self = Self {
         max_ratio: MAX_SELF_SIGNED_EXPANSION_RATIO,
-        slack: MAX_SELF_SIGNED_EXPANSION_SLACK,
+        headroom: MAX_SELF_SIGNED_EXPANSION_HEADROOM,
         max_inflated_bytes: MAX_SELF_SIGNED_INFLATED_BYTES,
     };
 
@@ -220,7 +220,7 @@ impl VerifyBudget {
         }
         let ratio_cap = compressed
             .saturating_mul(self.max_ratio)
-            .saturating_add(self.slack);
+            .saturating_add(self.headroom);
         uncompressed <= ratio_cap
     }
 }
