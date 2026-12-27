@@ -67,6 +67,10 @@ pub use trust::{
     generate_trust_rule,
 };
 pub use tsa::{
-    DEFAULT_TSA_POLICY_OID, TimestampRequest, TimestampToken, TsaConfig, TsaError,
-    issue_timestamp_token, verify_timestamp_token,
+    CONTENT_TYPE_TIMESTAMP_QUERY, CONTENT_TYPE_TIMESTAMP_REPLY, DEFAULT_TSA_CONNECT_TIMEOUT,
+    DEFAULT_TSA_POLICY_OID, DEFAULT_TSA_TOTAL_TIMEOUT, ExternalTsaClient, MAX_TSA_RESPONSE_BYTES,
+    TimestampRequest, TimestampToken, TsaConfig, TsaError, TsaTokenSource, build_timestamp_req_der,
+    issue_internal_fallback_timestamp_token, issue_timestamp_token,
+    parse_and_verify_timestamp_resp, validate_external_tsa_url, verify_external_timestamp_token,
+    verify_timestamp_token,
 };

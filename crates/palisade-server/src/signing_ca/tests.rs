@@ -37,7 +37,12 @@ use super::service::{
 use super::trust::{
     OsNativeRuleKind, TrustRuleError, TrustRuleRequest, WARN_BARE_INTERNAL_CA_RULE,
 };
-use super::tsa::{TimestampRequest, TsaConfig, TsaError};
+use super::tsa::{
+    CONTENT_TYPE_TIMESTAMP_QUERY, CONTENT_TYPE_TIMESTAMP_REPLY, DEFAULT_TSA_POLICY_OID,
+    ExternalTsaClient, TimestampRequest, TsaConfig, TsaError, TsaTokenSource,
+    build_rfc3161_timestamp_resp, build_timestamp_req_der, issue_timestamp_token,
+    parse_and_verify_timestamp_resp, parse_timestamp_req_der, verify_external_timestamp_token,
+};
 use crate::mgmt::MgmtState;
 use crate::token::CreateTokenRequest;
 
@@ -2580,5 +2585,1138 @@ async fn service_account_cannot_spoof_workload_repository_or_pipeline_from_metad
     assert!(
         anomalies.iter().any(|a| a["kind"] == "off_pipeline"),
         "expected off_pipeline anomaly, got {anomalies:?}"
+    );
+}
+
+// ============================================================================
+// 8. SSRF-guarded external RFC 3161 TSA client tests
+// ============================================================================
+
+#[test]
+fn tsa_req_and_resp_roundtrip_verifies_cms_signature_and_fields() {
+    let (svc, created) = setup_hsm_service();
+    let tsa_cert = created.tsa_cert.as_ref().unwrap();
+    let imprint = vec![0xab; 32];
+    let imprint_hex = "ab".repeat(32);
+    let nonce = 0x0123_4567_89ab_cdef;
+
+    let tsq = build_timestamp_req_der(DigestAlgorithm::Sha256, &imprint, nonce).unwrap();
+    let (parsed_alg, parsed_imprint, parsed_nonce) = parse_timestamp_req_der(&tsq).unwrap();
+    assert_eq!(parsed_alg, DigestAlgorithm::Sha256);
+    assert_eq!(parsed_imprint, imprint);
+    assert_eq!(parsed_nonce, Some(nonce));
+
+    // PKIStatus::granted (0) and grantedWithMods (1) must both verify.
+    for status in [0u8, 1u8] {
+        let tsr = build_rfc3161_timestamp_resp(
+            tsa_cert,
+            svc.keystore(),
+            status,
+            DEFAULT_TSA_POLICY_OID,
+            DigestAlgorithm::Sha256,
+            &imprint,
+            777,
+            BASE_TIME + 100,
+            Some(nonce),
+            true,
+        )
+        .unwrap();
+
+        let tok = parse_and_verify_timestamp_resp(
+            &tsr,
+            "https://tsa.example.org/rfc3161",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        )
+        .unwrap();
+        assert_eq!(tok.source, TsaTokenSource::External);
+        assert_eq!(
+            tok.external_tsa_url.as_deref(),
+            Some("https://tsa.example.org/rfc3161")
+        );
+        assert_eq!(tok.nonce, Some(nonce));
+        assert_eq!(tok.serial_number, 777);
+        assert_eq!(tok.gen_time_secs, BASE_TIME + 100);
+        assert_eq!(tok.tsa_subject_cn, tsa_cert.subject_cn);
+        assert!(tok.timestamp_token_der_b64.is_some());
+        assert!(tok.fallback_reason.is_none());
+
+        verify_external_timestamp_token(&tok, &imprint_hex, DigestAlgorithm::Sha256, Some(nonce))
+            .unwrap();
+
+        // Tampering with signature in the token fails external verification.
+        let mut tampered = tok.clone();
+        tampered.signature[0] ^= 0xff;
+        assert!(matches!(
+            verify_external_timestamp_token(
+                &tampered,
+                &imprint_hex,
+                DigestAlgorithm::Sha256,
+                Some(nonce),
+            ),
+            Err(TsaError::VerificationFailed(_))
+        ));
+    }
+}
+
+#[test]
+fn tsa_resp_rejects_mismatched_nonce_digest_alg_pki_status_and_missing_eku() {
+    let (svc, created) = setup_hsm_service();
+    let tsa_cert = created.tsa_cert.as_ref().unwrap();
+    let imprint = vec![0x42; 32];
+    let other_imprint = vec![0x99; 32];
+    let nonce = 12345;
+
+    // 1. Mismatched nonce
+    let bad_nonce_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        1,
+        BASE_TIME + 10,
+        Some(nonce + 1),
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &bad_nonce_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 2. Missing nonce
+    let missing_nonce_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        2,
+        BASE_TIME + 10,
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &missing_nonce_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 3. Mismatched digest
+    let bad_digest_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &other_imprint,
+        3,
+        BASE_TIME + 10,
+        Some(nonce),
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &bad_digest_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 4. Mismatched hash algorithm (SHA-384 response for SHA-256 request)
+    let sha384_imprint = vec![0x42; 48];
+    let wrong_alg_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha384,
+        &sha384_imprint,
+        4,
+        BASE_TIME + 10,
+        Some(nonce),
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &wrong_alg_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 5. PKIStatus::rejection (2)
+    let rejected_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        2,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        5,
+        BASE_TIME + 10,
+        Some(nonce),
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &rejected_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::ExternalTsaFailed(_))
+    ));
+
+    // 6. Embedded cert lacking id-kp-timeStamping EKU (using a code-signing cert)
+    let code_cert = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "NotATsa".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "sec@acme.example".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME + 5,
+        )
+        .unwrap();
+    let bad_eku_tsr = build_rfc3161_timestamp_resp(
+        &code_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        6,
+        BASE_TIME + 10,
+        Some(nonce),
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &bad_eku_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 7. Trailing DER bytes rejected
+    let mut with_trailing = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        7,
+        BASE_TIME + 10,
+        Some(nonce),
+        true,
+    )
+    .unwrap();
+    with_trailing.push(0x00);
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &with_trailing,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(_))
+    ));
+
+    // 8. Omitted signer certificate (embed_cert = false) must fail closed
+    let omitted_cert_tsr = build_rfc3161_timestamp_resp(
+        tsa_cert,
+        svc.keystore(),
+        0,
+        DEFAULT_TSA_POLICY_OID,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        8,
+        BASE_TIME + 10,
+        Some(nonce),
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        parse_and_verify_timestamp_resp(
+            &omitted_cert_tsr,
+            "https://tsa.example.org/ts",
+            &imprint,
+            DigestAlgorithm::Sha256,
+            nonce,
+        ),
+        Err(TsaError::VerificationFailed(m)) if m.contains("omitted signer certificate")
+    ));
+}
+
+#[tokio::test]
+async fn tsa_external_ssrf_blocks_private_loopback_metadata_and_dns_rebinding() {
+    use crate::notify::egress::tests::StaticResolver;
+
+    let resolver = Arc::new(StaticResolver::with(&[
+        ("rebind-meta.example.org", "169.254.169.254"),
+        ("rebind-loopback.example.org", "127.0.0.1"),
+        ("rebind-rfc1918.example.org", "10.20.30.40"),
+        ("rebind-mixed.example.org", "93.184.216.34"),
+        ("rebind-mixed.example.org", "192.168.1.5"),
+    ]));
+    let client = ExternalTsaClient::new().with_resolver(resolver);
+    let req = TimestampRequest {
+        message_imprint_hex: "aa".repeat(32),
+        hash_algorithm: DigestAlgorithm::Sha256,
+        nonce: Some(42),
+        external_tsa_url: None,
+    };
+
+    for blocked_url in [
+        "https://127.0.0.1/ts",
+        "https://[::1]/ts",
+        "https://10.0.0.5/ts",
+        "https://172.16.0.1/ts",
+        "https://192.168.1.1/ts",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[fd00:ec2::254]/ts",
+        "https://[::ffff:127.0.0.1]/ts",
+        "https://localhost/ts",
+        "https://tsa.local/ts",
+        "https://tsa.internal/ts",
+        "https://rebind-meta.example.org/ts",
+        "https://rebind-loopback.example.org/ts",
+        "https://rebind-rfc1918.example.org/ts",
+        "https://rebind-mixed.example.org/ts",
+    ] {
+        let err = client
+            .request_timestamp(blocked_url, &req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TsaError::SsrfBlocked(_)),
+            "expected SsrfBlocked for {blocked_url}, got {err:?}"
+        );
+    }
+
+    // Plain HTTP is refused as InvalidExternalUrl.
+    assert!(matches!(
+        client
+            .request_timestamp("http://tsa.example.org/ts", &req)
+            .await,
+        Err(TsaError::InvalidExternalUrl(_))
+    ));
+
+    // Even when fallback_to_internal is enabled, SSRF blocks MUST fail closed (no fallback).
+    let (base_svc, _) = setup_hsm_service();
+    let rebind_resolver = Arc::new(StaticResolver::with(&[(
+        "tsa.example.org",
+        "169.254.169.254",
+    )]));
+    let svc =
+        base_svc.with_external_tsa_client(ExternalTsaClient::new().with_resolver(rebind_resolver));
+    svc.set_tsa_config(
+        TENANT,
+        TsaConfig::External {
+            url: "https://tsa.example.org/rfc3161".to_owned(),
+            fallback_to_internal: true,
+        },
+    )
+    .unwrap();
+    let err = svc
+        .issue_timestamp_async(TENANT, &req, BASE_TIME + 20)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TsaError::SsrfBlocked(_)),
+        "expected SSRF fail-closed without fallback, got {err:?}"
+    );
+}
+
+async fn spawn_loopback_http_tsa<F, Fut>(handler: F) -> std::net::SocketAddr
+where
+    F: Fn(hyper::Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = hyper::Response<http_body_util::Full<hyper::body::Bytes>>>
+        + Send
+        + 'static,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req| {
+                    let h = Arc::clone(&h);
+                    async move { Ok::<_, std::convert::Infallible>(h(req).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn tsa_external_loopback_tls_roundtrip_and_signing_job() {
+    use std::str::FromStr as _;
+
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use palisade_proto::events::{DnsName, Timestamp};
+    use rustls::ServerConfig;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio_rustls::TlsAcceptor;
+
+    use crate::notify::channels::tls_client_config;
+    use crate::notify::egress::tests::StaticResolver;
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    // Issue an ephemeral TLS server cert valid right now for `tsa.example.test`.
+    let now_ts = jiff::Timestamp::now();
+    let now_secs = now_ts.as_second();
+    let proto_now = Timestamp::from_unix_micros(now_secs * 1_000_000).unwrap();
+    let names = [DnsName::from_str("tsa.example.test").unwrap()];
+    let pki = crate::enrol::Authority::generate(proto_now, &names).unwrap();
+    let chain: Vec<CertificateDer<'static>> = pki
+        .server_chain
+        .iter()
+        .map(|d| CertificateDer::from(d.clone()))
+        .collect();
+    let root_der = CertificateDer::from(pki.authority.root_der().to_vec());
+    let server_tls = ServerConfig::builder_with_provider(Arc::new(crate::tls::provider(
+        crate::config::CryptoProfile::Default,
+    )))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        chain,
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.server_key.expose().to_vec())),
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_tls));
+
+    // Create a separate TSA signing CA valid at `now_secs` to back the mock external TSA server.
+    let external_tsa_svc = SigningCaService::for_tests();
+    let ext_created = external_tsa_svc
+        .create_managed_ca(
+            "ext-tsa",
+            CreateManagedCaRequest {
+                organisation: "External RFC 3161 TSA".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: Some(DigestAlgorithm::Sha256),
+                root_validity_days: Some(365),
+                issuing_validity_days: Some(180),
+                offline_root_passphrase: "ext-tsa-passphrase-123".to_owned(),
+                owner: "tsa-ops@example.org".to_owned(),
+                review_date: None,
+                issue_tsa_cert: true,
+            },
+            now_secs - 60,
+        )
+        .unwrap();
+    let ext_tsa_cert = Arc::new(ext_created.tsa_cert.unwrap());
+    let ext_tsa_cn = ext_tsa_cert.subject_cn.clone();
+    let ext_tsa_ks = Arc::clone(external_tsa_svc.keystore());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_ct = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_ct_srv = Arc::clone(&seen_ct);
+
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let cert = Arc::clone(&ext_tsa_cert);
+            let ks = Arc::clone(&ext_tsa_ks);
+            let seen = Arc::clone(&seen_ct_srv);
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let cert = Arc::clone(&cert);
+                        let ks = Arc::clone(&ks);
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let ct = req
+                                .headers()
+                                .get(hyper::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            seen.lock().unwrap().push(ct);
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let (alg, imprint, nonce) = parse_timestamp_req_der(&body).unwrap();
+                            assert!(
+                                nonce.is_some_and(|n| n != 0),
+                                "client must send a fresh non-zero CSPRNG nonce"
+                            );
+                            let resp_der = build_rfc3161_timestamp_resp(
+                                &cert,
+                                &ks,
+                                0,
+                                DEFAULT_TSA_POLICY_OID,
+                                alg,
+                                &imprint,
+                                9001,
+                                now_secs,
+                                nonce,
+                                true,
+                            )
+                            .unwrap();
+                            Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .header(
+                                        hyper::header::CONTENT_TYPE,
+                                        CONTENT_TYPE_TIMESTAMP_REPLY,
+                                    )
+                                    .body(Full::new(Bytes::from(resp_der)))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls_stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let client_tls = tls_client_config(false, &[root_der]).unwrap();
+    let tsa_client = ExternalTsaClient::new()
+        .with_ssrf_policy(SsrfPolicy {
+            allow_hosts: vec!["tsa.example.test".to_owned()],
+            allow_cidrs: Vec::new(),
+        })
+        .with_resolver(Arc::new(StaticResolver::with(&[(
+            "tsa.example.test",
+            "127.0.0.1",
+        )])))
+        .with_tls_config(client_tls);
+
+    let tsa_url = format!("https://tsa.example.test:{}/rfc3161", addr.port());
+
+    let svc = SigningCaService::for_tests().with_external_tsa_client(tsa_client);
+    svc.create_managed_ca(
+        TENANT,
+        CreateManagedCaRequest {
+            organisation: "Acme Corp".to_owned(),
+            algorithm: SigningKeyAlgorithm::Rsa2048,
+            digest_algorithm: Some(DigestAlgorithm::Sha256),
+            root_validity_days: Some(365),
+            issuing_validity_days: Some(180),
+            offline_root_passphrase: "acme-root-passphrase-123".to_owned(),
+            owner: "sec@acme.example".to_owned(),
+            review_date: None,
+            issue_tsa_cert: true,
+        },
+        now_secs - 60,
+    )
+    .unwrap();
+    svc.set_tsa_config(
+        TENANT,
+        TsaConfig::External {
+            url: tsa_url.clone(),
+            fallback_to_internal: false,
+        },
+    )
+    .unwrap();
+
+    // 1. Direct async timestamp request over real loopback TLS
+    let imprint = "cd".repeat(32);
+    let token = svc
+        .issue_timestamp_async(
+            TENANT,
+            &TimestampRequest {
+                message_imprint_hex: imprint.clone(),
+                hash_algorithm: DigestAlgorithm::Sha256,
+                nonce: None,
+                external_tsa_url: None,
+            },
+            now_secs,
+        )
+        .await
+        .unwrap();
+    assert_eq!(token.source, TsaTokenSource::External);
+    assert_eq!(token.external_tsa_url.as_deref(), Some(tsa_url.as_str()));
+    assert_eq!(token.tsa_subject_cn, ext_tsa_cn);
+    assert!(token.nonce.is_some_and(|n| n != 0));
+    assert!(token.timestamp_token_der_b64.is_some());
+    svc.verify_timestamp(
+        TENANT,
+        &token,
+        &imprint,
+        DigestAlgorithm::Sha256,
+        token.nonce,
+    )
+    .unwrap();
+
+    // 2. End-to-end async signing job timestamped by the real loopback TLS TSA
+    let leaf = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "TlsTsaApp".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "eng@acme.example".to_owned(),
+                review_date: None,
+            },
+            now_secs - 10,
+        )
+        .unwrap();
+    let job = svc
+        .submit_signing_job_async(
+            TENANT,
+            machine_requester("ci-1", "release-ci", "acme/app"),
+            SubmitSigningJobRequest {
+                signing_cert_id: leaf.id,
+                format: SigningFormat::DetachedPkcs7,
+                input: SigningInput::FullArtefact {
+                    payload_b64: B64.encode(b"signed-binary-payload"),
+                    declared_size_bytes: None,
+                },
+                digest_algorithm: Some(DigestAlgorithm::Sha256),
+                timestamp: true,
+                external_tsa_url: None,
+                metadata: BuildMetadata::default(),
+                signed_metadata: SignedMetadataAttributes::default(),
+            },
+            now_secs,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.status, SigningJobStatus::Signed);
+    let job_ts = job.output.unwrap().timestamp_token.unwrap();
+    assert_eq!(job_ts.source, TsaTokenSource::External);
+    assert_eq!(job_ts.external_tsa_url.as_deref(), Some(tsa_url.as_str()));
+    assert!(job_ts.timestamp_token_der_b64.is_some());
+    svc.verify_timestamp(
+        TENANT,
+        &job_ts,
+        &job_ts.message_imprint_hex,
+        DigestAlgorithm::Sha256,
+        job_ts.nonce,
+    )
+    .unwrap();
+
+    // Both requests must have used `application/timestamp-query`.
+    let cts = seen_ct.lock().unwrap().clone();
+    assert_eq!(cts.len(), 2);
+    assert!(cts.iter().all(|ct| ct == CONTENT_TYPE_TIMESTAMP_QUERY));
+}
+
+#[tokio::test]
+async fn tsa_external_loopback_rejects_5xx_redirect_wrong_ct_oversized_timeout_and_bad_nonce() {
+    use std::time::Duration;
+
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    let (svc, created) = setup_hsm_service();
+    let tsa_cert = Arc::new(created.tsa_cert.unwrap());
+    let ks = Arc::clone(svc.keystore());
+
+    let loopback_client = || {
+        ExternalTsaClient::new()
+            .with_ssrf_policy(SsrfPolicy {
+                allow_cidrs: vec!["127.0.0.1/32".to_owned()],
+                allow_hosts: Vec::new(),
+            })
+            .with_allow_http_for_tests(true)
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
+    };
+
+    let req = TimestampRequest {
+        message_imprint_hex: "ef".repeat(32),
+        hash_algorithm: DigestAlgorithm::Sha256,
+        nonce: Some(8888),
+        external_tsa_url: None,
+    };
+
+    // 1. HTTP 503
+    let addr_503 = spawn_loopback_http_tsa(|_req| async {
+        hyper::Response::builder()
+            .status(503)
+            .body(Full::new(Bytes::from_static(b"unavailable")))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .request_timestamp(&format!("http://{addr_503}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("503")
+    ));
+
+    // 2. HTTP 302 redirect (must be refused, never followed)
+    let addr_302 = spawn_loopback_http_tsa(|_req| async {
+        hyper::Response::builder()
+            .status(302)
+            .header(hyper::header::LOCATION, "https://169.254.169.254/latest")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .request_timestamp(&format!("http://{addr_302}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("redirect")
+    ));
+
+    // 3. Wrong Content-Type
+    let addr_ct = spawn_loopback_http_tsa(|_req| async {
+        hyper::Response::builder()
+            .status(200)
+            .header(hyper::header::CONTENT_TYPE, "text/html")
+            .body(Full::new(Bytes::from_static(b"<html>nope</html>")))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .request_timestamp(&format!("http://{addr_ct}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("Content-Type")
+    ));
+
+    // 4a. Oversized response body (> configured cap, with Content-Length)
+    let addr_big = spawn_loopback_http_tsa(|_req| async {
+        hyper::Response::builder()
+            .status(200)
+            .header(hyper::header::CONTENT_TYPE, CONTENT_TYPE_TIMESTAMP_REPLY)
+            .body(Full::new(Bytes::from(vec![0x30u8; 4096])))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .with_max_response_bytes(1024)
+            .request_timestamp(&format!("http://{addr_big}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("limit")
+    ));
+
+    // 4b. Oversized chunked response body (no Content-Length header -> Limited enforces cap)
+    let chunked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chunked_addr = chunked_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        if let Ok((mut s, _)) = chunked_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let chunk = vec![b'A'; 2048];
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {CONTENT_TYPE_TIMESTAMP_REPLY}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                chunk.len()
+            );
+            let _ = s.write_all(header.as_bytes()).await;
+            let _ = s.write_all(&chunk).await;
+            let _ = s.write_all(b"\r\n0\r\n\r\n").await;
+        }
+    });
+    assert!(matches!(
+        loopback_client()
+            .with_max_response_bytes(1024)
+            .request_timestamp(&format!("http://{chunked_addr}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("limit")
+    ));
+
+    // 5. Timeout
+    let addr_slow = spawn_loopback_http_tsa(|_req| async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        hyper::Response::builder()
+            .status(200)
+            .header(hyper::header::CONTENT_TYPE, CONTENT_TYPE_TIMESTAMP_REPLY)
+            .body(Full::new(Bytes::from_static(b"late")))
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .with_timeouts(Duration::from_millis(80), Duration::from_millis(80))
+            .request_timestamp(&format!("http://{addr_slow}/ts"), &req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("timed out")
+    ));
+
+    // 6. Mismatched nonce from live loopback TSA
+    let cert_bad_nonce = Arc::clone(&tsa_cert);
+    let ks_bad_nonce = Arc::clone(&ks);
+    let addr_bad_nonce = spawn_loopback_http_tsa(move |req| {
+        let cert = Arc::clone(&cert_bad_nonce);
+        let ks = Arc::clone(&ks_bad_nonce);
+        async move {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let (alg, imprint, nonce) = parse_timestamp_req_der(&body).unwrap();
+            let resp_der = build_rfc3161_timestamp_resp(
+                &cert,
+                &ks,
+                0,
+                DEFAULT_TSA_POLICY_OID,
+                alg,
+                &imprint,
+                10,
+                BASE_TIME + 50,
+                nonce.map(|n| n.wrapping_add(1)),
+                true,
+            )
+            .unwrap();
+            hyper::Response::builder()
+                .status(200)
+                .header(hyper::header::CONTENT_TYPE, CONTENT_TYPE_TIMESTAMP_REPLY)
+                .body(Full::new(Bytes::from(resp_der)))
+                .unwrap()
+        }
+    })
+    .await;
+    assert!(matches!(
+        loopback_client()
+            .request_timestamp(&format!("http://{addr_bad_nonce}/ts"), &req)
+            .await,
+        Err(TsaError::VerificationFailed(_))
+    ));
+}
+
+#[tokio::test]
+async fn tsa_external_fallback_semantics_and_no_silent_forging() {
+    use std::time::Duration;
+
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    let addr_500 = spawn_loopback_http_tsa(|_req| async {
+        hyper::Response::builder()
+            .status(500)
+            .body(Full::new(Bytes::from_static(b"internal error")))
+            .unwrap()
+    })
+    .await;
+    let url = format!("http://{addr_500}/ts");
+
+    let client = ExternalTsaClient::new()
+        .with_ssrf_policy(SsrfPolicy {
+            allow_cidrs: vec!["127.0.0.1/32".to_owned()],
+            allow_hosts: Vec::new(),
+        })
+        .with_allow_http_for_tests(true)
+        .with_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+
+    let (base_svc, created) = setup_hsm_service();
+    let tsa_cert = created.tsa_cert.unwrap();
+    let svc = base_svc.with_external_tsa_client(client);
+
+    let req = TimestampRequest {
+        message_imprint_hex: "11".repeat(32),
+        hash_algorithm: DigestAlgorithm::Sha256,
+        nonce: Some(31415),
+        external_tsa_url: None,
+    };
+
+    // Low-level internal signer refuses external_tsa_url (never silently forges).
+    let mut req_with_url = req.clone();
+    req_with_url.external_tsa_url = Some("https://tsa.example.org/ts".to_owned());
+    assert!(matches!(
+        issue_timestamp_token(&tsa_cert, svc.keystore(), &req_with_url, 1, BASE_TIME + 50),
+        Err(TsaError::ExternalTsaFailed(_))
+    ));
+
+    // 1. fallback_to_internal = false: fails cleanly on both async and sync paths.
+    svc.set_tsa_config(
+        TENANT,
+        TsaConfig::External {
+            url: url.clone(),
+            fallback_to_internal: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        svc.issue_timestamp_async(TENANT, &req, BASE_TIME + 50)
+            .await,
+        Err(TsaError::ExternalTsaFailed(_))
+    ));
+    assert!(matches!(
+        svc.issue_timestamp(TENANT, &req, BASE_TIME + 50),
+        Err(TsaError::ExternalTsaFailed(_))
+    ));
+
+    // 2. fallback_to_internal = true: falls back with explicit InternalFallback provenance
+    //    and external_tsa_url == None (never claims the external URL signed it).
+    svc.set_tsa_config(
+        TENANT,
+        TsaConfig::External {
+            url,
+            fallback_to_internal: true,
+        },
+    )
+    .unwrap();
+    let fallback_tok = svc
+        .issue_timestamp_async(TENANT, &req, BASE_TIME + 50)
+        .await
+        .unwrap();
+    assert_eq!(fallback_tok.source, TsaTokenSource::InternalFallback);
+    assert!(fallback_tok.external_tsa_url.is_none());
+    assert!(
+        fallback_tok
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("500")),
+        "expected fallback_reason mentioning HTTP 500, got {:?}",
+        fallback_tok.fallback_reason
+    );
+    svc.verify_timestamp(
+        TENANT,
+        &fallback_tok,
+        &req.message_imprint_hex,
+        DigestAlgorithm::Sha256,
+        req.nonce,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn http_tsa_timestamp_route_blocks_ssrf_external_url() {
+    let state = MgmtState::for_tests();
+    let admin = issue_bearer(&state, vec!["admin:all"]);
+    let app = crate::mgmt::routes::router(state);
+
+    let (st, body) = send_json(
+        &app,
+        Request::post("/api/v1/signing/tsa/timestamp")
+            .header(header::AUTHORIZATION, &admin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "message_imprint_hex": "aa".repeat(32),
+                    "hash_algorithm": "sha256",
+                    "external_tsa_url": "https://169.254.169.254/latest/meta-data/"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+#[tokio::test]
+async fn tsa_external_slow_dns_and_mid_flight_cert_revocation_are_handled() {
+    use std::net::IpAddr;
+    use std::time::Duration;
+
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+
+    use crate::notify::BoxFuture;
+    use crate::notify::egress::Resolver;
+    use crate::webhooks::ssrf::SsrfPolicy;
+
+    // 1. Slow DNS resolver must be bounded by `total_timeout`.
+    struct SlowResolver;
+    impl Resolver for SlowResolver {
+        fn lookup<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> BoxFuture<'a, std::io::Result<Vec<IpAddr>>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Ok(vec!["93.184.216.34".parse().unwrap()])
+            })
+        }
+    }
+
+    let dns_client = ExternalTsaClient::new()
+        .with_resolver(Arc::new(SlowResolver))
+        .with_timeouts(Duration::from_millis(80), Duration::from_millis(80));
+    let ts_req = TimestampRequest {
+        message_imprint_hex: "aa".repeat(32),
+        hash_algorithm: DigestAlgorithm::Sha256,
+        nonce: Some(7),
+        external_tsa_url: None,
+    };
+    assert!(matches!(
+        dns_client
+            .request_timestamp("https://slow-dns.example.org/ts", &ts_req)
+            .await,
+        Err(TsaError::ExternalTsaFailed(m)) if m.contains("timed out")
+    ));
+
+    // 2. Certificate revoked while `submit_signing_job_async` awaits external TSA must fail closed in Phase 3.
+    let (base_svc, created) = setup_hsm_service();
+    let tsa_cert = Arc::new(created.tsa_cert.unwrap());
+    let ks = Arc::clone(base_svc.keystore());
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+    let addr = spawn_loopback_http_tsa(move |req| {
+        let cert = Arc::clone(&tsa_cert);
+        let ks = Arc::clone(&ks);
+        let entered_tx = Arc::clone(&entered_tx);
+        let release_rx = Arc::clone(&release_rx);
+        async move {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let (alg, imprint, nonce) = parse_timestamp_req_der(&body).unwrap();
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().await.take() {
+                let _ = rx.await;
+            }
+            let resp_der = build_rfc3161_timestamp_resp(
+                &cert,
+                &ks,
+                0,
+                DEFAULT_TSA_POLICY_OID,
+                alg,
+                &imprint,
+                42,
+                BASE_TIME + 50,
+                nonce,
+                true,
+            )
+            .unwrap();
+            hyper::Response::builder()
+                .status(200)
+                .header(hyper::header::CONTENT_TYPE, CONTENT_TYPE_TIMESTAMP_REPLY)
+                .body(Full::new(Bytes::from(resp_der)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let svc = Arc::new(
+        base_svc.with_external_tsa_client(
+            ExternalTsaClient::new()
+                .with_ssrf_policy(SsrfPolicy {
+                    allow_cidrs: vec!["127.0.0.1/32".to_owned()],
+                    allow_hosts: Vec::new(),
+                })
+                .with_allow_http_for_tests(true),
+        ),
+    );
+    svc.set_tsa_config(
+        TENANT,
+        TsaConfig::External {
+            url: format!("http://{addr}/ts"),
+            fallback_to_internal: false,
+        },
+    )
+    .unwrap();
+
+    let leaf = svc
+        .issue_certificate(
+            TENANT,
+            IssueCertificateRequest {
+                profile: CertificateProfile::CodeSigning,
+                product_or_team: "ToctouApp".to_owned(),
+                algorithm: SigningKeyAlgorithm::Rsa2048,
+                digest_algorithm: None,
+                validity_days: Some(365),
+                palisade_eku_oid: None,
+                signing_policy: CertSigningPolicy::default(),
+                owner: "eng@acme.example".to_owned(),
+                review_date: None,
+            },
+            BASE_TIME + 5,
+        )
+        .unwrap();
+    let leaf_id = leaf.id.clone();
+    let svc_task = Arc::clone(&svc);
+    let submit_handle = tokio::spawn(async move {
+        svc_task
+            .submit_signing_job_async(
+                TENANT,
+                machine_requester("ci-toctou", "release-ci", "acme/app"),
+                SubmitSigningJobRequest {
+                    signing_cert_id: leaf_id,
+                    format: SigningFormat::DetachedPkcs7,
+                    input: SigningInput::FullArtefact {
+                        payload_b64: B64.encode(b"payload"),
+                        declared_size_bytes: None,
+                    },
+                    digest_algorithm: Some(DigestAlgorithm::Sha256),
+                    timestamp: true,
+                    external_tsa_url: None,
+                    metadata: BuildMetadata::default(),
+                    signed_metadata: SignedMetadataAttributes::default(),
+                },
+                BASE_TIME + 50,
+            )
+            .await
+    });
+
+    // Wait until the request is actively awaiting the external TSA, then revoke the cert.
+    entered_rx.await.unwrap();
+    svc.revoke_certificate(
+        TENANT,
+        &leaf.id,
+        RevocationReason::KeyCompromise,
+        None,
+        BASE_TIME + 45,
+    )
+    .unwrap();
+    let _ = release_tx.send(());
+
+    let res = submit_handle.await.unwrap();
+    assert!(
+        matches!(res, Err(SigningError::PolicyDenied(_))),
+        "expected PolicyDenied when cert is revoked mid-flight, got {res:?}"
     );
 }

@@ -186,6 +186,18 @@ fn tsa_error_resp(err: TsaError) -> Response {
             "Validation failed",
             err.to_string(),
         ),
+        TsaError::SsrfBlocked(_) => problem_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "ssrf-blocked",
+            "Destination refused",
+            err.to_string(),
+        ),
+        TsaError::ExternalTsaFailed(_) => problem_resp(
+            StatusCode::BAD_GATEWAY,
+            "external-tsa-failed",
+            "External TSA failed",
+            err.to_string(),
+        ),
         TsaError::VerificationFailed(_) => problem_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
             "verification-failed",
@@ -662,7 +674,8 @@ async fn tsa_timestamp(
     };
     match state
         .signing_ca
-        .issue_timestamp(&principal.acting_tenant, &req, state.now_secs())
+        .issue_timestamp_async(&principal.acting_tenant, &req, state.now_secs())
+        .await
     {
         Ok(tok) => (StatusCode::OK, axum::Json(tok)).into_response(),
         Err(e) => tsa_error_resp(e),
@@ -679,12 +692,11 @@ async fn jobs_submit(State(state): State<MgmtState>, headers: HeaderMap, body: B
         Err(r) => return *r,
     };
     let requester = requester_from_principal(&principal);
-    let job = match state.signing_ca.submit_signing_job(
-        &principal.acting_tenant,
-        requester,
-        req,
-        state.now_secs(),
-    ) {
+    let job = match state
+        .signing_ca
+        .submit_signing_job_async(&principal.acting_tenant, requester, req, state.now_secs())
+        .await
+    {
         Ok(j) => j,
         Err(e) => return signing_error_resp(e),
     };
@@ -772,13 +784,17 @@ async fn jobs_approve(
         ));
     }
     let approver_mfa = human_mfa_verified_at_secs(&principal);
-    let job = match state.signing_ca.approve_signing_job_with_mfa(
-        &principal.acting_tenant,
-        &id,
-        &principal.id,
-        approver_mfa,
-        state.now_secs(),
-    ) {
+    let job = match state
+        .signing_ca
+        .approve_signing_job_with_mfa_async(
+            &principal.acting_tenant,
+            &id,
+            &principal.id,
+            approver_mfa,
+            state.now_secs(),
+        )
+        .await
+    {
         Ok(j) => j,
         Err(e) => return signing_error_resp(e),
     };
