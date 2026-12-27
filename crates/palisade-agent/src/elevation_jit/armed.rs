@@ -66,22 +66,78 @@ impl GrantCacheRuntime {
     ///
     /// Returns [`GrantCacheError::InvalidSignature`] or
     /// [`GrantCacheError::PathOnlyTargetDisallowed`].
-    pub fn ingest_signed_grant(&mut self, grant: AgentGrant) -> Result<(), GrantCacheError> {
+    pub fn ingest_signed_grant(&mut self, mut grant: AgentGrant) -> Result<(), GrantCacheError> {
         if grant.target.contains_path_only() {
             return Err(GrantCacheError::PathOnlyTargetDisallowed);
         }
         if !verify_grant_signature(&grant, &self.signing_key) {
             return Err(GrantCacheError::InvalidSignature);
         }
-        // Preserve higher local use count / terminal consumed state if the same
-        // grant revision is re-delivered before check-in reconciliation finishes.
-        if let Some(existing) = self.grants.get(&grant.id) {
-            if existing.status == GrantStatus::Consumed && grant.status == GrantStatus::Active {
+        // Preserve monotonic local state if the same grant is re-delivered
+        // before check-in reconciliation finishes: never downgrade terminal
+        // states or an already-Active grant back to Armed/Approved/Pending,
+        // keep the higher use count, tighten the launch window, and re-derive
+        // Consumed when uses are exhausted.
+        if let Some(existing) = self.grants.get(&grant.id).cloned() {
+            if existing.status.is_terminal() {
+                if grant.status == GrantStatus::Revoked && existing.status != GrantStatus::Revoked {
+                    let mut revoked = existing;
+                    revoked.status = GrantStatus::Revoked;
+                    revoked.use_count = revoked.use_count.max(grant.use_count);
+                    self.grants.insert(revoked.id.clone(), revoked);
+                }
                 return Ok(());
             }
-            if existing.status == GrantStatus::Revoked {
+            if existing.status == GrantStatus::Active
+                && matches!(
+                    grant.status,
+                    GrantStatus::Pending | GrantStatus::Approved | GrantStatus::Armed
+                )
+            {
+                let mut preserved = existing;
+                preserved.use_count = preserved.use_count.max(grant.use_count);
+                if is_uses_exhausted(preserved.uses, preserved.use_count) {
+                    preserved.status = GrantStatus::Consumed;
+                }
+                self.grants.insert(preserved.id.clone(), preserved);
                 return Ok(());
             }
+
+            grant.use_count = existing.use_count.max(grant.use_count);
+            if existing.status == grant.status
+                || (existing.status == GrantStatus::Active && grant.status.is_terminal())
+            {
+                grant.expiry.launch_window_not_before = existing
+                    .expiry
+                    .launch_window_not_before
+                    .max(grant.expiry.launch_window_not_before);
+                grant.expiry.launch_window_not_after = existing
+                    .expiry
+                    .launch_window_not_after
+                    .min(grant.expiry.launch_window_not_after);
+                grant.expiry.execution_not_after = match (
+                    existing.expiry.execution_not_after,
+                    grant.expiry.execution_not_after,
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, b) => b,
+                };
+            }
+            if let (Some(old_arm), Some(new_arm)) = (&existing.arm, &mut grant.arm)
+                && new_arm.triggered_at.is_none()
+            {
+                new_arm.triggered_at = old_arm.triggered_at;
+            }
+            if let (Some(old_ds), Some(new_ds)) =
+                (&existing.delayed_start, &mut grant.delayed_start)
+                && new_ds.started_at.is_none()
+            {
+                new_ds.started_at = old_ds.started_at;
+            }
+        }
+        if !grant.status.is_terminal() && is_uses_exhausted(grant.uses, grant.use_count) {
+            grant.status = GrantStatus::Consumed;
         }
         self.grants.insert(grant.id.clone(), grant);
         Ok(())
@@ -155,6 +211,17 @@ impl GrantCacheRuntime {
                     {
                         continue;
                     }
+                    if is_uses_exhausted(grant.uses, grant.use_count) {
+                        grant.status = GrantStatus::Consumed;
+                        self.pending_reports.push(GrantUseReport {
+                            grant_id: grant.id.clone(),
+                            use_count: grant.use_count,
+                            status: GrantStatus::Consumed,
+                            reported_at: now_secs,
+                        });
+                        best_denial = Some((NoGrantReason::Consumed, exec_permitted));
+                        continue;
+                    }
                     // Arm-and-trigger fires! Set launch window to now + active_duration_secs.
                     let active_secs = i64::try_from(arm.active_duration_secs).unwrap_or(3_600);
                     arm.triggered_at = Some(now_secs);
@@ -202,6 +269,17 @@ impl GrantCacheRuntime {
                             reported_at: now_secs,
                         });
                         best_denial = Some((NoGrantReason::Expired, exec_permitted));
+                        continue;
+                    }
+                    if is_uses_exhausted(grant.uses, grant.use_count) {
+                        grant.status = GrantStatus::Consumed;
+                        self.pending_reports.push(GrantUseReport {
+                            grant_id: grant.id.clone(),
+                            use_count: grant.use_count,
+                            status: GrantStatus::Consumed,
+                            reported_at: now_secs,
+                        });
+                        best_denial = Some((NoGrantReason::Consumed, exec_permitted));
                         continue;
                     }
                     let token_profile = grant.token_profile;
@@ -548,14 +626,17 @@ fn scope_matches(grant: &AgentGrant, candidate: &LaunchCandidate) -> bool {
     }
 }
 
+const fn is_uses_exhausted(uses: GrantUses, use_count: u32) -> bool {
+    match uses {
+        GrantUses::Once => use_count >= 1,
+        GrantUses::Limited { max_uses } => use_count >= max_uses,
+        GrantUses::Unlimited => false,
+    }
+}
+
 fn consume_one_use(grant: &mut AgentGrant, now_secs: i64, reports: &mut Vec<GrantUseReport>) {
     grant.use_count = grant.use_count.saturating_add(1);
-    let exhausted = match grant.uses {
-        GrantUses::Once => grant.use_count >= 1,
-        GrantUses::Limited { max_uses } => grant.use_count >= max_uses,
-        GrantUses::Unlimited => false,
-    };
-    if exhausted {
+    if is_uses_exhausted(grant.uses, grant.use_count) {
         grant.status = GrantStatus::Consumed;
     }
     reports.push(GrantUseReport {

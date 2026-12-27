@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+
 use palisade_policy::model::privilege::{AdminRemovalSettings, PreservedPrincipal};
 use palisade_policy::native::simulate::wildcard_match_ci;
 
@@ -59,6 +61,7 @@ pub struct Preserver<'a> {
     joined_domain: Option<String>,
     host: String,
     today: i64,
+    active_ephemeral_accounts: BTreeSet<String>,
 }
 
 /// One preserved principal whose review date has passed (ISM-1647).
@@ -90,7 +93,72 @@ impl<'a> Preserver<'a> {
             joined_domain,
             host: host.into(),
             today,
+            active_ephemeral_accounts: BTreeSet::new(),
         }
+    }
+
+    /// Registers the exact local ephemeral account names currently provisioned
+    /// by Palisade (empty by default when ephemeral-admin mode is disabled).
+    ///
+    /// Only bare local account names starting with [`EPHEMERAL_ACCOUNT_PREFIX`]
+    /// are accepted; qualified `DOMAIN\name` strings are ignored.
+    #[must_use]
+    pub fn with_active_ephemeral_accounts<I, S>(mut self, accounts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.active_ephemeral_accounts = normalize_ephemeral_account_names(accounts);
+        self
+    }
+
+    /// Whether `sid` belongs to this computer's local account domain.
+    /// Fails closed (`false`) when the machine domain SID is unknown.
+    #[must_use]
+    pub fn is_machine_local_sid(&self, sid: &str) -> bool {
+        let Some(machine) = &self.machine_domain else {
+            return false;
+        };
+        rid(sid).is_some()
+            && sid
+                .get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("s-1-5-21-"))
+            && domain_of(sid).is_some_and(|d| d.eq_ignore_ascii_case(machine))
+    }
+
+    /// Whether `(sid, name)` is a machine-local account in the exact set of
+    /// active ephemeral accounts currently registered on this [`Preserver`].
+    #[must_use]
+    pub fn is_active_ephemeral(&self, sid: &str, name: Option<&str>) -> bool {
+        self.is_active_ephemeral_in(sid, name, &self.active_ephemeral_accounts)
+    }
+
+    /// Whether `(sid, name)` is a machine-local account in `active_accounts`
+    /// (normalized lowercase bare `palisade-elev-*` names).
+    #[must_use]
+    pub fn is_active_ephemeral_in(
+        &self,
+        sid: &str,
+        name: Option<&str>,
+        active_accounts: &BTreeSet<String>,
+    ) -> bool {
+        if active_accounts.is_empty() || !self.is_machine_local_sid(sid) {
+            return false;
+        }
+        let Some(raw_name) = name else {
+            return false;
+        };
+        let bare = match raw_name.rsplit_once('\\') {
+            Some((dom, bare)) => {
+                if !self.host.is_empty() && !dom.eq_ignore_ascii_case(&self.host) {
+                    return false;
+                }
+                bare
+            }
+            None => raw_name,
+        };
+        let lower = bare.to_ascii_lowercase();
+        lower.starts_with(EPHEMERAL_ACCOUNT_PREFIX) && active_accounts.contains(&lower)
     }
 
     /// Why `member` stays, or `None` if the policy lets it go.
@@ -107,11 +175,9 @@ impl<'a> Preserver<'a> {
         {
             return Some(PreserveReason::BreakGlass);
         }
-        if member.name.as_deref().is_some_and(|n| {
-            bare_name(n)
-                .to_ascii_lowercase()
-                .starts_with(EPHEMERAL_ACCOUNT_PREFIX)
-        }) {
+        if member.kind == AccountKind::User
+            && self.is_active_ephemeral(&member.sid, member.name.as_deref())
+        {
             return Some(PreserveReason::Ephemeral);
         }
         if self.settings.preserve_domain_admins && self.is_domain_admins(&member.sid) {
@@ -186,6 +252,30 @@ fn is_os_principal(sid: &str) -> bool {
         || sid.starts_with("S-1-5-80-")
         || sid.starts_with("S-1-5-83-")
         || sid.starts_with("S-1-5-32-")
+}
+
+/// Normalizes bare local ephemeral account names starting with
+/// [`EPHEMERAL_ACCOUNT_PREFIX`] to lowercase, rejecting qualified
+/// `DOMAIN\name` entries and empty suffixes.
+#[must_use]
+pub(super) fn normalize_ephemeral_account_names<I, S>(accounts: I) -> BTreeSet<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    accounts
+        .into_iter()
+        .filter_map(|s| {
+            let raw = s.as_ref().trim();
+            if raw.contains('\\') {
+                return None;
+            }
+            let lower = raw.to_ascii_lowercase();
+            (lower.starts_with(EPHEMERAL_ACCOUNT_PREFIX)
+                && lower.len() > EPHEMERAL_ACCOUNT_PREFIX.len())
+            .then_some(lower)
+        })
+        .collect()
 }
 
 fn bare_name(qualified: &str) -> &str {

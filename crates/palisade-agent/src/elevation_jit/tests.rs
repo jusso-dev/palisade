@@ -676,3 +676,220 @@ fn ephemeral_admin_password_complexity_lifecycle_and_orphan_sweep() {
     assert!(!last.e8_compliant);
     assert_eq!(last.user_sid.as_deref(), Some(USER_SID));
 }
+
+#[test]
+fn ingest_preserves_monotonic_state_use_count_and_tightens_window() {
+    let (signer, kid, pk) = make_signer();
+    let mut cache = GrantCacheRuntime::new(pk);
+    let killer = MockProcessKiller::default();
+
+    // 1. Armed grant fired to Active (Consumed for Once) must NEVER be
+    // resurrected by re-delivering the signed Armed grant.
+    let mut armed = base_grant("g-armed-once", 1_000);
+    armed.status = GrantStatus::Armed;
+    armed.uses = GrantUses::Once;
+    armed.arm = Some(ArmConfig {
+        arm_window_secs: 86_400,
+        active_duration_secs: 3_600,
+        pinned_sha256: HASH_A.to_owned(),
+        armed_at: 1_000,
+        arm_expires_at: 87_400,
+        triggered_at: None,
+    });
+    sign(&signer, &kid, &mut armed);
+    cache.ingest_signed_grant(armed.clone()).unwrap();
+
+    assert!(matches!(
+        cache.evaluate_launch(
+            &candidate(HASH_A, 10),
+            ExplicitRuleVerdict::Unmatched,
+            2_000,
+        ),
+        LaunchDecision::Elevate {
+            triggered_armed: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        cache.get("g-armed-once").unwrap().status,
+        GrantStatus::Consumed
+    );
+    cache.ingest_signed_grant(armed).unwrap();
+    assert_eq!(
+        cache.get("g-armed-once").unwrap().status,
+        GrantStatus::Consumed
+    );
+    assert_eq!(cache.get("g-armed-once").unwrap().use_count, 1);
+
+    // 2. Expired / ExpiredUnused grants must NEVER be resurrected by re-delivery.
+    let mut exp_unused = base_grant("g-exp-unused", 1_000);
+    exp_unused.status = GrantStatus::Approved;
+    exp_unused.delayed_start = Some(DelayedStartConfig {
+        start_window_secs: 600,
+        active_duration_secs: 600,
+        approved_at: 1_000,
+        start_deadline: 1_600,
+        started_at: None,
+    });
+    sign(&signer, &kid, &mut exp_unused);
+    cache.ingest_signed_grant(exp_unused.clone()).unwrap();
+    cache.tick(1_700, &killer);
+    assert_eq!(
+        cache.get("g-exp-unused").unwrap().status,
+        GrantStatus::ExpiredUnused
+    );
+    cache.ingest_signed_grant(exp_unused).unwrap();
+    assert_eq!(
+        cache.get("g-exp-unused").unwrap().status,
+        GrantStatus::ExpiredUnused
+    );
+
+    // 3. Active grant must NEVER be downgraded back to Armed/Approved.
+    let mut delayed_active = base_grant("g-delayed-active", 5_000);
+    delayed_active.status = GrantStatus::Approved;
+    delayed_active.uses = GrantUses::Unlimited;
+    delayed_active.delayed_start = Some(DelayedStartConfig {
+        start_window_secs: 3_600,
+        active_duration_secs: 1_800,
+        approved_at: 5_000,
+        start_deadline: 8_600,
+        started_at: None,
+    });
+    sign(&signer, &kid, &mut delayed_active);
+    cache.ingest_signed_grant(delayed_active.clone()).unwrap();
+    cache.start_now("g-delayed-active", 6_000).unwrap();
+    assert_eq!(
+        cache.get("g-delayed-active").unwrap().status,
+        GrantStatus::Active
+    );
+    cache.ingest_signed_grant(delayed_active).unwrap();
+    let after_redeliver = cache.get("g-delayed-active").unwrap();
+    assert_eq!(after_redeliver.status, GrantStatus::Active);
+    assert_eq!(after_redeliver.expiry.launch_window_not_after, 7_800);
+
+    // 4. Active Limited grant re-delivery preserves max(use_count), tightens
+    // launch_window_not_after, and re-derives Consumed when exhausted.
+    let mut limited = base_grant("g-limited", 10_000);
+    limited.uses = GrantUses::Limited { max_uses: 2 };
+    limited.expiry.launch_window_not_after = 12_000;
+    sign(&signer, &kid, &mut limited);
+    cache.ingest_signed_grant(limited).unwrap();
+
+    assert!(matches!(
+        cache.evaluate_launch(
+            &candidate(HASH_A, 20),
+            ExplicitRuleVerdict::Unmatched,
+            10_100,
+        ),
+        LaunchDecision::Elevate { .. }
+    ));
+    assert_eq!(cache.get("g-limited").unwrap().use_count, 1);
+
+    // Re-deliver same ID with wider launch window and use_count=0:
+    // use_count stays 1, launch_window_not_after stays tightened at 12_000.
+    let mut wider = base_grant("g-limited", 10_000);
+    wider.uses = GrantUses::Limited { max_uses: 2 };
+    wider.use_count = 0;
+    wider.expiry.launch_window_not_after = 20_000;
+    sign(&signer, &kid, &mut wider);
+    cache.ingest_signed_grant(wider).unwrap();
+    let merged = cache.get("g-limited").unwrap();
+    assert_eq!(merged.use_count, 1);
+    assert_eq!(merged.expiry.launch_window_not_after, 12_000);
+    assert_eq!(merged.status, GrantStatus::Active);
+
+    // Tightening max_uses to 1 while local use_count is 1 re-derives Consumed!
+    let mut tightened = base_grant("g-limited", 10_000);
+    tightened.uses = GrantUses::Limited { max_uses: 1 };
+    tightened.use_count = 0;
+    tightened.expiry.launch_window_not_after = 11_000;
+    sign(&signer, &kid, &mut tightened);
+    cache.ingest_signed_grant(tightened).unwrap();
+    let consumed = cache.get("g-limited").unwrap();
+    assert_eq!(consumed.use_count, 1);
+    assert_eq!(consumed.expiry.launch_window_not_after, 11_000);
+    assert_eq!(consumed.status, GrantStatus::Consumed);
+}
+
+#[test]
+fn evaluate_launch_blocks_zero_max_uses_and_exhausted_active_grants() {
+    let (signer, kid, pk) = make_signer();
+    let mut cache = GrantCacheRuntime::new(pk);
+
+    let mut zero_uses = base_grant("g-zero", 1_000);
+    zero_uses.uses = GrantUses::Limited { max_uses: 0 };
+    sign(&signer, &kid, &mut zero_uses);
+    cache.ingest_signed_grant(zero_uses).unwrap();
+
+    assert_eq!(
+        cache.evaluate_launch(
+            &candidate(HASH_A, 30),
+            ExplicitRuleVerdict::Unmatched,
+            1_100,
+        ),
+        LaunchDecision::NotElevated {
+            reason: NoGrantReason::Consumed,
+            execution_permitted: false,
+        }
+    );
+
+    let mut pre_exhausted = base_grant("g-exhausted", 1_000);
+    pre_exhausted.uses = GrantUses::Limited { max_uses: 2 };
+    pre_exhausted.use_count = 2;
+    sign(&signer, &kid, &mut pre_exhausted);
+    cache.ingest_signed_grant(pre_exhausted).unwrap();
+
+    assert_eq!(
+        cache.evaluate_launch(
+            &candidate(HASH_A, 31),
+            ExplicitRuleVerdict::Unmatched,
+            1_100,
+        ),
+        LaunchDecision::NotElevated {
+            reason: NoGrantReason::Consumed,
+            execution_permitted: false,
+        }
+    );
+}
+
+#[test]
+fn session_admin_extend_rejects_expired_session_before_watchdog() {
+    let accounts = Arc::new(MockAccounts::new("S-1-5-21-100-200-300", None, "WS03"));
+    accounts.set_group(ADMINISTRATORS_SID, &[ADMIN_SID]);
+    let journal = Arc::new(CompatJournal::in_memory([11u8; 32]));
+    let runtime = SessionAdminRuntime::new(Arc::clone(&accounts) as Arc<_>, journal);
+    runtime.set_enabled(true);
+
+    let active = runtime
+        .activate(
+            SessionAdminActivation {
+                grant_id: "sa-exp".to_owned(),
+                user_sid: USER_SID.to_owned(),
+                duration_secs: 600,
+                extensions_max: 2,
+                user_can_end_early: true,
+                preserve_during_screen_lock: true,
+                terminate_session_processes_at_end: false,
+                force_logoff_at_end: false,
+                warn_before_expiry_secs: vec![],
+                mechanism: ElevationMechanism::LocalGroupMembership,
+            },
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(active.expires_at, 1_600);
+
+    // Extending at exact expiry or after expiry (before watchdog_tick runs) is rejected.
+    assert!(matches!(
+        runtime.extend("sa-exp", 300, 1_600),
+        Err(CompatRuntimeError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        runtime.extend("sa-exp", 300, 1_900),
+        Err(CompatRuntimeError::InvalidRequest(_))
+    ));
+    let still = runtime.active_sessions();
+    assert_eq!(still.len(), 1);
+    assert_eq!(still[0].expires_at, 1_600);
+    assert_eq!(still[0].extensions_used, 0);
+}

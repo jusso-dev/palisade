@@ -701,6 +701,11 @@ impl SessionAdminRuntime {
         let Some(session) = st.active.get_mut(grant_id) else {
             return Err(CompatRuntimeError::NotFound);
         };
+        if now_secs >= session.expires_at {
+            return Err(CompatRuntimeError::InvalidRequest(
+                "session has already expired".to_owned(),
+            ));
+        }
         if session.extensions_used >= session.extensions_max {
             return Err(CompatRuntimeError::ExtensionLimitReached);
         }
@@ -1274,6 +1279,20 @@ impl EphemeralAdminRuntime {
     /// Explicitly enables or disables ephemeral one-time admin account mode.
     pub fn set_enabled(&self, enabled: bool) {
         self.lock().enabled = enabled;
+    }
+
+    /// Returns the exact lowercase local account names currently provisioned by
+    /// this runtime (empty when ephemeral-admin mode is disabled).
+    #[must_use]
+    pub fn active_account_names(&self) -> BTreeSet<String> {
+        let st = self.lock();
+        if !st.enabled {
+            return BTreeSet::new();
+        }
+        st.active
+            .values()
+            .map(|a| a.account_name.to_ascii_lowercase())
+            .collect()
     }
 
     /// Provisions a one-time ephemeral local admin account for a single

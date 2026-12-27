@@ -26,6 +26,42 @@ pub const COALESCE_WINDOW_SECS: i64 = 30;
 pub const GLOBAL_BURST_WINDOW_SECS: i64 = 10;
 /// Global notification cap per 10 seconds (5 notifications, #146).
 pub const GLOBAL_BURST_MAX_NOTIFICATIONS: usize = 5;
+/// Maximum entries retained in each bounded C/R / `.palgrant` replay set (#121).
+pub const MAX_REPLAY_ENTRIES: usize = 4_096;
+
+#[derive(Clone, Debug)]
+struct BoundedReplaySet<T: Ord + Clone> {
+    entries: BTreeSet<T>,
+    order: VecDeque<T>,
+    cap: usize,
+}
+
+impl<T: Ord + Clone> BoundedReplaySet<T> {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: BTreeSet::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn contains(&self, value: &T) -> bool {
+        self.entries.contains(value)
+    }
+
+    fn insert(&mut self, value: T) -> bool {
+        if !self.entries.insert(value.clone()) {
+            return false;
+        }
+        self.order.push_back(value);
+        while self.order.len() > self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        true
+    }
+}
 
 /// Active local grant created by verified C/R response or `.palgrant` (#121).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +120,8 @@ pub struct ActiveCrGrantStore {
     attempts: ChallengeAttemptTracker,
     grants: Vec<ActiveCrGrant>,
     events: Vec<SessionGrantEvent>,
+    redeemed_challenges: BoundedReplaySet<(u32, u64)>,
+    imported_palgrants: BoundedReplaySet<String>,
 }
 
 impl ActiveCrGrantStore {
@@ -95,6 +133,8 @@ impl ActiveCrGrantStore {
             attempts: ChallengeAttemptTracker::new(lockout_policy),
             grants: Vec::new(),
             events: Vec::new(),
+            redeemed_challenges: BoundedReplaySet::new(MAX_REPLAY_ENTRIES),
+            imported_palgrants: BoundedReplaySet::new(MAX_REPLAY_ENTRIES),
         }
     }
 
@@ -104,7 +144,8 @@ impl ActiveCrGrantStore {
     }
 
     /// Verifies a user-entered 8-digit C/R response code against `endpoint_key`
-    /// and `policy`, enforcing 3-attempt lockout and creating a local grant (#121).
+    /// and `policy`, enforcing endpoint/challenge/action binding, one-shot
+    /// replay protection, and 3-attempt lockout before creating a local grant (#121).
     #[allow(clippy::too_many_arguments)]
     pub fn redeem_challenge_response(
         &mut self,
@@ -117,11 +158,32 @@ impl ActiveCrGrantStore {
         now_unix_secs: i64,
         today: UtcDay,
     ) -> Result<ActiveCrGrant, CrError> {
+        if ctx.endpoint_id != self.endpoint_id {
+            return Err(CrError::GrantNotApplicable("endpoint_id mismatch"));
+        }
+        if endpoint_key.compute_challenge(ctx) != challenge {
+            return Err(CrError::GrantNotApplicable(
+                "challenge does not match context",
+            ));
+        }
+        let replay_key = (challenge.value(), ctx.request_id);
+        if self.redeemed_challenges.contains(&replay_key) {
+            return Err(CrError::GrantNotApplicable(
+                "challenge response already redeemed",
+            ));
+        }
+
         self.attempts
             .check_not_locked(ctx.request_id, now_unix_secs)?;
 
         match endpoint_key.verify_response(challenge, candidate_response, policy, today) {
             Ok(spec) => {
+                if spec.action != ctx.action {
+                    return Err(CrError::GrantNotApplicable(
+                        "response action does not match challenge action",
+                    ));
+                }
+                self.redeemed_challenges.insert(replay_key);
                 self.attempts.record_success(ctx.request_id);
                 let grant = grant_from_spec(ctx, spec, session_id, now_unix_secs);
                 self.events.push(SessionGrantEvent::GrantCreated {
@@ -154,7 +216,9 @@ impl ActiveCrGrantStore {
         }
     }
 
-    /// Imports and verifies a proactive Ed25519-signed `.palgrant` file (#121).
+    /// Imports and verifies a proactive Ed25519-signed `.palgrant` file (#121),
+    /// rejecting duplicate or previously imported `grant_id`s even after
+    /// `on_policy_update(false)`.
     pub fn import_palgrant(
         &mut self,
         signed: &SignedPalGrant,
@@ -163,6 +227,13 @@ impl ActiveCrGrantStore {
     ) -> Result<ActiveCrGrant, CrError> {
         let proactive: ProactiveGrant =
             signed.verify_and_decode(pinned_server_pubkey, &self.endpoint_id, now_unix_secs)?;
+        if proactive.grant_id.trim().is_empty() {
+            return Err(CrError::GrantNotApplicable("empty grant_id"));
+        }
+        if self.imported_palgrants.contains(&proactive.grant_id) {
+            return Err(CrError::GrantNotApplicable("palgrant already imported"));
+        }
+        self.imported_palgrants.insert(proactive.grant_id.clone());
         let grant = ActiveCrGrant {
             grant_id: proactive.grant_id,
             file_sha256_hex: proactive.file_sha256_hex.map(|h| h.to_ascii_lowercase()),
@@ -869,6 +940,208 @@ mod tests {
             store
                 .check_and_consume(&hash_hex, &ctx.user_sid, 1, false, 5001)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn cr_grant_store_verifies_endpoint_challenge_action_and_blocks_replays() {
+        let tenant = TenantCrKey::from_bytes([0x44; 32]);
+        let ep_key = tenant.derive_endpoint_key("ep-1").unwrap();
+        let benign_ctx = ChallengeContext {
+            endpoint_id: "ep-1".to_owned(),
+            request_id: 901,
+            file_sha256: [0x11; 32],
+            user_sid: "S-1-5-21-1-1001".to_owned(),
+            action: ChallengeAction::Run,
+        };
+        let chal = ep_key.compute_challenge(&benign_ctx);
+        let run_once = GrantSpec {
+            period: GrantPeriod::Once,
+            action: ChallengeAction::Run,
+            children: ChildrenPolicy::None,
+        };
+        let elevate_once = GrantSpec {
+            period: GrantPeriod::Once,
+            action: ChallengeAction::Elevate,
+            children: ChildrenPolicy::None,
+        };
+        let run_resp = ep_key.compute_response(chal, &run_once);
+        let elevate_resp = ep_key.compute_response(chal, &elevate_once);
+        let policy = AllowedGrantPolicy::default();
+        let today = UtcDay::new(2026, 12, 6).unwrap();
+
+        let mut store = ActiveCrGrantStore::new("ep-1", LockoutPolicy::default());
+
+        // 1. Wrong endpoint_id in context is rejected.
+        let mut wrong_ep_ctx = benign_ctx.clone();
+        wrong_ep_ctx.endpoint_id = "ep-other".to_owned();
+        assert!(matches!(
+            store.redeem_challenge_response(
+                &ep_key,
+                &wrong_ep_ctx,
+                chal,
+                run_resp,
+                &policy,
+                1,
+                1_000,
+                today,
+            ),
+            Err(CrError::GrantNotApplicable("endpoint_id mismatch"))
+        ));
+
+        // 2. Forged context substituting arbitrary file SHA-256 or user SID
+        // paired with benign (challenge, response) is rejected.
+        let mut forged_file_ctx = benign_ctx.clone();
+        forged_file_ctx.file_sha256 = [0xee; 32];
+        assert!(matches!(
+            store.redeem_challenge_response(
+                &ep_key,
+                &forged_file_ctx,
+                chal,
+                run_resp,
+                &policy,
+                1,
+                1_001,
+                today,
+            ),
+            Err(CrError::GrantNotApplicable(
+                "challenge does not match context"
+            ))
+        ));
+        let mut forged_user_ctx = benign_ctx.clone();
+        forged_user_ctx.user_sid = "S-1-5-21-1-9999".to_owned();
+        assert!(matches!(
+            store.redeem_challenge_response(
+                &ep_key,
+                &forged_user_ctx,
+                chal,
+                run_resp,
+                &policy,
+                1,
+                1_002,
+                today,
+            ),
+            Err(CrError::GrantNotApplicable(
+                "challenge does not match context"
+            ))
+        ));
+
+        // 3. Action escalation (Run challenge paired with Elevate response) is rejected.
+        assert!(matches!(
+            store.redeem_challenge_response(
+                &ep_key,
+                &benign_ctx,
+                chal,
+                elevate_resp,
+                &policy,
+                1,
+                1_003,
+                today,
+            ),
+            Err(CrError::GrantNotApplicable(
+                "response action does not match challenge action"
+            ))
+        ));
+
+        // 4. Legitimate redemption succeeds once, consumes Once grant, and
+        // cannot be re-redeemed before OR after on_policy_update(false).
+        let grant = store
+            .redeem_challenge_response(
+                &ep_key,
+                &benign_ctx,
+                chal,
+                run_resp,
+                &policy,
+                1,
+                1_010,
+                today,
+            )
+            .unwrap();
+        assert_eq!(grant.action, ChallengeAction::Run);
+        let benign_hex = hex_lower(&benign_ctx.file_sha256);
+        assert!(
+            store
+                .check_and_consume(&benign_hex, &benign_ctx.user_sid, 1, false, 1_011)
+                .is_some()
+        );
+        assert!(matches!(
+            store.redeem_challenge_response(
+                &ep_key,
+                &benign_ctx,
+                chal,
+                run_resp,
+                &policy,
+                1,
+                1_012,
+                today,
+            ),
+            Err(CrError::GrantNotApplicable(
+                "challenge response already redeemed"
+            ))
+        ));
+        store.on_policy_update(false);
+        assert!(matches!(
+            store.redeem_challenge_response(
+                &ep_key,
+                &benign_ctx,
+                chal,
+                run_resp,
+                &policy,
+                1,
+                1_013,
+                today,
+            ),
+            Err(CrError::GrantNotApplicable(
+                "challenge response already redeemed"
+            ))
+        ));
+    }
+
+    #[test]
+    fn import_palgrant_rejects_replay_across_policy_update() {
+        // RFC 8410 Ed25519 PKCS#8 v1 wrapper + deterministic 32-byte test seed.
+        let mut pkcs8 = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        pkcs8.extend_from_slice(&[0x5au8; 32]);
+        let pubkey = SignedPalGrant::ed25519_public_key_from_pkcs8(&pkcs8).unwrap();
+
+        let proactive = ProactiveGrant {
+            grant_id: "pg-unique-1".to_owned(),
+            endpoint_id: "ep-1".to_owned(),
+            user_sid: Some("S-1-5-21-1-1001".to_owned()),
+            file_sha256_hex: Some("aa".repeat(32)),
+            action: ChallengeAction::Run,
+            children: ChildrenPolicy::None,
+            issued_at_unix_secs: 1_000,
+            expires_at_unix_secs: 10_000,
+            issued_by: "admin@example.test".to_owned(),
+            reason: "offline approval".to_owned(),
+        };
+        let signed = SignedPalGrant::sign_ed25519(&proactive, &pkcs8).unwrap();
+
+        let mut store = ActiveCrGrantStore::new("ep-1", LockoutPolicy::default());
+        let imported = store.import_palgrant(&signed, &pubkey, 2_000).unwrap();
+        assert_eq!(imported.grant_id, "pg-unique-1");
+
+        // Immediate duplicate import is rejected.
+        assert_eq!(
+            store.import_palgrant(&signed, &pubkey, 2_001),
+            Err(CrError::GrantNotApplicable("palgrant already imported"))
+        );
+
+        // Clearing grants on policy update removes the active grant but keeps
+        // the replay entry so the cleared .palgrant cannot be re-imported.
+        store.on_policy_update(false);
+        assert!(
+            store
+                .check_and_consume(&"aa".repeat(32), "S-1-5-21-1-1001", 1, false, 2_002)
+                .is_none()
+        );
+        assert_eq!(
+            store.import_palgrant(&signed, &pubkey, 2_003),
+            Err(CrError::GrantNotApplicable("palgrant already imported"))
         );
     }
 

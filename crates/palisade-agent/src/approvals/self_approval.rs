@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use palisade_proto::approvals::model::{
     AggregationKey, ApprovalRequest, DecidedVia, DeviceContext, FileIdentitySnapshot,
@@ -25,6 +27,10 @@ pub const NETWORK_OR_REMOVABLE_MAX_TTL_SECS: u64 = 14 * 24 * 3_600;
 pub const DEFAULT_MAX_SELF_APPROVALS_PER_DAY: u32 = 3;
 /// Default prompt-mode timeout (60 seconds, #143).
 pub const DEFAULT_PROMPT_TIMEOUT_SECS: u16 = 60;
+/// Maximum validity window for a local re-authentication proof (5 minutes, #143).
+pub const REAUTH_PROOF_TTL_SECS: i64 = 300;
+/// Maximum consumed `challenge_id` values retained for one-shot replay tracking.
+const MAX_CONSUMED_CHALLENGE_IDS: usize = 4_096;
 
 /// Tenant compliance target governing whether permissive fallbacks are legal (#143).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,8 +215,16 @@ pub enum SelfApprovalDenial {
 
 /// Hook verifying local user re-authentication or tray challenge proof (#143).
 pub trait ReauthVerifier {
-    /// Returns `true` if `proof` proves user verification for `(user_sid, method)`.
-    fn verify(&self, user_sid: &str, method: VerificationMethod, proof: &str) -> bool;
+    /// Returns `true` if `proof` proves single-use user verification for
+    /// `(user_sid, file_sha256, method)` at `now_unix_secs`.
+    fn verify(
+        &self,
+        user_sid: &str,
+        file_sha256: &str,
+        method: VerificationMethod,
+        proof: &str,
+        now_unix_secs: i64,
+    ) -> bool;
 }
 
 /// Deterministic local arithmetic challenge rendered by the tray (no cloud service, #143).
@@ -222,18 +236,62 @@ pub struct LocalChallenge {
     pub expected_answer: String,
 }
 
+#[derive(Debug, Default)]
+struct ConsumedChallengeSet {
+    ids: BTreeSet<String>,
+    order: VecDeque<String>,
+}
+
+impl ConsumedChallengeSet {
+    fn mark_used(&mut self, challenge_id: String) -> bool {
+        if !self.ids.insert(challenge_id.clone()) {
+            return false;
+        }
+        self.order.push_back(challenge_id);
+        while self.order.len() > MAX_CONSUMED_CHALLENGE_IDS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+        true
+    }
+}
+
 /// Built-in local verifier supporting arithmetic CAPTCHA challenges and
-/// HMAC-bound reauth tokens for tests and offline operation (#143).
-#[derive(Clone, Debug)]
+/// HMAC-bound, TTL-enforced, single-use reauth tokens for tests and offline
+/// operation (#143).
+#[derive(Clone)]
 pub struct LocalChallengeVerifier {
     secret: [u8; 32],
+    proof_ttl_secs: i64,
+    consumed: Arc<Mutex<ConsumedChallengeSet>>,
+}
+
+impl fmt::Debug for LocalChallengeVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalChallengeVerifier")
+            .field("proof_ttl_secs", &self.proof_ttl_secs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LocalChallengeVerifier {
-    /// Creates a verifier keyed with a per-session 256-bit secret.
+    /// Creates a verifier keyed with a per-session 256-bit secret and the
+    /// default [`REAUTH_PROOF_TTL_SECS`] validity window.
     #[must_use]
-    pub const fn new(secret: [u8; 32]) -> Self {
-        Self { secret }
+    pub fn new(secret: [u8; 32]) -> Self {
+        Self {
+            secret,
+            proof_ttl_secs: REAUTH_PROOF_TTL_SECS,
+            consumed: Arc::new(Mutex::new(ConsumedChallengeSet::default())),
+        }
+    }
+
+    /// Overrides the maximum reauth proof TTL in seconds (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_proof_ttl_secs(mut self, ttl_secs: i64) -> Self {
+        self.proof_ttl_secs = ttl_secs.max(1);
+        self
     }
 
     /// Generates a deterministic local arithmetic challenge for `(user_sid, nonce)`.
@@ -253,44 +311,104 @@ impl LocalChallengeVerifier {
         }
     }
 
-    /// Produces a valid proof token for `(user_sid, method, challenge_id)` once
-    /// OS re-authentication (`CredUIPromptForWindowsCredentialsW` / `UserConsentVerifier`) succeeds.
+    /// Produces a valid proof token bound to `(user_sid, file_sha256, method,
+    /// challenge_id, issued_at_unix_secs)` once OS re-authentication
+    /// (`CredUIPromptForWindowsCredentialsW` / `UserConsentVerifier`) succeeds.
     #[must_use]
     pub fn issue_reauth_proof(
         &self,
         user_sid: &str,
+        file_sha256: &str,
         method: VerificationMethod,
         challenge_id: &str,
+        issued_at_unix_secs: i64,
     ) -> String {
-        let mut h = Sha256::new();
-        h.update(b"palisade-reauth-proof-v1\0");
-        h.update(self.secret);
-        h.update(user_sid.to_ascii_lowercase().as_bytes());
-        h.update(format!("{method:?}").as_bytes());
-        h.update(challenge_id.as_bytes());
-        let digest = h.finalize();
-        format!("{challenge_id}:{}", hex_lower(&digest[..16]))
+        let user_lower = user_sid.to_ascii_lowercase();
+        let file_lower = file_sha256.to_ascii_lowercase();
+        let method_tag: u8 = match method {
+            VerificationMethod::Reauth => 1,
+            VerificationMethod::Captcha => 2,
+            VerificationMethod::WindowsHello => 3,
+            VerificationMethod::None => 4,
+        };
+        let mut msg =
+            Vec::with_capacity(32 + user_lower.len() + file_lower.len() + challenge_id.len() + 21);
+        msg.extend_from_slice(b"palisade-reauth-proof-v2\0");
+        msg.extend_from_slice(
+            &u32::try_from(user_lower.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        msg.extend_from_slice(user_lower.as_bytes());
+        msg.extend_from_slice(
+            &u32::try_from(file_lower.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        msg.extend_from_slice(file_lower.as_bytes());
+        msg.push(method_tag);
+        msg.extend_from_slice(
+            &u32::try_from(challenge_id.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        msg.extend_from_slice(challenge_id.as_bytes());
+        msg.extend_from_slice(&issued_at_unix_secs.to_be_bytes());
+        let mac = hmac_sha256(&self.secret, &msg);
+        format!(
+            "{challenge_id}:{issued_at_unix_secs}:{}",
+            hex_lower(&mac[..16])
+        )
     }
 }
 
 impl ReauthVerifier for LocalChallengeVerifier {
-    fn verify(&self, user_sid: &str, method: VerificationMethod, proof: &str) -> bool {
+    fn verify(
+        &self,
+        user_sid: &str,
+        file_sha256: &str,
+        method: VerificationMethod,
+        proof: &str,
+        now_unix_secs: i64,
+    ) -> bool {
         if method == VerificationMethod::None {
             return true;
         }
-        let Some((challenge_id, _mac)) = proof.split_once(':') else {
-            return false;
-        };
-        if challenge_id.is_empty() {
+        if user_sid.trim().is_empty() || file_sha256.trim().is_empty() {
             return false;
         }
-        let expected = self.issue_reauth_proof(user_sid, method, challenge_id);
-        expected.len() == proof.len()
+        let mut parts = proof.split(':');
+        let (Some(challenge_id), Some(issued_at_str), Some(mac_hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if challenge_id.is_empty() || mac_hex.len() != 32 {
+            return false;
+        }
+        let Ok(issued_at) = issued_at_str.parse::<i64>() else {
+            return false;
+        };
+        if now_unix_secs < issued_at
+            || now_unix_secs.saturating_sub(issued_at) > self.proof_ttl_secs
+        {
+            return false;
+        }
+        let expected =
+            self.issue_reauth_proof(user_sid, file_sha256, method, challenge_id, issued_at);
+        let mac_ok = expected.len() == proof.len()
             && expected
                 .bytes()
                 .zip(proof.bytes())
                 .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                == 0
+                == 0;
+        if !mac_ok {
+            return false;
+        }
+        self.consumed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mark_used(challenge_id.to_owned())
     }
 }
 
@@ -435,9 +553,15 @@ impl SelfApprovalEngine {
             return Err(SelfApprovalDenial::Disabled);
         }
         self.check_shared_guardrails(ctx)?;
+        self.check_daily_quota(&ctx.requester.user_sid, now_unix_secs)
+    }
 
-        // Daily quota check per user.
-        let sid_key = ctx.requester.user_sid.to_ascii_lowercase();
+    fn check_daily_quota(
+        &self,
+        user_sid: &str,
+        now_unix_secs: i64,
+    ) -> Result<(), SelfApprovalDenial> {
+        let sid_key = user_sid.to_ascii_lowercase();
         let day_cutoff = now_unix_secs.saturating_sub(86_400);
         let used_today = self
             .user_daily_counts
@@ -447,6 +571,16 @@ impl SelfApprovalEngine {
             return Err(SelfApprovalDenial::DailyQuotaExceeded);
         }
         Ok(())
+    }
+
+    fn record_daily_use(&mut self, user_sid: &str, now_unix_secs: i64) {
+        let sid_key = user_sid.to_ascii_lowercase();
+        let day_cutoff = now_unix_secs.saturating_sub(86_400);
+        let q = self.user_daily_counts.entry(sid_key).or_default();
+        while q.front().is_some_and(|&ts| ts < day_cutoff) {
+            q.pop_front();
+        }
+        q.push_back(now_unix_secs);
     }
 
     fn check_shared_guardrails(&self, ctx: &SelfApprovalContext) -> Result<(), SelfApprovalDenial> {
@@ -516,14 +650,6 @@ impl SelfApprovalEngine {
         if clean_reason.is_empty() {
             return Err(SelfApprovalDenial::MissingJustification);
         }
-        if !verifier.verify(
-            &ctx.requester.user_sid,
-            self.policy.verification,
-            verification_proof,
-        ) {
-            return Err(SelfApprovalDenial::VerificationFailed);
-        }
-
         let policy_cap = self
             .policy
             .max_duration_secs
@@ -531,6 +657,15 @@ impl SelfApprovalEngine {
         if requested_duration_secs < MIN_SELF_APPROVAL_SECS || requested_duration_secs > policy_cap
         {
             return Err(SelfApprovalDenial::DurationOutOfBounds);
+        }
+        if !verifier.verify(
+            &ctx.requester.user_sid,
+            &ctx.file.sha256,
+            self.policy.verification,
+            verification_proof,
+            now_unix_secs,
+        ) {
+            return Err(SelfApprovalDenial::VerificationFailed);
         }
 
         let effective_duration = if ctx.is_network_or_removable {
@@ -563,13 +698,7 @@ impl SelfApprovalEngine {
             revoked: false,
         };
 
-        let sid_key = ctx.requester.user_sid.to_ascii_lowercase();
-        let day_cutoff = now_unix_secs.saturating_sub(86_400);
-        let q = self.user_daily_counts.entry(sid_key).or_default();
-        while q.front().is_some_and(|&ts| ts < day_cutoff) {
-            q.pop_front();
-        }
-        q.push_back(now_unix_secs);
+        self.record_daily_use(&ctx.requester.user_sid, now_unix_secs);
         self.entries.insert(grant_id.clone(), entry.clone());
 
         let event = SelfApprovalEvent::Granted {
@@ -636,22 +765,31 @@ impl SelfApprovalEngine {
         })
     }
 
-    /// Evaluates whether `overlay.self` permits execution of `file_sha256` at
-    /// `now_unix_secs`. Mandatory blocklists and explicit denies ALWAYS win.
+    /// Evaluates whether `overlay.self` permits execution of `file_sha256` for
+    /// `user_sid` at `now_unix_secs`. Mandatory blocklists, explicit denies,
+    /// and containment denials ALWAYS win.
     #[must_use]
     pub fn evaluate_overlay(
         &self,
         file_sha256: &str,
+        user_sid: &str,
         is_blocklisted: bool,
         is_explicit_deny: bool,
+        is_containment_denied: bool,
         now_unix_secs: i64,
     ) -> OverlayDecision {
-        if is_blocklisted || is_explicit_deny {
+        if is_blocklisted || is_explicit_deny || is_containment_denied {
             return OverlayDecision::DeniedByMandatoryTier;
+        }
+        if user_sid.trim().is_empty() {
+            return OverlayDecision::NoMatch;
         }
         let target = file_sha256.to_ascii_lowercase();
         let active = self.entries.values().any(|e| {
-            !e.revoked && e.file_sha256 == target && now_unix_secs < e.expires_at_unix_secs
+            !e.revoked
+                && e.file_sha256 == target
+                && e.user_sid.eq_ignore_ascii_case(user_sid)
+                && now_unix_secs < e.expires_at_unix_secs
         });
         if active {
             OverlayDecision::AllowedBySelfOverlay
@@ -716,22 +854,35 @@ impl SelfApprovalEngine {
             });
         }
 
+        self.check_daily_quota(&ctx.requester.user_sid, now_unix_secs)?;
+
         let open_install_window = choice == PromptChoice::TreatAsInstaller;
+        let policy_cap = self
+            .policy
+            .max_duration_secs
+            .clamp(MIN_SELF_APPROVAL_SECS, MAX_SELF_APPROVAL_SECS);
+        let network_cap = self
+            .policy
+            .network_or_removable_max_ttl_secs
+            .min(NETWORK_OR_REMOVABLE_MAX_TTL_SECS);
         let ttl_secs = match remember {
             RememberScope::ThisInstance => None,
-            RememberScope::ThisSession => Some(8 * 3_600),
-            RememberScope::Permanently => {
-                if ctx.is_network_or_removable {
-                    Some(
-                        self.policy
-                            .network_or_removable_max_ttl_secs
-                            .min(NETWORK_OR_REMOVABLE_MAX_TTL_SECS),
-                    )
+            RememberScope::ThisSession => {
+                let base = (8 * 3_600).min(policy_cap);
+                Some(if ctx.is_network_or_removable {
+                    base.min(network_cap)
                 } else {
-                    Some(MAX_SELF_APPROVAL_SECS)
-                }
+                    base
+                })
             }
+            RememberScope::Permanently => Some(if ctx.is_network_or_removable {
+                policy_cap.min(network_cap)
+            } else {
+                policy_cap
+            }),
         };
+
+        self.record_daily_use(&ctx.requester.user_sid, now_unix_secs);
 
         let overlay_entry = ttl_secs.map(|ttl| {
             let grant_id = format!(
@@ -809,6 +960,27 @@ impl SelfApprovalEngine {
             TimeoutAction::Block
         }
     }
+}
+
+fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for (i, k) in key.iter().enumerate() {
+        if let (Some(a), Some(b)) = (ipad.get_mut(i), opad.get_mut(i)) {
+            *a ^= k;
+            *b ^= k;
+        }
+    }
+    let inner = Sha256::new()
+        .chain_update(ipad)
+        .chain_update(msg)
+        .finalize();
+    Sha256::new()
+        .chain_update(opad)
+        .chain_update(inner)
+        .finalize()
+        .into()
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -928,8 +1100,10 @@ mod tests {
 
         let proof = verifier.issue_reauth_proof(
             &ctx.requester.user_sid,
+            &ctx.file.sha256,
             VerificationMethod::Reauth,
             "chal-1",
+            1_700_000_000,
         );
         let outcome = engine
             .grant_self_approval(
@@ -949,29 +1123,100 @@ mod tests {
         assert_eq!(outcome.entry.source, "self");
         assert_eq!(outcome.request_record.status, RequestStatus::SelfApproved);
 
-        // Overlay allows normally, but blocklist ALWAYS overrides it.
+        // Replaying the same one-shot proof fails.
         assert_eq!(
-            engine.evaluate_overlay(&ctx.file.sha256, false, false, 1_700_000_100),
+            engine.grant_self_approval(
+                &ctx,
+                "Replay attempt",
+                3_600,
+                &proof,
+                &verifier,
+                1_700_000_010,
+            ),
+            Err(SelfApprovalDenial::VerificationFailed)
+        );
+
+        // Overlay allows normally for the granting user, but blocklist,
+        // containment denial, and other users are denied / unmatched.
+        assert_eq!(
+            engine.evaluate_overlay(
+                &ctx.file.sha256,
+                &ctx.requester.user_sid,
+                false,
+                false,
+                false,
+                1_700_000_100
+            ),
             OverlayDecision::AllowedBySelfOverlay
         );
         assert_eq!(
-            engine.evaluate_overlay(&ctx.file.sha256, true, false, 1_700_000_100),
+            engine.evaluate_overlay(
+                &ctx.file.sha256,
+                "S-1-5-21-1-9999",
+                false,
+                false,
+                false,
+                1_700_000_100
+            ),
+            OverlayDecision::NoMatch
+        );
+        assert_eq!(
+            engine.evaluate_overlay(
+                &ctx.file.sha256,
+                &ctx.requester.user_sid,
+                true,
+                false,
+                false,
+                1_700_000_100
+            ),
+            OverlayDecision::DeniedByMandatoryTier
+        );
+        assert_eq!(
+            engine.evaluate_overlay(
+                &ctx.file.sha256,
+                &ctx.requester.user_sid,
+                false,
+                false,
+                true,
+                1_700_000_100
+            ),
             OverlayDecision::DeniedByMandatoryTier
         );
 
         // Remote revocation immediately removes permit.
         assert!(engine.revoke_grant(&outcome.entry.grant_id));
         assert_eq!(
-            engine.evaluate_overlay(&ctx.file.sha256, false, false, 1_700_000_100),
+            engine.evaluate_overlay(
+                &ctx.file.sha256,
+                &ctx.requester.user_sid,
+                false,
+                false,
+                false,
+                1_700_000_100
+            ),
             OverlayDecision::NoMatch
         );
 
-        // Second approval succeeds, third hits daily cap of 2.
+        // Second approval with a fresh proof succeeds, third hits daily cap of 2.
+        let proof2 = verifier.issue_reauth_proof(
+            &ctx.requester.user_sid,
+            &ctx.file.sha256,
+            VerificationMethod::Reauth,
+            "chal-2",
+            1_700_000_200,
+        );
         engine
-            .grant_self_approval(&ctx, "Second run", 3_600, &proof, &verifier, 1_700_000_200)
+            .grant_self_approval(&ctx, "Second run", 3_600, &proof2, &verifier, 1_700_000_200)
             .unwrap();
+        let proof3 = verifier.issue_reauth_proof(
+            &ctx.requester.user_sid,
+            &ctx.file.sha256,
+            VerificationMethod::Reauth,
+            "chal-3",
+            1_700_000_300,
+        );
         assert_eq!(
-            engine.grant_self_approval(&ctx, "Third run", 3_600, &proof, &verifier, 1_700_000_300,),
+            engine.grant_self_approval(&ctx, "Third run", 3_600, &proof3, &verifier, 1_700_000_300),
             Err(SelfApprovalDenial::DailyQuotaExceeded)
         );
     }
@@ -981,6 +1226,7 @@ mod tests {
         let mut policy = enabled_policy();
         policy.prompt_timeout_action = TimeoutAction::Allow;
         policy.compliance_target = ComplianceTarget::E8Ml2;
+        policy.max_duration_secs = MAX_SELF_APPROVAL_SECS;
         let mut engine = SelfApprovalEngine::new(policy);
 
         let mut ctx = base_ctx();
@@ -1010,6 +1256,96 @@ mod tests {
         assert_eq!(
             entry.expires_at_unix_secs,
             1_700_000_000 + i64::try_from(NETWORK_OR_REMOVABLE_MAX_TTL_SECS).unwrap()
+        );
+    }
+
+    #[test]
+    fn reauth_proof_binds_file_user_ttl_and_single_use_challenge() {
+        let verifier = LocalChallengeVerifier::new([0x77; 32]).with_proof_ttl_secs(60);
+        let sha_a = "aa".repeat(32);
+        let sha_b = "bb".repeat(32);
+        let user_a = "S-1-5-21-1-1001";
+        let user_b = "S-1-5-21-1-1002";
+
+        let proof = verifier.issue_reauth_proof(
+            user_a,
+            &sha_a,
+            VerificationMethod::Reauth,
+            "c-bind-1",
+            1_000,
+        );
+        // Wrong file hash rejected without burning the challenge.
+        assert!(!verifier.verify(user_a, &sha_b, VerificationMethod::Reauth, &proof, 1_010));
+        // Wrong user SID rejected without burning the challenge.
+        assert!(!verifier.verify(user_b, &sha_a, VerificationMethod::Reauth, &proof, 1_010));
+        // Future-dated proof (now < issued_at) rejected.
+        assert!(!verifier.verify(user_a, &sha_a, VerificationMethod::Reauth, &proof, 999));
+        // Expired proof (now - issued_at > ttl) rejected.
+        assert!(!verifier.verify(user_a, &sha_a, VerificationMethod::Reauth, &proof, 1_061));
+        // Valid within TTL succeeds once.
+        assert!(verifier.verify(user_a, &sha_a, VerificationMethod::Reauth, &proof, 1_060));
+        // Immediate replay fails (one-shot challenge_id).
+        assert!(!verifier.verify(user_a, &sha_a, VerificationMethod::Reauth, &proof, 1_060));
+    }
+
+    #[test]
+    fn prompt_mode_caps_permanent_by_policy_max_duration_and_enforces_daily_quota() {
+        let mut policy = enabled_policy();
+        // Default max_duration_secs is 24h (86_400s), not 30 days!
+        policy.max_duration_secs = DEFAULT_SELF_APPROVAL_SECS;
+        policy.max_per_user_per_day = 2;
+        let mut engine = SelfApprovalEngine::new(policy);
+        let ctx = base_ctx();
+
+        // Block choice does not consume daily quota.
+        let blocked = engine
+            .resolve_prompt_decision(
+                &ctx,
+                PromptChoice::Block,
+                RememberScope::Permanently,
+                None,
+                1_700_000_000,
+            )
+            .unwrap();
+        assert!(!blocked.allow);
+
+        // RememberScope::Permanently is capped at policy.max_duration_secs (24h).
+        let d1 = engine
+            .resolve_prompt_decision(
+                &ctx,
+                PromptChoice::Allow,
+                RememberScope::Permanently,
+                Some("first"),
+                1_700_000_010,
+            )
+            .unwrap();
+        let entry1 = d1.overlay_entry.unwrap();
+        assert_eq!(
+            entry1.expires_at_unix_secs,
+            1_700_000_010 + i64::try_from(DEFAULT_SELF_APPROVAL_SECS).unwrap()
+        );
+
+        // Second prompt allow succeeds (hits quota 2/2).
+        engine
+            .resolve_prompt_decision(
+                &ctx,
+                PromptChoice::Allow,
+                RememberScope::ThisInstance,
+                Some("second"),
+                1_700_000_020,
+            )
+            .unwrap();
+
+        // Third prompt allow exceeds max_per_user_per_day.
+        assert_eq!(
+            engine.resolve_prompt_decision(
+                &ctx,
+                PromptChoice::Allow,
+                RememberScope::Permanently,
+                Some("third"),
+                1_700_000_030,
+            ),
+            Err(SelfApprovalDenial::DailyQuotaExceeded)
         );
     }
 }
