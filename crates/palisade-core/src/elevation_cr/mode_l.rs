@@ -462,9 +462,11 @@ impl SignedAuthorisationClaims {
     ///
     /// - `mode` must be `ModeL`, `ModeP`, or `ModeT` (never `ModeS`).
     /// - `not_after_unix_secs > issued_at_unix_secs`.
-    /// - `ModeL`: requires explicit `user_sid` and `target_sha256`.
-    /// - `ModeT`: requires explicit `user_sid` and `target_sha256`, and
-    ///   lifetime must be within `60..=300` seconds (1–5 minutes).
+    /// - `user_sid`, when `Some`, must be non-empty.
+    /// - `ModeL`: requires explicit non-empty `user_sid`, `target_sha256`,
+    ///   `request_nonce`, and lifetime `<= 120` days (`PROACTIVE_MAX_DAYS`).
+    /// - `ModeT`: requires explicit non-empty `user_sid`, `target_sha256`,
+    ///   `request_nonce`, and lifetime within `60..=300` seconds (1–5 minutes).
     /// - `ModeP`: lifetime must be `<= 120` days (`PROACTIVE_MAX_DAYS`).
     ///
     /// # Errors
@@ -477,6 +479,17 @@ impl SignedAuthorisationClaims {
                 "device_id and issuer_id must not be empty",
             ));
         }
+        if self.device_id.len() > MAX_FIELD_STR_LEN || self.issuer_id.len() > MAX_FIELD_STR_LEN {
+            return Err(ElevationCrError::Malformed("string field exceeds limit"));
+        }
+        if let Some(sid) = &self.user_sid {
+            if sid.is_empty() {
+                return Err(ElevationCrError::Malformed("user_sid must not be empty"));
+            }
+            if sid.len() > MAX_FIELD_STR_LEN {
+                return Err(ElevationCrError::Malformed("user_sid exceeds limit"));
+            }
+        }
         let lifetime = self
             .not_after_unix_secs
             .checked_sub(self.issued_at_unix_secs)
@@ -488,6 +501,7 @@ impl SignedAuthorisationClaims {
         }
         let lifetime_u64 = u64::try_from(lifetime)
             .map_err(|_| ElevationCrError::LifetimeOutOfBounds("negative lifetime"))?;
+        let hard_max_secs = u64::from(PROACTIVE_MAX_DAYS) * 86_400;
 
         match self.mode {
             ElevationCrMode::ModeS => {
@@ -501,12 +515,23 @@ impl SignedAuthorisationClaims {
                         "Mode L requires explicit user_sid and target_sha256",
                     ));
                 }
+                if self.request_nonce.is_none() {
+                    return Err(ElevationCrError::Malformed("Mode L requires request_nonce"));
+                }
+                if lifetime_u64 > hard_max_secs {
+                    return Err(ElevationCrError::LifetimeOutOfBounds(
+                        "Mode L lifetime must not exceed 120 days",
+                    ));
+                }
             }
             ElevationCrMode::ModeT => {
                 if self.user_sid.is_none() || self.target_sha256.is_none() {
                     return Err(ElevationCrError::Malformed(
                         "Mode T requires explicit user_sid and target_sha256",
                     ));
+                }
+                if self.request_nonce.is_none() {
+                    return Err(ElevationCrError::Malformed("Mode T requires request_nonce"));
                 }
                 if !(MODE_T_MIN_SECS..=MODE_T_MAX_SECS).contains(&lifetime_u64) {
                     return Err(ElevationCrError::LifetimeOutOfBounds(
@@ -515,8 +540,7 @@ impl SignedAuthorisationClaims {
                 }
             }
             ElevationCrMode::ModeP => {
-                let max_secs = u64::from(PROACTIVE_MAX_DAYS) * 86_400;
-                if lifetime_u64 > max_secs {
+                if lifetime_u64 > hard_max_secs {
                     return Err(ElevationCrError::LifetimeOutOfBounds(
                         "Mode P lifetime must not exceed 120 days",
                     ));

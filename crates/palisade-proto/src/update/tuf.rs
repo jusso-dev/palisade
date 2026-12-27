@@ -20,7 +20,10 @@ use crate::pki::{
     TrustSet, UpdateRootPointer,
 };
 
-use super::publisher::{PublisherPinError, VerifiedPublisher, verify_authenticode_publisher_pins};
+use super::publisher::{
+    PublisherPinError, VerifiedPublisher, extract_authenticode_spkis,
+    verify_authenticode_publisher_pins,
+};
 use super::{
     AgentVersion, Arch, Decision, MAX_PACKAGE, ManifestSignature, PackageDigests, Sha512Hex,
     UpdateError, alg_of, sha256,
@@ -619,6 +622,56 @@ impl TargetEntry {
         Ok(())
     }
 
+    /// Resolves the effective Authenticode publisher SPKI pin set for this target.
+    ///
+    /// Lower-trust pin sources may only narrow (intersect) higher-trust pin sets,
+    /// never widen them:
+    /// - When `root.publisher_spki_pins` is non-empty, it establishes the trusted
+    ///   baseline; non-empty `self.publisher_spki_pins` or `extra_pins` intersect
+    ///   with it so a compromised `targets` key cannot append its own pin.
+    /// - When `root.publisher_spki_pins` is empty, `extra_pins` (if non-empty)
+    ///   establishes the baseline, intersected with `self.publisher_spki_pins` if
+    ///   non-empty; otherwise `self.publisher_spki_pins` is used.
+    ///
+    /// Returns `None` only when all three pin sources are empty. Returns
+    /// `Some(Vec::new())` when pins are configured but have an empty intersection
+    /// (which callers must treat as a pin mismatch, never as unchecked).
+    #[must_use]
+    pub fn effective_publisher_spki_pins(
+        &self,
+        root: &RootMetadata,
+        extra_pins: &[Sha256Hex],
+    ) -> Option<Vec<Sha256Hex>> {
+        let dedup = |slice: &[Sha256Hex]| {
+            let mut out = Vec::new();
+            for &p in slice {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+            out
+        };
+        let root_pins = root.publisher_spki_pins.as_slice();
+        let target_pins = self.publisher_spki_pins.as_slice();
+        if root_pins.is_empty() && target_pins.is_empty() && extra_pins.is_empty() {
+            return None;
+        }
+        let mut effective = if !root_pins.is_empty() {
+            dedup(root_pins)
+        } else if !extra_pins.is_empty() {
+            dedup(extra_pins)
+        } else {
+            dedup(target_pins)
+        };
+        if !target_pins.is_empty() {
+            effective.retain(|p| target_pins.contains(p));
+        }
+        if !extra_pins.is_empty() {
+            effective.retain(|p| extra_pins.contains(p));
+        }
+        Some(effective)
+    }
+
     /// Checks both the package digests and Authenticode publisher SPKI pins.
     pub fn verify_package_bytes(
         &self,
@@ -630,16 +683,16 @@ impl TargetEntry {
             return Err(TufError::EndlessData(TufRole::Targets));
         }
         self.check_package(&PackageDigests::of(package_bytes))?;
-        let mut pins = Vec::new();
-        for &p in root
-            .publisher_spki_pins
-            .iter()
-            .chain(self.publisher_spki_pins.iter())
-            .chain(extra_pins)
-        {
-            if !pins.contains(&p) {
-                pins.push(p);
-            }
+        let Some(pins) = self.effective_publisher_spki_pins(root, extra_pins) else {
+            return Err(TufError::PublisherPin(PublisherPinError::NoPinsConfigured));
+        };
+        if pins.is_empty() {
+            let extracted =
+                extract_authenticode_spkis(package_bytes).map_err(TufError::PublisherPin)?;
+            return Err(TufError::PublisherPin(PublisherPinError::PinMismatch {
+                leaf_spki_sha256: extracted.leaf_spki_sha256,
+                intermediate_spki_sha256: extracted.intermediate_spki_sha256,
+            }));
         }
         verify_authenticode_publisher_pins(package_bytes, &pins).map_err(TufError::PublisherPin)
     }
@@ -675,7 +728,7 @@ impl TargetsMetadata {
         }
         let mut names = BTreeSet::new();
         for t in self.targets.iter() {
-            if t.name.as_str().is_empty()
+            if !is_safe_target_name(t.name.as_str())
                 || t.length == 0
                 || t.length > MAX_PACKAGE
                 || !names.insert(t.name.as_str())
@@ -1035,6 +1088,22 @@ impl TufClientState {
     ) -> Result<VerifiedTufMetadata, TufError> {
         let root = verify_root_chain(&self.root, bundle.root_chain, now, skew)?;
 
+        // TUF §5.3.11: if the root rotation changed the `timestamp` or `snapshot`
+        // keys or thresholds, discard previously tracked timestamp/snapshot
+        // versions so rotated online keys can recover cleanly from version 1.
+        let reset_ts_snap = role_delegation_changed(&self.root, &root, TufRole::Timestamp)?
+            || role_delegation_changed(&self.root, &root, TufRole::Snapshot)?;
+        let (prev_ts_ver, prev_ts_hash, prev_snap_ver, prev_snap_hash) = if reset_ts_snap {
+            (0, None, 0, None)
+        } else {
+            (
+                self.timestamp_version,
+                self.timestamp_sha256,
+                self.snapshot_version,
+                self.snapshot_sha256,
+            )
+        };
+
         let (timestamp, ts_hash): (TimestampMetadata, _) =
             decode_and_verify(&root, TufRole::Timestamp, bundle.timestamp, None)?;
         timestamp.validate()?;
@@ -1042,8 +1111,8 @@ impl TufClientState {
             TufRole::Timestamp,
             timestamp.version,
             ts_hash,
-            self.timestamp_version,
-            self.timestamp_sha256,
+            prev_ts_ver,
+            prev_ts_hash,
         )?;
         check_window(
             TufRole::Timestamp,
@@ -1052,7 +1121,7 @@ impl TufClientState {
             now,
             skew,
         )?;
-        if timestamp.snapshot.version < self.snapshot_version {
+        if timestamp.snapshot.version < prev_snap_ver {
             return Err(TufError::Rollback(TufRole::Snapshot));
         }
 
@@ -1070,8 +1139,8 @@ impl TufClientState {
             TufRole::Snapshot,
             snapshot.version,
             snap_hash,
-            self.snapshot_version,
-            self.snapshot_sha256,
+            prev_snap_ver,
+            prev_snap_hash,
         )?;
         check_window(
             TufRole::Snapshot,
@@ -1123,6 +1192,28 @@ impl TufClientState {
             targets,
         })
     }
+}
+
+fn is_safe_target_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && !name
+            .bytes()
+            .any(|b| b == b'/' || b == b'\\' || b == b':' || b == 0 || b < 0x20 || b == 0x7f)
+}
+
+fn role_delegation_changed(
+    old_root: &RootMetadata,
+    new_root: &RootMetadata,
+    role: TufRole,
+) -> Result<bool, TufError> {
+    let old_del = old_root.roles.for_role(role);
+    let new_del = new_root.roles.for_role(role);
+    if old_del.threshold != new_del.threshold {
+        return Ok(true);
+    }
+    Ok(old_del.parsed_kids()? != new_del.parsed_kids()?)
 }
 
 fn decode_and_verify<T: serde::de::DeserializeOwned>(

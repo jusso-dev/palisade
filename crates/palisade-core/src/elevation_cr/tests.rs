@@ -159,7 +159,28 @@ fn signed_claims_bounds_for_mode_l_p_and_t() {
         env
     );
 
-    // Mode T must be 1..=5 minutes.
+    // Mode L rejects empty user_sid, missing request_nonce, and lifetimes > 120d.
+    let mut bad_sid = base.clone();
+    bad_sid.user_sid = Some(String::new());
+    assert!(matches!(
+        bad_sid.validate_bounds(),
+        Err(ElevationCrError::Malformed(_))
+    ));
+    let mut no_nonce = base.clone();
+    no_nonce.request_nonce = None;
+    assert!(matches!(
+        no_nonce.validate_bounds(),
+        Err(ElevationCrError::Malformed(_))
+    ));
+    let mut too_long_l = base.clone();
+    too_long_l.not_after_unix_secs =
+        too_long_l.issued_at_unix_secs + i64::from(PROACTIVE_MAX_DAYS + 1) * 86_400;
+    assert!(matches!(
+        too_long_l.validate_bounds(),
+        Err(ElevationCrError::LifetimeOutOfBounds(_))
+    ));
+
+    // Mode T must be 1..=5 minutes and require request_nonce.
     let mut mode_t = base.clone();
     mode_t.mode = ElevationCrMode::ModeT;
     mode_t.not_after_unix_secs = mode_t.issued_at_unix_secs + 30;
@@ -174,6 +195,11 @@ fn signed_claims_bounds_for_mode_l_p_and_t() {
     ));
     mode_t.not_after_unix_secs = mode_t.issued_at_unix_secs + 180;
     assert!(mode_t.validate_bounds().is_ok());
+    mode_t.request_nonce = None;
+    assert!(matches!(
+        mode_t.validate_bounds(),
+        Err(ElevationCrError::Malformed(_))
+    ));
 
     // Mode P <= 120d and wildcard requires break-glass.
     let mut mode_p = base;

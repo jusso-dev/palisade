@@ -13,7 +13,6 @@ use base64::Engine as _;
 use clap::{Subcommand, ValueEnum};
 use palisade_proto::events::{BoundedVec, Sha256Hex, Text, Timestamp};
 use palisade_proto::pki::{SignatureAlgorithm, SkewTolerance};
-use palisade_proto::update::publisher::verify_authenticode_publisher_pins;
 use palisade_proto::update::tuf::{
     DEFAULT_ROOT_THRESHOLD, DEFAULT_TIMESTAMP_EXPIRES_DAYS, MAX_TUF_ROOT_BYTES,
     MAX_TUF_SNAPSHOT_BYTES, MAX_TUF_TARGETS_BYTES, MAX_TUF_TIMESTAMP_BYTES, MetaFileRef,
@@ -647,29 +646,14 @@ pub fn run_tuf_verify(args: TufVerifyArgs) -> Result<(), String> {
             .check_package(&PackageDigests::of(&bytes))
             .map_err(|e| format!("{}: {e}", target.name.as_str()))?;
 
-        let mut combined_pins = Vec::new();
-        for &p in verified.root.publisher_spki_pins.iter() {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
+        let auth_status = match target.effective_publisher_spki_pins(&verified.root, &extra_pins) {
+            None => "unchecked".to_owned(),
+            Some(_) => {
+                let pub_info = target
+                    .verify_package_bytes(&bytes, &verified.root, &extra_pins)
+                    .map_err(|e| format!("{}: {e}", target.name.as_str()))?;
+                format!("verified ({})", pub_info.match_kind.as_str())
             }
-        }
-        for &p in target.publisher_spki_pins.iter() {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
-            }
-        }
-        for &p in &extra_pins {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
-            }
-        }
-
-        let auth_status = if combined_pins.is_empty() {
-            "unchecked".to_owned()
-        } else {
-            let pub_info = verify_authenticode_publisher_pins(&bytes, &combined_pins)
-                .map_err(|e| format!("{}: {e}", target.name.as_str()))?;
-            format!("verified ({})", pub_info.match_kind.as_str())
         };
         target_reports.push(json!({
             "name": target.name.as_str(),
@@ -779,24 +763,12 @@ pub fn run_bundle_export(args: BundleExportArgs) -> Result<(), String> {
             .check_package(&PackageDigests::of(&bytes))
             .map_err(|e| format!("{}: {e}", target.name.as_str()))?;
 
-        let mut combined_pins = Vec::new();
-        for &p in verified.root.publisher_spki_pins.iter() {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
-            }
-        }
-        for &p in target.publisher_spki_pins.iter() {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
-            }
-        }
-        for &p in &extra_pins {
-            if !combined_pins.contains(&p) {
-                combined_pins.push(p);
-            }
-        }
-        if !combined_pins.is_empty() {
-            verify_authenticode_publisher_pins(&bytes, &combined_pins)
+        if target
+            .effective_publisher_spki_pins(&verified.root, &extra_pins)
+            .is_some()
+        {
+            target
+                .verify_package_bytes(&bytes, &verified.root, &extra_pins)
                 .map_err(|e| format!("{}: {e}", target.name.as_str()))?;
         }
 

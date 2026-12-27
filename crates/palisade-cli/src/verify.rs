@@ -5,9 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use palisade_proto::events::{Sha256Hex, Timestamp};
+use palisade_proto::events::Timestamp;
 use palisade_proto::secrets::sha256_hex;
-use palisade_proto::update::publisher::verify_authenticode_publisher_pins;
+use palisade_proto::update::publisher::{VerifiedPublisher, verify_authenticode_publisher_pins};
 use palisade_proto::update::{AgentVersion, PackageDigests};
 use serde_json::{Value, json};
 
@@ -89,7 +89,7 @@ struct VerifiedMetadata {
     tuf_root_version: Option<u64>,
     tuf_snapshot_version: Option<u64>,
     tuf_timestamp_version: Option<u64>,
-    publisher_pins: Vec<Sha256Hex>,
+    authenticode: Option<VerifiedPublisher>,
 }
 
 fn verify(args: &Args) -> Result<Value, String> {
@@ -110,7 +110,7 @@ fn verify(args: &Args) -> Result<Value, String> {
     let cli_pins = update::tuf::parse_spki_pins(&args.publisher_spki)?;
     let at = update::now()?;
 
-    let (meta, bytes) = match (&args.tuf_repo, &args.tuf_root) {
+    let meta = match (&args.tuf_repo, &args.tuf_root) {
         (Some(repo), Some(tuf_root)) => {
             let loaded = update::tuf::load_and_verify_repo(repo, tuf_root, at)?;
             let verified = &loaded.verified;
@@ -126,37 +126,26 @@ fn verify(args: &Args) -> Result<Value, String> {
             target
                 .check_package(&PackageDigests::of(&bytes))
                 .map_err(|e| e.to_string())?;
+            let authenticode = match target.effective_publisher_spki_pins(&verified.root, &cli_pins)
+            {
+                None => None,
+                Some(_) => Some(
+                    target
+                        .verify_package_bytes(&bytes, &verified.root, &cli_pins)
+                        .map_err(|e| format!("Authenticode publisher pin check failed: {e}"))?,
+                ),
+            };
 
-            let mut publisher_pins = Vec::new();
-            for &p in verified.root.publisher_spki_pins.iter() {
-                if !publisher_pins.contains(&p) {
-                    publisher_pins.push(p);
-                }
+            VerifiedMetadata {
+                version: target.version,
+                sha256: target.sha256.to_string(),
+                signed_manifest_version: verified.targets.version,
+                expires_at: verified.timestamp.expires_at,
+                tuf_root_version: Some(verified.root.version),
+                tuf_snapshot_version: Some(verified.snapshot.version),
+                tuf_timestamp_version: Some(verified.timestamp.version),
+                authenticode,
             }
-            for &p in target.publisher_spki_pins.iter() {
-                if !publisher_pins.contains(&p) {
-                    publisher_pins.push(p);
-                }
-            }
-            for &p in &cli_pins {
-                if !publisher_pins.contains(&p) {
-                    publisher_pins.push(p);
-                }
-            }
-
-            (
-                VerifiedMetadata {
-                    version: target.version,
-                    sha256: target.sha256.to_string(),
-                    signed_manifest_version: verified.targets.version,
-                    expires_at: verified.timestamp.expires_at,
-                    tuf_root_version: Some(verified.root.version),
-                    tuf_snapshot_version: Some(verified.snapshot.version),
-                    tuf_timestamp_version: Some(verified.timestamp.version),
-                    publisher_pins,
-                },
-                bytes,
-            )
         }
         _ => {
             let root = update::trusted_root(&args.keys, args.threshold)?;
@@ -173,35 +162,36 @@ fn verify(args: &Args) -> Result<Value, String> {
             manifest
                 .check_package(&PackageDigests::of(&bytes))
                 .map_err(|e| e.to_string())?;
-            (
-                VerifiedMetadata {
-                    version: manifest.version,
-                    sha256: manifest.sha256.to_string(),
-                    signed_manifest_version: manifest.manifest_version,
-                    expires_at: manifest.expires_at,
-                    tuf_root_version: None,
-                    tuf_snapshot_version: None,
-                    tuf_timestamp_version: None,
-                    publisher_pins: cli_pins,
-                },
-                bytes,
-            )
+            let authenticode = if cli_pins.is_empty() {
+                None
+            } else {
+                Some(
+                    verify_authenticode_publisher_pins(&bytes, &cli_pins)
+                        .map_err(|e| format!("Authenticode publisher pin check failed: {e}"))?,
+                )
+            };
+            VerifiedMetadata {
+                version: manifest.version,
+                sha256: manifest.sha256.to_string(),
+                signed_manifest_version: manifest.manifest_version,
+                expires_at: manifest.expires_at,
+                tuf_root_version: None,
+                tuf_snapshot_version: None,
+                tuf_timestamp_version: None,
+                authenticode,
+            }
         }
     };
 
     // Authenticode publisher SPKI pin check (leaf or intermediate) when pins are supplied.
-    let (authenticode_status, matched_spki, pin_match_kind) = if meta.publisher_pins.is_empty() {
-        ("unchecked", None, None)
-    } else {
-        let verified_pub = verify_authenticode_publisher_pins(&bytes, &meta.publisher_pins)
-            .map_err(|e| format!("Authenticode publisher pin check failed: {e}"))?;
-        (
+    let (authenticode_status, matched_spki, pin_match_kind) = match &meta.authenticode {
+        None => ("unchecked", None, None),
+        Some(verified_pub) => (
             "verified",
             Some(verified_pub.matched_pin.to_string()),
             Some(verified_pub.match_kind.as_str()),
-        )
+        ),
     };
-    drop(bytes);
 
     let sbom_name = format!("palisade-{suffix}.cdx.json");
     let sbom_bytes =

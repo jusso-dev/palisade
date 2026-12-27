@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use palisade_fileid::authenticode::{
-    SignatureReport, SignatureStatus, TrustConfig, VerifyOptions, build_chain, verify_pe,
+    KeyUsage, SignatureReport, SignatureStatus, TrustConfig, VerifyOptions, build_chain, verify_pe,
 };
 use palisade_fileid::installer::{InstallerError, parse_installer};
 
@@ -118,6 +118,13 @@ pub fn extract_authenticode_spkis(
     let leaf = chain
         .cert(chain.leaf)
         .ok_or(PublisherPinError::InvalidChain)?;
+    if !chain.permits_code_signing()
+        || leaf
+            .key_usage
+            .is_some_and(|ku| !ku.contains(KeyUsage::DIGITAL_SIGNATURE))
+    {
+        return Err(PublisherPinError::InvalidChain);
+    }
     let leaf_spki_sha256: Sha256Hex = leaf
         .spki_sha256
         .parse()
