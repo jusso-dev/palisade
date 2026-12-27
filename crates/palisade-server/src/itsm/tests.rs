@@ -1853,3 +1853,182 @@ async fn api_approval_trigger_requires_an_existing_request() {
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert!(api.mock.sent().is_empty());
 }
+
+#[test]
+fn env_secrets_scopes_to_tenant_and_itsm_namespace() {
+    let env: BTreeMap<String, String> = [
+        ("PALISADE_ITSM_TENANTA_ITSM_TABLE_PASSWORD", "tenant-a-pw"),
+        ("PALISADE_ITSM_TENANTB_ITSM_TABLE_PASSWORD", "tenant-b-pw"),
+        ("PALISADE_ITSM_AB_SECRET", "tenant-ab-secret"),
+        ("PALISADE_ITSM_A_B_SECRET", "tenant-a-b-secret"),
+        ("PALISADE_DATABASE__PASSWORD", "db-root-secret"),
+        ("PALISADE_MANAGEMENT__KEK", "kek-secret"),
+        ("PALISADE_TLS__KEY", "tls-private-key"),
+        ("PALISADE_ENROL__POLICY_KEY", "policy-signing-key"),
+        ("PALISADE_IDP_TENANTA_OIDC_CLIENT_SECRET", "idp-secret"),
+        ("PALISADE_ITSM_TABLE_PASSWORD", "legacy-unscoped-secret"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+
+    // Owning tenant resolves its own ITSM-namespaced variable.
+    let got =
+        EnvSecrets::resolve_with_env("tenant-a", &SecretRef::new("itsm.table.password"), |k| {
+            env.get(k).cloned()
+        })
+        .expect("owning tenant ITSM secret resolves");
+    assert_eq!(got.expose(), "tenant-a-pw");
+
+    // Unscoped `resolve` always fails closed.
+    assert!(
+        EnvSecrets
+            .resolve(&SecretRef::new("itsm.table.password"))
+            .is_err()
+    );
+
+    // Server config, IdP, legacy unscoped, and cross-tenant secrets cannot be read.
+    for attempted in [
+        "database__password",
+        "management__kek",
+        "tls__key",
+        "enrol__policy_key",
+        "idp_tenanta_oidc_client_secret",
+        "itsm_tenantb_itsm_table_password",
+        "tenantb.itsm.table.password",
+    ] {
+        assert!(
+            EnvSecrets::resolve_with_env("tenant-a", &SecretRef::new(attempted), |k| env
+                .get(k)
+                .cloned())
+            .is_err(),
+            "tenant-a must not resolve {attempted}"
+        );
+    }
+
+    // Tenant boundary cannot be spoofed by embedding another tenant's suffix in the secret name.
+    assert_eq!(
+        scoped_secret_name("a", "b.secret").as_deref(),
+        Some("ITSM_A_B_SECRET")
+    );
+    assert_eq!(
+        scoped_secret_name("a-b", "secret").as_deref(),
+        Some("ITSM_AB_SECRET")
+    );
+    let from_a =
+        EnvSecrets::resolve_with_env("a", &SecretRef::new("b.secret"), |k| env.get(k).cloned())
+            .unwrap();
+    let from_ab =
+        EnvSecrets::resolve_with_env("a-b", &SecretRef::new("secret"), |k| env.get(k).cloned())
+            .unwrap();
+    assert_eq!(from_a.expose(), "tenant-a-b-secret");
+    assert_eq!(from_ab.expose(), "tenant-ab-secret");
+
+    // Malformed tenant IDs (empty, underscore, overlong) and invalid secret names fail closed.
+    assert!(scoped_secret_name("", "a").is_none());
+    assert!(scoped_secret_name("tenant_a", "a").is_none());
+    assert!(scoped_secret_name(&"a".repeat(65), "a").is_none());
+    assert!(scoped_secret_name("tenant-a", "bad secret!").is_none());
+}
+
+#[tokio::test]
+async fn engine_resolves_outbound_and_inbound_secrets_per_tenant() {
+    struct MapEnvSecrets(BTreeMap<String, String>);
+
+    impl SecretResolver for MapEnvSecrets {
+        fn resolve(&self, secret: &SecretRef) -> Result<Secret<String>, NotifyError> {
+            Err(NotifyError::Secret(secret.name.clone()))
+        }
+
+        fn resolve_for_tenant(
+            &self,
+            tenant_id: &str,
+            secret: &SecretRef,
+        ) -> Result<Secret<String>, NotifyError> {
+            EnvSecrets::resolve_with_env(tenant_id, secret, |k| self.0.get(k).cloned())
+        }
+    }
+
+    let env: BTreeMap<String, String> = [
+        ("PALISADE_ITSM_TENANTA_ITSM_TABLE_PASSWORD", "pw-a"),
+        ("PALISADE_ITSM_TENANTA_ITSM_TABLE_INBOUND", "in-a"),
+        ("PALISADE_DATABASE__PASSWORD", "do-not-leak"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+
+    let mock = Arc::new(MockItsm::default());
+    let svc = ItsmService::new();
+    assert!(svc.attach_network(mock.clone(), resolver(), Arc::new(MapEnvSecrets(env)), None));
+
+    // Tenant A can dispatch outbound tickets using its own scoped password.
+    svc.create_connector("tenant-a", table_api()).unwrap();
+    let ctx = approval_ctx("req-tenant-a");
+    let link = svc
+        .dispatch(
+            "tenant-a",
+            "table-api",
+            TriggerKind::ApprovalCreated,
+            &ctx,
+            NOW,
+        )
+        .await
+        .expect("tenant-a uses its own ITSM secret");
+
+    // Tenant B cannot exfiltrate server secrets or read Tenant A's ITSM secret.
+    let mut attacker = table_api();
+    attacker.auth = ConnectorAuth::Basic {
+        username: "attacker".to_owned(),
+        password_ref: "database__password".to_owned(),
+    };
+    svc.create_connector("tenant-b", attacker).unwrap();
+    let err = svc
+        .dispatch(
+            "tenant-b",
+            "table-api",
+            TriggerKind::ApprovalCreated,
+            &approval_ctx("req-tenant-b"),
+            NOW,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ItsmError::Remote { .. }), "{err:?}");
+
+    // Inbound callback verification also scopes secrets to the owning tenant.
+    let mut attacker_inbound = table_api();
+    attacker_inbound.id = "stolen-inbound".to_owned();
+    svc.create_connector("tenant-b", attacker_inbound).unwrap();
+    let external_id = link.external_id.as_deref().expect("external_id");
+    mock.set_ticket(external_id, |t| {
+        t["approval"] = json!("approved");
+        t["approver"] = json!({"name": "alice@example.com"});
+    });
+    let payload = json!({
+        "record": {
+            "id": external_id,
+            "approval": "approved"
+        }
+    })
+    .to_string();
+    let headers = palisade_sig("in-a", "evt-scoped-1", NOW, payload.as_bytes());
+    let err = svc
+        .inbound(
+            "tenant-b",
+            "stolen-inbound",
+            &headers,
+            payload.as_bytes(),
+            NOW,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ItsmError::Signature(_)), "{err:?}");
+    let ok = svc
+        .inbound("tenant-a", "table-api", &headers, payload.as_bytes(), NOW)
+        .await
+        .expect("tenant-a verifies with its own inbound secret");
+    assert_eq!(
+        ok.decision.as_ref().map(|d| d.outcome),
+        Some(MappedState::Approved)
+    );
+}

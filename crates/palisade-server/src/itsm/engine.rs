@@ -383,31 +383,89 @@ pub fn correlation_id(tenant_id: &str, connector_id: &str, kind: ObjectKind, id:
 // Network and secrets
 // ---------------------------------------------------------------------------
 
-/// Resolves secrets from the environment: `itsm.table.password` is read
-/// from `PALISADE_ITSM_TABLE_PASSWORD` (or `..._FILE`).
+/// Builds the server secret name (without the `PALISADE_` prefix) for an ITSM
+/// connector secret belonging to `tenant_id`: `ITSM_<TENANT>_<NAME>`.
+///
+/// `<TENANT>` is `tenant_id` with hyphens removed, uppercased, and restricted
+/// to 1–64 ASCII alphanumeric characters (no underscores), so the boundary
+/// between the tenant segment and `<NAME>` is unambiguous and a tenant
+/// administrator can never reach server configuration secrets
+/// (`DATABASE__PASSWORD`, `MANAGEMENT__KEK`, `TLS__KEY`), IdP secrets
+/// (`IDP_...`), or another tenant's ITSM secrets.
+#[must_use]
+pub fn scoped_secret_name(tenant_id: &str, secret_name: &str) -> Option<String> {
+    let tenant: String = tenant_id
+        .chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if tenant.is_empty() || tenant.len() > 64 || !tenant.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    if !super::connector::valid_secret_name(secret_name) {
+        return None;
+    }
+    let name: String = secret_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(format!("ITSM_{tenant}_{name}"))
+}
+
+/// Resolves tenant-scoped ITSM secrets from the environment: for tenant
+/// `tenant-a`, `itsm.table.password` is read from
+/// `PALISADE_ITSM_TENANTA_ITSM_TABLE_PASSWORD` (or `..._FILE`).
+///
+/// Unscoped [`SecretResolver::resolve`] calls always fail closed so this
+/// resolver can never be used to read arbitrary `PALISADE_*` server secrets.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EnvSecrets;
 
-impl SecretResolver for EnvSecrets {
-    fn resolve(&self, secret: &SecretRef) -> Result<Secret<String>, NotifyError> {
-        let name: String = secret
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_uppercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+impl EnvSecrets {
+    /// Resolves `secret` for `tenant_id` using the supplied environment lookup.
+    ///
+    /// # Errors
+    ///
+    /// [`NotifyError::Secret`] when `tenant_id` or `secret.name` is invalid, or
+    /// when the scoped variable is missing, ambiguous or unreadable.
+    pub fn resolve_with_env(
+        tenant_id: &str,
+        secret: &SecretRef,
+        env: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Secret<String>, NotifyError> {
+        let Some(name) = scoped_secret_name(tenant_id, &secret.name) else {
+            return Err(NotifyError::Secret(secret.name.clone()));
+        };
         let spec = crate::secret::SecretSpec {
             name: &name,
             max_len: 64 * 1024,
             trim_trailing_newline: true,
         };
-        crate::secret::resolve_secret_string(&spec, |k| std::env::var(k).ok(), None)
+        crate::secret::resolve_secret_string(&spec, env, None)
             .map_err(|_| NotifyError::Secret(secret.name.clone()))
+    }
+}
+
+impl SecretResolver for EnvSecrets {
+    fn resolve(&self, secret: &SecretRef) -> Result<Secret<String>, NotifyError> {
+        // Fail closed when called without a tenant scope: never permit reading
+        // unscoped `PALISADE_*` process secrets (T-integ-07).
+        Err(NotifyError::Secret(secret.name.clone()))
+    }
+
+    fn resolve_for_tenant(
+        &self,
+        tenant_id: &str,
+        secret: &SecretRef,
+    ) -> Result<Secret<String>, NotifyError> {
+        Self::resolve_with_env(tenant_id, secret, |k| std::env::var(k).ok())
     }
 }
 
@@ -1519,7 +1577,7 @@ impl ItsmService {
         let net = self.net.get().ok_or(ItsmError::Unavailable)?;
         let secret = net
             .secrets
-            .resolve(&SecretRef::new(cfg.secret_ref.clone()))
+            .resolve_for_tenant(tenant, &SecretRef::new(cfg.secret_ref.clone()))
             .map_err(|_| ItsmError::Signature("the signing secret is unavailable".to_owned()))?;
         let header = |name: &str| {
             headers
@@ -1759,9 +1817,9 @@ impl ItsmService {
             })
     }
 
-    fn secret(&self, net: &Network, name: &str) -> Result<Secret<String>, ItsmError> {
+    fn secret(&self, tenant: &str, net: &Network, name: &str) -> Result<Secret<String>, ItsmError> {
         net.secrets
-            .resolve(&SecretRef::new(name))
+            .resolve_for_tenant(tenant, &SecretRef::new(name))
             .map_err(|e| ItsmError::Remote {
                 message: e.to_string(),
                 retryable: false,
@@ -1784,7 +1842,7 @@ impl ItsmService {
                 username,
                 password_ref,
             } => {
-                let pw = self.secret(net, password_ref)?;
+                let pw = self.secret(tenant, net, password_ref)?;
                 let raw = Secret::new(format!("{username}:{}", pw.expose()));
                 headers.push((
                     "Authorization".to_owned(),
@@ -1795,7 +1853,7 @@ impl ItsmService {
                 ));
             }
             A::Bearer { token_ref } => {
-                let tok = self.secret(net, token_ref)?;
+                let tok = self.secret(tenant, net, token_ref)?;
                 headers.push((
                     "Authorization".to_owned(),
                     format!("Bearer {}", tok.expose()),
@@ -1806,7 +1864,7 @@ impl ItsmService {
                 key_ref,
                 prefix,
             } => {
-                let key = self.secret(net, key_ref)?;
+                let key = self.secret(tenant, net, key_ref)?;
                 headers.push((
                     header.clone(),
                     format!("{}{}", prefix.as_deref().unwrap_or_default(), key.expose()),
@@ -1826,8 +1884,8 @@ impl ItsmService {
                 let factory = net.mtls.as_ref().ok_or_else(|| {
                     ItsmError::Unsupported("mutual TLS is not available".to_owned())
                 })?;
-                let cert = self.secret(net, cert_ref)?;
-                let key = self.secret(net, private_key_ref)?;
+                let cert = self.secret(tenant, net, cert_ref)?;
+                let key = self.secret(tenant, net, private_key_ref)?;
                 return factory
                     .build(cert.expose(), key.expose())
                     .map_err(|message| ItsmError::Remote {
@@ -1881,9 +1939,9 @@ impl ItsmService {
             ),
             _ => return Err(ItsmError::Unsupported("not an OAuth connector".to_owned())),
         };
-        let client_secret = self.secret(net, secret_ref)?;
+        let client_secret = self.secret(tenant, net, secret_ref)?;
         let refresh = match refresh_ref {
-            Some(r) => Some(self.secret(net, r)?),
+            Some(r) => Some(self.secret(tenant, net, r)?),
             None => None,
         };
         let body = {

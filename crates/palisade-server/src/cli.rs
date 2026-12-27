@@ -1326,7 +1326,8 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     };
 
     // ITSM ticketing (#203): SSRF-checked egress with TLS validation always
-    // on, secrets from `PALISADE_<NAME>` variables, and the jittered poller.
+    // on, tenant-scoped secrets from `PALISADE_ITSM_<TENANT>_<NAME>`
+    // variables, and the jittered poller.
     let itsm_worker = match crate::notify::channels::tls_client_config(true, &[]) {
         Ok(tls) => {
             mgmt_state.itsm.attach_network(

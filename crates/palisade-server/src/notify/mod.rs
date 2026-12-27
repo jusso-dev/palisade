@@ -82,6 +82,26 @@ pub trait SecretResolver: Send + Sync {
     ///
     /// [`NotifyError::Secret`] when the secret is missing or unreadable.
     fn resolve(&self, secret: &SecretRef) -> Result<Secret<String>, NotifyError>;
+
+    /// Resolves `secret` bound to `tenant_id`.
+    ///
+    /// Resolvers backed by a host-wide secret store (such as process
+    /// environment variables) must override this method to scope lookups to
+    /// `tenant_id` and an integration-specific namespace, and fail closed in
+    /// [`Self::resolve`], so one tenant cannot read another tenant's or the
+    /// server's own secrets.
+    ///
+    /// # Errors
+    ///
+    /// [`NotifyError::Secret`] when `tenant_id` or `secret` is malformed, or
+    /// when the secret is missing or unreadable.
+    fn resolve_for_tenant(
+        &self,
+        _tenant_id: &str,
+        secret: &SecretRef,
+    ) -> Result<Secret<String>, NotifyError> {
+        self.resolve(secret)
+    }
 }
 
 /// Errors from the notification centre.
