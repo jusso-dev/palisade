@@ -1991,3 +1991,254 @@ async fn failed_logins_are_audited_until_the_lockout() {
     let log = serde_json::to_string(&h.state.audit.all_for_tenant(&h.root)).unwrap();
     assert!(!log.contains("wrong"));
 }
+
+#[tokio::test]
+async fn rotate_enforces_grant_ceiling_across_child_and_descendant_bindings_and_downgraded_owners()
+{
+    let h = Harness::new();
+    let child = h.child("acme");
+    let root_admin = h.user("root-admin", "Super Admin");
+    let root_sess = h.login("root-admin").await;
+
+    // 1. Create a parent-owned client bound ONLY to `child` with `Super Admin`,
+    //    and a second parent-owned client bound `DescendantsOnly` with `Super Admin`.
+    let (st1, child_client) = h
+        .call(
+            "POST",
+            "/api/v1/api-clients",
+            &root_sess,
+            None,
+            json!({
+                "name": "child-super-admin",
+                "aup_accepted": true,
+                "expires_in_days": 30,
+                "bindings": [{
+                    "tenant_id": child,
+                    "scope_kind": "tenant_only",
+                    "role": "Super Admin",
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(st1, StatusCode::CREATED, "{child_client}");
+    let child_client_id = child_client["id"].as_str().unwrap().to_owned();
+
+    let (st2, desc_client) = h
+        .call(
+            "POST",
+            "/api/v1/api-clients",
+            &root_sess,
+            None,
+            json!({
+                "name": "desc-super-admin",
+                "aup_accepted": true,
+                "expires_in_days": 30,
+                "bindings": [{
+                    "tenant_id": h.root,
+                    "scope_kind": "descendants_only",
+                    "role": "Super Admin",
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(st2, StatusCode::CREATED, "{desc_client}");
+    let desc_client_id = desc_client["id"].as_str().unwrap().to_owned();
+
+    // Also create a child-bound Read Only client to verify `tenant.impersonate`
+    // does not short-circuit per-target-tenant binding reach checks.
+    let (st3, child_ro) = h
+        .call(
+            "POST",
+            "/api/v1/api-clients",
+            &root_sess,
+            None,
+            json!({
+                "name": "child-reader",
+                "aup_accepted": true,
+                "expires_in_days": 30,
+                "bindings": [{
+                    "tenant_id": child,
+                    "scope_kind": "tenant_only",
+                    "scopes": ["policy.view"],
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(st3, StatusCode::CREATED, "{child_ro}");
+    let child_ro_id = child_ro["id"].as_str().unwrap().to_owned();
+
+    // Lower-privileged operator holding `api_client.manage_any` + `tenant.impersonate` +
+    // `policy.view` on `root` (TenantOnly — NOT Super Admin, no child binding).
+    let op = h.bare_user("impersonating-op");
+    let op_role = h.role(
+        "Impersonating Client Manager",
+        &[
+            "api_client.manage_own",
+            "api_client.manage_any",
+            "tenant.impersonate",
+            "policy.view",
+        ],
+    );
+    h.bind(&op, &op_role, &[]);
+    let op_sess = h.login("impersonating-op").await;
+
+    for target_id in [&child_client_id, &desc_client_id, &child_ro_id] {
+        let path = format!("/api/v1/api-clients/{target_id}/actions/rotate");
+        let (st, body) = h.call("POST", &path, &op_sess, None, Value::Null).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "rotate {target_id}: {body}");
+        assert!(body.get("client_secret").is_none());
+    }
+
+    // 2. Downgraded owner cannot rotate their own stronger client.
+    let (st4, own_client) = h
+        .call(
+            "POST",
+            "/api/v1/api-clients",
+            &root_sess,
+            None,
+            json!({
+                "name": "owner-policy-full",
+                "aup_accepted": true,
+                "expires_in_days": 30,
+                "bindings": [{
+                    "tenant_id": h.root,
+                    "scope_kind": "tenant_only",
+                    "scopes": ["policy:full"],
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(st4, StatusCode::CREATED, "{own_client}");
+    let own_client_id = own_client["id"].as_str().unwrap().to_owned();
+
+    // Revoke root_admin's Super Admin binding and downgrade to manage_own + policy.view.
+    for b in h.state.rbac.bindings_for_principal(&root_admin) {
+        h.state.rbac.revoke_binding(&b.id);
+    }
+    let downgraded_role = h.role(
+        "Downgraded Owner",
+        &["api_client.manage_own", "policy.view"],
+    );
+    h.bind(&root_admin, &downgraded_role, &[]);
+
+    let (st_down, body_down) = h
+        .call(
+            "POST",
+            &format!("/api/v1/api-clients/{own_client_id}/actions/rotate"),
+            &root_sess,
+            None,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st_down, StatusCode::FORBIDDEN, "{body_down}");
+    assert!(body_down.get("client_secret").is_none());
+}
+
+#[tokio::test]
+async fn client_create_canonicalizes_tenant_slug_to_uuid() {
+    let h = Harness::new();
+    let child_id = h.child("acme");
+    h.user("admin", "Super Admin");
+    let sess = h.login("admin").await;
+
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/api-clients",
+            &sess,
+            None,
+            json!({
+                "name": "slug-bound-client",
+                "aup_accepted": true,
+                "expires_in_days": 30,
+                "bindings": [{
+                    "tenant_id": "acme",
+                    "scope_kind": "tenant_only",
+                    "scopes": ["policy:read"],
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    assert_eq!(body["bindings"][0]["tenant_id"], child_id);
+    let secret = body["client_secret"].as_str().unwrap();
+
+    // Secret immediately authorizes requests in the child tenant via canonical UUID.
+    let (st_get, _, _) = h
+        .send(
+            Request::get("/api/v1/policies")
+                .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                .header("palisade-tenant", &child_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st_get, StatusCode::OK);
+}
+
+#[test]
+fn brute_force_guard_preserves_multi_failure_victims_under_flood_and_caps_maps() {
+    let g = BruteForceGuard::with_max_buckets(16);
+    let mut now = T0;
+
+    // Victim accumulates 9 failures (1 short of MAX_USER_FAILURES = 10) from distinct IPs.
+    for i in 0..9 {
+        g.record_failure("victim-client", &format!("198.51.100.{i}"), now);
+    }
+    assert_eq!(g.locked("victim-client", "203.0.113.250", now), None);
+
+    // Attacker floods 64 unique bogus client IDs (1 failure each) trying to evict victim.
+    for i in 0..64 {
+        now += 1;
+        g.record_failure(&format!("bogus-{i}"), &format!("192.0.2.{}", i % 200), now);
+        assert!(g.user_bucket_count() <= 16);
+        assert!(g.ip_bucket_count() <= 16);
+    }
+
+    // Victim's 9 prior failures survived the flood: the 10th attempt locks it immediately!
+    g.record_failure("victim-client", "203.0.113.250", now);
+    assert!(
+        g.locked("victim-client", "203.0.113.251", now).is_some(),
+        "victim counter must not be wiped by unique-key flood"
+    );
+
+    // Even actively locked bogus keys cannot grow the map past max_buckets.
+    for i in 0..32 {
+        now += 1;
+        let id = format!("locked-flood-{i}");
+        for _ in 0..10 {
+            g.record_failure(&id, "203.0.113.10", now);
+        }
+        assert!(g.user_bucket_count() <= 16);
+        assert!(g.ip_bucket_count() <= 16);
+    }
+
+    // Expired lockouts and stale failures are pruned once past lockout + window
+    // as soon as the map reaches capacity again.
+    let later = now + ratelimit::MAX_LOCKOUT_SECS + ratelimit::BRUTE_FORCE_WINDOW_SECS + 10;
+    g.record_failure("fresh-after-expiry-1", "203.0.113.99", later);
+    g.record_failure("fresh-after-expiry-2", "203.0.113.98", later);
+    assert_eq!(g.user_bucket_count(), 2);
+}
+
+#[test]
+fn token_bucket_limiter_hard_caps_active_flood_evicting_oldest() {
+    let limiter = TokenBucketLimiter::with_max_buckets(10);
+    let base_ms = 1_000_000_i64;
+
+    // 50 unique keys all active within 500 ms (well inside the 60s idle window).
+    for i in 0..50_i64 {
+        let d = limiter.check(&format!("flood-{i}"), 2, base_ms + i * 10);
+        assert!(d.allowed);
+        assert!(
+            limiter.bucket_count() <= 10,
+            "bucket count {} exceeded cap 10",
+            limiter.bucket_count()
+        );
+    }
+
+    // The newest key retained its consumed bucket (1 remaining out of 2).
+    let d_newest = limiter.check("flood-49", 2, base_ms + 500);
+    assert!(d_newest.allowed);
+    assert_eq!(d_newest.remaining, 0);
+}

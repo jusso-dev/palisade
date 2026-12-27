@@ -73,7 +73,7 @@ fn dev_user() -> UserContext {
     }
 }
 
-fn issue_auth_header(state: &MgmtState, scopes: Vec<&str>) -> String {
+fn issue_auth_header_as(state: &MgmtState, created_by: &str, scopes: Vec<&str>) -> String {
     let issued = state
         .api_tokens
         .issue(
@@ -82,7 +82,7 @@ fn issue_auth_header(state: &MgmtState, scopes: Vec<&str>) -> String {
                 env: "test".to_owned(),
                 scopes: scopes.into_iter().map(str::to_owned).collect(),
                 description: "dev-mode test".to_owned(),
-                created_by: "tester".to_owned(),
+                created_by: created_by.to_owned(),
                 expires_at: None,
             },
             state.clock.now(),
@@ -263,15 +263,14 @@ fn store_enforces_tenant_isolation_history_and_top_binaries() {
 async fn rest_endpoints_cover_full_dev_mode_lifecycle_and_guards() {
     let state = MgmtState::for_tests();
     let app = router(state.clone());
-    let auth = issue_auth_header(
-        &state,
-        vec![
-            "policy.view",
-            "elevation.view",
-            "elevation.approve",
-            "elevation.manage_policy",
-        ],
-    );
+    let scopes = vec![
+        "policy.view",
+        "elevation.view",
+        "elevation.approve",
+        "elevation.manage_policy",
+    ];
+    let auth = issue_auth_header_as(&state, "requester-1", scopes.clone());
+    let approver_auth = issue_auth_header_as(&state, "approver-2", scopes);
 
     // 1. Lint error blocks profile upsert (422).
     let mut bad_profile = sample_profile("dev-bad");
@@ -356,11 +355,22 @@ async fn rest_endpoints_cover_full_dev_mode_lifecycle_and_guards() {
         .to_owned();
     assert_eq!(created["session"]["session"]["state"], "requested");
 
-    let (st, approved) = send_json(
+    // Self-approval by requester is rejected (403); distinct approver succeeds.
+    let (st_self, _) = send_json(
         &app,
         "POST",
         &format!("/api/v1/dev-mode/sessions/{session_id}/approve"),
         &auth,
+        Some(json!({ "duration_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(st_self, StatusCode::FORBIDDEN);
+
+    let (st, approved) = send_json(
+        &app,
+        "POST",
+        &format!("/api/v1/dev-mode/sessions/{session_id}/approve"),
+        &approver_auth,
         Some(json!({ "duration_secs": 3600 })),
     )
     .await;
@@ -444,4 +454,533 @@ async fn rest_endpoints_cover_full_dev_mode_lifecycle_and_guards() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(hist_json["total"], 1);
     assert_eq!(hist_json["items"][0]["match_count"], 1);
+}
+
+#[tokio::test]
+async fn rest_security_guards_server_mfa_inventory_tags_sod_and_step_up() {
+    use crate::mgmt::groups::{DeviceStatus, EnforcementMode, ManagedComputer};
+    use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
+
+    let state = MgmtState::for_tests();
+    let tenant = state.root_tenant_id.to_string();
+    let app = router(state.clone());
+    let scopes = vec![
+        "policy.view",
+        "elevation.view",
+        "elevation.approve",
+        "elevation.manage_policy",
+    ];
+    let requester_tok = issue_auth_header_as(&state, "requester-1", scopes.clone());
+    let target_alice_tok = issue_auth_header_as(&state, "alice", scopes.clone());
+    let approver_tok = issue_auth_header_as(&state, "approver-2", scopes);
+
+    // 1. Profile requiring MFA: bearer token spoofing `mfa_verified: true` is rejected (422).
+    let mut mfa_profile = sample_profile("dev-mfa");
+    mfa_profile.dev_mode.entry = EntryMethod::SelfService {
+        require_mfa: true,
+        require_ticket: false,
+    };
+    let (st, _) = send_json(
+        &app,
+        "PUT",
+        "/api/v1/dev-mode/profiles/dev-mfa",
+        &approver_tok,
+        Some(serde_json::to_value(&mfa_profile).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st_spoof, body_spoof) = send_json(
+        &app,
+        "POST",
+        "/api/v1/dev-mode/request",
+        &requester_tok,
+        Some(json!({
+            "profile_id": "dev-mfa",
+            "device": dev_device(),
+            "user": dev_user(),
+            "logon_session_id": "0x501",
+            "justification": "Trying to spoof MFA flag",
+            "mfa_verified": true
+        })),
+    )
+    .await;
+    assert_eq!(st_spoof, StatusCode::UNPROCESSABLE_ENTITY, "{body_spoof}");
+
+    // Real console session authenticated with PasswordTotp + fresh step-up succeeds
+    // even when JSON sends `mfa_verified: false`.
+    let mfa_user = state
+        .auth
+        .create_user(
+            state.next_id(),
+            tenant.clone(),
+            "mfa-dev".to_owned(),
+            "mfa-dev@palisade.test".to_owned(),
+            "MFA Dev".to_owned(),
+            "strong-passphrase-12345",
+            false,
+            false,
+        )
+        .unwrap();
+    state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: state.next_id().to_string(),
+                principal_id: mfa_user.id.clone(),
+                role_id: "builtin:super_admin".to_owned(),
+                scope: RoleScope {
+                    tenant_id: tenant.clone(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    group_ids: vec![],
+                    policy_ids: vec![],
+                    rule_group_ids: vec![],
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: None,
+            },
+            None,
+        )
+        .unwrap();
+    let now = state.now_secs();
+    let enrol = state
+        .auth
+        .enrol_totp(
+            state.next_id(),
+            &mfa_user.id,
+            "Palisade",
+            "DevKey".to_owned(),
+            crate::mgmt::auth::TotpAlgorithm::Sha1,
+        )
+        .unwrap();
+    let totp_secret = crate::mgmt::auth::base32_decode(&enrol.secret_base32).unwrap();
+    let enrol_ts = u64::try_from(now - 60).unwrap();
+    let enrol_code = format!(
+        "{:06}",
+        crate::mgmt::auth::totp_code(
+            &totp_secret,
+            enrol_ts,
+            30,
+            6,
+            crate::mgmt::auth::TotpAlgorithm::Sha1,
+        )
+    );
+    state
+        .auth
+        .verify_totp_enrolment(&mfa_user.id, &enrol.factor_id, &enrol_code, enrol_ts)
+        .unwrap();
+    let login_code = format!(
+        "{:06}",
+        crate::mgmt::auth::totp_code(
+            &totp_secret,
+            u64::try_from(now).unwrap(),
+            30,
+            6,
+            crate::mgmt::auth::TotpAlgorithm::Sha1,
+        )
+    );
+    let (_, mfa_sess) = state
+        .auth
+        .login(
+            &tenant,
+            "mfa-dev",
+            "strong-passphrase-12345",
+            Some(&login_code),
+            "127.0.0.1",
+            "",
+            false,
+            1800,
+            43200,
+            state.next_id(),
+            now,
+        )
+        .unwrap();
+    let mfa_cookie = format!(
+        "{}={}; {}={}",
+        crate::mgmt::auth::SESSION_COOKIE_NAME,
+        mfa_sess.raw_session_token,
+        crate::mgmt::auth::CSRF_COOKIE_NAME,
+        mfa_sess.raw_csrf_token
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/dev-mode/request")
+                .header(header::COOKIE, &mfa_cookie)
+                .header(
+                    crate::mgmt::auth::CSRF_HEADER_NAME,
+                    &mfa_sess.raw_csrf_token,
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "profile_id": "dev-mfa",
+                        "device": dev_device(),
+                        "user": dev_user(),
+                        "logon_session_id": "0x502",
+                        "justification": "Verified MFA session",
+                        "mfa_verified": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let mfa_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let mfa_created: Value = serde_json::from_slice(&mfa_bytes).unwrap();
+    let mfa_sid = mfa_created["session"]["session_id"].as_str().unwrap();
+
+    // Renewal with bearer token spoofing `mfa_verified: true` is rejected (422).
+    let (st_ren_spoof, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/v1/dev-mode/sessions/{mfa_sid}/renew"),
+        &requester_tok,
+        Some(json!({
+            "justification": "Renewing with spoofed MFA",
+            "mfa_verified": true
+        })),
+    )
+    .await;
+    assert_eq!(st_ren_spoof, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Inventory cross-check: DC (`machine_type: "dc"`) and quarantined device cannot
+    //    bypass guards by omitting tags or risk in JSON.
+    let make_computer =
+        |id: &str, hostname: &str, machine_type: &str, quarantined: bool| ManagedComputer {
+            id: id.to_owned(),
+            tenant_id: tenant.clone(),
+            primary_group_id: "default".to_owned(),
+            additional_group_ids: vec![],
+            hostname: hostname.to_owned(),
+            domain: "corp.local".to_owned(),
+            ou: "OU=Infra".to_owned(),
+            machine_type: machine_type.to_owned(),
+            os_build: 20348,
+            os_edition: "Windows 11 Enterprise".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            ip_address: "10.0.0.5".to_owned(),
+            tags: vec![],
+            assignment_locked: false,
+            assignment_reason: "manual".to_owned(),
+            desired_revisions: std::collections::BTreeMap::new(),
+            applied_revisions: std::collections::BTreeMap::new(),
+            mode: EnforcementMode::Enforce,
+            disabled: false,
+            hardware_uuid: None,
+            hardware_serial: None,
+            device: Some(DeviceStatus {
+                connectivity: "online".to_owned(),
+                last_checkin: None,
+                enrolled_at: "2026-01-01T00:00:00Z".to_owned(),
+                health: Some("healthy".to_owned()),
+                health_reasons: vec![],
+                mode_reported: true,
+                policy_version: None,
+                desired_policy_version: None,
+                policy_current: true,
+                quarantined,
+                duplicate_suspected: false,
+            }),
+        };
+    state
+        .groups
+        .upsert_computer(make_computer("dc-01", "dev-dc-01", "dc", false));
+    state
+        .groups
+        .upsert_computer(make_computer("quar-01", "dev-quar-01", "workstation", true));
+
+    let mut approval_profile = sample_profile("dev-approval");
+    approval_profile.dev_mode.entry = EntryMethod::Approval {
+        approver_group: None,
+        require_ticket: false,
+    };
+    let (st, _) = send_json(
+        &app,
+        "PUT",
+        "/api/v1/dev-mode/profiles/dev-approval",
+        &approver_tok,
+        Some(serde_json::to_value(&approval_profile).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // DC device omits `server`/`dc` tags in JSON -> still rejected 403 via inventory!
+    let (st_dc, body_dc) = send_json(
+        &app,
+        "POST",
+        "/api/v1/dev-mode/request",
+        &requester_tok,
+        Some(json!({
+            "profile_id": "dev-approval",
+            "device": {
+                "device_id": "dc-01",
+                "hostname": "dev-dc-01",
+                "device_groups": ["dev-workstations"],
+                "device_tags": ["developer"]
+            },
+            "user": dev_user(),
+            "logon_session_id": "0x601",
+            "justification": "Attempt on domain controller"
+        })),
+    )
+    .await;
+    assert_eq!(st_dc, StatusCode::FORBIDDEN, "{body_dc}");
+
+    // Quarantined workstation omits `device_risk` in JSON -> rejected 403 via inventory!
+    let (st_q, body_q) = send_json(
+        &app,
+        "POST",
+        "/api/v1/dev-mode/request",
+        &requester_tok,
+        Some(json!({
+            "profile_id": "dev-approval",
+            "device": {
+                "device_id": "quar-01",
+                "hostname": "dev-quar-01",
+                "device_groups": ["dev-workstations"],
+                "device_tags": ["developer"]
+            },
+            "user": dev_user(),
+            "logon_session_id": "0x602",
+            "justification": "Attempt on quarantined laptop"
+        })),
+    )
+    .await;
+    assert_eq!(st_q, StatusCode::FORBIDDEN, "{body_q}");
+
+    // 3. Target-user SoD + stale cookie step-up rejection on `approve_dev_mode`.
+    let (st_req, req_body) = send_json(
+        &app,
+        "POST",
+        "/api/v1/dev-mode/request",
+        &requester_tok,
+        Some(json!({
+            "profile_id": "dev-approval",
+            "device": dev_device(),
+            "user": dev_user(),
+            "logon_session_id": "0x701",
+            "justification": "Need approval for alice"
+        })),
+    )
+    .await;
+    assert_eq!(st_req, StatusCode::CREATED, "{req_body}");
+    let pending_id = req_body["session"]["session_id"].as_str().unwrap();
+
+    // Target developer `alice` cannot approve her own dev-mode session even if another
+    // principal submitted the request.
+    let (st_target_sod, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/v1/dev-mode/sessions/{pending_id}/approve"),
+        &target_alice_tok,
+        Some(json!({ "duration_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(st_target_sod, StatusCode::FORBIDDEN);
+
+    // Console session with stale auth_time_secs fails step-up check (403 step-up-required).
+    let stale_ts = now - crate::mgmt::auth::DEFAULT_STEP_UP_WINDOW_SECS - 60;
+    let (_, stale_sess) = state
+        .auth
+        .login(
+            &tenant,
+            "mfa-dev",
+            "strong-passphrase-12345",
+            Some(&enrol.recovery_codes[0]),
+            "127.0.0.1",
+            "",
+            false,
+            1800,
+            43200,
+            state.next_id(),
+            stale_ts,
+        )
+        .unwrap();
+    let stale_cookie = format!(
+        "{}={}; {}={}",
+        crate::mgmt::auth::SESSION_COOKIE_NAME,
+        stale_sess.raw_session_token,
+        crate::mgmt::auth::CSRF_COOKIE_NAME,
+        stale_sess.raw_csrf_token
+    );
+    let stale_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/dev-mode/sessions/{pending_id}/approve"))
+                .header(header::COOKIE, &stale_cookie)
+                .header(
+                    crate::mgmt::auth::CSRF_HEADER_NAME,
+                    &stale_sess.raw_csrf_token,
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "duration_secs": 3600 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status(), StatusCode::FORBIDDEN);
+    let stale_problem = stale_resp
+        .extensions()
+        .get::<crate::problem::Problem>()
+        .unwrap();
+    assert_eq!(stale_problem.slug, "step-up-required");
+
+    // The fresh MFA session (distinct from requester & target user) succeeds (200 OK).
+    let fresh_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/dev-mode/sessions/{pending_id}/approve"))
+                .header(header::COOKIE, &mfa_cookie)
+                .header(
+                    crate::mgmt::auth::CSRF_HEADER_NAME,
+                    &mfa_sess.raw_csrf_token,
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "duration_secs": 3600 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh_resp.status(), StatusCode::OK);
+}
+
+#[test]
+fn store_caps_sessions_binaries_persists_binaries_and_supports_rollback() {
+    use super::store::{
+        MAX_BINARY_DISTINCT_SETS, MAX_DEV_MODE_BINARIES_PER_TENANT,
+        MAX_DEV_MODE_SESSIONS_PER_TENANT,
+    };
+
+    let store = DevModeStore::default();
+    let now = 1_800_000_000_i64;
+    let prof = sample_profile("dev-cap");
+    store.upsert_profile("tenant-a", prof.clone(), now).unwrap();
+
+    // Rollback helpers restore/remove profiles and sessions cleanly.
+    store.restore_profile("tenant-a", "dev-cap", None);
+    assert!(store.get_profile("tenant-a", "dev-cap").is_none());
+    store.restore_profile("tenant-a", "dev-cap", Some(prof));
+    assert!(store.get_profile("tenant-a", "dev-cap").is_some());
+
+    // Cap sessions per tenant (evicting oldest closed sessions first).
+    let total_sessions = MAX_DEV_MODE_SESSIONS_PER_TENANT + 15;
+    for i in 0..total_sessions {
+        let sid = format!("sess-{i}");
+        let ts = now + i64::try_from(i).unwrap();
+        store
+            .request_session(
+                "tenant-a",
+                sid.clone(),
+                DevModeRequestInput {
+                    profile_id: "dev-cap".into(),
+                    device: dev_device(),
+                    user: dev_user(),
+                    logon_session_id: format!("0x{i:x}"),
+                    device_risk: DeviceRiskLevel::Low,
+                    justification: format!("Session {i}"),
+                    mfa_verified: true,
+                    ticket_ref: None,
+                    duration_secs: Some(3600),
+                },
+                ts,
+            )
+            .unwrap();
+        // Close all but the last 5 sessions so closed ones are evicted before open ones.
+        if i + 5 < total_sessions {
+            store
+                .end_session(
+                    "tenant-a",
+                    &sid,
+                    palisade_policy::dev_mode::DevModeEndReason::UserEnded,
+                    Some("alice".into()),
+                    ts + 1,
+                )
+                .unwrap();
+        }
+    }
+    let open = store.list_status(
+        "tenant-a",
+        &DevModeStatusFilter::default(),
+        now + i64::try_from(total_sessions).unwrap(),
+    );
+    assert_eq!(
+        open.len(),
+        5,
+        "active sessions must not be evicted before closed ones"
+    );
+
+    // Cap binaries per tenant AND verify persistence round-trip via `parts()`.
+    for i in 0..(MAX_DEV_MODE_BINARIES_PER_TENANT + 10) {
+        let sha = format!("{i:064x}");
+        store
+            .record_allow_event(
+                "tenant-a",
+                DevAllowTelemetryInput {
+                    session_id: None,
+                    profile_id: "dev-cap".into(),
+                    device_id: "dev-ws-01".into(),
+                    user_sid: "S-1-5-21-1-1001".into(),
+                    binary_path: format!("C:\\Dev\\bin-{i}.exe"),
+                    sha256: sha,
+                    publisher: None,
+                    product: None,
+                    occurred_at_utc: Some(now + i64::try_from(i).unwrap()),
+                },
+                now,
+            )
+            .unwrap();
+    }
+    let top_all = store.top_binaries("tenant-a", None, 500);
+    assert_eq!(top_all.len(), 500);
+
+    // Distinct users/devices sets inside one binary aggregate are bounded.
+    let hot_sha = "f".repeat(64);
+    let mut last_summary = None;
+    for i in 0..(MAX_BINARY_DISTINCT_SETS + 20) {
+        last_summary = Some(
+            store
+                .record_allow_event(
+                    "tenant-b",
+                    DevAllowTelemetryInput {
+                        session_id: None,
+                        profile_id: "dev-cap".into(),
+                        device_id: format!("dev-{i}"),
+                        user_sid: format!("S-1-5-21-9-{i}"),
+                        binary_path: "C:\\Dev\\hot.exe".into(),
+                        sha256: hot_sha.clone(),
+                        publisher: None,
+                        product: None,
+                        occurred_at_utc: Some(now),
+                    },
+                    now,
+                )
+                .unwrap(),
+        );
+    }
+    let hot = last_summary.unwrap();
+    assert_eq!(hot.distinct_users, MAX_BINARY_DISTINCT_SETS);
+    assert_eq!(hot.distinct_devices, MAX_BINARY_DISTINCT_SETS);
+
+    // Persisted `parts()` round-trips cleanly even with non-empty `binaries` map!
+    let store2 = DevModeStore::default();
+    for part in store.parts() {
+        let rows = part.objects.export().unwrap().1;
+        let rows = rows.into_iter().map(|r| (r.key, Some(r.body))).collect();
+        store2
+            .parts()
+            .into_iter()
+            .find(|p| p.kind == part.kind)
+            .unwrap()
+            .objects
+            .replace(rows)
+            .unwrap();
+    }
+    assert_eq!(store2.top_binaries("tenant-b", None, 10).len(), 1);
 }

@@ -24,18 +24,20 @@ use serde_json::{Value, json};
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use crate::mgmt::auth::Principal;
+use crate::mgmt::rbac::ScopeKind;
 use crate::mgmt::routes::{
-    RouteAccess, audit_action_required, authorize_request, decode_json_body, parse_query_map,
-    problem_resp,
+    RouteAccess, audit_action_required, authorize_request, decode_json_body,
+    forbidden_missing_perm, parse_query_map, problem_resp,
 };
 
 use super::campaigns::{
     CampaignDecisionInput, DEFAULT_CAMPAIGN_DUE_DAYS, DEFAULT_USAGE_WINDOW_DAYS,
+    ReviewDecisionAction,
 };
 use super::evidence::{
     DevEvidenceInput, generate_developer_workstations_evidence, snapshot_from_state,
 };
-use super::store::{DEFAULT_UNUSED_DAYS, DevExceptionStoreError, ExceptionPatch};
+use super::store::{DEFAULT_UNUSED_DAYS, DevExceptionStoreError, ExceptionCreator, ExceptionPatch};
 
 const fn perm(p: &'static str) -> RouteAccess {
     RouteAccess::Permission {
@@ -118,6 +120,77 @@ fn map_store_error(err: DevExceptionStoreError) -> Response {
         DevExceptionStoreError::Conflict(msg) => {
             problem_resp(StatusCode::CONFLICT, "conflict", "Conflict", msg)
         }
+        DevExceptionStoreError::Forbidden(msg) => {
+            problem_resp(StatusCode::FORBIDDEN, "forbidden", "Forbidden", msg)
+        }
+    }
+}
+
+fn principal_actor_label(principal: &Principal) -> String {
+    if !principal.display_name.trim().is_empty() {
+        principal.display_name.trim().to_owned()
+    } else if !principal.username.trim().is_empty() {
+        principal.username.trim().to_owned()
+    } else {
+        principal.id.clone()
+    }
+}
+
+/// Derives the approver's authoritative role label from active RBAC role
+/// bindings covering `principal.acting_tenant` (never trusting client JSON).
+fn derive_approver_role(state: &MgmtState, principal: &Principal, now_secs: i64) -> String {
+    let ancestors = state.tenants.ancestors_of(&principal.acting_tenant);
+    let visible_roles = state
+        .rbac
+        .list_roles_in_scope(&principal.acting_tenant, &ancestors);
+    let mut approval_roles = Vec::new();
+    let mut all_roles = Vec::new();
+    for binding in state.rbac.bindings_for_principal(&principal.id) {
+        if binding.valid_from_secs > now_secs
+            || binding
+                .valid_until_secs
+                .is_some_and(|until| now_secs >= until)
+        {
+            continue;
+        }
+        let scope_covers = match binding.scope.scope_kind {
+            ScopeKind::TenantOnly => binding.scope.tenant_id == principal.acting_tenant,
+            ScopeKind::TenantAndDescendants => {
+                binding.scope.tenant_id == principal.acting_tenant
+                    || ancestors.contains(&binding.scope.tenant_id)
+            }
+            ScopeKind::DescendantsOnly => ancestors.contains(&binding.scope.tenant_id),
+        };
+        if !scope_covers {
+            continue;
+        }
+        if let Some(role) = visible_roles
+            .iter()
+            .find(|r| r.enabled && (r.id == binding.role_id || r.name == binding.role_id))
+        {
+            let perms = role.perm_set();
+            if perms.contains("policy.approve_change") || perms.contains("risk.accept") {
+                approval_roles.push(role.name.clone());
+            }
+            all_roles.push(role.name.clone());
+        }
+    }
+    let mut selected = if approval_roles.is_empty() {
+        all_roles
+    } else {
+        approval_roles
+    };
+    selected.sort();
+    selected.dedup();
+    if !selected.is_empty() {
+        return selected.join(", ");
+    }
+    if principal.is_instance_operator {
+        "Instance Operator".to_owned()
+    } else if principal.permissions.contains("risk.accept") {
+        "API Approver (risk.accept)".to_owned()
+    } else {
+        "API Approver".to_owned()
     }
 }
 
@@ -251,10 +324,17 @@ async fn create_exception(
     };
     let now = state.now_secs();
     let id = req.id.unwrap_or_else(|| state.next_id().to_string());
-    let owner = req.owner.unwrap_or_else(|| principal.display_name.clone());
+    let owner = req
+        .owner
+        .unwrap_or_else(|| principal_actor_label(&principal));
+    let creator = ExceptionCreator {
+        principal_id: principal.id.clone(),
+        username: principal.username.clone(),
+        display_name: principal_actor_label(&principal),
+    };
 
     let result = if let Some(mechanism) = req.mechanism {
-        state.dev_exceptions.store.auto_create_draft(
+        state.dev_exceptions.store.auto_create_draft_by(
             &principal.acting_tenant,
             mechanism,
             id,
@@ -263,6 +343,7 @@ async fn create_exception(
             req.scope,
             req.linked_objects,
             now,
+            Some(creator),
         )
     } else {
         let Some(category) = req.category else {
@@ -310,7 +391,7 @@ async fn create_exception(
         state
             .dev_exceptions
             .store
-            .create_exception(&principal.acting_tenant, exc)
+            .create_exception_by(&principal.acting_tenant, exc, Some(creator))
     };
 
     let exc = match result {
@@ -443,8 +524,16 @@ async fn submit_exception(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApproveExceptionRequest {
-    approver_role: String,
-    residual_risk_accepted_by: String,
+    /// Accepted for wire compatibility but ignored; derived server-side from
+    /// the caller's active RBAC roles.
+    #[serde(default)]
+    #[allow(dead_code)]
+    approver_role: Option<String>,
+    /// Accepted for wire compatibility but ignored; derived server-side from
+    /// the authenticated principal holding `risk.accept`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    residual_risk_accepted_by: Option<String>,
     review_by: i64,
 }
 
@@ -458,17 +547,24 @@ async fn approve_exception(
         Ok(p) => p,
         Err(r) => return *r,
     };
+    if !principal.permissions.contains("risk.accept") {
+        return forbidden_missing_perm("risk.accept");
+    }
     let req: ApproveExceptionRequest = match decode_json_body(&body) {
         Ok(r) => r,
         Err(r) => return *r,
     };
     let now = state.now_secs();
-    let approved = match state.dev_exceptions.store.approve_exception(
+    let actor_label = principal_actor_label(&principal);
+    let approver_role = derive_approver_role(&state, &principal, now);
+    let approved = match state.dev_exceptions.store.approve_exception_by(
         &principal.acting_tenant,
         &id,
-        principal.display_name.clone(),
-        req.approver_role,
-        req.residual_risk_accepted_by,
+        Some(&principal.id),
+        Some(&principal.username),
+        actor_label.clone(),
+        approver_role,
+        actor_label,
         now,
         req.review_by,
     ) {
@@ -563,11 +659,19 @@ async fn run_expiry_sweep(
             Err(r) => return *r,
         }
     };
-    let now = req.as_of.unwrap_or_else(|| state.now_secs());
+    let server_now = state.now_secs();
+    if req.as_of.is_some_and(|ts| ts > server_now) {
+        return problem_resp(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Validation failed",
+            "client-supplied future `as_of` is not permitted for expiry sweeps",
+        );
+    }
     let sweep = state
         .dev_exceptions
         .store
-        .run_expiry_sweep(&principal.acting_tenant, now);
+        .run_expiry_sweep(&principal.acting_tenant, server_now);
     let val = to_json(&sweep);
     if let Err(r) = audit(
         &state,
@@ -754,15 +858,32 @@ async fn decide_campaign_item(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let input: CampaignDecisionInput = match decode_json_body(&body) {
+    let mut input: CampaignDecisionInput = match decode_json_body(&body) {
         Ok(i) => i,
         Err(r) => return *r,
     };
     let now = state.now_secs();
+    let actor_label = principal_actor_label(&principal);
+    if input.action == ReviewDecisionAction::Renew {
+        if !principal.permissions.contains("risk.accept") {
+            return forbidden_missing_perm("risk.accept");
+        }
+        if let Err(err) = state.dev_exceptions.store.check_approver_sod(
+            &principal.acting_tenant,
+            &input.exception_id,
+            Some(&principal.id),
+            Some(&principal.username),
+            &actor_label,
+        ) {
+            return map_store_error(err);
+        }
+        input.approver_role = Some(derive_approver_role(&state, &principal, now));
+        input.residual_risk_accepted_by = Some(actor_label.clone());
+    }
     let updated = match state.dev_exceptions.campaigns.record_decision(
         &principal.acting_tenant,
         &id,
-        &principal.display_name,
+        &actor_label,
         now,
         input,
         &state.dev_exceptions.store,

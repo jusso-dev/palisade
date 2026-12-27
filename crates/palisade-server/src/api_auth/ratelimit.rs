@@ -153,9 +153,19 @@ struct Bucket {
 }
 
 /// In-memory token-bucket limiter keyed by arbitrary strings.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TokenBucketLimiter {
     buckets: Mutex<BTreeMap<String, Bucket>>,
+    max_buckets: usize,
+}
+
+impl Default for TokenBucketLimiter {
+    fn default() -> Self {
+        Self {
+            buckets: Mutex::new(BTreeMap::new()),
+            max_buckets: MAX_BUCKETS,
+        }
+    }
 }
 
 fn ceil_div(a: u64, b: u64) -> u64 {
@@ -163,6 +173,19 @@ fn ceil_div(a: u64, b: u64) -> u64 {
 }
 
 impl TokenBucketLimiter {
+    #[cfg(test)]
+    pub(crate) fn with_max_buckets(max_buckets: usize) -> Self {
+        Self {
+            buckets: Mutex::new(BTreeMap::new()),
+            max_buckets: max_buckets.max(1),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.lock().len()
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Bucket>> {
         self.buckets.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -172,10 +195,26 @@ impl TokenBucketLimiter {
         let limit = u64::from(limit_per_min.max(1));
         let capacity = limit.saturating_mul(COST);
         let mut guard = self.lock();
-        if guard.len() >= MAX_BUCKETS {
+        if !guard.contains_key(key) && guard.len() >= self.max_buckets {
             // A bucket idle for a full minute has refilled completely, so
             // dropping it is indistinguishable from keeping it.
             guard.retain(|_, b| now_ms.saturating_sub(b.last_ms) < 60_000);
+            if guard.len() >= self.max_buckets {
+                // Hard cap under an active unique-key flood: evict oldest
+                // `last_ms` buckets down to 90% of capacity (at least 1).
+                let target = (self.max_buckets * 9) / 10;
+                let to_evict = guard
+                    .len()
+                    .saturating_sub(target)
+                    .max(guard.len().saturating_sub(self.max_buckets) + 1)
+                    .min(guard.len());
+                let mut oldest: Vec<(i64, String)> =
+                    guard.iter().map(|(k, b)| (b.last_ms, k.clone())).collect();
+                oldest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, evict_key) in oldest.into_iter().take(to_evict) {
+                    guard.remove(&evict_key);
+                }
+            }
         }
         let bucket = guard.entry(key.to_owned()).or_insert(Bucket {
             units: capacity,
@@ -211,11 +250,12 @@ struct FailureBucket {
     failures: VecDeque<i64>,
     lockouts: u32,
     locked_until: i64,
+    last_failure_secs: i64,
 }
 
 impl FailureBucket {
     fn prune(&mut self, now: i64) {
-        let cutoff = now - BRUTE_FORCE_WINDOW_SECS;
+        let cutoff = now.saturating_sub(BRUTE_FORCE_WINDOW_SECS);
         while self.failures.front().is_some_and(|&t| t < cutoff) {
             self.failures.pop_front();
         }
@@ -223,16 +263,67 @@ impl FailureBucket {
 
     fn record(&mut self, now: i64, threshold: usize) {
         self.prune(now);
+        self.last_failure_secs = self.last_failure_secs.max(now);
         self.failures.push_back(now);
         if self.failures.len() >= threshold {
             let shift = self.lockouts.min(8);
             let secs = BASE_LOCKOUT_SECS
                 .saturating_mul(1_i64 << shift)
                 .min(MAX_LOCKOUT_SECS);
-            self.locked_until = now + secs;
+            self.locked_until = now.saturating_add(secs);
             self.lockouts = self.lockouts.saturating_add(1);
             self.failures.clear();
         }
+    }
+}
+
+fn prune_and_bound_failures(
+    map: &mut BTreeMap<String, FailureBucket>,
+    incoming_key: &str,
+    max_buckets: usize,
+    now: i64,
+) {
+    if map.contains_key(incoming_key) || map.len() < max_buckets {
+        return;
+    }
+    // Step 1: prune expired failure windows and remove only expired lockouts
+    // / stale entries, preserving active multi-failure and locked victims.
+    map.retain(|_, b| {
+        b.prune(now);
+        b.locked_until > now || !b.failures.is_empty()
+    });
+    if map.len() < max_buckets {
+        return;
+    }
+    // Step 2: still at capacity under an active unique-key flood. Evict
+    // lowest-priority entries first: single-failure (tier 0) before
+    // unlocked multi-failure victims (tier 1) before actively locked entries
+    // (tier 2), breaking ties by oldest `last_failure_secs`.
+    let target = (max_buckets * 9) / 10;
+    let to_evict = map
+        .len()
+        .saturating_sub(target)
+        .max(map.len().saturating_sub(max_buckets) + 1)
+        .min(map.len());
+    let mut ranked: Vec<((u8, usize, i64, i64), String)> = map
+        .iter()
+        .map(|(k, b)| {
+            let tier: u8 = if b.locked_until > now {
+                2
+            } else if b.failures.len() > 1 {
+                1
+            } else {
+                0
+            };
+            (
+                (tier, b.failures.len(), b.last_failure_secs, b.locked_until),
+                k.clone(),
+            )
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, evict_key) in ranked.into_iter().take(to_evict) {
+        map.remove(&evict_key);
     }
 }
 
@@ -245,12 +336,40 @@ struct GuardState {
 /// Brute-force protection: 10 failures per client ID in 3 minutes lock it
 /// for 15 minutes, 30 failures per IP in 3 minutes block the IP. Repeat
 /// lockouts double, up to [`MAX_LOCKOUT_SECS`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BruteForceGuard {
     state: Mutex<GuardState>,
+    max_buckets: usize,
+}
+
+impl Default for BruteForceGuard {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(GuardState::default()),
+            max_buckets: MAX_BUCKETS,
+        }
+    }
 }
 
 impl BruteForceGuard {
+    #[cfg(test)]
+    pub(crate) fn with_max_buckets(max_buckets: usize) -> Self {
+        Self {
+            state: Mutex::new(GuardState::default()),
+            max_buckets: max_buckets.max(1),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn user_bucket_count(&self) -> usize {
+        self.lock().users.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ip_bucket_count(&self) -> usize {
+        self.lock().ips.len()
+    }
+
     fn lock(&self) -> MutexGuard<'_, GuardState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -259,8 +378,14 @@ impl BruteForceGuard {
     #[must_use]
     pub fn locked(&self, user: &str, ip: &str, now: i64) -> Option<i64> {
         let guard = self.lock();
-        let u = guard.users.get(user).map_or(0, |b| b.locked_until - now);
-        let i = guard.ips.get(ip).map_or(0, |b| b.locked_until - now);
+        let u = guard
+            .users
+            .get(user)
+            .map_or(0, |b| b.locked_until.saturating_sub(now));
+        let i = guard
+            .ips
+            .get(ip)
+            .map_or(0, |b| b.locked_until.saturating_sub(now));
         let left = u.max(i);
         (left > 0).then_some(left)
     }
@@ -268,12 +393,8 @@ impl BruteForceGuard {
     /// Records a failed attempt.
     pub fn record_failure(&self, user: &str, ip: &str, now: i64) {
         let mut guard = self.lock();
-        if guard.users.len() > MAX_BUCKETS {
-            guard.users.retain(|_, b| b.locked_until > now);
-        }
-        if guard.ips.len() > MAX_BUCKETS {
-            guard.ips.retain(|_, b| b.locked_until > now);
-        }
+        prune_and_bound_failures(&mut guard.users, user, self.max_buckets, now);
+        prune_and_bound_failures(&mut guard.ips, ip, self.max_buckets, now);
         guard
             .users
             .entry(user.to_owned())
