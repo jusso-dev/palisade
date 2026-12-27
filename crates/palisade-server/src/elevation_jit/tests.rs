@@ -770,7 +770,7 @@ fn compatibility_modes_opt_in_invariants_and_non_compliant_stamping() {
     assert!(events.iter().all(|e| !e.e8_compliant));
 }
 
-fn issue_bearer(state: &MgmtState, scopes: Vec<&str>) -> String {
+fn issue_bearer_as(state: &MgmtState, created_by: &str, scopes: Vec<&str>) -> String {
     let issued = state
         .api_tokens
         .issue(
@@ -779,13 +779,17 @@ fn issue_bearer(state: &MgmtState, scopes: Vec<&str>) -> String {
                 env: "test".to_owned(),
                 scopes: scopes.into_iter().map(str::to_owned).collect(),
                 description: "test-token".to_owned(),
-                created_by: "tester".to_owned(),
+                created_by: created_by.to_owned(),
                 expires_at: None,
             },
             state.clock.now(),
         )
         .unwrap();
     format!("Bearer {}", issued.token.expose())
+}
+
+fn issue_bearer(state: &MgmtState, scopes: Vec<&str>) -> String {
+    issue_bearer_as(state, "tester", scopes)
 }
 
 fn test_app(state: MgmtState) -> axum::Router {
@@ -821,7 +825,16 @@ async fn send_json(app: &axum::Router, req: Request<Body>) -> (StatusCode, Value
 async fn rest_api_grant_lifecycle_rbac_and_compat_modes() {
     let state = MgmtState::for_tests();
     let view_tok = issue_bearer(&state, vec!["elevation.view"]);
-    let approve_tok = issue_bearer(&state, vec!["elevation.view", "elevation.approve"]);
+    let requester_tok = issue_bearer_as(
+        &state,
+        "requester",
+        vec!["elevation.view", "elevation.approve"],
+    );
+    let approve_tok = issue_bearer_as(
+        &state,
+        "approver",
+        vec!["elevation.view", "elevation.approve"],
+    );
     let policy_tok = issue_bearer(
         &state,
         vec![
@@ -878,11 +891,11 @@ async fn rest_api_grant_lifecycle_rbac_and_compat_modes() {
     assert_eq!(st_path, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(body_path["detail"].as_str().unwrap().contains("path-only"));
 
-    // 3. Create pending grant -> arm -> trigger -> revoke.
+    // 3. Create pending grant -> arm (by distinct approver) -> trigger -> revoke.
     let (st_create, created) = send_json(
         &app,
         Request::post("/api/v1/elevation/grants")
-            .header(header::AUTHORIZATION, &approve_tok)
+            .header(header::AUTHORIZATION, &requester_tok)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -900,6 +913,17 @@ async fn rest_api_grant_lifecycle_rbac_and_compat_modes() {
     assert_eq!(st_create, StatusCode::CREATED, "{created}");
     let grant_id = created["id"].as_str().unwrap().to_owned();
     assert_eq!(created["status"], "pending");
+
+    let (st_self_arm, self_arm_body) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/grants/{grant_id}/arm"))
+            .header(header::AUTHORIZATION, &requester_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "arm_window_secs": 7200 }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_self_arm, StatusCode::FORBIDDEN, "{self_arm_body}");
 
     let (st_arm, armed) = send_json(
         &app,
@@ -1044,4 +1068,802 @@ async fn rest_api_grant_lifecycle_rbac_and_compat_modes() {
     .await;
     assert_eq!(st_eph, StatusCode::CREATED, "{eph}");
     assert_eq!(eph["e8_compliant"], false);
+}
+
+#[test]
+fn self_approval_rejected_for_grant_and_session_admin() {
+    let store = ElevationJitStore::default();
+    store
+        .create_grant(
+            "t1",
+            "g-self".to_owned(),
+            "alice",
+            sample_request_input(),
+            1_000,
+        )
+        .unwrap();
+
+    assert_eq!(
+        store
+            .approve_grant("t1", "g-self", "alice", ApproveGrantInput::default(), 1_010)
+            .unwrap_err(),
+        GrantError::SelfApprovalNotAllowed
+    );
+    assert_eq!(
+        store
+            .approve_grant(
+                "t1",
+                "g-self",
+                " ALICE ",
+                ApproveGrantInput::default(),
+                1_011,
+            )
+            .unwrap_err(),
+        GrantError::SelfApprovalNotAllowed
+    );
+    assert!(matches!(
+        store.approve_grant("t1", "g-self", "   ", ApproveGrantInput::default(), 1_012),
+        Err(GrantError::InvalidField(_))
+    ));
+    let approved = store
+        .approve_grant(
+            "t1",
+            "g-self",
+            "admin-1",
+            ApproveGrantInput::default(),
+            1_020,
+        )
+        .unwrap();
+    assert_eq!(approved.status, GrantStatus::Active);
+    assert!(store.verify_grant_signature(&approved));
+
+    let mut policies = CompatPolicies::default();
+    policies.session_admin.enabled = true;
+    store.set_compat_policies("t1", policies).unwrap();
+    store
+        .create_session_admin(
+            "t1",
+            "sa-self".to_owned(),
+            "alice",
+            CreateSessionAdminInput {
+                user_sid: "S-1-5-21-1-1001".to_owned(),
+                device_id: "dev-1".to_owned(),
+                duration_secs: Some(900),
+                justification: "Need temporary admin".to_owned(),
+                ticket_ref: None,
+                preserve_during_screen_lock: None,
+                approve_immediately: false,
+            },
+            1_000,
+        )
+        .unwrap();
+
+    assert_eq!(
+        store
+            .approve_session_admin("t1", "sa-self", "alice", None, 1_010)
+            .unwrap_err(),
+        CompatError::SelfApprovalNotAllowed
+    );
+    assert_eq!(
+        store
+            .approve_session_admin("t1", "sa-self", " ALICE ", None, 1_011)
+            .unwrap_err(),
+        CompatError::SelfApprovalNotAllowed
+    );
+    assert!(matches!(
+        store.approve_session_admin("t1", "sa-self", "   ", None, 1_012),
+        Err(CompatError::InvalidRequest(_))
+    ));
+    let active = store
+        .approve_session_admin("t1", "sa-self", "admin-1", None, 1_020)
+        .unwrap();
+    assert_eq!(active.status, SessionAdminStatus::Active);
+
+    // Self-arming a Pending grant is also rejected (and blank actor_id is rejected).
+    store
+        .create_grant(
+            "t1",
+            "g-self-arm".to_owned(),
+            "alice",
+            sample_request_input(),
+            1_000,
+        )
+        .unwrap();
+    let arm_req = ArmRequest {
+        arm_window_secs: Some(7_200),
+        active_duration_secs: Some(1_800),
+    };
+    assert_eq!(
+        store
+            .arm_grant("t1", "g-self-arm", "alice", arm_req, None, 1_010)
+            .unwrap_err(),
+        GrantError::SelfApprovalNotAllowed
+    );
+    assert_eq!(
+        store
+            .arm_grant("t1", "g-self-arm", " ALICE ", arm_req, None, 1_011)
+            .unwrap_err(),
+        GrantError::SelfApprovalNotAllowed
+    );
+    assert!(matches!(
+        store.arm_grant("t1", "g-self-arm", "   ", arm_req, None, 1_012),
+        Err(GrantError::InvalidField(_))
+    ));
+    let armed = store
+        .arm_grant("t1", "g-self-arm", "admin-1", arm_req, None, 1_020)
+        .unwrap();
+    assert_eq!(armed.status, GrantStatus::Armed);
+    assert_eq!(armed.approver_id.as_deref(), Some("admin-1"));
+    assert!(store.verify_grant_signature(&armed));
+}
+
+#[test]
+fn policy_tightening_enforced_when_approving_pending_grants_and_sessions() {
+    let store = ElevationJitStore::default();
+
+    // 1. Session-admin pending grant cannot bypass tightened max_duration_secs when override is None.
+    let mut policies = CompatPolicies::default();
+    policies.session_admin.enabled = true;
+    policies.session_admin.max_duration_secs = 7_200;
+    policies.session_admin.default_duration_secs = 1_800;
+    store.set_compat_policies("t1", policies.clone()).unwrap();
+
+    store
+        .create_session_admin(
+            "t1",
+            "sa-tighten".to_owned(),
+            "alice",
+            CreateSessionAdminInput {
+                user_sid: "S-1-5-21-1-1001".to_owned(),
+                device_id: "dev-tight-1".to_owned(),
+                duration_secs: Some(3_600),
+                justification: "Requested before tightening".to_owned(),
+                ticket_ref: None,
+                preserve_during_screen_lock: None,
+                approve_immediately: false,
+            },
+            1_000,
+        )
+        .unwrap();
+
+    // Tighten max_duration_secs to 1_800s.
+    policies.session_admin.max_duration_secs = 1_800;
+    store.set_compat_policies("t1", policies).unwrap();
+
+    assert!(matches!(
+        store.approve_session_admin("t1", "sa-tighten", "admin-1", None, 1_050),
+        Err(CompatError::InvalidRequest(_))
+    ));
+    let approved_sa = store
+        .approve_session_admin("t1", "sa-tighten", "admin-1", Some(1_800), 1_060)
+        .unwrap();
+    assert_eq!(approved_sa.status, SessionAdminStatus::Active);
+    assert_eq!(approved_sa.duration_secs, 1_800);
+
+    // 2. Per-process JIT pending grant cannot bypass tightened max_grant_duration_secs when duration is None.
+    let mut input = sample_request_input();
+    input.duration = Some(GrantDuration::Hours(4));
+    store
+        .create_grant("t1", "g-tighten".to_owned(), "alice", input, 1_000)
+        .unwrap();
+
+    let mut settings = store.tenant_settings("t1");
+    settings.max_grant_duration_secs = 3_600;
+    store.set_tenant_settings("t1", settings);
+
+    assert!(matches!(
+        store.approve_grant(
+            "t1",
+            "g-tighten",
+            "admin-1",
+            ApproveGrantInput::default(),
+            1_050
+        ),
+        Err(GrantError::DurationOutOfRange(_))
+    ));
+    let approved_jit = store
+        .approve_grant(
+            "t1",
+            "g-tighten",
+            "admin-1",
+            ApproveGrantInput {
+                duration: Some(GrantDuration::Hours(1)),
+                ..ApproveGrantInput::default()
+            },
+            1_060,
+        )
+        .unwrap();
+    assert_eq!(approved_jit.status, GrantStatus::Active);
+}
+
+#[test]
+fn compat_events_history_cap_is_isolated_per_tenant() {
+    use super::session_admin::{MAX_COMPAT_EVENTS_HISTORY, SessionAdminStore};
+
+    let mut compat = SessionAdminStore::default();
+    let mut policies = CompatPolicies::default();
+    policies.session_admin.enabled = true;
+    compat.set_policies("tenant-a", policies.clone()).unwrap();
+    compat.set_policies("tenant-b", policies).unwrap();
+
+    // Seed Tenant A with 3 compatibility events.
+    for i in 0..3usize {
+        compat
+            .create_session_admin(
+                "tenant-a",
+                format!("sa-a-{i}"),
+                "admin-a",
+                CreateSessionAdminInput {
+                    user_sid: format!("S-1-5-21-1-100{i}"),
+                    device_id: format!("dev-a-{i}"),
+                    duration_secs: Some(600),
+                    justification: "Tenant A session".to_owned(),
+                    ticket_ref: None,
+                    preserve_during_screen_lock: None,
+                    approve_immediately: true,
+                },
+                1_000,
+            )
+            .unwrap();
+    }
+    assert_eq!(compat.events("tenant-a").len(), 3);
+
+    // Tenant B exceeds MAX_COMPAT_EVENTS_HISTORY (create + revoke = 2 events per loop).
+    let iterations = (MAX_COMPAT_EVENTS_HISTORY / 2) + 15;
+    for i in 0..iterations {
+        let id = format!("sa-b-{i}");
+        compat
+            .create_session_admin(
+                "tenant-b",
+                id.clone(),
+                "admin-b",
+                CreateSessionAdminInput {
+                    user_sid: "S-1-5-21-2-2001".to_owned(),
+                    device_id: "dev-b-1".to_owned(),
+                    duration_secs: Some(600),
+                    justification: "Tenant B noisy traffic".to_owned(),
+                    ticket_ref: None,
+                    preserve_during_screen_lock: None,
+                    approve_immediately: true,
+                },
+                2_000 + i64::try_from(i).unwrap(),
+            )
+            .unwrap();
+        compat
+            .revoke_session_admin(
+                "tenant-b",
+                &id,
+                "admin-b",
+                "done",
+                2_000 + i64::try_from(i).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // Tenant B is capped to MAX_COMPAT_EVENTS_HISTORY while Tenant A is untouched.
+    assert_eq!(compat.events("tenant-b").len(), MAX_COMPAT_EVENTS_HISTORY);
+    let tenant_a_events = compat.events("tenant-a");
+    assert_eq!(tenant_a_events.len(), 3);
+    assert_eq!(tenant_a_events[0].grant_id, "sa-a-0");
+    assert_eq!(tenant_a_events[2].grant_id, "sa-a-2");
+}
+
+#[test]
+fn approve_and_extend_session_admin_enforces_policy_enabled() {
+    let store = ElevationJitStore::default();
+    let mut policies = CompatPolicies::default();
+    policies.session_admin.enabled = true;
+    store.set_compat_policies("t1", policies.clone()).unwrap();
+
+    store
+        .create_session_admin(
+            "t1",
+            "sa-pending".to_owned(),
+            "alice",
+            CreateSessionAdminInput {
+                user_sid: "S-1-5-21-1-1001".to_owned(),
+                device_id: "dev-1".to_owned(),
+                duration_secs: Some(900),
+                justification: "Pending request before disable".to_owned(),
+                ticket_ref: None,
+                preserve_during_screen_lock: None,
+                approve_immediately: false,
+            },
+            1_000,
+        )
+        .unwrap();
+    store
+        .create_session_admin(
+            "t1",
+            "sa-active".to_owned(),
+            "admin-1",
+            CreateSessionAdminInput {
+                user_sid: "S-1-5-21-1-1002".to_owned(),
+                device_id: "dev-2".to_owned(),
+                duration_secs: Some(900),
+                justification: "Active session before disable".to_owned(),
+                ticket_ref: None,
+                preserve_during_screen_lock: None,
+                approve_immediately: true,
+            },
+            1_000,
+        )
+        .unwrap();
+
+    // Disable session_admin compatibility mode.
+    policies.session_admin.enabled = false;
+    store.set_compat_policies("t1", policies).unwrap();
+
+    assert_eq!(
+        store
+            .approve_session_admin("t1", "sa-pending", "admin-2", None, 1_050)
+            .unwrap_err(),
+        CompatError::ModeDisabled("session_admin")
+    );
+    assert_eq!(
+        store
+            .extend_session_admin("t1", "sa-active", "admin-2", 600, 1_050)
+            .unwrap_err(),
+        CompatError::ModeDisabled("session_admin")
+    );
+    // Existing sessions can still be ended/revoked while mode is disabled.
+    let revoked = store
+        .revoke_session_admin("t1", "sa-active", "admin-2", "policy disabled", 1_060)
+        .unwrap();
+    assert_eq!(revoked.status, SessionAdminStatus::Revoked);
+}
+
+#[test]
+fn grant_signer_persists_across_restart_and_handles_legacy_empty_part() {
+    let store1 = ElevationJitStore::new().unwrap();
+    let pub1 = store1.signing_public_key();
+    store1
+        .create_grant(
+            "t1",
+            "g-persist".to_owned(),
+            "alice",
+            sample_request_input(),
+            1_000,
+        )
+        .unwrap();
+    let signed = store1
+        .approve_grant(
+            "t1",
+            "g-persist",
+            "admin-1",
+            ApproveGrantInput::default(),
+            1_010,
+        )
+        .unwrap();
+    assert!(store1.verify_grant_signature(&signed));
+
+    // Export all Tracked parts and restore into a brand-new store instance.
+    let store2 = ElevationJitStore::new().unwrap();
+    assert_ne!(store2.signing_public_key(), pub1);
+    for part in store1.parts() {
+        let rows = part.objects.export().unwrap().1;
+        let rows = rows.into_iter().map(|r| (r.key, Some(r.body))).collect();
+        let target = store2
+            .parts()
+            .into_iter()
+            .find(|p| p.kind == part.kind)
+            .unwrap();
+        target.objects.replace(rows).unwrap();
+    }
+
+    assert_eq!(store2.signing_public_key(), pub1);
+    assert!(store2.verify_grant_signature(&signed));
+    let reloaded = store2.get_grant("t1", "g-persist").unwrap();
+    assert!(store2.verify_grant_signature(&reloaded));
+    assert_eq!(store2.auto_approval_evidence("t1").len(), 1);
+
+    // Legacy empty-map encoding for `AutoApprovalTracker` remains deserializable.
+    let legacy_tracker: AutoApprovalTracker =
+        serde_json::from_str(r#"{"policies":{},"evidence":{}}"#).unwrap();
+    assert!(legacy_tracker.list_evidence("t1").is_empty());
+
+    // Legacy DB upgrade: no "elevation_grant_signer" row present on reload.
+    let store3 = ElevationJitStore::new().unwrap();
+    let signer_part = store3
+        .parts()
+        .into_iter()
+        .find(|p| p.kind == "elevation_grant_signer")
+        .unwrap();
+    signer_part.objects.replace(Vec::new()).unwrap();
+
+    // Read-only verify returns false cleanly when no signer row exists yet.
+    assert!(!store3.verify_grant_signature(&signed));
+
+    // Next sign lazily initializes and persists a fresh Ed25519 signer.
+    store3
+        .create_grant(
+            "t1",
+            "g-after-upgrade".to_owned(),
+            "alice",
+            sample_request_input(),
+            2_000,
+        )
+        .unwrap();
+    let upgraded_grant = store3
+        .approve_grant(
+            "t1",
+            "g-after-upgrade",
+            "admin-1",
+            ApproveGrantInput::default(),
+            2_010,
+        )
+        .unwrap();
+    assert!(store3.verify_grant_signature(&upgraded_grant));
+    let upgraded_pub = store3.signing_public_key();
+
+    // Subsequent restart preserves the lazily initialized signer.
+    let store4 = ElevationJitStore::new().unwrap();
+    let exported = store3
+        .parts()
+        .into_iter()
+        .find(|p| p.kind == "elevation_grant_signer")
+        .unwrap()
+        .objects
+        .export()
+        .unwrap()
+        .1;
+    let rows = exported
+        .into_iter()
+        .map(|r| (r.key, Some(r.body)))
+        .collect();
+    store4
+        .parts()
+        .into_iter()
+        .find(|p| p.kind == "elevation_grant_signer")
+        .unwrap()
+        .objects
+        .replace(rows)
+        .unwrap();
+    assert_eq!(store4.signing_public_key(), upgraded_pub);
+    assert!(store4.verify_grant_signature(&upgraded_grant));
+}
+
+#[tokio::test]
+async fn rest_api_audits_all_mutations_and_enforces_approval_guards() {
+    let state = MgmtState::for_tests();
+    let tenant = state.root_tenant_id.to_string();
+    let scopes = vec![
+        "elevation.view",
+        "elevation.approve",
+        "elevation.manage_policy",
+        "jit_admin.approve",
+    ];
+    let requester_tok = issue_bearer_as(&state, "requester-alice", scopes.clone());
+    let approver_tok = issue_bearer_as(&state, "approver-bob", scopes);
+    let app = test_app(state.clone());
+
+    // 1. Grant self-approval rejected (403); distinct approver succeeds with delayed start -> start-now.
+    let (st_c1, g1) = send_json(
+        &app,
+        Request::post("/api/v1/elevation/grants")
+            .header(header::AUTHORIZATION, &requester_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "scope_user": "S-1-5-21-1-1001",
+                    "scope_device": { "kind": "device", "device_id": "dev-audit-1" },
+                    "target": { "kind": "hash", "sha256": SAMPLE_HASH },
+                    "justification": "Delayed start audit test"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_c1, StatusCode::CREATED, "{g1}");
+    let g1_id = g1["id"].as_str().unwrap().to_owned();
+
+    let (st_self_g, body_self_g) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/grants/{g1_id}/approve"))
+            .header(header::AUTHORIZATION, &requester_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({}).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_self_g, StatusCode::FORBIDDEN, "{body_self_g}");
+
+    let (st_app_g, app_g) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/grants/{g1_id}/approve"))
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "delayed_start_window_secs": 7200 }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_app_g, StatusCode::OK, "{app_g}");
+    assert_eq!(app_g["status"], "approved");
+
+    let (st_start, started) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/grants/{g1_id}/start-now"))
+            .header(header::AUTHORIZATION, &approver_tok)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK, "{started}");
+    assert_eq!(started["status"], "active");
+
+    // 2. Armed grant -> trigger -> device-risk high revokes active grants.
+    let (st_c2, g2) = send_json(
+        &app,
+        Request::post("/api/v1/elevation/grants")
+            .header(header::AUTHORIZATION, &requester_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "scope_user": "S-1-5-21-1-1001",
+                    "scope_device": { "kind": "device", "device_id": "dev-audit-1" },
+                    "target": { "kind": "hash", "sha256": SAMPLE_HASH },
+                    "justification": "Trigger and risk audit test"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_c2, StatusCode::CREATED, "{g2}");
+    let g2_id = g2["id"].as_str().unwrap().to_owned();
+
+    let (st_arm, _) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/grants/{g2_id}/arm"))
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "arm_window_secs": 7200 }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_arm, StatusCode::OK);
+
+    let (st_trig, _) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/grants/{g2_id}/trigger"))
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "sha256": SAMPLE_HASH }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_trig, StatusCode::OK);
+
+    let (st_risk, risk_report) = send_json(
+        &app,
+        Request::post("/api/v1/elevation/grants/device-risk")
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "device_id": "dev-audit-1", "risk": "high" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_risk, StatusCode::OK, "{risk_report}");
+    assert_eq!(
+        risk_report["revoked_grant_ids"].as_array().unwrap().len(),
+        2
+    );
+
+    // 3. Session-admin self-approval, policy-disabled check, approve, extend, end, revoke.
+    let mut pol = CompatPolicies::default();
+    pol.session_admin.enabled = true;
+    pol.ephemeral_admin.enabled = true;
+    let (st_pol_on, _) = send_json(
+        &app,
+        Request::put("/api/v1/elevation/session-admin/policy")
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_string(&pol).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_pol_on, StatusCode::OK);
+
+    let (st_sa1, sa1) = send_json(
+        &app,
+        Request::post("/api/v1/elevation/session-admin")
+            .header(header::AUTHORIZATION, &requester_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "user_sid": "S-1-5-21-1-1001",
+                    "device_id": "dev-audit-2",
+                    "duration_secs": 900,
+                    "justification": "Pending session admin",
+                    "approve_immediately": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_sa1, StatusCode::CREATED, "{sa1}");
+    let sa1_id = sa1["id"].as_str().unwrap().to_owned();
+
+    // Self-approval rejected with 403.
+    let (st_sa_self, _) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/session-admin/{sa1_id}/approve"))
+            .header(header::AUTHORIZATION, &requester_tok)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_sa_self, StatusCode::FORBIDDEN);
+
+    // Disabling session_admin blocks approval of the already-pending grant (403).
+    pol.session_admin.enabled = false;
+    let (st_pol_off, _) = send_json(
+        &app,
+        Request::put("/api/v1/elevation/session-admin/policy")
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_string(&pol).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_pol_off, StatusCode::OK);
+
+    let (st_sa_dis, _) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/session-admin/{sa1_id}/approve"))
+            .header(header::AUTHORIZATION, &approver_tok)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_sa_dis, StatusCode::FORBIDDEN);
+
+    // Re-enable and complete approve -> extend -> end.
+    pol.session_admin.enabled = true;
+    let (st_pol_re, _) = send_json(
+        &app,
+        Request::put("/api/v1/elevation/session-admin/policy")
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_string(&pol).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_pol_re, StatusCode::OK);
+
+    let (st_sa_app, _) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/session-admin/{sa1_id}/approve"))
+            .header(header::AUTHORIZATION, &approver_tok)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_sa_app, StatusCode::OK);
+
+    let (st_sa_ext, _) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/session-admin/{sa1_id}/extend"))
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "additional_secs": 300 }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_sa_ext, StatusCode::OK);
+
+    let (st_sa_end, _) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/session-admin/{sa1_id}/end"))
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "is_self_end": false }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_sa_end, StatusCode::OK);
+
+    // Create second session-admin grant and revoke it.
+    let (st_sa2, sa2) = send_json(
+        &app,
+        Request::post("/api/v1/elevation/session-admin")
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "user_sid": "S-1-5-21-1-1001",
+                    "device_id": "dev-audit-3",
+                    "duration_secs": 900,
+                    "justification": "Revoke audit test",
+                    "approve_immediately": true
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_sa2, StatusCode::CREATED, "{sa2}");
+    let sa2_id = sa2["id"].as_str().unwrap().to_owned();
+
+    let (st_sa_rev, _) = send_json(
+        &app,
+        Request::post(format!("/api/v1/elevation/session-admin/{sa2_id}/revoke"))
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "reason": "Revoking session admin" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_sa_rev, StatusCode::OK);
+
+    // 4. Ephemeral admin create + revoke.
+    let (st_eph, eph) = send_json(
+        &app,
+        Request::post("/api/v1/elevation/session-admin/ephemeral")
+            .header(header::AUTHORIZATION, &approver_tok)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "requesting_user_sid": "S-1-5-21-1-1001",
+                    "device_id": "dev-audit-4",
+                    "target": { "kind": "hash", "sha256": SAMPLE_HASH },
+                    "duration_secs": 900,
+                    "justification": "Ephemeral revoke audit test"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_eph, StatusCode::CREATED, "{eph}");
+    let eph_id = eph["id"].as_str().unwrap().to_owned();
+
+    let (st_eph_rev, _) = send_json(
+        &app,
+        Request::post(format!(
+            "/api/v1/elevation/session-admin/ephemeral/{eph_id}/revoke"
+        ))
+        .header(header::AUTHORIZATION, &approver_tok)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_eph_rev, StatusCode::OK);
+
+    // 5. Verify every mutating handler wrote an admin_audit record.
+    let actions: Vec<String> = state
+        .audit
+        .all_for_tenant(&tenant)
+        .into_iter()
+        .map(|e| e.action)
+        .collect();
+    for expected in [
+        "elevation_grant.created",
+        "elevation_grant.approved",
+        "elevation_grant.started",
+        "elevation_grant.armed",
+        "elevation_grant.triggered",
+        "elevation_grant.device_risk_changed",
+        "session_admin_policy.updated",
+        "session_admin.created",
+        "session_admin.approved",
+        "session_admin.extended",
+        "session_admin.ended",
+        "session_admin.revoked",
+        "ephemeral_admin.created",
+        "ephemeral_admin.revoked",
+    ] {
+        assert!(
+            actions.iter().any(|a| a == expected),
+            "missing audit record `{expected}` in {actions:?}"
+        );
+    }
 }

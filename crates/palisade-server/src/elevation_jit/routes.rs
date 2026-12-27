@@ -198,6 +198,12 @@ fn grant_error_resp(err: GrantError) -> Response {
             "Self-elevation denied",
             m,
         ),
+        GrantError::SelfApprovalNotAllowed => problem_resp(
+            StatusCode::FORBIDDEN,
+            "self-approval-not-allowed",
+            "Self-approval not allowed",
+            err.to_string(),
+        ),
         GrantError::SigningFailed(m) => problem_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "signing-failed",
@@ -245,6 +251,12 @@ fn compat_error_resp(err: CompatError) -> Response {
             StatusCode::FORBIDDEN,
             "self-end-not-allowed",
             "Self-end not allowed",
+            err.to_string(),
+        ),
+        CompatError::SelfApprovalNotAllowed => problem_resp(
+            StatusCode::FORBIDDEN,
+            "self-approval-not-allowed",
+            "Self-approval not allowed",
             err.to_string(),
         ),
     }
@@ -668,6 +680,22 @@ async fn trigger_grant(
         Ok(g) => g,
         Err(e) => return grant_error_resp(e),
     };
+    if let Err(r) = record_audit(
+        AuditActor {
+            state: &state,
+            principal: &principal,
+            headers: &headers,
+        },
+        "elevation_grant.triggered",
+        AuditSeverity::Notice,
+        "elevation_grant",
+        &grant.id,
+        serde_json::to_value(&grant).ok(),
+    )
+    .await
+    {
+        return *r;
+    }
     (StatusCode::OK, axum::Json(grant)).into_response()
 }
 
@@ -687,6 +715,22 @@ async fn start_now_grant(
         Ok(g) => g,
         Err(e) => return grant_error_resp(e),
     };
+    if let Err(r) = record_audit(
+        AuditActor {
+            state: &state,
+            principal: &principal,
+            headers: &headers,
+        },
+        "elevation_grant.started",
+        AuditSeverity::Notice,
+        "elevation_grant",
+        &grant.id,
+        serde_json::to_value(&grant).ok(),
+    )
+    .await
+    {
+        return *r;
+    }
     (StatusCode::OK, axum::Json(grant)).into_response()
 }
 
@@ -753,6 +797,22 @@ async fn notify_device_risk(
         req.risk,
         state.now_secs(),
     );
+    if let Err(r) = record_audit(
+        AuditActor {
+            state: &state,
+            principal: &principal,
+            headers: &headers,
+        },
+        "elevation_grant.device_risk_changed",
+        AuditSeverity::Warning,
+        "device",
+        &report.device_id,
+        Some(json!({ "risk": req.risk, "report": &report })),
+    )
+    .await
+    {
+        return *r;
+    }
     (StatusCode::OK, axum::Json(report)).into_response()
 }
 
@@ -987,6 +1047,22 @@ async fn approve_session_admin(
         Ok(g) => g,
         Err(e) => return compat_error_resp(e),
     };
+    if let Err(r) = record_audit(
+        AuditActor {
+            state: &state,
+            principal: &principal,
+            headers: &headers,
+        },
+        "session_admin.approved",
+        AuditSeverity::Warning,
+        "session_admin_grant",
+        &grant.id,
+        serde_json::to_value(&grant).ok(),
+    )
+    .await
+    {
+        return *r;
+    }
     (StatusCode::OK, axum::Json(grant)).into_response()
 }
 
@@ -1014,6 +1090,22 @@ async fn extend_session_admin(
         Ok(g) => g,
         Err(e) => return compat_error_resp(e),
     };
+    if let Err(r) = record_audit(
+        AuditActor {
+            state: &state,
+            principal: &principal,
+            headers: &headers,
+        },
+        "session_admin.extended",
+        AuditSeverity::Warning,
+        "session_admin_grant",
+        &grant.id,
+        serde_json::to_value(&grant).ok(),
+    )
+    .await
+    {
+        return *r;
+    }
     (StatusCode::OK, axum::Json(grant)).into_response()
 }
 
@@ -1045,6 +1137,22 @@ async fn end_session_admin(
         Ok(g) => g,
         Err(e) => return compat_error_resp(e),
     };
+    if let Err(r) = record_audit(
+        AuditActor {
+            state: &state,
+            principal: &principal,
+            headers: &headers,
+        },
+        "session_admin.ended",
+        AuditSeverity::Warning,
+        "session_admin_grant",
+        &grant.id,
+        serde_json::to_value(&grant).ok(),
+    )
+    .await
+    {
+        return *r;
+    }
     (StatusCode::OK, axum::Json(grant)).into_response()
 }
 
@@ -1072,6 +1180,22 @@ async fn revoke_session_admin(
         Ok(g) => g,
         Err(e) => return compat_error_resp(e),
     };
+    if let Err(r) = record_audit(
+        AuditActor {
+            state: &state,
+            principal: &principal,
+            headers: &headers,
+        },
+        "session_admin.revoked",
+        AuditSeverity::Warning,
+        "session_admin_grant",
+        &grant.id,
+        serde_json::to_value(&grant).ok(),
+    )
+    .await
+    {
+        return *r;
+    }
     (StatusCode::OK, axum::Json(grant)).into_response()
 }
 
@@ -1160,5 +1284,21 @@ async fn revoke_ephemeral_admin(
         Ok(g) => g,
         Err(e) => return compat_error_resp(e),
     };
+    if let Err(r) = record_audit(
+        AuditActor {
+            state: &state,
+            principal: &principal,
+            headers: &headers,
+        },
+        "ephemeral_admin.revoked",
+        AuditSeverity::Warning,
+        "ephemeral_admin_grant",
+        &grant.id,
+        serde_json::to_value(&grant).ok(),
+    )
+    .await
+    {
+        return *r;
+    }
     (StatusCode::OK, axum::Json(grant)).into_response()
 }
