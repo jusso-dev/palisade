@@ -16,8 +16,7 @@
 //!   and `..` segments are resolved. The fragment is dropped.
 //! - Repeated slashes are kept, as browsers keep them: `/a//b` can be a
 //!   different resource from `/a/b`. Many servers merge them, so a rule that
-//!   restricts also matches the merged spellings
-//!   ([`ParsedUrl::merged_paths`]); an allow does not.
+//!   restricts also matches the merged spellings; an allow does not.
 //!
 //! Hosts must be ASCII: browsers send internationalised names in their
 //! `xn--` form, and any other byte is refused rather than guessed at.
