@@ -180,12 +180,17 @@ const fn is_v6(r: &IpRange) -> bool {
 }
 
 /// Plans a policy's filters. Rules that only user mode can decide
-/// (domains, tags, objects, keywords, process paths) and every rule of a
-/// monitored direction become [`WfpAction::Inspect`] callouts; the rest
-/// become static permits and blocks. A higher priority (lower number) gets
-/// a higher weight, and default denies get [`DEFAULT_DENY_WEIGHT`].
+/// (domains, tags, objects, keywords, process paths, schedules, expiring
+/// rules, logged rules) and every rule of a monitored direction become
+/// [`WfpAction::Inspect`] callouts; the rest become static permits and
+/// blocks. An expired policy produces an empty plan. A higher priority
+/// (lower number) gets a higher weight, and default denies get
+/// [`DEFAULT_DENY_WEIGHT`].
 #[must_use]
 pub fn plan_policy(policy: &HostFirewallPolicy, now: i64) -> WfpPlan {
+    if policy.expires_at.is_some_and(|t| now >= t.0) {
+        return WfpPlan::default();
+    }
     let mut rules: Vec<(usize, &FirewallRule)> = policy
         .rules
         .iter()
@@ -194,6 +199,7 @@ pub fn plan_policy(policy: &HostFirewallPolicy, now: i64) -> WfpPlan {
         .collect();
     rules.sort_by_key(|(i, r)| (r.default_deny, r.priority, *i));
     let ordinary = rules.iter().filter(|(_, r)| !r.default_deny).count();
+    let policy_has_schedule = policy.schedule.is_some();
     let mut plan = WfpPlan::default();
     for (rank, (_, rule)) in rules.iter().enumerate() {
         let weight = if rule.default_deny {
@@ -203,20 +209,47 @@ pub fn plan_policy(policy: &HostFirewallPolicy, now: i64) -> WfpPlan {
             u64::try_from(ordinary - rank).unwrap_or(u64::MAX)
         };
         let mode = policy.effective_mode(rule.direction, now);
-        plan_rule(rule, weight, mode, &mut plan);
+        plan_rule(rule, weight, mode, policy_has_schedule, &mut plan);
     }
     plan
 }
 
-fn plan_rule(rule: &FirewallRule, weight: u64, mode: FirewallMode, plan: &mut WfpPlan) {
+fn parse_ports(p: &Option<String>) -> Result<Vec<(u16, u16)>, ()> {
+    let Some(s) = p.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let parsed = PortSet::parse(s).map_err(|_| ())?;
+    let ranges = parsed.ranges().to_vec();
+    if ranges.is_empty() {
+        return Err(());
+    }
+    Ok(ranges)
+}
+
+fn plan_rule(
+    rule: &FirewallRule,
+    weight: u64,
+    mode: FirewallMode,
+    policy_has_schedule: bool,
+    plan: &mut WfpPlan,
+) {
     let (remote, local) = match rule.direction {
         Direction::Inbound => (&rule.source, &rule.destination),
         Direction::Outbound => (&rule.destination, &rule.source),
     };
-    let static_ok = rule.process_path.is_none() && rule.parent_process_path.is_none();
+    let static_ok = rule.process_path.is_none()
+        && rule.parent_process_path.is_none()
+        && !policy_has_schedule
+        && rule.schedule.is_none()
+        && rule.expires_at.is_none()
+        && !rule.log;
     let (remote_block, local_block, dynamic) = match (literal_blocks(remote), literal_blocks(local))
     {
+        // Mismatched literal address families can never match any real packet;
+        // skip the unreachable rule so WFP never receives an invalid mixed-family filter.
+        (Ok(Some(r)), Ok(Some(l))) if is_v6(&r) != is_v6(&l) => return,
         (Ok(r), Ok(l)) if static_ok => (r, l, false),
+        (Ok(r), Ok(l)) => (r, l, true),
         _ => (None, None, true),
     };
     let action = match (mode, rule.action, dynamic) {
@@ -224,28 +257,25 @@ fn plan_rule(rule: &FirewallRule, weight: u64, mode: FirewallMode, plan: &mut Wf
         (FirewallMode::Enforce, FirewallAction::Permit, false) => WfpAction::Permit,
         (FirewallMode::Enforce, FirewallAction::Deny, false) => WfpAction::Block,
     };
-    let ports = |p: &Option<String>| -> Vec<(u16, u16)> {
-        p.as_deref()
-            .and_then(|s| PortSet::parse(s).ok())
-            .map(|s| s.ranges().to_vec())
-            .unwrap_or_default()
-    };
     let (local_ports, remote_ports) = if rule.protocol == FirewallProtocol::Icmp {
         (Vec::new(), Vec::new())
     } else {
-        (ports(&rule.local_ports), ports(&rule.remote_ports))
+        let (Ok(local_ports), Ok(remote_ports)) = (
+            parse_ports(&rule.local_ports),
+            parse_ports(&rule.remote_ports),
+        ) else {
+            // Fail closed: an invalid or empty port specification never widens
+            // a rule to all ports (mirrors `CompiledFirewall`'s broken-rule drop).
+            return;
+        };
+        (local_ports, remote_ports)
     };
     let families: &[bool] = match (
         remote_block.map(|r| is_v6(&r)),
         local_block.map(|r| is_v6(&r)),
     ) {
-        (Some(v6), _) | (None, Some(v6)) => {
-            if v6 {
-                &[true]
-            } else {
-                &[false]
-            }
-        }
+        (Some(true), _) | (None, Some(true)) => &[true],
+        (Some(false), _) | (None, Some(false)) => &[false],
         (None, None) => &[false, true],
     };
     for &v6 in families {
@@ -430,5 +460,163 @@ pub fn coexistence_report(state: OsFirewallState, manage_os_firewall: bool) -> C
         managed: manage_os_firewall,
         sublayer_weight: SUBLAYER_WEIGHT,
         profiles_off,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use palisade_policy::host_firewall::FirewallScope;
+    use palisade_policy::model::Timestamp;
+    use palisade_policy::scope::Schedule;
+
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn base_rule(id: &str, direction: Direction, action: FirewallAction) -> FirewallRule {
+        FirewallRule {
+            id: id.to_owned(),
+            name: String::new(),
+            enabled: true,
+            direction,
+            action,
+            priority: 0,
+            protocol: FirewallProtocol::Tcp,
+            local_ports: None,
+            remote_ports: None,
+            source: Endpoint::any(),
+            destination: Endpoint::any(),
+            process_path: None,
+            parent_process_path: None,
+            schedule: None,
+            expires_at: None,
+            log: false,
+            default_deny: false,
+        }
+    }
+
+    fn base_policy(rules: Vec<FirewallRule>) -> HostFirewallPolicy {
+        HostFirewallPolicy {
+            id: "fw".to_owned(),
+            name: "fw".to_owned(),
+            mode: FirewallMode::Enforce,
+            rules,
+            scope: FirewallScope::default(),
+            schedule: None,
+            expires_at: None,
+            manage_os_firewall: false,
+        }
+    }
+
+    fn default_deny(direction: Direction) -> FirewallRule {
+        FirewallRule {
+            default_deny: true,
+            protocol: FirewallProtocol::Any,
+            ..base_rule("dd", direction, FirewallAction::Deny)
+        }
+    }
+
+    #[test]
+    fn expired_policy_produces_empty_plan() {
+        let mut p = base_policy(vec![
+            base_rule("allow", Direction::Outbound, FirewallAction::Permit),
+            default_deny(Direction::Outbound),
+        ]);
+        p.expires_at = Some(Timestamp(NOW));
+        assert!(plan_policy(&p, NOW).filters.is_empty());
+        assert!(plan_policy(&p, NOW + 1).filters.is_empty());
+        assert!(!plan_policy(&p, NOW - 1).filters.is_empty());
+    }
+
+    #[test]
+    fn scheduled_expiring_and_logged_rules_are_dynamic_inspect() {
+        let sched = Schedule::default();
+
+        let mut scheduled_rule = base_rule("sched", Direction::Outbound, FirewallAction::Permit);
+        scheduled_rule.schedule = Some(sched.clone());
+        let mut expiring_rule = base_rule("exp", Direction::Outbound, FirewallAction::Permit);
+        expiring_rule.expires_at = Some(Timestamp(NOW + 60));
+        let mut logged_rule = base_rule("logged", Direction::Outbound, FirewallAction::Permit);
+        logged_rule.log = true;
+        let static_rule = base_rule("static", Direction::Outbound, FirewallAction::Permit);
+
+        let plan = plan_policy(
+            &base_policy(vec![
+                scheduled_rule,
+                expiring_rule,
+                logged_rule,
+                static_rule,
+                default_deny(Direction::Outbound),
+            ]),
+            NOW,
+        );
+        for id in ["sched", "exp", "logged"] {
+            let matching: Vec<_> = plan
+                .filters
+                .iter()
+                .filter(|f| f.name.starts_with(&format!("palisade/rule/{id}/")))
+                .collect();
+            assert!(!matching.is_empty(), "{id}");
+            assert!(
+                matching.iter().all(|f| f.action == WfpAction::Inspect),
+                "{id} must compile to Inspect"
+            );
+        }
+        assert!(
+            plan.filters
+                .iter()
+                .filter(|f| f.name.starts_with("palisade/rule/static/"))
+                .all(|f| f.action == WfpAction::Permit)
+        );
+
+        // A policy-level schedule forces every rule in the policy to Inspect.
+        let mut sched_policy = base_policy(vec![
+            base_rule("static", Direction::Outbound, FirewallAction::Permit),
+            default_deny(Direction::Outbound),
+        ]);
+        sched_policy.schedule = Some(sched);
+        let sched_plan = plan_policy(&sched_policy, NOW);
+        assert!(!sched_plan.filters.is_empty());
+        assert!(
+            sched_plan
+                .filters
+                .iter()
+                .all(|f| f.action == WfpAction::Inspect)
+        );
+    }
+
+    #[test]
+    fn invalid_or_empty_port_spec_fails_closed_without_widening() {
+        for bad in ["", "   ", "not-a-port", "99999", "443-80"] {
+            let mut r = base_rule("bad-port", Direction::Inbound, FirewallAction::Permit);
+            r.local_ports = Some(bad.to_owned());
+            let plan = plan_policy(&base_policy(vec![r, default_deny(Direction::Inbound)]), NOW);
+            assert!(
+                !plan
+                    .filters
+                    .iter()
+                    .any(|f| f.name.starts_with("palisade/rule/bad-port/")),
+                "invalid port spec `{bad}` must not emit a wide permit"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_ip_family_literal_rule_is_skipped() {
+        let mut mixed = base_rule("mixed", Direction::Outbound, FirewallAction::Permit);
+        mixed.source = Endpoint::new(EndpointKind::Ip, "192.0.2.1");
+        mixed.destination = Endpoint::new(EndpointKind::Ip, "2001:db8::1");
+        let plan = plan_policy(
+            &base_policy(vec![mixed, default_deny(Direction::Outbound)]),
+            NOW,
+        );
+        assert!(
+            !plan
+                .filters
+                .iter()
+                .any(|f| f.name.starts_with("palisade/rule/mixed/"))
+        );
+        // Only the default-deny filters remain.
+        assert_eq!(plan.filters.len(), 2);
     }
 }

@@ -94,6 +94,20 @@ fn precheck_peer(process: &pipe::ClientProcess) -> io::Result<(String, AccessTie
     Ok((sid, tier))
 }
 
+fn active_signed_policy_settings(
+    active: &crate::policy_cache::Active,
+) -> Option<crate::settings::PolicySettings> {
+    use palisade_proto::policy_bundle::select::Load;
+    matches!(
+        active.load(),
+        Load::Active { signed: true, .. } | Load::Previous(_)
+    )
+    .then(|| {
+        let snapshot = active.policy();
+        crate::settings::PolicySettings::from_policy(&snapshot.policy().document().policy.settings)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     mut server: NamedPipeServer,
@@ -133,15 +147,22 @@ async fn serve(
             predates_listener,
         };
         let guard = diagnostics.guard.as_deref();
+        let cache = &diagnostics.cache;
         let hooks = DispatchHooks {
             report: Box::new(move || report.and_then(|r| r())),
             config_show: Box::new(move |caller_tier| {
                 let loaded = crate::config::load(None).map_err(|_| Outcome::Unavailable)?;
-                let unlocked =
-                    guard.is_some_and(|g| g.allows(palisade_proto::pki::unlock::Operation::Stop));
-                crate::admin::config_text_checked(&loaded, None, caller_tier, unlocked, |k| {
-                    std::env::var(k).ok()
-                })
+                let active = cache.current();
+                let policy = active_signed_policy_settings(&active);
+                let unlocked = guard
+                    .is_some_and(|g| g.allows(palisade_proto::pki::unlock::Operation::Maintenance));
+                crate::admin::config_text_checked(
+                    &loaded,
+                    policy.as_ref(),
+                    caller_tier,
+                    unlocked,
+                    |k| std::env::var(k).ok(),
+                )
                 .map_err(|_| Outcome::Denied)
             }),
             unlock: Box::new(|op, token| {

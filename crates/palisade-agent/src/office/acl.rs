@@ -219,24 +219,50 @@ impl<'a, S: DirectorySource> TrustedLocationAclCheck<'a, S> {
     }
 }
 
-/// Trims a trailing `\` and rejects relative, drive-relative (`C:dir`,
-/// `C:`) or device paths.
+/// Trims a single trailing `\` and rejects relative, drive-relative (`C:dir`,
+/// `C:`), forward-slash, dot-segment (`.`/`..`), empty-segment (`\\`), or
+/// device paths (`\\?\`, `\\.\`, `\\?/`, `\\./`, `\??\`).
 fn normalise_dir(path: &str) -> Option<String> {
     let p = path.trim();
-    if p.contains('%') || p.contains('\0') {
+    if p.is_empty() || p.contains('%') || p.contains('\0') || p.contains('/') {
+        return None;
+    }
+    if p.starts_with(r"\\?\") || p.starts_with(r"\\.\") || p.starts_with(r"\??\") {
         return None;
     }
     let b = p.as_bytes();
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
-    let unc = p.starts_with(r"\\") && !p.starts_with(r"\\?\") && !p.starts_with(r"\\.\");
+    let unc = p.starts_with(r"\\");
     if !drive && !unc {
         return None;
     }
-    let trimmed = p.trim_end_matches('\\');
-    if drive && trimmed.len() == 2 {
-        return Some(format!("{trimmed}\\"));
+    if drive {
+        let rest = &p[3..];
+        if rest.is_empty() {
+            return Some(p.to_owned());
+        }
+        let body = rest.strip_suffix('\\').unwrap_or(rest);
+        if body.is_empty()
+            || body
+                .split('\\')
+                .any(|seg| seg.is_empty() || matches!(seg, "." | ".."))
+        {
+            return None;
+        }
+        return Some(format!("{}{body}", &p[..3]));
     }
-    Some(trimmed.to_owned())
+    let after_unc = &p[2..];
+    let body = after_unc.strip_suffix('\\').unwrap_or(after_unc);
+    let parts: Vec<&str> = body.split('\\').collect();
+    if parts.len() < 2
+        || matches!(parts[0], "?" | ".")
+        || parts
+            .iter()
+            .any(|seg| seg.is_empty() || matches!(*seg, "." | ".."))
+    {
+        return None;
+    }
+    Some(format!(r"\\{body}"))
 }
 
 /// Parent folders of `path`, nearest first, down to the drive root or share.
@@ -544,5 +570,45 @@ pub(crate) mod tests {
         );
         assert_eq!(normalise_dir(r"C:\"), Some(r"C:\".to_owned()));
         assert_eq!(normalise_dir(r"\\?\C:\x"), None);
+    }
+
+    #[test]
+    fn non_canonical_forward_slash_dot_and_device_paths_fail_closed() {
+        let mut tree = base_tree()
+            .with(r"C:\Users/alice/Templates", Some(locked()))
+            .with(r"C:\Linked", Some(locked()))
+            .reparse(r"C:\Linked", Some(true))
+            .with(r"C:\Linked/Templates", Some(locked()));
+        let mut check = TrustedLocationAclCheck::new(&mut tree, EvaluationOptions::default());
+        for bad in [
+            r"C:\Users/alice/Templates",
+            r"C:\Linked/Templates",
+            r"C:/Templates",
+            r"C:\Templates\.",
+            r"C:\Templates\..\Shared",
+            r"C:\Templates\\Finance",
+            r"C:\\Templates",
+            r"C:\Templates\\",
+            r"\\?\C:\Templates",
+            r"\\.\C:\Templates",
+            r"\\?/C:\Templates",
+            r"\\./C:\Templates",
+            r"\??\C:\Templates",
+            r"\\srv\share\a/b",
+            r"\\srv\share\a\..\b",
+            r"\\srv\share\.",
+            r"\\srv\\share",
+            r"\\srv",
+        ] {
+            assert_eq!(normalise_dir(bad), None, "{bad}");
+            let f = check.check(&location(bad, false), &expand).unwrap();
+            assert_eq!(f.writability, LocationWritability::Unknown, "{bad}");
+            assert_eq!(f.resolved_path, None, "{bad}");
+            assert!(f.writability.fails_ism_1487(), "{bad}");
+        }
+        assert_eq!(
+            normalise_dir(r"\\srv\share\"),
+            Some(r"\\srv\share".to_owned())
+        );
     }
 }

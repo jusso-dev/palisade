@@ -437,42 +437,113 @@ fn admin_config(args: &cli::Args) -> Result<palisade_agent::config::LoadedConfig
     })
 }
 
+#[cfg(any(windows, test))]
+fn access_tier_from_token(
+    user_sid: &str,
+    elevated: bool,
+    groups: &[palisade_core::platform::GroupMembership],
+) -> palisade_proto::local::AccessTier {
+    use palisade_proto::local::AccessTier;
+    if user_sid == "S-1-5-18" {
+        AccessTier::System
+    } else if elevated
+        && groups
+            .iter()
+            .any(|g| !g.deny_only && g.sid == "S-1-5-32-544")
+    {
+        AccessTier::Admin
+    } else {
+        AccessTier::Interactive
+    }
+}
+
+#[cfg(windows)]
+fn current_process_access_tier() -> palisade_proto::local::AccessTier {
+    use palisade_agent::platform::windows::{WindowsIdentity, WindowsProcesses};
+    use palisade_core::platform::{IdentityProvider as _, ProcessInfo as _};
+    let Ok(proc_record) = WindowsProcesses.by_pid(std::process::id()) else {
+        return palisade_proto::local::AccessTier::Interactive;
+    };
+    let identity = WindowsIdentity::with_directory_cache(None);
+    let Ok(token) = identity.token(proc_record.key) else {
+        return palisade_proto::local::AccessTier::Interactive;
+    };
+    access_tier_from_token(&token.user_sid, token.elevated, &token.groups)
+}
+
+#[cfg(not(windows))]
+const fn current_process_access_tier() -> palisade_proto::local::AccessTier {
+    palisade_proto::local::AccessTier::Admin
+}
+
+fn active_signed_policy_settings(
+    active: &palisade_agent::policy_cache::Active,
+) -> Option<palisade_agent::settings::PolicySettings> {
+    use palisade_proto::policy_bundle::select::Load;
+    matches!(
+        active.load(),
+        Load::Active { signed: true, .. } | Load::Previous(_)
+    )
+    .then(|| {
+        let snapshot = active.policy();
+        palisade_agent::settings::PolicySettings::from_policy(
+            &snapshot.policy().document().policy.settings,
+        )
+    })
+}
+
+fn format_show_config(
+    loaded: &palisade_agent::config::LoadedConfig,
+    policy: Option<&palisade_agent::settings::PolicySettings>,
+    tier: palisade_proto::local::AccessTier,
+    json: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<String, palisade_agent::settings::ConfigReadDenied> {
+    if json {
+        palisade_agent::admin::config_json_checked(loaded, policy, tier, false, var)
+            .map(|j| format!("{j}\n"))
+    } else {
+        palisade_agent::admin::config_text_checked(loaded, policy, tier, false, var)
+    }
+}
+
 /// `--show-config`: prints the effective configuration, redacted.
 fn show_config(args: &cli::Args) -> ExitCode {
-    match admin_config(args) {
-        Ok(loaded) => {
-            // Respect `tamper.config_read_level` when checking an explicit or
-            // local configuration without an active SYSTEM service context:
-            // explicit `--config` files on dev/admin hosts or SYSTEM callers
-            // are allowed; on Windows installed paths without SYSTEM, level >= 1
-            // requires the live service IPC or maintenance unlock.
-            let tier = if args.config.is_some() || !cfg!(windows) {
-                palisade_proto::local::AccessTier::System
-            } else {
-                palisade_proto::local::AccessTier::Admin
-            };
-            let result = if args.json {
-                palisade_agent::admin::config_json_checked(&loaded, None, tier, false, |k| {
-                    std::env::var(k).ok()
-                })
-                .map(|j| format!("{j}\n"))
-            } else {
-                palisade_agent::admin::config_text_checked(&loaded, None, tier, false, |k| {
-                    std::env::var(k).ok()
-                })
-            };
-            match result {
-                Ok(text) => {
-                    print!("{text}");
-                    ExitCode::SUCCESS
-                }
-                Err(denied) => {
-                    eprintln!("palisade-agent: {denied}");
-                    ExitCode::FAILURE
-                }
-            }
+    let loaded = match admin_config(args) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    // Always derive the caller's access tier from the actual process token
+    // (never promote via `--config`) and overlay the active signed policy's
+    // settings so policy-raised `tamper.config_read_level` holds.
+    let tier = current_process_access_tier();
+    let now =
+        palisade_proto::events::Timestamp::from_unix_micros(palisade_agent::admin::now_micros())
+            .unwrap_or(palisade_proto::events::Timestamp::MIN);
+    let data_dir = palisade_agent::health::data_dir(|k| std::env::var(k).ok());
+    let policy = match palisade_agent::admin::open_configured_policy_cache(
+        data_dir.as_deref(),
+        now,
+        &loaded.config,
+    ) {
+        Ok(cache) => active_signed_policy_settings(&cache.current()),
+        Err(e) if tier != palisade_proto::local::AccessTier::System => {
+            eprintln!("palisade-agent: cannot open active policy cache: {e}");
+            return ExitCode::FAILURE;
         }
-        Err(code) => code,
+        Err(_) => None,
+    };
+    match format_show_config(&loaded, policy.as_ref(), tier, args.json, |k| {
+        std::env::var(k).ok()
+    }) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(denied) => {
+            eprintln!("palisade-agent: {denied}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1103,5 +1174,89 @@ mod tests {
         let err = read_bounded_signing_key(&oversized[..], MAX_SELFTEST_SIGNING_KEY_BYTES)
             .expect_err("oversized key must be rejected instead of silently truncated");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn access_tier_from_token_distinguishes_system_admin_and_interactive() {
+        use palisade_core::platform::GroupMembership;
+        use palisade_proto::local::AccessTier;
+
+        let admin_group = vec![GroupMembership {
+            sid: "S-1-5-32-544".to_owned(),
+            deny_only: false,
+        }];
+        let filtered_admin = vec![GroupMembership {
+            sid: "S-1-5-32-544".to_owned(),
+            deny_only: true,
+        }];
+        let user_groups = vec![GroupMembership {
+            sid: "S-1-5-32-545".to_owned(),
+            deny_only: false,
+        }];
+
+        assert_eq!(
+            access_tier_from_token("S-1-5-18", true, &[]),
+            AccessTier::System
+        );
+        assert_eq!(
+            access_tier_from_token("S-1-5-21-1-2-3-500", true, &admin_group),
+            AccessTier::Admin
+        );
+        assert_eq!(
+            access_tier_from_token("S-1-5-21-1-2-3-500", false, &admin_group),
+            AccessTier::Interactive
+        );
+        assert_eq!(
+            access_tier_from_token("S-1-5-21-1-2-3-500", true, &filtered_admin),
+            AccessTier::Interactive
+        );
+        assert_eq!(
+            access_tier_from_token("S-1-5-21-1-2-3-1001", false, &user_groups),
+            AccessTier::Interactive
+        );
+    }
+
+    #[test]
+    fn show_config_enforces_token_tier_and_policy_read_level() {
+        use palisade_agent::config::{AgentConfig, LoadedConfig, TamperLayer};
+        use palisade_agent::settings::PolicySettings;
+        use palisade_proto::local::AccessTier;
+
+        let mut cfg = AgentConfig::default();
+        cfg.tamper.config_read_level = 0;
+        let loaded = LoadedConfig {
+            config: cfg,
+            source: Some(std::path::PathBuf::from("explicit.toml")),
+        };
+
+        // Interactive callers are denied even at config_read_level = 0 and explicit `--config`.
+        assert!(
+            format_show_config(&loaded, None, AccessTier::Interactive, false, |_| None).is_err()
+        );
+        // Elevated Admin is allowed at level 0 with no restrictive policy.
+        assert!(format_show_config(&loaded, None, AccessTier::Admin, false, |_| None).is_ok());
+
+        // Policy raising config_read_level to 1 blocks Admin (text and JSON), allows System.
+        let mut policy = PolicySettings::default();
+        policy.layer.tamper = Some(TamperLayer {
+            level: None,
+            config_read_level: Some(1),
+        });
+        assert!(
+            format_show_config(&loaded, Some(&policy), AccessTier::Admin, false, |_| None).is_err()
+        );
+        assert!(
+            format_show_config(&loaded, Some(&policy), AccessTier::Admin, true, |_| None).is_err()
+        );
+        assert!(
+            format_show_config(&loaded, Some(&policy), AccessTier::System, false, |_| None).is_ok()
+        );
+
+        // Unenrolled cache yields no signed policy settings.
+        let cache = palisade_agent::policy_cache::PolicyCache::unenrolled(
+            Default::default(),
+            std::sync::Arc::new(palisade_agent::policy_cache::BoundedSink::default()),
+        );
+        assert!(active_signed_policy_settings(&cache.current()).is_none());
     }
 }
