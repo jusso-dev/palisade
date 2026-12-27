@@ -471,6 +471,9 @@ impl BitTrie {
     }
 
     fn insert(&mut self, value: u128, prefix: u32, term: NetTerm) {
+        if prefix > self.bits {
+            return;
+        }
         let mut node = 0;
         for depth in 0..prefix {
             let b = self.bit(value, depth);
@@ -542,7 +545,6 @@ pub(crate) enum ParsedDest {
 pub(crate) fn parse_destination(dest: &NetworkDestination) -> Result<ParsedDest, String> {
     match dest {
         NetworkDestination::Cidr(s) => {
-            IpRange::cidr(s)?;
             let (addr, len) = s
                 .split_once('/')
                 .ok_or_else(|| format!("`{s}` is not an address block"))?;
@@ -552,6 +554,22 @@ pub(crate) fn parse_destination(dest: &NetworkDestination) -> Result<ParsedDest,
             let prefix: u32 = len
                 .parse()
                 .map_err(|_| format!("`/{len}` is not a prefix length"))?;
+            if let IpAddr::V6(a) = addr
+                && let Some(v4) = a.to_ipv4_mapped()
+            {
+                let Some(v4_prefix) = prefix.checked_sub(96) else {
+                    return Err(format!(
+                        "`{s}`: IPv4-mapped IPv6 CIDR requires prefix length 96..=128"
+                    ));
+                };
+                IpRange::cidr(s)?;
+                return Ok(ParsedDest::Block {
+                    value: u128::from(u32::from(v4)),
+                    prefix: v4_prefix,
+                    v6: false,
+                });
+            }
+            IpRange::cidr(s)?;
             let (value, v6) = split_addr(addr);
             Ok(ParsedDest::Block { value, prefix, v6 })
         }
@@ -647,11 +665,20 @@ impl NetIndex {
     ) -> Option<usize> {
         let mut best = None;
         if let Some(addr) = addr {
-            let (value, v6) = split_addr(addr);
-            if v6 {
-                self.v6.lookup(value, op, port, &mut best);
-            } else {
-                self.v4.lookup(value, op, port, &mut best);
+            match addr {
+                IpAddr::V4(v4) => {
+                    self.v4
+                        .lookup(u128::from(u32::from(v4)), op, port, &mut best);
+                    self.v6
+                        .lookup(u128::from(v4.to_ipv6_mapped()), op, port, &mut best);
+                }
+                IpAddr::V6(v6) => {
+                    if let Some(v4) = v6.to_ipv4_mapped() {
+                        self.v4
+                            .lookup(u128::from(u32::from(v4)), op, port, &mut best);
+                    }
+                    self.v6.lookup(u128::from(v6), op, port, &mut best);
+                }
             }
             let class = classify(addr);
             for (c, t) in &self.classes {

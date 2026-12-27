@@ -280,11 +280,30 @@ fn wow64(rest: &str) -> Option<String> {
     Some(join(r"SOFTWARE\WOW6432Node", tail))
 }
 
+/// Collapses consecutive backslashes (`\\` -> `\`) in a registry key path.
+fn collapse_backslashes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_sep = false;
+    for ch in s.chars() {
+        if ch == '\\' {
+            if !prev_sep {
+                out.push(ch);
+            }
+            prev_sep = true;
+        } else {
+            out.push(ch);
+            prev_sep = false;
+        }
+    }
+    out
+}
+
 /// Converts a key name or pattern to its kernel spellings, unfolded.
 ///
 /// `sid` is the acting user's SID for `HKCU`. `for_pattern` adds the
-/// 32-bit view of an un-viewed `HKLM\SOFTWARE` pattern and the per-user
-/// half of `HKCR`.
+/// 32-bit view of an un-viewed `HKLM\SOFTWARE` pattern, the `_Classes`
+/// hive spelling of `HKCU\Software\Classes`, and the per-user half of
+/// `HKCR`.
 ///
 /// # Errors
 ///
@@ -294,7 +313,8 @@ pub fn kernel_forms(
     sid: Option<&str>,
     for_pattern: bool,
 ) -> Result<Vec<String>, KeyError> {
-    let key = key.trim().trim_end_matches('\\');
+    let collapsed = collapse_backslashes(key.trim());
+    let key = collapsed.trim_end_matches('\\');
     if key.is_empty() {
         return Err(KeyError::Empty);
     }
@@ -333,7 +353,11 @@ pub fn kernel_forms(
     for alias in ["HKCU", "HKEY_CURRENT_USER"] {
         if let Some(rest) = strip_root(key, alias) {
             let sid = sid.ok_or(KeyError::NoUser)?;
-            return Ok(vec![join(&format!(r"{USER}\{sid}"), rest)]);
+            let mut out = vec![join(&format!(r"{USER}\{sid}"), rest)];
+            if for_pattern && let Some(classes_tail) = strip_root(rest, r"Software\Classes") {
+                out.push(join(&format!(r"{USER}\{sid}_Classes"), classes_tail));
+            }
+            return Ok(out);
         }
     }
     for alias in ["HKU", "HKEY_USERS"] {
@@ -396,13 +420,14 @@ impl CompiledKey {
         pattern: &str,
         value: Option<&str>,
         include_subkeys: bool,
-        env: &Environment,
+        sid: Option<&str>,
+        current_control_set: u8,
     ) -> Result<Self, KeyError> {
-        let forms = kernel_forms(pattern, env.user_sid.as_deref(), true)?;
+        let forms = kernel_forms(pattern, sid, true)?;
         let mut folded = Vec::new();
         for f in forms {
             let f = fold(&f);
-            let resolved = resolve_control_set(&f, env.current_control_set);
+            let resolved = resolve_control_set(&f, current_control_set);
             if resolved != f {
                 folded.push(resolved);
             }
@@ -453,13 +478,17 @@ pub struct RegistryRequest {
     pub value: Option<String>,
 }
 
+fn normalise_key_with_sid(key: &str, sid: Option<&str>, current_control_set: u8) -> Option<String> {
+    let forms = kernel_forms(key, sid, false).ok()?;
+    let first = forms.into_iter().next()?;
+    Some(resolve_control_set(&fold(&first), current_control_set))
+}
+
 /// The kernel form of a reported key, folded, with `CurrentControlSet`
 /// resolved. `None` if the key cannot be read.
 #[must_use]
 pub fn normalise_key(key: &str, env: &Environment) -> Option<String> {
-    let forms = kernel_forms(key, env.user_sid.as_deref(), false).ok()?;
-    let first = forms.into_iter().next()?;
-    Some(resolve_control_set(&fold(&first), env.current_control_set))
+    normalise_key_with_sid(key, env.user_sid.as_deref(), env.current_control_set)
 }
 
 impl RegistrySection {
@@ -468,18 +497,26 @@ impl RegistrySection {
         key: &str,
         value: Option<&str>,
         op: RegistryOperation,
-        env: &Environment,
+        sid: Option<&str>,
+        current_control_set: u8,
     ) -> Option<(usize, ExceptionAction)> {
         let mut best: Option<(usize, bool, usize, ExceptionAction)> = None;
         for (i, ex) in self.exceptions.iter().enumerate() {
             if !ex.access.covers(op) {
                 continue;
             }
+            // Fail closed when the acting user SID is unknown: Deny exceptions
+            // fall back to `HKU\*` while Allow exceptions require a known SID.
+            let ex_sid = match ex.action {
+                ExceptionAction::Deny => sid.or(Some("*")),
+                ExceptionAction::Allow => sid,
+            };
             let Ok(c) = CompiledKey::new(
                 &ex.key_pattern,
                 ex.value_pattern.as_deref(),
                 ex.include_subkeys,
-                env,
+                ex_sid,
+                current_control_set,
             ) else {
                 continue;
             };
@@ -515,7 +552,10 @@ impl RegistrySection {
         monitored: &[MonitoredKey],
         env: &Environment,
     ) -> AccessDecision {
-        let key = normalise_key(&req.key, env).unwrap_or_else(|| fold(&req.key));
+        let effective_sid = req.actor.user_sid.as_deref().or(env.user_sid.as_deref());
+        let key = normalise_key_with_sid(&req.key, effective_sid, env.current_control_set)
+            .or_else(|| normalise_key_with_sid(&req.key, Some("*"), env.current_control_set))
+            .unwrap_or_else(|| fold(&collapse_backslashes(&req.key)));
         let value = req.value.as_deref().map(fold);
         let token = req.operation.as_str();
         let requested = vec![token.to_owned()];
@@ -539,13 +579,15 @@ impl RegistrySection {
             decision.matched = MatchedBy::Excluded;
             return decision;
         }
+        let monitor_sid = effective_sid.or(Some("*"));
         let in_monitored = self.monitor_all
             || monitored.iter().any(|m| {
                 CompiledKey::new(
                     &m.key_pattern,
                     m.value_pattern.as_deref(),
                     m.include_subkeys,
-                    env,
+                    monitor_sid,
+                    env.current_control_set,
                 )
                 .is_ok_and(|c| {
                     // A key operation on a monitored value's key is monitored.
@@ -559,7 +601,13 @@ impl RegistrySection {
         if !in_monitored {
             return decision;
         }
-        let (action, by) = match self.best(&key, value.as_deref(), req.operation, env) {
+        let (action, by) = match self.best(
+            &key,
+            value.as_deref(),
+            req.operation,
+            effective_sid,
+            env.current_control_set,
+        ) {
             Some((i, a)) => (a, MatchedBy::Exception(i)),
             None if req.operation.is_write() => (ExceptionAction::Deny, MatchedBy::Default),
             None => (ExceptionAction::Allow, MatchedBy::Default),
@@ -812,12 +860,14 @@ mod tests {
 
     #[test]
     fn default_monitored_keys_parse() {
+        let e = env();
         for m in default_monitored_keys() {
             CompiledKey::new(
                 &m.key_pattern,
                 m.value_pattern.as_deref(),
                 m.include_subkeys,
-                &env(),
+                e.user_sid.as_deref(),
+                e.current_control_set,
             )
             .unwrap_or_else(|e| panic!("{}: {e:?}", m.key_pattern));
         }
@@ -838,5 +888,149 @@ mod tests {
         assert!(is_sid("S-1-5-21-1-2-3-1001_Classes"));
         assert!(!is_sid("S-1-"));
         assert!(!is_sid("S-1-5-x"));
+    }
+
+    #[test]
+    fn actor_sid_fallback_hkcu_classes_and_double_backslashes_fail_closed() {
+        use super::super::os_ids::HKCU_COM_HIJACK;
+
+        let s = RegistrySection::default();
+        let monitored = default_monitored_keys();
+        let other_sid = "S-1-5-21-9-9-9-2002";
+
+        // 1. Actor SID takes precedence over env.user_sid (multi-user host) and works when env.user_sid is None.
+        let mut r_actor = req(
+            RegistryOperation::SetValue,
+            &format!(r"\REGISTRY\USER\{other_sid}\Software\{SHELL_BRANCH}\Run"),
+            Some("Evil"),
+        );
+        r_actor.actor.user_sid = Some(other_sid.to_owned());
+        assert_eq!(
+            s.evaluate(&r_actor, &monitored, &env()).verdict,
+            Verdict::Deny
+        );
+        let mut no_user_env = env();
+        no_user_env.user_sid = None;
+        assert_eq!(
+            s.evaluate(&r_actor, &monitored, &no_user_env).verdict,
+            Verdict::Deny
+        );
+
+        // 2. When BOTH actor.user_sid and env.user_sid are None, monitored HKCU keys fall back
+        //    to HKU\* (fail closed) on \REGISTRY\USER\... and HKCU\... writes, while non-monitored
+        //    keys stay NotMonitored, and Allow HKCU exceptions do NOT fail open.
+        let r_no_sid = req(
+            RegistryOperation::SetValue,
+            &format!(r"\REGISTRY\USER\{other_sid}\Software\{SHELL_BRANCH}\Run"),
+            Some("Evil"),
+        );
+        assert_eq!(
+            s.evaluate(&r_no_sid, &monitored, &no_user_env).verdict,
+            Verdict::Deny
+        );
+        let r_hkcu_no_sid = req(RegistryOperation::SetValue, HKCU_RUN, Some("Evil"));
+        assert_eq!(
+            s.evaluate(&r_hkcu_no_sid, &monitored, &no_user_env).verdict,
+            Verdict::Deny
+        );
+        let r_benign = req(
+            RegistryOperation::SetValue,
+            &format!(r"\REGISTRY\USER\{other_sid}\Software\App"),
+            Some("x"),
+        );
+        assert_eq!(
+            s.evaluate(&r_benign, &monitored, &no_user_env).matched,
+            MatchedBy::NotMonitored
+        );
+        let mut s_with_ex = RegistrySection::default();
+        s_with_ex.exceptions.push(RegistryException::new(
+            ExceptionAction::Allow,
+            RegistryAccess::Write,
+            HKCU_RUN,
+        ));
+        // Allow HKCU exception must NOT match when effective_sid is None.
+        assert_eq!(
+            s_with_ex
+                .evaluate(&r_no_sid, &monitored, &no_user_env)
+                .verdict,
+            Verdict::Deny
+        );
+        // Deny HKCU exception DOES still match via HKU\* fallback when effective_sid is None.
+        let mut s_deny_read = RegistrySection {
+            monitor_all: true,
+            ..RegistrySection::default()
+        };
+        s_deny_read.exceptions.push(RegistryException::new(
+            ExceptionAction::Deny,
+            RegistryAccess::Read,
+            r"HKCU\Software\Secrets",
+        ));
+        let r_secret = req(
+            RegistryOperation::Read,
+            &format!(r"\REGISTRY\USER\{other_sid}\Software\Secrets\Token"),
+            None,
+        );
+        assert_eq!(
+            s_deny_read
+                .evaluate(&r_secret, &monitored, &no_user_env)
+                .verdict,
+            Verdict::Deny
+        );
+
+        // 3. HKCU\Software\Classes\... expands to \REGISTRY\USER\<sid>_Classes\... so HKCU_COM_HIJACK matches.
+        let forms = kernel_forms(HKCU_COM_HIJACK, Some(SID), true).unwrap();
+        assert_eq!(
+            forms,
+            vec![
+                format!(r"\REGISTRY\USER\{SID}\Software\Classes\CLSID\*\InprocServer32"),
+                format!(r"\REGISTRY\USER\{SID}_Classes\CLSID\*\InprocServer32"),
+            ]
+        );
+        for com_key in [
+            format!(r"\REGISTRY\USER\{SID}_Classes\CLSID\{{1111-2222}}\InprocServer32"),
+            format!(r"\REGISTRY\USER\{SID}\Software\Classes\CLSID\{{1111-2222}}\InprocServer32"),
+        ] {
+            let d = decide(&s, &req(RegistryOperation::SetValue, &com_key, Some("")));
+            assert_eq!(d.verdict, Verdict::Deny, "{com_key}");
+        }
+        // Also denied via *_Classes fallback when SID is unknown.
+        let d_com_nosid = s.evaluate(
+            &req(
+                RegistryOperation::SetValue,
+                &format!(r"\REGISTRY\USER\{other_sid}_Classes\CLSID\{{1111}}\InprocServer32"),
+                Some(""),
+            ),
+            &monitored,
+            &no_user_env,
+        );
+        assert_eq!(d_com_nosid.verdict, Verdict::Deny);
+
+        // 4. Consecutive backslashes are collapsed in kernel_forms and normalise_key.
+        assert_eq!(
+            kernel_forms(r"\REGISTRY\MACHINE\\SOFTWARE\\Vendor\\", None, false).unwrap(),
+            vec![r"\REGISTRY\MACHINE\SOFTWARE\Vendor"]
+        );
+        let double_slash_run = format!(r"\REGISTRY\MACHINE\\SOFTWARE\\{SHELL_BRANCH}\\Run");
+        assert_eq!(
+            decide(
+                &s,
+                &req(RegistryOperation::SetValue, &double_slash_run, Some("x"))
+            )
+            .verdict,
+            Verdict::Deny
+        );
+        let double_slash_ccs = r"\REGISTRY\MACHINE\SYSTEM\\CurrentControlSet\\Services\Evil";
+        assert_eq!(
+            decide(
+                &s,
+                &req(
+                    RegistryOperation::SetValue,
+                    double_slash_ccs,
+                    Some("ImagePath")
+                )
+            )
+            .verdict,
+            Verdict::Deny
+        );
     }
 }

@@ -371,3 +371,86 @@ fn many_globstars_do_not_blow_up_on_a_deep_path() {
     comps.push("ZZ".to_owned());
     assert_eq!(lookup(&comps), Some(0));
 }
+
+#[test]
+fn ipv4_mapped_ipv6_cidr_normalises_and_matches_dual_stack() {
+    let op = Operation::Connect;
+    let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+
+    // Valid IPv4-mapped IPv6 CIDRs normalise prefix by subtracting 96.
+    let mapped_10 = parse_destination(&NetworkDestination::Cidr("::ffff:10.0.0.0/104".into()))
+        .expect("valid mapped /104");
+    assert_eq!(
+        mapped_10,
+        ParsedDest::Block {
+            value: u128::from(0x0a00_0000u32),
+            prefix: 8,
+            v6: false,
+        }
+    );
+    let mapped_all = parse_destination(&NetworkDestination::Cidr("::ffff:0.0.0.0/96".into()))
+        .expect("valid mapped /96");
+    assert_eq!(
+        mapped_all,
+        ParsedDest::Block {
+            value: 0,
+            prefix: 0,
+            v6: false,
+        }
+    );
+
+    // Rejects prefix < 96, host bits set, bad syntax, and > 128.
+    for bad in [
+        "::ffff:10.0.0.0/80",
+        "::ffff:0.0.0.0/95",
+        "::ffff:10.0.0.1/104",
+        "::ffff:10.0.0.0/129",
+        "not-a-cidr",
+        "bad-ip/24",
+        "10.0.0.0/bad",
+    ] {
+        assert!(
+            parse_destination(&NetworkDestination::Cidr(bad.into())).is_err(),
+            "{bad} must be rejected"
+        );
+    }
+
+    // Inserting the normalised /104 into NetIndex matches both IPv4 and ::ffff: IPv4-mapped.
+    let mut idx = NetIndex::default();
+    let pat = NetworkPattern {
+        to: NetworkDestination::Cidr("::ffff:10.0.0.0/104".into()),
+        ports: Vec::new(),
+    };
+    idx.insert(&mapped_10, net_term(0, u32::MAX, &pat));
+    assert_eq!(idx.lookup(ip("10.42.0.1"), None, 443, op), Some(0));
+    assert_eq!(idx.lookup(ip("::ffff:10.42.0.1"), None, 443, op), Some(0));
+    assert_eq!(idx.lookup(ip("11.0.0.1"), None, 443, op), None);
+    assert_eq!(idx.lookup(ip("::ffff:11.0.0.1"), None, 443, op), None);
+
+    // An IPv6 catch-all or prefix covering ::ffff:0:0/96 matches IPv4 and ::ffff: runtime addresses.
+    let mut v6_idx = NetIndex::default();
+    let v6_all = NetworkPattern {
+        to: NetworkDestination::Cidr("::/0".into()),
+        ports: Vec::new(),
+    };
+    v6_idx.insert(
+        &parse_destination(&v6_all.to).unwrap(),
+        net_term(0, u32::MAX, &v6_all),
+    );
+    assert_eq!(v6_idx.lookup(ip("10.1.2.3"), None, 80, op), Some(0));
+    assert_eq!(v6_idx.lookup(ip("::ffff:10.1.2.3"), None, 80, op), Some(0));
+    assert_eq!(v6_idx.lookup(ip("2001:db8::1"), None, 80, op), Some(0));
+
+    // BitTrie::insert guards prefix > self.bits without panicking or inserting a bogus rule.
+    let mut trie = BitTrie::new(32);
+    trie.insert(u128::from(0x0a00_0000u32), 104, net_term(0, u32::MAX, &pat));
+    let mut best = None;
+    trie.lookup(u128::from(0x0a00_0001u32), op, 80, &mut best);
+    assert_eq!(best, None);
+
+    // split_addr maps IPv4-mapped IPv6 to its IPv4 value.
+    assert_eq!(
+        split_addr("::ffff:10.0.0.1".parse().unwrap()),
+        (u128::from(0x0a00_0001u32), false)
+    );
+}

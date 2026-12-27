@@ -27,7 +27,7 @@ fn valid_pattern(text: &str) -> bool {
 }
 
 fn looks_like_sid(text: &str) -> bool {
-    text.len() > 2 && text[..2].eq_ignore_ascii_case("s-")
+    text.len() > 2 && text.as_bytes()[..2].eq_ignore_ascii_case(b"s-")
 }
 
 impl Validator {
@@ -430,5 +430,22 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn non_ascii_principals_and_hosts_do_not_panic_on_sid_check() {
+        let f = findings(json!({"admin_removal": {
+            "mode": "enforce",
+            "break_glass_account": "\u{20ac}ops",
+            "custom_groups": ["\u{7ba1}\u{7406}\u{8005}", "\u{1f512}admin"],
+            "preserve": [{
+                "principal": "\u{7ba1}\u{7406}\u{8005}",
+                "hosts": ["\u{20ac}host-*", "\u{1f512}-pc"],
+                "preserve_justification": "Multibyte UTF-8 account name",
+                "preserve_owner": "ops",
+                "preserve_review_by": "2027-06-30"
+            }]
+        }}));
+        assert_eq!(f, []);
     }
 }
