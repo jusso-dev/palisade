@@ -549,22 +549,26 @@ pub struct CiSigningStore {
 
 impl std::fmt::Debug for CiSigningStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key_id = self
+            .provenance_signer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|p| p.signer.key_id().to_owned())
+            .or_else(|| self.injected_signer.as_ref().map(|s| s.key_id().to_owned()));
         f.debug_struct("CiSigningStore")
-            .field("provenance_key_id", &self.provenance_key_id())
+            .field("provenance_key_id", &key_id)
             .finish()
     }
 }
 
 impl Default for CiSigningStore {
-    #[allow(clippy::expect_used)]
     fn default() -> Self {
-        let persisted = PersistedProvenanceSigner::generate()
-            .expect("OS CSPRNG generates ECDSA P-256 key for CI provenance signing");
         Self {
             tenants: Tracked::new(BTreeMap::new()),
             jwks_resolver: Arc::new(InlineJwksResolver),
             async_jwks_resolver: Arc::new(HttpsJwksResolver::new()),
-            provenance_signer: Tracked::new(Some(persisted)),
+            provenance_signer: Tracked::new(None),
             injected_signer: None,
         }
     }
@@ -613,6 +617,21 @@ impl CiSigningStore {
 
     fn lock(&self) -> TrackedGuard<'_, BTreeMap<String, TenantCiState>> {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ensures a durable ECDSA P-256 provenance signing key exists in
+    /// `self.provenance_signer`, generating and marking one dirty for
+    /// persistence if none has been loaded yet.
+    pub fn ensure_provenance_signer(&self) -> Result<(), ProvenanceError> {
+        let mut guard = self
+            .provenance_signer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() && self.injected_signer.is_none() {
+            let generated = PersistedProvenanceSigner::generate()?;
+            *guard = Some(generated);
+        }
+        Ok(())
     }
 
     fn with_provenance_signer<R>(

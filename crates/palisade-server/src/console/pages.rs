@@ -9,7 +9,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use palisade_console::html::url_encode;
+use palisade_console::html::{el, url_encode};
 use palisade_console::pages::approvals::ApprovalsSection;
 use palisade_console::pages::computers::{
     AssignmentRuleRow, ComputerDetailTab, ComputerDetailView, DeviceFacts, EffectiveRuleEntry,
@@ -31,7 +31,7 @@ use palisade_console::pages::policies::{
     render_policy_editor_page,
 };
 use palisade_console::pages::search::{SearchHit, render_catalogue_page, render_search_page};
-use palisade_console::shell::Breadcrumb;
+use palisade_console::shell::{Breadcrumb, render_app_shell};
 use palisade_policy::model::Timestamp as PolicyTimestamp;
 use palisade_policy::static_lint::{
     FolderAllowRisk, LintConfig, LintContext, classify_folder_allow_risk, lint_policy,
@@ -309,9 +309,101 @@ pub(super) async fn console_tenant_post(
     ([(header::SET_COOKIE, cookie)], Redirect::to("/dashboard")).into_response()
 }
 
-/// `GET /tenant/reset`: drops the tenant selection, so an operator whose
-/// access to the selected tenant was withdrawn is not stuck on an error page.
-pub(super) async fn console_tenant_reset() -> Response {
+/// `GET /tenant/reset`: renders a CSRF-protected confirmation form to clear the
+/// tenant selection cookie without mutating cookies on `GET`.
+pub(super) async fn console_tenant_reset_get(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+) -> Response {
+    // Authenticate against the caller's home tenant (without `with_selected_tenant`)
+    // so an operator whose selected tenant was revoked can still render this form.
+    let Some(principal) = super::try_authenticate_console(&state, &headers) else {
+        return Redirect::to("/login?next=/tenant/reset").into_response();
+    };
+    let ctx = build_console_context(
+        &state,
+        &principal,
+        &headers,
+        "/tenant/reset",
+        vec![Breadcrumb::current("Reset tenant")],
+        BTreeMap::new(),
+    );
+    let body = el("section")
+        .class("card")
+        .child(el("h1").text("Return to your home tenant").build())
+        .child(
+            el("p")
+                .text(
+                    "Confirm to clear your active tenant selection and return to your home tenant.",
+                )
+                .build(),
+        )
+        .child(
+            el("form")
+                .attr("method", "post")
+                .attr("action", "/tenant/reset")
+                .child(
+                    el("input")
+                        .attr("type", "hidden")
+                        .attr("name", "csrf_token")
+                        .attr("value", &ctx.csrf_token)
+                        .build(),
+                )
+                .child(
+                    el("button")
+                        .class("btn btn-primary")
+                        .attr("type", "submit")
+                        .text("Return to my tenant")
+                        .build(),
+                )
+                .build(),
+        )
+        .build();
+    html_response(
+        StatusCode::OK,
+        render_app_shell(&ctx, "Reset tenant selection", body),
+    )
+}
+
+/// `POST /tenant/reset`: verifies session and CSRF token, then drops the tenant
+/// selection cookie so an operator returns to their home tenant.
+pub(super) async fn console_tenant_reset_post(
+    State(state): State<MgmtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_fields(&body);
+    let mut scoped = headers.clone();
+    scoped.remove("palisade-tenant");
+    scoped.remove("x-palisade-tenant");
+    if let Some(v) = form
+        .get("csrf_token")
+        .and_then(|t| HeaderValue::from_str(t).ok())
+    {
+        scoped.insert(CSRF_HEADER_NAME, v);
+    }
+    let ctx = match authenticate_request_context(&state, &scoped, &Method::POST) {
+        Ok(c) => c,
+        Err(r) => return super::console_denied(&state, &headers, "/dashboard", None, *r),
+    };
+    let principal = ctx.principal;
+    audit_action(
+        &state,
+        &principal,
+        &headers,
+        "console.tenant_reset",
+        AuditCategory::Auth,
+        AuditOutcome::Success,
+        AuditSeverity::Notice,
+        "tenant",
+        &principal.home_tenant,
+        &principal.home_tenant,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
     (
         [(header::SET_COOKIE, tenant_cookie(None))],
         Redirect::to("/dashboard"),

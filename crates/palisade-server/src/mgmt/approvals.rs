@@ -224,6 +224,8 @@ impl ApprovalStore {
         let sha = input
             .file_sha256
             .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000");
         let agg = AggregationKey::compute_for_file(tenant_id, input.request_type, sha);
 
@@ -1167,7 +1169,7 @@ async fn create_approval(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let input: CreateApprovalInput = match decode_json_body(&body) {
+    let mut input: CreateApprovalInput = match decode_json_body(&body) {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -1186,6 +1188,18 @@ async fn create_approval(
             "Validation failed",
             "file_name and hostname are required",
         );
+    }
+    if let Some(raw_sha) = input.file_sha256.as_deref() {
+        let trimmed = raw_sha.trim();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return problem_resp(
+                StatusCode::BAD_REQUEST,
+                "validation",
+                "Validation failed",
+                "file_sha256 must be 64 hexadecimal characters",
+            );
+        }
+        input.file_sha256 = Some(trimmed.to_ascii_lowercase());
     }
     let id = match next_id_or_500(&state) {
         Ok(id) => id,
@@ -2086,4 +2100,88 @@ fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::token::CreateTokenRequest;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, header};
+    use palisade_proto::events::TenantId;
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn create_approval_validates_file_sha256_hex() {
+        let state = MgmtState::for_tests();
+        let issued = state
+            .api_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: TenantId(state.root_tenant_id),
+                    env: "test".to_owned(),
+                    scopes: vec!["approval.view".to_owned()],
+                    description: "approval-sha-test".to_owned(),
+                    created_by: "tester".to_owned(),
+                    expires_at: None,
+                },
+                state.clock.now(),
+            )
+            .unwrap();
+        let auth = format!("Bearer {}", issued.token.expose());
+        let app = crate::mgmt::routes::router(state);
+
+        // Path traversal in file_sha256 must be rejected with 400.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/approvals")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "computer_id": "comp-1",
+                            "hostname": "WS-1",
+                            "requester_sid": "S-1-5-21-1001",
+                            "file_name": "tool.exe",
+                            "file_path": "C:\\Tools\\tool.exe",
+                            "file_sha256": "../tenant/reset",
+                            "reason": "need tool"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid 64-char hex digest succeeds and is normalized to lowercase.
+        let upper = "A".repeat(64);
+        let resp = app
+            .oneshot(
+                Request::post("/api/v1/approvals")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "computer_id": "comp-1",
+                            "hostname": "WS-1",
+                            "requester_sid": "S-1-5-21-1001",
+                            "file_name": "tool.exe",
+                            "file_path": "C:\\Tools\\tool.exe",
+                            "file_sha256": upper,
+                            "reason": "need tool"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["file_identity"]["sha256"], "a".repeat(64));
+    }
 }

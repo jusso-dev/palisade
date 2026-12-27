@@ -109,7 +109,10 @@ pub fn router(state: MgmtState) -> Router {
         .route("/logout", post(console_logout_post))
         .route("/dashboard", get(console_dashboard))
         .route("/tenant", post(pages::console_tenant_post))
-        .route("/tenant/reset", get(pages::console_tenant_reset))
+        .route(
+            "/tenant/reset",
+            get(pages::console_tenant_reset_get).post(pages::console_tenant_reset_post),
+        )
         .route("/live/summary", get(pages::console_live_summary))
         .route("/search", get(pages::console_search))
         .route("/computers", get(console_computers))
@@ -2225,22 +2228,26 @@ async fn console_settings(
         .as_ref()
         .map(|t| t.settings.clone())
         .unwrap_or_default();
-    let users: Vec<UserRoleRow> = state
-        .auth
-        .list_users(tid)
-        .into_iter()
-        .map(|u| UserRoleRow {
-            username: u.username,
-            roles: vec![role_names(&state, &u.id)],
-            scope: ctx.active_tenant_name.clone(),
-            mfa_status: if u.mfa_enabled {
-                "TOTP Enrolled".to_owned()
-            } else {
-                "Not enrolled".to_owned()
-            },
-            state: format!("{:?}", u.status).to_ascii_lowercase(),
-        })
-        .collect();
+    let users: Vec<UserRoleRow> = if principal.permissions.contains("user.view") {
+        state
+            .auth
+            .list_users(tid)
+            .into_iter()
+            .map(|u| UserRoleRow {
+                username: u.username,
+                roles: vec![role_names(&state, &u.id)],
+                scope: ctx.active_tenant_name.clone(),
+                mfa_status: if u.mfa_enabled {
+                    "TOTP Enrolled".to_owned()
+                } else {
+                    "Not enrolled".to_owned()
+                },
+                state: format!("{:?}", u.status).to_ascii_lowercase(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let sessions_and_tokens: Vec<SessionTokenRow> = state
         .auth
         .list_user_sessions(&principal.id)

@@ -1366,6 +1366,17 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
         otlp_shutdown_rx,
     ));
 
+    // Automated alert-response outbox dispatcher (#201).
+    let (alerting_shutdown_tx, alerting_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut alerting_worker = tokio::spawn(crate::alerting::run_mgmt_outbox_worker_with_enrol(
+        mgmt_state.clone(),
+        enrol_stack
+            .as_ref()
+            .map(|s| std::sync::Arc::clone(&s.service)),
+        std::time::Duration::from_secs(1),
+        alerting_shutdown_rx,
+    ));
+
     while signals.next_event().await == SignalEvent::Reload {
         tracing::info!("reload signal received; reloading TLS certificates");
         let reloader = tls_reloader.clone();
@@ -1374,6 +1385,7 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
     }
     tracing::info!("shutdown signal received");
     let _ = otlp_shutdown_tx.send(true);
+    let _ = alerting_shutdown_tx.send(true);
     tls_watcher.abort();
     governance_sweeper.abort();
     fleet_controller.abort();
@@ -1408,7 +1420,17 @@ async fn serve_async(config: Config, load_warnings: Vec<String>) -> ExitCode {
                 tracing::warn!("OTLP flush worker did not stop in time; aborted");
             }
         };
-        let ((), (), outcome) = tokio::join!(syslog_fut, otlp_fut, running.shutdown());
+        let alerting_fut = async {
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut alerting_worker)
+                .await
+                .is_err()
+            {
+                alerting_worker.abort();
+                tracing::warn!("alerting outbox worker did not stop in time; aborted");
+            }
+        };
+        let ((), (), (), outcome) =
+            tokio::join!(syslog_fut, otlp_fut, alerting_fut, running.shutdown());
         outcome
     };
     tokio::select! {

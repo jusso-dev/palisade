@@ -921,6 +921,11 @@ async fn typed_settings_sections_get_put_and_validation() {
 async fn imports_modes_fidelity_and_signed_bundle_export() {
     let state = MgmtState::for_tests();
     let root = state.root_tenant_id.to_string();
+    let pinned_pubkey = state
+        .api_catalogue
+        .bundle_public_key_b64()
+        .expect("bundle signing public key")
+        .to_owned();
     let tok = issue_token(
         &state,
         &root,
@@ -928,13 +933,18 @@ async fn imports_modes_fidelity_and_signed_bundle_export() {
             "policy.import",
             "policy.view",
             "policy.export",
+            "policy.edit_draft",
+            "rule.manage_hash",
             "file.view",
+            "instance.settings_view",
             "instance.settings_manage",
         ],
     );
+    let tok_import_only = issue_token(&state, &root, &["policy.import"]);
+    let tok_export_only = issue_token(&state, &root, &["policy.export"]);
     let app = test_app(state);
 
-    // Store an SMTP secret_ref to verify bundle export redacts it.
+    // Store an SMTP secret_ref and proxy credentials to verify bundle export redacts both.
     let (st, _, _) = send_json(
         &app,
         json_req(
@@ -950,6 +960,24 @@ async fn imports_modes_fidelity_and_signed_bundle_export() {
                 "username": "mailer",
                 "secret_ref": "vault://smtp-pass",
                 "timeout_secs": 20
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send_json(
+        &app,
+        json_req(
+            "PUT",
+            "/api/v1/settings/proxy",
+            &tok,
+            json!({
+                "enabled": true,
+                "https_proxy_url": "https://proxyuser:supersecret@proxy.internal.example:8443/egress",
+                "no_proxy": ["localhost"],
+                "verify_tls": true,
+                "connect_timeout_secs": 15
             }),
         ),
     )
@@ -1022,8 +1050,45 @@ async fn imports_modes_fidelity_and_signed_bundle_export() {
     assert_eq!(merged["status"], "completed");
     assert_eq!(merged["fidelity"]["fidelity_score_pct"], 100.0);
 
-    // Replace import replaces tenant hashes.
-    let (st, _, replaced) = send_json(
+    // policy.import alone cannot merge hashes or categories (privilege escalation guard).
+    let (st, _, body) = send_json(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/imports",
+            &tok_import_only,
+            json!({
+                "format": "csv_hashes",
+                "mode": "merge",
+                "source_name": "unauth-hashes.csv",
+                "hashes": [{ "sha256": sha('e'), "list": "allow" }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["missing_permission"], "rule.manage_hash");
+
+    let (st, _, body) = send_json(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/imports",
+            &tok_import_only,
+            json!({
+                "format": "palisade_json",
+                "mode": "merge",
+                "source_name": "unauth-cats.json",
+                "categories": [{ "name": "Unauthorised Cat" }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["missing_permission"], "policy.edit_draft");
+
+    // Replace import without destructive confirmation -> 428 Precondition Required.
+    let (st, _, body) = send_json(
         &app,
         json_req(
             "POST",
@@ -1038,10 +1103,52 @@ async fn imports_modes_fidelity_and_signed_bundle_export() {
         ),
     )
     .await;
+    assert_eq!(st, StatusCode::PRECONDITION_REQUIRED, "{body}");
+
+    // Replace import WITH Prefer: confirm succeeds.
+    let mut replace_req = json_req(
+        "POST",
+        "/api/v1/imports",
+        &tok,
+        json!({
+            "format": "csv_hashes",
+            "mode": "replace",
+            "source_name": "replacement.csv",
+            "hashes": [{ "sha256": sha('f'), "list": "block", "note": "replaced" }]
+        }),
+    );
+    replace_req
+        .headers_mut()
+        .insert("prefer", HeaderValue::from_static("confirm"));
+    let (st, _, replaced) = send_json(&app, replace_req).await;
     assert_eq!(st, StatusCode::CREATED, "{replaced}");
     assert_eq!(replaced["status"], "completed");
 
-    // Signed bundle export.
+    // Export bundle with include_settings=true without instance.settings_view -> 403.
+    let (st, _, body) = send_json(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/exports/bundles",
+            &tok_export_only,
+            json!({ "include_settings": true }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["missing_permission"], "instance.settings_view");
+
+    // Export bundle with default options succeeds for policy.export-only caller and omits settings.
+    let (st, _, no_settings_export) = send_json(
+        &app,
+        empty_req("POST", "/api/v1/exports/bundles", &tok_export_only),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{no_settings_export}");
+    assert_eq!(no_settings_export["counts"]["settings_sections"], 0);
+    assert!(no_settings_export["bundle"]["settings"].is_null());
+
+    // Signed bundle export with instance.settings_view.
     let (st, _, exported) = send_json(
         &app,
         json_req(
@@ -1062,14 +1169,32 @@ async fn imports_modes_fidelity_and_signed_bundle_export() {
     let digest = exported["content_digest"].as_str().expect("digest");
     let sig: BundleSignature =
         serde_json::from_value(exported["signature"].clone()).expect("signature");
-    assert!(verify_bundle_signature(digest, &sig));
-    assert!(!verify_bundle_signature("tampered-digest", &sig));
+    assert!(verify_bundle_signature(digest, &sig, &pinned_pubkey));
+    assert!(!verify_bundle_signature(
+        "tampered-digest",
+        &sig,
+        &pinned_pubkey
+    ));
+    // Tampering with key_id or pinning a different public key must fail verification.
+    let mut bad_kid = sig.clone();
+    bad_kid.key_id = "0000000000000000".to_owned();
+    assert!(!verify_bundle_signature(digest, &bad_kid, &pinned_pubkey));
+    let other_store = crate::api_catalogue::ApiCatalogueStore::default();
+    let attacker_sig = other_store.sign_bundle_digest(digest).expect("sign");
+    assert!(
+        !verify_bundle_signature(digest, &attacker_sig, &pinned_pubkey),
+        "attacker self-signed bundle must fail verification against pinned server key"
+    );
     assert_eq!(exported["counts"]["hashes"], 1);
     assert_eq!(exported["counts"]["categories"], 1);
     assert!(
         exported["bundle"]["settings"]["smtp"]
             .get("secret_ref")
             .is_none()
+    );
+    assert_eq!(
+        exported["bundle"]["settings"]["proxy"]["https_proxy_url"],
+        "https://proxy.internal.example:8443/egress"
     );
 }
 

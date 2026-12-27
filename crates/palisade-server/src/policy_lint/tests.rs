@@ -340,6 +340,316 @@ async fn stored_policy_lint_summary_override_and_e17_evidence() {
     .await;
     assert_eq!(st_p, StatusCode::OK);
     assert_eq!(body_p["exit_code"], 10);
+
+    // POST /api/v1/lint with custom profile/config_yaml and spoofed fleet must
+    // NOT poison the stored authoritative lint summary.
+    let before_stored = state
+        .policy_lint
+        .latest_summary(&tenant_id, &pol.id)
+        .expect("stored summary");
+    let (st_poison, body_poison) = send(
+        &app,
+        Request::post("/api/v1/lint")
+            .header(header::AUTHORIZATION, &view_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "policy_id": pol.id,
+                    "revision_no": rev.revision_no,
+                    "profile": "e8-ml3",
+                    "config_yaml": "rules:\n  PAL2001: off\n",
+                    "fleet": { "self_approval_enabled": true }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_poison, StatusCode::OK, "{body_poison}");
+    assert_eq!(body_poison["profile"], "e8-ml3");
+    let after_stored = state
+        .policy_lint
+        .latest_summary(&tenant_id, &pol.id)
+        .expect("stored summary");
+    assert_eq!(after_stored, before_stored);
+    assert_eq!(after_stored.profile, "default");
+    assert!(after_stored.error_ids.contains(&"PAL2001".to_owned()));
+}
+
+#[tokio::test]
+async fn policy_lint_enforces_policy_scope_and_person_behind() {
+    use crate::mgmt::audit::AuthMethod;
+    use crate::mgmt::auth::{
+        CSRF_COOKIE_NAME, CSRF_HEADER_NAME, DEFAULT_ABSOLUTE_TIMEOUT_SECS,
+        DEFAULT_IDLE_TIMEOUT_SECS, SESSION_COOKIE_NAME,
+    };
+
+    let state = MgmtState::for_tests();
+    let tenant_id = state.root_tenant_id.to_string();
+    let pol_a = state
+        .policies
+        .create_policy(
+            state.next_id(),
+            tenant_id.clone(),
+            "Policy A".to_owned(),
+            String::new(),
+            Platform::Windows,
+            PolicyScopeLevel::Group,
+            None,
+            OverridePermission::None,
+            false,
+            1,
+        )
+        .unwrap();
+    let pol_b = state
+        .policies
+        .create_policy(
+            state.next_id(),
+            tenant_id.clone(),
+            "Policy B".to_owned(),
+            String::new(),
+            Platform::Windows,
+            PolicyScopeLevel::Group,
+            None,
+            OverridePermission::None,
+            false,
+            1,
+        )
+        .unwrap();
+
+    // 1. User with a policy-scoped role binding for Policy A only (session auth).
+    let scoped_user = state
+        .auth
+        .create_user(
+            state.next_id(),
+            tenant_id.clone(),
+            "scoped-approver".to_owned(),
+            "scoped@internal.example".to_owned(),
+            "Scoped Approver".to_owned(),
+            "palisade-strong-test-passphrase",
+            false,
+            false,
+        )
+        .unwrap();
+    let role = state
+        .rbac
+        .create_role(
+            state.next_id(),
+            tenant_id.clone(),
+            "ScopedLintRole".to_owned(),
+            String::new(),
+            vec!["policy.view".to_owned(), "policy.approve_change".to_owned()],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    state
+        .rbac
+        .grant_binding(
+            crate::mgmt::rbac::RoleBinding {
+                id: state.next_id().to_string(),
+                principal_id: scoped_user.id.clone(),
+                role_id: role.id,
+                scope: crate::mgmt::rbac::RoleScope {
+                    tenant_id: tenant_id.clone(),
+                    scope_kind: crate::mgmt::rbac::ScopeKind::TenantOnly,
+                    group_ids: Vec::new(),
+                    policy_ids: vec![pol_a.id.clone()],
+                    rule_group_ids: Vec::new(),
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: crate::mgmt::rbac::BindingSource::Manual,
+                granted_by: None,
+            },
+            None,
+        )
+        .unwrap();
+    let now = state.now_secs();
+    let issued = state
+        .auth
+        .issue_sso_session(
+            &scoped_user.id,
+            AuthMethod::Oidc,
+            now,
+            "127.0.0.1",
+            "test-agent",
+            DEFAULT_IDLE_TIMEOUT_SECS,
+            DEFAULT_ABSOLUTE_TIMEOUT_SECS,
+            state.next_id(),
+            now,
+        )
+        .unwrap();
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={}; {CSRF_COOKIE_NAME}={}",
+        issued.raw_session_token, issued.raw_csrf_token
+    );
+
+    let app = crate::mgmt::routes::router(state.clone());
+
+    // Allowed on Policy A across all 3 routes.
+    let (st, _) = send(
+        &app,
+        Request::post("/api/v1/lint")
+            .header(header::COOKIE, &cookie)
+            .header(CSRF_HEADER_NAME, &issued.raw_csrf_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "policy_id": pol_a.id }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send(
+        &app,
+        Request::get(format!("/api/v1/policies/{}/lint-summary", pol_a.id))
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, ov) = send(
+        &app,
+        Request::post(format!("/api/v1/policies/{}/lint-override", pol_a.id))
+            .header(header::COOKIE, &cookie)
+            .header(CSRF_HEADER_NAME, &issued.raw_csrf_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "reason": "Scoped user override approved on Policy A" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ov}");
+    assert_eq!(ov["approved_by"], scoped_user.id);
+
+    // Denied (403) on Policy B across all 3 routes.
+    let (st, _) = send(
+        &app,
+        Request::post("/api/v1/lint")
+            .header(header::COOKIE, &cookie)
+            .header(CSRF_HEADER_NAME, &issued.raw_csrf_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "policy_id": pol_b.id }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send(
+        &app,
+        Request::get(format!("/api/v1/policies/{}/lint-summary", pol_b.id))
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send(
+        &app,
+        Request::post(format!("/api/v1/policies/{}/lint-override", pol_b.id))
+            .header(header::COOKIE, &cookie)
+            .header(CSRF_HEADER_NAME, &issued.raw_csrf_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "reason": "Out of scope override attempt" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. PAT override resolves `approved_by` to the owning person, not the PAT ID.
+    let pat_user = state
+        .auth
+        .create_user(
+            state.next_id(),
+            tenant_id.clone(),
+            "pat-approver".to_owned(),
+            "pat-approver@internal.example".to_owned(),
+            "PAT Approver".to_owned(),
+            "palisade-strong-test-passphrase",
+            false,
+            false,
+        )
+        .unwrap();
+    let pat_role = state
+        .rbac
+        .create_role(
+            state.next_id(),
+            tenant_id.clone(),
+            "TenantLintApprover".to_owned(),
+            String::new(),
+            vec![
+                "api.use".to_owned(),
+                "policy.view".to_owned(),
+                "policy.approve_change".to_owned(),
+            ],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    state
+        .rbac
+        .grant_binding(
+            crate::mgmt::rbac::RoleBinding {
+                id: state.next_id().to_string(),
+                principal_id: pat_user.id.clone(),
+                role_id: pat_role.id,
+                scope: crate::mgmt::rbac::RoleScope {
+                    tenant_id: tenant_id.clone(),
+                    scope_kind: crate::mgmt::rbac::ScopeKind::TenantOnly,
+                    group_ids: Vec::new(),
+                    policy_ids: Vec::new(),
+                    rule_group_ids: Vec::new(),
+                },
+                valid_from_secs: 0,
+                valid_until_secs: None,
+                source: crate::mgmt::rbac::BindingSource::Manual,
+                granted_by: None,
+            },
+            None,
+        )
+        .unwrap();
+    let (pat, raw_pat) = state
+        .api_auth
+        .create_pat(
+            &pat_user.id,
+            &tenant_id,
+            crate::api_auth::NewPersonalToken {
+                name: "lint-pat".to_owned(),
+                scopes: vec![
+                    "api.use".to_owned(),
+                    "policy.view".to_owned(),
+                    "policy.approve_change".to_owned(),
+                ],
+                expires_in_days: None,
+                inactivity_expiry_days: None,
+                allowed_cidrs: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    assert_ne!(pat.id, pat_user.id);
+    let pat_auth = format!("Bearer {}", raw_pat.expose());
+    let (st, pat_ov) = send(
+        &app,
+        Request::post(format!("/api/v1/policies/{}/lint-override", pol_a.id))
+            .header(header::AUTHORIZATION, &pat_auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "reason": "PAT override approved by owning person" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pat_ov}");
+    assert_eq!(pat_ov["approved_by"], pat_user.id);
 }
 
 #[test]

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -222,6 +222,8 @@ pub enum ExportError {
     },
     /// Policy compilation, XML emission, or merge failed.
     Compile(String),
+    /// Unsafe or invalid export path or filename.
+    InvalidPath(String),
     /// Filesystem write error.
     Io(String),
 }
@@ -238,6 +240,7 @@ impl fmt::Display for ExportError {
                 "MDM payload for unit `{unit_name}` is {size_bytes} bytes, exceeding the {MDM_MAX_PAYLOAD_BYTES}-byte limit; split into supplementals"
             ),
             Self::Compile(msg) => write!(f, "export compilation error: {msg}"),
+            Self::InvalidPath(msg) => write!(f, "invalid export path: {msg}"),
             Self::Io(msg) => write!(f, "export I/O error: {msg}"),
         }
     }
@@ -397,6 +400,7 @@ pub fn generate_gpo_bundle(
     let sha256 = sha256_lower(&sipolicy_p7b);
 
     let gpo_policy_path = gpo_policy_path.into();
+    validate_gpo_policy_path(&gpo_policy_path)?;
     let rulecoll_xml = match rulecoll {
         Some(rc) => Some(emit_rulecoll_xml(rc).map_err(|e| ExportError::Compile(e.to_string()))?),
         None => None,
@@ -448,6 +452,7 @@ pub fn generate_offline_bundle(
     let mut manifest_units = Vec::with_capacity(plan.units.len());
 
     for unit in &plan.units {
+        validate_unit_filename(&unit.filename)?;
         let pid = unit.policy.policy_id;
         let bin_bytes = if let Some(pre) = prebuilt_binaries.get(&pid) {
             pre.clone()
@@ -464,6 +469,8 @@ pub fn generate_offline_bundle(
                 .trim_end_matches(".cip")
                 .trim_end_matches(".p7b")
         );
+        validate_bundle_rel_path(&bin_rel)?;
+        validate_bundle_rel_path(&xml_rel)?;
 
         manifest_units.push(ExportManifestUnit {
             policy_id: pid,
@@ -559,14 +566,117 @@ pub fn generate_offline_bundle(
     Ok(OfflineExportBundle { manifest, files })
 }
 
+/// Validates a GPO policy path before interpolating it into a PowerShell
+/// single-quoted literal. Rejects empty paths, control characters (including
+/// NUL and newlines), Unicode line/paragraph separators, and Unicode
+/// curly-quote single-quote delimiters (`\u{2018}`–`\u{201B}`) that Windows
+/// PowerShell interprets as string terminators.
+fn validate_gpo_policy_path(path: &str) -> Result<(), ExportError> {
+    if path.trim().is_empty() {
+        return Err(ExportError::InvalidPath(
+            "gpo_policy_path must not be empty".to_owned(),
+        ));
+    }
+    for ch in path.chars() {
+        if ch.is_control() || matches!(ch, '\u{2018}'..='\u{201B}' | '\u{2028}' | '\u{2029}') {
+            return Err(ExportError::InvalidPath(format!(
+                "gpo_policy_path contains disallowed character U+{:04X}",
+                u32::from(ch)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates that a policy unit filename is a strict single relative filename
+/// component (no path separators, drive prefixes, control characters, `.` or `..`).
+fn validate_unit_filename(filename: &str) -> Result<(), ExportError> {
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains(['/', '\\', ':'])
+        || filename.chars().any(char::is_control)
+    {
+        return Err(ExportError::InvalidPath(format!(
+            "unit filename `{filename}` must be a single safe filename component"
+        )));
+    }
+    let mut comps = Path::new(filename).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err(ExportError::InvalidPath(format!(
+            "unit filename `{filename}` must be a single normal path component"
+        )));
+    }
+    let stem = filename.trim_end_matches(".cip").trim_end_matches(".p7b");
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return Err(ExportError::InvalidPath(format!(
+            "unit filename `{filename}` has an invalid stem"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that a bundle archive/directory relative path consists exclusively
+/// of `Component::Normal` segments without backslashes, drive prefixes, empty
+/// segments, or control characters.
+fn validate_bundle_rel_path(rel_path: &str) -> Result<(), ExportError> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains(['\\', ':'])
+        || rel_path.chars().any(char::is_control)
+    {
+        return Err(ExportError::InvalidPath(format!(
+            "bundle path `{rel_path}` must be a clean relative path"
+        )));
+    }
+    for segment in rel_path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(ExportError::InvalidPath(format!(
+                "bundle path `{rel_path}` contains an invalid path segment"
+            )));
+        }
+    }
+    let mut count = 0usize;
+    for comp in Path::new(rel_path).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(ExportError::InvalidPath(format!(
+                "bundle path `{rel_path}` contains a non-normal path component"
+            )));
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err(ExportError::InvalidPath(
+            "bundle path must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Writes an [`OfflineExportBundle`] to `output_dir` on disk (#89).
 pub fn write_bundle_directory(
     bundle: &OfflineExportBundle,
     output_dir: &Path,
 ) -> Result<(), ExportError> {
+    for rel_path in bundle.files.keys() {
+        validate_bundle_rel_path(rel_path)?;
+    }
     fs::create_dir_all(output_dir).map_err(|e| ExportError::Io(e.to_string()))?;
     for (rel_path, content) in &bundle.files {
-        let full = output_dir.join(rel_path);
+        let mut full = output_dir.to_path_buf();
+        for comp in Path::new(rel_path).components() {
+            if let Component::Normal(seg) = comp {
+                full.push(seg);
+            } else {
+                return Err(ExportError::InvalidPath(format!(
+                    "bundle path `{rel_path}` contains a non-normal path component"
+                )));
+            }
+        }
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).map_err(|e| ExportError::Io(e.to_string()))?;
         }
@@ -577,8 +687,10 @@ pub fn write_bundle_directory(
 
 /// Packages an [`OfflineExportBundle`] into a standard PKZIP archive (Deflate
 /// compression via `miniz_oxide` + IEEE CRC-32, #89).
-#[must_use]
-pub fn build_zip_archive(bundle: &OfflineExportBundle) -> Vec<u8> {
+pub fn build_zip_archive(bundle: &OfflineExportBundle) -> Result<Vec<u8>, ExportError> {
+    for name in bundle.files.keys() {
+        validate_bundle_rel_path(name)?;
+    }
     let mut out = Vec::new();
     let mut central_dir = Vec::new();
     let mut entry_count = 0_u16;
@@ -650,7 +762,7 @@ pub fn build_zip_archive(bundle: &OfflineExportBundle) -> Vec<u8> {
     out.extend_from_slice(&cd_offset.to_le_bytes());
     out.extend_from_slice(&0_u16.to_le_bytes()); // comment len
 
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,9 +1142,83 @@ mod tests {
         assert!(offline.files.contains_key("rollback.ps1"));
         assert!(offline.files.contains_key("RECOVERY-RUNBOOK.md"));
 
-        let zip = build_zip_archive(&offline);
+        let zip = build_zip_archive(&offline).unwrap();
         assert_eq!(&zip[..4], b"PK\x03\x04");
         assert!(zip.windows(4).any(|w| w == b"PK\x05\x06"));
+    }
+
+    #[test]
+    fn rejects_unsafe_gpo_paths_and_bundle_traversal() {
+        let plan = sample_plan();
+        // Reject PowerShell Unicode curly-quote delimiters, NUL, newlines, and empty path.
+        for bad in [
+            "",
+            "   ",
+            "\\\\corp\\SYSVOL\\SiPolicy.p7b\0evil",
+            "\\\\corp\\SYSVOL\\SiPolicy.p7b\nStart-Process calc",
+            "\\\\corp\\SYSVOL\\bad\u{2018};whoami;.p7b",
+            "\\\\corp\\SYSVOL\\bad\u{2019};whoami;.p7b",
+            "\\\\corp\\SYSVOL\\bad\u{201A};whoami;.p7b",
+            "\\\\corp\\SYSVOL\\bad\u{201B};whoami;.p7b",
+        ] {
+            assert!(
+                matches!(
+                    generate_gpo_bundle(&plan, bad, false, None),
+                    Err(ExportError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {bad:?}"
+            );
+        }
+
+        // Reject unsafe unit filenames in generate_offline_bundle.
+        for bad_name in [
+            "../escape.cip",
+            "/etc/passwd",
+            "sub\\evil.cip",
+            "..",
+            ".cip",
+        ] {
+            let mut bad_plan = sample_plan();
+            bad_plan.units[0].filename = bad_name.to_owned();
+            assert!(
+                matches!(
+                    generate_offline_bundle(&bad_plan, &BTreeMap::new(), None, None),
+                    Err(ExportError::InvalidPath(_))
+                ),
+                "expected InvalidPath for unit.filename={bad_name:?}"
+            );
+        }
+
+        // Reject traversal / absolute paths in write_bundle_directory and build_zip_archive.
+        let base_offline = generate_offline_bundle(&plan, &BTreeMap::new(), None, None).unwrap();
+        for bad_rel in [
+            "../outside.txt",
+            "policies/../../outside.txt",
+            "/abs/path.cip",
+            "policies\\evil.cip",
+            "C:evil.cip",
+        ] {
+            let mut tampered = base_offline.clone();
+            tampered.files.insert(bad_rel.to_owned(), b"x".to_vec());
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "palisade-native-export-test-{}",
+                std::process::id()
+            ));
+            assert!(
+                matches!(
+                    write_bundle_directory(&tampered, &tmp_dir),
+                    Err(ExportError::InvalidPath(_))
+                ),
+                "write_bundle_directory must reject {bad_rel:?}"
+            );
+            assert!(
+                matches!(
+                    build_zip_archive(&tampered),
+                    Err(ExportError::InvalidPath(_))
+                ),
+                "build_zip_archive must reject {bad_rel:?}"
+            );
+        }
     }
 
     #[test]
