@@ -507,6 +507,75 @@ fn format_show_config(
     }
 }
 
+#[cfg(windows)]
+fn show_config_primary_data_dir() -> Result<Option<std::path::PathBuf>, String> {
+    // Ignore caller-supplied `PALISADE_DATA_DIR` on Windows so a CLI caller
+    // cannot point `--show-config` at an empty directory to bypass a
+    // policy-raised `tamper.config_read_level`.
+    palisade_agent::comms::data_dir(|k| {
+        if k == "PALISADE_DATA_DIR" {
+            None
+        } else {
+            std::env::var(k).ok()
+        }
+    })
+    .map(Some)
+}
+
+#[cfg(not(windows))]
+fn show_config_primary_data_dir() -> Result<Option<std::path::PathBuf>, String> {
+    Ok(palisade_agent::health::data_dir(|k| std::env::var(k).ok()))
+}
+
+fn show_config_policy_dirs(
+    primary: Option<std::path::PathBuf>,
+    config_source: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = primary {
+        dirs.push(dir);
+    }
+    if let Some(source) = config_source
+        && let Some(parent) = source.parent()
+    {
+        let sibling = if parent.as_os_str().is_empty() {
+            std::path::PathBuf::from("data")
+        } else {
+            parent.join("data")
+        };
+        if !dirs.iter().any(|d| d == &sibling) {
+            dirs.push(sibling);
+        }
+    }
+    dirs
+}
+
+fn merge_stricter_policy_settings(
+    current: Option<palisade_agent::settings::PolicySettings>,
+    candidate: palisade_agent::settings::PolicySettings,
+) -> palisade_agent::settings::PolicySettings {
+    let Some(mut cur) = current else {
+        return candidate;
+    };
+    let cur_level = cur
+        .layer
+        .tamper
+        .as_ref()
+        .and_then(|t| t.config_read_level)
+        .unwrap_or(0);
+    let cand_level = candidate
+        .layer
+        .tamper
+        .as_ref()
+        .and_then(|t| t.config_read_level)
+        .unwrap_or(0);
+    if cand_level > cur_level {
+        let tamper = cur.layer.tamper.get_or_insert_default();
+        tamper.config_read_level = Some(cand_level);
+    }
+    cur
+}
+
 /// `--show-config`: prints the effective configuration, redacted.
 fn show_config(args: &cli::Args) -> ExitCode {
     let loaded = match admin_config(args) {
@@ -520,19 +589,30 @@ fn show_config(args: &cli::Args) -> ExitCode {
     let now =
         palisade_proto::events::Timestamp::from_unix_micros(palisade_agent::admin::now_micros())
             .unwrap_or(palisade_proto::events::Timestamp::MIN);
-    let data_dir = palisade_agent::health::data_dir(|k| std::env::var(k).ok());
-    let policy = match palisade_agent::admin::open_configured_policy_cache(
-        data_dir.as_deref(),
-        now,
-        &loaded.config,
-    ) {
-        Ok(cache) => active_signed_policy_settings(&cache.current()),
+    let primary_dir = match show_config_primary_data_dir() {
+        Ok(dir) => dir,
         Err(e) if tier != palisade_proto::local::AccessTier::System => {
-            eprintln!("palisade-agent: cannot open active policy cache: {e}");
+            eprintln!("palisade-agent: cannot determine installed data directory: {e}");
             return ExitCode::FAILURE;
         }
         Err(_) => None,
     };
+    let policy_dirs = show_config_policy_dirs(primary_dir, loaded.source.as_deref());
+    let mut policy: Option<palisade_agent::settings::PolicySettings> = None;
+    for dir in &policy_dirs {
+        match palisade_agent::admin::open_configured_policy_cache(Some(dir), now, &loaded.config) {
+            Ok(cache) => {
+                if let Some(signed) = active_signed_policy_settings(&cache.current()) {
+                    policy = Some(merge_stricter_policy_settings(policy, signed));
+                }
+            }
+            Err(e) if tier != palisade_proto::local::AccessTier::System => {
+                eprintln!("palisade-agent: cannot open active policy cache: {e}");
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {}
+        }
+    }
     match format_show_config(&loaded, policy.as_ref(), tier, args.json, |k| {
         std::env::var(k).ok()
     }) {
@@ -1258,5 +1338,60 @@ mod tests {
             std::sync::Arc::new(palisade_agent::policy_cache::BoundedSink::default()),
         );
         assert!(active_signed_policy_settings(&cache.current()).is_none());
+    }
+
+    #[test]
+    fn show_config_checks_sibling_data_dir_and_merges_stricter_policy() {
+        use palisade_agent::config::TamperLayer;
+        use palisade_agent::settings::PolicySettings;
+        use std::path::{Path, PathBuf};
+
+        let primary = PathBuf::from("/tmp/overridden/Palisade/data");
+        let cfg_path = Path::new("/ProgramData/Palisade/agent.toml");
+        let dirs = show_config_policy_dirs(Some(primary.clone()), Some(cfg_path));
+        assert_eq!(
+            dirs,
+            vec![primary, PathBuf::from("/ProgramData/Palisade/data")]
+        );
+
+        // Identical primary and sibling directories are deduplicated.
+        let same = PathBuf::from("/ProgramData/Palisade/data");
+        assert_eq!(
+            show_config_policy_dirs(Some(same.clone()), Some(cfg_path)),
+            vec![same]
+        );
+
+        // Merging two signed policies keeps the stricter `config_read_level`.
+        let with_level = |level: u8| {
+            let mut p = PolicySettings::default();
+            p.layer.tamper = Some(TamperLayer {
+                level: None,
+                config_read_level: Some(level),
+            });
+            p
+        };
+        let raised = merge_stricter_policy_settings(Some(with_level(0)), with_level(2));
+        assert_eq!(
+            raised
+                .layer
+                .tamper
+                .as_ref()
+                .and_then(|t| t.config_read_level),
+            Some(2)
+        );
+        let kept = merge_stricter_policy_settings(Some(with_level(2)), with_level(1));
+        assert_eq!(
+            kept.layer.tamper.as_ref().and_then(|t| t.config_read_level),
+            Some(2)
+        );
+        let from_none = merge_stricter_policy_settings(None, with_level(1));
+        assert_eq!(
+            from_none
+                .layer
+                .tamper
+                .as_ref()
+                .and_then(|t| t.config_read_level),
+            Some(1)
+        );
     }
 }
