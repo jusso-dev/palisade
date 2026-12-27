@@ -330,6 +330,7 @@ fn open_safe_identity_file(path: &str) -> Result<std::fs::File, Outcome> {
         // touching the leaf so a user-created NTFS junction pointing to
         // `\\attacker\share` is caught before Windows traverses it.
         let mut prefix = std::path::PathBuf::new();
+        let mut leaf_is_file = false;
         for comp in target.components() {
             prefix.push(comp.as_os_str());
             if matches!(
@@ -344,6 +345,10 @@ fn open_safe_identity_file(path: &str) -> Result<std::fs::File, Outcome> {
             {
                 return Err(Outcome::InvalidRequest);
             }
+            leaf_is_file = meta.is_file();
+        }
+        if !leaf_is_file {
+            return Err(Outcome::InvalidRequest);
         }
 
         let file = std::fs::OpenOptions::new()
