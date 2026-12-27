@@ -874,7 +874,7 @@ async fn typed_settings_sections_get_put_and_validation() {
             &tok,
             json!({
                 "events_days": 180,
-                "audit_days": 1095,
+                "audit_days": 2555,
                 "approvals_days": 365,
                 "inventory_days": 120,
                 "immutable_archive": true
@@ -884,12 +884,12 @@ async fn typed_settings_sections_get_put_and_validation() {
     .await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["settings"]["events_days"], 180);
-    assert_eq!(body["settings"]["audit_days"], 1095);
+    assert_eq!(body["settings"]["audit_days"], 2555);
     let (st, _, get_ret) =
         send_json(&app, empty_req("GET", "/api/v1/settings/retention", &tok)).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(get_ret["settings"]["events_days"], 180);
-    assert_eq!(get_ret["settings"]["audit_days"], 1095);
+    assert_eq!(get_ret["settings"]["audit_days"], 2555);
 
     // Invalid PUT retention (events_days below MIN_EVENT_RETENTION_DAYS) -> 400
     // and leaves stored retention unchanged.
@@ -914,7 +914,7 @@ async fn typed_settings_sections_get_put_and_validation() {
         send_json(&app, empty_req("GET", "/api/v1/settings/retention", &tok)).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(get_ret2["settings"]["events_days"], 180);
-    assert_eq!(get_ret2["settings"]["audit_days"], 1095);
+    assert_eq!(get_ret2["settings"]["audit_days"], 2555);
 }
 
 #[tokio::test]
