@@ -247,6 +247,54 @@ fn templates_that_could_reach_internal_hosts_are_refused() {
 }
 
 #[test]
+fn rest_config_validate_rejects_ssrf_delimiters_bad_ipv6_ports_and_auth_headers() {
+    for url in [
+        r"https://127.0.0.1\evil.com/{hash}",
+        r"https://scanner.example.org\evil/{hash}",
+        "https://127.0.0.1#evil.com/{hash}",
+        "https://[fe80::1%25eth0]/{hash}",
+        "https://[not-ipv6]/{hash}",
+        "https://scanner[1].example.org/{hash}",
+        "https://scanner.example.org:0/{hash}",
+        "https://scanner.example.org:65536/{hash}",
+        "https://scanner.example.org:999999/{hash}",
+        "https://[2001:4860:4860::8888]:0/{hash}",
+        "https://[2001:4860:4860::8888]:70000/{hash}",
+    ] {
+        let mut c = scanner_config();
+        c.url_template = url.to_owned();
+        assert!(c.validate().is_err(), "must reject {url}");
+    }
+
+    // Valid explicit port and valid public IPv6 literal succeed.
+    for url in [
+        "https://scanner.example.org:8443/api/{hash}",
+        "https://[2001:4860:4860::8888]:443/api/{hash}",
+    ] {
+        let mut c = scanner_config();
+        c.url_template = url.to_owned();
+        assert!(c.validate().is_ok(), "should accept {url}");
+    }
+
+    // auth_header must be an RFC 9110 token (no CRLF, whitespace, control, or delimiters).
+    for bad_hdr in [
+        "",
+        "X-Api-Key\r\nX-Injected: 1",
+        "X-Api-Key\nEvil: 1",
+        "X Api Key",
+        "X-Api-Key:value",
+        "X-Api\x00Key",
+    ] {
+        let mut c = scanner_config();
+        c.auth_header = Some(bad_hdr.to_owned());
+        assert!(c.validate().is_err(), "must reject auth_header {bad_hdr:?}");
+    }
+    let mut c = scanner_config();
+    c.auth_header = Some("X-Api-Key_1".to_owned());
+    assert!(c.validate().is_ok());
+}
+
+#[test]
 fn an_auth_header_needs_a_secret() {
     let mock = detected(0, 1);
     assert!(RestProvider::new(scanner_config(), None, Arc::new(mock)).is_err());

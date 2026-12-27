@@ -340,8 +340,13 @@ impl PgEnrolStore {
         recovery: Option<(Timestamp, &RenewResponse)>,
         grace: Option<i64>,
     ) -> Result<bool, DbError> {
+        if expected.key_protection == KeyProtection::Hardware
+            && protection != KeyProtection::Hardware
+        {
+            return Ok(false);
+        }
         let mut tx = self.db.tenant_tx(&scope(expected.tenant)).await?;
-        let updated=sqlx::query(
+        let updated = sqlx::query(
             "UPDATE palisade.device
              SET key_sha256 = $5, cert_serial = $6, key_protection = $7,
                  cert_expires_at = 'epoch'::timestamptz + $8::bigint * interval '1 microsecond',
@@ -349,6 +354,7 @@ impl PgEnrolStore {
                      ELSE 'epoch'::timestamptz + $10::bigint * interval '1 microsecond' END,
                  stale_at = CASE WHEN $9 IS NULL THEN stale_at ELSE NULL END
              WHERE tenant_id = $1 AND id = $2 AND NOT revoked AND cert_serial = $3 AND key_sha256 = $4
+               AND (key_protection <> 'hardware' OR $7 = 'hardware')
                AND ($9 IS NULL OR $10 - (extract(epoch FROM cert_expires_at) * 1000000)::bigint BETWEEN 0 AND $9)",
         )
             .bind(uuid(expected.tenant.0))

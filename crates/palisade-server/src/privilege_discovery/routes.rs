@@ -19,18 +19,22 @@ use super::recommend::{
     RecommendationThresholds, RuleMatchOverride, build_policy_rule, generate_proposal_for_app,
     generate_recommendations,
 };
-use super::store::ApplicationFilter;
+use super::store::{ApplicationFilter, ConfigError, HiddenApplicationEntry};
 use super::{
-    DiscoveryPolicyConfig, DiscoveryUploadBatch, InventoryIngestPayload, MonitoringIngestPayload,
+    DiscoveryPolicyConfig, DiscoveryUploadBatch, InventoryIngestPayload, MAX_DISCOVERY_WINDOW_DAYS,
+    MAX_UPLOAD_INTERVAL_MINUTES, MIN_UPLOAD_INTERVAL_MINUTES, MonitoringIngestPayload,
 };
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{AuditCategory, AuditOutcome, AuditSeverity};
 use crate::mgmt::auth::Principal;
 use crate::mgmt::policy_lifecycle::{PolicyDocument, PolicyError};
+use crate::mgmt::rbac::ResourceRef;
 use crate::mgmt::routes::{
-    RouteAccess, audit_action_required, authorize_request, decode_json_body, next_id_or_500,
-    parse_query_map, problem_resp,
+    RouteAccess, audit_action_required, authorize_object_request, authorize_request,
+    decode_json_body, next_id_or_500, parse_query_map, problem_resp,
 };
+
+const SECS_PER_DAY: i64 = 86_400;
 
 /// Read permission for privilege discovery, monitoring, and local-admin inventory.
 pub const PERM_VIEW: &str = "elevation.view";
@@ -180,6 +184,33 @@ async fn get_config(State(state): State<MgmtState>, headers: HeaderMap) -> Respo
     ok(json!(cfg))
 }
 
+fn validate_config(config: &DiscoveryPolicyConfig, now_secs: i64) -> Result<(), ConfigError> {
+    if !(MIN_UPLOAD_INTERVAL_MINUTES..=MAX_UPLOAD_INTERVAL_MINUTES)
+        .contains(&config.upload_interval_minutes)
+    {
+        return Err(ConfigError::InvalidUploadInterval);
+    }
+    if config.max_records_per_process == 0 {
+        return Err(ConfigError::InvalidLimit("max_records_per_process"));
+    }
+    if config.retention_days == 0 {
+        return Err(ConfigError::InvalidLimit("retention_days"));
+    }
+    if config.enabled {
+        let end = config
+            .end_time_secs
+            .ok_or(ConfigError::MissingOrExpiredEndTime)?;
+        if end <= now_secs {
+            return Err(ConfigError::MissingOrExpiredEndTime);
+        }
+        let max_end = now_secs.saturating_add(MAX_DISCOVERY_WINDOW_DAYS * SECS_PER_DAY);
+        if end > max_end {
+            return Err(ConfigError::WindowExceedsMaxDays);
+        }
+    }
+    Ok(())
+}
+
 async fn put_config(State(state): State<MgmtState>, headers: HeaderMap, body: Bytes) -> Response {
     let principal = match auth(&state, &headers, &Method::PUT, PERM_MANAGE).await {
         Ok(p) => p,
@@ -189,14 +220,10 @@ async fn put_config(State(state): State<MgmtState>, headers: HeaderMap, body: By
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let saved =
-        match state
-            .privilege_discovery
-            .set_config(&principal.acting_tenant, cfg, state.now_secs())
-        {
-            Ok(c) => c,
-            Err(e) => return bad_request(e.to_string()),
-        };
+    let now = state.now_secs();
+    if let Err(e) = validate_config(&cfg, now) {
+        return bad_request(e.to_string());
+    }
     if let Err(r) = audit(
         &state,
         &principal,
@@ -204,12 +231,19 @@ async fn put_config(State(state): State<MgmtState>, headers: HeaderMap, body: By
         "privilege_discovery.config_updated",
         "privilege_discovery_config",
         &principal.acting_tenant,
-        Some(json!(saved)),
+        Some(json!(cfg)),
     )
     .await
     {
         return *r;
     }
+    let saved = match state
+        .privilege_discovery
+        .set_config(&principal.acting_tenant, cfg, now)
+    {
+        Ok(c) => c,
+        Err(e) => return bad_request(e.to_string()),
+    };
     ok(json!(saved))
 }
 
@@ -230,14 +264,11 @@ async fn ingest_discovery(
         return bad_request("host_id and hostname are required");
     }
     let host_id = batch.host_id.clone();
-    let (admin_count, standard_count, uac_count) = state
-        .privilege_discovery
-        .ingest_discovery_batch(&principal.acting_tenant, batch, state.now_secs());
     let summary = json!({
         "host_id": host_id,
-        "ingested_admin_processes": admin_count,
-        "ingested_standard_processes": standard_count,
-        "ingested_uac_prompts": uac_count,
+        "ingested_admin_processes": batch.admin_processes.len(),
+        "ingested_standard_processes": batch.standard_processes.len(),
+        "ingested_uac_prompts": batch.uac_prompts.len(),
     });
     if let Err(r) = audit(
         &state,
@@ -252,6 +283,11 @@ async fn ingest_discovery(
     {
         return *r;
     }
+    let _ = state.privilege_discovery.ingest_discovery_batch(
+        &principal.acting_tenant,
+        batch,
+        state.now_secs(),
+    );
     (StatusCode::ACCEPTED, axum::Json(summary)).into_response()
 }
 
@@ -271,16 +307,19 @@ async fn ingest_monitoring(
     if payload.host_id.trim().is_empty() || payload.hostname.trim().is_empty() {
         return bad_request("host_id and hostname are required");
     }
-    let accepted = state.privilege_discovery.ingest_monitoring_reports(
-        &principal.acting_tenant,
-        &payload.host_id,
-        &payload.hostname,
-        payload.reports,
-        state.now_secs(),
-    );
+    let now = state.now_secs();
+    let cfg = state
+        .privilege_discovery
+        .get_config(&principal.acting_tenant);
+    let cutoff = now.saturating_sub(i64::from(cfg.retention_days.max(1)) * SECS_PER_DAY);
+    let expected_accepted = payload
+        .reports
+        .iter()
+        .filter(|r| r.started_at_secs >= cutoff)
+        .count();
     let resp = json!({
         "host_id": payload.host_id,
-        "ingested_reports": accepted,
+        "ingested_reports": expected_accepted,
     });
     if let Err(r) = audit(
         &state,
@@ -295,7 +334,21 @@ async fn ingest_monitoring(
     {
         return *r;
     }
-    (StatusCode::ACCEPTED, axum::Json(resp)).into_response()
+    let accepted = state.privilege_discovery.ingest_monitoring_reports(
+        &principal.acting_tenant,
+        &payload.host_id,
+        &payload.hostname,
+        payload.reports,
+        now,
+    );
+    (
+        StatusCode::ACCEPTED,
+        axum::Json(json!({
+            "host_id": payload.host_id,
+            "ingested_reports": accepted,
+        })),
+    )
+        .into_response()
 }
 
 async fn ingest_inventory(
@@ -316,15 +369,10 @@ async fn ingest_inventory(
     }
     let host_id = payload.snapshot.host_id.clone();
     let local_admins = payload.snapshot.local_admin_count;
-    let changes = state.privilege_discovery.ingest_inventory(
-        &principal.acting_tenant,
-        payload.snapshot,
-        payload.group_changes,
-    );
     let resp = json!({
         "host_id": host_id,
         "local_admin_count": local_admins,
-        "ingested_group_changes": changes,
+        "ingested_group_changes": payload.group_changes.len(),
     });
     if let Err(r) = audit(
         &state,
@@ -339,6 +387,11 @@ async fn ingest_inventory(
     {
         return *r;
     }
+    let _ = state.privilege_discovery.ingest_inventory(
+        &principal.acting_tenant,
+        payload.snapshot,
+        payload.group_changes,
+    );
     (StatusCode::ACCEPTED, axum::Json(resp)).into_response()
 }
 
@@ -409,14 +462,19 @@ async fn hide_application(
             Err(r) => return *r,
         }
     };
-    let Some(entry) = state.privilege_discovery.hide_application(
-        &principal.acting_tenant,
-        &id,
-        req.reason,
-        &principal.username,
-        state.now_secs(),
-    ) else {
+    let Some(app) = state
+        .privilege_discovery
+        .get_application_record(&principal.acting_tenant, &id)
+    else {
         return not_found("application");
+    };
+    let now = state.now_secs();
+    let preview = HiddenApplicationEntry {
+        app_id: app.app_id,
+        display_name: app.display_name,
+        reason: req.reason.clone(),
+        hidden_by: principal.username.clone(),
+        hidden_at_secs: now,
     };
     if let Err(r) = audit(
         &state,
@@ -425,12 +483,21 @@ async fn hide_application(
         "privilege_discovery.application_hidden",
         "application",
         &id,
-        Some(json!(entry)),
+        Some(json!(preview)),
     )
     .await
     {
         return *r;
     }
+    let Some(entry) = state.privilege_discovery.hide_application(
+        &principal.acting_tenant,
+        &id,
+        req.reason,
+        &principal.username,
+        now,
+    ) else {
+        return not_found("application");
+    };
     ok(json!(entry))
 }
 
@@ -443,12 +510,14 @@ async fn unhide_application(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let Some(summary) = state
+    let Some(mut app) = state
         .privilege_discovery
-        .unhide_application(&principal.acting_tenant, &id)
+        .get_application_record(&principal.acting_tenant, &id)
     else {
         return not_found("application");
     };
+    app.hidden = false;
+    let preview = app.to_summary();
     if let Err(r) = audit(
         &state,
         &principal,
@@ -456,12 +525,18 @@ async fn unhide_application(
         "privilege_discovery.application_restored",
         "application",
         &id,
-        Some(json!(summary)),
+        Some(json!(preview)),
     )
     .await
     {
         return *r;
     }
+    let Some(summary) = state
+        .privilege_discovery
+        .unhide_application(&principal.acting_tenant, &id)
+    else {
+        return not_found("application");
+    };
     ok(json!(summary))
 }
 
@@ -649,6 +724,22 @@ async fn create_draft_rule(
             Err(r) => return *r,
         }
     };
+    if let Some(policy_id) = req.policy_id.as_deref()
+        && let Err(r) = authorize_object_request(
+            &state,
+            &headers,
+            &Method::POST,
+            perm("policy.edit_draft"),
+            |tenant_id| ResourceRef {
+                tenant_id: tenant_id.to_owned(),
+                policy_id: Some(policy_id.to_owned()),
+                ..ResourceRef::default()
+            },
+        )
+        .await
+    {
+        return *r;
+    }
     let Some(app) = state
         .privilege_discovery
         .get_application_record(&principal.acting_tenant, &id)
@@ -679,6 +770,9 @@ async fn create_draft_rule(
         }
     };
 
+    let now = state.now_secs();
+    let editor_id = state.api_auth.person_behind(&principal.id);
+    let mut pending_draft: Option<(&str, palisade_proto::events::Uuid7, PolicyDocument)> = None;
     let mut attached_draft_id: Option<String> = None;
     if let Some(policy_id) = req.policy_id.as_deref() {
         if state
@@ -688,10 +782,27 @@ async fn create_draft_rule(
         {
             return not_found("policy");
         }
-        let mut doc: PolicyDocument = state
+        if let Some(lock) = state
             .policies
-            .active_draft(&principal.acting_tenant, policy_id)
-            .map(|d| d.document)
+            .current_lock(&principal.acting_tenant, policy_id, now)
+            && lock.holder_id != editor_id
+        {
+            return problem_resp(
+                StatusCode::CONFLICT,
+                "policy-locked",
+                "Policy is locked",
+                format!(
+                    "policy is currently locked by {} until {}",
+                    lock.holder_display, lock.expires_at_secs
+                ),
+            );
+        }
+        let existing_draft = state
+            .policies
+            .active_draft(&principal.acting_tenant, policy_id);
+        let mut doc: PolicyDocument = existing_draft
+            .as_ref()
+            .map(|d| d.document.clone())
             .or_else(|| {
                 state
                     .policies
@@ -701,19 +812,62 @@ async fn create_draft_rule(
                     .map(|r| r.document)
             })
             .unwrap_or_default();
+        if !doc.rule_group_ids.is_empty() {
+            let known_rgs: std::collections::BTreeSet<String> = state
+                .policies
+                .list_rule_groups(&principal.acting_tenant)
+                .into_iter()
+                .map(|rg| rg.id)
+                .collect();
+            for rg_id in &doc.rule_group_ids {
+                if !known_rgs.contains(rg_id) {
+                    return bad_request(format!("referenced rule group '{rg_id}' not found"));
+                }
+            }
+        }
         doc.rules.push(policy_rule.clone());
         let draft_id = match next_id_or_500(&state) {
             Ok(v) => v,
             Err(r) => return *r,
         };
+        attached_draft_id = Some(
+            existing_draft
+                .map(|d| d.id)
+                .unwrap_or_else(|| draft_id.to_string()),
+        );
+        pending_draft = Some((policy_id, draft_id, doc));
+    }
+
+    let preview_resp = json!({
+        "app_id": id,
+        "policy_id": req.policy_id,
+        "draft_id": attached_draft_id,
+        "proposal": proposal,
+        "policy_rule": policy_rule,
+    });
+    if let Err(r) = audit(
+        &state,
+        &principal,
+        &headers,
+        "privilege_discovery.draft_rule_created",
+        "application",
+        &id,
+        Some(preview_resp.clone()),
+    )
+    .await
+    {
+        return *r;
+    }
+
+    if let Some((policy_id, draft_id, doc)) = pending_draft {
         match state.policies.upsert_draft(
             draft_id,
             &principal.acting_tenant,
             policy_id,
-            &principal.id,
+            &editor_id,
             doc,
             false,
-            state.now_secs(),
+            now,
         ) {
             Ok(draft) => attached_draft_id = Some(draft.id),
             Err(PolicyError::Locked {
@@ -741,18 +895,5 @@ async fn create_draft_rule(
         "proposal": proposal,
         "policy_rule": policy_rule,
     });
-    if let Err(r) = audit(
-        &state,
-        &principal,
-        &headers,
-        "privilege_discovery.draft_rule_created",
-        "application",
-        &id,
-        Some(resp.clone()),
-    )
-    .await
-    {
-        return *r;
-    }
     (StatusCode::CREATED, axum::Json(resp)).into_response()
 }

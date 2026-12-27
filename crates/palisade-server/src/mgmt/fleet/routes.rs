@@ -24,9 +24,9 @@ use crate::mgmt::persist::change_tx;
 use crate::mgmt::pql::{self, PqlDomain, PqlExecResult};
 use crate::mgmt::rbac::ResourceRef;
 use crate::mgmt::routes::{
-    audit_action, authenticate_request_context, authorize_object_request, authorize_request,
-    decode_json_body, forbidden_missing_perm, parse_query_map, perm, pql_err_response,
-    principal_can_on_resource, problem_resp,
+    RouteAccess, audit_action_required, authenticate_request_context, authorize_object_request,
+    authorize_request, decode_json_body, forbidden_missing_perm, parse_query_map, perm,
+    pql_err_response, principal_can_on_resource, problem_resp,
 };
 
 /// The longest an enrolment code can be valid.
@@ -128,6 +128,28 @@ fn group_ref(tenant: &str, group: &str) -> ResourceRef {
     }
 }
 
+/// Authorizes a collection listing endpoint whose results will be filtered
+/// per-group via [`principal_can_on_resource`], allowing principals with
+/// group-scoped bindings to list only objects in their permitted groups.
+async fn authorize_fleet_list(
+    state: &MgmtState,
+    headers: &HeaderMap,
+    permission: &'static str,
+) -> Result<Principal, Box<Response>> {
+    let principal = authorize_request(
+        state,
+        headers,
+        &Method::GET,
+        RouteAccess::AuthenticatedSelf,
+        None,
+    )
+    .await?;
+    if !principal.permissions.contains(permission) {
+        return Err(Box::new(forbidden_missing_perm(permission)));
+    }
+    Ok(principal)
+}
+
 // ============================================================================
 // Enrolment codes
 // ============================================================================
@@ -199,14 +221,7 @@ pub(crate) async fn codes(
 }
 
 async fn codes_list(State(state): State<MgmtState>, headers: HeaderMap) -> Response {
-    let principal = match authorize_request(
-        &state,
-        &headers,
-        &Method::GET,
-        perm("group.manage_enrolment_key"),
-        None,
-    )
-    .await
+    let principal = match authorize_fleet_list(&state, &headers, "group.manage_enrolment_key").await
     {
         Ok(p) => p,
         Err(r) => return *r,
@@ -215,8 +230,23 @@ async fn codes_list(State(state): State<MgmtState>, headers: HeaderMap) -> Respo
         (Ok(l), Ok(t)) => (l, t),
         (Err(r), _) | (_, Err(r)) => return *r,
     };
+    let now_secs = state.now_secs();
     match codes(link, tenant).await {
-        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Ok(items) => {
+            let items: Vec<EnrolmentCode> = items
+                .into_iter()
+                .filter(|c| {
+                    principal_can_on_resource(
+                        &state,
+                        &principal,
+                        "group.manage_enrolment_key",
+                        &group_ref(&principal.acting_tenant, &c.group_id),
+                        now_secs,
+                    )
+                })
+                .collect();
+            Json(json!({ "items": items })).into_response()
+        }
         Err(e) => unavailable(&e),
     }
 }
@@ -319,7 +349,7 @@ async fn codes_create(State(state): State<MgmtState>, headers: HeaderMap, body: 
     if let Err(e) = saved {
         return unavailable(&e);
     }
-    audit_action(
+    if let Err(r) = audit_action_required(
         &state,
         &principal,
         &headers,
@@ -339,7 +369,10 @@ async fn codes_create(State(state): State<MgmtState>, headers: HeaderMap, body: 
         None,
         None,
     )
-    .await;
+    .await
+    {
+        return *r;
+    }
     (
         StatusCode::CREATED,
         [(header::CACHE_CONTROL, "no-store")],
@@ -416,7 +449,7 @@ async fn codes_revoke(
         Ok(false) => return not_found("enrolment code"),
         Err(e) => return unavailable(&e),
     }
-    audit_action(
+    if let Err(r) = audit_action_required(
         &state,
         &principal,
         &headers,
@@ -432,7 +465,10 @@ async fn codes_revoke(
         None,
         None,
     )
-    .await;
+    .await
+    {
+        return *r;
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -445,15 +481,7 @@ async fn computers_list(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let principal = match authorize_request(
-        &state,
-        &headers,
-        &Method::GET,
-        perm("computer.view"),
-        None,
-    )
-    .await
-    {
+    let principal = match authorize_fleet_list(&state, &headers, "computer.view").await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -466,7 +494,21 @@ async fn computers_list(
         Ok(query) => query,
         Err(e) => return pql_err_response(e),
     };
-    let mut computers = state.groups.list_computers(&principal.acting_tenant);
+    let now_secs = state.now_secs();
+    let mut computers: Vec<ManagedComputer> = state
+        .groups
+        .list_computers(&principal.acting_tenant)
+        .into_iter()
+        .filter(|c| {
+            principal_can_on_resource(
+                &state,
+                &principal,
+                "computer.view",
+                &group_ref(&principal.acting_tenant, &c.primary_group_id),
+                now_secs,
+            )
+        })
+        .collect();
     computers.sort_by(|a, b| (&a.hostname, &a.id).cmp(&(&b.hostname, &b.id)));
     let records: Vec<Map<String, Value>> = computers
         .iter()
@@ -476,7 +518,7 @@ async fn computers_list(
             m
         })
         .collect();
-    match pql::execute_in_memory(&query, &records, state.now_secs()) {
+    match pql::execute_in_memory(&query, &records, now_secs) {
         PqlExecResult::Records(rows) => {
             let ids: Vec<&str> = rows
                 .iter()
@@ -499,12 +541,22 @@ async fn computers_get(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authorize_request(
+    let principal = match authorize_object_request(
         &state,
         &headers,
         &Method::GET,
         perm("computer.view_details"),
-        None,
+        |tenant| {
+            let group = state
+                .groups
+                .get_computer(tenant, &id)
+                .map(|c| c.primary_group_id);
+            ResourceRef {
+                tenant_id: tenant.to_owned(),
+                group_id: group,
+                ..ResourceRef::default()
+            }
+        },
     )
     .await
     {
@@ -682,7 +734,7 @@ async fn computers_move(
         Ok(n) => n,
         Err(e) => return unavailable(&e),
     };
-    audit_action(
+    if let Err(r) = audit_action_required(
         &state,
         &principal,
         &headers,
@@ -698,7 +750,10 @@ async fn computers_move(
         None,
         None,
     )
-    .await;
+    .await
+    {
+        return *r;
+    }
     Json(json!({ "moved": moved, "group_id": group.id })).into_response()
 }
 
@@ -771,7 +826,7 @@ async fn computers_checkin(
             );
         }
     };
-    audit_action(
+    if let Err(r) = audit_action_required(
         &state,
         &principal,
         &headers,
@@ -787,7 +842,10 @@ async fn computers_checkin(
         None,
         None,
     )
-    .await;
+    .await
+    {
+        return *r;
+    }
     (
         StatusCode::ACCEPTED,
         Json(json!({ "computer_id": id, "command_id": command })),
@@ -887,7 +945,7 @@ async fn computers_unlock_token(
         }
         Err(e) => return unavailable(&DbError(e.to_string())),
     };
-    audit_action(
+    if let Err(r) = audit_action_required(
         &state,
         &principal,
         &headers,
@@ -907,7 +965,18 @@ async fn computers_unlock_token(
         Some(req.reason),
         req.ticket_ref,
     )
-    .await;
+    .await
+    {
+        let _ = unlock
+            .revoke_token(
+                tenant,
+                issued.record.id,
+                issuer,
+                Some("audit persistence failed".to_owned()),
+            )
+            .await;
+        return *r;
+    }
     (
         StatusCode::CREATED,
         [(header::CACHE_CONTROL, "no-store")],
@@ -955,7 +1024,7 @@ async fn computers_quarantine(
     if let Err(e) = saved {
         return unavailable(&e);
     }
-    audit_action(
+    if let Err(r) = audit_action_required(
         &state,
         &principal,
         &headers,
@@ -975,7 +1044,10 @@ async fn computers_quarantine(
         Some(req.reason),
         None,
     )
-    .await;
+    .await
+    {
+        return *r;
+    }
     Json(json!({ "computer_id": id, "quarantined": req.quarantined })).into_response()
 }
 
@@ -1011,7 +1083,7 @@ async fn computers_retire(
         Ok(false) => return not_found("computer"),
         Err(e) => return unavailable(&e),
     }
-    audit_action(
+    if let Err(r) = audit_action_required(
         &state,
         &principal,
         &headers,
@@ -1027,6 +1099,207 @@ async fn computers_retire(
         Some(req.reason),
         None,
     )
-    .await;
+    .await
+    {
+        return *r;
+    }
     Json(json!({ "computer_id": id, "status": "retired" })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use serde_json::{Value, json};
+    use tower::ServiceExt as _;
+
+    use crate::mgmt::MgmtState;
+    use crate::mgmt::audit::AuthMethod;
+    use crate::mgmt::auth::{
+        DEFAULT_ABSOLUTE_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS, SESSION_COOKIE_NAME,
+    };
+    use crate::mgmt::groups::{EnforcementMode, GroupKind, ManagedComputer, Platform};
+    use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
+
+    #[tokio::test]
+    async fn computers_list_and_get_enforce_per_group_rbac() {
+        let state = MgmtState::for_tests();
+        let tenant = state.root_tenant_id.to_string();
+        let now = state.now_secs();
+
+        let g1 = state
+            .groups
+            .create_group(
+                state.next_id(),
+                tenant.clone(),
+                None,
+                "Group A".to_owned(),
+                String::new(),
+                GroupKind::Static,
+                Platform::Windows,
+                EnforcementMode::Audit,
+                None,
+            )
+            .unwrap();
+        let g2 = state
+            .groups
+            .create_group(
+                state.next_id(),
+                tenant.clone(),
+                None,
+                "Group B".to_owned(),
+                String::new(),
+                GroupKind::Static,
+                Platform::Windows,
+                EnforcementMode::Audit,
+                None,
+            )
+            .unwrap();
+
+        let c1_id = state.next_id().to_string();
+        let c2_id = state.next_id().to_string();
+        for (cid, host, gid) in [(&c1_id, "WS-A1", &g1.id), (&c2_id, "WS-B1", &g2.id)] {
+            state.groups.upsert_computer(ManagedComputer {
+                id: cid.clone(),
+                tenant_id: tenant.clone(),
+                primary_group_id: gid.clone(),
+                additional_group_ids: Vec::new(),
+                hostname: host.to_owned(),
+                domain: "corp.local".to_owned(),
+                ou: String::new(),
+                machine_type: "workstation".to_owned(),
+                os_build: 22631,
+                os_edition: "Windows 11 Enterprise".to_owned(),
+                agent_version: "0.1.0".to_owned(),
+                ip_address: "10.0.0.10".to_owned(),
+                tags: Vec::new(),
+                assignment_locked: false,
+                assignment_reason: "test".to_owned(),
+                desired_revisions: BTreeMap::new(),
+                applied_revisions: BTreeMap::new(),
+                mode: EnforcementMode::Audit,
+                disabled: false,
+                hardware_uuid: None,
+                hardware_serial: None,
+                device: None,
+            });
+        }
+
+        let user = state
+            .auth
+            .create_user(
+                state.next_id(),
+                tenant.clone(),
+                "scoped-op".to_owned(),
+                "scoped-op@example.test".to_owned(),
+                "Scoped Operator".to_owned(),
+                "Pass-Scoped-Op-1234!",
+                false,
+                false,
+            )
+            .unwrap();
+
+        let role = state
+            .rbac
+            .create_role(
+                state.next_id(),
+                tenant.clone(),
+                "Group Viewer".to_owned(),
+                String::new(),
+                vec![
+                    "computer.view".to_owned(),
+                    "computer.view_details".to_owned(),
+                ],
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        state
+            .rbac
+            .grant_binding(
+                RoleBinding {
+                    id: state.next_id().to_string(),
+                    principal_id: user.id.clone(),
+                    role_id: role.id,
+                    scope: RoleScope {
+                        tenant_id: tenant.clone(),
+                        scope_kind: ScopeKind::TenantOnly,
+                        group_ids: vec![g1.id.clone()],
+                        policy_ids: Vec::new(),
+                        rule_group_ids: Vec::new(),
+                    },
+                    source: BindingSource::Manual,
+                    valid_from_secs: 0,
+                    valid_until_secs: None,
+                    granted_by: Some("test".to_owned()),
+                },
+                None,
+            )
+            .unwrap();
+
+        let issued = state
+            .auth
+            .issue_sso_session(
+                &user.id,
+                AuthMethod::Oidc,
+                now,
+                "127.0.0.1",
+                "test-agent",
+                DEFAULT_IDLE_TIMEOUT_SECS,
+                DEFAULT_ABSOLUTE_TIMEOUT_SECS,
+                state.next_id(),
+                now,
+            )
+            .unwrap();
+        let cookie = format!("{SESSION_COOKIE_NAME}={}", issued.raw_session_token);
+        let app = crate::mgmt::routes::router(state.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/computers")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+        assert_eq!(body["items"][0]["id"], json!(c1_id));
+
+        // Permitted group computer returns 200.
+        let resp_ok = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v1/computers/{c1_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+
+        // Out-of-scope group computer is rejected (no horizontal leak).
+        let resp_denied = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v1/computers/{c2_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_denied.status(), StatusCode::FORBIDDEN);
+    }
 }

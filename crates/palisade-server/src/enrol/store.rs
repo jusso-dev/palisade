@@ -839,6 +839,8 @@ impl EnrolStore for MemoryStore {
             || d.tenant != expected.tenant
             || d.key_sha256 != expected.key_sha256
             || d.serial != expected.serial
+            || (d.key_protection == KeyProtection::Hardware
+                && key_protection != KeyProtection::Hardware)
         {
             return false;
         }
@@ -1070,7 +1072,12 @@ impl EnrolStore for MemoryStore {
     ) -> Option<DeviceRecord> {
         let mut state = self.lock();
         let d = state.devices.get_mut(&device)?;
-        if d.revoked || d.serial != expected_serial || d.key_sha256 != *expected_key_sha256 {
+        if d.revoked
+            || d.serial != expected_serial
+            || d.key_sha256 != *expected_key_sha256
+            || (d.key_protection == KeyProtection::Hardware
+                && key_protection != KeyProtection::Hardware)
+        {
             return None;
         }
         let expired_at = d.cert_expires_at?;
@@ -1550,5 +1557,105 @@ mod tests {
             store.device(child).unwrap().template_id,
             Some(template.device)
         );
+    }
+
+    #[test]
+    fn hardware_key_cannot_downgrade_to_software_on_rotate_or_reenrol() {
+        let store = MemoryStore::default();
+        let host = HostId("019a0000-0000-7000-8000-0000000000aa".parse().unwrap());
+        let initial_key = Sha256Hex::from_bytes([1; 32]);
+        let next_key = Sha256Hex::from_bytes([2; 32]);
+        let third_key = Sha256Hex::from_bytes([3; 32]);
+        let device = DeviceRecord {
+            device: host,
+            tenant: tenant(),
+            group: group(),
+            key_sha256: initial_key,
+            serial: vec![10],
+            key_protection: KeyProtection::Hardware,
+            hostname: "hw-host".into(),
+            vdi_clone: false,
+            template_id: None,
+            enrolled_at: ts(1),
+            last_seen: Some(ts(1)),
+            revoked: false,
+            quarantined: false,
+            duplicate_suspected: false,
+            smbios_uuid: None,
+            macs: Vec::new(),
+            last_ip: None,
+            cert_expires_at: Some(ts(100)),
+            stale_at: None,
+            replaced_by: None,
+        };
+        store.add_device(device.clone());
+        let dummy_resp = Arc::new(RenewResponse {
+            chain: palisade_proto::events::BoundedVec::default(),
+            trust_set: None,
+        });
+
+        // Hardware -> Software downgrade via rotate_certificate is rejected.
+        assert!(!store.rotate_certificate(
+            &device,
+            next_key,
+            vec![11],
+            KeyProtection::Software,
+            ts(200),
+            Arc::clone(&dummy_resp),
+        ));
+        assert_eq!(
+            store.device(host).unwrap().key_protection,
+            KeyProtection::Hardware
+        );
+        assert_eq!(store.device(host).unwrap().serial, vec![10]);
+
+        // Hardware -> Hardware rotation succeeds.
+        assert!(store.rotate_certificate(
+            &device,
+            next_key,
+            vec![11],
+            KeyProtection::Hardware,
+            ts(200),
+            dummy_resp,
+        ));
+        store.update_cert_expiry(host, ts(100));
+
+        // Hardware -> Software downgrade via reenrol_expired is rejected.
+        assert!(
+            store
+                .reenrol_expired(
+                    host,
+                    &[11],
+                    &next_key,
+                    third_key,
+                    vec![12],
+                    KeyProtection::Software,
+                    ts(300),
+                    ts(105),
+                    50 * 1_000_000,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            store.device(host).unwrap().key_protection,
+            KeyProtection::Hardware
+        );
+
+        // Hardware -> Hardware re-enrolment within grace succeeds.
+        let updated = store
+            .reenrol_expired(
+                host,
+                &[11],
+                &next_key,
+                third_key,
+                vec![12],
+                KeyProtection::Hardware,
+                ts(300),
+                ts(105),
+                50 * 1_000_000,
+            )
+            .expect("hardware reenrol should succeed");
+        assert_eq!(updated.key_protection, KeyProtection::Hardware);
+        assert_eq!(updated.serial, vec![12]);
     }
 }
