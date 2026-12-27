@@ -1418,16 +1418,20 @@ pub enum RepeatApprovalDecision {
     },
 }
 
-/// Maximum distinct `(tenant_id, sha256, method)` buckets tracked by `RepeatApprovalTracker`.
+/// Maximum distinct `(tenant_id, request_type, sha256, method)` buckets tracked by `RepeatApprovalTracker`.
 const MAX_REPEAT_TRACKER_KEYS: usize = 4_096;
 /// Maximum distinct `computer_id` entries retained per bucket in `RepeatApprovalTracker`.
 const MAX_REPEAT_TRACKER_COMPUTERS_PER_KEY: usize = 4_096;
 
-/// Tracks distinct computer-scope approvals per `(tenant_id, sha256, method)` (#142).
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Tracks distinct computer-scope approvals per `(tenant_id, request_type, sha256, method)` (#142).
 #[derive(Clone, Debug, Default)]
 pub struct RepeatApprovalTracker {
-    /// Keyed by `(tenant_id, lowercase_sha256, method_name)` -> set of distinct `computer_id`s.
-    approvals: BTreeMap<(String, String, String), BTreeSet<String>>,
+    /// Keyed by `(tenant_id, request_type, lowercase_sha256, method_name)` -> set of distinct `computer_id`s.
+    approvals: BTreeMap<(String, RequestType, String, String), BTreeSet<String>>,
 }
 
 impl RepeatApprovalTracker {
@@ -1445,20 +1449,23 @@ impl RepeatApprovalTracker {
         computer_id: &str,
         _approver_id: &str,
     ) -> RepeatApprovalDecision {
-        if !policy.enabled || scope != ApprovalScope::Computer || computer_id.trim().is_empty() {
-            return RepeatApprovalDecision::None;
-        }
-        if matches!(request_type, RequestType::Elevate | RequestType::JitAdmin)
-            && !policy.include_elevation
+        if !policy.enabled
+            || scope != ApprovalScope::Computer
+            || computer_id.trim().is_empty()
+            || !is_valid_sha256_hex(file_sha256)
         {
             return RepeatApprovalDecision::None;
         }
-        if request_type == RequestType::Driver {
+        if matches!(request_type, RequestType::Driver | RequestType::JitAdmin) {
+            return RepeatApprovalDecision::None;
+        }
+        if request_type == RequestType::Elevate && !policy.include_elevation {
             return RepeatApprovalDecision::None;
         }
 
         let key = (
             tenant_id.to_owned(),
+            request_type,
             file_sha256.to_ascii_lowercase(),
             format!("{method:?}"),
         );
@@ -1828,13 +1835,15 @@ mod tests {
             mode: RepeatApprovalMode::Auto,
             include_elevation: false,
         };
+        let hash_a = "a".repeat(64);
+        let hash_b = "f".repeat(64);
         let mut tracker = RepeatApprovalTracker::default();
         assert_eq!(
             tracker.record_and_check(
                 &policy,
                 "t1",
                 RequestType::Execute,
-                "abcd",
+                &hash_a,
                 ApprovalMethod::Hash,
                 ApprovalScope::Computer,
                 "c1",
@@ -1847,7 +1856,7 @@ mod tests {
                 &policy,
                 "t1",
                 RequestType::Execute,
-                "abcd",
+                &hash_a.to_ascii_uppercase(),
                 ApprovalMethod::Hash,
                 ApprovalScope::Computer,
                 "c2",
@@ -1860,7 +1869,7 @@ mod tests {
                 &policy,
                 "t1",
                 RequestType::Execute,
-                "abcd",
+                &hash_a,
                 ApprovalMethod::Hash,
                 ApprovalScope::Computer,
                 "c3",
@@ -1875,7 +1884,7 @@ mod tests {
                 &policy,
                 "t1",
                 RequestType::Elevate,
-                "ffff",
+                &hash_b,
                 ApprovalMethod::ElevationGrant,
                 ApprovalScope::Computer,
                 "c1",
@@ -1883,6 +1892,103 @@ mod tests {
             ),
             RepeatApprovalDecision::None
         );
+    }
+
+    #[test]
+    fn repeat_approval_tracker_isolates_request_types_rejects_jit_admin_and_validates_sha256() {
+        let policy = RepeatApprovalPolicy {
+            enabled: true,
+            threshold: 3,
+            mode: RepeatApprovalMode::Auto,
+            include_elevation: true,
+        };
+        let hash = "0123456789abcdef".repeat(4);
+        let mut tracker = RepeatApprovalTracker::default();
+
+        // Populate threshold - 1 Execute approvals for the same binary and method.
+        for computer in ["c1", "c2"] {
+            assert_eq!(
+                tracker.record_and_check(
+                    &policy,
+                    "t1",
+                    RequestType::Execute,
+                    &hash,
+                    ApprovalMethod::Hash,
+                    ApprovalScope::Computer,
+                    computer,
+                    "adm1",
+                ),
+                RepeatApprovalDecision::None
+            );
+        }
+
+        // An Elevate request for the same binary MUST NOT reuse the Execute bucket.
+        assert_eq!(
+            tracker.record_and_check(
+                &policy,
+                "t1",
+                RequestType::Elevate,
+                &hash,
+                ApprovalMethod::Hash,
+                ApprovalScope::Computer,
+                "c3",
+                "adm1",
+            ),
+            RepeatApprovalDecision::None
+        );
+
+        // JitAdmin and Driver are never eligible even when include_elevation == true.
+        let low_threshold = RepeatApprovalPolicy {
+            enabled: true,
+            threshold: 1,
+            mode: RepeatApprovalMode::Auto,
+            include_elevation: true,
+        };
+        for forbidden in [RequestType::JitAdmin, RequestType::Driver] {
+            assert_eq!(
+                tracker.record_and_check(
+                    &low_threshold,
+                    "t1",
+                    forbidden,
+                    &hash,
+                    ApprovalMethod::Hash,
+                    ApprovalScope::Computer,
+                    "c1",
+                    "adm1",
+                ),
+                RepeatApprovalDecision::None,
+                "expected {forbidden:?} to be rejected"
+            );
+        }
+
+        // Empty, short, oversized, padded, or non-hex hashes never trigger or collide.
+        let short_63 = "a".repeat(63);
+        let long_65 = "a".repeat(65);
+        let non_hex = format!("{}g", "a".repeat(63));
+        let padded = format!(" {}", "a".repeat(63));
+        for bad_hash in [
+            "",
+            "abcd",
+            short_63.as_str(),
+            long_65.as_str(),
+            non_hex.as_str(),
+            padded.as_str(),
+        ] {
+            assert_eq!(
+                tracker.record_and_check(
+                    &low_threshold,
+                    "t1",
+                    RequestType::Execute,
+                    bad_hash,
+                    ApprovalMethod::Hash,
+                    ApprovalScope::Computer,
+                    "c1",
+                    "adm1",
+                ),
+                RepeatApprovalDecision::None,
+                "expected invalid hash {bad_hash:?} to return None"
+            );
+        }
     }
 
     #[test]
@@ -2061,6 +2167,7 @@ mod tests {
             mode: RepeatApprovalMode::Auto,
             include_elevation: false,
         };
+        let hash = "deadbeef".repeat(8);
         let mut tracker = RepeatApprovalTracker::default();
         for approver in ["adm1", "adm2", "adm3", "adm4"] {
             assert_eq!(
@@ -2068,7 +2175,7 @@ mod tests {
                     &repeat_policy,
                     "t1",
                     RequestType::Execute,
-                    "deadbeef",
+                    &hash,
                     ApprovalMethod::Hash,
                     ApprovalScope::Computer,
                     "same-computer",
@@ -2083,7 +2190,7 @@ mod tests {
                 &repeat_policy,
                 "t1",
                 RequestType::Execute,
-                "deadbeef",
+                &hash,
                 ApprovalMethod::Hash,
                 ApprovalScope::Computer,
                 "second-computer",
@@ -2096,7 +2203,7 @@ mod tests {
                 &repeat_policy,
                 "t1",
                 RequestType::Execute,
-                "deadbeef",
+                &hash,
                 ApprovalMethod::Hash,
                 ApprovalScope::Computer,
                 "third-computer",

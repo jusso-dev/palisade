@@ -110,6 +110,16 @@ pub fn parse_head(input: &[u8]) -> Result<Head, HeadError> {
             out.transfer_encoding = true;
         }
     }
+    // RFC 9112 §6.3: reject messages carrying both Transfer-Encoding and Content-Length.
+    if out.content_length.is_some() && out.transfer_encoding {
+        return Err(HeadError::Malformed);
+    }
+    // RFC 9110 §8.6 / RFC 9112 §6.1: 1xx and 204 responses MUST NOT carry framing headers.
+    if ((100..200).contains(&out.status) || out.status == 204)
+        && (out.content_length.is_some() || out.transfer_encoding)
+    {
+        return Err(HeadError::Malformed);
+    }
     Ok(out)
 }
 
@@ -200,4 +210,48 @@ const fn is_token(b: u8) -> bool {
                 | b'|'
                 | b'~'
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_cl_te_smuggling_and_framed_bodyless_responses() {
+        for bad in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 199 Info\r\nContent-Length: 4\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            assert_eq!(
+                parse_head(bad),
+                Err(HeadError::Malformed),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Bodyless 1xx and 204 without framing headers remain valid.
+        let h100 = parse_head(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        assert_eq!(
+            (h100.status, h100.content_length, h100.transfer_encoding),
+            (100, None, false)
+        );
+        let h204 = parse_head(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+        assert_eq!(
+            (h204.status, h204.content_length, h204.transfer_encoding),
+            (204, None, false)
+        );
+        // 304 may still carry Content-Length.
+        let h304 = parse_head(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\n\r\n").unwrap();
+        assert_eq!(
+            (h304.status, h304.content_length, h304.transfer_encoding),
+            (304, Some(10), false)
+        );
+    }
 }
