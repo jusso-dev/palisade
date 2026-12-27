@@ -1356,14 +1356,18 @@ fn signers(b: &mut DraftBuilder, ctx: &Ctx<'_>) {
         let item = b.report.push("signer", src.clone(), Fidelity::Mapped, "");
         let mut tree = conv.tree;
         let mut notes = conv.notes;
+        let mut widened = conv.widened;
         if !exceptions.is_empty() {
             let mut ex_trees = Vec::new();
             for id in &exceptions {
                 match exception_tree(ctx, id) {
                     Some(t) => ex_trees.push(t),
-                    None => notes.push(format!(
-                        "exception `{id}` cannot be expressed and is dropped"
-                    )),
+                    None => {
+                        notes.push(format!(
+                            "exception `{id}` cannot be expressed and is dropped"
+                        ));
+                        widened = widened || !is_deny;
+                    }
                 }
             }
             if ex_trees.len() == exceptions.len() {
@@ -1399,7 +1403,7 @@ fn signers(b: &mut DraftBuilder, ctx: &Ctx<'_>) {
             detail.push_str("; ");
             detail.push_str(&notes.join("; "));
         }
-        if conv.widened {
+        if widened {
             rule.enabled = false;
             fidelity = Fidelity::Approximated;
             detail.push_str("; imported disabled because a dropped condition would widen it");
@@ -1407,5 +1411,101 @@ fn signers(b: &mut DraftBuilder, ctx: &Ctx<'_>) {
         annotate(ctx, &mut rule, &s.id, s.comment.as_deref());
         set_item(b, item, fidelity, detail);
         push_rule(b, ctx, rule, is_deny);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::ci::ir::{AllowedSigner, DeniedSigner, Origin, deterministic_guid};
+    use crate::native::ci::xml::{XmlEmitOptions, emit_xml};
+
+    #[test]
+    fn dropped_except_deny_rule_disables_widened_allow_while_denied_signer_stays_enabled() {
+        let mut pol = CiPolicy::new_base(deterministic_guid("ci-xml-ex-widen"), "ExWiden");
+        pol.options.insert(RuleOption::EnabledUmci);
+
+        pol.signers.push(Signer {
+            id: "ID_SIGNER_ALLOW".into(),
+            name: "Allowed Publisher".into(),
+            sign_time_after: None,
+            cert_root: CertRoot::Tbs("AA".repeat(32)),
+            cert_ekus: vec![],
+            cert_issuer: None,
+            cert_publisher: Some("Allowed Corp".into()),
+            cert_oem_id: None,
+            file_attrib_refs: vec![],
+            comment: None,
+            origin: Origin::Manual,
+            backref: None,
+        });
+        pol.signers.push(Signer {
+            id: "ID_SIGNER_DENY".into(),
+            name: "Denied Publisher".into(),
+            sign_time_after: None,
+            cert_root: CertRoot::Tbs("BB".repeat(32)),
+            cert_ekus: vec![],
+            cert_issuer: None,
+            cert_publisher: Some("Denied Corp".into()),
+            cert_oem_id: None,
+            file_attrib_refs: vec![],
+            comment: None,
+            origin: Origin::Manual,
+            backref: None,
+        });
+        // Unexpressible empty exception rules (no hash/name/path/version)
+        pol.file_rules
+            .push(FileRule::new("ID_DENY_EMPTY", FileRuleKind::Deny));
+        pol.file_rules
+            .push(FileRule::new("ID_ALLOW_EMPTY", FileRuleKind::Allow));
+
+        pol.scenarios[1]
+            .product_signers
+            .allowed_signers
+            .push(AllowedSigner {
+                signer_id: "ID_SIGNER_ALLOW".into(),
+                except_deny_rules: vec!["ID_DENY_EMPTY".into()],
+            });
+        pol.scenarios[1]
+            .product_signers
+            .denied_signers
+            .push(DeniedSigner {
+                signer_id: "ID_SIGNER_DENY".into(),
+                except_allow_rules: vec!["ID_ALLOW_EMPTY".into()],
+            });
+
+        let xml = emit_xml(&pol, &XmlEmitOptions::default()).unwrap();
+        let outcome = import(&xml, &ImportOptions::default()).unwrap();
+
+        let all_rules: Vec<_> = outcome
+            .document
+            .rule_sets
+            .iter()
+            .flat_map(|rs| rs.rules.iter())
+            .collect();
+        let allow_rule = all_rules
+            .iter()
+            .find(|r| r.name.contains("Allowed Publisher"))
+            .expect("imported allow signer rule");
+        assert!(
+            !allow_rule.enabled,
+            "dropping an ExceptDenyRule widens an AllowSigner and MUST import disabled"
+        );
+
+        let deny_rule = all_rules
+            .iter()
+            .find(|r| r.name.contains("Denied Publisher"))
+            .expect("imported deny signer rule");
+        assert!(
+            deny_rule.enabled,
+            "dropping an ExceptAllowRule on a DeniedSigner does not widen allows"
+        );
+
+        assert!(outcome.report.items.iter().any(|i| {
+            i.source == "ID_SIGNER_ALLOW"
+                && i.fidelity == Fidelity::Approximated
+                && i.detail
+                    .contains("imported disabled because a dropped condition would widen it")
+        }));
     }
 }

@@ -17,7 +17,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use palisade_core::codeintegrity::{RuleOption, VersionEx};
 use palisade_core::{Guid, RuleId};
@@ -437,23 +437,9 @@ fn check_explicit_deny(policy: &CiPolicy, file: &SimulatedFile) -> Option<MatchH
         .options
         .contains(&RuleOption::DisabledRuntimeFilePathRuleProtection);
 
-    // Collect any ExceptDenyRule IDs exempted by a matching AllowedSigner
-    let mut exempted_deny_ids: BTreeSet<&str> = BTreeSet::new();
-    for allowed in &set.allowed_signers {
-        if let Some(signer) = signers_by_id.get(allowed.signer_id.as_str())
-            && signer_matches(policy, signer, &rules_by_id, file, false)
-        {
-            for ex in &allowed.except_deny_rules {
-                exempted_deny_ids.insert(ex.as_str());
-            }
-        }
-    }
-
-    // Check FileRuleRef Deny rules
+    // Check FileRuleRef Deny rules (global explicit denies are NEVER exempted by
+    // AllowedSigner.except_deny_rules; ExceptDenyRule only narrows that AllowedSigner).
     for rid in &set.file_rules_ref {
-        if exempted_deny_ids.contains(rid.as_str()) {
-            continue;
-        }
         if let Some(rule) = rules_by_id.get(rid.as_str())
             && rule.kind == FileRuleKind::Deny
             && file_rule_matches(rule, file, disable_path_prot, true)
@@ -1233,5 +1219,72 @@ mod tests {
         assert!(wildcard_match_ci("a?c*.exe", "AbC123.EXE"));
         assert!(!wildcard_match_ci("a?c.exe", "abx.exe"));
         assert!(wildcard_match_ci("foo***", "FOO"));
+    }
+
+    #[test]
+    fn allowed_signer_except_deny_rule_narrows_allow_and_never_exempts_global_deny() {
+        let mut pol = CiPolicy::new_base(deterministic_guid("sim-except-deny"), "ExceptDeny");
+        pol.options.insert(RuleOption::EnabledUmci);
+
+        pol.signers.push(Signer {
+            id: "ID_SIGNER_PUB".into(),
+            name: "Vendor CA".into(),
+            sign_time_after: None,
+            cert_root: CertRoot::Tbs("AA".repeat(32)),
+            cert_ekus: vec![],
+            cert_issuer: None,
+            cert_publisher: Some("Vendor Inc".into()),
+            cert_oem_id: None,
+            file_attrib_refs: vec![],
+            comment: None,
+            origin: Origin::Palisade,
+            backref: None,
+        });
+
+        let mut deny_rule = FileRule::new("ID_DENY_BAD_TOOL", FileRuleKind::Deny);
+        deny_rule.file_name = Some("badtool.exe".into());
+        pol.file_rules.push(deny_rule);
+
+        pol.scenarios[1]
+            .product_signers
+            .allowed_signers
+            .push(AllowedSigner {
+                signer_id: "ID_SIGNER_PUB".into(),
+                except_deny_rules: vec!["ID_DENY_BAD_TOOL".into()],
+            });
+
+        let bad_signed = SimulatedFile {
+            path: r"C:\Apps\badtool.exe".into(),
+            signer_tbs_hashes: vec!["aa".repeat(32)],
+            publisher_cn: Some("Vendor Inc".into()),
+            original_filename: Some("badtool.exe".into()),
+            ..SimulatedFile::default()
+        };
+        let good_signed = SimulatedFile {
+            path: r"C:\Apps\goodtool.exe".into(),
+            original_filename: Some("goodtool.exe".into()),
+            ..bad_signed.clone()
+        };
+
+        // 1. ExceptDenyRule on AllowedSigner blocks badtool.exe while allowing goodtool.exe
+        assert!(!simulate_single_policy(&pol, &bad_signed).allowed);
+        assert!(simulate_single_policy(&pol, &good_signed).allowed);
+
+        // 2. When ID_DENY_BAD_TOOL is ALSO a global FileRuleRef deny (even alongside an allow-all),
+        //    AllowedSigner.except_deny_rules MUST NOT exempt it from check_explicit_deny!
+        let mut allow_all = FileRule::new("ID_ALLOW_ALL", FileRuleKind::Allow);
+        allow_all.file_name = Some("*".into());
+        pol.file_rules.push(allow_all);
+        pol.scenarios[1]
+            .product_signers
+            .file_rules_ref
+            .extend(["ID_DENY_BAD_TOOL".into(), "ID_ALLOW_ALL".into()]);
+
+        let eval = simulate_single_policy(&pol, &bad_signed);
+        assert!(
+            !eval.allowed,
+            "global Deny must beat AllowedSigner ExceptDenyRule"
+        );
+        assert_eq!(eval.matched_rule_id.as_deref(), Some("ID_DENY_BAD_TOOL"));
     }
 }

@@ -500,14 +500,26 @@ pub fn prepare_policy_for_signing(
         });
     }
 
-    if policy.policy_type == PolicyType::Base && cfg.update_signers.is_empty() {
+    let has_existing_update = policy
+        .update_policy_signers
+        .iter()
+        .any(|id| policy.signers.iter().any(|s| s.id == *id));
+    if policy.policy_type == PolicyType::Base
+        && cfg.update_signers.is_empty()
+        && !has_existing_update
+    {
         return Err(SigningError::MissingRequiredSigner("UpdatePolicySigner"));
     }
+    let has_existing_supp = policy
+        .supplemental_policy_signers
+        .iter()
+        .any(|id| policy.signers.iter().any(|s| s.id == *id));
     if policy.policy_type == PolicyType::Base
         && policy
             .options
             .contains(&RuleOption::EnabledAllowSupplementalPolicies)
         && cfg.supplemental_signers.is_empty()
+        && !has_existing_supp
     {
         return Err(SigningError::MissingRequiredSigner(
             "SupplementalPolicySigner",
@@ -628,6 +640,11 @@ impl KeyRotationPlan {
 
     /// Builds Phase 2 policy (drops `old_signer` at `phase2_version`), refusing
     /// if any targeted endpoint has not yet reported `phase1_version`.
+    ///
+    /// Preserves existing `supplemental_policy_signers` and retains any `Signer`
+    /// entry matching `old_signer` if it is still referenced outside
+    /// `update_policy_signers` (such as `supplemental_policy_signers`, `ci_signers`,
+    /// or scenario allow/deny rules).
     pub fn build_phase2(
         &self,
         phase1_policy: &CiPolicy,
@@ -638,12 +655,46 @@ impl KeyRotationPlan {
         }
         let mut next = phase1_policy.clone();
         next.version = self.phase2_version;
-        next.update_policy_signers.clear();
         let old_tbs = self.old_signer.cert_tbs_sha256_hex.to_ascii_uppercase();
-        next.signers.retain(|s| match &s.cert_root {
-            CertRoot::Tbs(h) => h.to_ascii_uppercase() != old_tbs,
-            CertRoot::Wellknown(_) => true,
-        });
+        let old_signer_ids: std::collections::BTreeSet<String> = next
+            .signers
+            .iter()
+            .filter(|s| match &s.cert_root {
+                CertRoot::Tbs(h) => h.to_ascii_uppercase() == old_tbs,
+                CertRoot::Wellknown(_) => false,
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        next.update_policy_signers
+            .retain(|id| !old_signer_ids.contains(id));
+
+        let still_referenced: std::collections::BTreeSet<String> = next
+            .update_policy_signers
+            .iter()
+            .chain(next.supplemental_policy_signers.iter())
+            .chain(next.ci_signers.iter())
+            .chain(next.scenarios.iter().flat_map(|sc| {
+                sc.product_signers
+                    .allowed_signers
+                    .iter()
+                    .chain(sc.test_signers.allowed_signers.iter())
+                    .chain(sc.test_signing_signers.allowed_signers.iter())
+                    .map(|a| &a.signer_id)
+                    .chain(
+                        sc.product_signers
+                            .denied_signers
+                            .iter()
+                            .chain(sc.test_signers.denied_signers.iter())
+                            .chain(sc.test_signing_signers.denied_signers.iter())
+                            .map(|d| &d.signer_id),
+                    )
+            }))
+            .cloned()
+            .collect();
+
+        next.signers
+            .retain(|s| !old_signer_ids.contains(&s.id) || still_referenced.contains(&s.id));
+
         let cfg = SigningPolicyConfig {
             update_signers: vec![self.new_signer.clone()],
             supplemental_signers: Vec::new(),
@@ -893,31 +944,38 @@ pub fn build_pkcs7_signed_data(
 }
 
 /// Structurally parses and verifies a DER PKCS#7 SignedData envelope (#85).
+///
+/// Rejects non-minimal DER lengths, trailing bytes in any outer or inner DER
+/// container, missing/mismatched `digestAlgorithm` or `contentType`, and any
+/// `SignerInfo` lacking a verified `messageDigest` matching the encapsulated payload.
 pub fn verify_pkcs7_structure(input: &[u8]) -> Result<VerifiedSignedEnvelope, SigningError> {
-    let (content_info, trailing) = read_der_tlv(input, 0x30)?;
-    if !trailing.is_empty() {
-        return Err(SigningError::InvalidEnvelope(
-            "trailing bytes after PKCS#7 ContentInfo".to_owned(),
-        ));
-    }
+    let content_info = read_der_tlv_exact(input, 0x30, "PKCS#7 ContentInfo")?;
     let (content_oid, rest) = read_der_tlv(content_info, 0x06)?;
     if content_oid != OID_PKCS7_SIGNED_DATA {
         return Err(SigningError::InvalidEnvelope(
             "outer ContentInfo OID is not pkcs7-signedData (1.2.840.113549.1.7.2)".to_owned(),
         ));
     }
-    let (explicit_0, _) = read_der_tlv(rest, 0xA0)?;
-    let (signed_data, _) = read_der_tlv(explicit_0, 0x30)?;
+    let explicit_0 = read_der_tlv_exact(rest, 0xA0, "ContentInfo.content")?;
+    let signed_data = read_der_tlv_exact(explicit_0, 0x30, "SignedData")?;
 
     // version INTEGER
     let (_, after_ver) = read_der_tlv(signed_data, 0x02)?;
     // digestAlgorithms SET OF AlgorithmIdentifier
-    let (digest_algs_body, after_algs) = read_der_tlv(after_algs_slice(after_ver), 0x31)?;
-    let (first_alg_seq, _) = read_der_tlv(digest_algs_body, 0x30)?;
-    let (digest_oid, _) = read_der_tlv(first_alg_seq, 0x06)?;
-    let digest_algorithm = SigningDigestAlgorithm::from_oid_der(digest_oid).ok_or_else(|| {
-        SigningError::InvalidEnvelope("unrecognised digestAlgorithm OID in SignedData".to_owned())
-    })?;
+    let (digest_algs_body, after_algs) = read_der_tlv(after_ver, 0x31)?;
+    let mut declared_algs = Vec::new();
+    let mut alg_cur = digest_algs_body;
+    while !alg_cur.is_empty() {
+        let (alg_seq, next) = read_der_tlv(alg_cur, 0x30)?;
+        let alg = parse_digest_algorithm_identifier(alg_seq)?;
+        declared_algs.push(alg);
+        alg_cur = next;
+    }
+    let Some(&digest_algorithm) = declared_algs.first() else {
+        return Err(SigningError::InvalidEnvelope(
+            "SignedData.digestAlgorithms is empty".to_owned(),
+        ));
+    };
 
     // encapContentInfo SEQUENCE
     let (encap_body, mut tail) = read_der_tlv(after_algs, 0x30)?;
@@ -927,8 +985,12 @@ pub fn verify_pkcs7_structure(input: &[u8]) -> Result<VerifiedSignedEnvelope, Si
             "eContentType OID does not match code integrity policy OID {OS_CI_POLICY_CONTENT_OID}"
         )));
     }
-    let (econtent_wrap, _) = read_der_tlv(after_eoid, 0xA0)?;
-    let (raw_payload_slice, _) = read_der_tlv(econtent_wrap, 0x04)?;
+    let econtent_wrap = read_der_tlv_exact(after_eoid, 0xA0, "EncapsulatedContentInfo.eContent")?;
+    let raw_payload_slice = read_der_tlv_exact(
+        econtent_wrap,
+        0x04,
+        "EncapsulatedContentInfo.eContent OCTET STRING",
+    )?;
     let raw_payload = raw_payload_slice.to_vec();
 
     // Optional certificates [0] IMPLICIT (0xA0)
@@ -949,18 +1011,14 @@ pub fn verify_pkcs7_structure(input: &[u8]) -> Result<VerifiedSignedEnvelope, Si
         tail = rest_after_crls;
     }
 
-    // signerInfos SET OF SignerInfo
-    let (signer_infos_body, _) = read_der_tlv(tail, 0x31)?;
-    let expected_digest = digest_algorithm.digest(&raw_payload);
+    // signerInfos SET OF SignerInfo (must consume remainder of SignedData)
+    let signer_infos_body = read_der_tlv_exact(tail, 0x31, "SignedData.signerInfos")?;
     let mut signer_info_count = 0_usize;
-    let mut message_digest_verified = false;
     let mut cur = signer_infos_body;
     while !cur.is_empty() {
         let (si_body, next) = read_der_tlv(cur, 0x30)?;
         signer_info_count = signer_info_count.saturating_add(1);
-        if verify_signer_info_digest(si_body, &expected_digest)? {
-            message_digest_verified = true;
-        }
+        verify_signer_info(si_body, &declared_algs, &raw_payload)?;
         cur = next;
     }
 
@@ -976,49 +1034,119 @@ pub fn verify_pkcs7_structure(input: &[u8]) -> Result<VerifiedSignedEnvelope, Si
         raw_payload_sha256: hex_encode_lower(&Sha256::digest(&raw_payload)),
         certificate_count,
         signer_info_count,
-        message_digest_verified,
+        message_digest_verified: true,
         raw_payload,
     })
 }
 
-fn after_algs_slice(s: &[u8]) -> &[u8] {
-    s
+fn parse_algorithm_identifier_oid(alg_seq: &[u8]) -> Result<&[u8], SigningError> {
+    let (oid, params) = read_der_tlv(alg_seq, 0x06)?;
+    if !params.is_empty() {
+        let null_body = read_der_tlv_exact(params, 0x05, "AlgorithmIdentifier.parameters")?;
+        if !null_body.is_empty() {
+            return Err(SigningError::InvalidEnvelope(
+                "AlgorithmIdentifier NULL parameters must be empty".to_owned(),
+            ));
+        }
+    }
+    Ok(oid)
 }
 
-fn verify_signer_info_digest(si_body: &[u8], expected_digest: &[u8]) -> Result<bool, SigningError> {
+fn parse_digest_algorithm_identifier(
+    alg_seq: &[u8],
+) -> Result<SigningDigestAlgorithm, SigningError> {
+    let oid = parse_algorithm_identifier_oid(alg_seq)?;
+    SigningDigestAlgorithm::from_oid_der(oid).ok_or_else(|| {
+        SigningError::InvalidEnvelope("unrecognised digestAlgorithm OID in SignedData".to_owned())
+    })
+}
+
+fn verify_signer_info(
+    si_body: &[u8],
+    declared_algs: &[SigningDigestAlgorithm],
+    raw_payload: &[u8],
+) -> Result<(), SigningError> {
     let (_, rest) = read_der_tlv(si_body, 0x02)?; // version
     let (_, rest) = read_der_tlv(rest, 0x30)?; // sid (IssuerAndSerialNumber)
-    let (_, mut rest) = read_der_tlv(rest, 0x30)?; // digestAlgorithm
-    let mut matched = false;
-    if rest.first() == Some(&0xA0) {
-        let (attrs_body, after_attrs) = read_der_tlv(rest, 0xA0)?;
-        let mut cur = attrs_body;
-        while !cur.is_empty() {
-            let (attr_seq, next) = read_der_tlv(cur, 0x30)?;
-            let (oid, val_rest) = read_der_tlv(attr_seq, 0x06)?;
-            if oid == OID_ATTR_MESSAGE_DIGEST {
-                let (val_set, _) = read_der_tlv(val_rest, 0x31)?;
-                let (digest_bytes, _) = read_der_tlv(val_set, 0x04)?;
-                if digest_bytes != expected_digest {
-                    return Err(SigningError::InvalidEnvelope(
-                        "PKCS#7 messageDigest attribute does not match encapsulated policy digest"
-                            .to_owned(),
-                    ));
-                }
-                matched = true;
-            }
-            cur = next;
-        }
-        rest = after_attrs;
+    let (si_alg_seq, rest) = read_der_tlv(rest, 0x30)?; // digestAlgorithm
+    let si_digest_alg = parse_digest_algorithm_identifier(si_alg_seq)?;
+    if !declared_algs.contains(&si_digest_alg) {
+        return Err(SigningError::InvalidEnvelope(
+            "SignerInfo.digestAlgorithm is not listed in SignedData.digestAlgorithms".to_owned(),
+        ));
     }
-    let (_, rest) = read_der_tlv(rest, 0x30)?; // signatureAlgorithm
-    let (sig_bytes, _) = read_der_tlv(rest, 0x04)?; // signature OCTET STRING
+    let expected_digest = si_digest_alg.digest(raw_payload);
+
+    // signedAttrs [0] IMPLICIT is mandatory and must carry valid contentType and messageDigest
+    let (attrs_body, rest) = read_der_tlv(rest, 0xA0).map_err(|_| {
+        SigningError::InvalidEnvelope(
+            "SignerInfo missing required signedAttrs (contentType and messageDigest)".to_owned(),
+        )
+    })?;
+    let mut seen_content_type = false;
+    let mut seen_message_digest = false;
+    let mut cur = attrs_body;
+    while !cur.is_empty() {
+        let (attr_seq, next) = read_der_tlv(cur, 0x30)?;
+        let (oid, val_rest) = read_der_tlv(attr_seq, 0x06)?;
+        let val_set = read_der_tlv_exact(val_rest, 0x31, "Attribute.values")?;
+        if oid == OID_ATTR_CONTENT_TYPE {
+            if seen_content_type {
+                return Err(SigningError::InvalidEnvelope(
+                    "duplicate contentType authenticated attribute in SignerInfo".to_owned(),
+                ));
+            }
+            let ct_oid = read_der_tlv_exact(val_set, 0x06, "contentType attribute value")?;
+            if ct_oid != OS_CI_POLICY_CONTENT_OID_DER {
+                return Err(SigningError::InvalidEnvelope(format!(
+                    "SignerInfo contentType attribute does not match {OS_CI_POLICY_CONTENT_OID}"
+                )));
+            }
+            seen_content_type = true;
+        } else if oid == OID_ATTR_MESSAGE_DIGEST {
+            if seen_message_digest {
+                return Err(SigningError::InvalidEnvelope(
+                    "duplicate messageDigest authenticated attribute in SignerInfo".to_owned(),
+                ));
+            }
+            let digest_bytes = read_der_tlv_exact(val_set, 0x04, "messageDigest attribute value")?;
+            if digest_bytes != expected_digest.as_slice() {
+                return Err(SigningError::InvalidEnvelope(
+                    "PKCS#7 messageDigest attribute does not match encapsulated policy digest"
+                        .to_owned(),
+                ));
+            }
+            seen_message_digest = true;
+        }
+        cur = next;
+    }
+    if !seen_content_type {
+        return Err(SigningError::InvalidEnvelope(
+            "SignerInfo missing required contentType authenticated attribute".to_owned(),
+        ));
+    }
+    if !seen_message_digest {
+        return Err(SigningError::InvalidEnvelope(
+            "SignerInfo missing required messageDigest authenticated attribute".to_owned(),
+        ));
+    }
+
+    let (sig_alg_seq, rest) = read_der_tlv(rest, 0x30)?; // signatureAlgorithm
+    let _ = parse_algorithm_identifier_oid(sig_alg_seq)?;
+    let (sig_bytes, rest) = read_der_tlv(rest, 0x04)?; // signature OCTET STRING
     if sig_bytes.is_empty() {
         return Err(SigningError::InvalidEnvelope(
             "SignerInfo contains empty signature bytes".to_owned(),
         ));
     }
-    Ok(matched)
+    if rest.first() == Some(&0xA1) {
+        let _ = read_der_tlv_exact(rest, 0xA1, "SignerInfo.unsignedAttrs")?;
+    } else if !rest.is_empty() {
+        return Err(SigningError::InvalidEnvelope(
+            "trailing bytes after SignerInfo.signature".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_signer_in_policy(
@@ -1083,6 +1211,11 @@ fn encode_der_len(out: &mut Vec<u8>, len: usize) {
     } else if let Ok(med) = u16::try_from(len) {
         out.push(0x82);
         out.extend_from_slice(&med.to_be_bytes());
+    } else if len <= 0xFF_FFFF {
+        let wide = u32::try_from(len).unwrap_or(0xFF_FFFF);
+        let bytes = wide.to_be_bytes();
+        out.push(0x83);
+        out.extend_from_slice(&bytes[1..]);
     } else {
         let wide = u32::try_from(len).unwrap_or(u32::MAX);
         out.push(0x84);
@@ -1150,6 +1283,20 @@ fn build_synthetic_cert_der(serial: &[u8], issuer_der: &[u8], subject_der: &[u8]
     der_sequence(&[tbs, alg, der_wrap(0x03, &[0x00, 0xAA, 0xBB])])
 }
 
+fn read_der_tlv_exact<'a>(
+    input: &'a [u8],
+    expected_tag: u8,
+    context: &str,
+) -> Result<&'a [u8], SigningError> {
+    let (body, trailing) = read_der_tlv(input, expected_tag)?;
+    if !trailing.is_empty() {
+        return Err(SigningError::InvalidEnvelope(format!(
+            "trailing bytes after {context}"
+        )));
+    }
+    Ok(body)
+}
+
 fn read_der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), SigningError> {
     let (&tag, rest) = input
         .split_first()
@@ -1171,9 +1318,19 @@ fn read_der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), Signin
                 "invalid DER length octets".to_owned(),
             ));
         }
+        if rest[0] == 0x00 {
+            return Err(SigningError::InvalidEnvelope(
+                "non-minimal DER length (leading zero octet)".to_owned(),
+            ));
+        }
         let mut acc = 0_usize;
         for &b in &rest[..num_octets] {
             acc = (acc << 8) | usize::from(b);
+        }
+        if acc < 0x80 {
+            return Err(SigningError::InvalidEnvelope(
+                "non-minimal DER length (short form required)".to_owned(),
+            ));
         }
         (acc, &rest[num_octets..])
     };
@@ -1569,5 +1726,338 @@ mod tests {
             build_signed_retirement_policy(&raw_pol, VersionEx::new(10, 0, 0, 5)),
             Err(SigningError::MissingRequiredSigner(_))
         ));
+    }
+
+    #[test]
+    fn der_length_minimality_0x83_and_strict_pkcs7_verifier() {
+        // 1. Minimal DER length encoding across all length tiers including 0x83 (64 KiB..16 MiB)
+        let mut buf = Vec::new();
+        encode_der_len(&mut buf, 127);
+        assert_eq!(buf, vec![0x7F]);
+        buf.clear();
+        encode_der_len(&mut buf, 128);
+        assert_eq!(buf, vec![0x81, 0x80]);
+        buf.clear();
+        encode_der_len(&mut buf, 300);
+        assert_eq!(buf, vec![0x82, 0x01, 0x2C]);
+        buf.clear();
+        encode_der_len(&mut buf, 70_000);
+        assert_eq!(buf, vec![0x83, 0x01, 0x11, 0x70]);
+        buf.clear();
+        encode_der_len(&mut buf, 0x0100_0000);
+        assert_eq!(buf, vec![0x84, 0x01, 0x00, 0x00, 0x00]);
+
+        // Round-trip 70 KiB payload through build_pkcs7_signed_data + verify_pkcs7_structure
+        let upd = lab_update_signer();
+        let big_payload = vec![0x42_u8; 70_000];
+        let big_signed =
+            build_pkcs7_signed_data(&big_payload, &upd, SigningDigestAlgorithm::Sha256).unwrap();
+        let big_verified = verify_pkcs7_structure(&big_signed).unwrap();
+        assert_eq!(big_verified.raw_payload.len(), 70_000);
+        assert!(big_verified.message_digest_verified);
+
+        // 2. Non-minimal DER lengths MUST be rejected
+        // Long form for < 0x80
+        assert!(read_der_tlv(&[0x04, 0x81, 0x01, 0xAA], 0x04).is_err());
+        // Leading zero octet in 2-byte length
+        assert!(read_der_tlv(&[0x04, 0x82, 0x00, 0x80], 0x04).is_err());
+        // Leading zero octet in 4-byte length (the old buggy 0x84 encoding for 64 KiB)
+        assert!(read_der_tlv(&[0x04, 0x84, 0x00, 0x01, 0x00, 0x00], 0x04).is_err());
+
+        // 3. Helper to assemble custom SignedData envelopes for adversarial verifier tests
+        let raw = b"test-cip-payload";
+        let sha256_digest = SigningDigestAlgorithm::Sha256.digest(raw);
+        let alg_sha256 = der_sequence(&[der_oid(OID_SHA256), der_null()]);
+        let alg_sha384 = der_sequence(&[der_oid(OID_SHA384), der_null()]);
+        let alg_rsa = der_sequence(&[der_oid(OID_RSA_ENCRYPTION), der_null()]);
+        let sid = der_sequence(&[build_cn_name_der("Lab CA"), der_integer_positive(&[0x01])]);
+        let attr_ct_ok = der_sequence(&[
+            der_oid(OID_ATTR_CONTENT_TYPE),
+            der_set(&[der_oid(OS_CI_POLICY_CONTENT_OID_DER)]),
+        ]);
+        let attr_ct_bad = der_sequence(&[
+            der_oid(OID_ATTR_CONTENT_TYPE),
+            der_set(&[der_oid(OID_PKCS7_SIGNED_DATA)]),
+        ]);
+        let attr_md_ok = der_sequence(&[
+            der_oid(OID_ATTR_MESSAGE_DIGEST),
+            der_set(&[der_octet_string(&sha256_digest)]),
+        ]);
+        let encap = der_sequence(&[
+            der_oid(OS_CI_POLICY_CONTENT_OID_DER),
+            der_wrap(0xA0, &der_octet_string(raw)),
+        ]);
+
+        let wrap_signed_data =
+            |digest_algs: Vec<Vec<u8>>, signer_infos: Vec<Vec<u8>>, extra_sd: Option<Vec<u8>>| {
+                let mut children = vec![der_integer_u8(1), der_set(&digest_algs), encap.clone()];
+                children.push(der_set(&signer_infos));
+                if let Some(ex) = extra_sd {
+                    children.push(ex);
+                }
+                let sd = der_sequence(&children);
+                der_sequence(&[der_oid(OID_PKCS7_SIGNED_DATA), der_wrap(0xA0, &sd)])
+            };
+
+        let make_si =
+            |digest_alg: Vec<u8>, signed_attrs: Option<Vec<Vec<u8>>>, extra_si: Option<Vec<u8>>| {
+                let mut parts = vec![der_integer_u8(1), sid.clone(), digest_alg];
+                if let Some(attrs) = signed_attrs {
+                    parts.push(der_wrap(0xA0, &concat_slices(&attrs)));
+                }
+                parts.push(alg_rsa.clone());
+                parts.push(der_octet_string(&[0x11, 0x22, 0x33]));
+                if let Some(ex) = extra_si {
+                    parts.push(ex);
+                }
+                der_sequence(&parts)
+            };
+
+        let good_si = make_si(
+            alg_sha256.clone(),
+            Some(vec![attr_ct_ok.clone(), attr_md_ok.clone()]),
+            None,
+        );
+        // Valid baseline + valid with optional unsignedAttrs [1]
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256.clone()],
+                vec![good_si.clone()],
+                None
+            ))
+            .is_ok()
+        );
+        let good_with_unsigned = make_si(
+            alg_sha256.clone(),
+            Some(vec![attr_ct_ok.clone(), attr_md_ok.clone()]),
+            Some(der_wrap(0xA1, &[])),
+        );
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256.clone()],
+                vec![good_with_unsigned],
+                None
+            ))
+            .is_ok()
+        );
+
+        // Inner trailing bytes inside SignedData rejected
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256.clone()],
+                vec![good_si.clone()],
+                Some(der_octet_string(&[0x99]))
+            ))
+            .is_err()
+        );
+
+        // Inner trailing bytes inside SignerInfo rejected
+        let trailing_si = make_si(
+            alg_sha256.clone(),
+            Some(vec![attr_ct_ok.clone(), attr_md_ok.clone()]),
+            Some(der_octet_string(&[0x99])),
+        );
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256.clone()],
+                vec![trailing_si],
+                None
+            ))
+            .is_err()
+        );
+
+        // Missing signedAttrs (omitted messageDigest) rejected
+        let no_attrs_si = make_si(alg_sha256.clone(), None, None);
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256.clone()],
+                vec![no_attrs_si.clone()],
+                None
+            ))
+            .is_err()
+        );
+
+        // Missing contentType rejected
+        let no_ct_si = make_si(alg_sha256.clone(), Some(vec![attr_md_ok.clone()]), None);
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256.clone()],
+                vec![no_ct_si],
+                None
+            ))
+            .is_err()
+        );
+
+        // Wrong contentType rejected
+        let bad_ct_si = make_si(
+            alg_sha256.clone(),
+            Some(vec![attr_ct_bad, attr_md_ok.clone()]),
+            None,
+        );
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256.clone()],
+                vec![bad_ct_si],
+                None
+            ))
+            .is_err()
+        );
+
+        // Duplicate contentType / duplicate messageDigest rejected
+        let dup_ct_si = make_si(
+            alg_sha256.clone(),
+            Some(vec![
+                attr_ct_ok.clone(),
+                attr_ct_ok.clone(),
+                attr_md_ok.clone(),
+            ]),
+            None,
+        );
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256.clone()],
+                vec![dup_ct_si],
+                None
+            ))
+            .is_err()
+        );
+        let dup_md_si = make_si(
+            alg_sha256.clone(),
+            Some(vec![
+                attr_ct_ok.clone(),
+                attr_md_ok.clone(),
+                attr_md_ok.clone(),
+            ]),
+            None,
+        );
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256.clone()],
+                vec![dup_md_si],
+                None
+            ))
+            .is_err()
+        );
+
+        // Missing messageDigest rejected
+        let no_md_si = make_si(alg_sha256.clone(), Some(vec![attr_ct_ok.clone()]), None);
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256.clone()],
+                vec![no_md_si],
+                None
+            ))
+            .is_err()
+        );
+
+        // Multi-signer: valid 1st signer + invalid 2nd signer MUST fail (never OR across signers)
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256.clone()],
+                vec![good_si.clone(), no_attrs_si],
+                None
+            ))
+            .is_err()
+        );
+
+        // SignerInfo.digestAlgorithm not declared in SignedData.digestAlgorithms rejected
+        let undeclared_alg_si = make_si(alg_sha384, Some(vec![attr_ct_ok, attr_md_ok]), None);
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![alg_sha256],
+                vec![undeclared_alg_si],
+                None
+            ))
+            .is_err()
+        );
+
+        // Empty digestAlgorithms / zero SignerInfo / non-empty NULL params rejected
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(vec![], vec![good_si.clone()], None)).is_err()
+        );
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![der_sequence(&[
+                    der_oid(OID_SHA256),
+                    der_wrap(0x05, &[0x01])
+                ])],
+                vec![good_si],
+                None
+            ))
+            .is_err()
+        );
+        assert!(
+            verify_pkcs7_structure(&wrap_signed_data(
+                vec![der_sequence(&[der_oid(OID_SHA256), der_null()])],
+                vec![],
+                None
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn key_rotation_preserves_supplemental_and_still_referenced_signers() {
+        let mut policy = sample_policy(); // Has Option 17 (EnabledAllowSupplementalPolicies)!
+        let old_s = lab_update_signer();
+        let new_s = LabSoftwareSigner::new(
+            "update-key-2",
+            SignerRole::UpdatePolicySigner,
+            SigningKeyAlgorithm::Rsa4096,
+            "Palisade Lab Update Signer V2",
+            "Palisade Lab CA",
+            b"update-seed-2",
+        )
+        .unwrap();
+        let supp_s = lab_supp_signer();
+
+        prepare_policy_for_signing(
+            &mut policy,
+            &SigningPolicyConfig {
+                update_signers: vec![old_s.metadata().clone()],
+                supplemental_signers: vec![supp_s.metadata().clone()],
+                ci_signers: vec![old_s.metadata().clone()], // old_s also referenced as CiSigner!
+                previous_deployed_version: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(policy.supplemental_policy_signers.len(), 1);
+        assert_eq!(policy.ci_signers.len(), 1);
+        let old_signer_id = policy.update_policy_signers[0].clone();
+
+        let rot = KeyRotationPlan {
+            old_signer: old_s.metadata().clone(),
+            new_signer: new_s.metadata().clone(),
+            phase1_version: VersionEx::new(10, 1, 0, 2),
+            phase2_version: VersionEx::new(10, 1, 0, 3),
+        };
+
+        // Phase 1 succeeds even with Option 17 enabled and preserves supplemental_policy_signers
+        let p1 = rot.build_phase1(&policy).unwrap();
+        assert_eq!(p1.update_policy_signers.len(), 2);
+        assert_eq!(
+            p1.supplemental_policy_signers,
+            policy.supplemental_policy_signers
+        );
+
+        // Phase 2 drops old_signer from update_policy_signers, preserves supplemental_policy_signers,
+        // AND keeps old_signer in `signers` because `ci_signers` still references it!
+        let p2 = rot.build_phase2(&p1, 0).unwrap();
+        assert_eq!(p2.update_policy_signers.len(), 1);
+        assert!(!p2.update_policy_signers.contains(&old_signer_id));
+        assert_eq!(
+            p2.supplemental_policy_signers,
+            policy.supplemental_policy_signers
+        );
+        assert!(p2.ci_signers.contains(&old_signer_id));
+        assert!(p2.signers.iter().any(|s| s.id == old_signer_id));
+        let xml_errors: Vec<_> = crate::native::ci::xml::validate_xml_ir(&p2)
+            .into_iter()
+            .filter(|i| i.severity == crate::native::ci::xml::ValidationSeverity::Error)
+            .collect();
+        assert!(
+            xml_errors.is_empty(),
+            "dangling refs after rotation: {xml_errors:?}"
+        );
     }
 }

@@ -407,8 +407,23 @@ pub fn diff_blocklists(old: &BlocklistRuleset, new: &BlocklistRuleset) -> Blockl
     }
 }
 
-/// Validates and applies tailoring overrides to `ruleset` at `now_unix`,
-/// returning the tailored [`CiPolicy`] and an audit [`TailoringReport`] (#87).
+/// Validates and applies tailoring overrides to `ruleset` at `now_unix` without a
+/// target scope (so [`TailoringAction::AllowOnScope`] overrides fail closed and
+/// remain blocked), returning the tailored [`CiPolicy`] and an audit
+/// [`TailoringReport`] (#87).
+///
+/// Use [`apply_tailoring_for_scope`] when generating a policy for a specific named scope.
+pub fn apply_tailoring(
+    ruleset: &BlocklistRuleset,
+    overrides: &[TailoringOverride],
+    now_unix: i64,
+) -> Result<(CiPolicy, TailoringReport), BlocklistError> {
+    apply_tailoring_for_scope(ruleset, overrides, None, now_unix)
+}
+
+/// Validates and applies tailoring overrides to `ruleset` at `now_unix` for an
+/// optional `target_scope`, returning the tailored [`CiPolicy`] and an audit
+/// [`TailoringReport`] (#87).
 ///
 /// Overrides that relax a block (`Disable` or `AllowOnScope`) require:
 /// - non-empty audit `reason`,
@@ -417,42 +432,90 @@ pub fn diff_blocklists(old: &BlocklistRuleset, new: &BlocklistRuleset) -> Blockl
 /// - valid expiry (`expires_at_unix > created_at_unix` and lifetime <= 365 days), and
 /// - for `AllowOnScope`, a non-empty non-tenant-wide scope name.
 ///
-/// Expired overrides are ignored (fail-closed: the block remains active) and
-/// recorded in [`TailoringReport::expired_overrides`].
-pub fn apply_tailoring(
+/// Fail-closed guarantees:
+/// - Expired overrides are ignored (the block remains active) and recorded in
+///   [`TailoringReport::expired_overrides`].
+/// - [`TailoringAction::AllowOnScope`] overrides apply ONLY when `target_scope` is
+///   `Some(s)` matching `scope` (trimmed ASCII case-insensitively); otherwise they
+///   fail closed and the mandatory deny remains active.
+/// - Removals are strictly restricted to actual [`FileRuleKind::Deny`] rules and
+///   scenario `denied_signers` (never stripping Allow/FileAttrib rules or refs).
+pub fn apply_tailoring_for_scope(
     ruleset: &BlocklistRuleset,
     overrides: &[TailoringOverride],
+    target_scope: Option<&str>,
     now_unix: i64,
 ) -> Result<(CiPolicy, TailoringReport), BlocklistError> {
-    let mut remove_ids: BTreeSet<String> = BTreeSet::new();
+    let mut candidate_ids: Vec<String> = Vec::new();
+    let mut candidate_set: BTreeSet<String> = BTreeSet::new();
     let mut report = TailoringReport::default();
 
     for ov in overrides {
         validate_override(ov)?;
-        if matches!(ov.action, TailoringAction::Keep) {
-            continue;
+        match &ov.action {
+            TailoringAction::Keep => continue,
+            TailoringAction::AllowOnScope { scope } => {
+                if ov.expires_at_unix <= now_unix {
+                    report.expired_overrides.push(ov.entry_id.clone());
+                    continue;
+                }
+                let scope_matches = target_scope.is_some_and(|ts| {
+                    let t = ts.trim();
+                    !t.is_empty() && t.eq_ignore_ascii_case(scope.trim())
+                });
+                if !scope_matches {
+                    continue;
+                }
+            }
+            TailoringAction::Disable => {
+                if ov.expires_at_unix <= now_unix {
+                    report.expired_overrides.push(ov.entry_id.clone());
+                    continue;
+                }
+            }
         }
-        if ov.expires_at_unix <= now_unix {
-            report.expired_overrides.push(ov.entry_id.clone());
-            continue;
-        }
-        if remove_ids.insert(ov.entry_id.clone()) {
-            report.applied_overrides.push(ov.entry_id.clone());
+        if candidate_set.insert(ov.entry_id.clone()) {
+            candidate_ids.push(ov.entry_id.clone());
         }
     }
 
     let mut tailored = ruleset.source_policy.clone();
-    if !remove_ids.is_empty() {
-        tailored
+    if !candidate_set.is_empty() {
+        let actual_deny_rule_ids: BTreeSet<String> = tailored
             .file_rules
-            .retain(|r| !(r.kind == FileRuleKind::Deny && remove_ids.contains(&r.id)));
-        for sc in &mut tailored.scenarios {
-            sc.product_signers
-                .file_rules_ref
-                .retain(|rid| !remove_ids.contains(rid));
-            sc.product_signers
-                .denied_signers
-                .retain(|ds| !remove_ids.contains(&ds.signer_id));
+            .iter()
+            .filter(|r| r.kind == FileRuleKind::Deny && candidate_set.contains(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
+        let actual_denied_signer_ids: BTreeSet<String> = tailored
+            .scenarios
+            .iter()
+            .flat_map(|sc| sc.product_signers.denied_signers.iter())
+            .filter(|ds| candidate_set.contains(&ds.signer_id))
+            .map(|ds| ds.signer_id.clone())
+            .collect();
+
+        if !actual_deny_rule_ids.is_empty() {
+            tailored.file_rules.retain(|r| {
+                !(r.kind == FileRuleKind::Deny && actual_deny_rule_ids.contains(&r.id))
+            });
+            for sc in &mut tailored.scenarios {
+                sc.product_signers
+                    .file_rules_ref
+                    .retain(|rid| !actual_deny_rule_ids.contains(rid));
+            }
+        }
+        if !actual_denied_signer_ids.is_empty() {
+            for sc in &mut tailored.scenarios {
+                sc.product_signers
+                    .denied_signers
+                    .retain(|ds| !actual_denied_signer_ids.contains(&ds.signer_id));
+            }
+        }
+        for id in candidate_ids {
+            if actual_deny_rule_ids.contains(&id) || actual_denied_signer_ids.contains(&id) {
+                report.applied_overrides.push(id);
+            }
         }
     }
 
@@ -474,6 +537,9 @@ pub fn apply_tailoring(
 /// Builds a standalone deny-base [`CiPolicy`] (Native Mode A, #87) with
 /// `ID_ALLOW_A_1` / `ID_ALLOW_A_2` allow-all rules intact so it intersects
 /// cleanly with allowlist bases.
+///
+/// [`TailoringAction::AllowOnScope`] overrides fail closed (remain blocked); use
+/// [`build_standalone_deny_base_for_scope`] when building for a specific named scope.
 pub fn build_standalone_deny_base(
     ruleset: &BlocklistRuleset,
     overrides: &[TailoringOverride],
@@ -481,7 +547,19 @@ pub fn build_standalone_deny_base(
     mode: Mode,
     now_unix: i64,
 ) -> Result<(CiPolicy, TailoringReport), BlocklistError> {
-    let (mut pol, report) = apply_tailoring(ruleset, overrides, now_unix)?;
+    build_standalone_deny_base_for_scope(ruleset, overrides, None, policy_id, mode, now_unix)
+}
+
+/// Builds a standalone deny-base [`CiPolicy`] for an optional `target_scope` (#87).
+pub fn build_standalone_deny_base_for_scope(
+    ruleset: &BlocklistRuleset,
+    overrides: &[TailoringOverride],
+    target_scope: Option<&str>,
+    policy_id: Guid,
+    mode: Mode,
+    now_unix: i64,
+) -> Result<(CiPolicy, TailoringReport), BlocklistError> {
+    let (mut pol, report) = apply_tailoring_for_scope(ruleset, overrides, target_scope, now_unix)?;
     pol.policy_type = PolicyType::Base;
     pol.format = PolicyFormat::Multiple;
     pol.policy_id = policy_id;
@@ -505,27 +583,36 @@ pub fn build_standalone_deny_base(
 /// Merges a tailored blocklist into an existing allowlist `base_policy`
 /// (Native Mode B, #87), stripping allow-all (`FileName="*"`) rules from the
 /// blocklist first and guaranteeing zero loss of mandatory non-overridden denies.
+///
+/// [`TailoringAction::AllowOnScope`] overrides fail closed (remain blocked); use
+/// [`merge_into_allowlist_base_for_scope`] when building for a specific named scope.
 pub fn merge_into_allowlist_base(
     base_policy: &mut CiPolicy,
     ruleset: &BlocklistRuleset,
     overrides: &[TailoringOverride],
     now_unix: i64,
 ) -> Result<TailoringReport, BlocklistError> {
-    let (mut tailored, report) = apply_tailoring(ruleset, overrides, now_unix)?;
+    merge_into_allowlist_base_for_scope(base_policy, ruleset, overrides, None, now_unix)
+}
+
+/// Merges a tailored blocklist for an optional `target_scope` into `base_policy` (#87),
+/// verifying that every surviving blocklist deny rule and denied signer is present in
+/// the merged policy.
+pub fn merge_into_allowlist_base_for_scope(
+    base_policy: &mut CiPolicy,
+    ruleset: &BlocklistRuleset,
+    overrides: &[TailoringOverride],
+    target_scope: Option<&str>,
+    now_unix: i64,
+) -> Result<TailoringReport, BlocklistError> {
+    let (mut tailored, report) =
+        apply_tailoring_for_scope(ruleset, overrides, target_scope, now_unix)?;
     strip_allow_all_rules(&mut tailored);
-    let expected_denies = report.remaining_deny_entries;
 
-    let before_denies = count_denies(base_policy);
-    let merged = merge_policies(&[base_policy.clone(), tailored])
+    let merged = merge_policies(&[base_policy.clone(), tailored.clone()])
         .map_err(|e| BlocklistError::MergeFailed(e.to_string()))?;
-    let after_denies = count_denies(&merged);
 
-    // Zero loss check: at least every unique mandatory deny must be present
-    if expected_denies > 0 && after_denies < before_denies {
-        return Err(BlocklistError::MergeFailed(
-            "deny count dropped during blocklist merge".to_owned(),
-        ));
-    }
+    verify_surviving_denies_present(&tailored, &merged)?;
     *base_policy = merged;
     Ok(report)
 }
@@ -566,18 +653,60 @@ pub fn check_loaded_drivers_against_blocklist(
         .collect()
 }
 
-fn count_denies(pol: &CiPolicy) -> usize {
-    let file_denies = pol
-        .file_rules
-        .iter()
-        .filter(|r| r.kind == FileRuleKind::Deny)
-        .count();
-    let signer_denies: usize = pol
-        .scenarios
-        .iter()
-        .map(|s| s.product_signers.denied_signers.len())
-        .sum();
-    file_denies.saturating_add(signer_denies)
+fn verify_surviving_denies_present(
+    tailored: &CiPolicy,
+    merged: &CiPolicy,
+) -> Result<(), BlocklistError> {
+    // 1. Every surviving Deny FileRule in `tailored` (along with each scenario referencing it)
+    //    must survive semantically in `merged` and be referenced in the same scenario.
+    for sc in &tailored.scenarios {
+        let merged_sc = merged.scenarios.iter().find(|s| s.value == sc.value);
+        for rid in &sc.product_signers.file_rules_ref {
+            let Some(req_rule) = tailored
+                .file_rules
+                .iter()
+                .find(|r| r.id == *rid && r.kind == FileRuleKind::Deny)
+            else {
+                continue;
+            };
+            let present = merged_sc.is_some_and(|msc| {
+                msc.product_signers.file_rules_ref.iter().any(|mrid| {
+                    merged.file_rules.iter().any(|mr| {
+                        mr.id == *mrid
+                            && mr.kind == FileRuleKind::Deny
+                            && mr.semantically_eq(req_rule)
+                    })
+                })
+            });
+            if !present {
+                return Err(BlocklistError::MergeFailed(format!(
+                    "surviving blocklist deny rule `{}` missing from scenario {} after merge",
+                    req_rule.id, sc.value
+                )));
+            }
+        }
+        // 2. Every surviving DeniedSigner in `tailored` must survive in `merged` under the same scenario.
+        for ds in &sc.product_signers.denied_signers {
+            let Some(req_signer) = tailored.signers.iter().find(|s| s.id == ds.signer_id) else {
+                continue;
+            };
+            let present = merged_sc.is_some_and(|msc| {
+                msc.product_signers.denied_signers.iter().any(|mds| {
+                    merged
+                        .signers
+                        .iter()
+                        .any(|ms| ms.id == mds.signer_id && ms.same_identity(req_signer))
+                })
+            });
+            if !present {
+                return Err(BlocklistError::MergeFailed(format!(
+                    "surviving blocklist denied signer `{}` missing from scenario {} after merge",
+                    ds.signer_id, sc.value
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_override(ov: &TailoringOverride) -> Result<(), BlocklistError> {
@@ -810,10 +939,38 @@ mod tests {
             },
         ];
 
-        // Mode A: standalone deny base keeps allow-all rules
-        let (standalone, report) = build_standalone_deny_base(
+        // Without matching target_scope, AllowOnScope FAILS CLOSED (keeps ID_DENY_D_MSBUILD blocked!)
+        let (unscoped, unscoped_report) = build_standalone_deny_base(
             &rs_v1,
             &overrides,
+            deterministic_guid("bl-unscoped"),
+            Mode::Enforce,
+            now,
+        )
+        .unwrap();
+        assert!(unscoped_report.applied_overrides.is_empty());
+        assert_eq!(unscoped_report.expired_overrides, vec!["ID_DENY_D_HASH1"]);
+        assert_eq!(unscoped_report.remaining_deny_entries, 4);
+        assert!(has_allow_all_leftover(&unscoped));
+
+        // Non-matching target_scope also FAILS CLOSED
+        let (_, other_scope_report) = build_standalone_deny_base_for_scope(
+            &rs_v1,
+            &overrides,
+            Some("prod-servers"),
+            deterministic_guid("bl-other-scope"),
+            Mode::Enforce,
+            now,
+        )
+        .unwrap();
+        assert!(other_scope_report.applied_overrides.is_empty());
+        assert_eq!(other_scope_report.remaining_deny_entries, 4);
+
+        // Mode A: standalone deny base with matching target_scope applies AllowOnScope and keeps allow-all rules
+        let (standalone, report) = build_standalone_deny_base_for_scope(
+            &rs_v1,
+            &overrides,
+            Some("dev-workstations"),
             deterministic_guid("bl-standalone"),
             Mode::Enforce,
             now,
@@ -824,9 +981,16 @@ mod tests {
         assert_eq!(report.remaining_deny_entries, 3);
         assert!(has_allow_all_leftover(&standalone));
 
-        // Mode B: merge into allowlist base strips allow-all and keeps all mandatory denies
+        // Mode B: merge into allowlist base with matching scope strips allow-all and keeps all surviving denies
         let mut base = CiPolicy::new_base(deterministic_guid("org-allowlist"), "Org Allowlist");
-        let merge_report = merge_into_allowlist_base(&mut base, &rs_v1, &overrides, now).unwrap();
+        let merge_report = merge_into_allowlist_base_for_scope(
+            &mut base,
+            &rs_v1,
+            &overrides,
+            Some("dev-workstations"),
+            now,
+        )
+        .unwrap();
         assert_eq!(merge_report.remaining_deny_entries, 3);
         assert!(!has_allow_all_leftover(&base));
         assert_eq!(
@@ -835,6 +999,21 @@ mod tests {
                 .filter(|r| r.kind == FileRuleKind::Deny)
                 .count(),
             3
+        );
+
+        // Unscoped merge_into_allowlist_base fails closed on AllowOnScope (keeps all 4 denies)
+        let mut unscoped_base =
+            CiPolicy::new_base(deterministic_guid("org-allowlist-2"), "Org Allowlist 2");
+        let unscoped_merge =
+            merge_into_allowlist_base(&mut unscoped_base, &rs_v1, &overrides, now).unwrap();
+        assert_eq!(unscoped_merge.remaining_deny_entries, 4);
+        assert_eq!(
+            unscoped_base
+                .file_rules
+                .iter()
+                .filter(|r| r.kind == FileRuleKind::Deny)
+                .count(),
+            4
         );
     }
 
@@ -1098,5 +1277,77 @@ mod tests {
         ] {
             assert!(apply_tailoring(&rs1, &[bad], now).is_err());
         }
+
+        // Non-Deny rule ID (e.g. allow-all ID_ALLOW_A_1) MUST NOT be removed from file_rules_ref,
+        // while an actual DeniedSigner ID IS removed cleanly.
+        let non_deny_and_signer = vec![
+            TailoringOverride {
+                entry_id: "ID_ALLOW_A_1".into(),
+                action: TailoringAction::Disable,
+                reason: "Attempt to drop allow-all ref".into(),
+                owner: "o".into(),
+                approved_by: Some("a".into()),
+                created_at_unix: now - 10,
+                expires_at_unix: now + 100,
+                ticket_ref: None,
+            },
+            TailoringOverride {
+                entry_id: "ID_SIGNER_DENY_1".into(),
+                action: TailoringAction::Disable,
+                reason: "Disable signer deny".into(),
+                owner: "o".into(),
+                approved_by: Some("a".into()),
+                created_at_unix: now - 10,
+                expires_at_unix: now + 100,
+                ticket_ref: None,
+            },
+            TailoringOverride {
+                entry_id: "ID_DENY_DBG".into(),
+                action: TailoringAction::AllowOnScope {
+                    scope: "dev".into(),
+                },
+                reason: "Expired scoped".into(),
+                owner: "o".into(),
+                approved_by: Some("a".into()),
+                created_at_unix: now - 100,
+                expires_at_unix: now - 1,
+                ticket_ref: None,
+            },
+        ];
+        let (tailored_s, rep_s) = apply_tailoring(&rs1, &non_deny_and_signer, now).unwrap();
+        assert_eq!(rep_s.applied_overrides, vec!["ID_SIGNER_DENY_1"]);
+        assert_eq!(rep_s.expired_overrides, vec!["ID_DENY_DBG"]);
+        assert!(tailored_s.scenarios.iter().any(|sc| {
+            sc.product_signers
+                .file_rules_ref
+                .contains(&"ID_ALLOW_A_1".to_owned())
+        }));
+        assert!(
+            tailored_s
+                .scenarios
+                .iter()
+                .all(|sc| sc.product_signers.denied_signers.is_empty())
+        );
+
+        // Post-merge verification detects missing surviving file deny or missing denied signer
+        let mut base_missing_file = CiPolicy::new_base(deterministic_guid("empty-m"), "Empty");
+        assert!(verify_surviving_denies_present(&rs1.source_policy, &base_missing_file).is_err());
+
+        // Copy file denies but omit denied_signer -> detects missing denied signer
+        base_missing_file.file_rules = rs1.source_policy.file_rules.clone();
+        base_missing_file.scenarios[1]
+            .product_signers
+            .file_rules_ref = rs1.source_policy.scenarios[1]
+            .product_signers
+            .file_rules_ref
+            .clone();
+        let err =
+            verify_surviving_denies_present(&rs1.source_policy, &base_missing_file).unwrap_err();
+        assert!(matches!(err, BlocklistError::MergeFailed(msg) if msg.contains("denied signer")));
+
+        // Full merge with denied signer succeeds post-merge verification
+        let mut base_with_signer = CiPolicy::new_base(deterministic_guid("full-m"), "Full");
+        merge_into_allowlist_base(&mut base_with_signer, &rs1, &[], now).unwrap();
+        assert!(verify_surviving_denies_present(&rs1.source_policy, &base_with_signer).is_ok());
     }
 }
