@@ -4,7 +4,7 @@ use palisade_proto::{
     events::{HostId, TenantId, Timestamp, Uuid7},
     local::{AccessTier, CallerIdentity, Outcome, Request, UnlockOperation},
     pki::{
-        daily_code::{DailyCode, DeviceSecret},
+        daily_code::DeviceSecret,
         unlock::{Operation, UnlockToken},
     },
     policy_bundle::select::Load,
@@ -129,6 +129,7 @@ mod tests {
     use palisade_proto::pki::{
         KeyPurpose, KeyStatus, SignatureAlgorithm, Signer, SoftwareSigner, TrustSet, TrustedKey,
         Validity,
+        daily_code::DailyCode,
         secret_code::{Argon2Params, SecretCodeHash},
         unlock::{Claims, Operations},
     };

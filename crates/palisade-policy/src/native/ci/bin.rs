@@ -2188,5 +2188,27 @@ mod tests {
             expand_app_ids(Some("$(H)$(H)"), &big),
             Err(BinaryError::LimitExceeded("AppIDs"))
         );
+
+        // Oversized prefix, undefined macro literal, unclosed macro, and trailing text.
+        let over_prefix = format!("{}$(D)", "P".repeat(MAX_FIELD_BYTES + 1));
+        assert_eq!(
+            expand_app_ids(Some(&over_prefix), &macros),
+            Err(BinaryError::LimitExceeded("AppIDs"))
+        );
+        let over_unknown = format!("$({})", "U".repeat(MAX_FIELD_BYTES));
+        assert_eq!(
+            expand_app_ids(Some(&over_unknown), &macros),
+            Err(BinaryError::LimitExceeded("AppIDs"))
+        );
+        let over_unclosed = format!("$({}", "O".repeat(MAX_FIELD_BYTES));
+        assert_eq!(
+            expand_app_ids(Some(&over_unclosed), &macros),
+            Err(BinaryError::LimitExceeded("AppIDs"))
+        );
+        let over_tail = format!("$(D){}", "Z".repeat(MAX_FIELD_BYTES));
+        assert_eq!(
+            expand_app_ids(Some(&over_tail), &macros),
+            Err(BinaryError::LimitExceeded("AppIDs"))
+        );
     }
 }

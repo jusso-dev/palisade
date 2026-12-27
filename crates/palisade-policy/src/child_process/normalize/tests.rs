@@ -366,4 +366,12 @@ fn a_folder_called_cmd_does_not_hide_the_program_in_it() {
         assert_eq!(parsed.segments().len(), 1, "line: `{line}`");
         assert_eq!(parsed.segments()[0].image(), image, "line: `{line}`");
     }
+
+    assert_eq!(super::run_switch_end("   "), None);
+    assert!(super::run_switch_end("   cmd /c whoami").is_some());
+    for line in [r#""cmd".exe /c whoami"#, r#"cmd /d"foo"/c whoami"#] {
+        let parsed = parse(line);
+        assert_eq!(parsed.segments().len(), 1, "line: `{line}`");
+        assert_eq!(parsed.segments()[0].image(), "whoami", "line: `{line}`");
+    }
 }

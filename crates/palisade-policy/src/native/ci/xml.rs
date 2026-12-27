@@ -2861,4 +2861,25 @@ mod tests {
             "{issues:?}"
         );
     }
+
+    #[test]
+    fn parse_xml_parses_flat_app_setting_elements() {
+        let xml = format!(
+            "<SiPolicy xmlns=\"{SIPOLICY_XML_NS}\"><VersionEx>1.0.0.0</VersionEx>\
+             <PolicyID>{{11111111-1111-1111-1111-111111111111}}</PolicyID>\
+             <BasePolicyID>{{11111111-1111-1111-1111-111111111111}}</BasePolicyID>\
+             <PlatformID>{{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}}</PlatformID>\
+             <AppSettings>\
+               <AppSetting AppManifest=\"Contoso.App\" Name=\"Mode\" Value=\"Strict\"/>\
+               <AppSetting AppManifest=\"Contoso.App\" Name=\"Flag\"/>\
+             </AppSettings></SiPolicy>"
+        );
+        let parsed = parse_xml(xml.as_bytes()).unwrap();
+        assert_eq!(parsed.app_settings.len(), 2);
+        assert_eq!(parsed.app_settings[0].app_manifest, "Contoso.App");
+        assert_eq!(parsed.app_settings[0].name, "Mode");
+        assert_eq!(parsed.app_settings[0].values, vec!["Strict"]);
+        assert_eq!(parsed.app_settings[1].name, "Flag");
+        assert!(parsed.app_settings[1].values.is_empty());
+    }
 }

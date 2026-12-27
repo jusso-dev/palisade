@@ -255,9 +255,8 @@ pub(crate) fn service_pid_map() -> io::Result<HashMap<u32, String>> {
             }
             // SAFETY: `entry.lpServiceName` points into the live `buf` populated
             // by `EnumServicesStatusExW` with NUL-terminated UTF-16 strings.
-            if let Some(name) =
-                unsafe { wide_ptr_to_string(entry.lpServiceName, MAX_SERVICE_NAME_UNITS) }
-            {
+            let name = unsafe { wide_ptr_to_string(entry.lpServiceName, MAX_SERVICE_NAME_UNITS) };
+            if let Some(name) = name {
                 map.entry(pid)
                     .and_modify(|existing| {
                         existing.push(',');

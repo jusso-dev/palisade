@@ -2701,3 +2701,105 @@ fn correctness_sub_buckets_mixed_scopes_and_distinguishes_single_star_wildcard()
     let rep_dstar = lint_policy(&doc_dstar, &LintConfig::default(), &LintContext::at(now()));
     assert!(has_id(&rep_dstar, "PAL1003"), "{:?}", rep_dstar.diagnostics);
 }
+
+#[test]
+fn security_path_normalisation_folder_allow_risk_and_yaml_suppression_edges() {
+    use super::security::normalize_windows_lint_path;
+
+    // normalize_windows_lint_path edge cases: empty, drive-relative, root-only, traversal clamp.
+    assert_eq!(normalize_windows_lint_path(""), "");
+    assert_eq!(normalize_windows_lint_path("   "), "");
+    assert_eq!(normalize_windows_lint_path(r"C:foo\..\bar"), r"c:bar");
+    assert_eq!(normalize_windows_lint_path(r"C:\"), r"c:\");
+    assert_eq!(normalize_windows_lint_path(r"\\"), r"\\");
+    assert_eq!(
+        normalize_windows_lint_path(r"%WinDir%\..\System32\.\Tasks"),
+        r"%windir%\system32\tasks"
+    );
+    assert_eq!(
+        normalize_windows_lint_path(r"\\fileserver\share\a\..\b"),
+        r"\\fileserver\share\b"
+    );
+
+    // classify_folder_allow_risk edge cases: user-writable, empty, bare filename,
+    // mixed fleet entries (writable, blank path, verified cross-drive exact & child).
+    assert!(matches!(
+        classify_folder_allow_risk(r"C:\Users\alice\*", &[]),
+        Some(FolderAllowRisk::UserWritable(_))
+    ));
+    assert_eq!(classify_folder_allow_risk("", &[]), None);
+    assert_eq!(classify_folder_allow_risk("tool.exe", &[]), None);
+
+    let mixed_fleet = vec![
+        WritablePathEntry {
+            path: String::new(),
+            principal: "Everyone".to_owned(),
+            rights: "WriteData".to_owned(),
+            non_admin_writable: true,
+        },
+        WritablePathEntry {
+            path: String::new(),
+            principal: "BUILTIN\\Administrators".to_owned(),
+            rights: "FullControl".to_owned(),
+            non_admin_writable: false,
+        },
+        WritablePathEntry {
+            path: r"D:\VerifiedApps".to_owned(),
+            principal: "BUILTIN\\Administrators".to_owned(),
+            rights: "FullControl".to_owned(),
+            non_admin_writable: false,
+        },
+    ];
+    assert_eq!(
+        classify_folder_allow_risk(r"C:\VerifiedApps", &mixed_fleet),
+        None
+    );
+    assert_eq!(
+        classify_folder_allow_risk(r"C:\VerifiedApps\Sub\*", &mixed_fleet),
+        None
+    );
+
+    // Non-path-directory/full criterion exercises `is_folder_scope_criterion` false branch.
+    let fname_doc = make_doc(vec![make_set(
+        94,
+        "FilenameOnly",
+        RuleSetKind::Allowlist,
+        vec![make_rule(
+            940,
+            "filename-allow",
+            crit(Field::PathFileName, Operator::Equals, &["tool.exe"]),
+            Action::Allow {},
+        )],
+    )]);
+    let rep_fname = lint_policy(&fname_doc, &LintConfig::default(), &LintContext::at(now()));
+    assert!(!has_id(&rep_fname, "PAL2001"));
+
+    // lint_yaml on comment-only input rejects empty YAML document cleanly.
+    assert!(
+        lint_yaml(
+            "# only a comment\n",
+            &LintConfig::default(),
+            &LintContext::at(now())
+        )
+        .is_err()
+    );
+
+    // extract_yaml_suppressions ignores non-string rule_set/rule IDs and rule codes safely.
+    let weird_yaml = "\
+x-lint-ignore:
+  - rule: 123
+    reason: numeric rule id
+rule_sets:
+  - id: 100
+    x-lint-ignore:
+      - rule: PAL2001
+        reason: numeric set id
+    rules:
+      - id: 200
+        x-lint-ignore:
+          - rule: PAL2001
+            reason: numeric rule id
+";
+    let (_stripped, sups) = extract_yaml_suppressions(weird_yaml);
+    assert!(sups.is_empty());
+}
