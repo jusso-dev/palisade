@@ -285,15 +285,32 @@
     });
   }
 
-  /* Calls the REST endpoint named by an element's data-api-* attributes. */
-  function callApi(el, body) {
-    var path = el.getAttribute("data-api-path") || "";
+  function isSafeSameOriginPath(path) {
     if (
+      typeof path !== "string" ||
+      path.length === 0 ||
       path.charAt(0) !== "/" ||
       path.charAt(1) === "/" ||
       path.charAt(1) === "\\" ||
-      el.getAttribute("aria-busy") === "true"
+      path.indexOf("\\") !== -1 ||
+      /[\x00-\x1f\x7f]/.test(path)
     ) {
+      return false;
+    }
+    var pathPart = path.split(/[?#]/)[0];
+    var segments = pathPart.split("/");
+    for (var i = 0; i < segments.length; i++) {
+      if (/^(?:\.|%2e){1,2}$/i.test(segments[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /* Calls the REST endpoint named by an element's data-api-* attributes. */
+  function callApi(el, body) {
+    var path = el.getAttribute("data-api-path") || "";
+    if (!isSafeSameOriginPath(path) || el.getAttribute("aria-busy") === "true") {
       return;
     }
     var opts = { method: el.getAttribute("data-api-method") || "POST" };
@@ -334,8 +351,13 @@
             } catch (_err) {
               /* Storage may be disabled; the reload still shows the result */
             }
-            if (next && next.charAt(0) === "/" && next.charAt(1) !== "/" && next.charAt(1) !== "\\") {
-              window.location.assign(next.replace("{id}", encodeURIComponent((data && data.id) || "")));
+            if (next && isSafeSameOriginPath(next)) {
+              var target = next.replace("{id}", encodeURIComponent((data && data.id) || ""));
+              if (isSafeSameOriginPath(target)) {
+                window.location.assign(target);
+              } else {
+                window.location.reload();
+              }
             } else {
               window.location.reload();
             }

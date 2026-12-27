@@ -133,84 +133,229 @@ pub fn url_encode(input: &str) -> String {
 
 /// Returns `true` if `name` is a valid, non-event-handler HTML attribute name.
 ///
-/// Any attribute starting with `on` (e.g. `onclick`, `onerror`) or containing
-/// whitespace/quotes/angle brackets is rejected to prevent inline script injection.
+/// Any attribute starting with `on` (e.g. `onclick`, `onerror`), `srcdoc`,
+/// `style`, or containing whitespace/quotes/angle brackets is rejected to
+/// prevent inline script or style injection.
 #[must_use]
 pub fn is_safe_attr_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("on") || lower == "srcdoc" {
+    if lower.starts_with("on") || matches!(lower.as_str(), "srcdoc" | "style") {
         return false;
     }
     name.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':')
 }
 
+/// Returns `true` if any `/`-delimited segment of `path` is a single- or
+/// double-dot segment (literal or `%2e`-encoded, per WHATWG URL rules).
+pub(crate) fn has_dot_segment(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        seg == "."
+            || seg == ".."
+            || seg.eq_ignore_ascii_case("%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+            || seg.eq_ignore_ascii_case("%2e%2e")
+    })
+}
+
+/// Returns `true` if `host` is a strict ASCII LDH (letters, digits, hyphens)
+/// hostname with 1..=63-byte labels separated by `.`, total length <= 253.
+pub(crate) fn is_valid_ldh_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    for label in host.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return false;
+        }
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strips an ASCII `prefix` from `s` case-insensitively without slicing on a
+/// non-UTF-8 character boundary.
+pub(crate) fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        .then(|| &s[prefix.len()..])
+}
+
+/// Validates a concrete `https://` URL with strict LDH host, optional numeric
+/// port, no userinfo (`@`), no backslashes, no whitespace/control chars, and no
+/// dot-segments in the path.
+pub(crate) fn is_valid_https_url(url: &str) -> bool {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains('\\')
+    {
+        return false;
+    }
+    let Some(after_scheme) = strip_ascii_prefix_ignore_case(trimmed, "https://") else {
+        return false;
+    };
+    let (authority, rest) = match after_scheme.find(['/', '?', '#']) {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if !is_valid_ldh_hostname(host) {
+        return false;
+    }
+    if let Some(p) = port
+        && (p.is_empty()
+            || p.len() > 5
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || p.parse::<u16>().ok().is_none_or(|n| n == 0))
+    {
+        return false;
+    }
+    let path_part = rest.split(['?', '#']).next().unwrap_or("");
+    !has_dot_segment(path_part)
+}
+
 /// Validates a URL for console navigation links (`href`) or form `action`.
 ///
 /// Permits relative paths (`/path`, `?query`, `#anchor`), `https://`, and
-/// `mailto:`. Rejects `javascript:`, `data:`, `vbscript:`, `file:`, and
-/// protocol-relative `//` URLs.
+/// `mailto:`. Rejects `javascript:`, `data:`, `vbscript:`, `file:`,
+/// protocol-relative `//` or `/\` URLs, malformed absolute URLs, and
+/// dot-segment path traversal.
 #[must_use]
 pub fn sanitize_href(url: &str) -> Option<&str> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
         return None;
     }
     // Browsers read `\` as `/`, so `/\host` is protocol-relative too.
     if trimmed.starts_with("//") || trimmed.starts_with("/\\") {
         return None;
     }
-    if trimmed.starts_with('/') || trimmed.starts_with('?') || trimmed.starts_with('#') {
+    if trimmed.starts_with('/') {
+        let path_part = trimmed.split(['?', '#']).next().unwrap_or("");
+        if path_part.contains('\\') || has_dot_segment(path_part) {
+            return None;
+        }
         return Some(trimmed);
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("mailto:") {
+    if trimmed.starts_with('?') || trimmed.starts_with('#') {
         return Some(trimmed);
     }
-    None
+    sanitize_markdown_url(trimmed)
 }
 
 /// Validates a URL for restricted Markdown links (`https:` and `mailto:` ONLY per #147).
 #[must_use]
 pub fn sanitize_markdown_url(url: &str) -> Option<&str> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("mailto:") {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if is_valid_https_url(trimmed) {
         return Some(trimmed);
+    }
+    if let Some(after_scheme) = strip_ascii_prefix_ignore_case(trimmed, "mailto:") {
+        let recipient = after_scheme.split(['?', '#']).next().unwrap_or("");
+        if crate::branding::is_valid_email(recipient) {
+            return Some(trimmed);
+        }
     }
     None
 }
 
 /// Validates a static asset source (`src` for stylesheets, scripts, or images).
 ///
-/// Permits relative `/assets/...` paths and `https://` URLs. Rejects `javascript:`,
-/// `file:`, `data:text/html`, and protocol-relative `//` or `/\` URLs.
+/// Permits relative `/assets/...` paths (without `..`, `\`, `?`, `#`, or
+/// whitespace) and `https://` URLs. Rejects arbitrary same-origin routes,
+/// `javascript:`, `file:`, `data:`, and protocol-relative `//` or `/\` URLs.
 #[must_use]
 pub fn sanitize_asset_src(url: &str) -> Option<&str> {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_whitespace) {
         return None;
     }
     if trimmed.starts_with("//") || trimmed.starts_with("/\\") {
         return None;
     }
     if trimmed.starts_with('/') {
+        let rest = trimmed.strip_prefix("/assets/")?;
+        if rest.is_empty()
+            || rest.contains('\\')
+            || rest.contains('?')
+            || rest.contains('#')
+            || rest.contains("..")
+        {
+            return None;
+        }
+        let lower = rest.to_ascii_lowercase();
+        if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+            return None;
+        }
+        if rest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return None;
+        }
         return Some(trimmed);
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") {
+    if is_valid_https_url(trimmed) {
         return Some(trimmed);
     }
     None
+}
+
+/// Validates an HTML `ping` attribute (space-separated list of same-origin
+/// paths or `https://` URLs).
+fn sanitize_ping(value: &str) -> Option<&str> {
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for url in trimmed.split_whitespace() {
+        let safe = sanitize_href(url)?;
+        if !(safe.starts_with('/') || is_valid_https_url(safe)) {
+            return None;
+        }
+    }
+    Some(trimmed)
 }
 
 /// Validates an HTML `srcset` attribute so every candidate URL satisfies
@@ -282,8 +427,9 @@ impl Element {
         }
         let lower = name.to_ascii_lowercase();
         let checked = match lower.as_str() {
-            "href" | "action" | "formaction" => sanitize_href(value),
-            "src" | "poster" => sanitize_asset_src(value),
+            "href" | "xlink:href" | "action" | "formaction" => sanitize_href(value),
+            "ping" => sanitize_ping(value),
+            "src" | "poster" | "data" | "background" => sanitize_asset_src(value),
             "srcset" => sanitize_srcset(value),
             _ => Some(value),
         };
@@ -537,11 +683,231 @@ pub(crate) fn render_restricted_markdown_with_vars(
     Html::join(&blocks)
 }
 
-fn expand_inline_vars(
+/// Returns the variable key if `s` is a single `{key}` placeholder covering the
+/// entire string.
+fn whole_var_key(s: &str) -> Option<&str> {
+    let inner = s.strip_prefix('{')?.strip_suffix('}')?;
+    if inner.starts_with('{') || inner.contains('}') {
+        return None;
+    }
+    let key = inner.trim();
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(key)
+}
+
+/// Trusted whole-target `https://` URL variables allowed unencoded as an entire
+/// link target.
+fn is_trusted_url_var(key: &str) -> bool {
+    matches!(key, "brand.support_url" | "request.url")
+}
+
+/// Trusted email address variables allowed as a `mailto:` recipient after
+/// strict email validation.
+fn is_trusted_email_var(key: &str) -> bool {
+    matches!(key, "brand.support_email" | "user.upn")
+}
+
+/// Returns `true` if `template` is a whole-target trusted URL placeholder
+/// (such as `{brand.support_url}`).
+pub(crate) fn is_trusted_url_placeholder(template: &str) -> bool {
+    whole_var_key(template.trim()).is_some_and(is_trusted_url_var)
+}
+
+/// Finds the first byte offset of any delimiter in `delims` outside `{...}`
+/// placeholders.
+fn find_outside_braces(s: &str, delims: &[u8]) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_brace = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' if !in_brace => in_brace = true,
+            b'}' if in_brace => in_brace = false,
+            b if !in_brace && delims.contains(&b) => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Expands `{var}` placeholders in `input`, transforming every resolved value
+/// via `transform`. Returns `None` if `transform` rejects a value.
+fn expand_vars_checked(
     input: &str,
     resolve_var: Option<&dyn Fn(&str) -> String>,
-    url_mode: bool,
-) -> String {
+    mut transform: impl FnMut(&str, &str) -> Option<String>,
+) -> Option<String> {
+    let Some(resolver) = resolve_var else {
+        return Some(input.to_owned());
+    };
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let rest = &input[i..];
+        if let Some(after) = rest.strip_prefix('{')
+            && !after.starts_with('{')
+        {
+            let Some(end) = after.find('}') else {
+                out.push_str(rest);
+                break;
+            };
+            let key = after[..end].trim();
+            if !key.is_empty() && !key.contains(char::is_whitespace) {
+                let val = resolver(key);
+                let safe = transform(key, &val)?;
+                out.push_str(&safe);
+                i += 1 + end + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Expands a URL template (`https://` or `mailto:`, or a whole-target trusted
+/// URL variable such as `{brand.support_url}`) with context-aware encoding and
+/// validation:
+/// - Whole-target trusted URL variables (`{brand.support_url}`, `{request.url}`)
+///   are allowed unencoded only when the resolved value is a valid `https://` URL.
+/// - `https://` host variables must satisfy strict ASCII LDH hostname rules;
+///   port variables must be numeric `1..=65535`; path, query, and fragment
+///   variables are percent-encoded (`url_encode`), and dot-segments are rejected.
+/// - `mailto:` recipient addresses must satisfy strict email validation (no `?`,
+///   `&`, `#`, `,`, `;`, whitespace, or control chars); query/fragment variables
+///   are percent-encoded.
+pub(crate) fn expand_url_template(
+    template: &str,
+    resolve_var: Option<&dyn Fn(&str) -> String>,
+) -> Option<String> {
+    if template.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let trimmed = template.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    // Whole-target trusted URL placeholder (e.g. `{brand.support_url}`).
+    if let Some(key) = whole_var_key(trimmed) {
+        if !is_trusted_url_var(key) {
+            return None;
+        }
+        let resolver = resolve_var?;
+        let resolved = resolver(key);
+        if is_valid_https_url(&resolved) {
+            return Some(resolved.trim().to_owned());
+        }
+        return None;
+    }
+
+    // `mailto:` template.
+    if let Some(after_scheme) = strip_ascii_prefix_ignore_case(trimmed, "mailto:") {
+        if after_scheme.is_empty() {
+            return None;
+        }
+        let (to_tpl, rest_tpl) = match find_outside_braces(after_scheme, b"?#") {
+            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+            None => (after_scheme, ""),
+        };
+        if to_tpl.is_empty() {
+            return None;
+        }
+        let to = if let Some(key) = whole_var_key(to_tpl) {
+            let resolver = resolve_var?;
+            if !is_trusted_email_var(key) {
+                return None;
+            }
+            let val = resolver(key);
+            if !crate::branding::is_valid_email(&val) {
+                return None;
+            }
+            val.trim().to_owned()
+        } else {
+            let expanded =
+                expand_vars_checked(to_tpl, resolve_var, |_, val| Some(url_encode(val)))?;
+            if !crate::branding::is_valid_email(&expanded) {
+                return None;
+            }
+            expanded
+        };
+        let rest = expand_vars_checked(rest_tpl, resolve_var, |_, val| Some(url_encode(val)))?;
+        let full = format!("mailto:{to}{rest}");
+        return sanitize_markdown_url(&full).map(str::to_owned);
+    }
+
+    // `https://` template.
+    if let Some(after_scheme) = strip_ascii_prefix_ignore_case(trimmed, "https://") {
+        if after_scheme.is_empty() {
+            return None;
+        }
+        let (authority_tpl, rest_tpl) = match find_outside_braces(after_scheme, b"/?#") {
+            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+            None => (after_scheme, ""),
+        };
+        if authority_tpl.is_empty() || find_outside_braces(authority_tpl, b"@\\").is_some() {
+            return None;
+        }
+        let (host_tpl, port_tpl) = match find_outside_braces(authority_tpl, b":") {
+            Some(idx) => {
+                let p = &authority_tpl[idx + 1..];
+                if find_outside_braces(p, b":").is_some() {
+                    return None;
+                }
+                (&authority_tpl[..idx], Some(p))
+            }
+            None => (authority_tpl, None),
+        };
+        let host = expand_vars_checked(host_tpl, resolve_var, |_, val| {
+            is_valid_ldh_hostname(val).then(|| val.to_owned())
+        })?;
+        if !is_valid_ldh_hostname(&host) {
+            return None;
+        }
+        let port_suffix = if let Some(pt) = port_tpl {
+            let expanded = expand_vars_checked(pt, resolve_var, |_, val| {
+                (!val.is_empty() && val.bytes().all(|b| b.is_ascii_digit())).then(|| val.to_owned())
+            })?;
+            if expanded.is_empty()
+                || expanded.len() > 5
+                || !expanded.bytes().all(|b| b.is_ascii_digit())
+                || expanded.parse::<u16>().ok().is_none_or(|n| n == 0)
+            {
+                return None;
+            }
+            format!(":{expanded}")
+        } else {
+            String::new()
+        };
+
+        let (path_tpl, qf_tpl) = match find_outside_braces(rest_tpl, b"?#") {
+            Some(idx) => (&rest_tpl[..idx], &rest_tpl[idx..]),
+            None => (rest_tpl, ""),
+        };
+        if path_tpl.contains('\\') {
+            return None;
+        }
+        let path = expand_vars_checked(path_tpl, resolve_var, |_, val| Some(url_encode(val)))?;
+        if has_dot_segment(&path) {
+            return None;
+        }
+        let qf = expand_vars_checked(qf_tpl, resolve_var, |_, val| Some(url_encode(val)))?;
+        let full = format!("https://{host}{port_suffix}{path}{qf}");
+        return sanitize_markdown_url(&full).map(str::to_owned);
+    }
+
+    None
+}
+
+fn expand_inline_vars(input: &str, resolve_var: Option<&dyn Fn(&str) -> String>) -> String {
     let Some(resolver) = resolve_var else {
         return input.to_owned();
     };
@@ -551,16 +917,14 @@ fn expand_inline_vars(
         let rest = &input[i..];
         if let Some(after) = rest.strip_prefix('{')
             && !after.starts_with('{')
-            && let Some(end) = after.find('}')
         {
+            let Some(end) = after.find('}') else {
+                out.push_str(rest);
+                break;
+            };
             let key = after[..end].trim();
             if !key.is_empty() && !key.contains(char::is_whitespace) {
-                let val = resolver(key);
-                if url_mode && (out.contains('?') || out.contains('#')) {
-                    out.push_str(&url_encode(&val));
-                } else {
-                    out.push_str(&val);
-                }
+                out.push_str(&resolver(key));
                 i += 1 + end + 1;
                 continue;
             }
@@ -587,7 +951,7 @@ fn render_inline_markdown(line: &str, resolve_var: Option<&dyn Fn(&str) -> Strin
         if let Some(after) = rest.strip_prefix('`')
             && let Some(end) = after.find('`')
         {
-            let code_text = expand_inline_vars(&after[..end], resolve_var, false);
+            let code_text = expand_inline_vars(&after[..end], resolve_var);
             out.push(&el("code").class("mono bidi-ltr").text(&code_text).build());
             i += 1 + end + 1;
             continue;
@@ -614,7 +978,7 @@ fn render_inline_markdown(line: &str, resolve_var: Option<&dyn Fn(&str) -> Strin
             && let Some(end) = after.find('*')
             && end > 0
         {
-            let inner = expand_inline_vars(&after[..end], resolve_var, false);
+            let inner = expand_inline_vars(&after[..end], resolve_var);
             out.push(&el("em").text(&inner).build());
             i += 1 + end + 1;
             continue;
@@ -624,16 +988,15 @@ fn render_inline_markdown(line: &str, resolve_var: Option<&dyn Fn(&str) -> Strin
         if rest.starts_with('[')
             && let Some((raw_label, raw_url, consumed)) = parse_markdown_link(rest)
         {
-            let label = expand_inline_vars(raw_label, resolve_var, false);
-            let url = expand_inline_vars(raw_url, resolve_var, true);
-            if let Some(safe_url) = sanitize_markdown_url(&url) {
-                let mut anchor = el("a").attr("href", safe_url).text(&label);
+            let label = expand_inline_vars(raw_label, resolve_var);
+            if let Some(safe_url) = expand_url_template(raw_url, resolve_var) {
+                let mut anchor = el("a").attr("href", &safe_url).text(&label);
                 if safe_url.to_ascii_lowercase().starts_with("https://") {
                     anchor = anchor.attr("rel", "noopener noreferrer");
                 }
                 out.push(&anchor.build());
             } else {
-                // Disallowed scheme: render label as plain text, drop URL.
+                // Disallowed scheme or invalid URL template: render label as plain text, drop URL.
                 out.push_text(&label);
             }
             i += consumed;

@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{Html, bidi_ltr_code, el};
+use crate::html::{Html, bidi_ltr_code, el, url_encode};
 use crate::shell::{ConsoleContext, render_app_shell, render_badge};
 
 /// An enrolled `osqueryd` node.
@@ -306,7 +306,7 @@ fn render_recent(view: &OsqueryView) -> Html {
                 .elem(
                     el("td").elem(
                         el("a")
-                            .attr("href", &format!("/osquery?query={}", q.id))
+                            .attr("href", &format!("/osquery?query={}", url_encode(&q.id)))
                             .text(&q.name),
                     ),
                 )

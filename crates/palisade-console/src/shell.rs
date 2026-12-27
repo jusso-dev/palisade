@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::assets::AssetRegistry;
 use crate::branding::{BrandingConfig, parse_hex_color};
-use crate::html::{Element, Html, el, render_svg_matrix, url_encode};
+use crate::html::{
+    Element, Html, el, has_dot_segment, render_svg_matrix, sanitize_asset_src, sanitize_href,
+    url_encode,
+};
 use crate::i18n::{LocaleCatalogue, TextDirection, normalize_locale, text_direction_for_locale};
 
 /// Visual theme preference for the console UI (#136, #148).
@@ -919,6 +922,7 @@ fn render_html_head(ctx: &ConsoleContext, title: &str) -> Html {
             ctx.branding
                 .favicon_uri
                 .as_deref()
+                .and_then(sanitize_asset_src)
                 .map(|fav| el("link").attr("rel", "icon").attr("href", fav).build()),
         );
 
@@ -953,7 +957,13 @@ fn render_sidebar(ctx: &ConsoleContext) -> Html {
             .branding
             .console_logo_uri
             .as_deref()
-            .or(ctx.branding.logo_uri.as_deref())
+            .and_then(sanitize_asset_src)
+            .or_else(|| {
+                ctx.branding
+                    .logo_uri
+                    .as_deref()
+                    .and_then(sanitize_asset_src)
+            })
     {
         brand_box = brand_box.elem(
             el("img")
@@ -1334,6 +1344,36 @@ pub fn render_api_button(
     render_api_button_to(ctx, required_perm, action, "")
 }
 
+/// Validates a `data-api-path` target for [`api_form`] and [`render_api_button_to`].
+///
+/// Permits `/api/...` management paths (and the console rule-creation endpoint
+/// `/policies/<id>/rules`) while rejecting `..` dot-segments, backslashes,
+/// query/fragment delimiters, whitespace, and control characters.
+#[must_use]
+pub fn sanitize_api_path(path: &str) -> Option<&str> {
+    if path.is_empty()
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || path.chars().any(char::is_whitespace)
+        || path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains("//")
+        || has_dot_segment(path)
+    {
+        return None;
+    }
+    let is_api = path.starts_with("/api/") && path.len() > "/api/".len();
+    let is_policy_rules = path
+        .strip_prefix("/policies/")
+        .and_then(|rest| rest.strip_suffix("/rules"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+    if is_api || is_policy_rules {
+        Some(path)
+    } else {
+        None
+    }
+}
+
 /// As [`render_api_button`], for an action after which the current page is
 /// gone: `next` is the page to go to instead, or `""`.
 #[must_use]
@@ -1346,14 +1386,17 @@ pub fn render_api_button_to(
     if !ctx.can(required_perm) {
         return None;
     }
+    let safe_path = sanitize_api_path(action.path)?;
     let mut btn = el("button")
         .class(action.class)
         .attr("type", "button")
         .attr("data-api-method", action.method)
-        .attr("data-api-path", action.path)
+        .attr("data-api-path", safe_path)
         .attr("data-api-done", action.done);
-    if !next.is_empty() {
-        btn = btn.attr("data-api-next", next);
+    if !next.is_empty()
+        && let Some(safe_next) = sanitize_href(next).filter(|n| n.starts_with('/'))
+    {
+        btn = btn.attr("data-api-next", safe_next);
     }
     if !action.body.is_empty() {
         btn = btn.attr("data-api-body", action.body);
@@ -1381,12 +1424,15 @@ pub fn action_tone(action: &str) -> &'static str {
 /// Dots in field names nest objects.
 #[must_use]
 pub fn api_form(method: &str, path: &str, done: &str) -> Element {
-    el("form")
+    let mut form = el("form")
         .class("form-grid")
         .attr("method", "post")
         .attr("data-api-method", method)
-        .attr("data-api-path", path)
-        .attr("data-api-done", done)
+        .attr("data-api-done", done);
+    if let Some(safe_path) = sanitize_api_path(path) {
+        form = form.attr("data-api-path", safe_path);
+    }
+    form
 }
 
 /// Renders a labelled text input for an [`api_form`].

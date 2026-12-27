@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{Html, bidi_ltr_code, el};
+use crate::html::{Html, bidi_ltr_code, el, url_encode};
 use crate::shell::{
     ApiAction, ConsoleContext, render_api_button, render_app_shell, render_badge, render_empty_row,
     render_pql_bar, render_query_error,
@@ -149,7 +149,7 @@ pub fn render_files_list_page(
                 .elem(
                     el("td").elem(
                         el("a")
-                            .attr("href", &format!("/files/{}", f.sha256))
+                            .attr("href", &format!("/files/{}", url_encode(&f.sha256)))
                             .text(&f.name),
                     ),
                 )

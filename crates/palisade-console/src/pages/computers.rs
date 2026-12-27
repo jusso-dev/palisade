@@ -128,7 +128,7 @@ pub fn render_computers_list_page(ctx: &ConsoleContext, view: &ComputersListView
                 .elem(
                     el("td").class("nowrap").elem(
                         el("a")
-                            .attr("href", &format!("/computers/{}", row.id))
+                            .attr("href", &format!("/computers/{}", url_encode(&row.id)))
                             .text(&row.name),
                     ),
                 )
@@ -394,7 +394,7 @@ fn unlock_section(id: &str) -> Html {
         .elem(
             api_form(
                 "POST",
-                &format!("/api/v1/computers/{id}/unlock-token"),
+                &format!("/api/v1/computers/{}/unlock-token", url_encode(id)),
                 "Token created",
             )
             .attr("data-api-result", "unlock-token")
@@ -606,7 +606,7 @@ fn device_section(ctx: &ConsoleContext, id: &str, d: &DeviceFacts) -> Html {
 /// Renders the Computer Detail page with all 8 tabs (#137).
 #[must_use]
 pub fn render_computer_detail_page(ctx: &ConsoleContext, view: &ComputerDetailView) -> Html {
-    let base = format!("/computers/{}", view.computer.id);
+    let base = format!("/computers/{}", url_encode(&view.computer.id));
     let mut tabs = el("nav").class("tabs").attr("role", "tablist");
     for &(tab, slug, label) in ComputerDetailTab::ALL {
         // Neither is kept for an enrolled computer yet.
@@ -861,7 +861,7 @@ pub fn render_groups_and_assignment_page(
                 .elem(
                     el("td").text(&indent).elem(
                         el("a")
-                            .attr("href", &format!("/computers/groups/{}", g.id))
+                            .attr("href", &format!("/computers/groups/{}", url_encode(&g.id)))
                             .text(&g.name),
                     ),
                 )
@@ -1050,7 +1050,7 @@ fn group_policy_table(view: &GroupDetailView) -> Element {
                 .elem(
                     el("td").elem(
                         el("a")
-                            .attr("href", &format!("/policies/{}", p.id))
+                            .attr("href", &format!("/policies/{}", url_encode(&p.id)))
                             .text(&p.name),
                     ),
                 )
@@ -1084,10 +1084,23 @@ fn group_policy_table(view: &GroupDetailView) -> Element {
     )
 }
 
+fn escape_pql_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Renders one group: what its computers run, and the form that changes it.
 #[must_use]
 pub fn render_group_detail_page(ctx: &ConsoleContext, view: &GroupDetailView) -> Html {
-    let path = format!("/api/v1/groups/{}", view.id);
+    let encoded_id = url_encode(&view.id);
+    let path = format!("/api/v1/groups/{encoded_id}");
     let inherited = (view.effective_mode != view.mode).then(|| {
         format!(
             " from a group above this one; this group is set to {}",
@@ -1107,13 +1120,19 @@ pub fn render_group_detail_page(ctx: &ConsoleContext, view: &GroupDetailView) ->
                 .elem(
                     el("a")
                         .class("btn")
-                        .attr("href", &format!("/computers?q=group+%3D+%22{}%22", view.id))
+                        .attr(
+                            "href",
+                            &crate::pages::reports::computers_query_href(&format!(
+                                "group = \"{}\"",
+                                escape_pql_string(&view.id)
+                            )),
+                        )
                         .text("Show computers"),
                 )
                 .opt_child(ctx.can("group.manage_enrolment_key").then(|| {
                     el("a")
                         .class("btn")
-                        .attr("href", &format!("/computers/enrolment?group={}", view.id))
+                        .attr("href", &format!("/computers/enrolment?group={encoded_id}"))
                         .text("Enrol computers")
                         .build()
                 }))
@@ -1385,7 +1404,10 @@ pub fn render_enrolment_page(ctx: &ConsoleContext, view: &EnrolmentView) -> Html
                                         label: "Revoke",
                                         class: "btn btn-danger-quiet",
                                         method: "DELETE",
-                                        path: &format!("/api/v1/enrolment-codes/{}", c.hash),
+                                        path: &format!(
+                                            "/api/v1/enrolment-codes/{}",
+                                            url_encode(&c.hash)
+                                        ),
                                         body: "",
                                         reason_field: None,
                                         consequence: "No more computers can enrol with this code. Computers that did stay enrolled.",
