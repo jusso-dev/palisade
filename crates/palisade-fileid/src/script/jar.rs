@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -14,11 +14,12 @@ use serde::Serialize;
 
 use crate::authenticode::asn1::{self, ObjectId, Reader, Tlv, oid, read_oid, read_small_uint, tag};
 use crate::authenticode::crypto::{self, Scheme, Verified};
+use crate::authenticode::eku;
 use crate::authenticode::pkcs7::{self, DigestId};
 use crate::authenticode::{
-    CertSummary, DigestAlgorithm, SignatureAlgorithm, SignatureError, SignerIdentifier,
+    CertSummary, DigestAlgorithm, KeyUsage, SignatureAlgorithm, SignatureError, SignerIdentifier,
 };
-use crate::hash::{AlgorithmSet, HashAlgorithm, hash_bytes};
+use crate::hash::{AlgorithmSet, HashAlgorithm, MultiHasher, hash_bytes};
 use crate::package::zip::{Archive, ZipError};
 
 /// Default maximum JAR size read for signature verification (64 MiB).
@@ -27,6 +28,8 @@ pub const DEFAULT_MAX_JAR_SIZE: u64 = 64 * 1024 * 1024;
 pub const MAX_JAR_SIGNERS: usize = 16;
 /// Maximum size of a single `.SF` or signature block file (4 MiB).
 pub const MAX_SIG_MEMBER_SIZE: u64 = 4 * 1024 * 1024;
+/// Maximum cumulative uncompressed bytes hashed across all entries in a single JAR (256 MiB).
+pub const MAX_JAR_UNCOMPRESSED_TOTAL: u64 = 256 * 1024 * 1024;
 
 /// Options for [`verify_jar`] and [`verify_jar_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +228,16 @@ pub fn verify_jar(data: &[u8], options: &JarOptions) -> JarSignatureReport {
         }
     };
 
-    let manifest_sections = parse_manifest_sections(&manifest_bytes);
+    let Some(manifest_sections) = parse_manifest_sections(&manifest_bytes) else {
+        return JarSignatureReport {
+            size,
+            signing_state: JarSigningState::DigestMismatch,
+            signers: Vec::new(),
+            warnings: vec![
+                "META-INF/MANIFEST.MF contains invalid UTF-8 or duplicate entry names".to_owned(),
+            ],
+        };
+    };
 
     let mut signers = Vec::with_capacity(blocks.len());
     for (block_name, sf_name) in blocks {
@@ -421,6 +433,19 @@ fn verify_one_signer(
         signer.status = JarSignerStatus::Invalid(JarInvalidReason::MissingSignerCertificate);
         return signer;
     };
+    if let Some(leaf) = &signer.signer_cert
+        && (!leaf.permits_eku(&eku::CODE_SIGNING.id())
+            || leaf
+                .key_usage
+                .is_some_and(|ku| !ku.contains(KeyUsage::DIGITAL_SIGNATURE)))
+    {
+        signer.warnings.push(
+            "signing certificate does not permit code signing or digitalSignature key usage"
+                .to_owned(),
+        );
+        signer.status = JarSignerStatus::Invalid(JarInvalidReason::InvalidSignature);
+        return signer;
+    }
 
     // Determine message to verify: either DER SET OF signedAttrs (after verifying
     // messageDigest == H(sf_bytes)) or sf_bytes directly when signedAttrs is absent.
@@ -485,7 +510,13 @@ fn verify_one_signer(
     }
 
     // Verify .SF manifest digest header against META-INF/MANIFEST.MF.
-    let sf_sections = parse_manifest_sections(&sf_bytes);
+    let Some(sf_sections) = parse_manifest_sections(&sf_bytes) else {
+        signer
+            .warnings
+            .push("signature file (.SF) contains invalid UTF-8 or duplicate entries".to_owned());
+        signer.status = JarSignerStatus::DigestMismatch;
+        return signer;
+    };
     let manifest_ok = verify_sf_against_manifest(&sf_sections, manifest_bytes, manifest_sections);
     signer.manifest_digest_ok = manifest_ok;
     if !manifest_ok {
@@ -623,12 +654,36 @@ fn extract_message_digest_from_attrs<'a>(
 ) -> Result<Option<&'a [u8]>, SignatureError> {
     let mut r = attrs.reader();
     let mut md = None;
+    let mut saw_content_type = false;
     while !r.is_empty() {
         let (attr_type, values) = pkcs7::read_attribute(&mut r)?;
         if attr_type == oid::MESSAGE_DIGEST {
+            if md.is_some() {
+                return Err(SignatureError::DuplicateAttribute(ObjectId::from_der(
+                    attr_type,
+                )));
+            }
             let v = pkcs7::single_value(attr_type, &values)?.expect(tag::OCTET_STRING)?;
             md = Some(v.content);
+        } else if attr_type == oid::CONTENT_TYPE {
+            if saw_content_type {
+                return Err(SignatureError::DuplicateAttribute(ObjectId::from_der(
+                    attr_type,
+                )));
+            }
+            let v = pkcs7::single_value(attr_type, &values)?.expect(tag::OID)?;
+            if v.content != oid::DATA {
+                return Err(SignatureError::ContentTypeMismatch(ObjectId::from_der(
+                    v.content,
+                )));
+            }
+            saw_content_type = true;
         }
+    }
+    if !saw_content_type {
+        return Err(SignatureError::MissingAttribute(ObjectId::from_der(
+            oid::CONTENT_TYPE,
+        )));
     }
     Ok(md)
 }
@@ -639,13 +694,14 @@ struct ManifestSections {
     entries: Vec<(String, BTreeMap<String, String>, Vec<u8>)>,
 }
 
-fn parse_manifest_sections(bytes: &[u8]) -> ManifestSections {
-    let text = String::from_utf8_lossy(bytes);
+fn parse_manifest_sections(bytes: &[u8]) -> Option<ManifestSections> {
     let mut main_headers = BTreeMap::new();
     let mut main_raw = Vec::new();
     let mut entries = Vec::new();
+    let mut seen_names = BTreeSet::new();
 
     // Split into raw sections separated by blank lines while preserving raw bytes per section.
+    // Decode each raw slice independently as strict UTF-8 so byte offsets never drift.
     let mut offset = 0usize;
     let mut first = true;
     while offset < bytes.len() {
@@ -661,14 +717,17 @@ fn parse_manifest_sections(bytes: &[u8]) -> ManifestSections {
                 break;
             }
         }
-        let section_bytes = bytes.get(start..end).unwrap_or_default();
-        let section_str = text.get(start..end.min(text.len())).unwrap_or_default();
+        let section_bytes = bytes.get(start..end)?;
+        let section_str = std::str::from_utf8(section_bytes).ok()?;
         let headers = parse_headers(section_str);
         if first {
             first = false;
             main_headers = headers;
             main_raw = section_bytes.to_vec();
         } else if let Some(name) = headers.get("name").cloned() {
+            if !seen_names.insert(name.clone()) {
+                return None;
+            }
             entries.push((name, headers, section_bytes.to_vec()));
         }
         offset = end;
@@ -686,11 +745,11 @@ fn parse_manifest_sections(bytes: &[u8]) -> ManifestSections {
         }
     }
 
-    ManifestSections {
+    Some(ManifestSections {
         main_headers,
         main_raw,
         entries,
-    }
+    })
 }
 
 fn find_line_end(bytes: &[u8], start: usize) -> usize {
@@ -740,6 +799,15 @@ fn parse_headers(section: &str) -> BTreeMap<String, String> {
     map
 }
 
+const ENTRY_DIGEST_HEADERS: &[(&str, HashAlgorithm)] = &[
+    ("sha-256-digest", HashAlgorithm::Sha256),
+    ("sha256-digest", HashAlgorithm::Sha256),
+    ("sha-384-digest", HashAlgorithm::Sha384),
+    ("sha-512-digest", HashAlgorithm::Sha512),
+    ("sha-1-digest", HashAlgorithm::Sha1),
+    ("sha1-digest", HashAlgorithm::Sha1),
+];
+
 fn verify_sf_against_manifest(
     sf: &ManifestSections,
     manifest_bytes: &[u8],
@@ -767,7 +835,9 @@ fn verify_sf_against_manifest(
         return true;
     }
 
-    // Fallback: verify *-Digest-Manifest-Main-Attributes when whole-manifest digest is absent.
+    // Fallback when whole-manifest digest is absent: verify BOTH
+    // `*-Digest-Manifest-Main-Attributes` AND every per-section entry digest in
+    // `.SF` against the corresponding raw section in `MANIFEST.MF`.
     const MAIN_ATTR_HEADERS: &[(&str, HashAlgorithm)] = &[
         (
             "sha-256-digest-manifest-main-attributes",
@@ -792,49 +862,124 @@ fn verify_sf_against_manifest(
             }
         }
     }
-    checked_any
+    if !checked_any {
+        return false;
+    }
+
+    let sf_by_name: BTreeMap<&str, &BTreeMap<String, String>> = sf
+        .entries
+        .iter()
+        .map(|(name, headers, _)| (name.as_str(), headers))
+        .collect();
+    for (name, _, raw_section) in &manifest.entries {
+        let Some(sf_headers) = sf_by_name.get(name.as_str()) else {
+            return false;
+        };
+        let mut section_checked = false;
+        for &(hdr, alg) in ENTRY_DIGEST_HEADERS {
+            if let Some(expected_b64) = sf_headers.get(hdr) {
+                section_checked = true;
+                if !digest_matches_b64(raw_section, alg, expected_b64) {
+                    return false;
+                }
+            }
+        }
+        if !section_checked {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` for JAR signing-related files directly under `META-INF/`
+/// (which cannot self-digest) and directory entries.
+fn is_signing_related_or_dir(name: &str) -> bool {
+    if name.ends_with('/') {
+        return true;
+    }
+    let Some(rest) = strip_meta_inf_prefix(name) else {
+        return false;
+    };
+    if rest.contains('/') {
+        return false;
+    }
+    if rest.eq_ignore_ascii_case("MANIFEST.MF") {
+        return true;
+    }
+    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("SIG-") {
+        return true;
+    }
+    if let Some((base, ext)) = rest.rsplit_once('.')
+        && !base.is_empty()
+    {
+        return ext.eq_ignore_ascii_case("SF")
+            || ext.eq_ignore_ascii_case("RSA")
+            || ext.eq_ignore_ascii_case("EC")
+            || ext.eq_ignore_ascii_case("DSA");
+    }
+    false
 }
 
 fn verify_manifest_entries(
     archive: &Archive<'_>,
     manifest: &ManifestSections,
 ) -> (usize, Vec<String>) {
-    const ENTRY_DIGEST_HEADERS: &[(&str, HashAlgorithm)] = &[
-        ("sha-256-digest", HashAlgorithm::Sha256),
-        ("sha256-digest", HashAlgorithm::Sha256),
-        ("sha-384-digest", HashAlgorithm::Sha384),
-        ("sha-512-digest", HashAlgorithm::Sha512),
-        ("sha-1-digest", HashAlgorithm::Sha1),
-        ("sha1-digest", HashAlgorithm::Sha1),
-    ];
-
     let mut checked = 0usize;
     let mut failed = Vec::new();
+    let mut covered = BTreeSet::new();
+    let mut total_uncompressed = 0_u64;
 
     for (name, headers, _) in &manifest.entries {
         let mut entry_digests = Vec::new();
+        let mut alg_set = AlgorithmSet::EMPTY;
         for &(hdr, alg) in ENTRY_DIGEST_HEADERS {
             if let Some(val) = headers.get(hdr) {
                 entry_digests.push((alg, val.as_str()));
+                alg_set.insert(alg);
             }
         }
         if entry_digests.is_empty() {
             continue;
         }
         checked += 1;
+        covered.insert(name.as_str());
         let Some(member) = archive.members.iter().find(|m| m.name == *name) else {
             failed.push(name.clone());
             continue;
         };
-        let Ok(bytes) = archive.read(member) else {
+        let next_total = total_uncompressed.saturating_add(member.size);
+        if next_total > MAX_JAR_UNCOMPRESSED_TOTAL {
             failed.push(name.clone());
             continue;
-        };
-        let all_ok = entry_digests
-            .iter()
-            .all(|(alg, b64)| digest_matches_b64(&bytes, *alg, b64));
+        }
+        total_uncompressed = next_total;
+        let mut hasher = MultiHasher::new(alg_set);
+        if archive
+            .stream(member, |chunk| hasher.update(chunk))
+            .is_err()
+        {
+            failed.push(name.clone());
+            continue;
+        }
+        let hashes = hasher.finalize();
+        let all_ok = entry_digests.iter().all(|(alg, b64)| {
+            let Some(expected) = super::decode_base64(b64.trim().as_bytes()) else {
+                return false;
+            };
+            hashes
+                .get(*alg)
+                .is_some_and(|actual| actual.as_bytes() == expected.as_slice())
+        });
         if !all_ok {
             failed.push(name.clone());
+        }
+    }
+
+    // Every non-directory archive member outside signing-related META-INF files
+    // MUST be covered by a verified digest in META-INF/MANIFEST.MF.
+    for member in &archive.members {
+        if !is_signing_related_or_dir(&member.name) && !covered.contains(member.name.as_str()) {
+            failed.push(member.name.clone());
         }
     }
 
@@ -1201,5 +1346,121 @@ mod tests {
             bad.signing_state,
             JarSigningState::Invalid(JarInvalidReason::Zip(_))
         ));
+    }
+
+    #[test]
+    fn rejects_unsigned_injected_entries_duplicate_zip_members_and_main_attrs_only_sf() {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let (cert, issuer, serial) = build_self_signed_ec_cert(&key, "Test JAR Signer");
+
+        let class_bytes = b"\xCA\xFE\xBA\xBEgood-bytecode";
+        let class_digest = hash_bytes(class_bytes, AlgorithmSet::SHA256)
+            .get(HashAlgorithm::Sha256)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let main_section = "Manifest-Version: 1.0\r\nCreated-By: test\r\n\r\n";
+        let entry_section = format!(
+            "Name: app/Main.class\r\nSHA-256-Digest: {}\r\n\r\n",
+            b64_encode(&class_digest)
+        );
+        let manifest = format!("{main_section}{entry_section}");
+        let manifest_digest = hash_bytes(manifest.as_bytes(), AlgorithmSet::SHA256)
+            .get(HashAlgorithm::Sha256)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let sf = format!(
+            "Signature-Version: 1.0\r\nSHA-256-Digest-Manifest: {}\r\n\r\n",
+            b64_encode(&manifest_digest)
+        );
+        let pkcs7 = build_detached_pkcs7(&key, &cert, &issuer, &serial, sf.as_bytes(), true);
+
+        // 1. Injected unsigned file outside META-INF must fail with DigestMismatch.
+        let injected = build_zip(&[
+            ("META-INF/MANIFEST.MF", manifest.as_bytes()),
+            ("META-INF/CERT.SF", sf.as_bytes()),
+            ("META-INF/CERT.EC", &pkcs7),
+            ("app/Main.class", class_bytes),
+            ("app/Evil.class", b"\xCA\xFE\xBA\xBEevil"),
+        ]);
+        let r_inj = verify_jar(&injected, &JarOptions::default());
+        assert_eq!(r_inj.signing_state, JarSigningState::DigestMismatch);
+        assert_eq!(
+            r_inj.signers[0].entries_failed,
+            vec!["app/Evil.class".to_owned()]
+        );
+
+        // 2. Duplicate ZIP entries (polyglot attack) must fail ZIP validation.
+        let dup_zip = build_zip(&[
+            ("META-INF/MANIFEST.MF", manifest.as_bytes()),
+            ("META-INF/CERT.SF", sf.as_bytes()),
+            ("META-INF/CERT.EC", &pkcs7),
+            ("app/Main.class", class_bytes),
+            ("app/Main.class", b"\xCA\xFE\xBA\xBEevil-second"),
+        ]);
+        let r_dup = verify_jar(&dup_zip, &JarOptions::default());
+        assert!(matches!(
+            r_dup.signing_state,
+            JarSigningState::Invalid(JarInvalidReason::Zip(_))
+        ));
+
+        // 3. `.SF` with ONLY `*-Digest-Manifest-Main-Attributes` (no per-section digest)
+        //    must be rejected; adding the matching per-section `.SF` digest passes.
+        let main_digest = hash_bytes(main_section.as_bytes(), AlgorithmSet::SHA256)
+            .get(HashAlgorithm::Sha256)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let sf_main_only = format!(
+            "Signature-Version: 1.0\r\nSHA-256-Digest-Manifest-Main-Attributes: {}\r\n\r\n",
+            b64_encode(&main_digest)
+        );
+        let pkcs7_main_only =
+            build_detached_pkcs7(&key, &cert, &issuer, &serial, sf_main_only.as_bytes(), true);
+        let jar_main_only = build_zip(&[
+            ("META-INF/MANIFEST.MF", manifest.as_bytes()),
+            ("META-INF/CERT.SF", sf_main_only.as_bytes()),
+            ("META-INF/CERT.EC", &pkcs7_main_only),
+            ("app/Main.class", class_bytes),
+        ]);
+        assert_eq!(
+            verify_jar(&jar_main_only, &JarOptions::default()).signing_state,
+            JarSigningState::DigestMismatch
+        );
+
+        let entry_sec_digest = hash_bytes(entry_section.as_bytes(), AlgorithmSet::SHA256)
+            .get(HashAlgorithm::Sha256)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let sf_with_entry = format!(
+            "{sf_main_only}Name: app/Main.class\r\nSHA-256-Digest: {}\r\n\r\n",
+            b64_encode(&entry_sec_digest)
+        );
+        let pkcs7_with_entry = build_detached_pkcs7(
+            &key,
+            &cert,
+            &issuer,
+            &serial,
+            sf_with_entry.as_bytes(),
+            true,
+        );
+        let jar_with_entry = build_zip(&[
+            ("META-INF/MANIFEST.MF", manifest.as_bytes()),
+            ("META-INF/CERT.SF", sf_with_entry.as_bytes()),
+            ("META-INF/CERT.EC", &pkcs7_with_entry),
+            ("app/Main.class", class_bytes),
+        ]);
+        assert_eq!(
+            verify_jar(&jar_with_entry, &JarOptions::default()).signing_state,
+            JarSigningState::Valid
+        );
+
+        // 4. Non-UTF-8 bytes in MANIFEST.MF fail closed without offset drift.
+        assert!(parse_manifest_sections(b"Manifest-Version: 1.0\r\n\xff\xfe\r\n").is_none());
     }
 }
