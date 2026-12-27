@@ -2033,3 +2033,120 @@ fn records_past_retention_are_dropped_without_a_pull() {
     assert_eq!(log.len(), 2);
     assert_eq!((log.pruned_through(), log.high_water()), (98, 100));
 }
+
+#[test]
+fn export_jobs_cap_active_and_retained_per_tenant_isolated() {
+    use super::bulk_export::{MAX_ACTIVE_JOBS_PER_TENANT, MAX_JOBS_PER_TENANT};
+
+    let jobs = ExportJobStore::new(&[9; 32], 2);
+
+    // Fill Tenant A's active queue up to MAX_ACTIVE_JOBS_PER_TENANT.
+    for i in 0..MAX_ACTIVE_JOBS_PER_TENANT {
+        let ts = i64::try_from(i).unwrap();
+        jobs.try_enqueue(format!("a-act-{i}"), "ta", "u", ExportFormat::Csv, "q", ts)
+            .unwrap();
+    }
+    assert!(!jobs.has_active_capacity("ta"));
+    assert!(matches!(
+        jobs.try_enqueue("a-over".into(), "ta", "u", ExportFormat::Csv, "q", 100),
+        Err(ExportJobError::Conflict(_))
+    ));
+
+    // Tenant B is unaffected by Tenant A hitting its active cap.
+    jobs.try_enqueue("b-keep".into(), "tb", "u", ExportFormat::Ndjson, "q", 1)
+        .unwrap();
+    assert_eq!(jobs.list("tb").len(), 1);
+
+    // Cancel Tenant A's active jobs to free slots, then finish more than MAX_JOBS_PER_TENANT jobs.
+    for i in 0..MAX_ACTIVE_JOBS_PER_TENANT {
+        jobs.cancel("ta", &format!("a-act-{i}"), 200).unwrap();
+    }
+    assert!(jobs.has_active_capacity("ta"));
+
+    for i in 0..(MAX_JOBS_PER_TENANT + 20) {
+        let id = format!("a-fin-{i:04}");
+        let ts = 300 + i64::try_from(i).unwrap();
+        jobs.try_enqueue(id.clone(), "ta", "u", ExportFormat::Csv, "q", ts)
+            .unwrap();
+        jobs.cancel("ta", &id, ts).unwrap();
+    }
+    let ta_jobs = jobs.list("ta");
+    assert_eq!(ta_jobs.len(), MAX_JOBS_PER_TENANT);
+    // Newest finished job is kept; oldest jobs were evicted; Tenant B untouched.
+    assert!(
+        jobs.get("ta", &format!("a-fin-{:04}", MAX_JOBS_PER_TENANT + 19))
+            .is_some()
+    );
+    assert!(jobs.get("ta", "a-act-0").is_none());
+    assert!(jobs.get("tb", "b-keep").is_some());
+}
+
+#[tokio::test]
+async fn exports_cancel_clears_stashed_input_and_enforces_active_cap_over_http() {
+    use super::bulk_export::MAX_ACTIVE_JOBS_PER_TENANT;
+
+    let state = MgmtState::for_tests();
+    let tid = state.root_tenant_id.to_string();
+    let token = bearer(
+        &state,
+        state.root_tenant_id,
+        &["event.export", "event.view"],
+    );
+    let app = app(&state);
+
+    // Seed MAX_ACTIVE_JOBS_PER_TENANT queued jobs with stashed inputs.
+    for i in 0..MAX_ACTIVE_JOBS_PER_TENANT {
+        let id = format!("job-queued-{i}");
+        let ts = i64::try_from(i).unwrap();
+        state
+            .siem_export
+            .jobs
+            .try_enqueue(id.clone(), &tid, "u", ExportFormat::Csv, "*", ts)
+            .unwrap();
+        state
+            .siem_export
+            .stash_export_input(&id, vec![rec(1), rec(2)]);
+    }
+
+    // Creating another export over HTTP returns 409 Conflict at active cap.
+    let (st, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/siem/exports",
+        &token,
+        Some(json!({ "format": "csv", "query": "*" })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Cancelling a queued job over HTTP drops its stashed input immediately.
+    assert!(
+        state
+            .siem_export
+            .pending_exports
+            .lock()
+            .unwrap()
+            .contains_key("job-queued-0")
+    );
+    let (st, _, body) = call(
+        &app,
+        "POST",
+        "/api/v1/siem/exports/job-queued-0/cancel",
+        &token,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(js(&body)["status"], "cancelled");
+    assert!(
+        !state
+            .siem_export
+            .pending_exports
+            .lock()
+            .unwrap()
+            .contains_key("job-queued-0"),
+        "cancelling a queued job must release its stashed input"
+    );
+}

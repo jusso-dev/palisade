@@ -1069,6 +1069,7 @@ async fn fifty_rule_campaign_end_to_end() {
         "exception.view",
     ]);
     let reviewer = h.token(&["governance.view", "governance.review"]);
+    let reviewer_editor = h.token(&["governance.view", "governance.review", "policy.edit_draft"]);
     let viewer = h.token(&["governance.view"]);
     let rules: Vec<PolicyRule> = (0..50)
         .map(|i| rule(&format!("r{i:02}"), "hash", &hash(i)))
@@ -1175,22 +1176,47 @@ async fn fifty_rule_campaign_end_to_end() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert!(body["detail"].as_str().unwrap().contains("50"));
 
-    // Decisions: 40 attest, 5 renew, 5 retire.
     let decisions_uri = format!("/api/v1/governance/campaigns/{cid}/decisions");
+    // A reviewer without `policy.edit_draft` cannot open a policy draft via `retire`.
+    let (st, body) = h
+        .call(
+            "POST",
+            &decisions_uri,
+            &reviewer,
+            Some(json!({ "item_id": items[45]["id"], "decision": "retire", "comment": "unused" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["missing_permission"], "policy.edit_draft");
+    assert!(
+        h.state
+            .policies
+            .active_draft(&h.tenant(), &policy)
+            .is_none()
+    );
+
+    // Decisions: 40 attest, 5 renew (reviewer only), 5 retire (reviewer with policy.edit_draft).
     for (n, it) in items.iter().enumerate() {
-        let decision = match n {
-            0..40 => json!({ "item_id": it["id"], "decision": "attest" }),
-            40..45 => json!({
-                "item_id": it["id"],
-                "decision": "renew",
-                "comment": "still required",
-                "new_review_by_secs": h.now() + 200 * DAY_SECS,
-            }),
-            _ => json!({ "item_id": it["id"], "decision": "retire", "comment": "unused" }),
+        let (tok, decision) = match n {
+            0..40 => (
+                &reviewer,
+                json!({ "item_id": it["id"], "decision": "attest" }),
+            ),
+            40..45 => (
+                &reviewer,
+                json!({
+                    "item_id": it["id"],
+                    "decision": "renew",
+                    "comment": "still required",
+                    "new_review_by_secs": h.now() + 200 * DAY_SECS,
+                }),
+            ),
+            _ => (
+                &reviewer_editor,
+                json!({ "item_id": it["id"], "decision": "retire", "comment": "unused" }),
+            ),
         };
-        let (st, body) = h
-            .call("POST", &decisions_uri, &reviewer, Some(decision))
-            .await;
+        let (st, body) = h.call("POST", &decisions_uri, tok, Some(decision)).await;
         assert_eq!(st, StatusCode::OK, "{n}: {body}");
     }
     // Deciding twice conflicts.
@@ -1584,4 +1610,243 @@ async fn governance_is_tenant_scoped() {
     let cid = c["campaign"]["id"].as_str().unwrap();
     assert!(h.state.governance.campaign("other-tenant", cid).is_none());
     assert!(h.state.governance.campaigns("other-tenant").is_empty());
+}
+
+#[tokio::test]
+async fn governance_draft_mutations_enforce_policy_edit_draft_and_object_scope() {
+    use crate::mgmt::auth::{CSRF_COOKIE_NAME, CSRF_HEADER_NAME, SESSION_COOKIE_NAME};
+    use crate::mgmt::rbac::{BindingSource, RoleBinding, RoleScope, ScopeKind};
+
+    let h = Harness::new();
+    let full_admin = h.token(&[
+        "policy.view",
+        "policy.create",
+        "policy.edit_draft",
+        "policy.publish",
+        "governance.manage",
+        "governance.review",
+        "governance.view",
+    ]);
+    let gov_only = h.token(&["governance.manage", "governance.view", "governance.review"]);
+
+    let policy_a = h
+        .publish_policy(&full_admin, vec![rule("ra", "hash", &hash(1))])
+        .await;
+    let policy_b = h
+        .publish_policy(&full_admin, vec![rule("rb", "hash", &hash(2))])
+        .await;
+    let ref_a = format!("rule:{policy_a}/ra");
+    let ref_b = format!("rule:{policy_b}/rb");
+
+    // 1. Token without `policy.edit_draft` can queue for next campaign, but cannot `propose_retirement`.
+    let (st, _) = h
+        .call(
+            "POST",
+            "/api/v1/governance/queue",
+            &gov_only,
+            Some(json!({ "object_refs": [&ref_a] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, body) = h
+        .call(
+            "POST",
+            "/api/v1/governance/queue",
+            &gov_only,
+            Some(json!({ "object_refs": [&ref_a], "action": "propose_retirement" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["missing_permission"], "policy.edit_draft");
+    assert!(
+        h.state
+            .policies
+            .active_draft(&h.tenant(), &policy_a)
+            .is_none()
+    );
+
+    // 2. Session principal with tenant-wide governance perms + `policy.edit_draft` scoped ONLY to `policy_a`.
+    let tenant = h.tenant();
+    let password = "ValidPassword123456!";
+    let user = h
+        .state
+        .auth
+        .create_user(
+            h.state.next_id(),
+            tenant.clone(),
+            "scoped-rev".to_owned(),
+            "scoped-rev@example.com".to_owned(),
+            "Scoped Reviewer".to_owned(),
+            password,
+            false,
+            false,
+        )
+        .unwrap();
+    let gov_role = h
+        .state
+        .rbac
+        .create_role(
+            h.state.next_id(),
+            tenant.clone(),
+            "Governance Reviewer".to_owned(),
+            "Tenant-wide governance access".to_owned(),
+            vec![
+                "governance.manage".to_owned(),
+                "governance.review".to_owned(),
+                "governance.view".to_owned(),
+            ],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let draft_role = h
+        .state
+        .rbac
+        .create_role(
+            h.state.next_id(),
+            tenant.clone(),
+            "Policy Draft Editor".to_owned(),
+            "Scoped draft editor".to_owned(),
+            vec!["policy.edit_draft".to_owned()],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    h.state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: h.state.next_id().to_string(),
+                principal_id: user.id.clone(),
+                role_id: gov_role.id,
+                scope: RoleScope {
+                    tenant_id: tenant.clone(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    group_ids: Vec::new(),
+                    policy_ids: Vec::new(),
+                    rule_group_ids: Vec::new(),
+                },
+                valid_from_secs: h.now() - 60,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: Some("system".to_owned()),
+            },
+            None,
+        )
+        .unwrap();
+    h.state
+        .rbac
+        .grant_binding(
+            RoleBinding {
+                id: h.state.next_id().to_string(),
+                principal_id: user.id.clone(),
+                role_id: draft_role.id,
+                scope: RoleScope {
+                    tenant_id: tenant.clone(),
+                    scope_kind: ScopeKind::TenantOnly,
+                    group_ids: Vec::new(),
+                    policy_ids: vec![policy_a.clone()],
+                    rule_group_ids: Vec::new(),
+                },
+                valid_from_secs: h.now() - 60,
+                valid_until_secs: None,
+                source: BindingSource::Manual,
+                granted_by: Some("system".to_owned()),
+            },
+            None,
+        )
+        .unwrap();
+    let (_, issued) = h
+        .state
+        .auth
+        .login(
+            &tenant,
+            "scoped-rev",
+            password,
+            None,
+            "127.0.0.1",
+            "test",
+            false,
+            3600,
+            86_400,
+            h.state.next_id(),
+            h.now(),
+        )
+        .unwrap();
+    let send_session = |uri: String, payload: Value| {
+        let app = h.app.clone();
+        let cookie = format!(
+            "{SESSION_COOKIE_NAME}={}; {CSRF_COOKIE_NAME}={}",
+            issued.raw_session_token, issued.raw_csrf_token
+        );
+        let csrf = issued.raw_csrf_token.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(&uri)
+                .header(header::COOKIE, cookie)
+                .header(CSRF_HEADER_NAME, csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let st = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (st, body)
+        }
+    };
+
+    // Mixed [policy_a, policy_b] queue retirement fails all-or-nothing with 403 and opens ZERO drafts.
+    let (st, body) = send_session(
+        "/api/v1/governance/queue".to_owned(),
+        json!({ "object_refs": [&ref_a, &ref_b], "action": "propose_retirement" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["missing_permission"], "policy.edit_draft");
+    assert!(h.state.policies.active_draft(&tenant, &policy_a).is_none());
+    assert!(h.state.policies.active_draft(&tenant, &policy_b).is_none());
+
+    // Campaign decisions: retiring policy_b is 403, retiring policy_a succeeds.
+    let (st, created) = h
+        .call(
+            "POST",
+            "/api/v1/governance/campaigns",
+            &full_admin,
+            Some(json!({ "include": ["rules"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let cid = created["campaign"]["id"].as_str().unwrap();
+    let items = created["items"].as_array().unwrap();
+    let item_a = items.iter().find(|i| i["object_ref"] == ref_a).unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let item_b = items.iter().find(|i| i["object_ref"] == ref_b).unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let decisions_uri = format!("/api/v1/governance/campaigns/{cid}/decisions");
+
+    let (st, body) = send_session(
+        decisions_uri.clone(),
+        json!({ "item_id": item_b, "decision": "retire", "comment": "out of scope" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["missing_permission"], "policy.edit_draft");
+    assert!(h.state.policies.active_draft(&tenant, &policy_b).is_none());
+
+    let (st, body) = send_session(
+        decisions_uri,
+        json!({ "item_id": item_a, "decision": "retire", "comment": "in scope" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(h.state.policies.active_draft(&tenant, &policy_a).is_some());
 }

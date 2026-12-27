@@ -21,9 +21,11 @@ use crate::token::CreateTokenRequest;
 use palisade_proto::events::TenantId;
 
 use super::store::{
-    AllowedSigner, CommitSignature, ConsoleApprovalMode, ConsoleApprovalOutcome,
-    DriftResolutionMode, FetchedCommit, InMemoryGitFetcher, PolicySourceKind, SignerKeyKind,
-    SyncStatus, compute_github_hmac_hex, compute_palisade_hmac_hex,
+    AllowedSigner, CommitSignature, ConsoleApprovalMode, ConsoleApprovalOutcome, CreateSourceInput,
+    DEFAULT_SYNC_INTERVAL_SECS, DriftResolutionMode, FetchedCommit, GitOpsError, GitOpsService,
+    InMemoryGitFetcher, MAX_SIGNATURE_HEADER_LEN, MAX_SUGGESTED_PATCHES_PER_SOURCE,
+    PolicySourceKind, SignerKeyKind, SyncStatus, compute_github_hmac_hex,
+    compute_palisade_hmac_hex,
 };
 
 fn issue_admin_bearer(state: &MgmtState, perms: Vec<&str>) -> String {
@@ -1075,4 +1077,335 @@ async fn unsigned_webhooks_cannot_flood_the_audit_log() {
         .count();
     // A run that crosses a minute boundary may see two windows.
     assert!((60..=120).contains(&refused), "{refused}");
+}
+
+#[tokio::test]
+async fn webhook_signature_hardening_rejects_extreme_timestamps_duplicates_and_oversized_headers() {
+    let state = MgmtState::for_tests();
+    let app = router(state.clone());
+    let bearer = issue_admin_bearer(&state, vec![]);
+    let now = state.now_secs();
+    let secret = "gitops-hardened-webhook-secret";
+    let (st, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/gitops-sources",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "id": "sig-hardening-repo",
+            "name": "Sig Hardening",
+            "repo_url": "https://git.example.com/org/policy.git",
+            "ref": "main",
+            "env": "prod",
+            "webhook_secret": secret,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    let payload = json!({ "ref": "refs/heads/other", "after": "abc123" });
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    let good_tag = compute_palisade_hmac_hex(secret.as_bytes(), now, &payload_bytes);
+    let uri = "/api/v1/gitops-sources/sig-hardening-repo/hooks";
+
+    // Extreme timestamps (i64::MIN / i64::MAX), duplicate t=, malformed segments,
+    // > MAX_SIGNATURE_CANDIDATES v1= tags, and oversized headers must all return 401 without panicking.
+    let too_many_v1 =
+        format!("t={now},v1=deadbeef,v1=deadbeef,v1=deadbeef,v1=deadbeef,v1={good_tag}");
+    let oversized = format!(
+        "t={now},v1={good_tag},x={}",
+        "a".repeat(MAX_SIGNATURE_HEADER_LEN)
+    );
+    for bad_hdr in [
+        format!("t={},v1={good_tag}", i64::MIN),
+        format!("t={},v1={good_tag}", i64::MAX),
+        format!("t={now},t={now},v1={good_tag}"),
+        format!("t={now},malformed,v1={good_tag}"),
+        format!("t={now},,v1={good_tag}"),
+        too_many_v1,
+        oversized,
+    ] {
+        let (st, resp) = send_req(
+            &app,
+            Method::POST,
+            uri,
+            None,
+            &[("x-palisade-signature", &bad_hdr)],
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "header={bad_hdr}: {resp}");
+    }
+
+    // Valid header with up to MAX_SIGNATURE_CANDIDATES (rotated key fallback) still succeeds.
+    let valid_rotated = format!("t={now},v1=0000,v1={good_tag}");
+    let (st, resp) = send_req(
+        &app,
+        Method::POST,
+        uri,
+        None,
+        &[("x-palisade-signature", &valid_rotated)],
+        Some(payload),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["ignored"], true);
+}
+
+#[tokio::test]
+async fn patch_source_is_atomic_checks_duplicate_names_and_protects_credentials_on_origin_change() {
+    let state = MgmtState::for_tests();
+    let app = router(state.clone());
+    let bearer = issue_admin_bearer(&state, vec![]);
+    let tid = state.root_tenant_id.to_string();
+
+    let (st, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/gitops-sources",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "id": "src-a",
+            "name": "Source Alpha",
+            "repo_url": "https://git.example.com/org/alpha.git",
+            "ref": "main",
+            "env": "prod",
+            "credential_secret": "pat-secret-alpha",
+            "credential_ref": "vault://gitops/alpha",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    let (st, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/gitops-sources",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "id": "src-b",
+            "name": "Source Beta",
+            "repo_url": "https://git.example.com/org/beta.git",
+            "ref": "main",
+            "env": "prod",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    // 1. Atomic PATCH failure: setting require_signed_commits without allowed_signers leaves src-a completely intact.
+    let (st, _) = send_req(
+        &app,
+        Method::PATCH,
+        "/api/v1/gitops-sources/src-a",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "name": "Mutated Name",
+            "interval_secs": 900,
+            "require_signed_commits": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let unchanged = state.gitops.get_source(&tid, "src-a").unwrap();
+    assert_eq!(unchanged.name, "Source Alpha");
+    assert_eq!(unchanged.interval_secs, DEFAULT_SYNC_INTERVAL_SECS);
+    assert!(!unchanged.require_signed_commits);
+    assert_eq!(unchanged.revision, 1);
+
+    // 2. Duplicate source name on PATCH returns 409 Conflict and leaves src-b unchanged.
+    let (st, _) = send_req(
+        &app,
+        Method::PATCH,
+        "/api/v1/gitops-sources/src-b",
+        Some(&bearer),
+        &[],
+        Some(json!({ "name": "source alpha", "interval_secs": 600 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let unchanged_b = state.gitops.get_source(&tid, "src-b").unwrap();
+    assert_eq!(unchanged_b.name, "Source Beta");
+    assert_eq!(unchanged_b.interval_secs, DEFAULT_SYNC_INTERVAL_SECS);
+
+    // 3. Same-origin path update keeps stored credential_secret & credential_ref.
+    let (st, updated) = send_req(
+        &app,
+        Method::PATCH,
+        "/api/v1/gitops-sources/src-a",
+        Some(&bearer),
+        &[],
+        Some(json!({ "repo_url": "https://git.example.com/org/alpha-v2.git" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{updated}");
+    assert_eq!(updated["has_credentials"], true);
+    assert_eq!(updated["credential_ref"], "vault://gitops/alpha");
+
+    // 4. Changing host, port, or scheme without re-entering/clearing credential_secret is rejected.
+    for (url, extra) in [
+        ("https://attacker.example.org/org/alpha.git", json!({})),
+        (
+            "https://attacker.example.org/org/alpha.git",
+            json!({ "credential_secret": "[REDACTED]" }),
+        ),
+        ("https://git.example.com:8443/org/alpha-v2.git", json!({})),
+        ("ssh://git.example.com/org/alpha-v2.git", json!({})),
+        // Re-entering secret without re-entering/clearing credential_ref also fails.
+        (
+            "https://other.example.org/org/alpha.git",
+            json!({ "credential_secret": "new-pat" }),
+        ),
+    ] {
+        let mut body = extra;
+        body["repo_url"] = json!(url);
+        let (st, resp) = send_req(
+            &app,
+            Method::PATCH,
+            "/api/v1/gitops-sources/src-a",
+            Some(&bearer),
+            &[],
+            Some(body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "url={url}: {resp}");
+    }
+    assert_eq!(
+        state.gitops.get_source(&tid, "src-a").unwrap().repo_url,
+        "https://git.example.com/org/alpha-v2.git"
+    );
+
+    // 5. Explicit clear allows changing origin and clears write-only secrets.
+    let (st, cleared) = send_req(
+        &app,
+        Method::PATCH,
+        "/api/v1/gitops-sources/src-a",
+        Some(&bearer),
+        &[],
+        Some(json!({
+            "repo_url": "https://new-forge.example.org/org/alpha.git",
+            "credential_secret": "",
+            "credential_ref": "",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["has_credentials"], false);
+    assert!(cleared.get("credential_ref").is_none());
+}
+
+#[test]
+fn validate_repo_url_blocks_ssrf_control_chars_and_whitespace_and_caps_queues() {
+    let svc = GitOpsService::default();
+    for bad_url in [
+        "https://169.254.169.254/latest/meta-data",
+        "https://127.0.0.1/org/policy.git",
+        "https://[::1]/org/policy.git",
+        "https://[::ffff:169.254.169.254]/org/policy.git",
+        "https://10.0.0.5/org/policy.git",
+        "https://192.168.1.10/org/policy.git",
+        "https://2130706433/org/policy.git",
+        "https://localhost/org/policy.git",
+        "https://sub.localhost./org/policy.git",
+        "https://metadata.google.internal/org/policy.git",
+        "ssh://127.0.0.1/org/policy.git",
+        "ssh://git:secret@git.example.com/org/policy.git",
+        "git@127.0.0.1:org/policy.git",
+        "git@169.254.169.254:org/policy.git",
+        "git@localhost:org/policy.git",
+        "git@2130706433:org/policy.git",
+        "https://git.example.com/org/policy.git\r\n",
+        "https://git.example.com/org/my policy.git",
+    ] {
+        let res = svc.create_source(
+            "t1",
+            "s-bad".to_owned(),
+            CreateSourceInput {
+                id: None,
+                name: "Bad".to_owned(),
+                repo_url: bad_url.to_owned(),
+                git_ref: "main".to_owned(),
+                path: String::new(),
+                env: "prod".to_owned(),
+                credential_ref: None,
+                credential_secret: None,
+                interval_secs: None,
+                webhook_secret: None,
+                prune: false,
+                auto_deploy: false,
+                require_signed_commits: false,
+                allowed_signers: Vec::new(),
+                console_approval_mode: ConsoleApprovalMode::SuggestedPatchQueue,
+                drift_resolution: DriftResolutionMode::RevertOnNextSync,
+            },
+            1_700_000_000,
+        );
+        assert!(
+            matches!(res, Err(GitOpsError::Validation(_))),
+            "expected Validation error for {bad_url:?}, got {res:?}"
+        );
+    }
+
+    // Valid external HTTPS, SSH, and git@ URLs are accepted.
+    for (idx, ok_url) in [
+        "https://git.example.com/org/policy.git",
+        "ssh://git@git.example.com/org/policy.git",
+        "git@git.example.com:org/policy.git",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        svc.create_source(
+            "t1",
+            format!("s-ok-{idx}"),
+            CreateSourceInput {
+                id: None,
+                name: format!("Ok {idx}"),
+                repo_url: ok_url.to_owned(),
+                git_ref: "main".to_owned(),
+                path: String::new(),
+                env: "prod".to_owned(),
+                credential_ref: None,
+                credential_secret: None,
+                interval_secs: None,
+                webhook_secret: None,
+                prune: false,
+                auto_deploy: false,
+                require_signed_commits: false,
+                allowed_signers: Vec::new(),
+                console_approval_mode: ConsoleApprovalMode::SuggestedPatchQueue,
+                drift_resolution: DriftResolutionMode::RevertOnNextSync,
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+    }
+
+    // Suggested patches queue is capped at MAX_SUGGESTED_PATCHES_PER_SOURCE (oldest evicted).
+    for i in 0..(MAX_SUGGESTED_PATCHES_PER_SOURCE + 15) {
+        let offset = i64::try_from(i).unwrap();
+        svc.record_console_approval_rule(
+            "t1",
+            "s-ok-0",
+            format!("sug-{i:04}"),
+            "pol-1",
+            &format!("rule-{i:04}"),
+            json!({ "id": format!("rule-{i:04}") }),
+            "approver",
+            "approved",
+            1_700_000_000 + offset,
+        )
+        .unwrap();
+    }
+    let patches = svc.list_suggested_patches("t1", "s-ok-0").unwrap();
+    assert_eq!(patches.items.len(), MAX_SUGGESTED_PATCHES_PER_SOURCE);
+    assert_eq!(patches.items.first().unwrap().id, "sug-0015");
+    assert_eq!(
+        patches.items.last().unwrap().id,
+        format!("sug-{:04}", MAX_SUGGESTED_PATCHES_PER_SOURCE + 14)
+    );
 }

@@ -26,16 +26,19 @@ use super::{
 };
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{
-    ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
+    ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod,
+    NewAuditRecord, pg_list_audit,
 };
 use crate::mgmt::auth::{AccountStatus, Principal};
 use crate::mgmt::policy_lifecycle::{PolicyDocument, PolicyRevision};
+use crate::mgmt::rbac::{AuthzDecision, ResourceRef};
 use crate::mgmt::routes::{
-    RouteAccess, audit_action_required, authorize_request, decode_json_body, next_id_or_500,
-    parse_query_map, problem_resp,
+    RouteAccess, audit_action_required, authorize_request, decode_json_body,
+    forbidden_missing_perm, next_id_or_500, parse_query_map, problem_resp, verify_audit_chain,
 };
 use crate::problem::Problem;
 use palisade_policy::exceptions::register::ExceptionStatus;
+use palisade_proto::events::Uuid7;
 
 /// Mounts the governance routes.
 pub fn routes() -> Router<crate::mgmt::MgmtState> {
@@ -464,6 +467,34 @@ async fn get_campaign(
     .into_response()
 }
 
+/// Checks whether `p` may edit a draft of `policy_id` in `tenant`, honouring
+/// both tenant-wide permissions and object-scoped `policy_ids` bindings for
+/// session principals (whose `p.permissions` was narrowed to tenant-wide by
+/// the enclosing route's `authorize_request(..., None)` check).
+fn can_edit_policy_draft(
+    state: &MgmtState,
+    p: &Principal,
+    tenant: &str,
+    policy_id: &str,
+    now: i64,
+) -> bool {
+    if p.on_behalf_of_tenant.is_some() || p.token_id.is_some() {
+        return p.permissions.contains("policy.edit_draft");
+    }
+    let resource = ResourceRef {
+        tenant_id: tenant.to_owned(),
+        policy_id: Some(policy_id.to_owned()),
+        ..ResourceRef::default()
+    };
+    let ancestors = state.tenants.ancestors_of(tenant);
+    matches!(
+        state
+            .rbac
+            .authorize(&p.id, "policy.edit_draft", &resource, &ancestors, now),
+        AuthzDecision::Allowed { .. }
+    )
+}
+
 /// Opens the follow-up change for modify and retire: a draft of the policy
 /// with the rule disabled (retire) or unchanged (modify), saved through the
 /// normal draft workflow so it still needs review and publish.
@@ -538,6 +569,11 @@ async fn post_decision(
         Err(e) => return workflow_err(&e),
     };
     if matches!(decision.decision, Decision::Modify | Decision::Retire) {
+        if let Some((policy_id, _)) = split_rule_ref(&item.object_ref)
+            && !can_edit_policy_draft(&state, &p, &tenant, policy_id, now)
+        {
+            return forbidden_missing_perm("policy.edit_draft");
+        }
         match open_change(&state, &tenant, &p.id, &item, decision.decision, now) {
             Ok(r) => decision.change_ref = r,
             Err(m) => {
@@ -844,6 +880,11 @@ async fn post_queue(State(state): State<MgmtState>, headers: HeaderMap, body: By
                     .or_default()
                     .push(rid.to_owned());
             }
+            for pid in drafts.keys() {
+                if !can_edit_policy_draft(&state, &p, &tenant, pid, now) {
+                    return forbidden_missing_perm("policy.edit_draft");
+                }
+            }
             let mut opened = Vec::new();
             for (pid, rids) in drafts {
                 let base = state
@@ -1001,18 +1042,54 @@ async fn verify_attestation_route(
     let signature_valid = key
         .as_ref()
         .is_some_and(|k| super::verify_attestation(&att, k));
-    let chained = att.audit_seq.is_some_and(|seq| {
-        state
-            .audit
-            .all_for_tenant(&p.acting_tenant)
-            .iter()
-            .any(|e| {
-                e.seq == seq
-                    && Some(&e.entry_hash) == att.audit_entry_hash.as_ref()
-                    && e.target_id == att.body.id
-            })
-    });
-    let chain = state.audit.verify(&p.acting_tenant);
+    let chain = match verify_audit_chain(&state, &p.acting_tenant).await {
+        Ok(v) => v,
+        Err(e) => {
+            return problem_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal-error",
+                "Audit verification failed",
+                e.to_string(),
+            );
+        }
+    };
+    let chained = match att.audit_seq {
+        Some(seq) if seq > 0 => match &state.database {
+            Some(db) => {
+                let tenant_uuid = p
+                    .acting_tenant
+                    .parse::<Uuid7>()
+                    .unwrap_or(state.root_tenant_id);
+                let entries =
+                    match pg_list_audit(db, tenant_uuid, Some(seq.saturating_sub(1)), 1).await {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            return problem_resp(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "internal-error",
+                                "Audit verification failed",
+                                e.to_string(),
+                            );
+                        }
+                    };
+                entries.iter().any(|e| {
+                    e.seq == seq
+                        && Some(&e.entry_hash) == att.audit_entry_hash.as_ref()
+                        && e.target_id == att.body.id
+                })
+            }
+            None => state
+                .audit
+                .all_for_tenant(&p.acting_tenant)
+                .iter()
+                .any(|e| {
+                    e.seq == seq
+                        && Some(&e.entry_hash) == att.audit_entry_hash.as_ref()
+                        && e.target_id == att.body.id
+                }),
+        },
+        _ => false,
+    };
     axum::Json(json!({
         "signature_valid": signature_valid,
         "audit_chained": chained,

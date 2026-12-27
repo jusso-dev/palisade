@@ -29,6 +29,14 @@ pub const MIN_SYNC_INTERVAL_SECS: u64 = 60;
 pub const WEBHOOK_REPLAY_WINDOW_SECS: i64 = 300;
 /// Maximum accepted inbound webhook body size (256 KiB).
 pub const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
+/// Maximum accepted webhook signature header length in bytes.
+pub const MAX_SIGNATURE_HEADER_LEN: usize = 1024;
+/// Maximum `v1=` signature candidates accepted in one `X-Palisade-Signature` header.
+pub const MAX_SIGNATURE_CANDIDATES: usize = 4;
+/// Maximum policy version provenance records retained per tenant.
+pub const MAX_VERSION_HISTORY_PER_TENANT: usize = 5_000;
+/// Maximum suggested rule patches retained per GitOps source queue.
+pub const MAX_SUGGESTED_PATCHES_PER_SOURCE: usize = 1_000;
 /// Default unmanaged rule group name for console approvals on managed policies.
 pub const DEFAULT_CONSOLE_ADDITIONS_GROUP: &str = "Console Additions (Unmanaged)";
 
@@ -952,9 +960,15 @@ impl GitOpsService {
 
     /// Updates mutable configuration fields of an existing GitOps source.
     ///
+    /// Stages all changes onto a candidate copy and validates every invariant
+    /// (including duplicate source name, SSRF-safe `repo_url`, credential
+    /// re-entry/clearing on origin change, and signed-commit signer presence)
+    /// before mutating stored state.
+    ///
     /// # Errors
     ///
-    /// Returns [`GitOpsError::NotFound`] or [`GitOpsError::Validation`].
+    /// Returns [`GitOpsError::NotFound`], [`GitOpsError::Conflict`], or
+    /// [`GitOpsError::Validation`].
     pub fn patch_source(
         &self,
         tenant_id: &str,
@@ -962,41 +976,67 @@ impl GitOpsService {
         patch: PatchSourceInput,
         now_secs: i64,
     ) -> Result<GitOpsSourceView, GitOpsError> {
+        enum SecretUpdate {
+            Keep,
+            Clear,
+            Set(Vec<u8>),
+        }
+
         let mut guard = lock_tracked(&self.inner);
-        let rec = guard
+        let existing = guard
             .sources
-            .get_mut(tenant_id)
-            .and_then(|m| m.get_mut(source_id))
+            .get(tenant_id)
+            .and_then(|m| m.get(source_id))
             .ok_or_else(|| GitOpsError::NotFound(format!("gitops source `{source_id}`")))?;
+
+        let mut next_view = existing.view.clone();
+        let had_cred_secret = existing.credential_secret.is_some();
+        let had_cred_ref = existing.view.credential_ref.is_some();
+        let mut cred_update = SecretUpdate::Keep;
+        let mut wh_update = SecretUpdate::Keep;
 
         if let Some(name) = patch.name {
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 return Err(GitOpsError::Validation("name must not be empty".to_owned()));
             }
-            rec.view.name = trimmed.to_owned();
+            if guard.sources.get(tenant_id).is_some_and(|m| {
+                m.iter().any(|(other_id, other)| {
+                    other_id != source_id && other.view.name.eq_ignore_ascii_case(trimmed)
+                })
+            }) {
+                return Err(GitOpsError::Conflict(format!(
+                    "gitops source named `{trimmed}` already exists in this tenant"
+                )));
+            }
+            next_view.name = trimmed.to_owned();
         }
+
+        let mut origin_changed = false;
         if let Some(url) = patch.repo_url {
-            validate_repo_url(&url)?;
-            rec.view.repo_url = url.trim().to_owned();
+            let new_origin = parse_repo_url_origin(&url)?;
+            let old_origin = parse_repo_url_origin(&existing.view.repo_url).ok();
+            origin_changed = old_origin.as_ref() != Some(&new_origin);
+            next_view.repo_url = url.trim().to_owned();
         }
+
         if let Some(git_ref) = patch.git_ref {
             let trimmed = git_ref.trim();
             if trimmed.is_empty() {
                 return Err(GitOpsError::Validation("ref must not be empty".to_owned()));
             }
-            rec.view.git_ref = trimmed.to_owned();
+            next_view.git_ref = trimmed.to_owned();
         }
         if let Some(path) = patch.path {
             validate_subpath(&path)?;
-            rec.view.path = path.trim().trim_matches('/').to_owned();
+            next_view.path = path.trim().trim_matches('/').to_owned();
         }
         if let Some(env) = patch.env {
             let trimmed = env.trim();
             if trimmed.is_empty() {
                 return Err(GitOpsError::Validation("env must not be empty".to_owned()));
             }
-            rec.view.env = trimmed.to_owned();
+            next_view.env = trimmed.to_owned();
         }
         if let Some(interval) = patch.interval_secs {
             if interval < MIN_SYNC_INTERVAL_SECS {
@@ -1004,65 +1044,108 @@ impl GitOpsService {
                     "interval_secs must be at least {MIN_SYNC_INTERVAL_SECS} seconds"
                 )));
             }
-            rec.view.interval_secs = interval;
+            next_view.interval_secs = interval;
         }
+        let cred_ref_provided = patch.credential_ref.is_some();
         if let Some(cred_ref) = patch.credential_ref {
-            rec.view.credential_ref = if cred_ref.trim().is_empty() {
+            next_view.credential_ref = if cred_ref.trim().is_empty() {
                 None
             } else {
                 Some(cred_ref.trim().to_owned())
             };
         }
-        if let Some(cred_secret) = patch.credential_secret {
-            if cred_secret.is_empty() {
-                rec.credential_secret = None;
-                rec.view.has_credentials = false;
-            } else {
-                rec.credential_secret = Some(Sealed(Secret::new(cred_secret.into_bytes())));
-                rec.view.has_credentials = true;
+        let cred_secret_reentered_or_cleared = match patch.credential_secret {
+            None => false,
+            Some(cred_secret) if cred_secret.is_empty() => {
+                cred_update = SecretUpdate::Clear;
+                next_view.has_credentials = false;
+                true
             }
+            Some(cred_secret) if cred_secret == REDACTED => {
+                if origin_changed && had_cred_secret {
+                    return Err(GitOpsError::Validation(
+                        "changing repo_url origin requires re-entering or clearing credential_secret"
+                            .to_owned(),
+                    ));
+                }
+                false
+            }
+            Some(cred_secret) => {
+                cred_update = SecretUpdate::Set(cred_secret.into_bytes());
+                next_view.has_credentials = true;
+                true
+            }
+        };
+        if origin_changed && had_cred_secret && !cred_secret_reentered_or_cleared {
+            return Err(GitOpsError::Validation(
+                "changing repo_url origin requires re-entering or clearing credential_secret"
+                    .to_owned(),
+            ));
+        }
+        if origin_changed && had_cred_ref && !cred_ref_provided {
+            return Err(GitOpsError::Validation(
+                "changing repo_url origin requires re-entering or clearing credential_ref"
+                    .to_owned(),
+            ));
         }
         if let Some(wh_secret) = patch.webhook_secret {
             if wh_secret.is_empty() {
-                rec.webhook_secret = None;
-                rec.view.webhook_secret_configured = false;
+                wh_update = SecretUpdate::Clear;
+                next_view.webhook_secret_configured = false;
             } else {
-                rec.webhook_secret = Some(Sealed(Secret::new(wh_secret.into_bytes())));
-                rec.view.webhook_secret_configured = true;
+                wh_update = SecretUpdate::Set(wh_secret.into_bytes());
+                next_view.webhook_secret_configured = true;
             }
         }
         if let Some(prune) = patch.prune {
-            rec.view.prune = prune;
+            next_view.prune = prune;
         }
         if let Some(auto_deploy) = patch.auto_deploy {
-            rec.view.auto_deploy = auto_deploy;
+            next_view.auto_deploy = auto_deploy;
         }
         if let Some(allowed) = patch.allowed_signers {
-            rec.view.allowed_signers = allowed;
+            next_view.allowed_signers = allowed;
         }
         if let Some(req_sig) = patch.require_signed_commits {
-            rec.view.require_signed_commits = req_sig;
+            next_view.require_signed_commits = req_sig;
         }
-        if rec.view.require_signed_commits && rec.view.allowed_signers.is_empty() {
+        if next_view.require_signed_commits && next_view.allowed_signers.is_empty() {
             return Err(GitOpsError::Validation(
                 "allowed_signers must not be empty when require_signed_commits is true".to_owned(),
             ));
         }
         if let Some(mode) = patch.console_approval_mode {
-            rec.view.console_approval_mode = mode;
+            next_view.console_approval_mode = mode;
         }
         if let Some(drift_res) = patch.drift_resolution {
-            rec.view.drift_resolution = drift_res;
+            next_view.drift_resolution = drift_res;
         }
         if let Some(paused) = patch.paused {
-            rec.view.status = if paused {
+            next_view.status = if paused {
                 SyncStatus::Paused
             } else {
                 SyncStatus::OutOfSync
             };
         }
-        rec.view.updated_at = now_secs;
-        rec.view.revision = rec.view.revision.saturating_add(1);
+        next_view.updated_at = now_secs;
+        next_view.revision = next_view.revision.saturating_add(1);
+
+        let rec = guard
+            .sources
+            .get_mut(tenant_id)
+            .and_then(|m| m.get_mut(source_id))
+            .ok_or_else(|| GitOpsError::NotFound(format!("gitops source `{source_id}`")))?;
+        rec.view = next_view;
+        match cred_update {
+            SecretUpdate::Keep => {}
+            SecretUpdate::Clear => rec.credential_secret = None,
+            SecretUpdate::Set(bytes) => rec.credential_secret = Some(Sealed(Secret::new(bytes))),
+        }
+        match wh_update {
+            SecretUpdate::Keep => {}
+            SecretUpdate::Clear => rec.webhook_secret = None,
+            SecretUpdate::Set(bytes) => rec.webhook_secret = Some(Sealed(Secret::new(bytes))),
+        }
         Ok(rec.view.clone())
     }
 
@@ -1139,6 +1222,11 @@ impl GitOpsService {
             return verify_palisade_signature_header(secret.expose(), hdr, body, now_secs);
         }
         if let Some(hdr) = hub_sig_header {
+            if hdr.len() > MAX_SIGNATURE_HEADER_LEN {
+                return Err(GitOpsError::Unauthorized(
+                    "X-Hub-Signature-256 header exceeds maximum allowed length".to_owned(),
+                ));
+            }
             let Some(hex_tag) = hdr.trim().strip_prefix("sha256=") else {
                 return Err(GitOpsError::Unauthorized(
                     "invalid X-Hub-Signature-256 format".to_owned(),
@@ -1405,6 +1493,10 @@ impl GitOpsService {
                                 recorded_at: now_secs,
                             };
                             tenant_history.push(ver.clone());
+                            if tenant_history.len() > MAX_VERSION_HISTORY_PER_TENANT {
+                                let excess = tenant_history.len() - MAX_VERSION_HISTORY_PER_TENANT;
+                                tenant_history.drain(..excess);
+                            }
                             policy_versions.push(ver);
                         }
                     }
@@ -1754,9 +1846,12 @@ impl GitOpsService {
                     approved_by: approved_by.to_owned(),
                     created_at: format_rfc3339(now_secs),
                 };
-                guard
-                    .adopt_patches(tenant_id, source_id)
-                    .push(patch.clone());
+                let queue = guard.adopt_patches(tenant_id, source_id);
+                queue.push(patch.clone());
+                if queue.len() > MAX_SUGGESTED_PATCHES_PER_SOURCE {
+                    let excess = queue.len() - MAX_SUGGESTED_PATCHES_PER_SOURCE;
+                    queue.drain(..excess);
+                }
                 Ok(ConsoleApprovalOutcome::QueuedSuggestedPatch(patch))
             }
         }
@@ -1826,31 +1921,183 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
-fn validate_repo_url(url: &str) -> Result<(), GitOpsError> {
+/// Maximum accepted Git repository URL length in bytes.
+const MAX_REPO_URL_LEN: usize = 2048;
+
+fn parse_repo_port(raw_port: &str) -> Result<u16, GitOpsError> {
+    if raw_port.is_empty() || raw_port.len() > 5 || !raw_port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(GitOpsError::Validation(
+            "repo_url has an invalid port".to_owned(),
+        ));
+    }
+    match raw_port.parse::<u16>() {
+        Ok(0) | Err(_) => Err(GitOpsError::Validation(
+            "repo_url has an invalid port".to_owned(),
+        )),
+        Ok(p) => Ok(p),
+    }
+}
+
+fn check_repo_host_ssrf(host: &str) -> Result<String, GitOpsError> {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err(GitOpsError::Validation(
+            "repo_url must include a host".to_owned(),
+        ));
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        if crate::mgmt::api::is_blocked_ssrf_ip(ip) {
+            return Err(GitOpsError::Validation(format!(
+                "repo_url host `{ip}` is blocked by SSRF policy"
+            )));
+        }
+        return Ok(match ip {
+            std::net::IpAddr::V4(_) => ip.to_string(),
+            std::net::IpAddr::V6(_) => format!("[{ip}]"),
+        });
+    }
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower == "metadata.google.internal"
+        || lower == "metadata.goog"
+        || lower == "instance-data"
+    {
+        return Err(GitOpsError::Validation(format!(
+            "repo_url host `{lower}` is blocked by SSRF policy"
+        )));
+    }
+    Ok(lower)
+}
+
+fn parse_bracketed_or_named_host(raw: &str) -> Result<String, GitOpsError> {
+    if let Some(bracketed) = raw.strip_prefix('[') {
+        let Some(inside) = bracketed.strip_suffix(']') else {
+            return Err(GitOpsError::Validation(
+                "repo_url has a malformed IPv6 literal".to_owned(),
+            ));
+        };
+        let Ok(std::net::IpAddr::V6(_)) = inside.parse::<std::net::IpAddr>() else {
+            return Err(GitOpsError::Validation(
+                "repo_url has a malformed IPv6 literal".to_owned(),
+            ));
+        };
+        return check_repo_host_ssrf(inside);
+    }
+    let canonical = crate::notify::egress::validate_host_name(raw)
+        .map_err(|e| GitOpsError::Validation(format!("repo_url host invalid: {e}")))?;
+    check_repo_host_ssrf(&canonical)
+}
+
+/// Validates a Git repository URL and returns its canonical `(scheme, host, port)` origin.
+fn parse_repo_url_origin(url: &str) -> Result<(String, String, u16), GitOpsError> {
+    if url.chars().any(char::is_control) {
+        return Err(GitOpsError::Validation(
+            "repo_url must not contain control characters".to_owned(),
+        ));
+    }
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err(GitOpsError::Validation(
             "repo_url must not be empty".to_owned(),
         ));
     }
-    let valid_scheme = trimmed.starts_with("https://")
-        || trimmed.starts_with("ssh://")
-        || trimmed.starts_with("git@");
-    if !valid_scheme {
+    if trimmed.len() > MAX_REPO_URL_LEN {
+        return Err(GitOpsError::Validation(format!(
+            "repo_url exceeds maximum length of {MAX_REPO_URL_LEN} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_whitespace) || !trimmed.is_ascii() {
         return Err(GitOpsError::Validation(
-            "repo_url must use https://, ssh://, or git@ SSH syntax".to_owned(),
+            "repo_url must not contain whitespace or non-ASCII characters".to_owned(),
         ));
     }
-    // Reject embedded credentials in HTTPS URLs (`https://user:pass@host`).
-    if let Some(rest) = trimmed.strip_prefix("https://")
-        && let Some(authority) = rest.split('/').next()
-        && authority.contains('@')
-    {
-        return Err(GitOpsError::Validation(
-            "repo_url must not embed plaintext credentials; use credential_ref/credential_secret"
-                .to_owned(),
-        ));
+
+    if trimmed.starts_with("https://") {
+        let parsed = crate::notify::egress::parse_url(trimmed, false)
+            .map_err(|e| GitOpsError::Validation(format!("invalid HTTPS repo_url: {e}")))?;
+        let canonical_host = check_repo_host_ssrf(&parsed.host)?;
+        return Ok(("https".to_owned(), canonical_host, parsed.port));
     }
+
+    if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        if rest.contains('#') {
+            return Err(GitOpsError::Validation(
+                "repo_url must not contain a fragment".to_owned(),
+            ));
+        }
+        let split = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, _) = rest.split_at(split);
+        if authority.is_empty() || authority.contains('\\') || authority.contains('%') {
+            return Err(GitOpsError::Validation(
+                "repo_url has an invalid SSH authority".to_owned(),
+            ));
+        }
+        let hostport = match authority.rsplit_once('@') {
+            Some((userinfo, hp)) => {
+                if userinfo.is_empty() || userinfo.contains(':') || userinfo.contains('@') {
+                    return Err(GitOpsError::Validation(
+                        "repo_url must not embed plaintext credentials; use credential_ref/credential_secret"
+                            .to_owned(),
+                    ));
+                }
+                hp
+            }
+            None => authority,
+        };
+        let (canonical_host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
+            let Some((inside, after)) = bracketed.split_once(']') else {
+                return Err(GitOpsError::Validation(
+                    "repo_url has a malformed IPv6 literal".to_owned(),
+                ));
+            };
+            let Ok(std::net::IpAddr::V6(_)) = inside.parse::<std::net::IpAddr>() else {
+                return Err(GitOpsError::Validation(
+                    "repo_url has a malformed IPv6 literal".to_owned(),
+                ));
+            };
+            let port = if after.is_empty() {
+                22
+            } else if let Some(p) = after.strip_prefix(':') {
+                parse_repo_port(p)?
+            } else {
+                return Err(GitOpsError::Validation(
+                    "repo_url has an invalid port".to_owned(),
+                ));
+            };
+            (check_repo_host_ssrf(inside)?, port)
+        } else {
+            let (host, port) = match hostport.rsplit_once(':') {
+                Some((h, p)) => (h, parse_repo_port(p)?),
+                None => (hostport, 22),
+            };
+            (parse_bracketed_or_named_host(host)?, port)
+        };
+        return Ok(("ssh".to_owned(), canonical_host, port));
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("git@") {
+        let Some((host, path)) = rest.split_once(':') else {
+            return Err(GitOpsError::Validation(
+                "git@ SSH repo_url must use `git@<host>:<path>` syntax".to_owned(),
+            ));
+        };
+        if path.is_empty() || host.contains(['/', '@', '?', '#', '\\', '%']) {
+            return Err(GitOpsError::Validation(
+                "git@ SSH repo_url must use `git@<host>:<path>` syntax".to_owned(),
+            ));
+        }
+        let canonical_host = parse_bracketed_or_named_host(host)?;
+        return Ok(("ssh".to_owned(), canonical_host, 22));
+    }
+
+    Err(GitOpsError::Validation(
+        "repo_url must use https://, ssh://, or git@ SSH syntax".to_owned(),
+    ))
+}
+
+fn validate_repo_url(url: &str) -> Result<(), GitOpsError> {
+    let _ = parse_repo_url_origin(url)?;
     Ok(())
 }
 
@@ -2008,17 +2255,49 @@ fn verify_palisade_signature_header(
     body: &[u8],
     now_secs: i64,
 ) -> Result<(), GitOpsError> {
+    if header.len() > MAX_SIGNATURE_HEADER_LEN {
+        return Err(GitOpsError::Unauthorized(
+            "X-Palisade-Signature header exceeds maximum allowed length".to_owned(),
+        ));
+    }
     let mut timestamp: Option<i64> = None;
     let mut tags: Vec<&str> = Vec::new();
     for part in header.split(',') {
-        let Some((k, v)) = part.trim().split_once('=') else {
-            continue;
+        let segment = part.trim();
+        let Some((k, v)) = segment.split_once('=') else {
+            return Err(GitOpsError::Unauthorized(
+                "malformed X-Palisade-Signature segment".to_owned(),
+            ));
         };
-        match k.trim() {
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            return Err(GitOpsError::Unauthorized(
+                "malformed X-Palisade-Signature segment".to_owned(),
+            ));
+        }
+        match key {
             "t" => {
-                timestamp = v.trim().parse::<i64>().ok();
+                if timestamp.is_some() {
+                    return Err(GitOpsError::Unauthorized(
+                        "X-Palisade-Signature contains duplicate `t=` timestamp".to_owned(),
+                    ));
+                }
+                let parsed = val.parse::<i64>().map_err(|_| {
+                    GitOpsError::Unauthorized(
+                        "X-Palisade-Signature missing valid `t=` timestamp".to_owned(),
+                    )
+                })?;
+                timestamp = Some(parsed);
             }
-            "v1" => tags.push(v.trim()),
+            "v1" => {
+                if tags.len() >= MAX_SIGNATURE_CANDIDATES {
+                    return Err(GitOpsError::Unauthorized(
+                        "X-Palisade-Signature exceeds maximum `v1=` signature count".to_owned(),
+                    ));
+                }
+                tags.push(val);
+            }
             _ => {}
         }
     }
@@ -2027,7 +2306,7 @@ fn verify_palisade_signature_header(
             "X-Palisade-Signature missing valid `t=` timestamp".to_owned(),
         ));
     };
-    if (now_secs - ts).abs() > WEBHOOK_REPLAY_WINDOW_SECS {
+    if now_secs.abs_diff(ts) > WEBHOOK_REPLAY_WINDOW_SECS.unsigned_abs() {
         return Err(GitOpsError::Unauthorized(
             "webhook signature timestamp outside replay window".to_owned(),
         ));
@@ -2096,4 +2375,99 @@ fn format_rfc3339(secs: i64) -> String {
     jiff::Timestamp::from_second(secs)
         .map(|t| t.to_string())
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod cap_tests {
+    use super::*;
+    use palisade_policy::gitops::layout::{ScaffoldOptions, scaffold_repo};
+
+    #[test]
+    fn version_history_is_capped_per_tenant() {
+        let svc = GitOpsService::default();
+        let fetcher = Arc::new(InMemoryGitFetcher::default());
+        svc.set_fetcher(fetcher.clone());
+        let repo_url = "https://git.example.com/org/policy.git";
+        svc.create_source(
+            "t1",
+            "src-cap".to_owned(),
+            CreateSourceInput {
+                id: None,
+                name: "Cap Source".to_owned(),
+                repo_url: repo_url.to_owned(),
+                git_ref: "main".to_owned(),
+                path: String::new(),
+                env: "prod".to_owned(),
+                credential_ref: None,
+                credential_secret: None,
+                interval_secs: None,
+                webhook_secret: None,
+                prune: false,
+                auto_deploy: false,
+                require_signed_commits: false,
+                allowed_signers: Vec::new(),
+                console_approval_mode: ConsoleApprovalMode::SuggestedPatchQueue,
+                drift_resolution: DriftResolutionMode::RevertOnNextSync,
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+
+        // Pre-seed history near the cap to verify sync_source enforces MAX_VERSION_HISTORY_PER_TENANT
+        // and evicts oldest records while keeping the newest ones.
+        {
+            let mut guard = lock_tracked(&svc.inner);
+            let hist = guard.version_history.entry("t1".to_owned()).or_default();
+            for i in 0..MAX_VERSION_HISTORY_PER_TENANT {
+                let offset = i64::try_from(i).unwrap();
+                hist.push(PolicyVersionRecord {
+                    policy_id: format!("policy:seed-{i}"),
+                    revision: 1,
+                    source_id: "src-cap".to_owned(),
+                    env: "prod".to_owned(),
+                    source: PolicyVersionSource {
+                        kind: PolicySourceKind::Gitops,
+                        repo: Some(repo_url.to_owned()),
+                        commit_sha: Some(format!("seed-{i:04}")),
+                        author: Some("ci".to_owned()),
+                        pr_url: None,
+                    },
+                    deployed: false,
+                    recorded_at: 1_700_000_000 + offset,
+                });
+            }
+        }
+
+        let files = scaffold_repo(&ScaffoldOptions {
+            default_tenant: Some("t1".to_owned()),
+            ..ScaffoldOptions::default()
+        });
+        fetcher.set_commit(
+            repo_url,
+            "main",
+            FetchedCommit {
+                sha: "new-head-sha".to_owned(),
+                author: "ci".to_owned(),
+                message: "cap check".to_owned(),
+                pr_url: None,
+                signature: None,
+                files,
+            },
+        );
+        let outcome = svc.sync_source("t1", "src-cap", 1_700_010_000).unwrap();
+        assert_eq!(outcome.status, SyncStatus::Synced);
+        assert!(!outcome.policy_versions.is_empty());
+
+        let hist = svc.version_history("t1");
+        assert_eq!(hist.len(), MAX_VERSION_HISTORY_PER_TENANT);
+        assert_eq!(
+            hist.last().unwrap().source.commit_sha.as_deref(),
+            Some("new-head-sha")
+        );
+        assert_ne!(
+            hist.first().unwrap().source.commit_sha.as_deref(),
+            Some("seed-0000")
+        );
+    }
 }
