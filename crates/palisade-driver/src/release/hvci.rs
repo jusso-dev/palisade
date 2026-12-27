@@ -167,6 +167,24 @@ pub enum HvciViolation<'a> {
         /// Observed virtual address.
         virtual_address: u32,
     },
+    /// A section's `VirtualAddress` is zero (overlaps PE headers).
+    ZeroSectionAddress {
+        /// Offending section name.
+        section: &'a str,
+    },
+    /// A section's page-rounded virtual range overflows 32-bit RVA space.
+    SectionAddressOverflow {
+        /// Offending section name.
+        section: &'a str,
+    },
+    /// Two sections overlap on one or more virtual pages (violating HVCI W^X
+    /// page separation).
+    OverlappingSections {
+        /// First overlapping section name.
+        first: &'a str,
+        /// Second overlapping section name.
+        second: &'a str,
+    },
     /// Image has no PE sections.
     NoSections,
     /// Missing `/INTEGRITYCHECK` (`IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY`).
@@ -251,17 +269,55 @@ pub fn verify_hvci_readiness<'a>(image: &'a PeImageSummary<'a>) -> HvciReport<'a
         report.push(HvciViolation::NoSections);
     }
 
+    let page_align = if section_align_ok {
+        u64::from(image.section_alignment)
+    } else {
+        u64::from(HVCI_MIN_SECTION_ALIGNMENT)
+    };
+
     for section in image.sections {
         if section.is_rwx() {
             report.push(HvciViolation::WritableExecutableSection {
                 section: section.name,
             });
         }
-        if section_align_ok && section.virtual_address % image.section_alignment != 0 {
+        if section.virtual_address == 0 {
+            report.push(HvciViolation::ZeroSectionAddress {
+                section: section.name,
+            });
+        } else if section_align_ok && section.virtual_address % image.section_alignment != 0 {
             report.push(HvciViolation::UnalignedSectionAddress {
                 section: section.name,
                 virtual_address: section.virtual_address,
             });
+        }
+        if section.virtual_address != 0 && section_page_interval(section, page_align).is_none() {
+            report.push(HvciViolation::SectionAddressOverflow {
+                section: section.name,
+            });
+        }
+    }
+
+    for (i, first) in image.sections.iter().enumerate() {
+        if first.virtual_address == 0 {
+            continue;
+        }
+        let Some((first_start, first_end)) = section_page_interval(first, page_align) else {
+            continue;
+        };
+        for second in &image.sections[i + 1..] {
+            if second.virtual_address == 0 {
+                continue;
+            }
+            let Some((second_start, second_end)) = section_page_interval(second, page_align) else {
+                continue;
+            };
+            if first_start < second_end && second_start < first_end {
+                report.push(HvciViolation::OverlappingSections {
+                    first: first.name,
+                    second: second.name,
+                });
+            }
         }
     }
 
@@ -294,6 +350,26 @@ pub fn verify_hvci_readiness<'a>(image: &'a PeImageSummary<'a>) -> HvciReport<'a
     }
 
     report
+}
+
+/// Computes the page-rounded half-open virtual address interval `[start, end)`
+/// for `section` under a power-of-two `page_align >= 0x1000`, returning `None`
+/// if the range overflows 32-bit PE RVA space.
+fn section_page_interval(section: &PeSectionInfo<'_>, page_align: u64) -> Option<(u64, u64)> {
+    let start = u64::from(section.virtual_address);
+    let span = u64::from(section.virtual_size.max(section.raw_size));
+    let mask = page_align - 1;
+    let page_start = start & !mask;
+    let raw_end = if span == 0 {
+        start.checked_add(page_align)?
+    } else {
+        start.checked_add(span)?
+    };
+    let page_end = raw_end.checked_add(mask)? & !mask;
+    if page_end > u64::from(u32::MAX) + 1 {
+        return None;
+    }
+    Some((page_start, page_end))
 }
 
 /// Signing route used to sign a `palisade-driver` binary (#112).

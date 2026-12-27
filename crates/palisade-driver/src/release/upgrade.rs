@@ -215,6 +215,17 @@ pub enum UpgradeState {
         /// Target version whose swap did not take effect.
         failed_target: DriverVersion,
     },
+    /// Reboot produced a binary whose SHA-256 did not match the staged digest
+    /// or whose version was neither the staged target nor the expected prior
+    /// version (for example an unauthorised downgrade or TOCTOU binary swap).
+    TamperingDetected {
+        /// Version reported by the booted driver.
+        booted: DriverVersion,
+        /// Previously enforcing version prior to reboot.
+        expected_previous: DriverVersion,
+        /// Target version that had been staged.
+        staged_target: DriverVersion,
+    },
 }
 
 /// Errors returned by [`DriverUpgradeMachine`].
@@ -222,10 +233,13 @@ pub enum UpgradeState {
 pub enum UpgradeError {
     /// Staged target version equals the already-running version.
     AlreadyAtVersion,
-    /// Staged target version is older than the running version and downgrade was not permitted.
+    /// Staged target version is older than the monotonic minimum version floor
+    /// and downgrade was not permitted.
     DowngradeNotAllowed,
     /// Staged binary failed HVCI or Authenticode verification.
     UnverifiedCandidate,
+    /// Staged binary digest was all zeroes.
+    InvalidDigest,
     /// No upgrade is currently staged.
     NoUpgradeStaged,
     /// Boot swap was not scheduled before reboot completion was reported.
@@ -241,6 +255,7 @@ pub enum UpgradeError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriverUpgradeMachine {
     state: UpgradeState,
+    min_allowed_version: DriverVersion,
     allow_downgrade: bool,
 }
 
@@ -250,8 +265,15 @@ impl DriverUpgradeMachine {
     pub const fn new(running: DriverVersion) -> Self {
         Self {
             state: UpgradeState::Active { running },
+            min_allowed_version: running,
             allow_downgrade: false,
         }
+    }
+
+    /// Monotonic minimum allowed driver version enforced when downgrades are disabled.
+    #[must_use]
+    pub const fn min_allowed_version(&self) -> DriverVersion {
+        self.min_allowed_version
     }
 
     /// Configures whether authorised rollbacks to an older version may be staged.
@@ -275,6 +297,7 @@ impl DriverUpgradeMachine {
             | UpgradeState::StagedAwaitingReboot { running, .. }
             | UpgradeState::CompletedAfterReboot { running, .. }
             | UpgradeState::RolledBack { running, .. } => running,
+            UpgradeState::TamperingDetected { booted, .. } => booted,
         }
     }
 
@@ -305,8 +328,9 @@ impl DriverUpgradeMachine {
     ///
     /// # Errors
     ///
-    /// Returns [`UpgradeError`] if verification failed, versions match, or an
-    /// unpermitted downgrade is attempted.
+    /// Returns [`UpgradeError`] if verification failed, `staged_sha256` is all
+    /// zeroes, versions match, or an unpermitted downgrade below the monotonic
+    /// version floor is attempted.
     pub fn stage_upgrade(
         &mut self,
         target: DriverVersion,
@@ -317,11 +341,19 @@ impl DriverUpgradeMachine {
         if !hvci_verified || !signature_verified {
             return Err(UpgradeError::UnverifiedCandidate);
         }
+        if constant_time_eq_32(&staged_sha256, &[0u8; 32]) {
+            return Err(UpgradeError::InvalidDigest);
+        }
         let running = self.enforcing_version();
         if target == running {
             return Err(UpgradeError::AlreadyAtVersion);
         }
-        if target < running && !self.allow_downgrade {
+        let floor = if self.min_allowed_version > running {
+            self.min_allowed_version
+        } else {
+            running
+        };
+        if target < floor && !self.allow_downgrade {
             return Err(UpgradeError::DowngradeNotAllowed);
         }
         self.state = UpgradeState::StagedAwaitingReboot {
@@ -364,7 +396,12 @@ impl DriverUpgradeMachine {
     }
 
     /// Reconciles the state machine after the endpoint reboots and reports
-    /// `booted_version`.
+    /// `booted_version` and `booted_sha256`.
+    ///
+    /// Requires constant-time equality between `booted_sha256` and the staged
+    /// digest before transitioning to [`UpgradeState::CompletedAfterReboot`],
+    /// and never lowers [`Self::min_allowed_version`] on an unexpected or
+    /// tampered boot.
     ///
     /// # Errors
     ///
@@ -373,12 +410,13 @@ impl DriverUpgradeMachine {
     pub fn on_reboot_complete(
         &mut self,
         booted_version: DriverVersion,
+        booted_sha256: [u8; 32],
     ) -> Result<UpgradeState, UpgradeError> {
         let UpgradeState::StagedAwaitingReboot {
             running,
             staged,
+            staged_sha256,
             swap_scheduled,
-            ..
         } = self.state
         else {
             return Err(UpgradeError::NoUpgradeStaged);
@@ -386,15 +424,25 @@ impl DriverUpgradeMachine {
         if !swap_scheduled {
             return Err(UpgradeError::SwapNotScheduled);
         }
-        self.state = if booted_version == staged {
+        let digest_matches = constant_time_eq_32(&booted_sha256, &staged_sha256);
+        self.state = if booted_version == staged && digest_matches {
+            if staged > self.min_allowed_version {
+                self.min_allowed_version = staged;
+            }
             UpgradeState::CompletedAfterReboot {
                 running: staged,
                 previous: running,
             }
-        } else {
+        } else if booted_version == running && booted_version != staged {
             UpgradeState::RolledBack {
-                running: booted_version,
+                running,
                 failed_target: staged,
+            }
+        } else {
+            UpgradeState::TamperingDetected {
+                booted: booted_version,
+                expected_previous: running,
+                staged_target: staged,
             }
         };
         Ok(self.state)
@@ -553,7 +601,7 @@ pub fn authorise_uninstall(
     if auth.scope != AuthorisationScope::DriverUninstall {
         return Err(UninstallError::WrongScope);
     }
-    if !ct_eq_32(&auth.expected_code_digest, &req.presented_code_digest) {
+    if !constant_time_eq_32(&auth.expected_code_digest, &req.presented_code_digest) {
         return Err(UninstallError::InvalidAuthorisationCode);
     }
 
@@ -580,7 +628,7 @@ pub fn authorise_uninstall(
 
 /// Constant-time 32-byte equality check without timing side channels.
 #[must_use]
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub const fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     let mut i = 0;
     while i < 32 {

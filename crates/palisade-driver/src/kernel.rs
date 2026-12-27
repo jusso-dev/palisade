@@ -38,7 +38,10 @@ use crate::registration::{
     self, CallbackApi, CallbackKind, OBJECT_CALLBACK_ALTITUDE, REGISTRY_CALLBACK_ALTITUDE,
     Registered,
 };
-use crate::registry::{RegistryVerdict, RegistryWrite, join_registry_path};
+use crate::registry::{
+    RegistryVerdict, RegistryWrite, join_registry_path, normalize_registry_relative_utf16,
+    normalize_registry_utf16,
+};
 use crate::ring::AsyncRecord;
 use crate::text::Utf8Buf;
 
@@ -189,9 +192,9 @@ struct MemoryBasicInformation {
 
 /// Common prefix of object-bearing registry pre-operation structures
 /// (`RegNtPreDeleteKey`, `RegNtPreSetValueKey`, `RegNtPreDeleteValueKey`,
-/// `RegNtPreRenameKey`, `RegNtPreSetKeySecurity`, `RegNtPreRestoreKey`,
-/// `RegNtPreReplaceKey`). Only value operations carry a valid `name` pointer
-/// as their second field.
+/// `RegNtPreRenameKey`, `RegNtPreUnLoadKey`, `RegNtPreSetKeySecurity`,
+/// `RegNtPreRestoreKey`, `RegNtPreReplaceKey`). Value operations carry
+/// `ValueName` and `RegNtPreRenameKey` carries `NewName` as their second field.
 #[repr(C)]
 struct RegPreInfo {
     object: *mut c_void,
@@ -217,6 +220,7 @@ const REG_NT_PRE_DELETE_VALUE_KEY: usize = 2;
 const REG_NT_PRE_RENAME_KEY: usize = 4;
 const REG_NT_PRE_CREATE_KEY: usize = 10;
 const REG_NT_PRE_CREATE_KEY_EX: usize = 26;
+const REG_NT_PRE_UNLOAD_KEY: usize = 34;
 const REG_NT_PRE_SET_KEY_SECURITY: usize = 38;
 const REG_NT_PRE_RESTORE_KEY: usize = 41;
 const REG_NT_PRE_REPLACE_KEY: usize = 45;
@@ -917,7 +921,58 @@ unsafe extern "system" fn object_pre(
     OB_PREOP_SUCCESS
 }
 
-/// Resolves a kernel registry key object into a UTF-8 path via
+/// Converts a kernel registry `UNICODE_STRING` into a normalised UTF-8 buffer,
+/// collapsing consecutive `\` separators and trimming trailing `\` separators
+/// while streaming UTF-16 code units so overlong backslash runs cannot truncate
+/// a protected suffix.
+///
+/// # Safety
+///
+/// `s` is null or points to a valid `UNICODE_STRING` whose buffer holds
+/// `length` bytes for the duration of the call.
+unsafe fn utf8_registry_of<const N: usize>(s: *const UnicodeString) -> Utf8Buf<N> {
+    if s.is_null() {
+        return Utf8Buf::new();
+    }
+    // SAFETY: the caller guarantees `s` is valid.
+    let s = unsafe { &*s };
+    if s.buffer.is_null() {
+        return Utf8Buf::new();
+    }
+    let count = usize::from(s.length) / 2;
+    let base = s.buffer;
+    // SAFETY: the buffer holds `count` UTF-16 code units; `read_unaligned`
+    // avoids UB if a kernel caller supplies an unaligned `UNICODE_STRING` buffer.
+    normalize_registry_utf16((0..count).map(|i| unsafe { ptr::read_unaligned(base.add(i)) }))
+}
+
+/// Converts a relative registry `UNICODE_STRING` (such as `RenameKey::NewName`)
+/// while stripping leading `\` separators, collapsing consecutive `\`
+/// separators, and trimming trailing `\` separators before truncation.
+///
+/// # Safety
+///
+/// `s` is null or points to a valid `UNICODE_STRING` whose buffer holds
+/// `length` bytes for the duration of the call.
+unsafe fn utf8_registry_relative_of<const N: usize>(s: *const UnicodeString) -> Utf8Buf<N> {
+    if s.is_null() {
+        return Utf8Buf::new();
+    }
+    // SAFETY: the caller guarantees `s` is valid.
+    let s = unsafe { &*s };
+    if s.buffer.is_null() {
+        return Utf8Buf::new();
+    }
+    let count = usize::from(s.length) / 2;
+    let base = s.buffer;
+    // SAFETY: the buffer holds `count` UTF-16 code units; `read_unaligned`
+    // avoids UB if a kernel caller supplies an unaligned `UNICODE_STRING` buffer.
+    normalize_registry_relative_utf16(
+        (0..count).map(|i| unsafe { ptr::read_unaligned(base.add(i)) }),
+    )
+}
+
+/// Resolves a kernel registry key object into a normalised UTF-8 path via
 /// `CmCallbackGetKeyObjectIDEx`.
 ///
 /// # Safety
@@ -933,10 +988,21 @@ unsafe fn key_name_of<const N: usize>(cookie: &i64, object: *mut c_void) -> Opti
         return None;
     }
     // SAFETY: `name` was returned by the kernel and is released immediately below.
-    let key = unsafe { utf8_of(name) };
+    let key = unsafe { utf8_registry_of(name) };
     // SAFETY: releases the name returned above, once.
     unsafe { CmCallbackReleaseKeyObjectIDEx(name) };
     Some(key)
+}
+
+fn current_registry_caller() -> (u32, u64, u64) {
+    // SAFETY: plain queries of the current process.
+    let (caller_pid, caller_start_key) = unsafe {
+        (
+            handle_to_u32(PsGetCurrentProcessId()),
+            PsGetProcessStartKey(IoGetCurrentProcess()),
+        )
+    };
+    (caller_pid, caller_start_key, now_ms())
 }
 
 unsafe extern "system" fn registry_pre(
@@ -951,88 +1017,156 @@ unsafe extern "system" fn registry_pre(
     if cookie == 0 {
         return STATUS_SUCCESS;
     }
-    let (operation, key, value_name): (
-        RegistryOperation,
-        Utf8Buf<MAX_ABI_PATH_BYTES>,
-        Utf8Buf<64>,
-    ) = match class as usize {
+    let verdict = match class as usize {
         REG_NT_PRE_DELETE_KEY
         | REG_NT_PRE_SET_VALUE_KEY
         | REG_NT_PRE_DELETE_VALUE_KEY
-        | REG_NT_PRE_RENAME_KEY
-        | REG_NT_PRE_SET_KEY_SECURITY
-        | REG_NT_PRE_RESTORE_KEY
-        | REG_NT_PRE_REPLACE_KEY => {
+        | REG_NT_PRE_SET_KEY_SECURITY => {
             // SAFETY: each of these pre-operation structures begins with `Object: PVOID`,
-            // and value operations have `ValueName: *const UnicodeString` as their second field.
+            // and value operations carry `ValueName: *const UnicodeString` as their second field.
             let pre = unsafe { &*argument.cast::<RegPreInfo>() };
-            // SAFETY: `pre.object` is the registry key object of this callback, or null.
-            let key = unsafe { key_name_of(&cookie, pre.object) };
-            let Some(key) = key else {
-                return STATUS_SUCCESS;
-            };
             let (operation, has_value_name) = match class as usize {
                 REG_NT_PRE_DELETE_KEY => (RegistryOperation::DeleteKey, false),
                 REG_NT_PRE_SET_VALUE_KEY => (RegistryOperation::SetValue, true),
                 REG_NT_PRE_DELETE_VALUE_KEY => (RegistryOperation::DeleteValue, true),
-                REG_NT_PRE_RENAME_KEY => (RegistryOperation::RenameKey, false),
                 REG_NT_PRE_SET_KEY_SECURITY => (RegistryOperation::SetSecurity, false),
-                // RestoreKey and ReplaceKey overwrite an existing key/hive from a file.
-                REG_NT_PRE_RESTORE_KEY | REG_NT_PRE_REPLACE_KEY => {
-                    (RegistryOperation::SetValue, false)
-                }
                 _ => return STATUS_SUCCESS,
             };
-            let value_name = if has_value_name {
-                // SAFETY: value operations carry a valid `*const UnicodeString` or null.
-                unsafe { utf8_of(pre.name) }
+            let (caller_pid, caller_start_key, now) = current_registry_caller();
+            // SAFETY: `pre.object` is the registry key object of this callback, or null.
+            match unsafe { key_name_of::<MAX_ABI_PATH_BYTES>(&cookie, pre.object) } {
+                Some(key) => {
+                    let value_name: Utf8Buf<64> = if has_value_name {
+                        // SAFETY: value operations carry a valid `*const UnicodeString` or null.
+                        unsafe { utf8_of(pre.name) }
+                    } else {
+                        Utf8Buf::new()
+                    };
+                    let write = RegistryWrite {
+                        caller_pid,
+                        caller_start_key,
+                        operation,
+                        key_path: key.as_str(),
+                        value_name: value_name.as_str(),
+                    };
+                    with_state(|s| s.engine.on_registry(&write, now))
+                }
+                None => with_state(|s| {
+                    s.engine
+                        .on_registry_unresolvable(caller_pid, caller_start_key, operation, now)
+                }),
+            }
+        }
+        REG_NT_PRE_RENAME_KEY => {
+            // SAFETY: `REG_RENAME_KEY_INFORMATION` begins with `(Object, NewName)`.
+            let pre = unsafe { &*argument.cast::<RegPreInfo>() };
+            let (caller_pid, caller_start_key, now) = current_registry_caller();
+            // SAFETY: `pre.object` is the registry key object of this callback, or null.
+            match unsafe { key_name_of::<MAX_ABI_PATH_BYTES>(&cookie, pre.object) } {
+                Some(key) => {
+                    // SAFETY: `NewName` is a valid `*const UnicodeString` or null.
+                    let new_name: Utf8Buf<MAX_ABI_PATH_BYTES> =
+                        unsafe { utf8_registry_relative_of(pre.name) };
+                    let write = RegistryWrite {
+                        caller_pid,
+                        caller_start_key,
+                        operation: RegistryOperation::RenameKey,
+                        key_path: key.as_str(),
+                        value_name: "",
+                    };
+                    with_state(|s| s.engine.on_registry_rename(&write, new_name.as_str(), now))
+                }
+                None => with_state(|s| {
+                    s.engine.on_registry_unresolvable(
+                        caller_pid,
+                        caller_start_key,
+                        RegistryOperation::RenameKey,
+                        now,
+                    )
+                }),
+            }
+        }
+        REG_NT_PRE_RESTORE_KEY | REG_NT_PRE_REPLACE_KEY | REG_NT_PRE_UNLOAD_KEY => {
+            // SAFETY: `REG_RESTORE_KEY_INFORMATION`, `REG_REPLACE_KEY_INFORMATION`, and
+            // `REG_UNLOAD_KEY_INFORMATION` all begin with `Object: PVOID`.
+            let pre = unsafe { &*argument.cast::<RegPreInfo>() };
+            let operation = if class as usize == REG_NT_PRE_UNLOAD_KEY {
+                RegistryOperation::DeleteKey
             } else {
-                Utf8Buf::new()
+                RegistryOperation::SetValue
             };
-            (operation, key, value_name)
+            let (caller_pid, caller_start_key, now) = current_registry_caller();
+            // SAFETY: `pre.object` is the registry key object of this callback, or null.
+            match unsafe { key_name_of::<MAX_ABI_PATH_BYTES>(&cookie, pre.object) } {
+                Some(key) => {
+                    let write = RegistryWrite {
+                        caller_pid,
+                        caller_start_key,
+                        operation,
+                        key_path: key.as_str(),
+                        value_name: "",
+                    };
+                    with_state(|s| s.engine.on_registry_subtree(&write, now))
+                }
+                None => with_state(|s| {
+                    s.engine
+                        .on_registry_unresolvable(caller_pid, caller_start_key, operation, now)
+                }),
+            }
         }
         REG_NT_PRE_CREATE_KEY => {
             // SAFETY: `argument` points to `REG_PRE_CREATE_KEY_INFORMATION`.
             let pre = unsafe { &*argument.cast::<RegPreCreateInfo>() };
+            let (caller_pid, caller_start_key, now) = current_registry_caller();
             // SAFETY: `complete_name` is a valid `UNICODE_STRING` or null.
-            let key = unsafe { utf8_of(pre.complete_name) };
-            (RegistryOperation::CreateKey, key, Utf8Buf::new())
+            let key: Utf8Buf<MAX_ABI_PATH_BYTES> = unsafe { utf8_registry_of(pre.complete_name) };
+            let write = RegistryWrite {
+                caller_pid,
+                caller_start_key,
+                operation: RegistryOperation::CreateKey,
+                key_path: key.as_str(),
+                value_name: "",
+            };
+            with_state(|s| s.engine.on_registry(&write, now))
         }
         REG_NT_PRE_CREATE_KEY_EX => {
             // SAFETY: `argument` points to `REG_CREATE_KEY_INFORMATION`.
             let pre = unsafe { &*argument.cast::<RegPreCreateExInfo>() };
+            let (caller_pid, caller_start_key, now) = current_registry_caller();
             // SAFETY: `complete_name` is a valid `UNICODE_STRING` or null.
-            let complete: Utf8Buf<MAX_ABI_PATH_BYTES> = unsafe { utf8_of(pre.complete_name) };
-            let key = if pre.root_object.is_null() || complete.as_str().starts_with('\\') {
-                complete
-            } else if let Some(root) =
-                // SAFETY: `root_object` is a valid key object supplied by Cm.
-                unsafe { key_name_of::<MAX_ABI_PATH_BYTES>(&cookie, pre.root_object) }
-            {
-                join_registry_path(root.as_str(), complete.as_str())
-            } else {
-                return STATUS_SUCCESS;
-            };
-            (RegistryOperation::CreateKey, key, Utf8Buf::new())
+            let complete: Utf8Buf<MAX_ABI_PATH_BYTES> =
+                unsafe { utf8_registry_of(pre.complete_name) };
+            let key: Option<Utf8Buf<MAX_ABI_PATH_BYTES>> =
+                if pre.root_object.is_null() || complete.as_str().starts_with('\\') {
+                    Some(complete)
+                } else {
+                    // SAFETY: `root_object` is a valid key object supplied by Cm.
+                    unsafe { key_name_of::<MAX_ABI_PATH_BYTES>(&cookie, pre.root_object) }
+                        .map(|root| join_registry_path(root.as_str(), complete.as_str()))
+                };
+            match key {
+                Some(key) => {
+                    let write = RegistryWrite {
+                        caller_pid,
+                        caller_start_key,
+                        operation: RegistryOperation::CreateKey,
+                        key_path: key.as_str(),
+                        value_name: "",
+                    };
+                    with_state(|s| s.engine.on_registry(&write, now))
+                }
+                None => with_state(|s| {
+                    s.engine.on_registry_unresolvable(
+                        caller_pid,
+                        caller_start_key,
+                        RegistryOperation::CreateKey,
+                        now,
+                    )
+                }),
+            }
         }
         _ => return STATUS_SUCCESS,
     };
-    // SAFETY: plain queries of the current process.
-    let (caller_pid, caller_start_key) = unsafe {
-        (
-            handle_to_u32(PsGetCurrentProcessId()),
-            PsGetProcessStartKey(IoGetCurrentProcess()),
-        )
-    };
-    let now = now_ms();
-    let write = RegistryWrite {
-        caller_pid,
-        caller_start_key,
-        operation,
-        key_path: key.as_str(),
-        value_name: value_name.as_str(),
-    };
-    let verdict = with_state(|s| s.engine.on_registry(&write, now));
     if verdict == RegistryVerdict::Deny {
         STATUS_ACCESS_DENIED
     } else {

@@ -22,7 +22,7 @@ use palisade_core::driver_abi::{AccessKind, DriverFailureMode, VerdictAction, Ve
 
 use crate::minifilter::cache::{
     CacheLookup, DEFAULT_CACHE_CAPACITY, DEFAULT_SECOND_LOOK_WINDOW_SECS, InvalidationReason,
-    StreamContext, StreamContextCache, StreamKey, fnv1a_ascii_ci,
+    StreamContext, StreamContextCache, StreamKey, fnv1a_ascii_ci, normalize_stream_name,
 };
 use crate::minifilter::exclusions::{
     BreakGlassState, ExclusionMatch, ExclusionRegistry, TrustedAgentList, UnloadDecision,
@@ -397,11 +397,11 @@ pub struct SectionSyncRequest<'a> {
 
 impl SectionSyncRequest<'_> {
     /// Returns `true` when this request targets a named alternate data stream
-    /// (non-empty and not the default `$DATA` stream).
+    /// (non-empty and not the default `$DATA` stream after stripping leading
+    /// `:` and trailing `:$DATA`).
     #[must_use]
     pub fn is_ads(&self) -> bool {
-        self.stream_name
-            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("$DATA"))
+        normalize_stream_name(self.stream_name).is_some()
     }
 }
 
@@ -837,8 +837,10 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
             .any(|r| r.volume_serial == volume_serial && r.file_id == file_id && r.pid == pid)
     }
 
-    /// `IRP_MJ_WRITE` callback: invalidates cached verdicts/hashes and records writer origin/owner.
+    /// `IRP_MJ_WRITE` callback: invalidates cached verdicts/hashes, taints any
+    /// matching in-flight queries, and records writer origin/owner.
     pub fn on_write(&mut self, event: WriteEvent<'_>) -> usize {
+        let _ = self.port.taint_file(event.volume_serial, event.file_id);
         let removed = self.cache.record_write_origin(
             event.volume_serial,
             event.file_id,
@@ -851,7 +853,8 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
         removed
     }
 
-    /// `IRP_MJ_SET_INFORMATION` callback: invalidates cached verdicts on rename, hard link, or disposition.
+    /// `IRP_MJ_SET_INFORMATION` callback: invalidates cached verdicts and taints
+    /// matching in-flight queries on rename, hard link, or disposition.
     pub fn on_set_information(&mut self, event: SetInfoEvent) -> usize {
         let reason = match event.kind {
             SetInfoKind::Rename => InvalidationReason::Rename,
@@ -859,16 +862,18 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
             SetInfoKind::Disposition => InvalidationReason::Disposition,
             SetInfoKind::Other => return 0,
         };
+        let _ = self.port.taint_file(event.volume_serial, event.file_id);
         self.cache
             .invalidate_file(event.volume_serial, event.file_id, reason)
     }
 
     /// `IRP_MJ_CLEANUP` callback: when a handle closed after writing, invalidates any cached
-    /// entry and records finalized origin/owner attribution.
+    /// entry, taints matching in-flight queries, and records finalized origin/owner attribution.
     pub fn on_cleanup(&mut self, event: CleanupEvent<'_>) -> usize {
         if !event.was_written {
             return 0;
         }
+        let _ = self.port.taint_file(event.volume_serial, event.file_id);
         let removed = self.cache.record_write_origin(
             event.volume_serial,
             event.file_id,
@@ -967,46 +972,9 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
             });
         }
 
-        // 4. DataExec policy: audited by default.
-        if req.access_kind == AccessKind::DataExec {
-            match self.config.data_exec_policy {
-                DataExecPolicy::AuditDefault => {
-                    self.metrics.opened_name_queries =
-                        self.metrics.opened_name_queries.saturating_add(1);
-                    self.metrics.data_exec_audited =
-                        self.metrics.data_exec_audited.saturating_add(1);
-                    self.metrics.allowed_total = self.metrics.allowed_total.saturating_add(1);
-                    return SectionSyncStep::Decided(SectionSyncDecision {
-                        ntstatus: STATUS_SUCCESS,
-                        verdict: VerdictAction::AuditAllow,
-                        source: DecisionSource::DataExecAudited,
-                        name_resolution: NameResolutionKind::Opened,
-                        notifier: None,
-                        exclusion_warning: None,
-                        second_look: false,
-                    });
-                }
-                DataExecPolicy::Ignore => {
-                    self.metrics.opened_name_queries =
-                        self.metrics.opened_name_queries.saturating_add(1);
-                    self.metrics.section_sync_passthrough =
-                        self.metrics.section_sync_passthrough.saturating_add(1);
-                    return SectionSyncStep::Decided(SectionSyncDecision {
-                        ntstatus: STATUS_SUCCESS,
-                        verdict: VerdictAction::Allow,
-                        source: DecisionSource::PassThrough,
-                        name_resolution: NameResolutionKind::Opened,
-                        notifier: None,
-                        exclusion_warning: None,
-                        second_look: false,
-                    });
-                }
-                DataExecPolicy::Enforce => {}
-            }
-        }
-
-        // 5. ADS enforcement: denied by default before any agent round-trip.
-        let is_ads = req.is_ads();
+        // 4. ADS enforcement: denied by default before DataExec or any agent round-trip.
+        let normalized_stream = normalize_stream_name(req.stream_name);
+        let is_ads = normalized_stream.is_some();
         if is_ads && self.config.ads_policy == AdsPolicy::DenyByDefault {
             self.metrics.opened_name_queries = self.metrics.opened_name_queries.saturating_add(1);
             self.metrics.ads_blocked = self.metrics.ads_blocked.saturating_add(1);
@@ -1024,7 +992,9 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
             ));
         }
 
-        // 6. Volume-kind execution policies (`Network`, `Removable`, and fail-closed `Unknown`).
+        // 5. Volume-kind execution policies (`Network`, `Removable`, and fail-closed `Unknown`),
+        // enforced before `DataExecPolicy::AuditDefault`/`Ignore` so data sections from denied
+        // media cannot bypass network or removable deny rules.
         let volume_kind = self
             .volumes
             .get(req.volume_serial)
@@ -1094,6 +1064,44 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
             }
         }
 
+        // 6. DataExec policy: audited by default.
+        if req.access_kind == AccessKind::DataExec {
+            match self.config.data_exec_policy {
+                DataExecPolicy::AuditDefault => {
+                    self.metrics.opened_name_queries =
+                        self.metrics.opened_name_queries.saturating_add(1);
+                    self.metrics.data_exec_audited =
+                        self.metrics.data_exec_audited.saturating_add(1);
+                    self.metrics.allowed_total = self.metrics.allowed_total.saturating_add(1);
+                    return SectionSyncStep::Decided(SectionSyncDecision {
+                        ntstatus: STATUS_SUCCESS,
+                        verdict: VerdictAction::AuditAllow,
+                        source: DecisionSource::DataExecAudited,
+                        name_resolution: NameResolutionKind::Opened,
+                        notifier: None,
+                        exclusion_warning: None,
+                        second_look: false,
+                    });
+                }
+                DataExecPolicy::Ignore => {
+                    self.metrics.opened_name_queries =
+                        self.metrics.opened_name_queries.saturating_add(1);
+                    self.metrics.section_sync_passthrough =
+                        self.metrics.section_sync_passthrough.saturating_add(1);
+                    return SectionSyncStep::Decided(SectionSyncDecision {
+                        ntstatus: STATUS_SUCCESS,
+                        verdict: VerdictAction::Allow,
+                        source: DecisionSource::PassThrough,
+                        name_resolution: NameResolutionKind::Opened,
+                        notifier: None,
+                        exclusion_warning: None,
+                        second_look: false,
+                    });
+                }
+                DataExecPolicy::Enforce => {}
+            }
+        }
+
         // 7. Audited signed process exclusion check (requires path/wildcard + signer).
         if let Some(ExclusionMatch::Process {
             exclusion_id,
@@ -1156,8 +1164,10 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
             self.metrics.normalized_name_queries.saturating_add(1);
 
         // 10. Audited path interoperability exclusion check (checked against normalized path).
-        if let Some(ExclusionMatch::PathInterop { exclusion_id }) =
-            self.exclusions.match_path_interop(req.normalized_path)
+        // Never apply path exclusions to named NTFS alternate data streams.
+        if !is_ads
+            && let Some(ExclusionMatch::PathInterop { exclusion_id }) =
+                self.exclusions.match_path_interop(req.normalized_path)
         {
             self.metrics.allowed_total = self.metrics.allowed_total.saturating_add(1);
             return SectionSyncStep::Decided(SectionSyncDecision {
@@ -1200,7 +1210,7 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
                     removable_signature_only,
                 };
                 copy_truncated(req.normalized_path, &mut query.path, &mut query.path_len);
-                if let Some(stream) = req.stream_name {
+                if let Some(stream) = normalized_stream {
                     copy_truncated(stream, &mut query.stream, &mut query.stream_len);
                 }
                 SectionSyncStep::AskAgent(query)
@@ -1237,6 +1247,11 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
 
     /// Completes a pending [`SectionSyncStep::AskAgent`] request when the agent returns
     /// a [`VerdictReply`], populating the `StreamContext` cache when cacheable.
+    ///
+    /// Returns `None` if `reply` is unmatched, ABI-incompatible, or its in-flight
+    /// entry was tainted by a concurrent write, rename, hard-link, disposition,
+    /// or post-write cleanup (refusing both to cache and to apply a stale verdict
+    /// so the caller must re-evaluate).
     pub fn complete_agent_verdict(
         &mut self,
         reply: &VerdictReply,
@@ -1244,6 +1259,9 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
         now_ms: u64,
     ) -> Option<SectionSyncDecision> {
         let entry = self.port.complete_reply(reply)?;
+        if entry.invalidated {
+            return None;
+        }
         let action = reply.verdict_action().unwrap_or(VerdictAction::Deny);
 
         if reply.cache_ttl_secs > 0

@@ -341,7 +341,18 @@ mod tests {
     fn untrusted_caller_loses_terminate_and_write_rights() {
         let d = evaluate(&open(ADMIN_SHELL, AGENT, ALL_ACCESS), &[], false);
         assert_eq!(d.stripped_access, access::PROTECTED_PROCESS_STRIP_MASK);
-        assert_eq!(d.granted_access & access::PROCESS_TERMINATE, 0);
+        for right in [
+            access::PROCESS_TERMINATE,
+            access::PROCESS_VM_READ,
+            access::PROCESS_VM_WRITE,
+            access::PROCESS_CREATE_PROCESS,
+            access::PROCESS_SET_QUOTA,
+            access::PROCESS_SET_LIMITED_INFORMATION,
+            access::WRITE_DAC,
+            access::WRITE_OWNER,
+        ] {
+            assert_eq!(d.granted_access & right, 0, "right {right:#x} not stripped");
+        }
         assert_ne!(
             d.granted_access & access::PROCESS_QUERY_LIMITED_INFORMATION,
             0
@@ -367,6 +378,21 @@ mod tests {
         req.duplicate = true;
         let d = evaluate(&req, &[], false);
         assert_eq!(d.stripped_access, access::PROTECTED_THREAD_STRIP_MASK);
+        for right in [
+            access::THREAD_SET_THREAD_TOKEN,
+            access::THREAD_SET_INFORMATION,
+            access::THREAD_IMPERSONATE,
+            access::THREAD_DIRECT_IMPERSONATION,
+            access::THREAD_SET_LIMITED_INFORMATION,
+            access::WRITE_DAC,
+            access::WRITE_OWNER,
+        ] {
+            assert_eq!(
+                d.granted_access & right,
+                0,
+                "thread right {right:#x} not stripped"
+            );
+        }
         let rec = record(&req, &d, 3);
         assert_ne!(rec.flags & HANDLE_FLAG_THREAD_OBJECT, 0);
         assert_ne!(rec.flags & HANDLE_FLAG_DUPLICATE, 0);
@@ -452,7 +478,7 @@ mod tests {
                 source: ProcessSelector::not_tags(PROCESS_TAG_TRUSTED),
                 target: ProcessSelector::image([3; 16]),
                 objects: RULE_OBJECT_PROCESS,
-                rights_mask: access::PROCESS_VM_READ,
+                rights_mask: access::PROCESS_QUERY_LIMITED_INFORMATION | access::PROCESS_VM_READ,
                 action: MemoryAccessAction::Report as u32,
                 reserved: 0,
             },
@@ -469,14 +495,20 @@ mod tests {
             &open(
                 ADMIN_SHELL,
                 browser,
-                access::PROCESS_VM_READ | access::PROCESS_VM_WRITE,
+                access::PROCESS_QUERY_LIMITED_INFORMATION
+                    | access::PROCESS_VM_READ
+                    | access::PROCESS_VM_WRITE,
             ),
             &rules,
             false,
         );
-        // Built-in (policy-protected) strips VM_WRITE, rule 0 reports VM_READ.
-        assert_eq!(d.stripped_access, access::PROCESS_VM_WRITE);
-        assert_eq!(d.reported_access, access::PROCESS_VM_READ);
+        // Built-in (policy-protected) strips VM_READ and VM_WRITE; rule 0 reports
+        // the unstripped PROCESS_QUERY_LIMITED_INFORMATION right.
+        assert_eq!(
+            d.stripped_access,
+            access::PROCESS_VM_READ | access::PROCESS_VM_WRITE
+        );
+        assert_eq!(d.reported_access, access::PROCESS_QUERY_LIMITED_INFORMATION);
         assert_eq!(d.rule_index, Some(BUILTIN_RULE_INDEX));
 
         // A report-only match on an unprotected target.

@@ -972,7 +972,7 @@ fn upgrade_state_machine_enforces_old_driver_and_reports_old_version_until_reboo
 
     // Reboot completion without scheduling swap fails.
     assert_eq!(
-        machine.on_reboot_complete(v2),
+        machine.on_reboot_complete(v2, [0xAA; 32]),
         Err(UpgradeError::SwapNotScheduled)
     );
 
@@ -981,8 +981,8 @@ fn upgrade_state_machine_enforces_old_driver_and_reports_old_version_until_reboo
     assert_eq!(machine.enforcing_version(), v1);
     assert_eq!(machine.reported_version(), v1);
 
-    // After reboot, v2 becomes enforcing & reported.
-    let final_state = machine.on_reboot_complete(v2).unwrap();
+    // After reboot with matching SHA-256, v2 becomes enforcing & reported.
+    let final_state = machine.on_reboot_complete(v2, [0xAA; 32]).unwrap();
     assert_eq!(
         final_state,
         UpgradeState::CompletedAfterReboot {
@@ -1004,7 +1004,7 @@ fn upgrade_state_machine_enforces_old_driver_and_reports_old_version_until_reboo
     machine.stage_upgrade(v1, [0xBB; 32], true, true).unwrap();
     machine.schedule_boot_swap().unwrap();
     // Simulate reboot where swap failed and v2 booted again -> RolledBack.
-    let rolled = machine.on_reboot_complete(v2).unwrap();
+    let rolled = machine.on_reboot_complete(v2, [0xAA; 32]).unwrap();
     assert_eq!(
         rolled,
         UpgradeState::RolledBack {
@@ -1080,4 +1080,285 @@ fn controlled_e18_uninstall_requires_valid_single_use_authorisation_code() {
         authorise_uninstall(&mut auth, &req),
         Err(UninstallError::CodeAlreadyConsumed)
     );
+}
+
+#[test]
+fn inf_rejects_injection_traversal_sbom_newlines_and_duplicate_diff_paths() {
+    for bad in [
+        "[Injected]",
+        "a]b",
+        "evil.sys,src.sys,2",
+        "foo=bar",
+        "%13%evil.sys",
+        r"..\evil.sys",
+        "sub/evil.sys",
+        "foo..bar.sys",
+        "evil\x7f.sys",
+        ".hidden.sys",
+        "-flag.sys",
+    ] {
+        let cfg_bin = MinifilterInfConfig {
+            binary_name: bad,
+            ..MinifilterInfConfig::default()
+        };
+        assert_eq!(
+            cfg_bin.validate(),
+            Err(InfError::InvalidIdentifier),
+            "binary {bad:?}"
+        );
+
+        let cfg_svc = MinifilterInfConfig {
+            service_name: bad,
+            ..MinifilterInfConfig::default()
+        };
+        assert_eq!(
+            cfg_svc.validate(),
+            Err(InfError::InvalidIdentifier),
+            "service {bad:?}"
+        );
+
+        let cfg_cat = MinifilterInfConfig {
+            catalog_file: bad,
+            ..MinifilterInfConfig::default()
+        };
+        assert_eq!(
+            cfg_cat.validate(),
+            Err(InfError::InvalidIdentifier),
+            "catalog {bad:?}"
+        );
+
+        let elam = ElamInfConfig {
+            binary_name: bad,
+            ..ElamInfConfig::default()
+        };
+        assert_eq!(
+            elam.validate(),
+            Err(InfError::InvalidIdentifier),
+            "elam {bad:?}"
+        );
+    }
+
+    for bad_display in [
+        "[Section]",
+        "A]B",
+        "A,B",
+        "A=B",
+        "%ServiceName%",
+        r"Foo\Bar",
+        "Foo/Bar",
+        "Foo..Bar",
+        "Foo\x7fBar",
+    ] {
+        let cfg_prov = MinifilterInfConfig {
+            provider: bad_display,
+            ..MinifilterInfConfig::default()
+        };
+        assert_eq!(
+            cfg_prov.validate(),
+            Err(InfError::InvalidIdentifier),
+            "provider {bad_display:?}"
+        );
+
+        let cfg_inst = MinifilterInfConfig {
+            default_instance: bad_display,
+            ..MinifilterInfConfig::default()
+        };
+        assert_eq!(
+            cfg_inst.validate(),
+            Err(InfError::InvalidIdentifier),
+            "instance {bad_display:?}"
+        );
+    }
+
+    // SBOM manifest rejects CR/LF in metadata and artifact paths.
+    let good_art = BuildArtifact {
+        path: "x64/palisade.sys",
+        arch: Some(TargetArch::X64),
+        kind: ArtifactKind::DriverSys,
+        size_bytes: 4096,
+        sha256: [0x11; 32],
+    };
+    let bad_art = BuildArtifact {
+        path: "x64/palisade.sys\nartifact fake",
+        ..good_art
+    };
+    for bad_manifest in [
+        SbomManifest {
+            product: "palisade\nfake=1",
+            version: DriverVersion::new(1, 0, 0, 0),
+            source_date_epoch: 1_735_689_600,
+            wdk_version: "10.0.26100.2454",
+            rust_toolchain: "1.94.0",
+            artifacts: &[good_art],
+        },
+        SbomManifest {
+            product: "palisade-driver",
+            version: DriverVersion::new(1, 0, 0, 0),
+            source_date_epoch: 1_735_689_600,
+            wdk_version: "10.0\r\ninjected",
+            rust_toolchain: "1.94.0",
+            artifacts: &[good_art],
+        },
+        SbomManifest {
+            product: "palisade-driver",
+            version: DriverVersion::new(1, 0, 0, 0),
+            source_date_epoch: 1_735_689_600,
+            wdk_version: "10.0.26100.2454",
+            rust_toolchain: "1.94.0",
+            artifacts: &[bad_art],
+        },
+    ] {
+        let mut out = String::new();
+        assert!(bad_manifest.render(&mut out).is_err());
+        assert!(out.is_empty());
+    }
+
+    // diff_builds detects duplicate paths even when the first occurrence matches.
+    let mut tampered_dup = good_art;
+    tampered_dup.sha256 = [0xEE; 32];
+    let first = [good_art];
+    let second_with_dup = [good_art, tampered_dup];
+    let diff = diff_builds(&first, &second_with_dup);
+    assert!(!diff.is_reproducible());
+    let issues: Vec<_> = diff.issues().collect();
+    assert!(issues.contains(&ReproducibilityIssue::DuplicatePath {
+        path: "x64/palisade.sys",
+    }));
+    assert!(issues.contains(&ReproducibilityIssue::HashMismatch {
+        path: "x64/palisade.sys",
+    }));
+
+    let first_with_dup = [good_art, good_art];
+    let diff_first_dup = diff_builds(&first_with_dup, &first);
+    assert!(!diff_first_dup.is_reproducible());
+    assert!(diff_first_dup.issues().any(|i| i
+        == ReproducibilityIssue::DuplicatePath {
+            path: "x64/palisade.sys"
+        }));
+}
+
+#[test]
+fn upgrade_machine_verifies_sha256_rejects_zero_digest_and_enforces_monotonic_floor() {
+    let v0 = DriverVersion::new(0, 9, 0, 0);
+    let v0_5 = DriverVersion::new(0, 9, 5, 0);
+    let v1 = DriverVersion::new(1, 0, 0, 0);
+    let v2 = DriverVersion::new(2, 0, 0, 0);
+
+    let mut m = DriverUpgradeMachine::new(v1);
+    assert_eq!(m.min_allowed_version(), v1);
+
+    // All-zero SHA-256 rejected.
+    assert_eq!(
+        m.stage_upgrade(v2, [0u8; 32], true, true),
+        Err(UpgradeError::InvalidDigest)
+    );
+
+    // TOCTOU swap: same version v2 boots, but with a different SHA-256 -> TamperingDetected.
+    m.stage_upgrade(v2, [0xAA; 32], true, true).unwrap();
+    m.schedule_boot_swap().unwrap();
+    let tampered = m.on_reboot_complete(v2, [0xBB; 32]).unwrap();
+    assert_eq!(
+        tampered,
+        UpgradeState::TamperingDetected {
+            booted: v2,
+            expected_previous: v1,
+            staged_target: v2,
+        }
+    );
+
+    // Unexpected downgrade boot: v0 boots instead of v1 or v2 -> TamperingDetected,
+    // and monotonic min_allowed_version stays at v1 so staging v0_5 (< v1) is blocked.
+    let mut m2 = DriverUpgradeMachine::new(v1);
+    m2.stage_upgrade(v2, [0xCC; 32], true, true).unwrap();
+    m2.schedule_boot_swap().unwrap();
+    let downgrade_tamper = m2.on_reboot_complete(v0, [0xDD; 32]).unwrap();
+    assert_eq!(
+        downgrade_tamper,
+        UpgradeState::TamperingDetected {
+            booted: v0,
+            expected_previous: v1,
+            staged_target: v2,
+        }
+    );
+    assert_eq!(m2.min_allowed_version(), v1);
+    assert_eq!(
+        m2.stage_upgrade(v0_5, [0xEE; 32], true, true),
+        Err(UpgradeError::DowngradeNotAllowed)
+    );
+    // Recovering to >= min_allowed_version (v1 or v2) still succeeds.
+    assert!(m2.stage_upgrade(v2, [0xCC; 32], true, true).is_ok());
+}
+
+#[test]
+fn hvci_verifier_rejects_zero_va_overflow_and_overlapping_sections() {
+    let imports = ["ExAllocatePool2"];
+    let pools = [PoolTypeKind::NonPagedNx];
+    let base = PeImageSummary {
+        arch: TargetArch::X64,
+        section_alignment: 0x1000,
+        file_alignment: 0x0200,
+        dll_characteristics: IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY
+            | IMAGE_DLLCHARACTERISTICS_NX_COMPAT
+            | IMAGE_DLLCHARACTERISTICS_GUARD_CF,
+        extended_dll_characteristics: IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT,
+        sections: &[],
+        imports: &imports,
+        pool_types: &pools,
+    };
+
+    // Overlapping RX .text [0x1000, 0x3000) and RW .data [0x2000, 0x3000).
+    let overlapping = [
+        PeSectionInfo {
+            name: ".text",
+            virtual_address: 0x1000,
+            virtual_size: 0x2000,
+            raw_size: 0x2000,
+            characteristics: IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+        },
+        PeSectionInfo {
+            name: ".data",
+            virtual_address: 0x2000,
+            virtual_size: 0x1000,
+            raw_size: 0x1000,
+            characteristics: IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+        },
+    ];
+    let overlap_img = PeImageSummary {
+        sections: &overlapping,
+        ..base
+    };
+    let overlap_report = verify_hvci_readiness(&overlap_img);
+    assert!(!overlap_report.is_ready());
+    let overlap_v: Vec<_> = overlap_report.violations().collect();
+    assert!(overlap_v.contains(&HvciViolation::OverlappingSections {
+        first: ".text",
+        second: ".data",
+    }));
+
+    // Zero virtual_address and 32-bit RVA overflow are both rejected.
+    let zero_and_overflow = [
+        PeSectionInfo {
+            name: ".zero",
+            virtual_address: 0,
+            virtual_size: 0x1000,
+            raw_size: 0x1000,
+            characteristics: IMAGE_SCN_MEM_READ,
+        },
+        PeSectionInfo {
+            name: ".wrap",
+            virtual_address: 0xFFFF_F000,
+            virtual_size: 0x2000,
+            raw_size: 0x2000,
+            characteristics: IMAGE_SCN_MEM_READ,
+        },
+    ];
+    let zo_img = PeImageSummary {
+        sections: &zero_and_overflow,
+        ..base
+    };
+    let zo_report = verify_hvci_readiness(&zo_img);
+    assert!(!zo_report.is_ready());
+    let zo_v: Vec<_> = zo_report.violations().collect();
+    assert!(zo_v.contains(&HvciViolation::ZeroSectionAddress { section: ".zero" }));
+    assert!(zo_v.contains(&HvciViolation::SectionAddressOverflow { section: ".wrap" }));
 }

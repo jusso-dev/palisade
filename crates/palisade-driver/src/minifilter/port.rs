@@ -271,6 +271,9 @@ pub struct InFlightEntry {
     pub pid: u32,
     /// Kind of executable mapping.
     pub access_kind: AccessKind,
+    /// Whether a concurrent write, rename, hard-link, disposition, or post-write
+    /// cleanup invalidated this file while the verdict query was in flight.
+    pub invalidated: bool,
 }
 
 /// Result of attempting to enqueue a verdict request on [`FilterPort`].
@@ -609,6 +612,7 @@ impl<const MAX_IN_FLIGHT: usize> FilterPort<MAX_IN_FLIGHT> {
             session_id,
             pid,
             access_kind,
+            invalidated: false,
         });
         self.in_flight_len += 1;
         self.metrics.requests_enqueued = self.metrics.requests_enqueued.saturating_add(1);
@@ -617,6 +621,22 @@ impl<const MAX_IN_FLIGHT: usize> FilterPort<MAX_IN_FLIGHT> {
             self.metrics.max_in_flight_observed = self.in_flight_len;
         }
         EnqueueOutcome::Queued { request_id }
+    }
+
+    /// Marks every in-flight verdict request targeting `(volume_serial, file_id)`
+    /// as invalidated so late replies for the pre-mutation file cannot be cached
+    /// or applied without re-evaluation.
+    ///
+    /// Returns the number of matching in-flight entries tainted.
+    pub fn taint_file(&mut self, volume_serial: u64, file_id: [u8; 16]) -> usize {
+        let mut tainted = 0usize;
+        for entry in self.in_flight.iter_mut().flatten() {
+            if entry.volume_serial == volume_serial && entry.file_id == file_id {
+                entry.invalidated = true;
+                tainted += 1;
+            }
+        }
+        tainted
     }
 
     /// Completes an in-flight request when the agent returns a [`VerdictReply`].
