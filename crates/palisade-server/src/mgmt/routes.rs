@@ -955,6 +955,18 @@ pub const ROUTE_SPECS: &[RouteSpec] = &[
         access: perm("osquery.manage"),
     },
     RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/osquery/enroll-secrets",
+        summary: "Revoke a tenant osquery enrolment secret by plaintext value",
+        access: perm("osquery.manage"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/api/v1/osquery/enroll-secrets/{id}",
+        summary: "Revoke a tenant osquery enrolment secret by hash ID",
+        access: perm("osquery.manage"),
+    },
+    RouteSpec {
         method: "GET",
         path: "/api/v1/osquery/saved-queries",
         summary: "List built-in and saved osquery queries",
