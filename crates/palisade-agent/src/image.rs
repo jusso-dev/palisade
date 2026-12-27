@@ -79,6 +79,8 @@ pub const PER_DEVICE_FILES: &[&str] = &[
     IDENTITY_FILE,
     INVENTORY_PENDING,
     crate::comms::identity::IDENTITY_FILE,
+    "identity.bin.tmp",
+    // The staging name before `write_atomic` kept the whole file name.
     "identity.tmp",
     "device.id",
     "device.key",

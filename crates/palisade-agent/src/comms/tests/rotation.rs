@@ -79,8 +79,7 @@ async fn one_hundred_agents_keep_working_through_pin_rotation_and_restart() {
     let (config, machine, ctx) = &mut fleet[0];
     let tmp = config
         .data_dir
-        .join(identity::IDENTITY_FILE)
-        .with_extension("tmp");
+        .join(format!("{}.tmp", identity::IDENTITY_FILE));
     std::fs::create_dir(&tmp).unwrap();
     checkin(ctx, false).await;
     assert_eq!(ctx.anchor.trust_version(), 1);

@@ -72,6 +72,8 @@ impl<T: TrayTransport> TrayApp<T> {
             self.handle_agent_message(msg, now_unix_secs);
             processed += 1;
         }
+        // On idle polls too: the last blocks of a burst may have no successor.
+        self.flush_block_summary(now_unix_secs);
         self.ui.tick_windows(now_unix_secs);
         Ok(processed)
     }
@@ -122,26 +124,7 @@ impl<T: TrayTransport> TrayApp<T> {
                     }
                     TrayCoalesceDecision::SuppressedByUserPreference => {}
                     TrayCoalesceDecision::RateLimited { .. } => {
-                        if let Some(TrayToast::BlockSummary { suppressed_count }) = self
-                            .ui
-                            .pending_toasts
-                            .iter_mut()
-                            .rev()
-                            .find(|t| matches!(t, TrayToast::BlockSummary { .. }))
-                        {
-                            let added = self.coalescer.drain_summary_count();
-                            *suppressed_count = suppressed_count.saturating_add(added);
-                        } else if self.last_summary_toast_secs.is_none_or(|last| {
-                            now_unix_secs.saturating_sub(last) >= GLOBAL_BURST_WINDOW_SECS
-                        }) {
-                            let suppressed = self.coalescer.drain_summary_count();
-                            if suppressed > 0 {
-                                self.ui.pending_toasts.push_back(TrayToast::BlockSummary {
-                                    suppressed_count: suppressed,
-                                });
-                                self.last_summary_toast_secs = Some(now_unix_secs);
-                            }
-                        }
+                        self.flush_block_summary(now_unix_secs);
                     }
                 }
             }
@@ -164,6 +147,32 @@ impl<T: TrayTransport> TrayApp<T> {
             }
             AgentToTray::StatusSnapshot(snapshot) => {
                 self.ui.apply_snapshot(snapshot, now_unix_secs);
+            }
+        }
+    }
+
+    /// Moves the rate-limited block count into the summary toast still queued,
+    /// or into a new one if none was queued in the last burst window.
+    fn flush_block_summary(&mut self, now_unix_secs: i64) {
+        if let Some(TrayToast::BlockSummary { suppressed_count }) = self
+            .ui
+            .pending_toasts
+            .iter_mut()
+            .rev()
+            .find(|t| matches!(t, TrayToast::BlockSummary { .. }))
+        {
+            let added = self.coalescer.drain_summary_count();
+            *suppressed_count = suppressed_count.saturating_add(added);
+        } else if self
+            .last_summary_toast_secs
+            .is_none_or(|last| now_unix_secs.saturating_sub(last) >= GLOBAL_BURST_WINDOW_SECS)
+        {
+            let suppressed = self.coalescer.drain_summary_count();
+            if suppressed > 0 {
+                self.ui.pending_toasts.push_back(TrayToast::BlockSummary {
+                    suppressed_count: suppressed,
+                });
+                self.last_summary_toast_secs = Some(now_unix_secs);
             }
         }
     }
@@ -301,6 +310,7 @@ impl<T: TrayTransport> TrayApp<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coalesce::GLOBAL_BURST_CAP;
     use crate::ipc_client::InMemoryTransport;
     use palisade_proto::approvals::model::{
         GrantInfo, GrantKind, RequestStatus, RequestStatusUpdate, RequestType, RunNowToken,
@@ -308,6 +318,64 @@ mod tests {
     use palisade_proto::tray::{
         BlockNotificationPayload, TrayMenuConfig, TrayStatusSnapshot, TrayToAgent,
     };
+
+    fn block_payload() -> BlockNotificationPayload {
+        BlockNotificationPayload {
+            block_event_id: "blk-1".to_owned(),
+            file_name: "tool.exe".to_owned(),
+            file_path: r"C:\Tools\tool.exe".to_owned(),
+            file_sha256: "aa".repeat(32),
+            rule_id: "rule-default-deny".to_owned(),
+            rule_name: Some("Default deny".to_owned()),
+            request_type: RequestType::Execute,
+            style: NotificationStyle::Toast,
+            allow_request_access: true,
+            allow_self_approve: false,
+            allow_dont_show_again: true,
+            challenge: None,
+            repeat_count: 1,
+            occurred_at_unix_secs: 1_010,
+        }
+    }
+
+    #[test]
+    fn deferred_block_summary_is_shown_by_an_idle_poll_after_the_cooldown() {
+        let mut app = TrayApp::new(2, InMemoryTransport::default());
+        let burst = |app: &mut TrayApp<InMemoryTransport>, from: usize, count: usize, now| {
+            for n in from..from + count {
+                let mut block = block_payload();
+                block.file_sha256 = format!("{n:064x}");
+                app.handle_agent_message(AgentToTray::BlockNotification(block), now);
+            }
+        };
+        let summary = |suppressed_count| Some(TrayToast::BlockSummary { suppressed_count });
+
+        // The first block over the cap is summarised and shown at once.
+        burst(&mut app, 0, GLOBAL_BURST_CAP + 1, 2_000);
+        for _ in 0..GLOBAL_BURST_CAP {
+            assert!(matches!(app.pop_toast(), Some(TrayToast::Block { .. })));
+        }
+        assert_eq!(app.pop_toast(), summary(1));
+
+        // The rest of the burst waits for the cooldown, not for another block.
+        burst(&mut app, 100, 3, 2_001);
+        assert_eq!(app.poll_and_process(2_009).unwrap(), 0);
+        assert_eq!(app.pop_toast(), None);
+        assert_eq!(app.poll_and_process(2_010).unwrap(), 0);
+        assert_eq!(app.pop_toast(), summary(3));
+
+        // That one starts its own window, and nothing pending shows nothing.
+        burst(&mut app, 200, GLOBAL_BURST_CAP + 2, 2_011);
+        for _ in 0..GLOBAL_BURST_CAP {
+            assert!(matches!(app.pop_toast(), Some(TrayToast::Block { .. })));
+        }
+        app.poll_and_process(2_019).unwrap();
+        assert_eq!(app.pop_toast(), None);
+        app.poll_and_process(2_020).unwrap();
+        assert_eq!(app.pop_toast(), summary(2));
+        app.poll_and_process(2_040).unwrap();
+        assert_eq!(app.pop_toast(), None);
+    }
 
     #[test]
     fn full_tray_lifecycle_block_storm_approval_run_now_and_device_qr() {
@@ -354,22 +422,7 @@ mod tests {
         assert_eq!(qr.payload, "https://console.corp.example/m/device/dev-99");
 
         // 20 identical blocks within 5s -> 1 toast + recent activity recorded.
-        let block = BlockNotificationPayload {
-            block_event_id: "blk-1".to_owned(),
-            file_name: "tool.exe".to_owned(),
-            file_path: r"C:\Tools\tool.exe".to_owned(),
-            file_sha256: "aa".repeat(32),
-            rule_id: "rule-default-deny".to_owned(),
-            rule_name: Some("Default deny".to_owned()),
-            request_type: RequestType::Execute,
-            style: NotificationStyle::Toast,
-            allow_request_access: true,
-            allow_self_approve: false,
-            allow_dont_show_again: true,
-            challenge: None,
-            repeat_count: 1,
-            occurred_at_unix_secs: 1_010,
-        };
+        let block = block_payload();
         for i in 0..20 {
             let mut b = block.clone();
             b.occurred_at_unix_secs = 1_010 + (i % 5);
@@ -450,7 +503,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(block_toasts, crate::coalesce::GLOBAL_BURST_CAP);
+        assert_eq!(block_toasts, GLOBAL_BURST_CAP);
         assert_eq!(summary_toasts, vec![10]);
     }
 }

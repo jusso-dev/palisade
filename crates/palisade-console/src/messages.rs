@@ -1504,7 +1504,7 @@ impl PreviewScenario {
 /// Escaping context applied when substituting variables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscapeContext {
-    /// Plain text / Markdown source (later HTML-escaped by [`render_restricted_markdown`]).
+    /// Plain text / Markdown source (later HTML-escaped by [`crate::html::render_restricted_markdown`]).
     PlainText,
     /// URL query parameter / `mailto:` subject or body (percent-encoded).
     UrlParam,

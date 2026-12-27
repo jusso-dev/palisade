@@ -1134,7 +1134,15 @@ fn decompress_wim_xpress(
 }
 
 fn decode_xpress_plain(input: &[u8], expected: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected.min(64 * 1024));
+    let mut out = Vec::new();
+    decode_xpress_into(&mut out, input, expected)?;
+    Some(out)
+}
+
+/// Decodes into the empty `out`, which on failure keeps what was decoded.
+fn decode_xpress_into(out: &mut Vec<u8>, input: &[u8], expected: usize) -> Option<()> {
+    // `expected` is the archive's claim: grow past this only as data arrives.
+    out.reserve(expected.min(64 * 1024));
     let (mut pos, mut flags, mut bits_left, mut nibble_pos) = (0_usize, 0_u32, 0_u8, None::<usize>);
     while out.len() < expected {
         if bits_left == 0 {
@@ -1186,7 +1194,7 @@ fn decode_xpress_plain(input: &[u8], expected: usize) -> Option<Vec<u8>> {
             out.push(*out.get(src)?);
         }
     }
-    Some(out)
+    Some(())
 }
 
 struct WimWalker<'a> {
@@ -1905,15 +1913,24 @@ mod tests {
             CrawlBudget::new(CrawlLimits::default()),
             CrawlOutput::default(),
         );
-        assert!(matches!(
+        // The exact detail: the zero payload is also a "bad XPRESS stream".
+        assert_eq!(
             crawl_archive("huge-chunk.wim", &wim, &mut budget, &mut out),
-            Err(CrawlError::Malformed {
-                kind: ArchiveKind::Wim,
-                ..
-            })
-        ));
+            Err(malformed(
+                ArchiveKind::Wim,
+                "huge-chunk.wim",
+                "WIM chunk size exceeds maximum"
+            ))
+        );
 
-        // Truncated XPRESS stream claiming a huge expected length fails cleanly.
-        assert!(decode_xpress_plain(&[0x00, 0x00], 64 * 1024 * 1024).is_none());
+        // Truncated XPRESS stream claiming a huge expected length fails cleanly,
+        // without reserving what it claims.
+        let mut decoded = Vec::new();
+        assert!(decode_xpress_into(&mut decoded, &[0x00, 0x00], 64 * 1024 * 1024).is_none());
+        assert!(
+            decoded.capacity() < 1024 * 1024,
+            "reserved {} bytes",
+            decoded.capacity()
+        );
     }
 }

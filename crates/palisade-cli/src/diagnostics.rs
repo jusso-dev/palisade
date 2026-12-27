@@ -554,10 +554,25 @@ mod tests {
         }
     }
 
+    /// A new, owner-only directory. Creating it fails if anything, such as a
+    /// planted symlink, already has its name.
+    fn private_temp_dir() -> std::path::PathBuf {
+        let id = crate::mgmt::client::random_hex(16).unwrap();
+        let dir = std::env::temp_dir().join(format!("pal-diag-secret-{id}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn secret_file_rejects_oversized_and_table_escapes_ansi() {
-        let dir = std::env::temp_dir().join(format!("pal-diag-secret-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = private_temp_dir();
         let big = dir.join("oversize.secret");
         std::fs::write(&big, "a".repeat(4097)).unwrap();
         let err = read_secret_file(&big).unwrap_err();

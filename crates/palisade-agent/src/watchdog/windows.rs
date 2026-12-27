@@ -33,8 +33,8 @@ use windows_service::{
 };
 
 use super::{
-    AGENT_SERVICE_NAME, DEFAULT_POLL_INTERVAL, PeerState, ServiceController, WATCHDOG_SERVICE_NAME,
-    WatchdogAction, WatchdogEngine, check_health_freshness,
+    AGENT_SERVICE_NAME, CachedUnlock, DEFAULT_POLL_INTERVAL, PeerState, ServiceController,
+    WATCHDOG_SERVICE_NAME, WatchdogAction, WatchdogEngine, check_health_freshness,
 };
 use crate::{
     control::{AcceptedControls, StatusGate},
@@ -155,10 +155,11 @@ fn data_dir() -> Option<PathBuf> {
 /// stopping is authorised only after an `UNLOCK_CONTROL` signal observes an
 /// open `Stop` or `Uninstall` break-glass session in `tamper.state`, bounded
 /// by that session's remaining duration on the watchdog's monotonic clock.
+/// [`CachedUnlock`] decides whether it outlasts the agent closing it.
 #[derive(Debug)]
 struct StopAuthorizer {
-    /// Active break-glass window (nonce + monotonic expiry).
-    session: Option<([u8; 16], Instant)>,
+    /// Active break-glass window.
+    session: Option<CachedUnlock>,
     /// Nonces already seen at start-up (stale sessions from a prior run are
     /// never honoured).
     ignored_initial_nonce: Option<[u8; 16]>,
@@ -215,8 +216,9 @@ impl StopAuthorizer {
                 .clamp(1_000_000, 30 * 86_400 * 1_000_000),
         )
         .unwrap_or(1_000_000);
-        self.session = Some((
-            open.token.nonce,
+        self.session = Some(CachedUnlock::new(
+            &open,
+            &state,
             Instant::now() + Duration::from_micros(micros),
         ));
     }
@@ -225,21 +227,15 @@ impl StopAuthorizer {
     /// authorised.
     fn is_authorized(&mut self) -> bool {
         let current = now();
-        if let Some((nonce, expires)) = self.session {
-            if Instant::now() < expires {
-                let still_valid = data_dir()
-                    .and_then(|dir| StateStore::in_dir(&dir, Box::new(Dpapi)).ok())
-                    .and_then(|store| store.load().ok())
-                    .is_some_and(|state| {
-                        let now_floor = current.unix_micros().max(state.floor);
-                        !state.was_revoked(&nonce)
-                            && state.session.is_some_and(|open| {
-                                open.token.nonce == nonce && open.token.expires > now_floor
-                            })
-                    });
-                if still_valid {
-                    return true;
-                }
+        if let Some(cached) = &mut self.session {
+            let state = data_dir()
+                .and_then(|dir| StateStore::in_dir(&dir, Box::new(Dpapi)).ok())
+                .and_then(|store| store.load().ok());
+            // Only after the state is read: see `still_authorises`.
+            let agent = WinServiceController.query_state(AGENT_SERVICE_NAME).ok();
+            if cached.still_authorises(state.as_ref(), agent, current.unix_micros(), Instant::now())
+            {
+                return true;
             }
             self.session = None;
         }

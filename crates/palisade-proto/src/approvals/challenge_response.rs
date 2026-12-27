@@ -697,10 +697,24 @@ pub struct SealedLongRequest {
 impl SealedLongRequest {
     /// Seals `payload` to `helpdesk_public_key` using X25519 + HKDF-SHA256 +
     /// ChaCha20-Poly1305.
+    ///
+    /// # Errors
+    ///
+    /// [`CrError::Malformed`] if the wire string would be longer than
+    /// [`Self::from_wire_string`] accepts, or [`CrError::Crypto`].
     pub fn seal(
         payload: &LongRequestPayload,
         helpdesk_public_key: &[u8; 32],
     ) -> Result<Self, CrError> {
+        let mut buf = serde_json::to_vec(payload)
+            .map_err(|_| CrError::Malformed("long request serialization failed"))?;
+        // Key, nonce and tag travel with the text, all base64url-encoded.
+        let raw_len = buf
+            .len()
+            .saturating_add(32 + 12 + CHACHA20_POLY1305.tag_len());
+        if base64::encoded_len(raw_len, false).is_none_or(|len| len > MAX_LONG_REQUEST_WIRE_BYTES) {
+            return Err(CrError::Malformed("long request exceeds size limit"));
+        }
         let (ephemeral_public, shared) = crypto::x25519_ephemeral_agree(helpdesk_public_key)
             .map_err(|e| CrError::Crypto(e.0))?;
         let key_bytes = derive_long_request_key(&shared, &ephemeral_public, helpdesk_public_key)?;
@@ -711,8 +725,6 @@ impl SealedLongRequest {
         let aead_key = UnboundKey::new(&CHACHA20_POLY1305, &*key_bytes)
             .map(LessSafeKey::new)
             .map_err(|_| CrError::Crypto("invalid ChaCha20-Poly1305 key"))?;
-        let mut buf = serde_json::to_vec(payload)
-            .map_err(|_| CrError::Malformed("long request serialization failed"))?;
         aead_key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
@@ -856,17 +868,27 @@ pub struct SignedPalGrant {
 
 impl SignedPalGrant {
     /// Signs `grant` with an Ed25519 PKCS#8 private key document.
+    ///
+    /// # Errors
+    ///
+    /// [`CrError::Malformed`] if the encoded payload is longer than
+    /// [`Self::verify_and_decode`] accepts, or another [`CrError`] for an
+    /// invalid lifetime or key.
     pub fn sign_ed25519(grant: &ProactiveGrant, pkcs8_der: &[u8]) -> Result<Self, CrError> {
         grant.validate()?;
         let keypair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8_der)
             .map_err(|_| CrError::Crypto("invalid Ed25519 PKCS#8 key"))?;
         let payload_bytes = serde_json::to_vec(grant)
             .map_err(|_| CrError::Malformed("grant JSON serialization failed"))?;
+        let payload_b64 = URL_SAFE_NO_PAD.encode(&payload_bytes);
+        if payload_b64.len() > MAX_PALGRANT_PAYLOAD_B64_LEN {
+            return Err(CrError::Malformed("payload exceeds size limit"));
+        }
         let signing_input = palgrant_signing_input(&payload_bytes);
         let sig = keypair.sign(&signing_input);
         Ok(Self {
             version: 1,
-            payload_b64: URL_SAFE_NO_PAD.encode(&payload_bytes),
+            payload_b64,
             signature_b64: URL_SAFE_NO_PAD.encode(sig.as_ref()),
         })
     }
@@ -1344,5 +1366,74 @@ mod tests {
             tracker.check_not_locked(42, t0 + 10),
             Err(CrError::LockedOut { .. })
         ));
+    }
+
+    #[test]
+    fn sealing_accepts_exactly_what_the_wire_decoder_does() {
+        let helpdesk = HelpdeskKeyPair::from_secret_bytes([0x7au8; 32]);
+        let mut payload = LongRequestPayload {
+            endpoint_id: "ep-1".to_owned(),
+            request_id: 999,
+            file_sha256_hex: "aa".repeat(32),
+            path: String::new(),
+            signer: None,
+            version: None,
+            user: "S-1-5-21-1-1001".to_owned(),
+            action: ChallengeAction::Run,
+        };
+        // The most JSON that fits: the decoded limit less key, nonce and tag.
+        let room = MAX_LONG_REQUEST_WIRE_BYTES / 4 * 3 - (32 + 12 + 16);
+        payload.path = "a".repeat(room - serde_json::to_vec(&payload).unwrap().len());
+
+        let wire = SealedLongRequest::seal(&payload, helpdesk.public_key())
+            .unwrap()
+            .to_wire_string();
+        assert_eq!(
+            wire.len(),
+            LONG_REQUEST_PREFIX.len() + MAX_LONG_REQUEST_WIRE_BYTES
+        );
+        let parsed = SealedLongRequest::from_wire_string(&wire).unwrap();
+        assert_eq!(helpdesk.open_long_request(&parsed).unwrap(), payload);
+
+        payload.path.push('a');
+        assert_eq!(
+            SealedLongRequest::seal(&payload, helpdesk.public_key()),
+            Err(CrError::Malformed("long request exceeds size limit"))
+        );
+    }
+
+    #[test]
+    fn signing_accepts_exactly_what_grant_verification_does() {
+        let pkcs8 = crypto::test_pkcs8(SignatureAlgorithm::Ed25519);
+        let pubkey = SignedPalGrant::ed25519_public_key_from_pkcs8(&pkcs8).unwrap();
+        let mut grant = ProactiveGrant {
+            grant_id: "pg-long".to_owned(),
+            endpoint_id: "ep-1".to_owned(),
+            user_sid: None,
+            file_sha256_hex: Some("dd".repeat(32)),
+            action: ChallengeAction::Run,
+            children: ChildrenPolicy::None,
+            issued_at_unix_secs: 1_700_000_000,
+            expires_at_unix_secs: 1_700_000_000 + 3_600,
+            issued_by: "admin@example.com".to_owned(),
+            reason: String::new(),
+        };
+        let room = MAX_PALGRANT_PAYLOAD_B64_LEN / 4 * 3;
+        grant.reason = "a".repeat(room - serde_json::to_vec(&grant).unwrap().len());
+
+        let signed = SignedPalGrant::sign_ed25519(&grant, &pkcs8).unwrap();
+        assert_eq!(signed.payload_b64.len(), MAX_PALGRANT_PAYLOAD_B64_LEN);
+        assert_eq!(
+            signed
+                .verify_and_decode(&pubkey, "ep-1", 1_700_000_100)
+                .unwrap(),
+            grant
+        );
+
+        grant.reason.push('a');
+        assert_eq!(
+            SignedPalGrant::sign_ed25519(&grant, &pkcs8),
+            Err(CrError::Malformed("payload exceeds size limit"))
+        );
     }
 }

@@ -701,7 +701,7 @@ fn parse_manifest_sections(bytes: &[u8]) -> Option<ManifestSections> {
     let mut seen_names = BTreeSet::new();
 
     // Split into raw sections separated by blank lines while preserving raw bytes per section.
-    // Decode each raw slice independently as strict UTF-8 so byte offsets never drift.
+    // Headers are decoded from a separate copy, so the bytes digested never drift.
     let mut offset = 0usize;
     let mut first = true;
     while offset < bytes.len() {
@@ -718,8 +718,7 @@ fn parse_manifest_sections(bytes: &[u8]) -> Option<ManifestSections> {
             }
         }
         let section_bytes = bytes.get(start..end)?;
-        let section_str = std::str::from_utf8(section_bytes).ok()?;
-        let headers = parse_headers(section_str);
+        let headers = parse_headers(section_bytes)?;
         if first {
             first = false;
             main_headers = headers;
@@ -775,28 +774,38 @@ fn strip_line_ending(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-fn parse_headers(section: &str) -> BTreeMap<String, String> {
-    let mut unfolded: Vec<String> = Vec::new();
-    for raw_line in section.lines() {
-        let line = raw_line.trim_end_matches('\r');
+/// Parses one raw section's headers. `None` if it is not strict UTF-8.
+fn parse_headers(section: &[u8]) -> Option<BTreeMap<String, String>> {
+    // Lines fold at a byte count, which may fall inside a character, so
+    // unfold first and decode after.
+    let mut unfolded: Vec<Vec<u8>> = Vec::new();
+    let mut offset = 0usize;
+    while offset < section.len() {
+        let end = find_line_end(section, offset);
+        let line = strip_line_ending(section.get(offset..end)?);
+        offset = end;
         if line.is_empty() {
             continue;
         }
-        if let Some(cont) = line.strip_prefix(' ') {
+        if let Some(cont) = line.strip_prefix(b" ") {
             if let Some(last) = unfolded.last_mut() {
-                last.push_str(cont);
+                last.extend_from_slice(cont);
+            } else {
+                // Continues nothing: ignored, but still held to strict UTF-8.
+                std::str::from_utf8(cont).ok()?;
             }
         } else {
-            unfolded.push(line.to_owned());
+            unfolded.push(line.to_vec());
         }
     }
     let mut map = BTreeMap::new();
     for line in unfolded {
+        let line = String::from_utf8(line).ok()?;
         if let Some((k, v)) = line.split_once(':') {
             map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
     }
-    map
+    Some(map)
 }
 
 const ENTRY_DIGEST_HEADERS: &[(&str, HashAlgorithm)] = &[
@@ -906,7 +915,11 @@ fn is_signing_related_or_dir(name: &str) -> bool {
     if rest.eq_ignore_ascii_case("MANIFEST.MF") {
         return true;
     }
-    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("SIG-") {
+    // `get`, as byte 4 of an untrusted name may fall inside a character.
+    if rest
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SIG-"))
+    {
         return true;
     }
     if let Some((base, ext)) = rest.rsplit_once('.')
@@ -1462,5 +1475,74 @@ mod tests {
 
         // 4. Non-UTF-8 bytes in MANIFEST.MF fail closed without offset drift.
         assert!(parse_manifest_sections(b"Manifest-Version: 1.0\r\n\xff\xfe\r\n").is_none());
+    }
+
+    fn sha256_b64(data: &[u8]) -> String {
+        b64_encode(
+            hash_bytes(data, AlgorithmSet::SHA256)
+                .get(HashAlgorithm::Sha256)
+                .unwrap()
+                .as_bytes(),
+        )
+    }
+
+    #[test]
+    fn signing_related_names_may_hold_multibyte_characters() {
+        // Byte 4 after `META-INF/` falls inside the last character.
+        assert!(!is_signing_related_or_dir("META-INF/aaa\u{e9}"));
+        assert!(!is_signing_related_or_dir("META-INF/a\u{1f600}"));
+        assert!(!is_signing_related_or_dir("META-INF/SIG"));
+        assert!(is_signing_related_or_dir("META-INF/sig-\u{e9}"));
+        assert!(is_signing_related_or_dir("meta-inf/SIG-key"));
+    }
+
+    #[test]
+    fn folded_multibyte_names_verify_against_the_raw_section_bytes() {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let (cert, issuer, serial) = build_self_signed_ec_cert(&key, "Test JAR Signer");
+        let class_bytes = b"\xCA\xFE\xBA\xBEfolded-name";
+        let name = "app/caf\u{e9}.class";
+
+        // The fold splits U+00E9 (c3 a9) across the continuation line.
+        let section = |digest: &str| {
+            let mut out = b"Name: app/caf\xc3\r\n \xa9.class\r\nSHA-256-Digest: ".to_vec();
+            out.extend_from_slice(digest.as_bytes());
+            out.extend_from_slice(b"\r\n\r\n");
+            out
+        };
+        let main_section = b"Manifest-Version: 1.0\r\n\r\n";
+        let entry_section = section(&sha256_b64(class_bytes));
+        let manifest = [main_section.as_slice(), &entry_section].concat();
+        // No whole-manifest digest, so the per-section digests are what is checked.
+        let mut sf = format!(
+            "Signature-Version: 1.0\r\nSHA-256-Digest-Manifest-Main-Attributes: {}\r\n\r\n",
+            sha256_b64(main_section)
+        )
+        .into_bytes();
+        sf.extend_from_slice(&section(&sha256_b64(&entry_section)));
+
+        let parsed = parse_manifest_sections(&manifest).expect("folded manifest");
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].0, name);
+        assert_eq!(parsed.entries[0].2, entry_section);
+
+        let pkcs7 = build_detached_pkcs7(&key, &cert, &issuer, &serial, &sf, true);
+        let jar = build_zip(&[
+            ("META-INF/MANIFEST.MF", &manifest),
+            ("META-INF/CERT.SF", &sf),
+            ("META-INF/CERT.EC", &pkcs7),
+            (name, class_bytes),
+        ]);
+        assert_eq!(
+            verify_jar(&jar, &JarOptions::default()).signing_state,
+            JarSigningState::Valid
+        );
+
+        // Still strict: a character left incomplete once unfolded is refused.
+        assert!(parse_manifest_sections(b"Name: caf\xc3\r\n .class\r\n").is_none());
+        assert!(parse_manifest_sections(b" \xff\r\n").is_none());
     }
 }
