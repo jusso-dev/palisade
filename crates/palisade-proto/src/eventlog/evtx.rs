@@ -255,12 +255,7 @@ impl Records<'_> {
             return None;
         }
         self.read += 1;
-        let mut r = Renderer {
-            chunk,
-            nodes: 0,
-            max_nodes: self.limits.max_nodes,
-            bytes: 0,
-        };
+        let mut r = Renderer::new(chunk, self.limits.max_nodes);
         let roots = match r.stream(at + RECORD_HEADER_SIZE, end - 4, None, 0) {
             Ok(n) => n,
             Err(e) => return Some(Err(RecordError::Render(record_id, e.0))),
@@ -398,12 +393,44 @@ impl Open {
     }
 }
 
+/// Maximum BinXML tokens processed per allowed node before aborting a record.
+///
+/// Caps CPU work on crafted nested template/substitution streams that emit no
+/// elements or text (BinXML expansion DoS).
+const MAX_TOKENS_PER_NODE: usize = 16;
+const MIN_TOKEN_BUDGET: usize = 1024;
+
 struct Renderer<'a> {
     chunk: &'a [u8],
     nodes: usize,
     max_nodes: usize,
+    steps: usize,
+    max_steps: usize,
     /// Text bytes kept so far, against [`decode::MAX_XML`].
     bytes: usize,
+}
+
+impl<'a> Renderer<'a> {
+    fn new(chunk: &'a [u8], max_nodes: usize) -> Self {
+        Self {
+            chunk,
+            nodes: 0,
+            max_nodes,
+            steps: 0,
+            max_steps: max_nodes
+                .saturating_mul(MAX_TOKENS_PER_NODE)
+                .max(MIN_TOKEN_BUDGET),
+            bytes: 0,
+        }
+    }
+
+    fn step(&mut self) -> Result<(), RenderError> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > self.max_steps {
+            return fail(format!("more than {} BinXML tokens", self.max_steps));
+        }
+        Ok(())
+    }
 }
 
 /// A cursor over the chunk.
@@ -537,6 +564,7 @@ impl<'a> Renderer<'a> {
         let mut roots: Vec<Node> = Vec::new();
         let mut stack: Vec<Open> = Vec::new();
         while c.at < to {
+            self.step()?;
             let token = c.u8()?;
             match token {
                 0x00 => break,
@@ -729,6 +757,7 @@ impl<'a> Renderer<'a> {
         }
         let mut descriptors = Vec::with_capacity(count);
         for _ in 0..count {
+            self.step()?;
             let size = c.u16()?;
             let kind = c.u8()?;
             c.u8()?;
