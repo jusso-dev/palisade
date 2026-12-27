@@ -3,23 +3,27 @@
 //!
 //! Every server runs this. Each batch is a change of its own, so a legal hold
 //! or a longer retention applies from the next batch on, whichever server it
-//! was made on. The database keeps the last 90 days whatever is asked of it
-//! (`keep_recent`, migration 0054).
+//! was made on, and the release of a hold counts only once it is committed.
+//! The lock that orders changes is held for one batch at a time. The database
+//! keeps the last 90 days whatever is asked of it (`keep_recent`, migration
+//! 0054).
 
 use std::time::Duration;
 
 use sqlx::types::Uuid;
 
-use crate::db::{Database, DbError, TenantScope};
+use crate::db::DbError;
 use crate::mgmt::MgmtState;
 use crate::mgmt::api::LegalHoldTargetKind;
 use crate::mgmt::audit::{
     ActorKind, AuditCategory, AuditChannel, AuditOutcome, AuditSeverity, AuthMethod, NewAuditRecord,
 };
+use crate::mgmt::persist::change_tx_to_read;
 use crate::mgmt::tenants::MIN_EVENT_RETENTION_DAYS;
 
 const INTERVAL: Duration = Duration::from_secs(3600);
-/// Events deleted in one transaction, which holds up one device's uploads.
+/// Events deleted in one transaction, which holds up other changes and one
+/// device's uploads.
 const BATCH: i64 = 1000;
 /// Leaves room for other changes between batches.
 const PAUSE: Duration = Duration::from_millis(20);
@@ -55,9 +59,9 @@ impl MgmtState {
     /// The database fails. What was deleted until then stays deleted, and is
     /// in the audit log.
     pub async fn delete_expired_events(&self) -> Result<u64, DbError> {
-        let Some(db) = self.event_db() else {
+        if self.event_db().is_none() {
             return Ok(0);
-        };
+        }
         let mut total = 0;
         let mut first_err: Option<DbError> = None;
         for tenant in self.tenants.list_all() {
@@ -66,10 +70,7 @@ impl MgmtState {
             };
             let mut deleted = 0;
             let ended = loop {
-                if let Err(e) = self.catch_up().await {
-                    break Err(e);
-                }
-                match self.delete_expired_batch(&db, id).await {
+                match self.change(self.delete_expired_batch(id)).await {
                     Ok(0) => break Ok(()),
                     Ok(n) => deleted += n,
                     Err(e) => break Err(e),
@@ -100,7 +101,9 @@ impl MgmtState {
         Ok(total)
     }
 
-    async fn delete_expired_batch(&self, db: &Database, tenant: Uuid) -> Result<u64, DbError> {
+    /// Deletes one batch in the transaction of the running change, so the
+    /// holds it goes by are committed with it or not at all.
+    async fn delete_expired_batch(&self, tenant: Uuid) -> Result<u64, DbError> {
         let id = tenant.to_string();
         // Read again for every batch: this is where a new hold takes effect.
         let Some(days) = self.event_retention_days(&id) else {
@@ -110,8 +113,10 @@ impl MgmtState {
             .now_secs()
             .saturating_mul(1_000_000)
             .saturating_sub(i64::from(days) * DAY_MICROS);
-        let mut tx = db.read_committed_tx(&TenantScope::one(tenant)).await?;
-        let Held::Only { devices, groups } = self.held(&mut tx, tenant).await? else {
+        // Policy does not depend on events, so nothing needs publishing.
+        let mut change = change_tx_to_read().await?;
+        let tx = change.tx()?;
+        let Held::Only { devices, groups } = self.held(tx, tenant).await? else {
             return Ok(0);
         };
         // The lock that uploads take. A device that is uploading now is left
@@ -154,7 +159,6 @@ impl MgmtState {
         .execute(tx.conn())
         .await?
         .rows_affected();
-        tx.commit().await?;
         Ok(deleted)
     }
 

@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::mgmt::tracked::{Part, Sealed, Tracked, lock_tracked, part};
+use crate::mgmt::tracked::{Key, Part, Sealed, Tracked, lock_tracked, part};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -654,6 +654,52 @@ pub struct PushWebhookPayload {
     pub pusher: Option<String>,
 }
 
+/// Names a queue of suggested patches.
+///
+/// Earlier releases stored a queue under its source ID alone. Such a row still
+/// loads, and belongs to the tenant that [`GitOpsInner::source_tenant_index`]
+/// names until [`GitOpsInner::adopt_patches`] stores it under that tenant. The
+/// document is the same list either way, so an earlier release can also read
+/// what this one stored.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PatchQueue {
+    /// `None` for a queue that an earlier release stored.
+    tenant_id: Option<String>,
+    source_id: String,
+}
+
+impl PatchQueue {
+    fn of(tenant_id: &str, source_id: &str) -> Self {
+        Self {
+            tenant_id: Some(tenant_id.to_owned()),
+            source_id: source_id.to_owned(),
+        }
+    }
+
+    fn unowned(source_id: &str) -> Self {
+        Self {
+            tenant_id: None,
+            source_id: source_id.to_owned(),
+        }
+    }
+}
+
+impl Key for PatchQueue {
+    fn to_text(&self) -> String {
+        match &self.tenant_id {
+            Some(tenant) => (tenant.clone(), self.source_id.clone()).to_text(),
+            None => self.source_id.clone(),
+        }
+    }
+
+    fn from_text(text: &str) -> Option<Self> {
+        Some(match <(String, String)>::from_text(text) {
+            Some((tenant, source)) => Self::of(&tenant, &source),
+            None => Self::unowned(text),
+        })
+    }
+}
+
 /// In-memory tenant state backing GitOps sources, managed objects, locks,
 /// version history, and suggested patches.
 #[derive(Default)]
@@ -668,8 +714,36 @@ struct GitOpsInner {
     locks: BTreeMap<String, BTreeMap<String, ManagedObjectLock>>,
     /// `tenant_id -> Vec<PolicyVersionRecord>` version provenance history.
     version_history: BTreeMap<String, Vec<PolicyVersionRecord>>,
-    /// `tenant_id -> source_id -> Vec<SuggestedRulePatch>` console-approval patch queue.
-    suggested_patches: BTreeMap<String, BTreeMap<String, Vec<SuggestedRulePatch>>>,
+    /// Console-approval patch queue of each source.
+    suggested_patches: BTreeMap<PatchQueue, Vec<SuggestedRulePatch>>,
+}
+
+impl GitOpsInner {
+    fn owns_source(&self, tenant_id: &str, source_id: &str) -> bool {
+        self.source_tenant_index
+            .get(source_id)
+            .is_some_and(|owner| owner == tenant_id)
+    }
+
+    /// The queue of a source, after moving what an earlier release queued for
+    /// it under the owning tenant.
+    fn adopt_patches(&mut self, tenant_id: &str, source_id: &str) -> &mut Vec<SuggestedRulePatch> {
+        let earlier = if self.owns_source(tenant_id, source_id) {
+            self.suggested_patches
+                .remove(&PatchQueue::unowned(source_id))
+        } else {
+            None
+        };
+        let queue = self
+            .suggested_patches
+            .entry(PatchQueue::of(tenant_id, source_id))
+            .or_default();
+        if let Some(mut earlier) = earlier {
+            earlier.append(queue);
+            *queue = earlier;
+        }
+        queue
+    }
 }
 
 /// Server-side GitOps service wired into [`crate::mgmt::MgmtState`].
@@ -709,9 +783,9 @@ impl GitOpsService {
                 k.clone()
             ))
             .readable(),
-            part!(self.inner, "gitops_patch", suggested_patches, |k, _| Some(
-                k.clone()
-            ))
+            part!(self.inner, "gitops_patch", suggested_patches, |k, _| k
+                .tenant_id
+                .clone())
             .readable(),
         ]
     }
@@ -870,6 +944,8 @@ impl GitOpsService {
                 last_desired_objects: Vec::new(),
             },
         );
+        // Left by a source that no longer exists, maybe of another tenant.
+        guard.suggested_patches.remove(&PatchQueue::unowned(&id));
         guard.source_tenant_index.insert(id, tenant_id.to_owned());
         Ok(view)
     }
@@ -1006,16 +1082,15 @@ impl GitOpsService {
             .get_mut(tenant_id)
             .and_then(|m| m.remove(source_id))
             .ok_or_else(|| GitOpsError::NotFound(format!("gitops source `{source_id}`")))?;
-        if guard
-            .source_tenant_index
-            .get(source_id)
-            .is_some_and(|owner| owner == tenant_id)
-        {
+        if guard.owns_source(tenant_id, source_id) {
             guard.source_tenant_index.remove(source_id);
+            guard
+                .suggested_patches
+                .remove(&PatchQueue::unowned(source_id));
         }
-        if let Some(tenant_patches) = guard.suggested_patches.get_mut(tenant_id) {
-            tenant_patches.remove(source_id);
-        }
+        guard
+            .suggested_patches
+            .remove(&PatchQueue::of(tenant_id, source_id));
         if let Some(locks) = guard.locks.get_mut(tenant_id) {
             locks.retain(|_, l| l.source_id != source_id);
         }
@@ -1680,11 +1755,7 @@ impl GitOpsService {
                     created_at: format_rfc3339(now_secs),
                 };
                 guard
-                    .suggested_patches
-                    .entry(tenant_id.to_owned())
-                    .or_default()
-                    .entry(source_id.to_owned())
-                    .or_default()
+                    .adopt_patches(tenant_id, source_id)
                     .push(patch.clone());
                 Ok(ConsoleApprovalOutcome::QueuedSuggestedPatch(patch))
             }
@@ -1711,12 +1782,15 @@ impl GitOpsService {
                 "gitops source `{source_id}`"
             )));
         }
-        let items = guard
+        let earlier = guard
             .suggested_patches
-            .get(tenant_id)
-            .and_then(|m| m.get(source_id))
-            .cloned()
-            .unwrap_or_default();
+            .get(&PatchQueue::unowned(source_id))
+            .filter(|_| guard.owns_source(tenant_id, source_id));
+        let own = guard
+            .suggested_patches
+            .get(&PatchQueue::of(tenant_id, source_id));
+        let items: Vec<SuggestedRulePatch> =
+            earlier.into_iter().chain(own).flatten().cloned().collect();
         let patch_yaml = export_suggested_patch(&items);
         Ok(SuggestedPatchesResponse {
             source_id: source_id.to_owned(),

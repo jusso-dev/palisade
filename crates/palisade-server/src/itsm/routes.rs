@@ -37,9 +37,12 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use palisade_proto::approvals::governance::ApproverIdentity;
+use palisade_proto::approvals::governance::{
+    ApproverIdentity, DualControlContext, evaluate_dual_control_triggers,
+};
 use palisade_proto::approvals::{
-    ActorType, DecidedVia, RequestStatus, Resolution, TransitionActor, TransitionPermission,
+    ActorType, ApprovalMethod, ApprovalRequest, ApprovalScope, DecidedVia, DualControlTrigger,
+    ReputationAdvisory, RequestStatus, Resolution, TransitionActor, TransitionPermission,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,11 +51,12 @@ use super::connector::{
     GrantScope, ItsmConnector, MappedState, TicketContext, TriggerKind, definition_view,
     parse_definition,
 };
-use super::engine::{ItsmError, ObjectKind, PollReport, TicketDecision, link_view};
+use super::engine::{EffectiveGrant, ItsmError, ObjectKind, PollReport, TicketDecision, link_view};
 use super::examples::EXAMPLES;
 use super::validation::{
     ItsmSettings, PostRequestUrl, PostRequestValues, ReferenceTarget, validate_reference,
 };
+use crate::approval_channels::gateway::{GatewayError, request_type_permission};
 use crate::db::DbError;
 use crate::mgmt::MgmtState;
 use crate::mgmt::audit::{
@@ -917,16 +921,34 @@ async fn record_system_audit(
     }
 }
 
+/// Why a ticket decision was not applied.
+struct Refusal {
+    reason: String,
+    /// The request cannot be decided any more. Everything else can be
+    /// repaired in Palisade or in the ticket, so the decision is tried again.
+    for_good: bool,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            for_good: false,
+        }
+    }
+}
+
 /// Applies pending ticket decisions to approval requests. The
 /// representative service user is the approver of record and the ticket
-/// approver is recorded next to it. Separation of duties still applies:
-/// a ticket approved by the requester is refused.
+/// approver is recorded next to it. Separation of duties and dual control
+/// still apply: a ticket approved by the requester, or one that would need a
+/// second approver, is refused. A refusal that lasts is audited once.
 pub async fn apply_ticket_decisions(state: &MgmtState, tenant: &str) -> Vec<Value> {
     let mut out = Vec::new();
     for d in state.itsm.take_decisions(tenant) {
         let result = apply_one(state, tenant, &d);
         let now = state.now_secs();
-        let entry = match result {
+        let (entry, record) = match result {
             Ok((status, number)) => {
                 state
                     .itsm
@@ -936,49 +958,111 @@ pub async fn apply_ticket_decisions(state: &MgmtState, tenant: &str) -> Vec<Valu
                     "approval.updated",
                     json!({ "id": d.request_id, "number": number, "status": status, "decided_via": "itsm" }),
                 );
-                json!({ "request_id": d.request_id, "applied": true, "status": status, "decision": d })
+                let entry = json!({ "request_id": d.request_id, "applied": true, "status": status, "decision": d });
+                (entry, true)
             }
-            Err(e) => {
-                state.itsm.mark_decision_applied(
-                    tenant,
-                    &d.connector_id,
-                    &d.request_id,
-                    Some(e.clone()),
-                    now,
-                );
-                json!({ "request_id": d.request_id, "applied": false, "error": e, "decision": d })
+            Err(Refusal { reason, for_good }) => {
+                let record = if for_good {
+                    state.itsm.mark_decision_applied(
+                        tenant,
+                        &d.connector_id,
+                        &d.request_id,
+                        Some(reason.clone()),
+                        now,
+                    );
+                    true
+                } else {
+                    state.itsm.refuse_decision(tenant, &d, &reason, now)
+                };
+                let entry = json!({ "request_id": d.request_id, "applied": false, "error": reason, "decision": d });
+                (entry, record)
             }
         };
-        let detail = entry.clone();
-        record_system_audit(
-            state,
-            tenant,
-            &d.connector_id,
-            &HeaderMap::new(),
-            "approval.itsm_decided",
-            if entry["applied"] == true {
-                AuditOutcome::Success
-            } else {
-                AuditOutcome::Failed
-            },
-            detail,
-        )
-        .await;
+        if record {
+            record_system_audit(
+                state,
+                tenant,
+                &d.connector_id,
+                &HeaderMap::new(),
+                "approval.itsm_decided",
+                if entry["applied"] == true {
+                    AuditOutcome::Success
+                } else {
+                    AuditOutcome::Failed
+                },
+                entry.clone(),
+            )
+            .await;
+        }
         out.push(entry);
     }
     out
+}
+
+/// What makes this approval need a second, distinct approver. A ticket is
+/// one decision by a service user, so it can be neither the only approval
+/// nor the second one, which must come from a person.
+fn dual_control_triggers(
+    state: &MgmtState,
+    req: &ApprovalRequest,
+    grant: Option<EffectiveGrant>,
+) -> Vec<DualControlTrigger> {
+    let cfg = state.approval_channels.config(&req.tenant_id);
+    let duration_secs = grant.and_then(|g| g.duration_secs);
+    let ctx = DualControlContext {
+        request_type: req.request_type,
+        method: if duration_secs.is_some() {
+            ApprovalMethod::ElevationGrant
+        } else {
+            ApprovalMethod::Hash
+        },
+        scope: match grant.map_or(GrantScope::Computer, |g| g.scope) {
+            GrantScope::Computer => ApprovalScope::Computer,
+            GrantScope::Computers => ApprovalScope::Computers,
+            GrantScope::ComputerGroup => ApprovalScope::ComputerGroup,
+            GrantScope::Tenant => ApprovalScope::Tenant,
+            GrantScope::Global => ApprovalScope::Global,
+        },
+        duration_secs,
+        reputation: ReputationAdvisory::Unknown,
+        file_signed: req.file_identity.as_ref().is_some_and(|f| f.is_signed),
+        target_group_sensitive: cfg.sensitive_group_ids.contains(&req.computer_group_id),
+    };
+    let triggers = evaluate_dual_control_triggers(&cfg.dual_control, &ctx);
+    if !triggers.is_empty() {
+        return triggers;
+    }
+    // A narrower ticket does not stand in for the second approver that a
+    // first approval is waiting for.
+    state
+        .approval_channels
+        .dual_control
+        .get(&req.id)
+        .filter(|d| d.approval_1.is_some() && d.approval_2.is_none())
+        .map(|d| d.triggers)
+        .unwrap_or_default()
 }
 
 fn apply_one(
     state: &MgmtState,
     tenant: &str,
     d: &TicketDecision,
-) -> Result<(Value, String), String> {
+) -> Result<(Value, String), Refusal> {
     let now = state.now_secs();
+    let for_good = |reason: String| Refusal {
+        reason,
+        for_good: true,
+    };
     let (req, _) = state
         .approvals
         .get_request(tenant, &d.request_id)
-        .ok_or_else(|| "approval request not found".to_owned())?;
+        .ok_or_else(|| for_good("approval request not found".to_owned()))?;
+    if !req.status.is_open() {
+        return Err(for_good(format!(
+            "the request is already decided (status {})",
+            req.status.as_str()
+        )));
+    }
     let user = state
         .auth
         .find_user_in_tenant(tenant, &d.approver_of_record)
@@ -1004,9 +1088,7 @@ fn apply_one(
                 GrantScope::ComputerGroup => "approval.approve_group",
                 GrantScope::Tenant | GrantScope::Global => "approval.approve_tenant",
             });
-            required_rbac.extend(crate::approval_channels::gateway::request_type_permission(
-                req.request_type,
-            ));
+            required_rbac.extend(request_type_permission(req.request_type));
             (
                 RequestStatus::Approved,
                 Some(if d.grant.is_some_and(|g| g.duration_secs.is_some()) {
@@ -1029,7 +1111,7 @@ fn apply_one(
             required_rbac.push("approval.reject");
             (RequestStatus::Ignored, None, TransitionPermission::Ignore)
         }
-        MappedState::Pending => return Err("the ticket has not decided".to_owned()),
+        MappedState::Pending => return Err("the ticket has not decided".to_owned().into()),
     };
     if req.status == RequestStatus::Escalated {
         required_rbac.push("approval.approve_escalation");
@@ -1051,8 +1133,17 @@ fn apply_one(
                 return Err(format!(
                     "representative service user `{}` lacks required permission `{perm_name}`",
                     user.username
-                ));
+                )
+                .into());
             }
+        }
+    }
+    if d.outcome == MappedState::Approved {
+        let triggers = dual_control_triggers(state, &req, d.grant);
+        if !triggers.is_empty() {
+            return Err(GatewayError::DualControlRequired(triggers)
+                .to_string()
+                .into());
         }
     }
 
@@ -1100,7 +1191,8 @@ fn apply_one(
             &approver,
             &actor,
             to,
-            None,
+            // Bind to the snapshot the checks ran on.
+            Some(req.revision),
             resolution,
             None,
             Some(comment),

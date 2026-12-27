@@ -555,6 +555,15 @@ fn login_sso_providers(state: &MgmtState, tenant_id: &str) -> (bool, bool, Vec<S
     (oidc_enabled, saml_enabled, providers)
 }
 
+/// Whether everyone in the tenant may sign in with a password, not only its
+/// break-glass administrators.
+fn password_for_all(state: &MgmtState, tenant_id: &str) -> bool {
+    state
+        .tenants
+        .get(tenant_id)
+        .is_none_or(|t| !t.settings.sso_only)
+}
+
 async fn console_login_get(
     State(state): State<MgmtState>,
     headers: HeaderMap,
@@ -648,7 +657,7 @@ async fn console_login_post(
         let (oidc_enabled, saml_enabled, sso_providers) = login_sso_providers(&state, &root_id);
         let ctx = build_unauthenticated_context(&state, csrf_val);
         let view = LoginView {
-            local_login_enabled: true,
+            local_login_enabled: password_for_all(&state, &root_id),
             oidc_enabled,
             saml_enabled,
             sso_providers,
@@ -682,7 +691,7 @@ async fn console_login_post(
         let (oidc_enabled, saml_enabled, sso_providers) = login_sso_providers(&state, &root_id);
         let ctx = build_unauthenticated_context(&state, csrf_val);
         let view = LoginView {
-            local_login_enabled: true,
+            local_login_enabled: password_for_all(&state, &root_id),
             oidc_enabled,
             saml_enabled,
             sso_providers,
@@ -839,16 +848,14 @@ async fn console_login_post(
                     })
                     .await;
             }
+            // With `sso_only`, any other answer to a right password would tell
+            // whether the account is a break-glass one.
             let (status, message) = match err {
-                AuthError::SsoOnly => (
-                    StatusCode::FORBIDDEN,
-                    "Local sign-in is disabled for this tenant. Use single sign-on.",
-                ),
-                AuthError::MfaEnrollmentRequired => (
+                AuthError::MfaEnrollmentRequired if !tenant_settings.sso_only => (
                     StatusCode::FORBIDDEN,
                     "Multi-factor authentication enrolment is required for this tenant.",
                 ),
-                AuthError::MfaRequired => (
+                AuthError::MfaRequired if !tenant_settings.sso_only => (
                     StatusCode::UNAUTHORIZED,
                     "Enter your 6-digit verification code or recovery code to sign in.",
                 ),
@@ -2702,6 +2709,90 @@ mod tests {
             format!("{SESSION_COOKIE_NAME}={sess}; {CSRF_COOKIE_NAME}={csrf}"),
             csrf,
         )
+    }
+
+    async fn body_text(res: Response) -> String {
+        let body = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sso_only_keeps_an_emergency_sign_in_that_does_not_say_who_may_use_it() {
+        const PASSWORD: &str = "strong-console-pass-14+";
+        let state = MgmtState::for_tests();
+        let root = state.root_tenant_id.to_string();
+        let set_policy = |mfa_required: bool| {
+            let mut tenant = state.tenants.get(&root).unwrap();
+            tenant.settings.sso_only = true;
+            tenant.settings.mfa_required = mfa_required;
+            state.tenants.upsert_hydrated(tenant);
+        };
+        set_policy(true);
+        for (name, break_glass) in [("rescue", true), ("carol", false)] {
+            state
+                .auth
+                .create_user(
+                    state.next_id(),
+                    root.clone(),
+                    name.to_owned(),
+                    format!("{name}@example.test"),
+                    name.to_owned(),
+                    PASSWORD,
+                    break_glass,
+                    false,
+                )
+                .unwrap();
+        }
+        let app = full_admin_router(state.clone());
+
+        let res = app
+            .clone()
+            .oneshot(Request::get("/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let csrf = extract_set_cookies(res.headers())[LOGIN_CSRF_COOKIE].clone();
+        let page = body_text(res).await;
+        assert!(page.contains("<details><summary>"), "{page}");
+        assert!(page.contains("action=\"/login\""), "{page}");
+
+        // The right password of either account, a wrong one, an unknown
+        // account and an unknown tenant all get the same page.
+        let mut answers = Vec::new();
+        for (name, password, tenant) in [
+            ("rescue", PASSWORD, ""),
+            ("carol", PASSWORD, ""),
+            ("rescue", "not-the-password-14+", ""),
+            ("nobody", PASSWORD, ""),
+            ("rescue", PASSWORD, "no-such-tenant"),
+        ] {
+            let form = form_urlencoded::Serializer::new(String::new())
+                .append_pair("csrf_token", &csrf)
+                .append_pair("username", name)
+                .append_pair("password", password)
+                .append_pair("tenant", tenant)
+                .finish();
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::post("/login")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header(header::COOKIE, format!("{LOGIN_CSRF_COOKIE}={csrf}"))
+                        .body(Body::from(form))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{name} {tenant}");
+            answers.push(body_text(res).await);
+        }
+        assert!(answers[0].contains("<details open>"), "{}", answers[0]);
+        assert!(answers.iter().all(|a| *a == answers[0]), "{answers:#?}");
+
+        // The break-glass account does get in.
+        set_policy(false);
+        let (cookies, _) = login_cookie_header(&app, "rescue", PASSWORD).await;
+        assert!(cookies.contains(SESSION_COOKIE_NAME));
     }
 
     #[tokio::test]

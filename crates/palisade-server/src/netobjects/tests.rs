@@ -102,6 +102,10 @@ fn external_addresses_are_ignored_by_default() {
                 wan: false,
             },
             InterfaceAddr {
+                ip: ip("2001:0:4136:e378:8000:63bf:3fff:fdd2"),
+                wan: false,
+            },
+            InterfaceAddr {
                 ip: ip("127.0.0.1"),
                 wan: false,
             },

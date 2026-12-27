@@ -1055,3 +1055,60 @@ async fn events_are_deleted_when_their_tenant_no_longer_keeps_them() {
     assert_eq!(runs[0]["after"]["events_deleted"], 2, "{audit}");
     live.stop().await;
 }
+
+#[tokio::test]
+async fn events_outlive_the_release_of_a_hold_that_is_not_saved() {
+    let Some(f) = pg_fixture::Fixture::new("event_hold_release").await else {
+        return;
+    };
+    let site = Site::new(&f, "event-hold-release").await;
+    let live = site.start().await;
+    let group = site
+        .ok(&live, "POST", "/api/v1/groups", json!({"name": "Legal"}))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let device = site.enrol(&live, &group, "WS-01", 1).await;
+    send_events(&site, &device, 1..=2).await;
+    let holds = "/api/v1/privacy/legal-holds";
+    let hold = json!({"target_kind": "device", "target_id": "WS-01", "reason": "Case 1"});
+    let hold = site.ok(&live, "POST", holds, hold).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut su = f.superuser_db_conn().await;
+    for sql in [
+        "UPDATE palisade.agent_event SET received_micros = received_micros - 500 * 86400000000",
+        "CREATE FUNCTION palisade.refuse() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        "CREATE TRIGGER refuse BEFORE INSERT ON palisade.mgmt_object
+         FOR EACH ROW WHEN (NEW.kind = 'legal_hold') EXECUTE FUNCTION palisade.refuse()",
+    ] {
+        sqlx::query(sql).execute(&mut su).await.unwrap();
+    }
+
+    // Released in memory, and the database refuses to save it.
+    let tenant = site.keys.tenant.0.to_string();
+    live.state
+        .legal_holds
+        .release(&tenant, &hold, "tester")
+        .unwrap();
+    assert!(live.state.delete_expired_events().await.is_err());
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM palisade.agent_event")
+        .fetch_one(&mut su)
+        .await
+        .unwrap();
+    assert_eq!(kept, 2);
+
+    // The hold is still there, until it is released for good.
+    sqlx::query("DROP TRIGGER refuse ON palisade.mgmt_object")
+        .execute(&mut su)
+        .await
+        .unwrap();
+    assert_eq!(live.state.delete_expired_events().await.unwrap(), 0);
+    site.ok(&live, "DELETE", &format!("{holds}/{hold}"), json!({}))
+        .await;
+    assert_eq!(live.state.delete_expired_events().await.unwrap(), 2);
+    live.stop().await;
+}

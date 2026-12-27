@@ -272,6 +272,29 @@ macro_rules! bind_all {
     }};
 }
 
+/// The query for the buckets of a count, one more than `keep` so that the
+/// caller can tell if there are others. `top` chooses its buckets before the
+/// `stages` after it sort them; without it the cap must respect their order.
+///
+/// `column` comes from the static field table and `where_clause` from
+/// [`pql::compile_sql`], so no text of the query is in it.
+fn bucket_sql(
+    column: &'static str,
+    where_clause: &str,
+    top: bool,
+    stages: &[&PipeStage],
+    keep: usize,
+) -> String {
+    let order = pql::bucket_order_sql(if top { &[] } else { stages });
+    // "C" compares bytes, as sorting the buckets in memory does.
+    format!(
+        "SELECT COALESCE({column}::text, '') COLLATE \"C\" AS key, count(*) AS n
+         FROM ({COLUMNS}) ev
+         WHERE {where_clause} GROUP BY 1 ORDER BY {order} LIMIT {}",
+        keep.saturating_add(1)
+    )
+}
+
 async fn search(
     db: &Database,
     tenant: Uuid,
@@ -308,13 +331,7 @@ async fn search(
             }
         }
         let keep = top.unwrap_or(max_rows).min(max_rows);
-        // Column names come from the static field table, never from the query.
-        let sql = format!(
-            "SELECT COALESCE({column}::text, '') AS key, count(*) AS n FROM ({COLUMNS}) ev
-             WHERE {} GROUP BY 1 ORDER BY n DESC, key LIMIT {}",
-            compiled.where_clause,
-            keep.saturating_add(1)
-        );
+        let sql = bucket_sql(column, &compiled.where_clause, top.is_some(), &stages, keep);
         let query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql))
             .bind(tenant)
             .bind(since);
@@ -624,6 +641,42 @@ mod tests {
         assert_eq!(since("TIME >= -1h"), Some(now - 3600));
         assert_eq!(since("OCCURRED_AT >= -2h"), Some(now - 7200));
         assert_eq!(since("time IN [-2h, -1h]"), Some(now - 7200));
+    }
+
+    #[test]
+    fn the_bucket_cap_keeps_the_buckets_the_pipeline_asks_for() {
+        let sql = |text: &str| {
+            let q = pql::parse_and_validate(text, PqlDomain::Event, &PermSet::all()).unwrap();
+            let compiled = pql::compile_sql(&q, PqlDomain::Event, 1_000_000, 3).unwrap();
+            let top = matches!(q.pipes[0], PipeStage::Top { .. });
+            let stages: Vec<&PipeStage> = q.pipes[1..].iter().collect();
+            let column = compiled.group_by_column.unwrap();
+            bucket_sql(column, &compiled.where_clause, top, &stages, 10_000)
+        };
+        for (query, end) in [
+            (
+                "| stats count by file.path | sort count | limit 1",
+                "ORDER BY n ASC, key ASC LIMIT 10001",
+            ),
+            (
+                "| stats count by file.path | sort -file.path",
+                "ORDER BY key DESC LIMIT 10001",
+            ),
+            (
+                "| stats count by file.path | limit 5 | sort count",
+                "ORDER BY n DESC, key ASC LIMIT 10001",
+            ),
+            // The least of the top five, not the five least.
+            (
+                "| top 5 file.path | sort count",
+                "ORDER BY n DESC, key ASC LIMIT 10001",
+            ),
+        ] {
+            let sql = sql(query);
+            assert!(sql.ends_with(end), "{query}: {sql}");
+        }
+        let hostile = sql("file.name = \"x'; DROP TABLE t; --\" | stats count by file.path");
+        assert!(!hostile.contains("DROP TABLE"), "{hostile}");
     }
 
     #[test]

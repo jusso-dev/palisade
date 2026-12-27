@@ -21,7 +21,9 @@
 //!   connector's cutoff. The mapped duration and scope may narrow or match
 //!   the request but never widen it ([`narrow_grant`]); a widening ticket
 //!   is refused and flagged. The representative service user is the
-//!   approver of record, together with the ticket approver.
+//!   approver of record, together with the ticket approver. A decision
+//!   refused for a reason that can be repaired, such as an expired service
+//!   user, is read and tried again with backoff.
 //! - **Comment sync**: new ticket comments are copied to the request notes
 //!   and Palisade notes are posted to the ticket, each exactly once.
 //! - **Errors** are recorded on the link (`sync_error`, attempt count and
@@ -283,6 +285,17 @@ pub fn narrow_grant(
     })
 }
 
+/// A ticket decision that Palisade refused and will try again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedDecision {
+    /// What the ticket decided.
+    pub outcome: MappedState,
+    /// Why it was refused.
+    pub reason: String,
+    /// How often in a row it was refused for this reason.
+    pub attempts: u32,
+}
+
 /// A Palisade object's ticket on one connector.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketLink {
@@ -324,6 +337,9 @@ pub struct TicketLink {
     pub decision_applied: Option<MappedState>,
     /// Why a ticket decision was not applied (cutoff, widening, ...).
     pub decision_blocked: Option<String>,
+    /// The refusal behind `decision_blocked`, if the decision is tried again.
+    #[serde(default)]
+    pub decision_refused: Option<RefusedDecision>,
     /// The last sync error, shown on the object.
     pub sync_error: Option<String>,
     /// Consecutive failed syncs.
@@ -1014,8 +1030,8 @@ impl ItsmService {
         with_tenant(self, tenant, |t| !t.decisions.is_empty())
     }
 
-    /// Records that a decision was applied to the approval (or refused by
-    /// the approval workflow, with `error`).
+    /// Records that a decision was applied to the approval (or refused for
+    /// good by the approval workflow, with `error`).
     pub fn mark_decision_applied(
         &self,
         tenant: &str,
@@ -1032,9 +1048,49 @@ impl ItsmService {
                 if let Some(e) = error {
                     l.decision_blocked = Some(e);
                 }
+                l.decision_refused = None;
                 l.updated_at = now;
             }
         });
+    }
+
+    /// Takes back a decision that was refused for a reason that can be
+    /// repaired, so a later poll reads the ticket and decides again. The wait
+    /// grows while the reason stays the same; a forced poll does not wait.
+    ///
+    /// Returns whether this refusal is a new one, which is worth recording.
+    pub(crate) fn refuse_decision(
+        &self,
+        tenant: &str,
+        d: &TicketDecision,
+        reason: &str,
+        now: i64,
+    ) -> bool {
+        with_tenant(self, tenant, |t| {
+            let key = link_key(&d.connector_id, ObjectKind::Approval, &d.request_id);
+            let Some(l) = t.links.get_mut(&key) else {
+                return true;
+            };
+            let refused_before = l
+                .decision_refused
+                .as_ref()
+                .filter(|r| r.outcome == d.outcome && r.reason == reason)
+                .map_or(0, |r| r.attempts);
+            let attempts = refused_before.saturating_add(1);
+            l.decision_refused = Some(RefusedDecision {
+                outcome: d.outcome,
+                reason: reason.to_owned(),
+                attempts,
+            });
+            l.decision_blocked = Some(reason.to_owned());
+            l.decision_applied = None;
+            l.effective_grant = None;
+            l.approver_of_record = None;
+            l.status = LinkStatus::Open;
+            l.next_retry_at = Some(now.saturating_add(backoff(attempts)));
+            l.updated_at = now;
+            refused_before == 0
+        })
     }
 
     fn forget_token(&self, tenant: &str, connector_id: &str) {
@@ -1147,6 +1203,7 @@ impl ItsmService {
                 approver_of_record: None,
                 decision_applied: None,
                 decision_blocked: None,
+                decision_refused: None,
                 sync_error: None,
                 sync_attempts: 0,
                 next_retry_at: None,

@@ -84,8 +84,11 @@ pub fn reachable_on(bound: &SocketAddr, host: &[HostAddr]) -> Vec<IpAddr> {
 /// (RFC 1918), shared/overlay (RFC 6598 `100.64.0.0/10`), link-local, unique
 /// local (`fc00::/7`), documentation, benchmarking, IPv4-embedded transition
 /// ranges pointing to non-public IPv4 (IPv4-mapped, IPv4-compatible,
-/// IPv4-translated, NAT64 `64:ff9b::/96` / `64:ff9b:1::/48`, 6to4 `2002::/16`),
-/// or otherwise reserved.
+/// IPv4-translated, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`), tunnelled or
+/// locally translated (Teredo, NAT64 `64:ff9b:1::/48`), or otherwise reserved.
+///
+/// This decides where the server may connect to, so it refuses when in doubt.
+/// For where a listener can be reached from, use [`is_publicly_reachable`].
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
@@ -96,6 +99,23 @@ pub fn is_public(ip: IpAddr) -> bool {
             is_public_v6(v6)
         }
     }
+}
+
+/// Whether a listener on `ip` may be reachable from public networks. Unlike
+/// [`is_public`] this reports when in doubt: a tunnel or a translator can
+/// carry outside traffic to an address the server must not connect to.
+pub fn is_publicly_reachable(ip: IpAddr) -> bool {
+    is_public(ip) || matches!(ip, IpAddr::V6(v6) if is_teredo(v6) || is_local_nat64(v6))
+}
+
+/// Teredo tunnelling, `2001::/32` (RFC 4380).
+fn is_teredo(ip: Ipv6Addr) -> bool {
+    ip.segments()[..2] == [0x2001, 0]
+}
+
+/// Local-use NAT64, `64:ff9b:1::/48` (RFC 8215).
+fn is_local_nat64(ip: Ipv6Addr) -> bool {
+    ip.segments()[..3] == [0x0064, 0xFF9B, 1]
 }
 
 fn embedded_v4_in_v6(ip: Ipv6Addr) -> Option<Ipv4Addr> {
@@ -113,8 +133,8 @@ fn embedded_v4_in_v6(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if s[..4].iter().all(|x| *x == 0) && s[4] == 0xFFFF && s[5] == 0 {
         return Some(tail);
     }
-    // NAT64 well-known prefix `64:ff9b::/96` and local-use `64:ff9b:1::/48`.
-    if s[0] == 0x0064 && s[1] == 0xFF9B && (s[2..6].iter().all(|x| *x == 0) || s[2] == 1) {
+    // NAT64 well-known prefix `64:ff9b::/96`.
+    if s[0] == 0x0064 && s[1] == 0xFF9B && s[2..6].iter().all(|x| *x == 0) {
         return Some(tail);
     }
     // 6to4 `2002:aabb:ccdd::/48`.
@@ -159,8 +179,10 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         || is_v6_link_local(ip)
         // Deprecated site-local, fec0::/10.
         || (s0 & 0xFFC0) == 0xFEC0
-        // Teredo tunneling, 2001:0000::/32 (RFC 4380).
-        || (s0 == 0x2001 && s1 == 0x0000)
+        || is_teredo(ip)
+        // Where the IPv4 address sits depends on the prefix length the network
+        // chose (RFC 6052), which the address does not say.
+        || is_local_nat64(ip)
         // Benchmarking, 2001:2::/48 (RFC 5180).
         || (s0 == 0x2001 && s1 == 0x0002 && ip.segments()[2] == 0)
         // Documentation, 2001:db8::/32 and 3fff::/20.
@@ -244,6 +266,10 @@ mod tests {
             "64:ff9b::127.0.0.1",
             "64:ff9b::a9fe:a9fe",
             "64:ff9b:1::10.0.0.1",
+            // 10.0.0.8 behind a /64 prefix; the last four octets look public.
+            "64:ff9b:1:1234:a:0:800:0",
+            "64:ff9b:1::8.8.8.8",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
             "2002:7f00:0001::1",
             "2002:a9fe:a9fe::1",
             "2001::1",
@@ -261,6 +287,46 @@ mod tests {
             "64:ff9b::5db8:d822",
         ] {
             assert!(is_public(ip(public)), "{public} should be public");
+        }
+    }
+
+    #[test]
+    fn a_listener_on_a_tunnelled_or_translated_address_is_still_reported() {
+        let warnings = |bind: &str| {
+            let text = format!(
+                r#"
+                [deployment]
+                profile = "overlay"
+                [tls]
+                cert_file = "c"
+                key_file = "k"
+                [listen.admin]
+                bind = "{bind}"
+                port = 8443
+                [listen.agent]
+                bind = "overlay0"
+                port = 8444
+                client_ca_file = "ca"
+                "#
+            );
+            let config = crate::config::load_str(&text, "t", std::path::Path::new("/"), &[])
+                .unwrap()
+                .config;
+            crate::server::placement_warnings(&config, &host()).join("\n")
+        };
+        for bind in [
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "64:ff9b:1::808:808",
+            "64:ff9b:1:1234:a:0:800:0",
+        ] {
+            assert!(!is_public(ip(bind)), "{bind} must not be connected to");
+            let w = warnings(bind);
+            let expected = format!("listen.admin: reachable on public address(es) {bind}");
+            assert!(w.contains(&expected), "{bind}: {w}");
+        }
+        for bind in ["100.64.0.7", "fd7a:115c:a1e0::7", "64:ff9b::a00:1"] {
+            let w = warnings(bind);
+            assert!(!w.contains("reachable on public"), "{bind}: {w}");
         }
     }
 

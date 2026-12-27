@@ -1947,6 +1947,34 @@ pub(crate) fn apply_to_buckets(stage: &PipeStage, buckets: &mut Vec<StatsBucket>
     }
 }
 
+/// The `ORDER BY` terms, over the output columns `n` and `key`, that read a
+/// count's buckets in the order `stages` first put them in. A cap on how many
+/// are read then drops only the last ones. Always one of a few fixed texts.
+pub(crate) fn bucket_order_sql(stages: &[&PipeStage]) -> &'static str {
+    let (mut by_key, mut count_desc, mut key_desc) = (false, true, false);
+    // As in `apply_to_buckets`, sorts are stable: the last one leads, and the
+    // ones before it break its ties. After a limit the order chooses nothing.
+    for stage in stages {
+        let PipeStage::Sort { field, desc } = stage else {
+            break;
+        };
+        by_key = !field.eq_ignore_ascii_case("count");
+        if by_key {
+            key_desc = *desc;
+        } else {
+            count_desc = *desc;
+        }
+    }
+    match (by_key, count_desc, key_desc) {
+        (true, _, false) => "key ASC",
+        (true, _, true) => "key DESC",
+        (false, true, false) => "n DESC, key ASC",
+        (false, true, true) => "n DESC, key DESC",
+        (false, false, false) => "n ASC, key ASC",
+        (false, false, true) => "n ASC, key DESC",
+    }
+}
+
 fn escape_sql_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -2533,6 +2561,69 @@ mod tests {
                 count: 2
             }]
         );
+    }
+
+    #[test]
+    fn a_capped_read_in_bucket_order_keeps_what_the_pipeline_wants_first() {
+        let bucket = |key: &str, count| StatsBucket {
+            key: key.to_owned(),
+            count,
+        };
+        // As a count makes them: most first, then by key.
+        let all = vec![
+            bucket("b", 3),
+            bucket("d", 3),
+            bucket("a", 2),
+            bucket("c", 1),
+            bucket("e", 1),
+        ];
+        for (sorts, order) in [
+            ("", "n DESC, key ASC"),
+            ("| sort count", "n ASC, key ASC"),
+            ("| sort COUNT", "n ASC, key ASC"),
+            ("| sort -count", "n DESC, key ASC"),
+            ("| sort action", "key ASC"),
+            ("| sort -action", "key DESC"),
+            ("| sort -action | sort count", "n ASC, key DESC"),
+            ("| sort -action | sort -count", "n DESC, key DESC"),
+            ("| sort count | sort -action", "key DESC"),
+        ] {
+            let q = parse_and_validate(
+                &format!("| stats count by action {sorts} | limit 2 | sort -count"),
+                PqlDomain::Audit,
+                &all_perms(),
+            )
+            .unwrap();
+            let stages: Vec<&PipeStage> = q.pipes[1..].iter().collect();
+            assert_eq!(bucket_order_sql(&stages), order, "{sorts}");
+
+            // What the database does with that order and a cap.
+            let mut read = all.clone();
+            read.sort_by(|a, b| {
+                order
+                    .split(", ")
+                    .map(|term| {
+                        let ord = if term.starts_with("n ") {
+                            a.count.cmp(&b.count)
+                        } else {
+                            a.key.cmp(&b.key)
+                        };
+                        if term.ends_with(" DESC") {
+                            ord.reverse()
+                        } else {
+                            ord
+                        }
+                    })
+                    .fold(std::cmp::Ordering::Equal, std::cmp::Ordering::then)
+            });
+            read.truncate(2);
+            let mut whole = all.clone();
+            for stage in stages {
+                apply_to_buckets(stage, &mut read);
+                apply_to_buckets(stage, &mut whole);
+            }
+            assert_eq!(read, whole, "{sorts}");
+        }
     }
 
     #[test]

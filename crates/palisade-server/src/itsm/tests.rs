@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use palisade_proto::approvals::governance::RecordedApproval;
+use palisade_proto::approvals::{
+    ActorType, DecidedVia, DualControlTrigger, RequestStatus, TransitionActor, TransitionPermission,
+};
 use palisade_proto::events::TenantId;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -816,6 +820,55 @@ async fn moving_ticket_to_approved_decides_within_one_poll_with_narrowed_grant()
 }
 
 #[tokio::test]
+async fn a_refused_decision_is_tried_again_with_backoff_until_it_applies() {
+    let mock = Arc::new(MockItsm::default());
+    let svc = service(&mock);
+    svc.create_connector(TENANT, table_api()).unwrap();
+    let ctx = approval_ctx("req-8");
+    svc.dispatch(TENANT, "table-api", TriggerKind::ApprovalCreated, &ctx, NOW)
+        .await
+        .unwrap();
+    mock.set_ticket("sys1", |t| t["approval"] = json!("approved"));
+
+    let mut news = Vec::new();
+    for at in [NOW + 60, NOW + 120, NOW + 180] {
+        let r = svc.poll(TENANT, "table-api", at, false).await.unwrap();
+        assert_eq!(r.decisions.len(), 1, "{at}");
+        assert_eq!(svc.take_decisions(TENANT), r.decisions);
+        news.push(svc.refuse_decision(TENANT, &r.decisions[0], "expired", at));
+        assert!(!svc.has_decisions(TENANT));
+    }
+    assert_eq!(news, [true, false, false], "the same refusal is no news");
+    let link = svc
+        .link(TENANT, "table-api", ObjectKind::Approval, "req-8")
+        .unwrap();
+    assert_eq!(link.decision_applied, None);
+    assert_eq!(link.decision_blocked.as_deref(), Some("expired"));
+
+    // The third refusal waits five minutes, unless somebody asks.
+    assert!(!svc.poll_due(TENANT, "table-api", NOW + 479));
+    assert!(svc.poll_due(TENANT, "table-api", NOW + 480));
+    let r = svc
+        .poll(TENANT, "table-api", NOW + 200, true)
+        .await
+        .unwrap();
+    assert_eq!(r.decisions.len(), 1);
+    assert!(svc.refuse_decision(TENANT, &r.decisions[0], "no permission", NOW + 200));
+
+    let r = svc
+        .poll(TENANT, "table-api", NOW + 260, false)
+        .await
+        .unwrap();
+    assert_eq!(r.decisions.len(), 1);
+    svc.mark_decision_applied(TENANT, "table-api", "req-8", None, NOW + 260);
+    let r = svc
+        .poll(TENANT, "table-api", NOW + 90_000, true)
+        .await
+        .unwrap();
+    assert!(r.decisions.is_empty());
+}
+
+#[tokio::test]
 async fn widening_ticket_is_refused_and_flagged() {
     let mock = Arc::new(MockItsm::default());
     let svc = service(&mock);
@@ -1489,6 +1542,88 @@ impl Api {
         };
         self.raw(req.body(body).unwrap()).await
     }
+
+    /// Makes a request from a computer in `group` and its ticket.
+    async fn ticketed_request(&self, admin: &str, group: &str) -> String {
+        let req = self.state.approvals.create_request(
+            &self.tenant(),
+            self.state.next_id(),
+            serde_json::from_value(json!({
+                "computer_id": "c1", "computer_group_id": group, "hostname": "WS-0042",
+                "requester_sid": "S-1-5-21-1", "requester_email": "alex@example.com",
+                "file_name": "report-tool.exe", "file_path": "C:\\report-tool.exe",
+                "reason": "quarterly close"
+            }))
+            .unwrap(),
+            self.state.now_secs(),
+        );
+        let mut ctx = approval_ctx(&req.id);
+        ctx.requested.scope = Some(GrantScope::Computer);
+        let (st, link) = self
+            .call(
+                "POST",
+                "/api/v1/integrations/itsm/connectors/table-api/tickets",
+                admin,
+                Some(json!({ "trigger": "approval_created", "context": ctx })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{link}");
+        req.id
+    }
+
+    /// Polls the tickets now, and returns the decisions.
+    async fn decisions(&self, admin: &str) -> Vec<Value> {
+        let (st, polled) = self
+            .call(
+                "POST",
+                "/api/v1/integrations/itsm/connectors/table-api/poll",
+                admin,
+                Some(json!({ "force": true })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{polled}");
+        polled["decisions"].as_array().unwrap().clone()
+    }
+
+    fn status(&self, request: &str) -> RequestStatus {
+        let found = self.state.approvals.get_request(&self.tenant(), request);
+        found.unwrap().0.status
+    }
+
+    /// How many ticket decisions the audit log has.
+    fn audited(&self) -> usize {
+        let entries = self.state.audit.all_for_tenant(&self.tenant());
+        entries
+            .iter()
+            .filter(|e| e.action == "approval.itsm_decided")
+            .count()
+    }
+
+    /// Moves a request on as a person in the console does.
+    fn move_to(&self, request: &str, to: RequestStatus, permission: TransitionPermission) {
+        self.state
+            .approvals
+            .apply_transition(
+                &self.tenant(),
+                request,
+                &Default::default(),
+                &TransitionActor {
+                    actor_type: ActorType::User,
+                    actor_id: "alice".to_owned(),
+                    channel: DecidedVia::Console,
+                    permissions: [permission].into_iter().collect(),
+                },
+                to,
+                None,
+                None,
+                None,
+                Some("in the console".to_owned()),
+                self.state.next_id().to_string(),
+                self.state.now_secs(),
+                false,
+            )
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1712,12 +1847,14 @@ async fn api_ticket_approved_by_the_requester_is_refused() {
         .unwrap(),
         api.state.now_secs(),
     );
+    let mut ctx = approval_ctx(&req.id);
+    ctx.requested.scope = Some(GrantScope::Computer);
     let (st, _) = api
         .call(
             "POST",
             "/api/v1/integrations/itsm/connectors/table-api/tickets",
             &admin,
-            Some(json!({ "trigger": "approval_created", "context": approval_ctx(&req.id) })),
+            Some(json!({ "trigger": "approval_created", "context": ctx })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
@@ -1734,6 +1871,8 @@ async fn api_ticket_approved_by_the_requester_is_refused() {
         )
         .await;
     assert_eq!(polled["decisions"][0]["applied"], false, "{polled}");
+    let error = polled["decisions"][0]["error"].as_str().unwrap();
+    assert!(error.contains("SeparationOfDuties"), "{error}");
     let (r, _) = api.state.approvals.get_request(&tenant, &req.id).unwrap();
     assert_eq!(r.status, palisade_proto::approvals::RequestStatus::Pending);
 }
@@ -2266,4 +2405,129 @@ async fn api_ticket_decision_enforces_real_rbac_and_account_expiry() {
         .get_request(&tenant, &exec_req.id)
         .unwrap();
     assert_eq!(r2.status, palisade_proto::approvals::RequestStatus::Pending);
+}
+
+#[tokio::test]
+async fn api_refused_decision_applies_once_the_service_user_is_repaired() {
+    let api = Api::new();
+    let user_id = api.add_user("palisade-integration", "Request Manager", false);
+    let admin = api.integration_admin_token();
+    api.state
+        .itsm
+        .create_connector(&api.tenant(), table_api())
+        .unwrap();
+    let id = api.ticketed_request(&admin, "default").await;
+    api.mock.set_ticket("sys1", |t| {
+        t["approval"] = json!("approved");
+        t["approver"] = json!({"name": "pat.approver"});
+    });
+    let mut user = api.state.auth.get_user(&user_id).unwrap();
+    user.expires_at_secs = Some(api.state.now_secs() - 1);
+    api.state.auth.upsert_hydrated_user(user.clone());
+
+    for _ in 0..3 {
+        let refused = api.decisions(&admin).await;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0]["applied"], false, "{refused:?}");
+        assert_eq!(api.status(&id), RequestStatus::Pending);
+    }
+    assert_eq!(api.audited(), 1, "one refusal, however often it is tried");
+    let links = api.state.itsm.links(&api.tenant(), false);
+    let blocked = links[0].decision_blocked.as_deref().unwrap();
+    assert!(blocked.contains("palisade-integration"), "{blocked}");
+    assert!(links[0].next_retry_at.is_some());
+
+    user.expires_at_secs = None;
+    api.state.auth.upsert_hydrated_user(user);
+    let applied = api.decisions(&admin).await;
+    assert_eq!(applied[0]["applied"], true, "{applied:?}");
+    assert_eq!(api.status(&id), RequestStatus::Approved);
+    assert!(api.decisions(&admin).await.is_empty(), "applied once");
+    assert_eq!(api.audited(), 2);
+}
+
+#[tokio::test]
+async fn api_decision_on_a_decided_request_is_refused_for_good() {
+    let api = Api::new();
+    // No service user: that could be repaired, the decided request cannot.
+    let admin = api.integration_admin_token();
+    api.state
+        .itsm
+        .create_connector(&api.tenant(), table_api())
+        .unwrap();
+    let id = api.ticketed_request(&admin, "default").await;
+    api.move_to(&id, RequestStatus::Approved, TransitionPermission::Approve);
+    api.mock
+        .set_ticket("sys1", |t| t["approval"] = json!("rejected"));
+    let refused = api.decisions(&admin).await;
+    let error = refused[0]["error"].as_str().unwrap();
+    assert!(error.contains("already decided"), "{error}");
+    assert!(api.decisions(&admin).await.is_empty());
+    assert_eq!(api.status(&id), RequestStatus::Approved);
+    assert_eq!(api.audited(), 1);
+}
+
+#[tokio::test]
+async fn api_ticket_cannot_replace_a_second_approver() {
+    let api = Api::new();
+    // Holds every approval permission, the one for escalations included.
+    api.add_user("palisade-integration", "Super Admin", false);
+    let admin = api.integration_admin_token();
+    let tenant = api.tenant();
+    api.state
+        .itsm
+        .create_connector(&tenant, table_api())
+        .unwrap();
+    let cfg = crate::approval_channels::ChannelConfig {
+        sensitive_group_ids: ["grp-sensitive".to_owned()].into_iter().collect(),
+        ..Default::default()
+    };
+    api.state
+        .approval_channels
+        .set_config(&tenant, cfg)
+        .unwrap();
+    let id = api.ticketed_request(&admin, "grp-sensitive").await;
+    api.mock
+        .set_ticket("sys1", |t| t["approval"] = json!("approved"));
+    let refused = async |status: RequestStatus| {
+        let decisions = api.decisions(&admin).await;
+        assert_eq!(decisions.len(), 1);
+        let error = decisions[0]["error"].as_str().unwrap();
+        assert!(error.contains("two-person approval"), "{error}");
+        assert_eq!(decisions[0]["applied"], false);
+        assert_eq!(api.status(&id), status);
+    };
+    refused(RequestStatus::Pending).await;
+    api.move_to(
+        &id,
+        RequestStatus::Escalated,
+        TransitionPermission::Escalate,
+    );
+    refused(RequestStatus::Escalated).await;
+    assert_eq!(api.audited(), 1);
+
+    // Outside the group, a first approval still waits for a person.
+    api.state
+        .approval_channels
+        .set_config(&tenant, Default::default())
+        .unwrap();
+    api.state.approval_channels.dual_control.record_first(
+        &id,
+        vec![DualControlTrigger::ScopeThreshold],
+        RecordedApproval {
+            actor_id: "alice".to_owned(),
+            actor_type: ActorType::User,
+            channel: DecidedVia::Console,
+            at_unix_secs: api.state.now_secs(),
+            comment: None,
+        },
+    );
+    refused(RequestStatus::Escalated).await;
+
+    // One person is enough to say no.
+    api.mock
+        .set_ticket("sys1", |t| t["approval"] = json!("rejected"));
+    let denied = api.decisions(&admin).await;
+    assert_eq!(denied[0]["applied"], true, "{denied:?}");
+    assert_eq!(api.status(&id), RequestStatus::Rejected);
 }

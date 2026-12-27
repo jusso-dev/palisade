@@ -245,7 +245,7 @@ fn public_addrs(bound: &BTreeSet<SocketAddr>, host: &[HostAddr]) -> Vec<IpAddr> 
     let set: BTreeSet<IpAddr> = bound
         .iter()
         .flat_map(|a| net::reachable_on(a, host))
-        .filter(|ip| net::is_public(*ip))
+        .filter(|ip| net::is_publicly_reachable(*ip))
         .collect();
     set.into_iter().collect()
 }

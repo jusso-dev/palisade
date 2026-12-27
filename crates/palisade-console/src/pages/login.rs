@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{Html, bidi_ltr_code, el, render_restricted_markdown, url_encode};
+use crate::html::{Element, Html, bidi_ltr_code, el, render_restricted_markdown, url_encode};
 use crate::shell::{ConsoleContext, api_form, render_auth_shell, render_badge, render_qr_svg};
 
 /// Configured SSO identity provider button rendered on the sign-in page.
@@ -20,7 +20,8 @@ pub struct SsoProviderButton {
 /// View model for the console sign-in page.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginView {
-    /// Whether local password sign-in is enabled (false when `sso_only` is active).
+    /// Whether everyone may sign in with a password. When false (`sso_only`) the
+    /// form is still there, folded away as emergency access.
     pub local_login_enabled: bool,
     /// Whether OIDC SSO is configured.
     pub oidc_enabled: bool,
@@ -78,100 +79,7 @@ pub fn render_login_page(ctx: &ConsoleContext, view: &LoginView) -> Html {
     }
 
     if view.local_login_enabled {
-        let mut form = el("form")
-            .attr("method", "post")
-            .attr("action", "/login")
-            .elem(
-                el("input")
-                    .attr("type", "hidden")
-                    .attr("name", "csrf_token")
-                    .attr("value", &ctx.csrf_token),
-            )
-            .opt_child(view.next_path.as_deref().map(|next| {
-                el("input")
-                    .attr("type", "hidden")
-                    .attr("name", "next")
-                    .attr("value", next)
-                    .build()
-            }))
-            .elem(
-                el("div")
-                    .elem(
-                        el("label")
-                            .attr("for", "login-username")
-                            .text(&ctx.t("auth-username")),
-                    )
-                    .elem(
-                        el("input")
-                            .id("login-username")
-                            .class("input")
-                            .attr("type", "text")
-                            .attr("name", "username")
-                            .attr("autocomplete", "username")
-                            .bool_attr("required", true),
-                    ),
-            )
-            .elem(
-                el("div")
-                    .elem(
-                        el("label")
-                            .attr("for", "login-password")
-                            .text(&ctx.t("auth-password")),
-                    )
-                    .elem(
-                        el("input")
-                            .id("login-password")
-                            .class("input")
-                            .attr("type", "password")
-                            .attr("name", "password")
-                            .attr("autocomplete", "current-password")
-                            .bool_attr("required", true),
-                    ),
-            );
-
-        if view.require_totp_field {
-            form = form.elem(
-                el("div")
-                    .elem(
-                        el("label")
-                            .attr("for", "login-totp")
-                            .text(&ctx.t("auth-totp-code")),
-                    )
-                    .elem(
-                        el("input")
-                            .id("login-totp")
-                            .class("input")
-                            .attr("type", "text")
-                            .attr("name", "totp_code")
-                            .attr("inputmode", "numeric")
-                            .attr("autocomplete", "one-time-code")
-                            .attr("pattern", "[0-9]{6}"),
-                    ),
-            );
-        }
-
-        if ctx.branding.login_banner.enabled && ctx.branding.login_banner.require_acknowledgement {
-            form = form.elem(
-                el("label")
-                    .elem(
-                        el("input")
-                            .attr("type", "checkbox")
-                            .attr("name", "banner_acknowledged")
-                            .attr("value", "true")
-                            .bool_attr("required", true),
-                    )
-                    .text(&format!(" {}", ctx.t("auth-banner-ack"))),
-            );
-        }
-
-        form = form.elem(
-            el("button")
-                .class("btn btn-primary")
-                .attr("type", "submit")
-                .text(&ctx.t("auth-sign-in-button")),
-        );
-
-        card = card.elem(form);
+        card = card.elem(password_form(ctx, view, "btn btn-primary"));
     }
 
     if !view.sso_providers.is_empty() {
@@ -205,7 +113,119 @@ pub fn render_login_page(ctx: &ConsoleContext, view: &LoginView) -> Html {
         );
     }
 
+    // Break-glass administrators need a way in when the identity provider is
+    // down. The page cannot say who is one, so everybody sees the form.
+    if !view.local_login_enabled {
+        card = card.elem(
+            el("details")
+                // Only a failed attempt with this form sets an error.
+                .bool_attr("open", view.error_message.is_some())
+                .elem(el("summary").text("Emergency access"))
+                .elem(el("p").class("page-subtitle").text(
+                    "For break-glass administrators when single sign-on is unavailable. \
+                     Everyone else signs in with single sign-on.",
+                ))
+                .elem(password_form(ctx, view, "btn")),
+        );
+    }
+
     render_auth_shell(ctx, "Sign In", card.build())
+}
+
+/// The password and verification code form.
+fn password_form(ctx: &ConsoleContext, view: &LoginView, submit_class: &str) -> Element {
+    let mut form = el("form")
+        .attr("method", "post")
+        .attr("action", "/login")
+        .elem(
+            el("input")
+                .attr("type", "hidden")
+                .attr("name", "csrf_token")
+                .attr("value", &ctx.csrf_token),
+        )
+        .opt_child(view.next_path.as_deref().map(|next| {
+            el("input")
+                .attr("type", "hidden")
+                .attr("name", "next")
+                .attr("value", next)
+                .build()
+        }))
+        .elem(
+            el("div")
+                .elem(
+                    el("label")
+                        .attr("for", "login-username")
+                        .text(&ctx.t("auth-username")),
+                )
+                .elem(
+                    el("input")
+                        .id("login-username")
+                        .class("input")
+                        .attr("type", "text")
+                        .attr("name", "username")
+                        .attr("autocomplete", "username")
+                        .bool_attr("required", true),
+                ),
+        )
+        .elem(
+            el("div")
+                .elem(
+                    el("label")
+                        .attr("for", "login-password")
+                        .text(&ctx.t("auth-password")),
+                )
+                .elem(
+                    el("input")
+                        .id("login-password")
+                        .class("input")
+                        .attr("type", "password")
+                        .attr("name", "password")
+                        .attr("autocomplete", "current-password")
+                        .bool_attr("required", true),
+                ),
+        );
+
+    if view.require_totp_field {
+        form = form.elem(
+            el("div")
+                .elem(
+                    el("label")
+                        .attr("for", "login-totp")
+                        .text(&ctx.t("auth-totp-code")),
+                )
+                .elem(
+                    el("input")
+                        .id("login-totp")
+                        .class("input")
+                        .attr("type", "text")
+                        .attr("name", "totp_code")
+                        .attr("inputmode", "numeric")
+                        .attr("autocomplete", "one-time-code")
+                        .attr("pattern", "[0-9]{6}"),
+                ),
+        );
+    }
+
+    if ctx.branding.login_banner.enabled && ctx.branding.login_banner.require_acknowledgement {
+        form = form.elem(
+            el("label")
+                .elem(
+                    el("input")
+                        .attr("type", "checkbox")
+                        .attr("name", "banner_acknowledged")
+                        .attr("value", "true")
+                        .bool_attr("required", true),
+                )
+                .text(&format!(" {}", ctx.t("auth-banner-ack"))),
+        );
+    }
+
+    form.elem(
+        el("button")
+            .class(submit_class)
+            .attr("type", "submit")
+            .text(&ctx.t("auth-sign-in-button")),
+    )
 }
 
 /// View model for RFC 6238 TOTP MFA enrolment (#130, #229).
@@ -299,4 +319,71 @@ pub fn render_totp_enrolment_page(ctx: &ConsoleContext, view: &TotpEnrolmentView
     );
 
     render_auth_shell(ctx, "Enrol MFA", card.build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::RolePreset;
+
+    fn sso_only_view(error_message: Option<&str>) -> LoginView {
+        LoginView {
+            local_login_enabled: false,
+            oidc_enabled: true,
+            sso_providers: vec![SsoProviderButton {
+                id: "idp-1".to_owned(),
+                label: "Corp".to_owned(),
+                protocol: "oidc".to_owned(),
+            }],
+            error_message: error_message.map(str::to_owned),
+            require_totp_field: true,
+            next_path: Some("/events?q=\"><script>".to_owned()),
+            ..LoginView::default()
+        }
+    }
+
+    fn render(view: &LoginView) -> String {
+        render_login_page(&ConsoleContext::for_role(RolePreset::SuperAdmin), view).into_string()
+    }
+
+    #[test]
+    fn sso_only_keeps_a_folded_emergency_form_after_the_sso_buttons() {
+        let page = render(&sso_only_view(None));
+        let sso = page.find("/api/v1/sso/idp-1/login").unwrap();
+        let details = page
+            .find("<details><summary>Emergency access</summary>")
+            .unwrap();
+        let form = page
+            .find("<form method=\"post\" action=\"/login\">")
+            .unwrap();
+        let end = page.find("</details>").unwrap();
+        assert!(sso < details && details < form && form < end, "{page}");
+        for id in ["login-username", "login-password", "login-totp"] {
+            assert_eq!(page.matches(&format!("id=\"{id}\"")).count(), 1, "{id}");
+            assert_eq!(page.matches(&format!("for=\"{id}\"")).count(), 1, "{id}");
+        }
+        assert!(page.contains("name=\"csrf_token\""));
+        assert!(!page.contains("\"><script>"), "{page}");
+        assert!(!page.contains(" style=") && !page.contains("<style"));
+    }
+
+    #[test]
+    fn a_failed_emergency_sign_in_leaves_the_form_open() {
+        let page = render(&sso_only_view(Some("Invalid username or password.")));
+        assert!(
+            page.contains("<details open><summary>Emergency access</summary>"),
+            "{page}"
+        );
+        assert!(page.contains("role=\"alert\""));
+    }
+
+    #[test]
+    fn the_form_is_not_folded_when_everyone_may_use_it() {
+        let page = render(&LoginView {
+            local_login_enabled: true,
+            ..sso_only_view(None)
+        });
+        assert!(!page.contains("<details"), "{page}");
+        assert_eq!(page.matches("action=\"/login\"").count(), 1);
+    }
 }

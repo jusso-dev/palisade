@@ -950,6 +950,94 @@ fn ed25519_commit_signature_and_test_failure_gating() {
     );
 }
 
+/// Suggested patches were once stored by source ID alone, under no tenant.
+#[test]
+fn patches_queued_by_an_earlier_release_stay_with_their_tenant() {
+    use super::store::{CreateSourceInput, GitOpsError, GitOpsService};
+    use palisade_policy::gitops::plan::SuggestedRulePatch;
+
+    let svc = GitOpsService::default();
+    let create = |tenant: &str, id: &str| {
+        let input: CreateSourceInput = serde_json::from_value(json!({
+            "name": id,
+            "repo_url": "https://git.example.internal/org/policy.git",
+            "ref": "main",
+            "env": "prod",
+        }))
+        .unwrap();
+        svc.create_source(tenant, id.to_owned(), input, 1_700_000_000)
+    };
+    create("tenant-a", "main-repo").unwrap();
+    create("tenant-b", "other-repo").unwrap();
+    let patch = |id: &str| {
+        json!({
+            "id": id, "policy_id": "p-1", "rule_id": "r-1", "rule": {"id": "r-1"},
+            "reason": "approved", "approved_by": "alice", "created_at": "2026-01-01T00:00:00Z",
+        })
+    };
+    let stored = |service: &GitOpsService| {
+        let parts = service.parts();
+        let part = parts.iter().find(|p| p.kind == "gitops_patch").unwrap();
+        part.objects.export().unwrap().1
+    };
+    let load = |rows| {
+        let parts = svc.parts();
+        let part = parts.iter().find(|p| p.kind == "gitops_patch").unwrap();
+        part.objects.replace(rows).unwrap();
+    };
+    let row = |source: &str, ids: &[&str]| {
+        let patches: Vec<Value> = ids.iter().map(|id| patch(id)).collect();
+        let body = serde_json::to_vec(&patches).unwrap();
+        (source.to_owned(), Some(body))
+    };
+    // The source of the last row was deleted.
+    load(vec![
+        row("main-repo", &["old-1", "old-2"]),
+        row("gone", &["lost"]),
+    ]);
+    let queued = |tenant: &str, source: &str| -> Vec<String> {
+        let listed = svc.list_suggested_patches(tenant, source).unwrap();
+        listed.items.into_iter().map(|p| p.id).collect()
+    };
+    assert_eq!(queued("tenant-a", "main-repo"), ["old-1", "old-2"]);
+    assert!(queued("tenant-b", "other-repo").is_empty());
+    assert!(matches!(
+        svc.list_suggested_patches("tenant-b", "main-repo"),
+        Err(GitOpsError::NotFound(_))
+    ));
+    assert_eq!(stored(&svc).len(), 2, "loading loses nothing");
+
+    // The next patch stores the queue under its tenant, in the same order.
+    svc.record_console_approval_rule(
+        "tenant-a",
+        "main-repo",
+        "new".to_owned(),
+        "p-1",
+        "r-2",
+        json!({"id": "r-2"}),
+        "alice",
+        "approved",
+        1_700_000_001,
+    )
+    .unwrap();
+    assert_eq!(queued("tenant-a", "main-repo"), ["old-1", "old-2", "new"]);
+    let rows = stored(&svc);
+    assert_eq!(rows.len(), 2);
+    let owned: Vec<_> = rows.iter().filter(|r| r.tenant.is_some()).collect();
+    assert_eq!(owned.len(), 1);
+    assert_eq!(owned[0].tenant.as_deref(), Some("tenant-a"));
+    // An earlier release reads every row as a list, so it still starts.
+    for row in &rows {
+        serde_json::from_slice::<Vec<SuggestedRulePatch>>(&row.body).unwrap();
+    }
+    load(rows.into_iter().map(|r| (r.key, Some(r.body))).collect());
+    assert_eq!(queued("tenant-a", "main-repo"), ["old-1", "old-2", "new"]);
+
+    // A new source does not inherit what an old one of that name left.
+    create("tenant-b", "gone").unwrap();
+    assert!(queued("tenant-b", "gone").is_empty());
+}
+
 #[tokio::test]
 async fn unsigned_webhooks_cannot_flood_the_audit_log() {
     let state = MgmtState::for_tests();

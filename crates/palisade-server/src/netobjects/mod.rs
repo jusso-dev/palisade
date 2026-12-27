@@ -33,7 +33,7 @@ use std::net::IpAddr;
 use palisade_proto::events::{HostId, TenantId};
 use serde::{Deserialize, Serialize};
 
-use crate::net::is_public;
+use crate::net::is_publicly_reachable;
 
 /// Most addresses kept per device report.
 pub const MAX_ADDRS_PER_DEVICE: usize = 64;
@@ -214,7 +214,8 @@ fn usable(report: &AddressReport, ignore_external: bool) -> impl Iterator<Item =
             if ip.is_loopback() || ip.is_unspecified() {
                 return false;
             }
-            !(ignore_external && (a.wan || is_public(ip) || report.observed_external == Some(ip)))
+            !(ignore_external
+                && (a.wan || is_publicly_reachable(ip) || report.observed_external == Some(ip)))
         })
         .map(|a| a.ip)
 }
