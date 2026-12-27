@@ -864,6 +864,9 @@ async fn dual_control_blocks_quick_approve_until_the_second_approval() {
         RecordedApproval {
             actor_id: alice.clone(),
             actor_type: ActorType::User,
+            user_sid: None,
+            user_upn: None,
+            email: None,
             channel: DecidedVia::Console,
             at_unix_secs: h.state.now_secs(),
             comment: None,

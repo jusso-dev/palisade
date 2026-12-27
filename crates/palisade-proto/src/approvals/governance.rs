@@ -29,6 +29,8 @@ pub const DUAL_CONTROL_INSTALL_WINDOW_SECS: u64 = 4 * 3_600;
 /// Governance rejection reason (#141, #142).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GovernanceError {
+    /// Approver identity omitted `actor_type`; governance checks fail closed.
+    MissingActorType,
     /// Requester attempted to approve their own request (no override allowed).
     SelfApprovalConflict(&'static str),
     /// Actor is the primary user of the requesting computer and policy forbids approval.
@@ -56,6 +58,9 @@ pub enum GovernanceError {
 }
 
 crate::impl_display_error!(GovernanceError, |s, f| match s {
+    Self::MissingActorType => {
+        f.write_str("approver identity must specify an explicit actor_type")
+    }
     Self::SelfApprovalConflict(via) => write!(
         f,
         "separation of duties violated: approver matches requester ({via})"
@@ -123,16 +128,19 @@ pub struct SeparationOfDutiesPolicy {
 /// Verifies separation of duties between `requester` and `approver` (#142).
 ///
 /// Requesters can NEVER approve their own requests (matched by SID, UPN, or
-/// email); there is no override flag. API tokens must hold `approvals:decide`.
+/// email); there is no override flag. `approver.actor_type` must be explicitly
+/// present (failing closed when omitted), and API tokens must hold
+/// `approvals:decide`.
 pub fn check_separation_of_duties(
     policy: &SeparationOfDutiesPolicy,
     requester: &RequesterIdentity,
     primary_computer_user_sid: Option<&str>,
     approver: &ApproverIdentity,
 ) -> Result<(), GovernanceError> {
-    if approver.actor_type == Some(ActorType::ApiToken)
-        && !approver.token_scopes.contains("approvals:decide")
-    {
+    let Some(actor_type) = approver.actor_type else {
+        return Err(GovernanceError::MissingActorType);
+    };
+    if actor_type == ActorType::ApiToken && !approver.token_scopes.contains("approvals:decide") {
         return Err(GovernanceError::TokenMissingDecideScope);
     }
 
@@ -143,18 +151,30 @@ pub fn check_separation_of_duties(
         return Err(GovernanceError::SelfApprovalConflict("user_sid"));
     }
 
-    if let (Some(app_upn), Some(req_upn)) =
-        (approver.user_upn.as_deref(), requester.user_upn.as_deref())
+    if let Some(app_upn) = approver.user_upn.as_deref()
         && !app_upn.is_empty()
-        && app_upn.eq_ignore_ascii_case(req_upn)
+        && (requester
+            .user_upn
+            .as_deref()
+            .is_some_and(|u| app_upn.eq_ignore_ascii_case(u))
+            || requester
+                .email
+                .as_deref()
+                .is_some_and(|e| app_upn.eq_ignore_ascii_case(e)))
     {
         return Err(GovernanceError::SelfApprovalConflict("user_upn"));
     }
 
-    if let (Some(app_mail), Some(req_mail)) =
-        (approver.email.as_deref(), requester.email.as_deref())
+    if let Some(app_mail) = approver.email.as_deref()
         && !app_mail.is_empty()
-        && app_mail.eq_ignore_ascii_case(req_mail)
+        && (requester
+            .email
+            .as_deref()
+            .is_some_and(|e| app_mail.eq_ignore_ascii_case(e))
+            || requester
+                .user_upn
+                .as_deref()
+                .is_some_and(|u| app_mail.eq_ignore_ascii_case(u)))
     {
         return Err(GovernanceError::SelfApprovalConflict("email"));
     }
@@ -319,12 +339,54 @@ pub struct RecordedApproval {
     pub actor_id: String,
     /// Actor type.
     pub actor_type: ActorType,
+    /// Mapped Windows SID of the approver, if known (persisted for two-person distinctness).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_sid: Option<String>,
+    /// Mapped UPN of the approver, if known (persisted for two-person distinctness).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_upn: Option<String>,
+    /// Mapped email of the approver, if known (persisted for two-person distinctness).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
     /// Channel used.
     pub channel: DecidedVia,
     /// Timestamp (Unix seconds UTC).
     pub at_unix_secs: i64,
     /// Optional comment.
     pub comment: Option<String>,
+}
+
+fn approvers_share_identity(first: &RecordedApproval, second: &ApproverIdentity) -> bool {
+    let first_ids = [
+        Some(first.actor_id.as_str()),
+        first.user_sid.as_deref(),
+        first.user_upn.as_deref(),
+        first.email.as_deref(),
+    ];
+    let second_ids = [
+        Some(second.actor_id.as_str()),
+        second.user_sid.as_deref(),
+        second.user_upn.as_deref(),
+        second.email.as_deref(),
+    ];
+    for a in first_ids
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        for b in second_ids
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if a.eq_ignore_ascii_case(b) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// State machine tracking a two-person dual-control approval (#142).
@@ -361,12 +423,17 @@ pub fn apply_dual_control_approval(
     now_unix_secs: i64,
 ) -> Result<DualControlDecision, GovernanceError> {
     check_separation_of_duties(sod, requester, primary_computer_user_sid, approver)?;
-    let actor_type = approver.actor_type.unwrap_or(ActorType::User);
+    let Some(actor_type) = approver.actor_type else {
+        return Err(GovernanceError::MissingActorType);
+    };
 
     if state.approval_1.is_none() {
         state.approval_1 = Some(RecordedApproval {
             actor_id: approver.actor_id.clone(),
             actor_type,
+            user_sid: approver.user_sid.clone(),
+            user_upn: approver.user_upn.clone(),
+            email: approver.email.clone(),
             channel,
             at_unix_secs: now_unix_secs,
             comment,
@@ -382,7 +449,7 @@ pub fn apply_dual_control_approval(
         .approval_1
         .as_ref()
         .ok_or(GovernanceError::DualControlAlreadyFinalised)?;
-    if first.actor_id.eq_ignore_ascii_case(&approver.actor_id) {
+    if approvers_share_identity(first, approver) {
         return Err(GovernanceError::DuplicateDualControlApprover);
     }
 
@@ -404,6 +471,9 @@ pub fn apply_dual_control_approval(
     state.approval_2 = Some(RecordedApproval {
         actor_id: approver.actor_id.clone(),
         actor_type,
+        user_sid: approver.user_sid.clone(),
+        user_upn: approver.user_upn.clone(),
+        email: approver.email.clone(),
         channel,
         at_unix_secs: now_unix_secs,
         comment,
@@ -837,7 +907,7 @@ impl BusinessCalendar {
             return Ok(0);
         }
         if self.always_on {
-            return Ok(u64::try_from(end_unix_secs - start_unix_secs).unwrap_or(0));
+            return Ok(end_unix_secs.abs_diff(start_unix_secs));
         }
         if !self.has_any_open_day() {
             return Err(GovernanceError::EmptyBusinessCalendar);
@@ -850,13 +920,13 @@ impl BusinessCalendar {
         let mut date = tz.to_datetime(start_ts).date();
         let end_date = tz.to_datetime(end_ts).date();
 
-        let mut total = 0i64;
+        let mut total = 0u64;
         for _ in 0..3_660 {
             if let Some((open, close)) = self.day_interval_unix(&tz, date) {
                 let seg_start = open.max(start_unix_secs);
                 let seg_end = close.min(end_unix_secs);
                 if seg_end > seg_start {
-                    total = total.saturating_add(seg_end - seg_start);
+                    total = total.saturating_add(seg_end.abs_diff(seg_start));
                 }
             }
             if date >= end_date {
@@ -866,7 +936,7 @@ impl BusinessCalendar {
                 .checked_add(Span::new().days(1))
                 .map_err(|_| GovernanceError::EmptyBusinessCalendar)?;
         }
-        Ok(u64::try_from(total).unwrap_or(0))
+        Ok(total)
     }
 }
 
@@ -1260,13 +1330,18 @@ impl TriageRuleSet {
                         "auto-triage approve scope is capped at computer_group",
                     ));
                 }
-                if matches!(
-                    facts.request_type,
-                    Some(RequestType::Driver | RequestType::JitAdmin)
-                ) {
-                    return Err(GovernanceError::InvalidTriageAction(
-                        "auto-triage approve is forbidden for driver and jit_admin requests",
-                    ));
+                match facts.request_type {
+                    None => {
+                        return Err(GovernanceError::InvalidTriageAction(
+                            "auto-triage approve requires an explicit request_type",
+                        ));
+                    }
+                    Some(RequestType::Driver | RequestType::JitAdmin) => {
+                        return Err(GovernanceError::InvalidTriageAction(
+                            "auto-triage approve is forbidden for driver and jit_admin requests",
+                        ));
+                    }
+                    Some(_) => {}
                 }
             }
             let matched = TriageMatch {
@@ -1343,16 +1418,21 @@ pub enum RepeatApprovalDecision {
     },
 }
 
+/// Maximum distinct `(tenant_id, sha256, method)` buckets tracked by `RepeatApprovalTracker`.
+const MAX_REPEAT_TRACKER_KEYS: usize = 4_096;
+/// Maximum distinct `computer_id` entries retained per bucket in `RepeatApprovalTracker`.
+const MAX_REPEAT_TRACKER_COMPUTERS_PER_KEY: usize = 4_096;
+
 /// Tracks distinct computer-scope approvals per `(tenant_id, sha256, method)` (#142).
 #[derive(Clone, Debug, Default)]
 pub struct RepeatApprovalTracker {
-    /// Keyed by `(tenant_id, lowercase_sha256, method_name)` -> set of `(computer_id, approver_id)`.
-    approvals: BTreeMap<(String, String, String), BTreeSet<(String, String)>>,
+    /// Keyed by `(tenant_id, lowercase_sha256, method_name)` -> set of distinct `computer_id`s.
+    approvals: BTreeMap<(String, String, String), BTreeSet<String>>,
 }
 
 impl RepeatApprovalTracker {
     /// Records one computer-scope approval and evaluates whether the repeat
-    /// threshold has been reached.
+    /// threshold has been reached across distinct `computer_id`s.
     #[allow(clippy::too_many_arguments)]
     pub fn record_and_check(
         &mut self,
@@ -1363,9 +1443,9 @@ impl RepeatApprovalTracker {
         method: ApprovalMethod,
         scope: ApprovalScope,
         computer_id: &str,
-        approver_id: &str,
+        _approver_id: &str,
     ) -> RepeatApprovalDecision {
-        if !policy.enabled || scope != ApprovalScope::Computer {
+        if !policy.enabled || scope != ApprovalScope::Computer || computer_id.trim().is_empty() {
             return RepeatApprovalDecision::None;
         }
         if matches!(request_type, RequestType::Elevate | RequestType::JitAdmin)
@@ -1382,8 +1462,13 @@ impl RepeatApprovalTracker {
             file_sha256.to_ascii_lowercase(),
             format!("{method:?}"),
         );
+        if !self.approvals.contains_key(&key) && self.approvals.len() >= MAX_REPEAT_TRACKER_KEYS {
+            self.approvals.pop_first();
+        }
         let entry = self.approvals.entry(key).or_default();
-        entry.insert((computer_id.to_owned(), approver_id.to_owned()));
+        if entry.len() < MAX_REPEAT_TRACKER_COMPUTERS_PER_KEY {
+            entry.insert(computer_id.to_owned());
+        }
         let count = entry.len();
         let threshold = policy.threshold.max(1);
         if count >= threshold {
@@ -1421,6 +1506,7 @@ mod tests {
 
         let by_sid = ApproverIdentity {
             actor_id: "adm-alice".to_owned(),
+            actor_type: Some(ActorType::User),
             user_sid: Some("s-1-5-21-100-1001".to_owned()),
             ..Default::default()
         };
@@ -1431,6 +1517,7 @@ mod tests {
 
         let by_upn = ApproverIdentity {
             actor_id: "adm-alice".to_owned(),
+            actor_type: Some(ActorType::User),
             user_upn: Some("ALICE@corp.example".to_owned()),
             ..Default::default()
         };
@@ -1441,12 +1528,24 @@ mod tests {
 
         let bob = ApproverIdentity {
             actor_id: "adm-bob".to_owned(),
+            actor_type: Some(ActorType::User),
             user_sid: Some("S-1-5-21-100-2002".to_owned()),
             user_upn: Some("bob@corp.example".to_owned()),
             email: Some("bob@corp.example".to_owned()),
             ..Default::default()
         };
         assert!(check_separation_of_duties(&sod, &req, None, &bob).is_ok());
+
+        // Omitted actor_type fails closed.
+        let missing_type = ApproverIdentity {
+            actor_id: "adm-bob".to_owned(),
+            actor_type: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_separation_of_duties(&sod, &req, None, &missing_type),
+            Err(GovernanceError::MissingActorType)
+        );
 
         // Primary computer user guard.
         assert_eq!(
@@ -1484,6 +1583,7 @@ mod tests {
         };
         let bob = ApproverIdentity {
             actor_id: "bob".to_owned(),
+            actor_type: Some(ActorType::User),
             ..Default::default()
         };
         assert_eq!(
@@ -1521,6 +1621,7 @@ mod tests {
         // Second approver without required role is rejected.
         let mut carol = ApproverIdentity {
             actor_id: "carol".to_owned(),
+            actor_type: Some(ActorType::User),
             ..Default::default()
         };
         assert_eq!(
@@ -1781,6 +1882,227 @@ mod tests {
                 "adm1",
             ),
             RepeatApprovalDecision::None
+        );
+    }
+
+    #[test]
+    fn dual_control_blocks_cross_attribute_same_person_and_missing_actor_type() {
+        let policy = DualControlPolicy::default();
+        let sod = SeparationOfDutiesPolicy::default();
+        let req = requester_alice();
+
+        // Step 1 via API token (with decide scope) belonging to Bob.
+        let mut state = DualControlState::default();
+        let bob_token = ApproverIdentity {
+            actor_id: "tok-bob-1".to_owned(),
+            actor_type: Some(ActorType::ApiToken),
+            user_sid: Some("S-1-5-21-100-2002".to_owned()),
+            user_upn: Some("bob@corp.example".to_owned()),
+            email: Some("bob@corp.example".to_owned()),
+            roles: BTreeSet::new(),
+            token_scopes: BTreeSet::from(["approvals:decide".to_owned()]),
+        };
+        assert_eq!(
+            apply_dual_control_approval(
+                &mut state,
+                &policy,
+                &sod,
+                &req,
+                None,
+                &bob_token,
+                DecidedVia::Api,
+                None,
+                1000
+            ),
+            Ok(DualControlDecision::AwaitingSecondApprover)
+        );
+        let first = state.approval_1.as_ref().unwrap();
+        assert_eq!(first.user_sid.as_deref(), Some("S-1-5-21-100-2002"));
+        assert_eq!(first.user_upn.as_deref(), Some("bob@corp.example"));
+        assert_eq!(first.email.as_deref(), Some("bob@corp.example"));
+
+        // Step 2 by Bob's console login (different actor_id, overlapping SID/UPN/email) MUST be rejected.
+        let bob_console_by_email = ApproverIdentity {
+            actor_id: "usr-bob".to_owned(),
+            actor_type: Some(ActorType::User),
+            email: Some("BOB@corp.example".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_dual_control_approval(
+                &mut state,
+                &policy,
+                &sod,
+                &req,
+                None,
+                &bob_console_by_email,
+                DecidedVia::Console,
+                None,
+                1005
+            ),
+            Err(GovernanceError::DuplicateDualControlApprover)
+        );
+
+        let bob_console_by_sid = ApproverIdentity {
+            actor_id: "usr-bob-alt".to_owned(),
+            actor_type: Some(ActorType::User),
+            user_sid: Some("s-1-5-21-100-2002".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_dual_control_approval(
+                &mut state,
+                &policy,
+                &sod,
+                &req,
+                None,
+                &bob_console_by_sid,
+                DecidedVia::Console,
+                None,
+                1006
+            ),
+            Err(GovernanceError::DuplicateDualControlApprover)
+        );
+
+        // Cross-attribute overlap: actor_id matching first approver's email.
+        let bob_cross_attr = ApproverIdentity {
+            actor_id: "bob@corp.example".to_owned(),
+            actor_type: Some(ActorType::User),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_dual_control_approval(
+                &mut state,
+                &policy,
+                &sod,
+                &req,
+                None,
+                &bob_cross_attr,
+                DecidedVia::Console,
+                None,
+                1007
+            ),
+            Err(GovernanceError::DuplicateDualControlApprover)
+        );
+
+        // Omitted actor_type fails closed on dual-control step 2.
+        let carol_no_type = ApproverIdentity {
+            actor_id: "usr-carol".to_owned(),
+            actor_type: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_dual_control_approval(
+                &mut state,
+                &policy,
+                &sod,
+                &req,
+                None,
+                &carol_no_type,
+                DecidedVia::Console,
+                None,
+                1008
+            ),
+            Err(GovernanceError::MissingActorType)
+        );
+
+        // Legacy JSON without user_sid/user_upn/email still deserializes cleanly.
+        let legacy_json = r#"{"actor_id":"legacy-1","actor_type":"user","channel":"console","at_unix_secs":1000,"comment":null}"#;
+        let legacy: RecordedApproval = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.actor_id, "legacy-1");
+        assert!(legacy.user_sid.is_none());
+        assert!(legacy.user_upn.is_none());
+        assert!(legacy.email.is_none());
+    }
+
+    #[test]
+    fn sla_overflow_triage_none_request_type_and_repeat_distinct_computers() {
+        // Extreme timestamp span under always_on does not panic or wrap to 0.
+        let cal = BusinessCalendar::always_on_utc();
+        let diff = cal.business_seconds_between(i64::MIN, 10).unwrap();
+        assert_eq!(diff, 10i64.abs_diff(i64::MIN));
+        let sla = SlaPolicy::default();
+        assert_eq!(
+            compute_sla_state(&sla, &cal, RequestPriority::Normal, i64::MIN, 10).unwrap(),
+            SlaState::Breached
+        );
+
+        // Auto-triage Approve fails closed when request_type is None.
+        let rules = TriageRuleSet {
+            kill_switch: false,
+            rules: vec![TriageRule {
+                id: "r-approve".to_owned(),
+                name: "Approve signed".to_owned(),
+                enabled: true,
+                mode: TriageMode::Enforce,
+                condition: TriageCondition::FileSigned(true),
+                action: TriageAction::Approve {
+                    method: ApprovalMethod::Hash,
+                    scope: ApprovalScope::Computer,
+                    expiry_secs: None,
+                },
+                stop_processing: true,
+            }],
+        };
+        let missing_type_facts = RequestFacts {
+            request_type: None,
+            file_signed: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            rules.evaluate(&missing_type_facts),
+            Err(GovernanceError::InvalidTriageAction(_))
+        ));
+
+        // RepeatApprovalTracker counts distinct computers, not (computer, approver) pairs.
+        let repeat_policy = RepeatApprovalPolicy {
+            enabled: true,
+            threshold: 3,
+            mode: RepeatApprovalMode::Auto,
+            include_elevation: false,
+        };
+        let mut tracker = RepeatApprovalTracker::default();
+        for approver in ["adm1", "adm2", "adm3", "adm4"] {
+            assert_eq!(
+                tracker.record_and_check(
+                    &repeat_policy,
+                    "t1",
+                    RequestType::Execute,
+                    "deadbeef",
+                    ApprovalMethod::Hash,
+                    ApprovalScope::Computer,
+                    "same-computer",
+                    approver,
+                ),
+                RepeatApprovalDecision::None
+            );
+        }
+        // Only after 3 distinct computers does it trigger.
+        assert_eq!(
+            tracker.record_and_check(
+                &repeat_policy,
+                "t1",
+                RequestType::Execute,
+                "deadbeef",
+                ApprovalMethod::Hash,
+                ApprovalScope::Computer,
+                "second-computer",
+                "adm1",
+            ),
+            RepeatApprovalDecision::None
+        );
+        assert_eq!(
+            tracker.record_and_check(
+                &repeat_policy,
+                "t1",
+                RequestType::Execute,
+                "deadbeef",
+                ApprovalMethod::Hash,
+                ApprovalScope::Computer,
+                "third-computer",
+                "adm1",
+            ),
+            RepeatApprovalDecision::AutoApprove { count: 3 }
         );
     }
 }

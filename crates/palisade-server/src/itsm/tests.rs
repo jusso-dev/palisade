@@ -2526,6 +2526,9 @@ async fn api_ticket_cannot_replace_a_second_approver() {
         RecordedApproval {
             actor_id: "alice".to_owned(),
             actor_type: ActorType::User,
+            user_sid: None,
+            user_upn: None,
+            email: None,
             channel: DecidedVia::Console,
             at_unix_secs: api.state.now_secs(),
             comment: None,

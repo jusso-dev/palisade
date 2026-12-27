@@ -24,8 +24,9 @@ use palisade_proto::update::tuf::{
     DEFAULT_TIMESTAMP_LIFETIME_MICROS, EVENT_METADATA_STALE, MAX_TUF_ROOT_BYTES,
     MAX_TUF_SNAPSHOT_BYTES, MAX_TUF_TARGETS_BYTES, MAX_TUF_TIMESTAMP_BYTES, MetaFileRef,
     RoleDelegation, RootMetadata, RootRoles, SignedTufMetadata, SnapshotMetadata, TUF_SPEC_VERSION,
-    TargetEntry, TargetsMetadata, TimestampMetadata, TufChannel, TufClientState, TufError,
-    TufKeyPair, TufMetadataBundle, TufPlatform, TufRole, open_pinned_root, verify_root_chain,
+    TargetEntry, TargetsMetadata, TimestampMetadata, TufChannel, TufClientState,
+    TufDowngradeBinding, TufError, TufKeyPair, TufMetadataBundle, TufPlatform, TufRole,
+    open_pinned_root, verify_root_chain,
 };
 use palisade_proto::update::{
     AgentVersion, Arch, PackageDigests, UpdateError, UpdateManifest, UpdateOffer,
@@ -1052,7 +1053,11 @@ fn downgrade_requires_both_allow_downgrade_target_and_222_unlock_token() {
         )
         .unwrap();
 
-    let sign_token = |ops: Operations, target_device: HostId| -> UnlockToken {
+    let allow_target =
+        LocalTufRepo::target_entry("Palisade-0.2.0-x64.msi", SIGNED_MSI, "0.2.0", "0.1.0", true);
+    let target_binding_reason = TufDowngradeBinding::from_target(&allow_target).canonical_reason();
+
+    let sign_token = |ops: Operations, target_device: HostId, reason: String| -> UnlockToken {
         let claims = Claims {
             kid: unlock_kid,
             device: target_device,
@@ -1063,17 +1068,31 @@ fn downgrade_requires_both_allow_downgrade_target_and_222_unlock_token() {
             nonce: [7; 16],
             issuer: uuid7(9),
             single_use: true,
-            reason: "emergency rollback".to_owned(),
+            reason,
             ticket: Some("INC-226".to_owned()),
         };
         UnlockToken::sign(claims, &signer).unwrap()
     };
 
-    let downgrade_token = sign_token(Operations::new(&[Operation::Downgrade]).unwrap(), device);
-    let wrong_op_token = sign_token(Operations::new(&[Operation::Maintenance]).unwrap(), device);
+    let downgrade_token = sign_token(
+        Operations::new(&[Operation::Downgrade]).unwrap(),
+        device,
+        target_binding_reason.clone(),
+    );
+    let unbound_token = sign_token(
+        Operations::new(&[Operation::Downgrade]).unwrap(),
+        device,
+        "emergency rollback".to_owned(),
+    );
+    let wrong_op_token = sign_token(
+        Operations::new(&[Operation::Maintenance]).unwrap(),
+        device,
+        target_binding_reason.clone(),
+    );
     let wrong_device_token = sign_token(
         Operations::new(&[Operation::Downgrade]).unwrap(),
         HostId(uuid7(0x99)),
+        target_binding_reason,
     );
 
     let offer = make_offer("0.2.0");
@@ -1197,7 +1216,28 @@ fn downgrade_requires_both_allow_downgrade_target_and_222_unlock_token() {
         Err(TufBlocked::Policy(Blocked::Refused(UpdateError::Downgrade)))
     );
 
-    // Case 5: allow_downgrade = true AND valid #222 Downgrade token -> ACCEPTED!
+    // Case 4b: allow_downgrade = true, token unbound to target release -> REFUSED.
+    let mut client4b = TufClientState::new(repo.root_doc.clone()).unwrap();
+    let input4b = make_plan_input(
+        &offer,
+        "0.3.0",
+        allow_bundle,
+        ts(1),
+        Some(&trust_set),
+        Some(&unbound_token),
+    );
+    assert_eq!(
+        plan_tuf(
+            &auto_policy(),
+            &device_state(),
+            &mut client4b,
+            &input4b,
+            &mut sink
+        ),
+        Err(TufBlocked::Policy(Blocked::Refused(UpdateError::Downgrade)))
+    );
+
+    // Case 5: allow_downgrade = true AND valid target-bound #222 Downgrade token -> ACCEPTED!
     let mut client5 = TufClientState::new(repo.root_doc.clone()).unwrap();
     let input5 = make_plan_input(
         &offer,
@@ -1217,6 +1257,18 @@ fn downgrade_requires_both_allow_downgrade_target_and_222_unlock_token() {
     .unwrap()
     .expect("dual-authorised downgrade must succeed");
     assert_eq!(planned.target.version, ver("0.2.0"));
+
+    // Case 6: replaying the exact same single-use downgrade token MUST be refused!
+    assert_eq!(
+        plan_tuf(
+            &auto_policy(),
+            &device_state(),
+            &mut client5,
+            &input5,
+            &mut sink
+        ),
+        Err(TufBlocked::Policy(Blocked::Refused(UpdateError::Downgrade)))
+    );
 }
 
 #[test]

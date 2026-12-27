@@ -1018,18 +1018,31 @@ impl ChallengeAttemptTracker {
     }
 
     /// Checks whether `request_id` is currently locked out at `now_unix_secs`.
+    ///
+    /// When every tracked slot holds an active lockout, untracked request IDs
+    /// fail closed with [`CrError::LockedOut`] until the earliest active
+    /// lockout expires.
     pub fn check_not_locked(&mut self, request_id: u64, now_unix_secs: i64) -> Result<(), CrError> {
-        if let Some(entry) = self.entries.get_mut(&request_id)
-            && let Some(until) = entry.locked_until_unix_secs
-        {
-            if now_unix_secs < until {
-                return Err(CrError::LockedOut {
-                    unlock_at_unix_secs: until,
-                });
+        if let Some(entry) = self.entries.get_mut(&request_id) {
+            if let Some(until) = entry.locked_until_unix_secs {
+                if now_unix_secs < until {
+                    return Err(CrError::LockedOut {
+                        unlock_at_unix_secs: until,
+                    });
+                }
+                // Lockout window elapsed; reset counter.
+                entry.failed_attempts = 0;
+                entry.locked_until_unix_secs = None;
             }
-            // Lockout window elapsed; reset counter.
-            entry.failed_attempts = 0;
-            entry.locked_until_unix_secs = None;
+            return Ok(());
+        }
+        if self.policy.max_attempts.is_some_and(|m| m > 0)
+            && let Some(unlock_at_unix_secs) =
+                self.earliest_active_lockout_if_saturated(now_unix_secs)
+        {
+            return Err(CrError::LockedOut {
+                unlock_at_unix_secs,
+            });
         }
         Ok(())
     }
@@ -1039,8 +1052,14 @@ impl ChallengeAttemptTracker {
         let Some(limit) = self.policy.max_attempts.filter(|&m| m > 0) else {
             return LockoutDecision::AllowedRetry { remaining: u8::MAX };
         };
-        if !self.entries.contains_key(&request_id) && self.entries.len() >= MAX_TRACKED_REQUESTS {
-            self.evict_for_capacity(now_unix_secs);
+        if !self.entries.contains_key(&request_id)
+            && self.entries.len() >= MAX_TRACKED_REQUESTS
+            && let Err(unlock_at_unix_secs) = self.evict_for_capacity(now_unix_secs)
+        {
+            return LockoutDecision::LockedOut {
+                unlock_at_unix_secs,
+                emit_attempts_exceeded_event: false,
+            };
         }
         let entry = self.entries.entry(request_id).or_default();
         entry.last_attempt_unix_secs = now_unix_secs;
@@ -1069,18 +1088,34 @@ impl ChallengeAttemptTracker {
         }
     }
 
-    fn evict_for_capacity(&mut self, now_unix_secs: i64) {
+    fn earliest_active_lockout_if_saturated(&self, now_unix_secs: i64) -> Option<i64> {
+        if self.entries.len() < MAX_TRACKED_REQUESTS {
+            return None;
+        }
+        let mut earliest: Option<i64> = None;
+        for entry in self.entries.values() {
+            match entry.locked_until_unix_secs {
+                Some(until) if now_unix_secs < until => {
+                    earliest = Some(earliest.map_or(until, |cur| cur.min(until)));
+                }
+                _ => return None,
+            }
+        }
+        earliest
+    }
+
+    fn evict_for_capacity(&mut self, now_unix_secs: i64) -> Result<(), i64> {
         self.entries.retain(|_, entry| {
             !entry
                 .locked_until_unix_secs
                 .is_some_and(|until| now_unix_secs >= until)
         });
         if self.entries.len() < MAX_TRACKED_REQUESTS {
-            return;
+            return Ok(());
         }
-        // Prefer evicting the stalest unlocked entry so flooding dummy request IDs
-        // cannot evict an active lockout. Only fall back to evicting the soonest-to-
-        // expire locked entry if every slot is actively locked.
+        // Only evict the stalest unlocked entry. Never evict an active lockout
+        // (`now < locked_until`); when all slots hold active lockouts, fail
+        // closed with the earliest active unlock timestamp.
         let victim = self
             .entries
             .iter()
@@ -1089,22 +1124,21 @@ impl ChallengeAttemptTracker {
                     .is_some_and(|until| now_unix_secs < until)
             })
             .min_by_key(|(id, e)| (e.last_attempt_unix_secs, **id))
-            .map(|(id, _)| *id)
-            .or_else(|| {
-                self.entries
-                    .iter()
-                    .min_by_key(|(id, e)| {
-                        (
-                            e.locked_until_unix_secs.unwrap_or(i64::MAX),
-                            e.last_attempt_unix_secs,
-                            **id,
-                        )
-                    })
-                    .map(|(id, _)| *id)
-            });
+            .map(|(id, _)| *id);
         if let Some(id) = victim {
             self.entries.remove(&id);
+            return Ok(());
         }
+        let earliest_unlock = self
+            .entries
+            .values()
+            .filter_map(|e| {
+                e.locked_until_unix_secs
+                    .filter(|&until| now_unix_secs < until)
+            })
+            .min()
+            .unwrap_or_else(|| now_unix_secs.saturating_add(self.policy.lockout_duration_secs));
+        Err(earliest_unlock)
     }
 
     /// Clears failure state after a successful response verification.
@@ -1435,5 +1469,60 @@ mod tests {
             SignedPalGrant::sign_ed25519(&grant, &pkcs8),
             Err(CrError::Malformed("payload exceeds size limit"))
         );
+    }
+
+    #[test]
+    fn all_locked_capacity_saturation_fails_closed_without_evicting_active_lockouts() {
+        let mut tracker = ChallengeAttemptTracker::new(LockoutPolicy::default());
+        let t0 = 1_700_000_000;
+        let target_unlock = t0 + DEFAULT_LOCKOUT_SECS;
+
+        // Lock target request_id = 1 at t0 (earliest expiry).
+        for _ in 0..DEFAULT_MAX_ATTEMPTS {
+            tracker.record_failure(1, t0);
+        }
+
+        // Fill all remaining MAX_TRACKED_REQUESTS - 1 slots with active lockouts at t0 + 10.
+        for req_id in 2..=u64::try_from(MAX_TRACKED_REQUESTS).unwrap() {
+            for _ in 0..DEFAULT_MAX_ATTEMPTS {
+                tracker.record_failure(req_id, t0 + 10);
+            }
+        }
+        assert_eq!(tracker.entries.len(), MAX_TRACKED_REQUESTS);
+
+        // Untracked request_id fails closed on both check_not_locked and record_failure
+        // with the earliest active unlock timestamp, without evicting request_id = 1.
+        let untracked = 999_999;
+        assert_eq!(
+            tracker.check_not_locked(untracked, t0 + 20),
+            Err(CrError::LockedOut {
+                unlock_at_unix_secs: target_unlock,
+            })
+        );
+        assert_eq!(
+            tracker.record_failure(untracked, t0 + 20),
+            LockoutDecision::LockedOut {
+                unlock_at_unix_secs: target_unlock,
+                emit_attempts_exceeded_event: false,
+            }
+        );
+        assert_eq!(tracker.entries.len(), MAX_TRACKED_REQUESTS);
+        assert!(!tracker.entries.contains_key(&untracked));
+        assert_eq!(
+            tracker.check_not_locked(1, t0 + 20),
+            Err(CrError::LockedOut {
+                unlock_at_unix_secs: target_unlock,
+            })
+        );
+
+        // Once the earliest lockout expires, expired entries are reclaimed and new IDs are accepted.
+        assert!(tracker.check_not_locked(untracked, target_unlock).is_ok());
+        assert_eq!(
+            tracker.record_failure(untracked, target_unlock),
+            LockoutDecision::AllowedRetry {
+                remaining: DEFAULT_MAX_ATTEMPTS - 1,
+            }
+        );
+        assert!(tracker.entries.len() <= MAX_TRACKED_REQUESTS);
     }
 }

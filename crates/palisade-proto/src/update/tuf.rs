@@ -11,10 +11,11 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::comms::Base64;
-use crate::events::{BoundedVec, HostId, Sha256Hex, TenantId, Text, Timestamp};
+use crate::events::{BoundedVec, Hex, HostId, Sha256Hex, TenantId, Text, Timestamp};
 use crate::pki::crypto::{PrivateKey, Rng};
 use crate::pki::key::MAX_SPKI_LEN;
-use crate::pki::unlock::{Operation, UnlockToken};
+use crate::pki::unlock::recovery::{self, RecoveryScope};
+use crate::pki::unlock::{Operations, UnlockToken};
 use crate::pki::{
     Domain, Kid, PublicKey, Signature, SignatureAlgorithm, Signer, SignerError, SkewTolerance,
     TrustSet, UpdateRootPointer,
@@ -58,6 +59,8 @@ pub const MAX_TUF_SIGNATURES: usize = 16;
 pub const MAX_TUF_TARGETS: usize = 64;
 /// Maximum number of Authenticode publisher SPKI pins in root or target metadata.
 pub const MAX_PUBLISHER_SPKI_PINS: usize = 16;
+/// Maximum number of consumed single-use downgrade nonces retained in [`TufClientState`].
+pub const MAX_CONSUMED_DOWNGRADE_NONCES: usize = 256;
 
 /// One of the four TUF update metadata roles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1020,7 +1023,7 @@ pub fn verify_root_chain(
 }
 
 /// Persistent client state for TUF rollback and equivocation protection across all four roles.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TufClientState {
     /// Current verified root metadata.
     pub root: RootMetadata,
@@ -1036,6 +1039,10 @@ pub struct TufClientState {
     pub targets_version: u64,
     /// SHA-256 of the last accepted `targets` envelope bytes.
     pub targets_sha256: Option<Sha256Hex>,
+    /// Consumed single-use downgrade nonces mapped to their token expiry
+    /// timestamp (pruned only after expiry; never evicted while unexpired).
+    #[serde(default)]
+    consumed_downgrade_nonces: BTreeMap<Hex<16>, Timestamp>,
 }
 
 /// Raw TUF metadata inputs fetched from a server, mirror, or air-gapped bundle.
@@ -1076,7 +1083,47 @@ impl TufClientState {
             snapshot_sha256: None,
             targets_version: 0,
             targets_sha256: None,
+            consumed_downgrade_nonces: BTreeMap::new(),
         })
+    }
+
+    /// Returns `true` if `nonce` has already been consumed by a prior downgrade.
+    #[must_use]
+    pub fn is_downgrade_nonce_consumed(&self, nonce: &[u8; 16]) -> bool {
+        self.consumed_downgrade_nonces
+            .contains_key(&Hex::from_bytes(*nonce))
+    }
+
+    /// Prunes consumed downgrade nonces whose token expiry is at or before `now`.
+    pub fn prune_expired_downgrade_nonces(&mut self, now: Timestamp) {
+        self.consumed_downgrade_nonces.retain(|_, exp| *exp > now);
+    }
+
+    /// Durably records a verified single-use downgrade nonce in this state so
+    /// the same token cannot be replayed during its validity window.
+    ///
+    /// Expired entries are pruned first; unexpired entries are NEVER evicted
+    /// (fails closed if [`MAX_CONSUMED_DOWNGRADE_NONCES`] unexpired nonces are active).
+    pub fn consume_downgrade_nonce(
+        &mut self,
+        grant: VerifiedDowngradeGrant,
+        now: Timestamp,
+    ) -> Result<(), UpdateError> {
+        self.prune_expired_downgrade_nonces(now);
+        let key = Hex::from_bytes(grant.nonce);
+        if self.consumed_downgrade_nonces.contains_key(&key)
+            || self.consumed_downgrade_nonces.len() >= MAX_CONSUMED_DOWNGRADE_NONCES
+        {
+            return Err(UpdateError::Downgrade);
+        }
+        self.consumed_downgrade_nonces.insert(key, grant.expires);
+        Ok(())
+    }
+
+    /// Number of currently tracked consumed downgrade nonces.
+    #[must_use]
+    pub fn consumed_downgrade_nonce_count(&self) -> usize {
+        self.consumed_downgrade_nonces.len()
     }
 
     /// Runs the full TUF client verification workflow atomically.
@@ -1259,22 +1306,133 @@ fn check_pinned_bytes(role: TufRole, bytes: &[u8], expected: &MetaFileRef) -> Re
     Ok(())
 }
 
-/// Verifies a `#222` break-glass [`UnlockToken`] specifically for authorizing an agent downgrade.
+/// Target release metadata cryptographically bound to a single-use TUF downgrade token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TufDowngradeBinding {
+    /// Target agent version authorized for downgrade.
+    pub version: AgentVersion,
+    /// Target platform authorized for downgrade.
+    pub platform: TufPlatform,
+    /// Exact SHA-256 digest of the authorized target package.
+    pub sha256: Sha256Hex,
+}
+
+impl TufDowngradeBinding {
+    /// Constructs a binding from a verified TUF [`TargetEntry`].
+    #[must_use]
+    pub const fn from_target(target: &TargetEntry) -> Self {
+        Self {
+            version: target.version,
+            platform: target.platform,
+            sha256: target.sha256,
+        }
+    }
+
+    /// Canonical `Claims::reason` string binding a `#222` downgrade [`UnlockToken`]
+    /// to this exact target release: `tuf-downgrade:<version>:<platform>:<sha256>`.
+    #[must_use]
+    pub fn canonical_reason(&self) -> String {
+        format!(
+            "tuf-downgrade:{}:{}:{}",
+            self.version, self.platform, self.sha256
+        )
+    }
+
+    /// Returns `true` when `reason` matches this exact target binding.
+    #[must_use]
+    pub fn matches_reason(&self, reason: &str) -> bool {
+        reason == self.canonical_reason()
+    }
+}
+
+/// Verified single-use downgrade grant returned by [`verify_downgrade_token`]
+/// or [`verify_recovery_downgrade_token`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedDowngradeGrant {
+    /// Random 128-bit replay nonce from the verified claims.
+    pub nonce: [u8; 16],
+    /// Token expiry timestamp; callers MUST keep `nonce` marked spent until at least `expires`.
+    pub expires: Timestamp,
+    /// Exact target release bound by this downgrade authorization.
+    pub binding: TufDowngradeBinding,
+}
+
+/// Verifies a `#222` break-glass [`UnlockToken`] specifically for authorizing
+/// a single-use, target-bound agent downgrade.
+///
+/// Enforces:
+/// - valid signature, device/tenant binding, and validity window via [`UnlockToken::verify`]
+/// - `claims.single_use == true` and `claims.ops == Operations::DOWNGRADE`
+/// - exact target binding (`AgentVersion`, `TufPlatform`, and package `Sha256Hex`)
+/// - `nonce_unavailable(&claims.nonce) == false` (replay/revocation protection)
+#[allow(clippy::too_many_arguments)]
 pub fn verify_downgrade_token(
     token: &UnlockToken,
     trust_set: &TrustSet,
     device: HostId,
     tenant: TenantId,
+    target: &TargetEntry,
     now: Timestamp,
     skew: SkewTolerance,
-) -> Result<(), UpdateError> {
+    nonce_unavailable: impl FnOnce(&[u8; 16]) -> bool,
+) -> Result<VerifiedDowngradeGrant, UpdateError> {
     let claims = token
         .verify(trust_set, device, tenant, now, skew)
         .map_err(|_| UpdateError::Downgrade)?;
-    if !claims.ops.contains(Operation::Downgrade) {
+    if !claims.single_use || claims.ops != Operations::DOWNGRADE {
         return Err(UpdateError::Downgrade);
     }
-    Ok(())
+    let binding = TufDowngradeBinding::from_target(target);
+    if !binding.matches_reason(&claims.reason) {
+        return Err(UpdateError::Downgrade);
+    }
+    if nonce_unavailable(&claims.nonce) {
+        return Err(UpdateError::Downgrade);
+    }
+    Ok(VerifiedDowngradeGrant {
+        nonce: claims.nonce,
+        expires: claims.expires,
+        binding,
+    })
+}
+
+/// Verifies a transaction-scoped v2 recovery approval (`pki::unlock::recovery`)
+/// against a verified TUF downgrade [`TargetEntry`] and [`RecoveryScope`].
+#[allow(clippy::too_many_arguments)]
+pub fn verify_recovery_downgrade_token(
+    recovery_token_text: &str,
+    trust_set: &TrustSet,
+    device: HostId,
+    tenant: TenantId,
+    target: &TargetEntry,
+    expected_scope: &RecoveryScope,
+    now: Timestamp,
+    nonce_unavailable: impl FnOnce(&[u8; 16]) -> bool,
+) -> Result<VerifiedDowngradeGrant, UpdateError> {
+    if expected_scope.arch != target.platform.to_arch()
+        || expected_scope.destination.version != target.version
+        || expected_scope.destination.sha256 != target.sha256
+        || expected_scope.destination.sha512 != target.sha512
+    {
+        return Err(UpdateError::Downgrade);
+    }
+    let verified = recovery::verify_grant(
+        recovery_token_text,
+        trust_set,
+        tenant,
+        device,
+        expected_scope,
+        now,
+    )
+    .map_err(|_| UpdateError::Downgrade)?;
+    if nonce_unavailable(&verified.nonce) {
+        return Err(UpdateError::Downgrade);
+    }
+    Ok(VerifiedDowngradeGrant {
+        nonce: verified.nonce,
+        expires: verified.expires,
+        binding: TufDowngradeBinding::from_target(target),
+    })
 }
 
 /// Decides what the agent should do with a verified TUF [`TargetEntry`].
@@ -1285,7 +1443,7 @@ pub fn decide_target(
     running: AgentVersion,
     platform: Option<TufPlatform>,
     channel: TufChannel,
-    downgrade_token_verified: bool,
+    downgrade_grant: Option<&VerifiedDowngradeGrant>,
 ) -> Decision {
     if target.version != offered || target.channel != channel {
         return Decision::Refuse(UpdateError::NotOffered);
@@ -1295,7 +1453,11 @@ pub fn decide_target(
     }
     match target.version.cmp(&running) {
         Ordering::Equal => Decision::Current,
-        Ordering::Less if !(target.allow_downgrade && downgrade_token_verified) => {
+        Ordering::Less
+            if !(target.allow_downgrade
+                && downgrade_grant
+                    .is_some_and(|g| g.binding == TufDowngradeBinding::from_target(target))) =>
+        {
             Decision::Refuse(UpdateError::Downgrade)
         }
         Ordering::Greater if running < target.min_from_version => {
@@ -1390,3 +1552,355 @@ crate::impl_display_error!(TufError, |s, f| match s {
     Self::PublisherPin(e) => write!(f, "publisher SPKI pin check failed: {e}"),
     Self::Sign => f.write_str("TUF metadata could not be signed"),
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Uuid7;
+    use crate::pki::unlock::{Claims, Operation};
+    use crate::pki::{KeyPurpose, KeyStatus, SoftwareSigner, TrustedKey, Validity};
+
+    fn ts(days: i64) -> Timestamp {
+        Timestamp::from_unix_micros(1_800_000_000_000_000 + days * 86_400 * 1_000_000).unwrap()
+    }
+
+    fn uuid7(seed: u8) -> Uuid7 {
+        let mut b = [seed; 16];
+        b[6] = 0x70 | (seed & 0x0f);
+        b[8] = 0x80 | (seed & 0x3f);
+        Uuid7::from_bytes(b).unwrap()
+    }
+
+    fn sample_target(version: &str, platform: TufPlatform, digest_byte: u8) -> TargetEntry {
+        TargetEntry {
+            name: Text::new("Palisade-0.2.0-x64.msi").unwrap(),
+            length: 4096,
+            sha256: Sha256Hex::from_bytes([digest_byte; 32]),
+            sha512: Sha512Hex::from_bytes([digest_byte; 64]),
+            version: version.parse().unwrap(),
+            platform,
+            channel: TufChannel::Stable,
+            min_from_version: "0.1.0".parse().unwrap(),
+            allow_downgrade: true,
+            requires_reboot: false,
+            release_notes_url: None,
+            publisher_spki_pins: BoundedVec::new(Vec::new()).unwrap(),
+        }
+    }
+
+    fn setup_trust() -> (SoftwareSigner, Kid, TrustSet) {
+        let mut signer = SoftwareSigner::new();
+        let root_kid = signer
+            .generate(KeyPurpose::RootCa, SignatureAlgorithm::EcdsaP384Sha384)
+            .unwrap();
+        let unlock_kid = signer
+            .generate(KeyPurpose::UnlockToken, SignatureAlgorithm::Ed25519)
+            .unwrap();
+        let validity = Validity::new(ts(-10), ts(365)).unwrap();
+        let mut trust = TrustSet::new(
+            1,
+            ts(0),
+            &[
+                SignatureAlgorithm::EcdsaP384Sha384,
+                SignatureAlgorithm::Ed25519,
+            ],
+        )
+        .unwrap();
+        trust
+            .add_trust_key(
+                TrustedKey::new(
+                    signer.public_key(&root_kid).unwrap(),
+                    KeyPurpose::RootCa,
+                    SignatureAlgorithm::EcdsaP384Sha384,
+                    KeyStatus::Active,
+                    validity,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        trust
+            .add_unlock_key(
+                TrustedKey::new(
+                    signer.public_key(&unlock_kid).unwrap(),
+                    KeyPurpose::UnlockToken,
+                    SignatureAlgorithm::Ed25519,
+                    KeyStatus::Active,
+                    validity,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        (signer, unlock_kid, trust)
+    }
+
+    #[test]
+    fn downgrade_token_enforces_exact_op_target_binding_and_single_use_nonce() {
+        let (signer, unlock_kid, trust) = setup_trust();
+        let device = HostId(uuid7(1));
+        let tenant = TenantId(uuid7(2));
+        let target = sample_target("0.2.0", TufPlatform::WindowsX64, 0xaa);
+        let binding = TufDowngradeBinding::from_target(&target);
+
+        let sign_with = |ops: Operations, reason: String, nonce: [u8; 16]| {
+            UnlockToken::sign(
+                Claims {
+                    kid: unlock_kid,
+                    device,
+                    tenant,
+                    ops,
+                    not_before: ts(0),
+                    expires: ts(5),
+                    nonce,
+                    issuer: uuid7(9),
+                    reason,
+                    ticket: None,
+                    single_use: true,
+                },
+                &signer,
+            )
+            .unwrap()
+        };
+
+        // Multi-op token containing Downgrade + Stop MUST be rejected.
+        let multi_op = sign_with(
+            Operations::new(&[Operation::Downgrade, Operation::Stop]).unwrap(),
+            binding.canonical_reason(),
+            [1; 16],
+        );
+        assert_eq!(
+            verify_downgrade_token(
+                &multi_op,
+                &trust,
+                device,
+                tenant,
+                &target,
+                ts(1),
+                SkewTolerance::DEFAULT,
+                |_| false
+            ),
+            Err(UpdateError::Downgrade)
+        );
+
+        // Unbound generic reason MUST be rejected.
+        let unbound = sign_with(
+            Operations::DOWNGRADE,
+            "emergency rollback".to_owned(),
+            [2; 16],
+        );
+        assert_eq!(
+            verify_downgrade_token(
+                &unbound,
+                &trust,
+                device,
+                tenant,
+                &target,
+                ts(1),
+                SkewTolerance::DEFAULT,
+                |_| false
+            ),
+            Err(UpdateError::Downgrade)
+        );
+
+        // Target-bound token verifies for exact target, fails for wrong version/platform/digest.
+        let valid = sign_with(Operations::DOWNGRADE, binding.canonical_reason(), [3; 16]);
+        let grant = verify_downgrade_token(
+            &valid,
+            &trust,
+            device,
+            tenant,
+            &target,
+            ts(1),
+            SkewTolerance::DEFAULT,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(grant.nonce, [3; 16]);
+        assert_eq!(grant.expires, ts(5));
+        assert_eq!(grant.binding, binding);
+
+        let other_ver = sample_target("0.1.9", TufPlatform::WindowsX64, 0xaa);
+        let other_plat = sample_target("0.2.0", TufPlatform::WindowsArm64, 0xaa);
+        let other_hash = sample_target("0.2.0", TufPlatform::WindowsX64, 0xbb);
+        for mismatched in [&other_ver, &other_plat, &other_hash] {
+            assert_eq!(
+                verify_downgrade_token(
+                    &valid,
+                    &trust,
+                    device,
+                    tenant,
+                    mismatched,
+                    ts(1),
+                    SkewTolerance::DEFAULT,
+                    |_| false
+                ),
+                Err(UpdateError::Downgrade)
+            );
+            // decide_target also rejects mismatched grant binding.
+            assert_eq!(
+                decide_target(
+                    mismatched,
+                    mismatched.version,
+                    "0.3.0".parse().unwrap(),
+                    Some(mismatched.platform),
+                    TufChannel::Stable,
+                    Some(&grant),
+                ),
+                Decision::Refuse(UpdateError::Downgrade)
+            );
+        }
+
+        // Consumed nonce is rejected on replay.
+        assert_eq!(
+            verify_downgrade_token(
+                &valid,
+                &trust,
+                device,
+                tenant,
+                &target,
+                ts(1),
+                SkewTolerance::DEFAULT,
+                |n| *n == grant.nonce
+            ),
+            Err(UpdateError::Downgrade)
+        );
+    }
+
+    #[test]
+    fn tuf_client_state_tracks_consumed_nonces_and_never_evicts_unexpired() {
+        let kp = TufKeyPair::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let roles = RootRoles {
+            root: RoleDelegation::new(&[kp.kid()], 1).unwrap(),
+            targets: RoleDelegation::new(&[kp.kid()], 1).unwrap(),
+            snapshot: RoleDelegation::new(&[kp.kid()], 1).unwrap(),
+            timestamp: RoleDelegation::new(&[kp.kid()], 1).unwrap(),
+        };
+        let root = RootMetadata::new(
+            1,
+            ts(0),
+            ts(365),
+            &[kp.public_key().clone()],
+            roles,
+            Vec::new(),
+        )
+        .unwrap();
+        let mut state = TufClientState::new(root).unwrap();
+        let target = sample_target("0.2.0", TufPlatform::WindowsX64, 0xaa);
+        let binding = TufDowngradeBinding::from_target(&target);
+
+        for i in 0..MAX_CONSUMED_DOWNGRADE_NONCES {
+            let mut nonce = [0u8; 16];
+            nonce[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let grant = VerifiedDowngradeGrant {
+                nonce,
+                expires: ts(10),
+                binding,
+            };
+            state.consume_downgrade_nonce(grant, ts(1)).unwrap();
+        }
+        assert_eq!(
+            state.consumed_downgrade_nonce_count(),
+            MAX_CONSUMED_DOWNGRADE_NONCES
+        );
+
+        // Next unexpired nonce fails closed without evicting any existing nonce.
+        let extra = VerifiedDowngradeGrant {
+            nonce: [0xff; 16],
+            expires: ts(10),
+            binding,
+        };
+        assert_eq!(
+            state.consume_downgrade_nonce(extra, ts(1)),
+            Err(UpdateError::Downgrade)
+        );
+        assert!(state.is_downgrade_nonce_consumed(&[0u8; 16]));
+
+        // After expiry, expired nonces prune and new nonces are accepted.
+        let fresh = VerifiedDowngradeGrant {
+            nonce: [0xee; 16],
+            expires: ts(20),
+            binding,
+        };
+        state.consume_downgrade_nonce(fresh, ts(11)).unwrap();
+        assert_eq!(state.consumed_downgrade_nonce_count(), 1);
+        assert!(state.is_downgrade_nonce_consumed(&[0xee; 16]));
+    }
+
+    #[test]
+    fn recovery_downgrade_token_verifies_exact_target_and_blocks_replay() {
+        let (signer, unlock_kid, trust) = setup_trust();
+        let device = HostId(uuid7(1));
+        let tenant = TenantId(uuid7(2));
+        let target = sample_target("0.2.0", TufPlatform::WindowsX64, 0xaa);
+        let scope = RecoveryScope {
+            transaction: uuid7(5),
+            arch: Arch::X86_64,
+            source: recovery::RecoveryRelease {
+                version: "0.3.0".parse().unwrap(),
+                sha256: Sha256Hex::from_bytes([0x11; 32]),
+                sha512: Sha512Hex::from_bytes([0x11; 64]),
+            },
+            destination: recovery::RecoveryRelease {
+                version: target.version,
+                sha256: target.sha256,
+                sha512: target.sha512,
+            },
+        };
+        let claims = Claims {
+            kid: unlock_kid,
+            device,
+            tenant,
+            ops: Operations::DOWNGRADE,
+            not_before: ts(0),
+            expires: ts(5),
+            nonce: [0x77; 16],
+            issuer: uuid7(9),
+            reason: "rollback".to_owned(),
+            ticket: None,
+            single_use: true,
+        };
+        let text = recovery::sign(&claims, &scope, &signer).unwrap();
+        let grant = verify_recovery_downgrade_token(
+            &text,
+            &trust,
+            device,
+            tenant,
+            &target,
+            &scope,
+            ts(1),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(grant.nonce, [0x77; 16]);
+        assert_eq!(grant.binding, TufDowngradeBinding::from_target(&target));
+
+        // Mismatched target digest fails closed.
+        let other = sample_target("0.2.0", TufPlatform::WindowsX64, 0xcc);
+        assert_eq!(
+            verify_recovery_downgrade_token(
+                &text,
+                &trust,
+                device,
+                tenant,
+                &other,
+                &scope,
+                ts(1),
+                |_| false
+            ),
+            Err(UpdateError::Downgrade)
+        );
+        // Consumed nonce fails closed.
+        assert_eq!(
+            verify_recovery_downgrade_token(
+                &text,
+                &trust,
+                device,
+                tenant,
+                &target,
+                &scope,
+                ts(1),
+                |n| *n == [0x77; 16]
+            ),
+            Err(UpdateError::Downgrade)
+        );
+    }
+}
