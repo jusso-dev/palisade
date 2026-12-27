@@ -199,7 +199,7 @@ impl MgmtState {
     /// Open/pending approvals and any record under an active direct, group
     /// (including ancestor groups), user, tenant, or per-request legal hold are
     /// always preserved. Changes commit atomically with their authoritative
-    /// audit record inside [`MgmtState::change`].
+    /// audit record inside `MgmtState::change`.
     ///
     /// # Errors
     ///

@@ -1526,7 +1526,7 @@ fn key_vault_persists_across_store_restart_and_migrates_missing_part() {
     it.licence = Some(
         serde_json::from_value(json!({
             "count": 2,
-            "key": "PERSIST-KEY-1234-5678",
+            "key": "TEST-0000",
             "show_key_after_install": true,
         }))
         .unwrap(),
@@ -1559,7 +1559,7 @@ fn key_vault_persists_across_store_restart_and_migrates_missing_part() {
     }
     assert_eq!(
         b.view_key(T, "persisted", "admin", 2).unwrap().as_str(),
-        "PERSIST-KEY-1234-5678"
+        "TEST-0000"
     );
     let alice = viewer("dev-1", "alice");
     let InstallDecision::Granted(g) = b.request_install(T, "persisted", None, &alice, 3).unwrap()
@@ -1577,7 +1577,7 @@ fn key_vault_persists_across_store_restart_and_migrates_missing_part() {
             4,
         )
         .unwrap();
-    assert_eq!(shown.unwrap().as_str(), "PERSIST-KEY-1234-5678");
+    assert_eq!(shown.unwrap().as_str(), "TEST-0000");
 
     // Backward-compatible startup: existing DB has no vault-key part yet.
     let c = SelfServiceStore::default();
@@ -1615,7 +1615,7 @@ fn key_vault_persists_across_store_restart_and_migrates_missing_part() {
     }
     assert_eq!(
         d.view_key(T, "persisted", "admin", 11).unwrap().as_str(),
-        "PERSIST-KEY-1234-5678"
+        "TEST-0000"
     );
 
     // Explicit `SelfServiceStore::new(None)` still refuses items with keys.
