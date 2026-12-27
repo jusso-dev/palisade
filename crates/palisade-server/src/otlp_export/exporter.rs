@@ -8,6 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr as _;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use palisade_proto::events::{
     CURRENT, Category, Description, Event, EventMode, EventType, Host, HostId, Name, Outcome,
@@ -22,15 +23,24 @@ use palisade_proto::otlp::{
     OtlpCompression, OtlpConfigError, OtlpExportMode, OtlpExporterConfig, OtlpProtocol,
     OtlpResourceContext, OtlpTlsConfig,
 };
+use palisade_proto::pki::Clock;
 use serde::Serialize;
 
+use super::transport::HttpOtlpTransport;
 use crate::mgmt::tracked::{Part, Tracked, lock_tracked, part};
 use crate::siem_export::destination::gzip;
+use crate::webhooks::ssrf::SsrfPolicy;
 
 /// Maximum pending canonical events buffered per tenant before oldest-drop protection triggers.
 pub const MAX_PENDING_EVENTS_PER_TENANT: usize = 50_000;
 /// Maximum pending trace spans buffered per tenant.
 pub const MAX_PENDING_SPANS_PER_TENANT: usize = 10_000;
+/// Default tick interval for the periodic background OTLP flush worker.
+pub const DEFAULT_FLUSH_WORKER_TICK: Duration = Duration::from_secs(1);
+/// Maximum number of tenants flushed concurrently during one periodic flush pass.
+pub const MAX_CONCURRENT_TENANT_FLUSHES: usize = 8;
+/// Maximum batches per signal drained per tenant during one periodic flush tick.
+pub const MAX_BATCHES_PER_TICK: usize = 16;
 
 /// OTLP telemetry signal class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -211,10 +221,14 @@ impl OtlpTransport for MockOtlpTransport {
 pub enum OtlpExportError {
     /// Exporter configuration failed validation.
     InvalidConfig(OtlpConfigError),
+    /// Collector endpoint was refused by the SSRF egress policy.
+    InvalidEndpoint(String),
     /// Tenant has no OTLP exporter configured.
     NotConfigured,
     /// Tenant OTLP mode does not include server-side export (`mode = agent_direct`).
     ServerModeDisabled,
+    /// Another flush is already in progress for this tenant.
+    FlushInProgress,
     /// Payload encoding failed.
     Encode(String),
     /// Collector transport returned an error.
@@ -225,9 +239,13 @@ impl fmt::Display for OtlpExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidConfig(e) => write!(f, "{e}"),
+            Self::InvalidEndpoint(msg) => write!(f, "invalid OTLP endpoint: {msg}"),
             Self::NotConfigured => f.write_str("no OTLP exporter is configured for this tenant"),
             Self::ServerModeDisabled => {
                 f.write_str("OTLP exporter is configured for agent_direct mode only")
+            }
+            Self::FlushInProgress => {
+                f.write_str("an OTLP flush is already in progress for this tenant")
             }
             Self::Encode(msg) => write!(f, "OTLP encoding error: {msg}"),
             Self::Transport(e) => write!(f, "OTLP collector delivery failed: {e}"),
@@ -327,6 +345,8 @@ struct TenantOtlpState {
     spans_exported: u64,
     last_export_unix_ms: Option<i64>,
     last_error: Option<String>,
+    last_flush_attempt_unix_ms: Option<i64>,
+    flushing: bool,
 }
 
 /// Tenant-isolated server OTLP export service (#200).
@@ -337,6 +357,8 @@ pub struct OtlpExportService {
     configs: Tracked<BTreeMap<String, OtlpExporterConfig>>,
     tenants: Mutex<BTreeMap<String, TenantOtlpState>>,
     transport: Arc<dyn OtlpTransport>,
+    ssrf: SsrfPolicy,
+    allow_http: bool,
     service_instance_id: String,
 }
 
@@ -344,6 +366,7 @@ impl std::fmt::Debug for OtlpExportService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OtlpExportService")
             .field("service_instance_id", &self.service_instance_id)
+            .field("allow_http", &self.allow_http)
             .finish()
     }
 }
@@ -368,13 +391,34 @@ impl OtlpExportService {
             .is_some_and(|c| c.mode.includes_server())
     }
 
-    /// Creates a new service using `transport` for collector delivery.
+    /// Creates a production OTLP export service backed by [`HttpOtlpTransport::production`]
+    /// with strict [`SsrfPolicy::default`] egress enforcement.
+    #[must_use]
+    pub fn production() -> Self {
+        Self::new(Arc::new(HttpOtlpTransport::production()))
+    }
+
+    /// Creates a new service using `transport` for collector delivery and strict
+    /// [`SsrfPolicy::default`] save-time endpoint validation.
     #[must_use]
     pub fn new(transport: Arc<dyn OtlpTransport>) -> Self {
+        Self::with_ssrf_policy(transport, SsrfPolicy::default(), false)
+    }
+
+    /// Creates a new service with an explicit [`SsrfPolicy`] and optional plain-HTTP
+    /// override (for administrator-allowlisted on-premises collectors or localhost tests).
+    #[must_use]
+    pub fn with_ssrf_policy(
+        transport: Arc<dyn OtlpTransport>,
+        ssrf: SsrfPolicy,
+        allow_http: bool,
+    ) -> Self {
         Self {
             configs: Tracked::default(),
             tenants: Mutex::new(BTreeMap::new()),
             transport,
+            ssrf,
+            allow_http,
             service_instance_id: "palisade-server-01".to_owned(),
         }
     }
@@ -389,13 +433,26 @@ impl OtlpExportService {
     ///
     /// # Errors
     ///
-    /// Returns [`OtlpExportError::InvalidConfig`] if any config invariant fails.
+    /// Returns [`OtlpExportError::InvalidConfig`] or [`OtlpExportError::InvalidEndpoint`]
+    /// if any config invariant or SSRF policy check fails.
     pub fn set_config(
         &self,
         tenant_id: &str,
         config: OtlpExporterConfig,
     ) -> Result<OtlpExporterConfig, OtlpExportError> {
-        config.validate().map_err(OtlpExportError::InvalidConfig)?;
+        config
+            .validate_parameters()
+            .map_err(OtlpExportError::InvalidConfig)?;
+        if config.endpoint.contains('?') || config.endpoint.contains('#') {
+            return Err(OtlpExportError::InvalidConfig(
+                OtlpConfigError::InvalidEndpoint(
+                    "endpoint must not contain query strings or fragments",
+                ),
+            ));
+        }
+        self.ssrf
+            .validate_url(&config.endpoint, self.allow_http)
+            .map_err(|e| OtlpExportError::InvalidEndpoint(e.to_string()))?;
         lock_tracked(&self.configs).insert(tenant_id.to_owned(), config.clone());
         let mut guard = self
             .tenants
@@ -580,8 +637,10 @@ impl OtlpExportService {
     ///
     /// # Errors
     ///
-    /// Returns [`OtlpExportError`] if not configured, server mode is disabled, or
-    /// collector delivery fails (re-queuing unsent items on retryable transport failure).
+    /// Returns [`OtlpExportError`] if not configured, server mode is disabled,
+    /// another flush is already in progress for `tenant_id`, or collector
+    /// delivery fails (re-queuing unsent items within queue bounds on retryable
+    /// transport failure).
     pub async fn flush(
         &self,
         tenant_id: &str,
@@ -593,23 +652,50 @@ impl OtlpExportService {
         if !cfg.mode.includes_server() {
             return Err(OtlpExportError::ServerModeDisabled);
         }
-        let (events_to_send, spans_to_send, metrics_to_send) = {
+        let _guard = self.try_claim_manual_flush(tenant_id)?;
+        self.flush_claimed(tenant_id, &cfg, now_unix_micros, None)
+            .await
+    }
+
+    fn try_claim_manual_flush(&self, tenant_id: &str) -> Result<FlushGuard<'_>, OtlpExportError> {
+        let mut guard = self
+            .tenants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.entry(tenant_id.to_owned()).or_default();
+        if state.flushing {
+            return Err(OtlpExportError::FlushInProgress);
+        }
+        state.flushing = true;
+        Ok(FlushGuard {
+            service: self,
+            tenant_id: tenant_id.to_owned(),
+        })
+    }
+
+    async fn flush_claimed(
+        &self,
+        tenant_id: &str,
+        cfg: &OtlpExporterConfig,
+        now_unix_micros: i64,
+        max_batches: Option<usize>,
+    ) -> Result<FlushReport, OtlpExportError> {
+        let now_ns = micros_to_nanos(now_unix_micros);
+        let now_ms = now_unix_micros.div_euclid(1_000);
+        let initial_events = {
             let mut guard = self
                 .tenants
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let state = guard.entry(tenant_id.to_owned()).or_default();
-            let events: Vec<Event> = state.pending_events.drain(..).collect();
-            let spans: Vec<Span> = state.pending_spans.drain(..).collect();
-            let metrics = state.pending_metrics.take();
-            (events, spans, metrics)
+            state.last_flush_attempt_unix_ms = Some(now_ms);
+            state.pending_events.len()
         };
-
-        let now_ns = micros_to_nanos(now_unix_micros);
-        let now_ms = now_unix_micros.div_euclid(1_000);
         let mut report = FlushReport::default();
 
-        // 1. Flush logs in batches up to `cfg.batch_max_size`.
+        // 1. Flush logs per batch up to `cfg.batch_max_size`, draining only one
+        //    batch at a time so metrics, spans, and later batches are never lost
+        //    on error or cancellation.
         let log_opts = LogMapperOptions {
             service_name: "palisade-server".to_owned(),
             service_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -617,16 +703,35 @@ impl OtlpExportService {
             body_format: LogBodyFormat::CanonicalJson,
         };
         let chunk_size = cfg.batch_max_size.max(1);
-        let mut idx = 0usize;
-        while idx < events_to_send.len() {
-            let end = idx.saturating_add(chunk_size).min(events_to_send.len());
-            let slice = &events_to_send[idx..end];
-            let export_req = events_to_export_request(slice, Some(now_ns), &log_opts);
+        let mut remaining_event_budget = initial_events;
+        let mut log_batches_attempted = 0usize;
+        while remaining_event_budget > 0
+            && max_batches.is_none_or(|cap| log_batches_attempted < cap)
+        {
+            let take = chunk_size.min(remaining_event_budget);
+            let batch: Vec<Event> = {
+                let mut guard = self
+                    .tenants
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(st) = guard.get_mut(tenant_id) else {
+                    break;
+                };
+                let n = take.min(st.pending_events.len());
+                st.pending_events.drain(..n).collect()
+            };
+            if batch.is_empty() {
+                break;
+            }
+            remaining_event_budget = remaining_event_budget.saturating_sub(batch.len());
+            log_batches_attempted = log_batches_attempted.saturating_add(1);
+
+            let export_req = events_to_export_request(&batch, Some(now_ns), &log_opts);
             let delivery = build_delivery(
                 tenant_id,
                 OtlpSignal::Logs,
-                &cfg,
-                slice.len(),
+                cfg,
+                batch.len(),
                 || {
                     export_req
                         .to_otlp_json()
@@ -636,7 +741,6 @@ impl OtlpExportService {
                 || export_req.to_otlp_protobuf(),
             )?;
             if let Err(err) = self.transport.send(delivery).await {
-                // Re-queue unsent events (and any spans/metrics not sent yet) if retryable.
                 let mut guard = self
                     .tenants
                     .lock()
@@ -645,20 +749,12 @@ impl OtlpExportService {
                     st.batches_failed = st.batches_failed.saturating_add(1);
                     st.last_error = Some(err.detail.clone());
                     if err.retryable {
-                        for ev in events_to_send[idx..].iter().rev() {
-                            st.pending_events.push_front(ev.clone());
-                        }
-                        for sp in spans_to_send.iter().rev() {
-                            st.pending_spans.push_front(sp.clone());
-                        }
-                        if st.pending_metrics.is_none() {
-                            st.pending_metrics = metrics_to_send;
-                        }
+                        requeue_events_bounded(st, &batch);
                     }
                 }
                 return Err(OtlpExportError::Transport(err));
             }
-            report.events_exported = report.events_exported.saturating_add(slice.len());
+            report.events_exported = report.events_exported.saturating_add(batch.len());
             report.log_batches_sent = report.log_batches_sent.saturating_add(1);
             {
                 let mut guard = self
@@ -669,22 +765,30 @@ impl OtlpExportService {
                     st.batches_sent = st.batches_sent.saturating_add(1);
                     st.events_exported = st
                         .events_exported
-                        .saturating_add(u64::try_from(slice.len()).unwrap_or(u64::MAX));
+                        .saturating_add(u64::try_from(batch.len()).unwrap_or(u64::MAX));
                     st.last_export_unix_ms = Some(now_ms);
                     st.last_error = None;
                 }
             }
-            idx = end;
         }
 
-        // 2. Flush pending metrics snapshot if present.
+        // 2. Drain and flush pending metrics snapshot only right before sending.
+        let metrics_to_send = {
+            let mut guard = self
+                .tenants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .get_mut(tenant_id)
+                .and_then(|st| st.pending_metrics.take())
+        };
         if let Some(snap) = metrics_to_send {
             let resource_ctx = self.resource_context(tenant_id);
             let m_req = build_server_metrics_request(&resource_ctx, &snap, now_ns, now_ns);
             let delivery = build_delivery(
                 tenant_id,
                 OtlpSignal::Metrics,
-                &cfg,
+                cfg,
                 m_req.metric_count(),
                 || {
                     m_req
@@ -702,13 +806,8 @@ impl OtlpExportService {
                 if let Some(st) = guard.get_mut(tenant_id) {
                     st.batches_failed = st.batches_failed.saturating_add(1);
                     st.last_error = Some(err.detail.clone());
-                    if err.retryable {
-                        if st.pending_metrics.is_none() {
-                            st.pending_metrics = Some(snap);
-                        }
-                        for sp in spans_to_send.iter().rev() {
-                            st.pending_spans.push_front(sp.clone());
-                        }
+                    if err.retryable && st.pending_metrics.is_none() {
+                        st.pending_metrics = Some(snap);
                     }
                 }
                 return Err(OtlpExportError::Transport(err));
@@ -726,15 +825,44 @@ impl OtlpExportService {
             }
         }
 
-        // 3. Flush pending trace spans if present.
-        if !spans_to_send.is_empty() {
+        // 3. Drain and flush pending trace spans in `batch_max_size` chunks.
+        let initial_spans = {
+            let guard = self
+                .tenants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(tenant_id).map_or(0, |st| st.pending_spans.len())
+        };
+        let mut remaining_span_budget = initial_spans;
+        let mut span_batches_attempted = 0usize;
+        while remaining_span_budget > 0
+            && max_batches.is_none_or(|cap| span_batches_attempted < cap)
+        {
+            let take = chunk_size.min(remaining_span_budget);
+            let batch: Vec<Span> = {
+                let mut guard = self
+                    .tenants
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(st) = guard.get_mut(tenant_id) else {
+                    break;
+                };
+                let n = take.min(st.pending_spans.len());
+                st.pending_spans.drain(..n).collect()
+            };
+            if batch.is_empty() {
+                break;
+            }
+            remaining_span_budget = remaining_span_budget.saturating_sub(batch.len());
+            span_batches_attempted = span_batches_attempted.saturating_add(1);
+
             let resource_ctx = self.resource_context(tenant_id);
-            let span_count = spans_to_send.len();
-            let t_req = ExportTraceServiceRequest::from_spans(&resource_ctx, spans_to_send.clone());
+            let span_count = batch.len();
+            let t_req = ExportTraceServiceRequest::from_spans(&resource_ctx, batch.clone());
             let delivery = build_delivery(
                 tenant_id,
                 OtlpSignal::Traces,
-                &cfg,
+                cfg,
                 span_count,
                 || {
                     t_req
@@ -753,14 +881,12 @@ impl OtlpExportService {
                     st.batches_failed = st.batches_failed.saturating_add(1);
                     st.last_error = Some(err.detail.clone());
                     if err.retryable {
-                        for sp in spans_to_send.iter().rev() {
-                            st.pending_spans.push_front(sp.clone());
-                        }
+                        requeue_spans_bounded(st, &batch);
                     }
                 }
                 return Err(OtlpExportError::Transport(err));
             }
-            report.spans_exported = span_count;
+            report.spans_exported = report.spans_exported.saturating_add(span_count);
             let mut guard = self
                 .tenants
                 .lock()
@@ -788,6 +914,108 @@ impl OtlpExportService {
         Ok(report)
     }
 
+    /// Flushes every server-mode tenant whose pending queue has reached
+    /// `batch_max_size` (while healthy) or whose `batch_flush_secs` interval
+    /// has elapsed since the previous flush attempt.
+    ///
+    /// Runs due tenants with bounded concurrency ([`MAX_CONCURRENT_TENANT_FLUSHES`])
+    /// and bounded batches per tick ([`MAX_BATCHES_PER_TICK`]) so one slow
+    /// collector cannot starve other tenants. Never holds any lock across `.await`.
+    pub async fn flush_due(
+        self: &Arc<Self>,
+        now_unix_micros: i64,
+    ) -> BTreeMap<String, Result<FlushReport, OtlpExportError>> {
+        let candidates: Vec<(String, OtlpExporterConfig)> = {
+            let configs = lock_tracked(&self.configs);
+            configs
+                .iter()
+                .filter(|(_, cfg)| cfg.mode.includes_server())
+                .map(|(tenant_id, cfg)| (tenant_id.clone(), cfg.clone()))
+                .collect()
+        };
+
+        let now_ms = now_unix_micros.div_euclid(1_000);
+        let mut outcomes = BTreeMap::new();
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for (tenant_id, cfg) in candidates {
+            let Some(guard) = self.try_claim_due_flush(
+                &tenant_id,
+                cfg.batch_max_size,
+                cfg.batch_flush_secs,
+                now_ms,
+            ) else {
+                continue;
+            };
+            while join_set.len() >= MAX_CONCURRENT_TENANT_FLUSHES {
+                if let Some(Ok((tid, res))) = join_set.join_next().await {
+                    outcomes.insert(tid, res);
+                }
+            }
+            let svc = Arc::clone(self);
+            join_set.spawn(async move {
+                let _guard = guard;
+                let res = svc
+                    .flush_claimed(
+                        &tenant_id,
+                        &cfg,
+                        now_unix_micros,
+                        Some(MAX_BATCHES_PER_TICK),
+                    )
+                    .await;
+                (tenant_id, res)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((tid, res)) = joined {
+                outcomes.insert(tid, res);
+            }
+        }
+        outcomes
+    }
+
+    fn try_claim_due_flush(
+        self: &Arc<Self>,
+        tenant_id: &str,
+        batch_max_size: usize,
+        batch_flush_secs: u64,
+        now_ms: i64,
+    ) -> Option<OwnedFlushGuard> {
+        let mut guard = self
+            .tenants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.get_mut(tenant_id)?;
+        if state.flushing {
+            return None;
+        }
+        let has_pending = !state.pending_events.is_empty()
+            || !state.pending_spans.is_empty()
+            || state.pending_metrics.is_some();
+        if !has_pending {
+            return None;
+        }
+        let threshold = batch_max_size.max(1);
+        let batch_ready = state.last_error.is_none()
+            && (state.pending_events.len() >= threshold || state.pending_spans.len() >= threshold);
+        let interval_ms = i64::try_from(batch_flush_secs)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000);
+        let interval_elapsed = match state.last_flush_attempt_unix_ms {
+            None => true,
+            Some(last_ms) => now_ms.saturating_sub(last_ms) >= interval_ms,
+        };
+        if !batch_ready && !interval_elapsed {
+            return None;
+        }
+        state.flushing = true;
+        Some(OwnedFlushGuard {
+            service: Arc::clone(self),
+            tenant_id: tenant_id.to_owned(),
+        })
+    }
+
     fn resource_context(&self, tenant_id: &str) -> OtlpResourceContext {
         OtlpResourceContext {
             service_name: "palisade-server".to_owned(),
@@ -798,6 +1026,116 @@ impl OtlpExportService {
             os_type: None,
             host_arch: None,
             tenant_id: Some(tenant_id.to_owned()),
+        }
+    }
+}
+
+fn requeue_events_bounded(st: &mut TenantOtlpState, batch: &[Event]) {
+    let avail = MAX_PENDING_EVENTS_PER_TENANT.saturating_sub(st.pending_events.len());
+    let dropped = batch.len().saturating_sub(avail);
+    if dropped > 0 {
+        st.events_dropped = st
+            .events_dropped
+            .saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
+    }
+    for ev in batch[dropped..].iter().rev() {
+        st.pending_events.push_front(ev.clone());
+    }
+}
+
+fn requeue_spans_bounded(st: &mut TenantOtlpState, batch: &[Span]) {
+    let avail = MAX_PENDING_SPANS_PER_TENANT.saturating_sub(st.pending_spans.len());
+    let dropped = batch.len().saturating_sub(avail);
+    for sp in batch[dropped..].iter().rev() {
+        st.pending_spans.push_front(sp.clone());
+    }
+}
+
+struct FlushGuard<'a> {
+    service: &'a OtlpExportService,
+    tenant_id: String,
+}
+
+impl Drop for FlushGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .service
+            .tenants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.get_mut(&self.tenant_id) {
+            state.flushing = false;
+        }
+    }
+}
+
+struct OwnedFlushGuard {
+    service: Arc<OtlpExportService>,
+    tenant_id: String,
+}
+
+impl Drop for OwnedFlushGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .service
+            .tenants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.get_mut(&self.tenant_id) {
+            state.flushing = false;
+        }
+    }
+}
+
+/// Runs the periodic background OTLP flush worker until `shutdown` signals `true`
+/// or its sender is dropped.
+///
+/// On each `tick`, flushes every tenant whose server-mode queue is due according
+/// to its configured `batch_max_size` and `batch_flush_secs`, observing shutdown
+/// cancellation promptly even if a collector is stalled mid-flush. Never holds
+/// any lock across `.await`.
+pub async fn run_flush_worker(
+    service: Arc<OtlpExportService>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    tick: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut timer = tokio::time::interval(tick.max(Duration::from_millis(10)));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = timer.tick() => {
+                let now_micros = clock.now().unix_micros();
+                let flush_fut = service.flush_due(now_micros);
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    results = flush_fut => {
+                        for (tenant_id, outcome) in results {
+                            if let Err(err) = outcome {
+                                tracing::warn!(
+                                    tenant_id = %tenant_id,
+                                    error = %err,
+                                    "periodic OTLP flush failed"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -316,7 +316,11 @@ impl MgmtState {
             policy_lint: Arc::new(crate::policy_lint::PolicyLintStore::default()),
             policy_sim: Arc::new(crate::policy_sim::SimulationStore::default()),
             gitops: Arc::new(crate::gitops::GitOpsService::default()),
-            otlp_export: Arc::new(crate::otlp_export::OtlpExportService::default()),
+            otlp_export: if argon2_params.memory_kib <= 1024 {
+                Arc::new(crate::otlp_export::OtlpExportService::default())
+            } else {
+                Arc::new(crate::otlp_export::OtlpExportService::production())
+            },
         }
     }
 
