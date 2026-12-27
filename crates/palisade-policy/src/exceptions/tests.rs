@@ -233,6 +233,7 @@ fn blocklist_kinds_suppressed_relaxations_scopes_narrowing_and_screened_typestat
         BlocklistExemptionError::ExpiryNotAfterApproval,
         BlocklistExemptionError::ExpiryExceeds365Days,
         BlocklistExemptionError::InvalidSha256Narrowing,
+        BlocklistExemptionError::InvalidPathPrefixNarrowing,
     ] {
         assert!(!format!("{err}").is_empty());
     }
@@ -786,15 +787,17 @@ fn exclusions_all_validation_matching_and_display_paths() {
     assert_eq!(susp.relaxation_id(), "susp-1");
     assert_eq!(susp.exception_kind(), ExceptionKind::PolicySuspension);
     assert_eq!(susp.risk_rating(), RiskLevel::High);
-    assert!(susp.would_relax(&subj, t0));
+    // Unactivated (active_until == None) must fail closed.
+    assert!(!susp.would_relax(&subj, t0));
     susp.active_until = Some(Timestamp(t0.0 + 60));
     assert!(susp.would_relax(&subj, t0));
     assert!(!susp.would_relax(&subj, Timestamp(t0.0 + 60)));
-    susp.active_until = None;
-    // Group SID match:
+    // Group SID match requires active_until too:
     susp.principals = vec!["S-1-5-32-544".to_owned()];
     assert!(susp.would_relax(&subj, t0));
     assert!(!susp.would_relax(&empty_subj, t0));
+    susp.active_until = None;
+    assert!(!susp.would_relax(&subj, t0));
 
     let mut bad_s = susp.clone();
     bad_s.id.clear();
@@ -1851,4 +1854,417 @@ fn exceptions_remaining_edge_branches() {
     assert!(crate::exceptions::windows::wildcard_fold_match(
         "abc**", "ABC"
     ));
+}
+
+#[test]
+fn w4_1_hardening_suspensions_matchers_exclusions_and_blocklist_screening() {
+    let t0 = ts("2026-06-01T12:00:00Z");
+    let vars = PathVariables::default();
+    let mut ctx = sample_context();
+    ctx.process.parent.path = Some(r"C:\IDE\studio.exe".to_owned());
+    ctx.process.parent.publisher = Some("Trusted Vendor".to_owned());
+
+    // 1. ProcessMatcher::PathAndSigner binds path and verified signer to the SAME binary.
+    let unsigned_target_facts = ObjectFacts::new()
+        .with_path(PathFact::new(
+            r"C:\Tools\unsigned.exe",
+            &VolumeMap::default(),
+        ))
+        .with_signers(Vec::new());
+    let unsigned_target = Subject {
+        object_type: ObjectType::Executable,
+        facts: &unsigned_target_facts,
+        variables: &vars,
+        context: &ctx,
+    };
+    let matcher = ProcessMatcher::PathAndSigner {
+        path: r"C:\Tools\*".to_owned(),
+        publisher: "Trusted Vendor".to_owned(),
+    };
+    // Must NOT combine target path (C:\Tools\unsigned.exe) with parent publisher ("Trusted Vendor").
+    assert!(!matcher.matches(&unsigned_target));
+
+    let mut untrusted_signer =
+        SignerFact::new(SignerStatus::DigestMismatch, SignatureSource::Embedded);
+    untrusted_signer.publisher = Some("Trusted Vendor".to_owned());
+    let untrusted_target_facts = ObjectFacts::new()
+        .with_path(PathFact::new(
+            r"C:\Tools\tampered.exe",
+            &VolumeMap::default(),
+        ))
+        .with_signers(vec![untrusted_signer]);
+    let untrusted_target = Subject {
+        object_type: ObjectType::Executable,
+        facts: &untrusted_target_facts,
+        variables: &vars,
+        context: &ctx,
+    };
+    assert!(!matcher.matches(&untrusted_target));
+
+    // Parent-only fallback must NOT mix parent path with target signers when parent has no publisher.
+    let mut signer_only_facts = ObjectFacts::new();
+    let mut valid_signer = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
+    valid_signer.publisher = Some("Trusted Vendor".to_owned());
+    signer_only_facts = signer_only_facts.with_signers(vec![valid_signer]);
+    let mut unsigned_parent_ctx = ctx.clone();
+    unsigned_parent_ctx.process.parent.publisher = None;
+    let mixed_parent_subj = Subject {
+        object_type: ObjectType::Executable,
+        facts: &signer_only_facts,
+        variables: &vars,
+        context: &unsigned_parent_ctx,
+    };
+    assert!(
+        !ProcessMatcher::PathAndSigner {
+            path: r"C:\IDE\*".to_owned(),
+            publisher: "Trusted Vendor".to_owned(),
+        }
+        .matches(&mixed_parent_subj)
+    );
+
+    // 2. ProcessExclusion::would_relax validates before relaxing.
+    let valid_facts = sample_facts();
+    let valid_subj = Subject {
+        object_type: ObjectType::Executable,
+        facts: &valid_facts,
+        variables: &vars,
+        context: &ctx,
+    };
+    let base_proc_ex = ProcessExclusion {
+        id: "pe-valid".to_owned(),
+        process: ProcessMatcher::PathAndSigner {
+            path: r"C:\Tools\*".to_owned(),
+            publisher: "Trusted Vendor".to_owned(),
+        },
+        file_path: None,
+        types: [ProcessExclusionType::ExecuteChildren]
+            .into_iter()
+            .collect(),
+        scope: RelaxationScope::default(),
+        expires_at: None,
+    };
+    assert!(base_proc_ex.would_relax(&valid_subj, t0));
+
+    let mut invalid_empty_id = base_proc_ex.clone();
+    invalid_empty_id.id = "  ".to_owned();
+    assert!(!invalid_empty_id.would_relax(&valid_subj, t0));
+
+    let mut invalid_empty_types = base_proc_ex.clone();
+    invalid_empty_types.types.clear();
+    assert!(!invalid_empty_types.would_relax(&valid_subj, t0));
+
+    let mut invalid_empty_pub = base_proc_ex.clone();
+    invalid_empty_pub.process = ProcessMatcher::PathAndSigner {
+        path: r"C:\Tools\*".to_owned(),
+        publisher: " ".to_owned(),
+    };
+    assert!(!invalid_empty_pub.would_relax(&valid_subj, t0));
+
+    let mut valid_name_only = base_proc_ex;
+    valid_name_only.process = ProcessMatcher::NameOnly("builder.exe".to_owned());
+    assert!(valid_name_only.would_relax(&valid_subj, t0));
+
+    // 3. PathExclusion::would_relax enforces runtime path.user_writable == Some(true).
+    let mut writable_path = PathFact::new(r"C:\Tools\builder.exe", &VolumeMap::default());
+    writable_path.user_writable = Some(true);
+    let writable_facts = ObjectFacts::new().with_path(writable_path);
+    let writable_subj = Subject {
+        object_type: ObjectType::Executable,
+        facts: &writable_facts,
+        variables: &vars,
+        context: &ctx,
+    };
+
+    let mut readonly_path = PathFact::new(r"C:\Tools\builder.exe", &VolumeMap::default());
+    readonly_path.user_writable = Some(false);
+    let readonly_facts = ObjectFacts::new().with_path(readonly_path);
+    let readonly_subj = Subject {
+        object_type: ObjectType::Executable,
+        facts: &readonly_facts,
+        variables: &vars,
+        context: &ctx,
+    };
+
+    let mut path_ex = PathExclusion {
+        id: "px-runtime-acl".to_owned(),
+        path: r"C:\Tools\*".to_owned(),
+        flags: [PathExclusionFlag::SkipExecuteEvaluation]
+            .into_iter()
+            .collect(),
+        user_writable: false,
+        critical_risk_acknowledged: false,
+        critical_approver: None,
+        scope: RelaxationScope::default(),
+        expires_at: None,
+    };
+    assert!(path_ex.validate().is_ok());
+    assert!(path_ex.would_relax(&readonly_subj, t0));
+    // Runtime user_writable == Some(true) without critical approval must fail closed!
+    assert!(!path_ex.would_relax(&writable_subj, t0));
+    path_ex.critical_risk_acknowledged = true;
+    assert!(!path_ex.would_relax(&writable_subj, t0));
+    path_ex.critical_approver = Some("ciso@example.org".to_owned());
+    assert!(path_ex.would_relax(&writable_subj, t0));
+
+    // 4. IdentityNarrowing path_prefix boundary & blank rejection in validate() and matches().
+    let app_evil_facts = ObjectFacts::new().with_path(PathFact::new(
+        r"C:\Program Files\AppEvil\x.exe",
+        &VolumeMap::default(),
+    ));
+    let app_evil_subj = Subject {
+        object_type: ObjectType::Executable,
+        facts: &app_evil_facts,
+        variables: &vars,
+        context: &ctx,
+    };
+    let app_ok_facts = ObjectFacts::new().with_path(PathFact::new(
+        r"C:\Program Files\App\tool.exe",
+        &VolumeMap::default(),
+    ));
+    let app_ok_subj = Subject {
+        object_type: ObjectType::Executable,
+        facts: &app_ok_facts,
+        variables: &vars,
+        context: &ctx,
+    };
+    let app_exact_facts = ObjectFacts::new().with_path(PathFact::new(
+        r"C:\Program Files\App",
+        &VolumeMap::default(),
+    ));
+    let app_exact_subj = Subject {
+        object_type: ObjectType::Executable,
+        facts: &app_exact_facts,
+        variables: &vars,
+        context: &ctx,
+    };
+
+    for prefix in [r"C:\Program Files\App", r"C:\Program Files\App\"] {
+        let narrow = IdentityNarrowing {
+            path_prefix: Some(prefix.to_owned()),
+            ..IdentityNarrowing::default()
+        };
+        assert!(narrow.matches(&app_ok_subj), "{prefix}");
+        assert!(narrow.matches(&app_exact_subj), "{prefix}");
+        assert!(!narrow.matches(&app_evil_subj), "{prefix}");
+    }
+    assert!(
+        IdentityNarrowing {
+            path_prefix: Some(r"C:\".to_owned()),
+            ..IdentityNarrowing::default()
+        }
+        .matches(&app_ok_subj)
+    );
+    for blank in ["", "   ", r"\", r"\\"] {
+        let narrow = IdentityNarrowing {
+            path_prefix: Some(blank.to_owned()),
+            ..IdentityNarrowing::default()
+        };
+        assert!(!narrow.matches(&app_ok_subj), "{blank:?}");
+        let blx = BlocklistExemption {
+            id: "blx-blank".to_owned(),
+            entry_ref: BlocklistEntryRef {
+                rule_set_id: set_id(1),
+                rule_id: rule_id(1),
+            },
+            scope: ExemptionScope::Targeted {
+                endpoints: vec!["WKSTN-01".to_owned()],
+                device_groups: Vec::new(),
+                users: Vec::new(),
+            },
+            identity_narrowing: Some(narrow),
+            register_id: "reg-1".to_owned(),
+            justification: "test".to_owned(),
+            approval: TwoPersonApproval {
+                first_approver: "alice".to_owned(),
+                second_approver: "bob".to_owned(),
+                approved_at: t0,
+            },
+            created_at: t0,
+            expires_at: t0.plus_days(10).unwrap(),
+        };
+        assert_eq!(
+            blx.validate(),
+            Err(BlocklistExemptionError::InvalidPathPrefixNarrowing),
+            "{blank:?}"
+        );
+    }
+
+    // 5. ScreenedDecision::screen_blocklist screens ALL matching mandatory hits
+    //    without misclassifying non-mandatory overridden Allow rules as mandatory hits.
+    let single_plus_allow_doc = PolicyDocument::from_json(
+        &serde_json::json!({
+            "schema_version": "1.0.0",
+            "policy": {
+                "id": "01936b2e-8c4a-7001-9f21-000000000008",
+                "name": "Single Mandatory Plus Allow",
+                "revision": 1,
+                "mode": "enforce",
+                "rule_sets": [set_id(10).to_string(), set_id(12).to_string()]
+            },
+            "rule_sets": [
+                {
+                    "id": set_id(10).to_string(),
+                    "name": "BL-1",
+                    "kind": "blocklist",
+                    "mandatory": true,
+                    "rules": [{
+                        "id": rule_id(10).to_string(),
+                        "name": "Deny hash",
+                        "object_types": ["executable"],
+                        "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": ["a".repeat(64)]}},
+                        "action": {"type": "deny"}
+                    }]
+                },
+                {
+                    "id": set_id(12).to_string(),
+                    "name": "Allow-1",
+                    "kind": "allowlist",
+                    "mandatory": false,
+                    "rules": [{
+                        "id": rule_id(12).to_string(),
+                        "name": "Allow hash",
+                        "object_types": ["executable"],
+                        "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": ["a".repeat(64)]}},
+                        "action": {"type": "allow"}
+                    }]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let single_val = single_plus_allow_doc.validate().unwrap();
+    let single_eval = Evaluator::new(&single_val).unwrap();
+    let single_dec = single_eval.evaluate(&valid_subj, TraceId([6; 16]));
+    assert_eq!(single_dec.matched_rule().unwrap().rule_id, rule_id(10));
+    // Non-mandatory Allow A1 is in `overridden()` but NOT in `mandatory_overridden()`.
+    assert_eq!(single_dec.overridden().len(), 1);
+    assert_eq!(single_dec.overridden()[0].rule_id, rule_id(12));
+
+    let doc = PolicyDocument::from_json(
+        &serde_json::json!({
+            "schema_version": "1.0.0",
+            "policy": {
+                "id": "01936b2e-8c4a-7001-9f21-000000000009",
+                "name": "Dual Mandatory Plus Allow",
+                "revision": 1,
+                "mode": "enforce",
+                "rule_sets": [set_id(10).to_string(), set_id(11).to_string(), set_id(12).to_string()]
+            },
+            "rule_sets": [
+                {
+                    "id": set_id(10).to_string(),
+                    "name": "BL-1",
+                    "kind": "blocklist",
+                    "mandatory": true,
+                    "rules": [{
+                        "id": rule_id(10).to_string(),
+                        "name": "Deny hash",
+                        "object_types": ["executable"],
+                        "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": ["a".repeat(64)]}},
+                        "action": {"type": "deny"}
+                    }]
+                },
+                {
+                    "id": set_id(11).to_string(),
+                    "name": "BL-2",
+                    "kind": "blocklist",
+                    "mandatory": true,
+                    "rules": [{
+                        "id": rule_id(11).to_string(),
+                        "name": "Deny path",
+                        "object_types": ["executable"],
+                        "match": {"criterion": {"field": "path.file_name", "operator": "equals", "values": ["builder.exe"]}},
+                        "action": {"type": "deny"}
+                    }]
+                },
+                {
+                    "id": set_id(12).to_string(),
+                    "name": "Allow-1",
+                    "kind": "allowlist",
+                    "mandatory": false,
+                    "rules": [{
+                        "id": rule_id(12).to_string(),
+                        "name": "Allow hash",
+                        "object_types": ["executable"],
+                        "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": ["a".repeat(64)]}},
+                        "action": {"type": "allow"}
+                    }]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let validated = doc.validate().unwrap();
+    let eval = Evaluator::new(&validated).unwrap();
+    let raw_dec = eval.evaluate(&valid_subj, TraceId([7; 16]));
+    assert_eq!(raw_dec.matched_rule().unwrap().rule_id, rule_id(10));
+    assert_eq!(raw_dec.overridden().len(), 2);
+
+    let mk_ex = |id: &str, rs: RuleSetId, r: RuleId| BlocklistExemption {
+        id: id.to_owned(),
+        entry_ref: BlocklistEntryRef {
+            rule_set_id: rs,
+            rule_id: r,
+        },
+        scope: ExemptionScope::Targeted {
+            endpoints: vec!["WKSTN-01".to_owned()],
+            device_groups: Vec::new(),
+            users: Vec::new(),
+        },
+        identity_narrowing: None,
+        register_id: format!("reg-{id}"),
+        justification: "Approved".to_owned(),
+        approval: TwoPersonApproval {
+            first_approver: "alice".to_owned(),
+            second_approver: "bob".to_owned(),
+            approved_at: t0,
+        },
+        created_at: t0,
+        expires_at: t0.plus_days(10).unwrap(),
+    };
+
+    let ex1 = mk_ex("blx-10", set_id(10), rule_id(10));
+    let ex2 = mk_ex("blx-11", set_id(11), rule_id(11));
+
+    // M1 + Allow A1: exempting M1 succeeds cleanly even though A1 is in `overridden()`.
+    let mut single_exempt = ScreenedDecision::unscreened(single_dec).screen_blocklist(
+        &valid_subj,
+        std::slice::from_ref(&ex1),
+        Some(t0.plus_days(1).unwrap()),
+    );
+    assert!(!single_exempt.is_blocklist_denied());
+    assert_eq!(single_exempt.applied_exemption(), Some("blx-10"));
+    assert_eq!(
+        single_exempt.apply_relaxation(&DefaultDetailRelaxation, &valid_subj, t0),
+        RelaxationOutcome::Applied
+    );
+
+    // M1 + M2 + Allow A1: exempting only M1 stays blocked by M2.
+    let mut partial = ScreenedDecision::unscreened(raw_dec.clone()).screen_blocklist(
+        &valid_subj,
+        std::slice::from_ref(&ex1),
+        Some(t0.plus_days(1).unwrap()),
+    );
+    assert!(partial.is_blocklist_denied());
+    assert_eq!(partial.blocked_by().unwrap().rule_id, rule_id(11));
+    assert!(partial.applied_exemption().is_none());
+    assert_eq!(
+        partial.apply_relaxation(&DefaultDetailRelaxation, &valid_subj, t0),
+        RelaxationOutcome::SuppressedByBlocklist
+    );
+
+    // M1 + M2 + Allow A1: exempting BOTH M1 and M2 allows relaxations to apply (A1 ignored).
+    let mut full = ScreenedDecision::unscreened(raw_dec).screen_blocklist(
+        &valid_subj,
+        &[ex1, ex2],
+        Some(t0.plus_days(1).unwrap()),
+    );
+    assert!(!full.is_blocklist_denied());
+    assert_eq!(full.applied_exemption(), Some("blx-10"));
+    assert_eq!(
+        full.apply_relaxation(&DefaultDetailRelaxation, &valid_subj, t0),
+        RelaxationOutcome::Applied
+    );
 }

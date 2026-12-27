@@ -259,7 +259,11 @@ impl CRule {
         {
             return false;
         }
-        if flow.protocol != ConnProtocol::Icmp {
+        if flow.protocol == ConnProtocol::Icmp {
+            if self.local_ports.is_some() || self.remote_ports.is_some() {
+                return false;
+            }
+        } else {
             let port_ok =
                 |set: &Option<PortSet>, p: u16| set.as_ref().is_none_or(|s| s.contains(p));
             if !port_ok(&self.local_ports, flow.local_port)
@@ -495,7 +499,7 @@ fn lint_rule(
         out.push(FwDiagnostic::warning(
             Some(i),
             "icmp_ports",
-            "ICMP has no ports; the port lists are ignored".to_owned(),
+            "ICMP has no ports; rules with port lists do not match ICMP".to_owned(),
         ));
     }
     if r.expires_at.is_some_and(|t| now >= t.0) {

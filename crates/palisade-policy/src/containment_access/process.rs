@@ -439,6 +439,7 @@ impl ProcessAccessSection {
             mask::PROCESS_DENIED_KEEPS
         };
         let mut granted = req.desired_access;
+        let mut allowed_bits = 0u32;
         let mut decided = false;
         for (i, rule) in self.rules.iter().enumerate() {
             if req.thread && !rule.include_threads {
@@ -447,18 +448,30 @@ impl ProcessAccessSection {
             if !rule.target_process_match.matches(&req.target_image, env) {
                 continue;
             }
+            let any_right = rule.rights.is_empty();
             let bits = rights_mask(&rule.rights, req.thread);
             match rule.action {
                 RuleAction::Allow => {
-                    if bits == 0 || req.desired_access & bits != 0 {
+                    if any_right {
+                        allowed_bits = u32::MAX;
                         d.matched = MatchedBy::Exception(i);
                         decided = true;
+                    } else {
+                        let matches_rule = (req.desired_access & bits != 0)
+                            || (rule.rights.contains(&ProcessRight::QueryLimitedOk)
+                                && req.desired_access & keeps != 0);
+                        if matches_rule {
+                            allowed_bits |= bits;
+                            if req.desired_access & !(allowed_bits | keeps) == 0 {
+                                d.matched = MatchedBy::Exception(i);
+                                decided = true;
+                            }
+                        }
                     }
                 }
                 RuleAction::Deny => {
-                    if req.desired_access & !keeps != 0
-                        && (bits == 0 || req.desired_access & bits != 0)
-                    {
+                    let unallowed = granted & !allowed_bits;
+                    if unallowed & !keeps != 0 && (any_right || unallowed & bits != 0) {
                         granted &= keeps;
                         d.matched = MatchedBy::Exception(i);
                         d.verdict = Verdict::Deny;
@@ -466,8 +479,9 @@ impl ProcessAccessSection {
                     }
                 }
                 RuleAction::Strip => {
-                    if req.desired_access & bits != 0 {
-                        granted &= !bits;
+                    let strip_bits = bits & !allowed_bits;
+                    if granted & strip_bits != 0 {
+                        granted &= !strip_bits;
                         d.matched = MatchedBy::Exception(i);
                         d.verdict = Verdict::Strip;
                         decided = true;
@@ -478,9 +492,8 @@ impl ProcessAccessSection {
                 break;
             }
         }
-        let allowed_by_rule = decided && d.verdict == Verdict::Allow;
-        if self.deny_injection && !req.target_is_descendant && !allowed_by_rule {
-            let bits = rights_mask(&INJECTION_RIGHTS, req.thread);
+        if self.deny_injection && !req.target_is_descendant {
+            let bits = rights_mask(&INJECTION_RIGHTS, req.thread) & !allowed_bits;
             if granted & bits != 0 {
                 granted &= !bits;
                 if d.verdict == Verdict::Allow {
@@ -690,5 +703,227 @@ mod tests {
             vec![ProcessRight::Terminate, ProcessRight::VmWrite]
         );
         assert_eq!(rights_mask(&INJECTION_RIGHTS, false), 0x002A);
+    }
+
+    #[test]
+    fn allow_rule_only_exempts_listed_rights_and_never_widens_zero_bit_lists() {
+        // 1. Allow [VmRead] must NOT exempt unlisted injection rights from deny_injection.
+        let s = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Allow,
+                target_process_match: TargetMatch::Image(vec!["helper.exe".to_owned()]),
+                rights: vec![ProcessRight::VmRead],
+                include_threads: true,
+            }],
+            deny_injection: true,
+        };
+        let d = s.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_TERMINATE,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Strip);
+        assert_eq!(d.matched, MatchedBy::DenyInjection);
+        assert_eq!(d.granted_access, Some(PROCESS_VM_READ | PROCESS_TERMINATE));
+
+        // 2. Allow [VmRead] followed by Deny [Terminate] / Strip [Terminate] still enforces later rules
+        //    on unlisted rights while preserving allowed VmRead against Strip.
+        let s_deny = ProcessAccessSection {
+            rules: vec![
+                ProcessAccessRule {
+                    action: RuleAction::Allow,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::VmRead],
+                    include_threads: false,
+                },
+                ProcessAccessRule {
+                    action: RuleAction::Deny,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::Terminate],
+                    include_threads: false,
+                },
+            ],
+            deny_injection: true,
+        };
+        let d = s_deny.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_VM_READ | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Deny);
+        assert_eq!(d.matched, MatchedBy::Exception(1));
+        assert_eq!(d.granted_access, Some(PROCESS_QUERY_LIMITED_INFORMATION));
+
+        let s_strip = ProcessAccessSection {
+            rules: vec![
+                ProcessAccessRule {
+                    action: RuleAction::Allow,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::VmRead],
+                    include_threads: false,
+                },
+                ProcessAccessRule {
+                    action: RuleAction::Strip,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::VmRead, ProcessRight::Terminate],
+                    include_threads: false,
+                },
+            ],
+            deny_injection: true,
+        };
+        let d = s_strip.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_TERMINATE,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Strip);
+        assert_eq!(d.matched, MatchedBy::Exception(1));
+        assert_eq!(d.granted_access, Some(PROCESS_VM_READ));
+
+        // 3. Allow [VmWrite] exempts VmWrite from deny_injection but still strips CreateThread.
+        let s_partial_inj = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Allow,
+                target_process_match: TargetMatch::Any,
+                rights: vec![ProcessRight::VmWrite],
+                include_threads: false,
+            }],
+            deny_injection: true,
+        };
+        let d = s_partial_inj.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_VM_WRITE | PROCESS_CREATE_THREAD,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Strip);
+        assert_eq!(d.matched, MatchedBy::DenyInjection);
+        assert_eq!(d.granted_access, Some(PROCESS_VM_WRITE));
+
+        // 4. Multiple Allow rules compose cleanly when together covering all requested bits.
+        let s_multi_allow = ProcessAccessSection {
+            rules: vec![
+                ProcessAccessRule {
+                    action: RuleAction::Allow,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::VmRead],
+                    include_threads: false,
+                },
+                ProcessAccessRule {
+                    action: RuleAction::Allow,
+                    target_process_match: TargetMatch::Any,
+                    rights: vec![ProcessRight::VmWrite],
+                    include_threads: false,
+                },
+            ],
+            deny_injection: true,
+        };
+        let d = s_multi_allow.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_LIMITED_INFORMATION,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Allow);
+        assert_eq!(d.matched, MatchedBy::Exception(1));
+
+        // 5. Explicit empty `rights: vec![]` Allow remains an intentional wildcard.
+        let s_wild_allow = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Allow,
+                target_process_match: TargetMatch::Image(vec!["debugger.exe".to_owned()]),
+                rights: Vec::new(),
+                include_threads: true,
+            }],
+            deny_injection: true,
+        };
+        let d = s_wild_allow.evaluate(
+            &open(
+                r"C:\Apps\debugger.exe",
+                PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_TERMINATE,
+            ),
+            &env(),
+        );
+        assert_eq!(d.verdict, Verdict::Allow);
+        assert_eq!(d.matched, MatchedBy::Exception(0));
+
+        // 6. Non-empty `rights` mapping to `bits == 0` (QueryLimitedOk, or VmRead on thread)
+        //    must NOT act as an ALL_ACCESS wildcard for Allow or Deny.
+        let s_qlo_allow = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Allow,
+                target_process_match: TargetMatch::Any,
+                rights: vec![ProcessRight::QueryLimitedOk],
+                include_threads: false,
+            }],
+            deny_injection: true,
+        };
+        let d_qlo_only = s_qlo_allow.evaluate(
+            &open(r"C:\Apps\helper.exe", PROCESS_QUERY_LIMITED_INFORMATION),
+            &env(),
+        );
+        assert_eq!(d_qlo_only.verdict, Verdict::Allow);
+        assert_eq!(d_qlo_only.matched, MatchedBy::Exception(0));
+
+        let d_qlo_inj = s_qlo_allow.evaluate(
+            &open(
+                r"C:\Apps\helper.exe",
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_WRITE,
+            ),
+            &env(),
+        );
+        assert_eq!(d_qlo_inj.verdict, Verdict::Strip);
+        assert_eq!(d_qlo_inj.matched, MatchedBy::DenyInjection);
+        assert_eq!(
+            d_qlo_inj.granted_access,
+            Some(PROCESS_QUERY_LIMITED_INFORMATION)
+        );
+
+        let mut thread_req = open(r"C:\Apps\helper.exe", THREAD_SET_CONTEXT);
+        thread_req.thread = true;
+        let d_thread_allow = s.evaluate(&thread_req, &env());
+        assert_eq!(d_thread_allow.verdict, Verdict::Strip);
+        assert_eq!(d_thread_allow.matched, MatchedBy::DenyInjection);
+        assert_eq!(d_thread_allow.granted_access, Some(0));
+
+        let s_thread_deny = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Deny,
+                target_process_match: TargetMatch::Any,
+                rights: vec![ProcessRight::VmRead],
+                include_threads: true,
+            }],
+            deny_injection: false,
+        };
+        let mut thread_term = open(r"C:\Apps\helper.exe", THREAD_TERMINATE);
+        thread_term.thread = true;
+        assert_eq!(
+            s_thread_deny.evaluate(&thread_term, &env()).verdict,
+            Verdict::Allow
+        );
+
+        let s_qlo_deny = ProcessAccessSection {
+            rules: vec![ProcessAccessRule {
+                action: RuleAction::Deny,
+                target_process_match: TargetMatch::Any,
+                rights: vec![ProcessRight::QueryLimitedOk],
+                include_threads: false,
+            }],
+            deny_injection: false,
+        };
+        assert_eq!(
+            s_qlo_deny
+                .evaluate(&open(r"C:\Apps\helper.exe", PROCESS_TERMINATE), &env())
+                .verdict,
+            Verdict::Allow
+        );
     }
 }

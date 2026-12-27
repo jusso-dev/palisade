@@ -682,11 +682,16 @@ impl CompiledWebPolicy {
             let mut matched_category = None;
             let specificity = match &compiled.matcher {
                 Matcher::Host(p) => p.matches(url, host_only, restricts),
-                Matcher::Regex(re) => (!host_only && re.is_match(url.to_string().as_str()))
-                    .then_some(Specificity {
-                        class: CLASS_REGEX,
-                        ..Specificity::default()
-                    }),
+                Matcher::Regex(re) => (!host_only
+                    && (re.is_match(url.to_string().as_str())
+                        || (restricts
+                            && url.merged_paths().any(|p| {
+                                p != url.path() && re.is_match(&render_url_with_path(url, &p))
+                            }))))
+                .then_some(Specificity {
+                    class: CLASS_REGEX,
+                    ..Specificity::default()
+                }),
                 Matcher::Ip(ip) => ip_candidates(url, request.resolved)
                     .any(|c| c == *ip)
                     .then_some(Specificity {
@@ -882,6 +887,21 @@ fn user_in(users: &[String], request: &WebRequest<'_>) -> Option<bool> {
         }
     });
     (!undecided).then_some(false)
+}
+
+fn render_url_with_path(url: &ParsedUrl, path: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = format!("{}://{}", url.scheme(), url.host());
+    if let Some(port) = url.port() {
+        let _ = write!(out, ":{port}");
+    }
+    out.push_str(path);
+    if let Some(q) = url.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
 }
 
 fn ip_candidates<'a>(

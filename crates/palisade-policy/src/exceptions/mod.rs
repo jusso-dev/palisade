@@ -187,22 +187,32 @@ impl ProcessMatcher {
                 path: pat,
                 publisher,
             } => {
-                let path_ok = path.is_some_and(|p| windows::wildcard_fold_match(pat, p));
-                let signer_ok = subject.facts.signers.as_deref().is_some_and(|signers| {
-                    signers.iter().any(|s| {
-                        s.status.is_trusted()
-                            && s.publisher
-                                .as_deref()
-                                .is_some_and(|pub_name| pub_name.eq_ignore_ascii_case(publisher))
-                    })
-                }) || subject
-                    .context
-                    .process
-                    .parent
-                    .publisher
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(publisher));
-                path_ok && signer_ok
+                if let Some(target_path) = subject.facts.path.as_ref() {
+                    windows::wildcard_fold_match(pat, target_path.path.as_str())
+                        && subject.facts.signers.as_deref().is_some_and(|signers| {
+                            signers.iter().any(|s| {
+                                s.status.is_trusted()
+                                    && s.publisher.as_deref().is_some_and(|pub_name| {
+                                        pub_name.eq_ignore_ascii_case(publisher)
+                                    })
+                            })
+                        })
+                } else {
+                    subject
+                        .context
+                        .process
+                        .parent
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| windows::wildcard_fold_match(pat, p))
+                        && subject
+                            .context
+                            .process
+                            .parent
+                            .publisher
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(publisher))
+                }
             }
             Self::PathOnly(pat) => path.is_some_and(|p| windows::wildcard_fold_match(pat, p)),
             Self::NameOnly(want) => name.is_some_and(|n| {
@@ -319,6 +329,9 @@ impl Relaxation for ProcessExclusion {
     }
 
     fn would_relax(&self, subject: &Subject<'_>, now: Timestamp) -> bool {
+        if self.validate(false).is_err() {
+            return false;
+        }
         if self.expires_at.is_some_and(|exp| now.0 >= exp.0) {
             return false;
         }
@@ -437,6 +450,14 @@ impl PathExclusion {
             .unwrap_or(RiskLevel::Low)
     }
 
+    fn has_critical_approval(&self) -> bool {
+        self.critical_risk_acknowledged
+            && self
+                .critical_approver
+                .as_deref()
+                .is_some_and(|a| !a.trim().is_empty())
+    }
+
     /// Validates this path exclusion, enforcing the `#124` `user_writable` ACL
     /// rejection gate unless critical risk is acknowledged and signed off by an
     /// `exception.critical` approver.
@@ -460,14 +481,8 @@ impl PathExclusion {
         }
         let needs_critical =
             self.user_writable || self.flags.contains(&PathExclusionFlag::DetachVolume);
-        if needs_critical {
-            let has_approver = self
-                .critical_approver
-                .as_deref()
-                .is_some_and(|a| !a.trim().is_empty());
-            if !self.critical_risk_acknowledged || !has_approver {
-                return Err(ExclusionError::CriticalApprovalRequired);
-            }
+        if needs_critical && !self.has_critical_approval() {
+            return Err(ExclusionError::CriticalApprovalRequired);
         }
         Ok(())
     }
@@ -492,11 +507,13 @@ impl Relaxation for PathExclusion {
         if !self.scope.matches(subject) {
             return false;
         }
-        subject
-            .facts
-            .path
-            .as_ref()
-            .is_some_and(|p| windows::wildcard_fold_match(&self.path, p.path.as_str()))
+        let Some(path_fact) = subject.facts.path.as_ref() else {
+            return false;
+        };
+        if path_fact.user_writable == Some(true) && !self.has_critical_approval() {
+            return false;
+        }
+        windows::wildcard_fold_match(&self.path, path_fact.path.as_str())
     }
 }
 
@@ -739,7 +756,10 @@ impl Relaxation for PolicySuspension {
         if self.validate().is_err() {
             return false;
         }
-        if self.active_until.is_some_and(|until| now.0 >= until.0) {
+        let Some(until) = self.active_until else {
+            return false;
+        };
+        if now.0 >= until.0 {
             return false;
         }
         let user_match = subject

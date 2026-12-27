@@ -875,3 +875,65 @@ fn a_custom_category_matches_repeated_slashes_only_for_a_rule_that_restricts() {
         WebVerdict::Deny
     );
 }
+
+#[test]
+fn repeated_slashes_match_restricting_url_regex_but_not_allow_regex() {
+    let deny_admin = CompiledWebPolicy::compile(&policy(vec![rule(
+        "deny-admin-re",
+        WebAction::Deny,
+        MatchKind::UrlRegex,
+        r"^https://example\.com/admin/",
+    )]))
+    .unwrap();
+    for url in [
+        "https://example.com/admin/panel",
+        "https://example.com//admin/panel",
+        "https://example.com/public//../admin/panel",
+        "https://example.com/public///../admin/panel",
+    ] {
+        assert_eq!(decide(&deny_admin, url).verdict, WebVerdict::Deny, "{url}");
+    }
+
+    let deny_nested = CompiledWebPolicy::compile(&policy(vec![rule(
+        "deny-nested-re",
+        WebAction::Deny,
+        MatchKind::UrlRegex,
+        r"^https://example\.com:8443/app/admin/\?x=1$",
+    )]))
+    .unwrap();
+    assert_eq!(
+        decide(&deny_nested, "https://example.com:8443/app//admin/?x=1").verdict,
+        WebVerdict::Deny
+    );
+
+    let mut redirect = rule(
+        "redir-admin-re",
+        WebAction::Redirect,
+        MatchKind::UrlRegex,
+        r"^https://example\.com/app/admin/",
+    );
+    redirect.redirect_url = Some("https://intranet.example/blocked".into());
+    let redir_policy = CompiledWebPolicy::compile(&policy(vec![redirect])).unwrap();
+    assert_eq!(
+        decide(&redir_policy, "https://example.com/app//admin/panel").verdict,
+        WebVerdict::Redirect(Some("https://intranet.example/blocked".into()))
+    );
+
+    // Non-restricting Allow regex must NOT widen via merged_paths().
+    let mut allow_p = policy(vec![rule(
+        "allow-docs-re",
+        WebAction::Allow,
+        MatchKind::UrlRegex,
+        r"^https://example\.com/public/docs/",
+    )]);
+    allow_p.default = WebDefault::Deny;
+    let allow_compiled = CompiledWebPolicy::compile(&allow_p).unwrap();
+    assert_eq!(
+        decide(&allow_compiled, "https://example.com/public/docs/page").verdict,
+        WebVerdict::Allow
+    );
+    assert_eq!(
+        decide(&allow_compiled, "https://example.com/public//docs/page").verdict,
+        WebVerdict::Deny
+    );
+}

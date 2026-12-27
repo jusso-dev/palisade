@@ -320,12 +320,19 @@ impl IdentityNarrowing {
             }
         }
         if let Some(prefix) = &self.path_prefix {
+            let trimmed_prefix = prefix.trim().trim_end_matches('\\');
+            if trimmed_prefix.is_empty() {
+                return false;
+            }
             let Some(actual) = subject.facts.path.as_ref().map(|p| p.path.as_str()) else {
                 return false;
             };
             let folded_actual = palisade_core::upcase::fold(actual);
-            let folded_prefix = palisade_core::upcase::fold(prefix);
-            if !folded_actual.starts_with(&folded_prefix) {
+            let folded_prefix = palisade_core::upcase::fold(trimmed_prefix);
+            let Some(rest) = folded_actual.strip_prefix(&folded_prefix) else {
+                return false;
+            };
+            if !rest.is_empty() && !rest.starts_with('\\') {
                 return false;
             }
         }
@@ -365,6 +372,8 @@ pub enum BlocklistExemptionError {
     ExpiryExceeds365Days,
     /// `identity_narrowing.sha256` is not a valid 64-character hex digest.
     InvalidSha256Narrowing,
+    /// `identity_narrowing.path_prefix` is empty or blank.
+    InvalidPathPrefixNarrowing,
 }
 
 impl fmt::Display for BlocklistExemptionError {
@@ -386,6 +395,9 @@ impl fmt::Display for BlocklistExemptionError {
             }
             Self::InvalidSha256Narrowing => {
                 "blocklist exemption sha256 narrowing must be 64 hexadecimal characters"
+            }
+            Self::InvalidPathPrefixNarrowing => {
+                "blocklist exemption path_prefix narrowing must not be empty"
             }
         })
     }
@@ -471,11 +483,17 @@ impl BlocklistExemption {
         if lifetime > MAX_EXEMPTION_SECS {
             return Err(BlocklistExemptionError::ExpiryExceeds365Days);
         }
-        if let Some(narrow) = &self.identity_narrowing
-            && let Some(hash) = &narrow.sha256
-            && (hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()))
-        {
-            return Err(BlocklistExemptionError::InvalidSha256Narrowing);
+        if let Some(narrow) = &self.identity_narrowing {
+            if let Some(hash) = &narrow.sha256
+                && (hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()))
+            {
+                return Err(BlocklistExemptionError::InvalidSha256Narrowing);
+            }
+            if let Some(prefix) = &narrow.path_prefix
+                && prefix.trim().trim_end_matches('\\').is_empty()
+            {
+                return Err(BlocklistExemptionError::InvalidPathPrefixNarrowing);
+            }
         }
         Ok(())
     }
@@ -565,7 +583,15 @@ impl ScreenedDecision<Unscreened> {
         let is_mandatory = self.decision.reason_code() == ReasonCode::MandatoryDeny
             && self.decision.outcome() == Outcome::Blocked;
         let (mandatory_hit, applied_exemption) = if is_mandatory {
-            if let Some(rule_ref) = self.decision.matched_rule().copied() {
+            let mut first_exemption: Option<String> = None;
+            let mut unexempted: Option<RuleRef> = None;
+            for rule_ref in self
+                .decision
+                .matched_rule()
+                .into_iter()
+                .chain(self.decision.mandatory_overridden().iter())
+                .copied()
+            {
                 let matched_exemption = now.and_then(|ts| {
                     exemptions
                         .iter()
@@ -574,13 +600,19 @@ impl ScreenedDecision<Unscreened> {
                         })
                         .map(|e| e.id.clone())
                 });
-                if matched_exemption.is_some() {
-                    (None, matched_exemption)
+                if let Some(ex_id) = matched_exemption {
+                    if first_exemption.is_none() {
+                        first_exemption = Some(ex_id);
+                    }
                 } else {
-                    (Some(rule_ref), None)
+                    unexempted = Some(rule_ref);
+                    break;
                 }
+            }
+            if let Some(hit) = unexempted {
+                (Some(hit), None)
             } else {
-                (None, None)
+                (None, first_exemption)
             }
         } else {
             (None, None)

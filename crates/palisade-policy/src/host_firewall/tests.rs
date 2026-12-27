@@ -251,11 +251,16 @@ fn protocols_and_ports() {
     both.protocol = FirewallProtocol::Both;
     both.remote_ports = Some("123".to_owned());
     both.local_ports = Some("50000".to_owned());
+    let mut icmp_with_port = rule("icmp-port", Direction::Outbound, FirewallAction::Deny);
+    icmp_with_port.protocol = FirewallProtocol::Icmp;
+    icmp_with_port.remote_ports = Some("1".to_owned());
     let mut icmp = rule("icmp", Direction::Outbound, FirewallAction::Deny);
     icmp.protocol = FirewallProtocol::Icmp;
-    icmp.remote_ports = Some("1".to_owned());
     let fw = CompiledFirewall::compile(
-        &policy(FirewallMode::Enforce, vec![tcp, udp, both, icmp]),
+        &policy(
+            FirewallMode::Enforce,
+            vec![tcp, udp, both, icmp_with_port, icmp],
+        ),
         &NoNetLibrary,
     );
     let f = facts(Some(NOW), &[]);
@@ -268,7 +273,7 @@ fn protocols_and_ports() {
     assert_eq!(id(ConnProtocol::Udp, 53).as_deref(), Some("udp"));
     assert_eq!(id(ConnProtocol::Tcp, 123).as_deref(), Some("both"));
     assert_eq!(id(ConnProtocol::Udp, 123).as_deref(), Some("both"));
-    // ICMP ignores port lists.
+    // Rules with port lists do not match ICMP; only port-less ICMP rules match.
     assert_eq!(id(ConnProtocol::Icmp, 0).as_deref(), Some("icmp"));
     // The local port must match too.
     let mut fl = flow(Direction::Outbound, ConnProtocol::Tcp, "1.1.1.1", 123);
@@ -802,4 +807,54 @@ fn diagnostics_constructors() {
     ] {
         assert!(name.contains('.'));
     }
+}
+
+#[test]
+fn port_scoped_any_protocol_rules_do_not_match_icmp() {
+    let mut permit_https = rule("permit-443", Direction::Outbound, FirewallAction::Permit);
+    permit_https.protocol = FirewallProtocol::Any;
+    permit_https.remote_ports = Some("443".to_owned());
+
+    let mut permit_local = rule("permit-local", Direction::Outbound, FirewallAction::Permit);
+    permit_local.protocol = FirewallProtocol::Any;
+    permit_local.local_ports = Some("50000".to_owned());
+
+    let dd = default_deny("out-dd", Direction::Outbound);
+    let fw = CompiledFirewall::compile(
+        &policy(FirewallMode::Enforce, vec![permit_https, permit_local, dd]),
+        &NoNetLibrary,
+    );
+    let f = facts(Some(NOW), &[]);
+
+    // TCP 443 still matches permit-443.
+    let tcp_d = fw.decide(
+        &flow(Direction::Outbound, ConnProtocol::Tcp, "1.1.1.1", 443),
+        &f,
+    );
+    assert_eq!(tcp_d.verdict, FwVerdict::Permit);
+    assert_eq!(tcp_d.rule_id.as_deref(), Some("permit-443"));
+
+    // ICMP must NOT match either port-scoped Any rule and must fall through to default deny.
+    let icmp_d = fw.decide(
+        &flow(Direction::Outbound, ConnProtocol::Icmp, "1.1.1.1", 443),
+        &f,
+    );
+    assert_eq!(icmp_d.verdict, FwVerdict::Deny);
+    assert_eq!(icmp_d.rule_id.as_deref(), Some("out-dd"));
+
+    // A port-less Any rule still matches ICMP.
+    let permit_any = rule("permit-any", Direction::Outbound, FirewallAction::Permit);
+    let fw_any = CompiledFirewall::compile(
+        &policy(
+            FirewallMode::Enforce,
+            vec![permit_any, default_deny("out-dd", Direction::Outbound)],
+        ),
+        &NoNetLibrary,
+    );
+    let icmp_any = fw_any.decide(
+        &flow(Direction::Outbound, ConnProtocol::Icmp, "1.1.1.1", 0),
+        &f,
+    );
+    assert_eq!(icmp_any.verdict, FwVerdict::Permit);
+    assert_eq!(icmp_any.rule_id.as_deref(), Some("permit-any"));
 }
