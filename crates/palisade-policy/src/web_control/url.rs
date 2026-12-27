@@ -44,13 +44,13 @@ impl Host {
         if let Some(inner) = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
             return inner
                 .parse::<Ipv6Addr>()
-                .map(|ip| Self::Ip(IpAddr::V6(ip)))
+                .map(|ip| Self::Ip(crate::ops::net::canonical(IpAddr::V6(ip))))
                 .map_err(|_| UrlError::BadHost);
         }
         if raw.contains(':') {
             return raw
                 .parse::<Ipv6Addr>()
-                .map(|ip| Self::Ip(IpAddr::V6(ip)))
+                .map(|ip| Self::Ip(crate::ops::net::canonical(IpAddr::V6(ip))))
                 .map_err(|_| UrlError::BadHost);
         }
         let lower = raw.to_ascii_lowercase();
@@ -370,7 +370,7 @@ fn normalise_path(raw: &str) -> Result<String, UrlError> {
     let trailing = decoded.ends_with('/') || decoded.ends_with("/.") || decoded.ends_with("/..");
     for segment in decoded.split('/').skip_while(|s| s.is_empty()) {
         match segment {
-            "." => {}
+            "" | "." => {}
             ".." => {
                 segments.pop();
             }
@@ -619,6 +619,31 @@ mod tests {
         assert_eq!(
             ParsedUrl::parse("http://h/caf\u{e9}").unwrap().path(),
             "/caf\u{e9}"
+        );
+        // Double slashes collapse before dot-segment resolution so prefix rules
+        // cannot be bypassed with `//admin` or `/public//../admin`.
+        assert_eq!(
+            ParsedUrl::parse("https://example.com//admin")
+                .unwrap()
+                .path(),
+            "/admin"
+        );
+        assert_eq!(
+            ParsedUrl::parse("https://example.com/public//../admin")
+                .unwrap()
+                .path(),
+            "/admin"
+        );
+        // IPv4-mapped IPv6 hosts canonicalise to IPv4 so IP prefix rules match.
+        assert_eq!(
+            Host::parse("[::ffff:10.0.0.1]"),
+            Ok(Host::Ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))))
+        );
+        assert_eq!(
+            ParsedUrl::parse("http://[::ffff:10.0.0.1]/admin")
+                .unwrap()
+                .host(),
+            &Host::Ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
         );
     }
 }

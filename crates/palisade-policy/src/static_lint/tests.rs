@@ -2498,3 +2498,124 @@ policy:
         .expect("block scalar containing x-lint-ignore text must parse cleanly");
     assert!(report.suppressed.is_empty());
 }
+
+#[test]
+fn action_ignore_triggers_security_and_compat_lints() {
+    let ignore_writable = make_rule(
+        901,
+        "ignore-users",
+        crit(Field::PathFull, Operator::Wildcard, &[r"C:\Users\*"]),
+        Action::Ignore {},
+    );
+    let ignore_all_exe = make_rule(
+        902,
+        "ignore-all-exe",
+        crit(Field::PathFull, Operator::Wildcard, &["*.exe"]),
+        Action::Ignore {},
+    );
+    let doc = make_doc(vec![make_set(
+        90,
+        "IgnoreRules",
+        RuleSetKind::Allowlist,
+        vec![ignore_writable, ignore_all_exe],
+    )]);
+    let mut ctx = LintContext::at(now());
+    ctx.compile_targets = vec![CompileTarget::OsNativeCi];
+    let rep = lint_policy(
+        &doc,
+        &LintConfig::for_profile(ProfileId::OsNativeCiCompat),
+        &ctx,
+    );
+    assert!(has_id(&rep, "PAL2001"), "{:?}", rep.diagnostics);
+    assert!(has_id(&rep, "PAL2002"), "{:?}", rep.diagnostics);
+    assert!(has_id(&rep, "PAL5003"), "{:?}", rep.diagnostics);
+}
+
+#[test]
+fn correctness_sub_buckets_mixed_scopes_and_distinguishes_single_star_wildcard() {
+    let h = sha256_hex(99);
+    // R0 has a distinct object_types filter; R1 and R2 share identical criteria and
+    // object_types/scope with opposite verdicts and must still trigger PAL1002.
+    let mut r0 = make_rule(
+        910,
+        "scoped-exe",
+        crit(Field::HashSha256, Operator::Equals, &[&h]),
+        Action::Allow {},
+    );
+    r0.object_types = vec![ObjectType::Executable];
+    let mut r1 = make_rule(
+        911,
+        "dll-allow",
+        crit(Field::HashSha256, Operator::Equals, &[&h]),
+        Action::Allow {},
+    );
+    r1.object_types = vec![ObjectType::Library];
+    let mut r2 = make_rule(
+        912,
+        "dll-deny",
+        crit(Field::HashSha256, Operator::Equals, &[&h]),
+        Action::deny(),
+    );
+    r2.object_types = vec![ObjectType::Library];
+
+    let doc = make_doc(vec![make_set(
+        91,
+        "MixedBucket",
+        RuleSetKind::Mixed,
+        vec![r0, r1, r2],
+    )]);
+    let rep = lint_policy(&doc, &LintConfig::default(), &LintContext::at(now()));
+    assert!(has_id(&rep, "PAL1002"), "{:?}", rep.diagnostics);
+
+    // `C:\Apps\*` covers `C:\Apps\tool.exe` but does NOT shadow `C:\Apps\Sub\tool.exe`.
+    let single_star = make_rule(
+        920,
+        "single-star",
+        crit(Field::PathFull, Operator::Wildcard, &[r"C:\Apps\*"]),
+        Action::Allow {},
+    );
+    let nested_child = make_rule(
+        921,
+        "nested-child",
+        crit(
+            Field::PathFull,
+            Operator::Equals,
+            &[r"C:\Apps\Sub\tool.exe"],
+        ),
+        Action::Allow {},
+    );
+    let doc_star = make_doc(vec![make_set(
+        92,
+        "SingleStar",
+        RuleSetKind::Allowlist,
+        vec![single_star, nested_child],
+    )]);
+    let rep_star = lint_policy(&doc_star, &LintConfig::default(), &LintContext::at(now()));
+    assert!(!has_id(&rep_star, "PAL1003"), "{:?}", rep_star.diagnostics);
+
+    // `C:\Apps\**` DOES shadow `C:\Apps\Sub\tool.exe`.
+    let double_star = make_rule(
+        922,
+        "double-star",
+        crit(Field::PathFull, Operator::Wildcard, &[r"C:\Apps\**"]),
+        Action::Allow {},
+    );
+    let nested_child2 = make_rule(
+        923,
+        "nested-child-2",
+        crit(
+            Field::PathFull,
+            Operator::Equals,
+            &[r"C:\Apps\Sub\tool.exe"],
+        ),
+        Action::Allow {},
+    );
+    let doc_dstar = make_doc(vec![make_set(
+        93,
+        "DoubleStar",
+        RuleSetKind::Allowlist,
+        vec![double_star, nested_child2],
+    )]);
+    let rep_dstar = lint_policy(&doc_dstar, &LintConfig::default(), &LintContext::at(now()));
+    assert!(has_id(&rep_dstar, "PAL1003"), "{:?}", rep_dstar.diagnostics);
+}

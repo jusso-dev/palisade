@@ -291,3 +291,40 @@ fn a_cut_cmd_line_is_recorded() {
     assert!(l.truncated());
     assert!(l.segments_truncated());
 }
+
+#[test]
+fn cmd_compact_and_chained_switches_are_parsed() {
+    for line in [
+        "cmd.exe/c whoami",
+        r#""C:\Windows\System32\cmd.exe"/c whoami"#,
+        "cmd/k whoami",
+        "cmd /q/c whoami",
+        "cmd /d/c whoami",
+        "cmd /s/c whoami",
+        "cmd /e:on/c whoami",
+        "cmd /a /u /q/d/r whoami",
+        r#"cmd.exe/c"whoami""#,
+        "C:/Windows/System32/cmd.exe /c whoami",
+        "C:/Windows/System32/cmd.exe/c whoami",
+    ] {
+        let parsed = parse(line);
+        assert_eq!(
+            parsed.segments().len(),
+            1,
+            "expected 1 segment for `{line}`, got {:?}",
+            parsed.segments()
+        );
+        assert_eq!(parsed.segments()[0].image(), "whoami", "line: `{line}`");
+    }
+
+    // Nested compact cmd switch inside cmd /c is also unwrapped.
+    let nested = parse("cmd /c cmd.exe/c whoami");
+    assert_eq!(nested.segments().len(), 1);
+    assert_eq!(nested.segments()[0].image(), "cmd");
+    assert_eq!(nested.segments()[0].segments().len(), 1);
+    assert_eq!(nested.segments()[0].segments()[0].image(), "whoami");
+
+    // Non-switch paths containing `/c` after argv[0] are not misread as `/c`.
+    let non_switch = parse("cmd some/path/cool.bat");
+    assert!(non_switch.segments().is_empty());
+}

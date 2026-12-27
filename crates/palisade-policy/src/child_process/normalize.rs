@@ -115,7 +115,11 @@ impl LaunchCommandLine {
         let base = cmdline::normalize_cmdline(&line, image_hint);
         let image_source = image_hint
             .filter(|s| !s.is_empty())
-            .or_else(|| base.args.first().map(String::as_str))
+            .or_else(|| {
+                base.args
+                    .first()
+                    .map(|a| strip_compact_cmd_switch(a.as_str()))
+            })
             .unwrap_or("");
         let image_name = file_name_of(image_source);
         let image = stem_of(&image_name).to_owned();
@@ -445,38 +449,109 @@ fn push_segment(segments: &mut Vec<String>, current: &mut String) {
 
 /// The byte offset just after the `/c`, `/k` or `/r` switch of a `cmd`
 /// command line, skipping the program name.
+///
+/// Recognises Windows `cmd.exe` compact and chained switch syntax:
+/// - immediately after the executable (`cmd.exe/c ...`, `"C:\Windows\System32\cmd.exe"/c ...`)
+/// - chained switches without whitespace (`cmd /q/c ...`, `cmd /d/s/c ...`, `cmd /e:on/c ...`)
+///
+/// Ignores `/` inside quoted paths, forward-slash executable paths like
+/// `C:/Windows/System32/cmd.exe /c ...`, and non-switch argument tokens.
 fn run_switch_end(line: &str) -> Option<usize> {
-    let mut quoted = false;
-    let mut token_start: Option<usize> = None;
-    let mut index = 0usize;
-    let mut chars = line.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if c == '"' {
-            quoted = !quoted;
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0_usize;
+
+    // Skip leading whitespace before argv[0].
+    while i < len && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= len {
+        return None;
+    }
+
+    // Advance past argv[0] (the `cmd` executable token).
+    let argv0_start = i;
+    if bytes[i] == b'"' {
+        i += 1;
+        while i < len && bytes[i] != b'"' {
+            i += 1;
         }
-        let space = !quoted && (c == ' ' || c == '\t');
-        if !space && token_start.is_none() {
-            token_start = Some(i);
-            // Only arguments after the program name can be the switch.
-            if index > 0 && !quoted {
-                let tail = &line[i..];
-                let mut it = tail.chars();
-                if it.next() == Some('/')
-                    && it
-                        .next()
-                        .is_some_and(|s| matches!(s.to_ascii_lowercase(), 'c' | 'k' | 'r'))
-                {
+        if i < len {
+            i += 1; // closing quote
+        }
+        // If immediately followed by `/` (e.g. `"cmd.exe"/c`), stop here so
+        // the switch loop sees `/`. Otherwise finish any remaining unquoted
+        // suffix of argv[0] until whitespace.
+        if i < len && bytes[i] != b'/' {
+            while i < len && !matches!(bytes[i], b' ' | b'\t') {
+                if bytes[i] == b'/' && ends_with_cmd_image(&line[argv0_start..i]) {
+                    break;
+                }
+                i += 1;
+            }
+        }
+    } else {
+        while i < len && !matches!(bytes[i], b' ' | b'\t') {
+            if bytes[i] == b'/' && ends_with_cmd_image(&line[argv0_start..i]) {
+                break;
+            }
+            i += 1;
+        }
+    }
+
+    // Scan `cmd.exe` switch tokens until `/c`, `/k`, or `/r`.
+    while i < len {
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'/' {
+            // Non-switch token: cmd.exe stops switch parsing here.
+            return None;
+        }
+        // Within a switch token, switches may be chained without whitespace
+        // (e.g. `/q/c`, `/e:on/c`, `/d/s/k"whoami"`).
+        let mut quoted = false;
+        while i < len {
+            let b = bytes[i];
+            if b == b'"' {
+                quoted = !quoted;
+                i += 1;
+                continue;
+            }
+            if !quoted && matches!(b, b' ' | b'\t') {
+                break;
+            }
+            if !quoted && b == b'/' {
+                let next = bytes.get(i + 1)?;
+                if matches!(next.to_ascii_lowercase(), b'c' | b'k' | b'r') {
                     return Some(i + 2);
                 }
             }
-        }
-        let at_end = chars.peek().is_none();
-        if (space || at_end) && token_start.is_some() {
-            token_start = None;
-            index += 1;
+            i += 1;
         }
     }
     None
+}
+
+/// Strips a compact `cmd.exe` switch attached directly to `argv[0]` without
+/// whitespace (for example `cmd.exe/c` or `C:\Windows\System32\cmd.exe/c`) so
+/// `file_name_of` still identifies `cmd.exe` when no external `image_hint` is
+/// supplied (including inside nested `cmd /c` segments).
+fn strip_compact_cmd_switch(argv0: &str) -> &str {
+    for (idx, b) in argv0.bytes().enumerate() {
+        if b == b'/' && ends_with_cmd_image(&argv0[..idx]) {
+            return &argv0[..idx];
+        }
+    }
+    argv0
+}
+
+/// Whether `prefix` ends in an image name of `cmd` or `cmd.exe` (ignoring
+/// quotes and any leading drive/directory components).
+fn ends_with_cmd_image(prefix: &str) -> bool {
+    let trimmed = prefix.trim_matches('"');
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    base.eq_ignore_ascii_case("cmd") || base.eq_ignore_ascii_case("cmd.exe")
 }
 
 #[cfg(test)]

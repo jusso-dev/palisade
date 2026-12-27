@@ -290,7 +290,11 @@ impl HostPattern {
                 }
                 host == rule
             }
-            (Host::Ip(rule), Host::Ip(ip)) if rule == ip => true,
+            (Host::Ip(rule), Host::Ip(ip))
+                if crate::ops::net::canonical(*rule) == crate::ops::net::canonical(*ip) =>
+            {
+                true
+            }
             _ => return None,
         };
         let labels = match &self.host {

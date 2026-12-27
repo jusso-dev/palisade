@@ -461,54 +461,70 @@ fn check_indexed_conflicts(env: &LintEnv<'_>, out: &mut Vec<RawDiagnostic>) {
         if bucket.len() < 2 {
             continue;
         }
-        let first_idx = bucket[0];
-        let first = entries[first_idx];
-
-        for &other_idx in bucket.iter().skip(1) {
-            let other = entries[other_idx];
-            if first.rule.scope != other.rule.scope
-                || first.rule.object_types != other.rule.object_types
-            {
+        // Group indices within each match bucket by `(scope, object_types)` so
+        // duplicates and contradictions among later rules are never hidden when
+        // `bucket[0]` has a different scope or object-type filter.
+        let mut sub_buckets: Vec<Vec<usize>> = Vec::new();
+        for &idx in bucket {
+            let entry = entries[idx];
+            if let Some(group) = sub_buckets.iter_mut().find(|g| {
+                let rep = entries[g[0]];
+                rep.rule.scope == entry.rule.scope
+                    && rep.rule.object_types == entry.rule.object_types
+            }) {
+                group.push(idx);
+            } else {
+                sub_buckets.push(vec![idx]);
+            }
+        }
+        for group in sub_buckets {
+            if group.len() < 2 {
                 continue;
             }
-            reported_exact_pairs.insert((first_idx, other_idx));
-            reported_exact_pairs.insert((other_idx, first_idx));
+            let first_idx = group[0];
+            let first = entries[first_idx];
 
-            if first.rule.action == other.rule.action {
-                out.push(
-                    RawDiagnostic::new(
-                        "PAL1001",
-                        format!(
-                            "rule `{}` duplicates rule `{}` ({}) with identical match and action",
-                            other.rule.name, first.rule.name, first.rule.id
-                        ),
-                    )
-                    .on_rule(other.set.id, other.rule.id, other.set_idx, other.rule_idx)
-                    .with_related(first.rule.id),
-                );
-            } else if is_opposite_verdict(first.verdict, other.verdict) {
-                let winner_note = match doc.policy.precedence_model {
-                    PrecedenceModel::FirstMatch => {
-                        let winner = if rule_rank(first, doc) <= rule_rank(other, doc) {
-                            first.rule.id
-                        } else {
-                            other.rule.id
-                        };
-                        format!(" (under first_match, rule `{winner}` wins)")
-                    }
-                    model => format!(" (resolved by `{model:?}` precedence)"),
-                };
-                out.push(
-                    RawDiagnostic::new(
-                        "PAL1002",
-                        format!(
-                            "rule `{}` contradicts rule `{}` ({}) on identical match criteria{winner_note}",
-                            other.rule.name, first.rule.name, first.rule.id
-                        ),
-                    )
-                    .on_rule(other.set.id, other.rule.id, other.set_idx, other.rule_idx)
-                    .with_related(first.rule.id),
-                );
+            for &other_idx in group.iter().skip(1) {
+                let other = entries[other_idx];
+                reported_exact_pairs.insert((first_idx, other_idx));
+                reported_exact_pairs.insert((other_idx, first_idx));
+
+                if first.rule.action == other.rule.action {
+                    out.push(
+                        RawDiagnostic::new(
+                            "PAL1001",
+                            format!(
+                                "rule `{}` duplicates rule `{}` ({}) with identical match and action",
+                                other.rule.name, first.rule.name, first.rule.id
+                            ),
+                        )
+                        .on_rule(other.set.id, other.rule.id, other.set_idx, other.rule_idx)
+                        .with_related(first.rule.id),
+                    );
+                } else if is_opposite_verdict(first.verdict, other.verdict) {
+                    let winner_note = match doc.policy.precedence_model {
+                        PrecedenceModel::FirstMatch => {
+                            let winner = if rule_rank(first, doc) <= rule_rank(other, doc) {
+                                first.rule.id
+                            } else {
+                                other.rule.id
+                            };
+                            format!(" (under first_match, rule `{winner}` wins)")
+                        }
+                        model => format!(" (resolved by `{model:?}` precedence)"),
+                    };
+                    out.push(
+                        RawDiagnostic::new(
+                            "PAL1002",
+                            format!(
+                                "rule `{}` contradicts rule `{}` ({}) on identical match criteria{winner_note}",
+                                other.rule.name, first.rule.name, first.rule.id
+                            ),
+                        )
+                        .on_rule(other.set.id, other.rule.id, other.set_idx, other.rule_idx)
+                        .with_related(first.rule.id),
+                    );
+                }
             }
         }
     }
@@ -751,12 +767,15 @@ fn path_pattern_covers(pat_a: &str, op_a: Operator, pat_b: &str) -> bool {
             pat_b == prefix || pat_b.starts_with(&format!("{prefix}\\"))
         }
         Operator::Wildcard => {
-            if let Some(prefix) = pat_a
-                .strip_suffix("\\**")
-                .or_else(|| pat_a.strip_suffix("\\*"))
-            {
+            if let Some(prefix) = pat_a.strip_suffix("\\**") {
                 let clean = prefix.trim_end_matches('\\');
                 pat_b.starts_with(&format!("{clean}\\"))
+            } else if let Some(prefix) = pat_a.strip_suffix("\\*") {
+                // Single `*` matches one path segment only (`ops.rs`), never subdirectories.
+                let clean = prefix.trim_end_matches('\\');
+                pat_b
+                    .strip_prefix(&format!("{clean}\\"))
+                    .is_some_and(|rest| !rest.is_empty() && !rest.contains('\\') && rest != "**")
             } else {
                 false
             }

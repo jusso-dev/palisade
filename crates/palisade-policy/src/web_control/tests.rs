@@ -763,3 +763,38 @@ fn a_deny_naming_an_account_holds_when_only_the_sid_is_known() {
     assert!(denied(Some("corp\\BOB")));
     assert!(!denied(Some("CORP\\alice")));
 }
+
+#[test]
+fn ipv4_mapped_ipv6_and_double_slash_paths_cannot_bypass_url_prefix_denies() {
+    let ip_deny = CompiledWebPolicy::compile(&policy(vec![rule(
+        "deny-ip",
+        WebAction::Deny,
+        MatchKind::UrlPrefix,
+        "http://10.0.0.1/admin",
+    )]))
+    .unwrap();
+    assert_eq!(
+        decide(&ip_deny, "http://[::ffff:10.0.0.1]/admin").verdict,
+        WebVerdict::Deny
+    );
+    assert_eq!(
+        decide(&ip_deny, "http://[::ffff:10.0.0.1]/admin/settings").verdict,
+        WebVerdict::Deny
+    );
+
+    let path_deny = CompiledWebPolicy::compile(&policy(vec![rule(
+        "deny-admin",
+        WebAction::Deny,
+        MatchKind::UrlPrefix,
+        "https://example.com/admin",
+    )]))
+    .unwrap();
+    assert_eq!(
+        decide(&path_deny, "https://example.com//admin").verdict,
+        WebVerdict::Deny
+    );
+    assert_eq!(
+        decide(&path_deny, "https://example.com/public//../admin/panel").verdict,
+        WebVerdict::Deny
+    );
+}

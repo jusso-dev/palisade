@@ -316,6 +316,7 @@ fn check_rule_security(
             | ActionKind::AllowContained
             | ActionKind::AllowElevated
             | ActionKind::TrustSource
+            | ActionKind::Ignore
     );
     if !is_allowing {
         return;
