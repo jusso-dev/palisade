@@ -316,6 +316,17 @@ impl<const N: usize> StreamContextCache<N> {
         self.policy_update_in_progress
     }
 
+    /// Configured **Second look** re-evaluation window in milliseconds.
+    #[must_use]
+    pub const fn second_look_window_ms(&self) -> u64 {
+        self.second_look_window_ms
+    }
+
+    /// Updates the **Second look** re-evaluation window in seconds.
+    pub fn set_second_look_window_secs(&mut self, second_look_window_secs: u64) {
+        self.second_look_window_ms = second_look_window_secs.saturating_mul(1_000);
+    }
+
     /// Snapshot of cumulative cache statistics.
     #[must_use]
     pub const fn stats(&self) -> CacheStats {

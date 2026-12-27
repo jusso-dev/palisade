@@ -723,10 +723,14 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
         &self.config
     }
 
-    /// Mutable access to the engine configuration (propagates `failure_mode` to the port).
+    /// Updates the engine configuration, propagating `failure_mode` and
+    /// `verdict_timeout_ms` to the port and `second_look_window_secs` to the cache.
     pub fn set_config(&mut self, config: MinifilterConfig) {
         self.config = config;
         self.port.set_failure_mode(config.failure_mode);
+        self.port.set_verdict_timeout_ms(config.verdict_timeout_ms);
+        self.cache
+            .set_second_look_window_secs(config.second_look_window_secs);
     }
 
     /// Read-only access to the filter communication port.

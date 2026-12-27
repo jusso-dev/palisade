@@ -10,7 +10,8 @@ use palisade_core::driver_abi::{
 };
 
 use super::cache::{
-    DEFAULT_SECOND_LOOK_WINDOW_SECS, InvalidationReason, StreamKey, fnv1a_ascii_ci,
+    CacheLookup, CacheMissReason, DEFAULT_SECOND_LOOK_WINDOW_SECS, InvalidationReason,
+    SecondLookReason, StreamKey, fnv1a_ascii_ci,
 };
 use super::callbacks::{
     AdsPolicy, BlockedExeUx, CallerIdentity, CleanupEvent, CreateEvent, DataExecPolicy,
@@ -22,7 +23,8 @@ use super::callbacks::{
 use super::exclusions::{
     ExclusionError, MAX_BREAK_GLASS_WINDOW_MS, POOL_FLAG_NON_PAGED_NX, POOL_TAG_CACHE,
     POOL_TAG_DRIVER, PROCESS_EXCLUSION_WARNING, PoolTagSpec, STATUS_FLT_DO_NOT_DETACH,
-    TrustedAgentEntry, UnloadDecision, UnloadDenyReason, UnloadPolicy, wildcard_match_ascii_ci,
+    TrustedAgentEntry, TrustedAgentList, UnloadDecision, UnloadDenyReason, UnloadPolicy,
+    wildcard_match_ascii_ci,
 };
 use super::port::{
     AllowedClient, ClientCredentials, ConnectionError, DEFAULT_MAX_IN_FLIGHT,
@@ -1242,4 +1244,109 @@ fn stress_check_10k_mixed_events() {
     );
     assert!(engine.metrics().ads_blocked == 500);
     assert!(engine.metrics().network_denied == 500);
+}
+
+#[test]
+fn set_config_propagates_verdict_timeout_and_second_look_window() {
+    let mut cfg = MinifilterConfig {
+        failure_mode: DriverFailureMode::FailSecure,
+        verdict_timeout_ms: 5_000,
+        second_look_window_secs: 10,
+        ..MinifilterConfig::default()
+    };
+    let mut engine = make_connected_engine(cfg);
+    assert_eq!(engine.port().verdict_timeout_ms(), 5_000);
+    assert_eq!(engine.cache().second_look_window_ms(), 10_000);
+
+    // Update timeout and second-look window via set_config.
+    cfg.failure_mode = DriverFailureMode::FailSafe;
+    cfg.verdict_timeout_ms = 1_500;
+    cfg.second_look_window_secs = 30;
+    engine.set_config(cfg);
+
+    assert_eq!(engine.port().failure_mode(), DriverFailureMode::FailSafe);
+    assert_eq!(engine.port().verdict_timeout_ms(), 1_500);
+    assert_eq!(engine.cache().second_look_window_ms(), 30_000);
+
+    // Verify the updated verdict_timeout_ms actually governs port timeouts.
+    let req = make_request(
+        FIXED_VOL,
+        [0x77; 16],
+        AccessKind::ProcessImage,
+        r"\Device\HarddiskVolume3\Apps\slow.exe",
+        r"\Device\HarddiskVolume3\Apps\slow.exe",
+        None,
+    );
+    let SectionSyncStep::AskAgent(q) = engine.on_pre_acquire_for_section_sync(&req, 10_000) else {
+        panic!("expected AskAgent");
+    };
+    assert_eq!(engine.poll_timeouts(11_499).timed_out_count, 0);
+    assert_eq!(engine.port().in_flight_count(), 1);
+    let batch = engine.poll_timeouts(11_500);
+    assert_eq!(batch.timed_out_count, 1);
+    assert_eq!(batch.fail_safe_allows, 1);
+    assert_eq!(engine.port().in_flight_count(), 0);
+    let _ = q.request_id;
+
+    // Populate cache at generation 1, then advance to generation 2 at t = 20_000.
+    // With the updated 30s window, t = 45_000 (25s later) must still trigger SecondLook
+    // rather than expiring at the old 10s window.
+    let d = engine.evaluate_section_sync(&req, 20_000, |q| {
+        Some((
+            reply_for(q.request_id, VerdictAction::Allow, 1, 300, [0x11; 16]),
+            Some([0xAB; 32]),
+        ))
+    });
+    assert_eq!(d.ntstatus, STATUS_SUCCESS);
+    engine.on_policy_generation_change(2, 20_000);
+
+    let key = StreamKey::new(FIXED_VOL, [0x77; 16], None);
+    let lookup_in_window = engine
+        .cache_mut()
+        .lookup(key, req.usn_or_last_write, 45_000);
+    assert!(
+        matches!(
+            lookup_in_window,
+            CacheLookup::SecondLookRequired {
+                reason: SecondLookReason::PolicyGenerationWindow,
+                ..
+            }
+        ),
+        "expected SecondLookRequired within updated 30s window, got {lookup_in_window:?}"
+    );
+
+    // Past the updated 30s window (t = 50_001), lookup must miss.
+    let lookup_past_window = engine
+        .cache_mut()
+        .lookup(key, req.usn_or_last_write, 50_001);
+    assert_eq!(
+        lookup_past_window,
+        CacheLookup::Miss(CacheMissReason::PolicyGenerationChanged)
+    );
+}
+
+#[test]
+fn trusted_agent_entry_rejects_signer_only_wildcard() {
+    // Reject all-zero (pid == 0 && image_file_id == [0; 16]) even with a valid signer or start_key.
+    assert!(TrustedAgentEntry::new(0, 0, [0u8; 16], "CN=Palisade Agent").is_none());
+    assert!(TrustedAgentEntry::new(0, 999, [0u8; 16], "CN=Palisade Agent").is_none());
+
+    // Specific PID + start_key with zero image_file_id is permitted.
+    let pid_only = TrustedAgentEntry::new(4242, 777, [0u8; 16], "CN=Palisade Agent").unwrap();
+    assert!(pid_only.matches(4242, 777, [0xAA; 16], Some("CN=Palisade Agent")));
+    assert!(!pid_only.matches(4243, 777, [0xAA; 16], Some("CN=Palisade Agent")));
+
+    // Specific image_file_id with zero PID is permitted.
+    let file_only = TrustedAgentEntry::new(0, 0, [0x55; 16], "CN=Palisade Agent").unwrap();
+    assert!(file_only.matches(9999, 123, [0x55; 16], Some("CN=Palisade Agent")));
+    assert!(!file_only.matches(9999, 123, [0x66; 16], Some("CN=Palisade Agent")));
+
+    // Defense-in-depth: mutating fields back to an all-zero wildcard must fail both add() and matches().
+    let mut mutated = file_only;
+    mutated.pid = 0;
+    mutated.image_file_id = [0u8; 16];
+    assert!(!mutated.matches(9999, 123, [0x55; 16], Some("CN=Palisade Agent")));
+    let mut list = TrustedAgentList::new();
+    assert!(!list.add(mutated));
+    assert!(!list.is_trusted(9999, 123, [0x55; 16], Some("CN=Palisade Agent")));
 }

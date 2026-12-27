@@ -426,6 +426,11 @@ impl<const MAX_IN_FLIGHT: usize> FilterPort<MAX_IN_FLIGHT> {
         self.verdict_timeout_ms
     }
 
+    /// Updates the hard verdict timeout in milliseconds.
+    pub fn set_verdict_timeout_ms(&mut self, verdict_timeout_ms: u64) {
+        self.verdict_timeout_ms = verdict_timeout_ms;
+    }
+
     /// Whether a verified agent is currently connected.
     #[must_use]
     pub const fn is_connected(&self) -> bool {
