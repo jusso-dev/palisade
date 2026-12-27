@@ -517,6 +517,8 @@ fn taskkill(e: &mut Engine, caller: u32, target: u32, now_ms: u64) -> bool {
         &HandleOp {
             caller_pid: caller,
             caller_start_key: 0,
+            duplicate_target_pid: 0,
+            duplicate_target_start_key: 0,
             target_pid: target,
             target_start_key: 0,
             thread_object: false,
@@ -550,6 +552,8 @@ fn acceptance_admin_cannot_terminate_agent_but_break_glass_can() {
         &HandleOp {
             caller_pid: 1600,
             caller_start_key: 0,
+            duplicate_target_pid: 1600,
+            duplicate_target_start_key: 0,
             target_pid: AGENT.0,
             target_start_key: 0,
             thread_object: false,
@@ -560,12 +564,35 @@ fn acceptance_admin_cannot_terminate_agent_but_break_glass_can() {
         1_001,
     );
     assert_eq!(dup.granted_access, 0);
+    // Even if a trusted or self process duplicates a handle into an untrusted recipient,
+    // protected rights are stripped.
+    let dup_to_untrusted = e.on_handle(
+        &HandleOp {
+            caller_pid: AGENT.0,
+            caller_start_key: AGENT.1,
+            duplicate_target_pid: 1600,
+            duplicate_target_start_key: 160,
+            target_pid: AGENT.0,
+            target_start_key: AGENT.1,
+            thread_object: false,
+            duplicate: true,
+            kernel_handle: false,
+            desired_access: access::PROCESS_TERMINATE | access::PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+        1_001,
+    );
+    assert_eq!(
+        dup_to_untrusted.granted_access,
+        access::PROCESS_QUERY_LIMITED_INFORMATION
+    );
     // A new instance reusing the agent's PID is not protected once the
     // caller supplies its start key.
     let reused = e.on_handle(
         &HandleOp {
             caller_pid: 1600,
             caller_start_key: 160,
+            duplicate_target_pid: 0,
+            duplicate_target_start_key: 0,
             target_pid: AGENT.0,
             target_start_key: AGENT.1 + 1,
             thread_object: false,
@@ -588,12 +615,12 @@ fn acceptance_admin_cannot_terminate_agent_but_break_glass_can() {
             _ => None,
         })
         .collect();
-    assert_eq!(handles.len(), 2);
+    assert_eq!(handles.len(), 3);
     let first = handles.first().unwrap();
     assert_eq!((first.caller_pid, first.target_pid), (1600, AGENT.0));
     assert_eq!(first.stripped_access, access::PROCESS_TERMINATE);
     assert_eq!(first.target_start_key, AGENT.1);
-    assert_eq!(e.counters().handles_stripped, 2);
+    assert_eq!(e.counters().handles_stripped, 3);
 
     // E09 break-glass: maintenance may stop the agent while the window is open.
     e.break_glass(
@@ -681,6 +708,8 @@ fn policy_rules_protect_other_processes() {
         &HandleOp {
             caller_pid: 1900,
             caller_start_key: 0,
+            duplicate_target_pid: 0,
+            duplicate_target_start_key: 0,
             target_pid: 1800,
             target_start_key: 0,
             thread_object: false,
@@ -701,15 +730,17 @@ fn policy_rules_protect_other_processes() {
         remove_tags: 0,
     }));
     assert!(!taskkill(&mut e, 1800, 1900, 6));
-    // A stale start key does not change the live instance.
-    assert!(e.protect_process(&ProtectProcessMsg {
+    // A stale start key is rejected and must not overwrite or strip protection
+    // from the live instance.
+    assert!(!e.protect_process(&ProtectProcessMsg {
         abi_version: ABI_VERSION,
         pid: 1900,
         start_key: 189,
         add_tags: 0,
         remove_tags: PROCESS_TAG_POLICY_PROTECTED,
     }));
-    assert_eq!(e.contexts().get(1900).map(|c| c.start_key), Some(189));
+    assert_eq!(e.contexts().get(1900).map(|c| c.start_key), Some(190));
+    assert!(!taskkill(&mut e, 1800, 1900, 7));
 }
 
 #[test]

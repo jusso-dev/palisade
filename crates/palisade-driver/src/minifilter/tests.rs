@@ -889,6 +889,50 @@ fn volume_policies_data_exec_create_intent_no_admin_exemption_exclusions_and_unl
     assert_eq!(d_rem_all.ntstatus, STATUS_ACCESS_DENIED);
     assert_eq!(d_rem_all.source, DecisionSource::RemovableDenied);
 
+    // Unregistered (unknown) volumes fail closed under restrictive network/removable policies
+    // instead of silently falling back to VolumeKind::Fixed.
+    let unk_req = make_request(
+        0xDEAD_BEEF,
+        [0x15; 16],
+        AccessKind::ProcessImage,
+        r"\Device\HarddiskVolume99\untracked.exe",
+        r"\Device\HarddiskVolume99\untracked.exe",
+        None,
+    );
+    let d_unk = engine.evaluate_section_sync(&unk_req, 2_350, |_| panic!("must fail closed"));
+    assert_eq!(d_unk.ntstatus, STATUS_ACCESS_DENIED);
+    assert_eq!(d_unk.source, DecisionSource::NetworkDenied);
+
+    // Incompatible major ABI version on a VerdictReply is rejected and does not complete
+    // the pending in-flight request.
+    let abi_req = make_request(
+        FIXED_VOL,
+        [0x17; 16],
+        AccessKind::ProcessImage,
+        r"\Device\HarddiskVolume3\Temp\abi_check.exe",
+        r"\Device\HarddiskVolume3\Temp\abi_check.exe",
+        None,
+    );
+    let SectionSyncStep::AskAgent(q) = engine.on_pre_acquire_for_section_sync(&abi_req, 2_360)
+    else {
+        panic!("expected AskAgent");
+    };
+    let mut bad_reply = reply_for(q.request_id, VerdictAction::Allow, 1, 0, [0; 16]);
+    bad_reply.abi_version = pack_abi_version(9, 0);
+    assert!(
+        engine
+            .complete_agent_verdict(&bad_reply, None, 2_361)
+            .is_none()
+    );
+    assert_eq!(engine.port().in_flight_count(), 1);
+    let good_reply = reply_for(q.request_id, VerdictAction::Allow, 1, 0, [0; 16]);
+    assert!(
+        engine
+            .complete_agent_verdict(&good_reply, None, 2_362)
+            .is_some()
+    );
+    assert_eq!(engine.port().in_flight_count(), 0);
+
     // DataExec is audited by default, blocked when Enforce.
     let data_req = make_request(
         FIXED_VOL,

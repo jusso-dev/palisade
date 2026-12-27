@@ -36,8 +36,15 @@ impl<const N: usize> Utf8Buf<N> {
     /// Converts `units`, stopping at the first character that does not fit.
     #[must_use]
     pub fn from_utf16(units: &[u16]) -> Self {
+        Self::from_utf16_iter(units.iter().copied())
+    }
+
+    /// Converts an iterator of UTF-16 code units without requiring an aligned
+    /// slice, stopping at the first character that does not fit.
+    #[must_use]
+    pub fn from_utf16_iter(units: impl IntoIterator<Item = u16>) -> Self {
         let mut buf = Self::new();
-        for decoded in char::decode_utf16(units.iter().copied()) {
+        for decoded in char::decode_utf16(units) {
             let c = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
             if !buf.push(c) {
                 buf.truncated = true;
@@ -45,6 +52,18 @@ impl<const N: usize> Utf8Buf<N> {
             }
         }
         buf
+    }
+
+    /// Appends `s`, stopping at the first character that does not fit.
+    /// Returns `true` when the entire string fit.
+    pub fn push_str(&mut self, s: &str) -> bool {
+        for c in s.chars() {
+            if !self.push(c) {
+                self.truncated = true;
+                return false;
+            }
+        }
+        true
     }
 
     fn push(&mut self, c: char) -> bool {
@@ -124,6 +143,11 @@ mod tests {
     fn unpaired_surrogates_become_replacement() {
         let b: Utf8Buf<16> = Utf8Buf::from_utf16(&[0x61, 0xD800, 0x62]);
         assert_eq!(b.as_str(), "a\u{FFFD}b");
+        let mut s: Utf8Buf<8> = Utf8Buf::new();
+        assert!(s.push_str("abc"));
+        assert!(!s.push_str("defghi"));
+        assert_eq!(s.as_str(), "abcdefgh");
+        assert!(s.truncated());
     }
 
     #[test]

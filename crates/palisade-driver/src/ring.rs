@@ -90,13 +90,17 @@ impl<const N: usize> EventRing<N> {
     /// record was dropped (and counted).
     pub fn push(&mut self, mut record: AsyncRecord) -> Option<u64> {
         let sequence = self.next_sequence;
-        self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.next_sequence = self.next_sequence.wrapping_add(1).max(1);
         if self.len >= N || N == 0 {
             self.dropped = self.dropped.saturating_add(1);
             return None;
         }
         record.set_sequence(sequence);
-        let tail = (self.head + self.len) % N;
+        let tail = if self.head < N - self.len {
+            self.head + self.len
+        } else {
+            self.len - (N - self.head)
+        };
         if let Some(slot) = self.slots.get_mut(tail) {
             *slot = Some(record);
             self.len += 1;
@@ -113,7 +117,7 @@ impl<const N: usize> EventRing<N> {
             return None;
         }
         let record = self.slots.get_mut(self.head).and_then(Option::take);
-        self.head = (self.head + 1) % N;
+        self.head = if self.head < N - 1 { self.head + 1 } else { 0 };
         self.len -= 1;
         record
     }
@@ -200,5 +204,15 @@ mod tests {
         assert!(ring.push(exit(1)).is_none());
         assert_eq!(ring.dropped(), 1);
         assert!(ring.pop().is_none());
+    }
+
+    #[test]
+    fn sequence_wrap_skips_zero_sentinel() {
+        let mut ring: EventRing<2> = EventRing::new();
+        ring.next_sequence = u64::MAX;
+        assert_eq!(ring.push(exit(1)), Some(u64::MAX));
+        assert_eq!(ring.push(exit(2)), Some(1));
+        assert_eq!(ring.pop().map(|r| r.sequence()), Some(u64::MAX));
+        assert_eq!(ring.pop().map(|r| r.sequence()), Some(1));
     }
 }

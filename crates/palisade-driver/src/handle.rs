@@ -61,6 +61,12 @@ impl Party {
 pub struct HandleRequest {
     /// The process opening or duplicating the handle.
     pub caller: Party,
+    /// For handle duplications (`OB_OPERATION_HANDLE_DUPLICATE`), the process
+    /// receiving the duplicated handle (`None` for handle creation or when the
+    /// recipient is unknown). Both `caller` and `duplicate_target` are checked
+    /// so a trusted or protected process duplicating a handle into an untrusted
+    /// recipient still has protected rights stripped.
+    pub duplicate_target: Option<Party>,
     /// The process the object is (or, for a thread, belongs to).
     pub target: Party,
     /// Whether the object is a thread.
@@ -110,30 +116,29 @@ fn is_protected(tags: u32) -> bool {
     tags & (PROCESS_TAG_PROTECTED | PROCESS_TAG_POLICY_PROTECTED) != 0
 }
 
-/// Decides one handle pre-operation. See the module docs for the order.
-#[must_use]
-pub fn evaluate(
+fn evaluate_actor(
+    actor: Party,
     req: &HandleRequest,
     rules: &[MemoryAccessRule],
-    break_glass_active: bool,
-) -> HandleDecision {
-    let desired = req.desired_access;
-    if req.kernel_handle || req.caller.pid == req.target.pid {
-        return HandleDecision::unchanged(desired);
+    strip: &mut u32,
+    report: &mut u32,
+    first_rule: &mut Option<u32>,
+) {
+    if actor.pid == req.target.pid {
+        return;
     }
-    let mut strip = 0;
-    let mut report = 0;
-    let mut first_rule = None;
-
-    if is_protected(req.target.tags) && req.caller.tags & PROCESS_TAG_TRUSTED == 0 {
+    let desired = req.desired_access;
+    if is_protected(req.target.tags) && actor.tags & PROCESS_TAG_TRUSTED == 0 {
         let mask = if req.thread_object {
             access::PROTECTED_THREAD_STRIP_MASK
         } else {
             access::PROTECTED_PROCESS_STRIP_MASK
         };
         if desired & mask != 0 {
-            strip |= desired & mask;
-            first_rule = Some(BUILTIN_RULE_INDEX);
+            *strip |= desired & mask;
+            if first_rule.is_none() {
+                *first_rule = Some(BUILTIN_RULE_INDEX);
+            }
         }
     }
 
@@ -148,7 +153,7 @@ pub fn evaluate(
             || hit == 0
             || !rule
                 .source
-                .matches(req.caller.tags, req.caller.image_file_id.as_ref())
+                .matches(actor.tags, actor.image_file_id.as_ref())
             || !rule
                 .target
                 .matches(req.target.tags, req.target.image_file_id.as_ref())
@@ -156,13 +161,51 @@ pub fn evaluate(
             continue;
         }
         match MemoryAccessAction::from_raw(rule.action) {
-            Some(MemoryAccessAction::Strip) => strip |= hit,
-            Some(MemoryAccessAction::Report) => report |= hit,
+            Some(MemoryAccessAction::Strip) => *strip |= hit,
+            Some(MemoryAccessAction::Report) => *report |= hit,
             None => continue,
         }
         if first_rule.is_none() {
-            first_rule = u32::try_from(index).ok();
+            *first_rule = u32::try_from(index).ok();
         }
+    }
+}
+
+/// Decides one handle pre-operation. See the module docs for the order.
+#[must_use]
+pub fn evaluate(
+    req: &HandleRequest,
+    rules: &[MemoryAccessRule],
+    break_glass_active: bool,
+) -> HandleDecision {
+    let desired = req.desired_access;
+    if req.kernel_handle {
+        return HandleDecision::unchanged(desired);
+    }
+    let mut strip = 0;
+    let mut report = 0;
+    let mut first_rule = None;
+
+    evaluate_actor(
+        req.caller,
+        req,
+        rules,
+        &mut strip,
+        &mut report,
+        &mut first_rule,
+    );
+    if req.duplicate
+        && let Some(recipient) = req.duplicate_target
+        && recipient != req.caller
+    {
+        evaluate_actor(
+            recipient,
+            req,
+            rules,
+            &mut strip,
+            &mut report,
+            &mut first_rule,
+        );
     }
 
     if break_glass_active && first_rule.is_some() {
@@ -285,6 +328,7 @@ mod tests {
     fn open(caller: Party, target: Party, desired: u32) -> HandleRequest {
         HandleRequest {
             caller,
+            duplicate_target: None,
             target,
             thread_object: false,
             duplicate: false,
@@ -347,6 +391,41 @@ mod tests {
         let mut kernel = open(ADMIN_SHELL, AGENT, ALL_ACCESS);
         kernel.kernel_handle = true;
         assert_eq!(evaluate(&kernel, &[], false).granted_access, ALL_ACCESS);
+    }
+
+    #[test]
+    fn duplicate_into_untrusted_recipient_strips_protected_rights() {
+        let tray = Party {
+            pid: 950,
+            start_key: 95,
+            tags: PROCESS_TAG_TRUSTED | PROCESS_TAG_PROTECTED,
+            image_file_id: Some([8; 16]),
+        };
+        // A trusted caller duplicating an agent handle into an untrusted recipient must lose
+        // protected rights.
+        let mut dup_from_trusted = open(tray, AGENT, ALL_ACCESS);
+        dup_from_trusted.duplicate = true;
+        dup_from_trusted.duplicate_target = Some(ADMIN_SHELL);
+        let d = evaluate(&dup_from_trusted, &[], false);
+        assert_eq!(d.stripped_access, access::PROTECTED_PROCESS_STRIP_MASK);
+        assert_eq!(d.granted_access & access::PROCESS_TERMINATE, 0);
+
+        // Even the protected process duplicating its own handle into an untrusted recipient
+        // must lose protected rights.
+        let mut dup_from_self = open(AGENT, AGENT, ALL_ACCESS);
+        dup_from_self.duplicate = true;
+        dup_from_self.duplicate_target = Some(ADMIN_SHELL);
+        let d_self = evaluate(&dup_from_self, &[], false);
+        assert_eq!(d_self.stripped_access, access::PROTECTED_PROCESS_STRIP_MASK);
+
+        // Duplicating between two trusted processes keeps its rights.
+        let mut dup_trusted = open(AGENT, AGENT, ALL_ACCESS);
+        dup_trusted.duplicate = true;
+        dup_trusted.duplicate_target = Some(tray);
+        assert_eq!(
+            evaluate(&dup_trusted, &[], false).granted_access,
+            ALL_ACCESS
+        );
     }
 
     #[test]

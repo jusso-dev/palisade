@@ -46,10 +46,58 @@ fn is_under(path: &str, prefix: &str) -> bool {
         && matches!(path.as_bytes().get(prefix.len()), None | Some(b'\\'))
 }
 
+fn is_control_set_service_key(path: &str) -> bool {
+    const PREFIX: &str = r"\REGISTRY\MACHINE\SYSTEM\ControlSet";
+    if !starts_with_ignore_ascii_case(path, PREFIX) {
+        return false;
+    }
+    let Some(rest) = path.get(PREFIX.len()..) else {
+        return false;
+    };
+    let Some(sep) = rest.find('\\') else {
+        return false;
+    };
+    let Some(digits) = rest.get(..sep) else {
+        return false;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(tail) = rest.get(sep..) else {
+        return false;
+    };
+    is_under(tail, r"\Services\PalisadeAgent") || is_under(tail, r"\Services\PalisadeDriver")
+}
+
+/// Joins an optional root registry key path with `complete_name` (as supplied
+/// by `REG_CREATE_KEY_INFORMATION`). If `complete_name` starts with `\` or
+/// `root_path` is empty, `complete_name` is used directly.
+#[must_use]
+pub fn join_registry_path<const N: usize>(
+    root_path: &str,
+    complete_name: &str,
+) -> crate::text::Utf8Buf<N> {
+    let mut out = crate::text::Utf8Buf::new();
+    if root_path.is_empty() || complete_name.starts_with('\\') {
+        let _ = out.push_str(complete_name);
+        return out;
+    }
+    let _ = out.push_str(root_path);
+    if !complete_name.is_empty() {
+        if !root_path.ends_with('\\') {
+            let _ = out.push_str("\\");
+        }
+        let _ = out.push_str(complete_name);
+    }
+    out
+}
+
 /// Classifies a kernel key path (`\REGISTRY\MACHINE\...`).
 #[must_use]
 pub fn classify(key_path: &str) -> RegistryTarget {
-    if AGENT_KEY_PREFIXES.iter().any(|p| is_under(key_path, p)) {
+    if AGENT_KEY_PREFIXES.iter().any(|p| is_under(key_path, p))
+        || is_control_set_service_key(key_path)
+    {
         RegistryTarget::AgentKey
     } else if contains_ignore_ascii_case(key_path, IFEO_FRAGMENT) {
         RegistryTarget::ImageExecutionOptions
@@ -158,6 +206,32 @@ mod tests {
             ),
             RegistryTarget::AgentKey
         );
+        assert_eq!(
+            classify(r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\PalisadeDriver"),
+            RegistryTarget::AgentKey
+        );
+        assert_eq!(
+            classify(r"\Registry\Machine\System\ControlSet002\Services\PalisadeAgent\Parameters"),
+            RegistryTarget::AgentKey
+        );
+        assert_eq!(
+            classify(r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\PalisadeDriverExtra"),
+            RegistryTarget::Other
+        );
+        assert_eq!(
+            classify(r"\REGISTRY\MACHINE\SYSTEM\ControlSetFoo\Services\PalisadeDriver"),
+            RegistryTarget::Other
+        );
+        let joined: crate::text::Utf8Buf<128> = join_registry_path(
+            r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services",
+            "PalisadeDriver",
+        );
+        assert_eq!(classify(joined.as_str()), RegistryTarget::AgentKey);
+        let abs: crate::text::Utf8Buf<128> = join_registry_path(
+            r"\REGISTRY\MACHINE\SOFTWARE\Other",
+            r"\REGISTRY\MACHINE\SOFTWARE\Palisade\Agent",
+        );
+        assert_eq!(classify(abs.as_str()), RegistryTarget::AgentKey);
         assert_eq!(
             classify(
                 r"\REGISTRY\MACHINE\SOFTWARE\Vendor\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe"

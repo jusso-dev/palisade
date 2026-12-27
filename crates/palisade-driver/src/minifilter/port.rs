@@ -616,9 +616,15 @@ impl<const MAX_IN_FLIGHT: usize> FilterPort<MAX_IN_FLIGHT> {
 
     /// Completes an in-flight request when the agent returns a [`VerdictReply`].
     ///
-    /// Returns the matched [`InFlightEntry`], or `None` if `reply.request_id` was
-    /// already timed out, cancelled on disconnect, or unknown.
+    /// Returns the matched [`InFlightEntry`], or `None` if `reply.abi_version`
+    /// has an incompatible major version or `reply.request_id` was already
+    /// timed out, cancelled on disconnect, or unknown.
     pub fn complete_reply(&mut self, reply: &VerdictReply) -> Option<InFlightEntry> {
+        if crate::abi_major(reply.abi_version) != crate::abi_major(self.security.driver_abi_version)
+        {
+            self.metrics.replies_unmatched = self.metrics.replies_unmatched.saturating_add(1);
+            return None;
+        }
         for slot in &mut self.in_flight {
             if let Some(entry) = slot
                 && entry.request_id == reply.request_id

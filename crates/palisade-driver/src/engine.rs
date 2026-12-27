@@ -178,6 +178,11 @@ pub struct HandleOp {
     pub caller_pid: u32,
     /// Caller start key, or `0` when not read (the PID alone is used).
     pub caller_start_key: u64,
+    /// For duplications, the process receiving the duplicated handle (`0` when
+    /// not a duplication or unknown).
+    pub duplicate_target_pid: u32,
+    /// Start key of the process receiving the duplicated handle (`0` when unknown).
+    pub duplicate_target_start_key: u64,
     /// Target process (owning process for thread objects).
     pub target_pid: u32,
     /// Target start key, or `0` when not read (the PID alone is used).
@@ -312,11 +317,20 @@ impl<const P: usize, const R: usize> CallbackEngine<P, R> {
 
     /// Sets and clears protection tags on one live process instance. A
     /// process the table does not know yet (it started before the driver)
-    /// gets an entry. Returns `false` when the table is full.
+    /// gets an entry. Returns `false` when the ABI major version differs,
+    /// another live instance already occupies `msg.pid`, or the table is full.
     pub fn protect_process(&mut self, msg: &ProtectProcessMsg) -> bool {
+        if crate::abi_major(msg.abi_version) != crate::abi_major(ABI_VERSION) {
+            return false;
+        }
         if let Some(ctx) = self.contexts.get_instance_mut(msg.pid, msg.start_key) {
             ctx.tags = (ctx.tags | msg.add_tags) & !msg.remove_tags;
             return true;
+        }
+        if self.contexts.get(msg.pid).is_some() {
+            // A different live instance already owns this PID; refuse to clobber
+            // it with a stale ProtectProcess message.
+            return false;
         }
         let mut ctx = ProcessContext::new(msg.pid, msg.start_key, [0; 16]);
         ctx.tags = msg.add_tags & !msg.remove_tags;
@@ -325,8 +339,12 @@ impl<const P: usize, const R: usize> CallbackEngine<P, R> {
         self.contexts.insert(ctx).is_ok()
     }
 
-    /// Opens or closes a break-glass maintenance window (E09).
+    /// Opens or closes a break-glass maintenance window (E09). A message for
+    /// another ABI major version is ignored.
     pub fn break_glass(&mut self, msg: &BreakGlassMsg, now_ms: u64) {
+        if crate::abi_major(msg.abi_version) != crate::abi_major(ABI_VERSION) {
+            return;
+        }
         self.break_glass_until_ms = (msg.active != 0)
             .then(|| now_ms.saturating_add(u64::from(msg.duration_ms).min(MAX_BREAK_GLASS_MS)));
     }
@@ -604,8 +622,11 @@ impl<const P: usize, const R: usize> CallbackEngine<P, R> {
 
     /// Handle pre-operation: returns the access mask to grant.
     pub fn on_handle(&mut self, op: &HandleOp, now_ms: u64) -> HandleDecision {
+        let duplicate_target = (op.duplicate && op.duplicate_target_pid != 0)
+            .then(|| self.party(op.duplicate_target_pid, op.duplicate_target_start_key));
         let req = HandleRequest {
             caller: self.party(op.caller_pid, op.caller_start_key),
+            duplicate_target,
             target: self.party(op.target_pid, op.target_start_key),
             thread_object: op.thread_object,
             duplicate: op.duplicate,

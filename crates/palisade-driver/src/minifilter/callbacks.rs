@@ -82,6 +82,10 @@ pub enum VolumeKind {
     Optical,
     /// Virtual disk, VHD, RAM disk, or container overlay volume.
     Virtual,
+    /// Volume not registered in [`VolumeTable`] (for example after hitting
+    /// [`MAX_VOLUMES`]); treated fail-closed under restrictive network or
+    /// removable execution policies instead of defaulting to `Fixed`.
+    Unknown,
 }
 
 /// Per-volume minifilter instance state (`VolumeContext`).
@@ -1016,13 +1020,13 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
             ));
         }
 
-        // 6. Volume-kind execution policies (`Network`, `Removable`).
+        // 6. Volume-kind execution policies (`Network`, `Removable`, and fail-closed `Unknown`).
         let volume_kind = self
             .volumes
             .get(req.volume_serial)
-            .map_or(VolumeKind::Fixed, |v| v.kind);
+            .map_or(VolumeKind::Unknown, |v| v.kind);
 
-        if volume_kind == VolumeKind::Network
+        if matches!(volume_kind, VolumeKind::Network | VolumeKind::Unknown)
             && self.config.network_execution == NetworkExecutionPolicy::DenyAll
         {
             self.metrics.opened_name_queries = self.metrics.opened_name_queries.saturating_add(1);
@@ -1042,7 +1046,7 @@ impl<const CACHE_CAP: usize, const MAX_IN_FLIGHT: usize>
         }
 
         let mut removable_signature_only = false;
-        if volume_kind == VolumeKind::Removable {
+        if matches!(volume_kind, VolumeKind::Removable | VolumeKind::Unknown) {
             match self.config.removable_execution {
                 RemovableExecutionPolicy::DenyAll => {
                     self.metrics.opened_name_queries =

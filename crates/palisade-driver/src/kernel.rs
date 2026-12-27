@@ -24,6 +24,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::{AtomicI64, Ordering};
 
 use palisade_core::driver_abi::{
     BreakGlassMsg, CallbackConfigMsg, MAX_ABI_CMDLINE_BYTES, MAX_ABI_PATH_BYTES, MAX_ABI_SID_BYTES,
@@ -37,7 +38,7 @@ use crate::registration::{
     self, CallbackApi, CallbackKind, OBJECT_CALLBACK_ALTITUDE, REGISTRY_CALLBACK_ALTITUDE,
     Registered,
 };
-use crate::registry::{RegistryVerdict, RegistryWrite};
+use crate::registry::{RegistryVerdict, RegistryWrite, join_registry_path};
 use crate::ring::AsyncRecord;
 use crate::text::Utf8Buf;
 
@@ -151,6 +152,15 @@ struct ObPreAccess {
     original_desired_access: u32,
 }
 
+/// `OB_PRE_DUPLICATE_HANDLE_INFORMATION` (WDK `wdm.h`).
+#[repr(C)]
+struct ObPreDuplicateInfo {
+    desired_access: u32,
+    original_desired_access: u32,
+    source_process: PEprocess,
+    target_process: PEprocess,
+}
+
 #[repr(C)]
 struct IoStatusBlock {
     status: usize,
@@ -177,13 +187,39 @@ struct MemoryBasicInformation {
     kind: u32,
 }
 
-/// The registry pre-operation structures all start with the key object,
-/// followed (for value and rename operations) by a name.
+/// Common prefix of object-bearing registry pre-operation structures
+/// (`RegNtPreDeleteKey`, `RegNtPreSetValueKey`, `RegNtPreDeleteValueKey`,
+/// `RegNtPreRenameKey`, `RegNtPreSetKeySecurity`, `RegNtPreRestoreKey`,
+/// `RegNtPreReplaceKey`). Only value operations carry a valid `name` pointer
+/// as their second field.
 #[repr(C)]
 struct RegPreInfo {
     object: *mut c_void,
     name: *const UnicodeString,
 }
+
+/// `REG_PRE_CREATE_KEY_INFORMATION` (`RegNtPreCreateKey`).
+#[repr(C)]
+struct RegPreCreateInfo {
+    complete_name: *const UnicodeString,
+}
+
+/// Prefix of `REG_CREATE_KEY_INFORMATION` (`RegNtPreCreateKeyEx`).
+#[repr(C)]
+struct RegPreCreateExInfo {
+    complete_name: *const UnicodeString,
+    root_object: *mut c_void,
+}
+
+const REG_NT_PRE_DELETE_KEY: usize = 0;
+const REG_NT_PRE_SET_VALUE_KEY: usize = 1;
+const REG_NT_PRE_DELETE_VALUE_KEY: usize = 2;
+const REG_NT_PRE_RENAME_KEY: usize = 4;
+const REG_NT_PRE_CREATE_KEY: usize = 10;
+const REG_NT_PRE_CREATE_KEY_EX: usize = 26;
+const REG_NT_PRE_SET_KEY_SECURITY: usize = 38;
+const REG_NT_PRE_RESTORE_KEY: usize = 41;
+const REG_NT_PRE_REPLACE_KEY: usize = 45;
 
 unsafe extern "system" {
     static PsProcessType: *mut *mut c_void;
@@ -321,7 +357,6 @@ struct State {
     engine: Engine,
     registered: Registered,
     ob_handle: *mut c_void,
-    cm_cookie: i64,
     hooks: Option<AgentHooks>,
 }
 
@@ -340,10 +375,13 @@ static SHARED: Shared = Shared {
         engine: CallbackEngine::new(),
         registered: Registered::new(),
         ob_handle: ptr::null_mut(),
-        cm_cookie: 0,
         hooks: None,
     }),
 };
+
+/// Cookie written directly by `CmRegisterCallbackEx` before the callback can
+/// fire, avoiding a race where early notifications observe a zero cookie.
+static CM_COOKIE: AtomicI64 = AtomicI64::new(0);
 
 fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     // SAFETY: callers run at IRQL <= APC_LEVEL, where a push lock may be
@@ -385,9 +423,11 @@ unsafe fn utf8_of<const N: usize>(s: *const UnicodeString) -> Utf8Buf<N> {
     if s.buffer.is_null() {
         return Utf8Buf::new();
     }
-    // SAFETY: the buffer holds `length` bytes, that is `length / 2` units.
-    let units = unsafe { core::slice::from_raw_parts(s.buffer, usize::from(s.length) / 2) };
-    Utf8Buf::from_utf16(units)
+    let count = usize::from(s.length) / 2;
+    let base = s.buffer;
+    // SAFETY: the buffer holds `count` UTF-16 code units; `read_unaligned`
+    // avoids UB if a kernel caller supplies an unaligned `UNICODE_STRING` buffer.
+    Utf8Buf::from_utf16_iter((0..count).map(|i| unsafe { ptr::read_unaligned(base.add(i)) }))
 }
 
 /// The volume serial and file ID of a file object, or zeroes.
@@ -449,17 +489,17 @@ struct TokenFacts {
     sid: Utf8Buf<MAX_ABI_SID_BYTES>,
 }
 
-/// Reads `class` from `token` into `buf`. Returns whether it succeeded.
+/// Reads `class` from `token` into `buf`. Returns the byte length written on success.
 ///
 /// # Safety
 ///
 /// `token` is an open token handle.
-unsafe fn query_token(token: Handle, class: u32, buf: &mut [u64; 32]) -> bool {
+unsafe fn query_token(token: Handle, class: u32, buf: &mut [u64; 32]) -> Option<u32> {
     let mut len = 0u32;
     // SAFETY: `buf` is a 256-byte, 8-aligned out buffer.
     let status =
         unsafe { ZwQueryInformationToken(token, class, buf.as_mut_ptr().cast(), 256, &mut len) };
-    status >= 0
+    (status >= 0).then_some(len)
 }
 
 /// # Safety
@@ -499,22 +539,25 @@ unsafe fn token_facts(process: PEprocess) -> TokenFacts {
         return facts;
     }
     let mut buf = [0u64; 32];
-    // SAFETY: `token` is open; every read is within the 256 bytes each
-    // query filled, and the SID pointers it returns point into `buf`.
+    let ptr_size = core::mem::size_of::<*mut c_void>();
+    // SAFETY: `token` is open; every read is within the returned length in
+    // `buf`, and SID pointers are read directly as `*mut c_void` to preserve
+    // pointer provenance without integer-to-pointer casts.
     unsafe {
-        if query_token(token, TOKEN_SESSION_ID_CLASS, &mut buf) {
-            facts.session_id = u32::try_from(buf[0] & 0xFFFF_FFFF).unwrap_or(0);
+        if query_token(token, TOKEN_SESSION_ID_CLASS, &mut buf).is_some_and(|n| n >= 4) {
+            facts.session_id = *buf.as_ptr().cast::<u32>();
         }
-        if query_token(token, TOKEN_ELEVATION_TYPE_CLASS, &mut buf) {
-            facts.elevation_type = u32::try_from(buf[0] & 0xFFFF_FFFF).unwrap_or(0);
+        if query_token(token, TOKEN_ELEVATION_TYPE_CLASS, &mut buf).is_some_and(|n| n >= 4) {
+            facts.elevation_type = *buf.as_ptr().cast::<u32>();
         }
-        if query_token(token, TOKEN_IS_APP_CONTAINER_CLASS, &mut buf) {
-            facts.app_container = buf[0] & 0xFFFF_FFFF != 0;
+        if query_token(token, TOKEN_IS_APP_CONTAINER_CLASS, &mut buf).is_some_and(|n| n >= 4) {
+            facts.app_container = *buf.as_ptr().cast::<u32>() != 0;
         }
-        if query_token(token, TOKEN_INTEGRITY_LEVEL_CLASS, &mut buf) {
+        if query_token(token, TOKEN_INTEGRITY_LEVEL_CLASS, &mut buf)
+            .is_some_and(|n| usize::try_from(n).unwrap_or(0) >= ptr_size)
+        {
             // TOKEN_MANDATORY_LABEL: the label SID pointer comes first.
-            let sid =
-                ptr::with_exposed_provenance_mut::<c_void>(usize::try_from(buf[0]).unwrap_or(0));
+            let sid = *buf.as_ptr().cast::<*mut c_void>();
             if !sid.is_null() {
                 let count = *RtlSubAuthorityCountSid(sid);
                 if count > 0 {
@@ -522,10 +565,11 @@ unsafe fn token_facts(process: PEprocess) -> TokenFacts {
                 }
             }
         }
-        if query_token(token, TOKEN_USER_CLASS, &mut buf) {
+        if query_token(token, TOKEN_USER_CLASS, &mut buf)
+            .is_some_and(|n| usize::try_from(n).unwrap_or(0) >= ptr_size)
+        {
             // TOKEN_USER: the user SID pointer comes first.
-            let sid =
-                ptr::with_exposed_provenance_mut::<c_void>(usize::try_from(buf[0]).unwrap_or(0));
+            let sid = *buf.as_ptr().cast::<*mut c_void>();
             let mut text_units = [0u16; MAX_ABI_SID_BYTES];
             let mut text = UnicodeString {
                 length: 0,
@@ -828,33 +872,71 @@ unsafe extern "system" fn object_pre(
             PsGetProcessStartKey(target_process),
         )
     };
-    // SAFETY: `parameters` points to the create or duplicate parameters,
-    // which both start with `DesiredAccess`.
-    let params = unsafe { &mut *info.parameters };
+    let duplicate = info.operation == OB_OPERATION_HANDLE_DUPLICATE;
+    let (desired_access, duplicate_target_pid, duplicate_target_start_key) = if duplicate {
+        // SAFETY: for `OB_OPERATION_HANDLE_DUPLICATE`, `info.parameters` points
+        // to `OB_PRE_DUPLICATE_HANDLE_INFORMATION`.
+        let dup = unsafe { &*info.parameters.cast::<ObPreDuplicateInfo>() };
+        let (dup_pid, dup_key) = if dup.target_process.is_null() {
+            (0, 0)
+        } else {
+            // SAFETY: `dup.target_process` is a referenced EPROCESS supplied by Ob.
+            unsafe {
+                (
+                    handle_to_u32(PsGetProcessId(dup.target_process)),
+                    PsGetProcessStartKey(dup.target_process),
+                )
+            }
+        };
+        (dup.desired_access, dup_pid, dup_key)
+    } else {
+        // SAFETY: `info.parameters` points to `OB_PRE_CREATE_HANDLE_INFORMATION`,
+        // whose prefix matches `ObPreAccess`.
+        let create = unsafe { &*info.parameters };
+        (create.desired_access, 0, 0)
+    };
     let op = HandleOp {
         caller_pid,
         caller_start_key,
+        duplicate_target_pid,
+        duplicate_target_start_key,
         target_pid,
         target_start_key,
         thread_object,
-        duplicate: info.operation == OB_OPERATION_HANDLE_DUPLICATE,
+        duplicate,
         kernel_handle: info.flags & 0x1 != 0,
-        desired_access: params.desired_access,
+        desired_access,
     };
     let now = now_ms();
     let decision = with_state(|s| s.engine.on_handle(&op, now));
-    params.desired_access = decision.granted_access;
+    // SAFETY: `info.parameters` is valid and non-null, and no shared reference
+    // to it remains live across this write.
+    unsafe {
+        (*info.parameters).desired_access = decision.granted_access;
+    }
     OB_PREOP_SUCCESS
 }
 
-fn registry_operation(class: usize) -> Option<RegistryOperation> {
-    match class {
-        0 => Some(RegistryOperation::DeleteKey),
-        1 => Some(RegistryOperation::SetValue),
-        2 => Some(RegistryOperation::DeleteValue),
-        4 => Some(RegistryOperation::RenameKey),
-        _ => None,
+/// Resolves a kernel registry key object into a UTF-8 path via
+/// `CmCallbackGetKeyObjectIDEx`.
+///
+/// # Safety
+///
+/// `object` is null or a valid registry key object for the current callback.
+unsafe fn key_name_of<const N: usize>(cookie: &i64, object: *mut c_void) -> Option<Utf8Buf<N>> {
+    if object.is_null() {
+        return None;
     }
+    let mut name: *const UnicodeString = ptr::null();
+    // SAFETY: `object` is a valid key object supplied by the registry callback.
+    if unsafe { CmCallbackGetKeyObjectIDEx(cookie, object, ptr::null_mut(), &mut name, 0) } < 0 {
+        return None;
+    }
+    // SAFETY: `name` was returned by the kernel and is released immediately below.
+    let key = unsafe { utf8_of(name) };
+    // SAFETY: releases the name returned above, once.
+    unsafe { CmCallbackReleaseKeyObjectIDEx(name) };
+    Some(key)
 }
 
 unsafe extern "system" fn registry_pre(
@@ -862,34 +944,76 @@ unsafe extern "system" fn registry_pre(
     class: *mut c_void,
     argument: *mut c_void,
 ) -> NtStatus {
-    let Some(operation) = registry_operation(class as usize) else {
-        return STATUS_SUCCESS;
-    };
     if argument.is_null() {
         return STATUS_SUCCESS;
     }
-    // SAFETY: for the classes above, `argument` points to a structure that
-    // starts with the key object followed by the value (or new) name.
-    let pre = unsafe { &*argument.cast::<RegPreInfo>() };
-    let cookie = with_state(|s| s.cm_cookie);
-    let mut name: *const UnicodeString = ptr::null();
-    // SAFETY: `pre.object` is the key object of this operation.
-    if unsafe { CmCallbackGetKeyObjectIDEx(&cookie, pre.object, ptr::null_mut(), &mut name, 0) } < 0
-    {
+    let cookie = CM_COOKIE.load(Ordering::Acquire);
+    if cookie == 0 {
         return STATUS_SUCCESS;
     }
-    // SAFETY: `name` was returned by the kernel and is released below.
-    let key: Utf8Buf<MAX_ABI_PATH_BYTES> = unsafe { utf8_of(name) };
-    // SAFETY: releases the name returned above, once.
-    unsafe { CmCallbackReleaseKeyObjectIDEx(name) };
-    let value_name: Utf8Buf<64> = if matches!(
-        operation,
-        RegistryOperation::SetValue | RegistryOperation::DeleteValue
-    ) {
-        // SAFETY: value operations carry a valid name pointer or null.
-        unsafe { utf8_of(pre.name) }
-    } else {
-        Utf8Buf::new()
+    let (operation, key, value_name): (
+        RegistryOperation,
+        Utf8Buf<MAX_ABI_PATH_BYTES>,
+        Utf8Buf<64>,
+    ) = match class as usize {
+        REG_NT_PRE_DELETE_KEY
+        | REG_NT_PRE_SET_VALUE_KEY
+        | REG_NT_PRE_DELETE_VALUE_KEY
+        | REG_NT_PRE_RENAME_KEY
+        | REG_NT_PRE_SET_KEY_SECURITY
+        | REG_NT_PRE_RESTORE_KEY
+        | REG_NT_PRE_REPLACE_KEY => {
+            // SAFETY: each of these pre-operation structures begins with `Object: PVOID`,
+            // and value operations have `ValueName: *const UnicodeString` as their second field.
+            let pre = unsafe { &*argument.cast::<RegPreInfo>() };
+            let Some(key) = (unsafe { key_name_of(&cookie, pre.object) }) else {
+                return STATUS_SUCCESS;
+            };
+            let (operation, has_value_name) = match class as usize {
+                REG_NT_PRE_DELETE_KEY => (RegistryOperation::DeleteKey, false),
+                REG_NT_PRE_SET_VALUE_KEY => (RegistryOperation::SetValue, true),
+                REG_NT_PRE_DELETE_VALUE_KEY => (RegistryOperation::DeleteValue, true),
+                REG_NT_PRE_RENAME_KEY => (RegistryOperation::RenameKey, false),
+                REG_NT_PRE_SET_KEY_SECURITY => (RegistryOperation::SetSecurity, false),
+                // RestoreKey and ReplaceKey overwrite an existing key/hive from a file.
+                REG_NT_PRE_RESTORE_KEY | REG_NT_PRE_REPLACE_KEY => {
+                    (RegistryOperation::SetValue, false)
+                }
+                _ => return STATUS_SUCCESS,
+            };
+            let value_name = if has_value_name {
+                // SAFETY: value operations carry a valid `*const UnicodeString` or null.
+                unsafe { utf8_of(pre.name) }
+            } else {
+                Utf8Buf::new()
+            };
+            (operation, key, value_name)
+        }
+        REG_NT_PRE_CREATE_KEY => {
+            // SAFETY: `argument` points to `REG_PRE_CREATE_KEY_INFORMATION`.
+            let pre = unsafe { &*argument.cast::<RegPreCreateInfo>() };
+            // SAFETY: `complete_name` is a valid `UNICODE_STRING` or null.
+            let key = unsafe { utf8_of(pre.complete_name) };
+            (RegistryOperation::CreateKey, key, Utf8Buf::new())
+        }
+        REG_NT_PRE_CREATE_KEY_EX => {
+            // SAFETY: `argument` points to `REG_CREATE_KEY_INFORMATION`.
+            let pre = unsafe { &*argument.cast::<RegPreCreateExInfo>() };
+            // SAFETY: `complete_name` is a valid `UNICODE_STRING` or null.
+            let complete: Utf8Buf<MAX_ABI_PATH_BYTES> = unsafe { utf8_of(pre.complete_name) };
+            let key = if pre.root_object.is_null() || complete.as_str().starts_with('\\') {
+                complete
+            } else if let Some(root) =
+                // SAFETY: `root_object` is a valid key object supplied by Cm.
+                unsafe { key_name_of::<MAX_ABI_PATH_BYTES>(&cookie, pre.root_object) }
+            {
+                join_registry_path(root.as_str(), complete.as_str())
+            } else {
+                return STATUS_SUCCESS;
+            };
+            (RegistryOperation::CreateKey, key, Utf8Buf::new())
+        }
+        _ => return STATUS_SUCCESS,
     };
     // SAFETY: plain queries of the current process.
     let (caller_pid, caller_start_key) = unsafe {
@@ -989,17 +1113,16 @@ impl CallbackApi for KernelApi {
                 }
                 CallbackKind::RegistryCallback => {
                     let altitude = unicode(&CM_ALTITUDE);
-                    let mut cookie = 0i64;
                     let status = CmRegisterCallbackEx(
                         registry_pre,
                         &altitude,
                         self.driver_object,
                         ptr::null_mut(),
-                        &mut cookie,
+                        CM_COOKIE.as_ptr(),
                         ptr::null_mut(),
                     );
-                    if status >= 0 {
-                        with_state(|s| s.cm_cookie = cookie);
+                    if status < 0 {
+                        CM_COOKIE.store(0, Ordering::Release);
                     }
                     status
                 }
@@ -1033,8 +1156,10 @@ impl CallbackApi for KernelApi {
                     }
                 }
                 CallbackKind::RegistryCallback => {
-                    let cookie = with_state(|s| core::mem::take(&mut s.cm_cookie));
-                    CmUnRegisterCallback(cookie);
+                    let cookie = CM_COOKIE.swap(0, Ordering::AcqRel);
+                    if cookie != 0 {
+                        CmUnRegisterCallback(cookie);
+                    }
                 }
             }
         }
