@@ -187,7 +187,7 @@ fn recovery_failed_write_cannot_authorize_or_erase_previous_receipts() {
     let second = approval(&rig.pki, &expected, 2);
     assert_eq!(redeem(&rig, &first, &expected).unwrap(), Redeemed);
     // Block the atomic writer's temporary file. The old sealed file stays readable.
-    let tmp = rig.dir.join("recovery-redemptions.tmp");
+    let tmp = rig.dir.join("recovery-redemptions.sealed.tmp");
     fs::create_dir(&tmp).unwrap();
     assert!(redeem(&rig, &second, &expected).is_err());
     fs::remove_dir(tmp).unwrap();

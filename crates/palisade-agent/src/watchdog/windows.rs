@@ -193,7 +193,9 @@ impl StopAuthorizer {
         let Some(open) = state.session else {
             return;
         };
-        if self.ignored_initial_nonce == Some(open.token.nonce) {
+        if self.ignored_initial_nonce == Some(open.token.nonce)
+            || state.was_revoked(&open.token.nonce)
+        {
             return;
         }
         let Some(ops) = Operations::from_bits(open.ops) else {
@@ -202,8 +204,17 @@ impl StopAuthorizer {
         if !ops.contains(Operation::Stop) && !ops.contains(Operation::Uninstall) {
             return;
         }
-        let micros = u64::try_from(open.max_micros.clamp(1_000_000, 30 * 86_400 * 1_000_000))
-            .unwrap_or(1_000_000);
+        let now_floor = now().unix_micros().max(state.floor);
+        let remaining_micros = open.token.expires.saturating_sub(now_floor);
+        if remaining_micros <= 0 {
+            return;
+        }
+        let micros = u64::try_from(
+            open.max_micros
+                .min(remaining_micros)
+                .clamp(1_000_000, 30 * 86_400 * 1_000_000),
+        )
+        .unwrap_or(1_000_000);
         self.session = Some((
             open.token.nonce,
             Instant::now() + Duration::from_micros(micros),
@@ -213,9 +224,22 @@ impl StopAuthorizer {
     /// Whether stopping `PalisadeAgent` and `PalisadeWatchdog` is currently
     /// authorised.
     fn is_authorized(&mut self) -> bool {
-        if let Some((_, expires)) = self.session {
+        let current = now();
+        if let Some((nonce, expires)) = self.session {
             if Instant::now() < expires {
-                return true;
+                let still_valid = data_dir()
+                    .and_then(|dir| StateStore::in_dir(&dir, Box::new(Dpapi)).ok())
+                    .and_then(|store| store.load().ok())
+                    .is_some_and(|state| {
+                        let now_floor = current.unix_micros().max(state.floor);
+                        !state.was_revoked(&nonce)
+                            && state.session.is_some_and(|open| {
+                                open.token.nonce == nonce && open.token.expires > now_floor
+                            })
+                    });
+                if still_valid {
+                    return true;
+                }
             }
             self.session = None;
         }
@@ -223,7 +247,13 @@ impl StopAuthorizer {
             // No data directory configured: unenrolled.
             return true;
         };
-        match enrolled_device(&dir, Box::new(Dpapi), now()) {
+        if let Ok(store) = StateStore::in_dir(&dir, Box::new(Dpapi))
+            && let Ok(state) = store.load()
+            && state.has_valid_unmanaged_release(current.unix_micros().max(state.floor), false)
+        {
+            return true;
+        }
+        match enrolled_device(&dir, Box::new(Dpapi), current) {
             Ok(None) => true,
             // Enrolled, or unreadable identity (fail closed).
             Ok(Some(_)) | Err(_) => false,

@@ -741,9 +741,7 @@ fn run_remote(args: &TestArgs) -> Result<(), String> {
         }
     }
     let output = if let Some(ref tok) = token {
-        let tmp = std::env::temp_dir().join(format!("pal-policy-test-{}.json", std::process::id()));
-        std::fs::write(&tmp, &payload)
-            .map_err(|e| format!("cannot write temporary request body: {e}"))?;
+        let tmp = create_private_temp_payload(&payload)?;
         let _cleanup = TempCleanup(tmp.clone());
         let mut data_arg = std::ffi::OsString::from("@");
         data_arg.push(&tmp);
@@ -821,6 +819,46 @@ fn run_remote(args: &TestArgs) -> Result<(), String> {
         return Err("server response contained a credential".to_owned());
     }
     print_report(&data, args.json)
+}
+
+/// Creates a unique, owner-only temporary file (`O_CREAT | O_EXCL`, `0o600` on
+/// Unix) for passing the JSON request body to `curl`, avoiding predictable
+/// `/tmp` symlink races and world-readable request payloads.
+fn create_private_temp_payload(payload: &[u8]) -> Result<PathBuf, String> {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    use std::fmt::Write as _;
+
+    let rng = SystemRandom::new();
+    let dir = std::env::temp_dir();
+    for _ in 0..16 {
+        let mut raw = [0u8; 16];
+        rng.fill(&mut raw)
+            .map_err(|_| "cannot generate random temporary file name".to_owned())?;
+        let mut hex = String::with_capacity(32);
+        for b in raw {
+            let _ = write!(hex, "{b:02x}");
+        }
+        let path = dir.join(format!("pal-policy-test-{hex}.json"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(payload) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("cannot write temporary request body: {e}"));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create temporary request body: {e}")),
+        }
+    }
+    Err("cannot allocate unique temporary request body file".to_owned())
 }
 
 fn print_report(data: &Value, json_output: bool) -> Result<(), String> {

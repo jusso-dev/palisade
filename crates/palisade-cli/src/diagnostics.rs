@@ -21,18 +21,23 @@ use palisade_proto::local::{MAX_FRAME, Outcome, Reply};
 /// Returns an error if the file/stdin cannot be read or exceeds 4 KiB.
 pub fn read_secret_file(path: &Path) -> Result<Zeroizing<String>, String> {
     use std::io::Read as _;
+    const MAX_SECRET_BYTES: usize = 4096;
+    let limit = (MAX_SECRET_BYTES + 1) as u64;
     let mut buf = Zeroizing::new(String::new());
     if path == Path::new("-") {
         std::io::stdin()
-            .take(4096)
+            .take(limit)
             .read_to_string(&mut buf)
             .map_err(|e| format!("cannot read secret from stdin: {e}"))?;
     } else {
         let file = std::fs::File::open(path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        file.take(4096)
+        file.take(limit)
             .read_to_string(&mut buf)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    }
+    if buf.len() > MAX_SECRET_BYTES {
+        return Err(format!("secret input exceeds {MAX_SECRET_BYTES} bytes"));
     }
     Ok(Zeroizing::new(
         buf.trim_end_matches(['\r', '\n']).to_owned(),
@@ -72,13 +77,21 @@ async fn exchange(
 }
 
 #[cfg(any(windows, test))]
+fn sanitize_multiline(text: &str) -> String {
+    text.split('\n')
+        .map(crate::output::escape)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(any(windows, test))]
 fn render(request: &Request, reply: &Reply, json: bool) -> String {
     match request {
         Request::Status => {
             if json {
                 serde_json::json!({ "state": reply.state }).to_string()
             } else {
-                reply.state.clone()
+                crate::output::escape(&reply.state)
             }
         }
         Request::Subsystems => {
@@ -97,12 +110,14 @@ fn render(request: &Request, reply: &Reply, json: bool) -> String {
                 serde_json::json!({ "state": reply.state, "subsystems": rows }).to_string()
             } else {
                 use std::fmt::Write;
-                let mut text = reply.state.clone();
+                let mut text = crate::output::escape(&reply.state);
                 for row in &reply.subsystems {
                     let _ = write!(
                         text,
                         "\n{}  {}  restarts={}",
-                        row.name, row.status, row.restarts
+                        crate::output::escape(&row.name),
+                        crate::output::escape(&row.status),
+                        row.restarts
                     );
                 }
                 text
@@ -112,18 +127,18 @@ fn render(request: &Request, reply: &Reply, json: bool) -> String {
             if json {
                 serde_json::json!({ "config": reply.config_text }).to_string()
             } else {
-                reply.config_text.trim_end_matches('\n').to_owned()
+                sanitize_multiline(reply.config_text.trim_end_matches('\n'))
             }
         }
         Request::Unlock { .. } | Request::SetTamperLevel { .. } | Request::CollectDiagnostics => {
             if json {
                 serde_json::json!({ "detail": reply.detail }).to_string()
             } else {
-                reply.detail.clone()
+                crate::output::escape(&reply.detail)
             }
         }
         req if req.uses_json_payload() => render_json_payload(&reply.payload_json, json),
-        _ => reply.detail.clone(),
+        _ => crate::output::escape(&reply.detail),
     }
 }
 
@@ -131,13 +146,13 @@ fn render(request: &Request, reply: &Reply, json: bool) -> String {
 /// human-readable key/value table.
 pub fn render_json_payload(payload_json: &str, json: bool) -> String {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_json) else {
-        return payload_json.to_owned();
+        return crate::output::escape(payload_json);
     };
     if json {
         return serde_json::to_string_pretty(&value).unwrap_or_else(|_| payload_json.to_owned());
     }
     let Some(map) = value.as_object() else {
-        return payload_json.to_owned();
+        return crate::output::escape(payload_json);
     };
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -145,21 +160,26 @@ pub fn render_json_payload(payload_json: &str, json: bool) -> String {
         if !out.is_empty() {
             out.push('\n');
         }
+        let safe_k = crate::output::escape(k);
         match v {
             serde_json::Value::String(s) => {
-                let _ = write!(out, "{k:<18} {s}");
+                let _ = write!(out, "{safe_k:<18} {}", crate::output::escape(s));
             }
             serde_json::Value::Null => {
-                let _ = write!(out, "{k:<18} -");
+                let _ = write!(out, "{safe_k:<18} -");
             }
             serde_json::Value::Bool(b) => {
-                let _ = write!(out, "{k:<18} {b}");
+                let _ = write!(out, "{safe_k:<18} {b}");
             }
             serde_json::Value::Number(n) => {
-                let _ = write!(out, "{k:<18} {n}");
+                let _ = write!(out, "{safe_k:<18} {n}");
             }
             other => {
-                let _ = write!(out, "{k:<18} {other}");
+                let _ = write!(
+                    out,
+                    "{safe_k:<18} {}",
+                    crate::output::escape(&other.to_string())
+                );
             }
         }
     }
@@ -532,5 +552,20 @@ mod tests {
             assert_eq!(result.is_ok(), succeeds);
             assert!(remaining.next().is_none());
         }
+    }
+
+    #[test]
+    fn secret_file_rejects_oversized_and_table_escapes_ansi() {
+        let dir = std::env::temp_dir().join(format!("pal-diag-secret-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let big = dir.join("oversize.secret");
+        std::fs::write(&big, "a".repeat(4097)).unwrap();
+        let err = read_secret_file(&big).unwrap_err();
+        assert!(err.contains("4096"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let table = render_json_payload(r#"{"note":"ok \u001b[31mred\u001b[0m"}"#, false);
+        assert!(!table.contains('\x1b'), "raw ESC leaked: {table:?}");
+        assert!(table.contains("\\u{1b}"));
     }
 }

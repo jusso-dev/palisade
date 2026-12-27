@@ -11,7 +11,7 @@
 //! - Redirects are not followed, so the token never goes to another host.
 
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{BufReader, Read as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -492,12 +492,16 @@ impl Client {
         if !response.status().is_success() {
             return self.finish(response, false, None).map(|_| (None, false));
         }
-        let reader = BufReader::new(response.into_body().into_reader());
+        let mut reader = BufReader::new(response.into_body().into_reader());
         let mut last_id = last_event_id.map(str::to_owned);
         let (mut id, mut event, mut data) = (None::<String>, None::<String>, Vec::<String>::new());
-        for line in reader.lines() {
-            let line =
-                line.map_err(|e| Failure::generic(format!("the event stream failed: {e}")))?;
+        let mut event_bytes = 0usize;
+        const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+        const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
+        let mut raw_line = Vec::new();
+        while read_bounded_sse_line(&mut reader, &mut raw_line, MAX_SSE_LINE_BYTES)? {
+            let line = String::from_utf8(raw_line.clone())
+                .map_err(|_| Failure::generic("the event stream returned invalid UTF-8"))?;
             if line.is_empty() {
                 if !data.is_empty() || event.is_some() {
                     let text = data.join("\n");
@@ -511,6 +515,7 @@ impl Client {
                         "data": parsed,
                     });
                     data.clear();
+                    event_bytes = 0;
                     if !on_event(ev) {
                         return Ok((last_id, true));
                     }
@@ -525,11 +530,58 @@ impl Client {
             match field {
                 "id" => id = Some(value),
                 "event" => event = Some(value),
-                "data" => data.push(value),
+                "data" => {
+                    event_bytes = event_bytes.saturating_add(value.len());
+                    if event_bytes > MAX_SSE_EVENT_BYTES {
+                        return Err(Failure::generic(
+                            "the event stream exceeded the maximum event size",
+                        ));
+                    }
+                    data.push(value);
+                }
                 _ => {}
             }
         }
         Ok((last_id, false))
+    }
+}
+
+/// Reads a single LF/CRLF-terminated line from `reader` bounded to `max_bytes`,
+/// preventing unbounded allocation on streams without newlines.
+fn read_bounded_sse_line(
+    reader: &mut impl std::io::BufRead,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<bool, Failure> {
+    out.clear();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| Failure::generic(format!("the event stream failed: {e}")))?;
+        if available.is_empty() {
+            return Ok(!out.is_empty());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if out.len().saturating_add(pos) > max_bytes {
+                return Err(Failure::generic(
+                    "the event stream exceeded the maximum line length",
+                ));
+            }
+            out.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            if out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            return Ok(true);
+        }
+        if out.len().saturating_add(available.len()) > max_bytes {
+            return Err(Failure::generic(
+                "the event stream exceeded the maximum line length",
+            ));
+        }
+        out.extend_from_slice(available);
+        let consumed = available.len();
+        reader.consume(consumed);
     }
 }
 

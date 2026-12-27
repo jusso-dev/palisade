@@ -1092,10 +1092,14 @@ impl PolicyCache {
                 let compiled = candidate
                     .compile(self.engine, setup.facts.baseline.as_ref())
                     .map_err(|()| ActivateError::Rejected(Rejection::SchemaUnsupported))?;
-                let load = Load::Active {
-                    bundle,
-                    signed: true,
-                };
+                let signed = matches!(
+                    candidate.examination.examined,
+                    Examined::Parsed {
+                        signature_valid: true,
+                        ..
+                    }
+                );
+                let load = Load::Active { bundle, signed };
                 let active = compiled.into_active(load, candidate.clone_file());
                 let prev = self.active.swap(Arc::new(active));
                 if let Some(final_report) = prev.hit_report(now) {

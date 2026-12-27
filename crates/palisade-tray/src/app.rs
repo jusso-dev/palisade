@@ -6,7 +6,7 @@
 use palisade_proto::approvals::model::{SubmitRequest, WithdrawRequest};
 use palisade_proto::tray::{AgentToTray, NotificationStyle, PromptChoice, RememberScope};
 
-use crate::coalesce::{TrayCoalesceDecision, TrayCoalescer};
+use crate::coalesce::{GLOBAL_BURST_WINDOW_SECS, TrayCoalesceDecision, TrayCoalescer};
 use crate::ipc_client::{IpcClientError, TrayIpcClient, TrayTransport};
 use crate::qr::{RenderedQr, TrayQrError, encode_challenge_long_request_qr, encode_device_qr};
 use crate::ui_state::{ActiveDialog, TrayToast, TrayUiState, validate_browser_url};
@@ -20,6 +20,7 @@ pub struct TrayApp<T: TrayTransport> {
     ipc: TrayIpcClient<T>,
     coalescer: TrayCoalescer,
     ui: TrayUiState,
+    last_summary_toast_secs: Option<i64>,
 }
 
 impl<T: TrayTransport> TrayApp<T> {
@@ -30,6 +31,7 @@ impl<T: TrayTransport> TrayApp<T> {
             ipc: TrayIpcClient::new(session_id, transport),
             coalescer: TrayCoalescer::new(true),
             ui: TrayUiState::default(),
+            last_summary_toast_secs: None,
         }
     }
 
@@ -120,11 +122,25 @@ impl<T: TrayTransport> TrayApp<T> {
                     }
                     TrayCoalesceDecision::SuppressedByUserPreference => {}
                     TrayCoalesceDecision::RateLimited { .. } => {
-                        let suppressed = self.coalescer.drain_summary_count();
-                        if suppressed > 0 {
-                            self.ui.pending_toasts.push_back(TrayToast::BlockSummary {
-                                suppressed_count: suppressed,
-                            });
+                        if let Some(TrayToast::BlockSummary { suppressed_count }) = self
+                            .ui
+                            .pending_toasts
+                            .iter_mut()
+                            .rev()
+                            .find(|t| matches!(t, TrayToast::BlockSummary { .. }))
+                        {
+                            let added = self.coalescer.drain_summary_count();
+                            *suppressed_count = suppressed_count.saturating_add(added);
+                        } else if self.last_summary_toast_secs.is_none_or(|last| {
+                            now_unix_secs.saturating_sub(last) >= GLOBAL_BURST_WINDOW_SECS
+                        }) {
+                            let suppressed = self.coalescer.drain_summary_count();
+                            if suppressed > 0 {
+                                self.ui.pending_toasts.push_back(TrayToast::BlockSummary {
+                                    suppressed_count: suppressed,
+                                });
+                                self.last_summary_toast_secs = Some(now_unix_secs);
+                            }
                         }
                     }
                 }
@@ -154,8 +170,9 @@ impl<T: TrayTransport> TrayApp<T> {
 
     /// Submits a user justification form to the service over IPC (#140).
     pub fn submit_justification(&mut self, req: SubmitRequest) -> Result<(), IpcClientError> {
+        self.ipc.submit_justification(req)?;
         self.ui.active_dialog = None;
-        self.ipc.submit_justification(req)
+        Ok(())
     }
 
     /// Submits a local self-approval intent to the service (#143).
@@ -168,7 +185,6 @@ impl<T: TrayTransport> TrayApp<T> {
         verification_proof: String,
         treat_as_installer: bool,
     ) -> Result<(), IpcClientError> {
-        self.ui.active_dialog = None;
         self.ipc.submit_self_approve(
             block_event_id,
             file_sha256,
@@ -176,7 +192,9 @@ impl<T: TrayTransport> TrayApp<T> {
             duration_secs,
             verification_proof,
             treat_as_installer,
-        )
+        )?;
+        self.ui.active_dialog = None;
+        Ok(())
     }
 
     /// Submits a prompt-mode Allow / Block / Treat-as-installer decision (#143).
@@ -187,9 +205,10 @@ impl<T: TrayTransport> TrayApp<T> {
         remember: RememberScope,
         justification: Option<String>,
     ) -> Result<(), IpcClientError> {
-        self.ui.active_dialog = None;
         self.ipc
-            .submit_prompt_decision(prompt_id, decision, remember, justification)
+            .submit_prompt_decision(prompt_id, decision, remember, justification)?;
+        self.ui.active_dialog = None;
+        Ok(())
     }
 
     /// Submits a challenge/response 8-digit response code (#121).
@@ -198,9 +217,10 @@ impl<T: TrayTransport> TrayApp<T> {
         request_id: u64,
         response_code: String,
     ) -> Result<(), IpcClientError> {
-        self.ui.active_dialog = None;
         self.ipc
-            .submit_challenge_response(request_id, response_code)
+            .submit_challenge_response(request_id, response_code)?;
+        self.ui.active_dialog = None;
+        Ok(())
     }
 
     /// Triggers "Run Now" using the one-time token stored on a request (#141, #146).
@@ -208,12 +228,15 @@ impl<T: TrayTransport> TrayApp<T> {
         let token = self
             .ui
             .requests
-            .get_mut(request_id)
-            .and_then(|r| r.run_now_token.take());
+            .get(request_id)
+            .and_then(|r| r.run_now_token.clone());
         let Some(token) = token else {
             return Ok(false);
         };
         self.ipc.trigger_run_now(request_id.to_owned(), token)?;
+        if let Some(req) = self.ui.requests.get_mut(request_id) {
+            req.run_now_token = None;
+        }
         Ok(true)
     }
 
@@ -403,5 +426,31 @@ mod tests {
             app.validate_external_url("https://help.corp.example/t/1")
                 .is_ok()
         );
+
+        // Distinct-hash burst beyond GLOBAL_BURST_CAP collapses into ONE summary toast
+        // rather than a 1:1 storm of BlockSummary toasts.
+        for n in 0..15u32 {
+            let mut b = block.clone();
+            b.block_event_id = format!("burst-{n}");
+            b.file_sha256 = format!("{n:064x}");
+            app.handle_agent_message(AgentToTray::BlockNotification(b), 2_000);
+        }
+        let mut toasts = Vec::new();
+        while let Some(t) = app.pop_toast() {
+            toasts.push(t);
+        }
+        let block_toasts = toasts
+            .iter()
+            .filter(|t| matches!(t, TrayToast::Block { .. }))
+            .count();
+        let summary_toasts: Vec<u32> = toasts
+            .iter()
+            .filter_map(|t| match t {
+                TrayToast::BlockSummary { suppressed_count } => Some(*suppressed_count),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(block_toasts, crate::coalesce::GLOBAL_BURST_CAP);
+        assert_eq!(summary_toasts, vec![10]);
     }
 }

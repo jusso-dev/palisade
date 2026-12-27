@@ -139,7 +139,15 @@ impl Protected {
         };
         let mut system = 0u32;
         let mut system_denied = false;
-        for ace in dacl.iter().filter(|a| a.applies_to_object()) {
+        let is_container = self != Self::Service;
+        for ace in dacl {
+            let applies_here = ace.applies_to_object();
+            // Inherit-only ACEs carrying OBJECT_INHERIT (0x01) or CONTAINER_INHERIT (0x02)
+            // apply to newly created child files/subkeys inside a protected container.
+            let applies_to_children = is_container && (ace.flags & 0x03 != 0);
+            if !applies_here && !applies_to_children {
+                continue;
+            }
             let sid = ace.sid.as_ref();
             match ace.kind {
                 AceKind::Allow => {
@@ -147,7 +155,7 @@ impl Protected {
                         problems.push(Problem::Unexpected);
                         continue;
                     };
-                    if *sid == well_known::LOCAL_SYSTEM {
+                    if applies_here && *sid == well_known::LOCAL_SYSTEM {
                         system |= ace.mask;
                     }
                     let too_much = match self {
@@ -163,11 +171,15 @@ impl Protected {
                         problems.push(Problem::Grants(*sid));
                     }
                 }
-                // A deny only takes rights away; it matters only if it
-                // takes them from SYSTEM.
+                // A deny for SYSTEM, Everyone, or Authenticated Users blocks
+                // SYSTEM (whose token holds both Everyone and Authenticated Users).
                 AceKind::Deny => {
-                    if sid == Some(&well_known::LOCAL_SYSTEM) && ace.mask & self.system_needs() != 0
-                    {
+                    let denies_system = sid.is_some_and(|s| {
+                        *s == well_known::LOCAL_SYSTEM
+                            || *s == well_known::EVERYONE
+                            || *s == well_known::AUTHENTICATED_USERS
+                    });
+                    if applies_here && denies_system && ace.mask & self.system_needs() != 0 {
                         system_denied = true;
                     }
                 }
@@ -520,13 +532,35 @@ mod tests {
         let mut d = repaired(p);
         d.dacl.as_mut().unwrap()[0] = Ace::allow(well_known::LOCAL_SYSTEM, 0x1000_0000);
         assert!(p.check(&d).ok());
-        // A deny for someone else is harmless; inherit-only entries do not
-        // apply to the object itself.
+        // A deny for BUILTIN\Users does not affect SYSTEM; an inherit-only ACE
+        // without OI/CI flags does not propagate.
         let mut d = repaired(p);
         let dacl = d.dacl.as_mut().unwrap();
         dacl.push(Ace::deny(well_known::USERS, FILE_ALL));
-        dacl.push(Ace::allow(well_known::EVERYONE, FILE_ALL).with_flags(0x08 | INHERIT));
+        dacl.push(Ace::allow(well_known::EVERYONE, FILE_ALL).with_flags(0x08));
         assert!(p.check(&d).ok());
+        // An inherit-only ACE WITH OI/CI flags grants write to new child files in DataDir.
+        let mut d = repaired(p);
+        d.dacl
+            .as_mut()
+            .unwrap()
+            .push(Ace::allow(well_known::EVERYONE, FILE_ALL).with_flags(0x08 | INHERIT));
+        assert_eq!(
+            p.check(&d).problems,
+            [Problem::Grants(well_known::EVERYONE)]
+        );
+        // A Deny for Everyone or Authenticated Users blocks SYSTEM as well.
+        for broad_sid in [well_known::EVERYONE, well_known::AUTHENTICATED_USERS] {
+            let mut d = repaired(p);
+            d.dacl
+                .as_mut()
+                .unwrap()
+                .insert(0, Ace::deny(broad_sid, 0x0001_0000));
+            assert_eq!(
+                p.check(&d).problems,
+                [Problem::Missing(well_known::LOCAL_SYSTEM)]
+            );
+        }
     }
 
     #[test]

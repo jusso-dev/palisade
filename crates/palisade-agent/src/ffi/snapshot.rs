@@ -153,14 +153,20 @@ impl Drop for ScHandle {
 
 /// Reads a NUL-terminated UTF-16 string pointer from an OS-populated buffer,
 /// bounded to `max_units`.
-fn wide_ptr_to_string(ptr: *const u16, max_units: usize) -> Option<String> {
+///
+/// # Safety
+///
+/// `ptr` must be null or point to a readable, properly aligned NUL-terminated
+/// UTF-16 buffer of at most `max_units` code units that stays live for the
+/// duration of the call.
+unsafe fn wide_ptr_to_string(ptr: *const u16, max_units: usize) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
     let mut len = 0;
     while len < max_units {
-        // SAFETY: `ptr` points into the live `EnumServicesStatusExW` buffer,
-        // which the OS NUL-terminates inside the allocated buffer.
+        // SAFETY: caller guarantees `ptr` is readable up to the NUL terminator
+        // within `max_units` code units.
         let unit = unsafe { *ptr.add(len) };
         if unit == 0 {
             break;
@@ -247,7 +253,11 @@ pub(crate) fn service_pid_map() -> io::Result<HashMap<u32, String>> {
             if pid == 0 {
                 continue;
             }
-            if let Some(name) = wide_ptr_to_string(entry.lpServiceName, MAX_SERVICE_NAME_UNITS) {
+            // SAFETY: `entry.lpServiceName` points into the live `buf` populated
+            // by `EnumServicesStatusExW` with NUL-terminated UTF-16 strings.
+            if let Some(name) =
+                unsafe { wide_ptr_to_string(entry.lpServiceName, MAX_SERVICE_NAME_UNITS) }
+            {
                 map.entry(pid)
                     .and_modify(|existing| {
                         existing.push(',');
